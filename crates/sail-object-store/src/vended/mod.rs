@@ -17,10 +17,11 @@ use futures::future::BoxFuture;
 use log::warn;
 use object_store::aws::{AwsCredential, AwsCredentialProvider};
 use object_store::azure::{
-    AzureConfigKey, AzureCredential, AzureCredentialProvider, MicrosoftAzureBuilder,
+    AzureConfigKey, AzureCredential, AzureCredentialProvider, MicrosoftAzure, MicrosoftAzureBuilder,
 };
 use object_store::gcp::{
-    GcpCredential, GcpCredentialProvider, GoogleCloudStorageBuilder, GoogleConfigKey,
+    GcpCredential, GcpCredentialProvider, GoogleCloudStorage, GoogleCloudStorageBuilder,
+    GoogleConfigKey,
 };
 use object_store::multipart::MultipartStore;
 use object_store::path::Path;
@@ -254,27 +255,17 @@ pub struct VendedStoreRequest<'a> {
 pub type VendedStoreFactory =
     Arc<dyn Fn(VendedStoreRequest<'_>) -> Result<Arc<dyn ObjectStore>> + Send + Sync>;
 
-type StorePairFactory = Arc<dyn Fn(VendedStoreRequest<'_>) -> Result<StorePair> + Send + Sync>;
-
 enum StoreFactory {
     Default {
         runtime: RuntimeHandle,
         regions: Arc<BucketRegions>,
     },
-    Custom {
-        factory: StorePairFactory,
-        supports_multipart: bool,
-    },
+    Custom(VendedStoreFactory),
 }
 
 impl StoreFactory {
     fn supports_multipart(&self) -> bool {
-        match self {
-            Self::Default { .. } => true,
-            Self::Custom {
-                supports_multipart, ..
-            } => *supports_multipart,
-        }
+        matches!(self, Self::Default { .. })
     }
 }
 
@@ -283,16 +274,20 @@ fn lazy_store_pair(store: impl ObjectStore + MultipartStore) -> StorePair {
     (store.clone(), Some(store))
 }
 
-fn vended_azure_builder_from_vars<I, K, V>(vars: I) -> MicrosoftAzureBuilder
-where
-    I: IntoIterator<Item = (K, V)>,
-    K: AsRef<str>,
-    V: AsRef<str>,
-{
+fn canonical_url_string(location: &Url) -> String {
+    canonical_object_store_url(location)
+        .unwrap_or_else(|| location.clone())
+        .to_string()
+}
+
+fn build_vended_azure_store(
+    location: &Url,
+    provider: AzureCredentialProvider,
+) -> Result<MicrosoftAzure> {
     let mut builder = MicrosoftAzureBuilder::new();
-    for (key, value) in vars {
-        let key = key.as_ref();
-        if key.starts_with("AZURE_")
+    for (key, value) in std::env::vars_os() {
+        if let (Ok(key), Ok(value)) = (key.into_string(), value.into_string())
+            && key.starts_with("AZURE_")
             && let Ok(config_key) = key.to_ascii_lowercase().parse::<AzureConfigKey>()
             && matches!(
                 config_key,
@@ -303,74 +298,38 @@ where
                     | AzureConfigKey::Client(_)
             )
         {
-            builder = builder.with_config(config_key, value.as_ref());
+            builder = builder.with_config(config_key, value);
         }
     }
     builder
+        .with_url(canonical_url_string(location))
+        .with_credentials(provider)
+        .with_skip_signature(false)
+        .build()
 }
 
-fn vended_azure_builder_from_env() -> MicrosoftAzureBuilder {
-    vended_azure_builder_from_vars(
-        std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
-    )
-}
-
-fn vended_gcs_builder_from_vars<I, K, V>(vars: I) -> GoogleCloudStorageBuilder
-where
-    I: IntoIterator<Item = (K, V)>,
-    K: AsRef<str>,
-    V: AsRef<str>,
-{
+fn build_vended_gcs_store(
+    location: &Url,
+    provider: GcpCredentialProvider,
+) -> Result<GoogleCloudStorage> {
     let mut builder = GoogleCloudStorageBuilder::new();
-    for (key, value) in vars {
-        let key = key.as_ref();
-        if key.starts_with("GOOGLE_")
+    for (key, value) in std::env::vars_os() {
+        if let (Ok(key), Ok(value)) = (key.into_string(), value.into_string())
+            && key.starts_with("GOOGLE_")
             && let Ok(config_key) = key.to_ascii_lowercase().parse::<GoogleConfigKey>()
             && matches!(
                 config_key,
                 GoogleConfigKey::BaseUrl | GoogleConfigKey::Client(_)
             )
         {
-            builder = builder.with_config(config_key, value.as_ref());
+            builder = builder.with_config(config_key, value);
         }
     }
     builder
-}
-
-fn vended_gcs_builder_from_env() -> GoogleCloudStorageBuilder {
-    vended_gcs_builder_from_vars(
-        std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
-    )
-}
-
-fn apply_vended_azure_builder(
-    builder: MicrosoftAzureBuilder,
-    location: &Url,
-    azure_provider: AzureCredentialProvider,
-) -> MicrosoftAzureBuilder {
-    let url = canonical_object_store_url(location)
-        .unwrap_or_else(|| location.clone())
-        .to_string();
-    builder
-        .with_url(url)
-        .with_credentials(azure_provider)
+        .with_url(canonical_url_string(location))
+        .with_credentials(provider)
         .with_skip_signature(false)
-}
-
-fn apply_vended_gcs_builder(
-    builder: GoogleCloudStorageBuilder,
-    location: &Url,
-    gcp_provider: GcpCredentialProvider,
-) -> GoogleCloudStorageBuilder {
-    let url = canonical_object_store_url(location)
-        .unwrap_or_else(|| location.clone())
-        .to_string();
-    builder
-        .with_url(url)
-        .with_credentials(gcp_provider)
-        .with_skip_signature(false)
+        .build()
 }
 
 /// Creates the object store and its multipart upload interface in the same way as
@@ -428,14 +387,7 @@ fn create_vended_store(
                     lazy_store_pair(LazyObjectStore::new(move || {
                         let location = location.clone();
                         let azure_provider = Arc::clone(&azure_provider);
-                        async move {
-                            apply_vended_azure_builder(
-                                vended_azure_builder_from_env(),
-                                &location,
-                                azure_provider,
-                            )
-                            .build()
-                        }
+                        async move { build_vended_azure_store(&location, azure_provider) }
                     }))
                 }
                 StorageCredential::GcsOauth { .. } => {
@@ -448,14 +400,7 @@ fn create_vended_store(
                     lazy_store_pair(LazyObjectStore::new(move || {
                         let location = location.clone();
                         let gcp_provider = Arc::clone(&gcp_provider);
-                        async move {
-                            apply_vended_gcs_builder(
-                                vended_gcs_builder_from_env(),
-                                &location,
-                                gcp_provider,
-                            )
-                            .build()
-                        }
+                        async move { build_vended_gcs_store(&location, gcp_provider) }
                     }))
                 }
             };
@@ -665,21 +610,7 @@ impl VendedObjectStores {
     }
 
     pub fn with_factory(factory: VendedStoreFactory) -> Self {
-        let pair_factory: StorePairFactory = Arc::new(move |request| Ok((factory(request)?, None)));
-        Self::with_store_factory(
-            Arc::new(StoreFactory::Custom {
-                factory: pair_factory,
-                supports_multipart: false,
-            }),
-            None,
-        )
-    }
-
-    /// Binds this instance directly to `registry` so that routing stores preserve
-    /// multipart upload support in `registry`.
-    pub fn with_dynamic_registry(mut self, registry: Arc<DynamicObjectStoreRegistry>) -> Self {
-        self.dynamic_registry = Some(registry);
-        self
+        Self::with_store_factory(Arc::new(StoreFactory::Custom(factory)), None)
     }
 
     /// Creates an empty [`VendedObjectStores`] reusing this instance's store factory
@@ -1403,12 +1334,9 @@ impl VendedObjectStores {
                 )?;
                 (read, write, write_multipart)
             }
-            StoreFactory::Custom {
-                factory,
-                supports_multipart,
-            } => {
+            StoreFactory::Custom(factory) => {
                 let fetch = session_fetch_callback(Arc::clone(&credentials));
-                let (read, _) = factory(VendedStoreRequest {
+                let read = factory(VendedStoreRequest {
                     location: &location,
                     access: StorageAccess::Read,
                     kind: &kind,
@@ -1428,13 +1356,12 @@ impl VendedObjectStores {
                             kind: &kind,
                             initial: credentials.current_credentials(StorageAccess::ReadWrite),
                             fetch: Arc::clone(&fetch),
-                        });
+                        })
+                        .map(|store| (store, None));
                         async move { pair }
                     }))
                 };
-                let write_multipart =
-                    supports_multipart.then(|| Arc::clone(&write_lazy) as Arc<dyn MultipartStore>);
-                (read, write_lazy as Arc<dyn ObjectStore>, write_multipart)
+                (read, write_lazy as Arc<dyn ObjectStore>, None)
             }
         };
         Ok(BuiltDriverRoute {
@@ -2034,7 +1961,7 @@ impl VendedObjectStores {
                                 Some(kind.clone()),
                             )
                         }
-                        StoreFactory::Custom { factory, .. } => {
+                        StoreFactory::Custom(factory) => {
                             let fetch =
                                 worker_checked_fetch(Arc::clone(&credentials), kind.clone());
                             factory(VendedStoreRequest {
@@ -2044,6 +1971,7 @@ impl VendedObjectStores {
                                 initial: Some(initial),
                                 fetch,
                             })
+                            .map(|store| (store, None))
                         }
                     }
                 }

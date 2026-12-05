@@ -41,7 +41,10 @@ from typing import TYPE_CHECKING, Any, Literal
 import boto3
 import pytest
 import requests
+from botocore.auth import S3SigV4Auth
+from botocore.awsrequest import AWSRequest
 from botocore.config import Config
+from botocore.credentials import Credentials
 
 from pysail.testing._dev.isolated_server import SailMode, isolated_spark_connect_server
 from pysail.testing.spark.session import spark_session_factory
@@ -819,10 +822,6 @@ def _virtual_hosted_s3_proxy(
                 return
 
             # Re-sign the path-style request against SeaweedFS so SeaweedFS validates cleanly.
-            from botocore.auth import S3SigV4Auth
-            from botocore.awsrequest import AWSRequest
-            from botocore.credentials import Credentials
-
             upstream_path = f"/{bucket}{self.path if self.path.startswith('/') else '/' + self.path}"
             upstream_url = f"{seaweedfs_host_endpoint.rstrip('/')}{upstream_path}"
             fwd_headers = {}

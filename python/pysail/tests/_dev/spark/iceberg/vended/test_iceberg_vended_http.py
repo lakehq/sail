@@ -1259,7 +1259,6 @@ def test_refresh_fallback_access_delegation_errors_and_secret_redaction() -> Non
                 cloud,
                 warehouse="s3://ref-bucket/c405",
                 prefix="c405",
-                endpoints=None,
                 default_vend=long_init_vend,
             ) as cat_405,
             IcebergRestHttpHarness(

@@ -22,7 +22,7 @@ use tonic::codegen::Bytes;
 use super::{read_unpoisoned, write_unpoisoned};
 
 /// The number of locations that are grouped by object store when they are deleted.
-pub(super) const DELETE_GROUP_SIZE: usize = 1000;
+const DELETE_GROUP_SIZE: usize = 1000;
 
 pub(super) type StorePair = (Arc<dyn ObjectStore>, Option<Arc<dyn MultipartStore>>);
 
@@ -267,7 +267,7 @@ fn not_issued_error(
     format!("{message} ({reason})").into()
 }
 
-pub(super) fn explain_not_issued(
+fn explain_not_issued(
     reason: &Arc<str>,
     failed: &AtomicBool,
     error: object_store::Error,

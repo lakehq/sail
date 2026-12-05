@@ -740,11 +740,12 @@ impl PlanResolver<'_> {
                         .ctx
                         .extension::<DataSourceRegistry>()?
                         .get_data_source_if_registered(&write_format)?;
+                    let is_replace = matches!(mode, WriteMode::Replace { .. });
                     if let Some(data_source) = data_source.as_ref() {
                         data_source.validate_write_options(
                             &self.ctx.state(),
                             &sink_info.options,
-                            matches!(mode, WriteMode::Replace { .. }),
+                            is_replace,
                         )?;
                     }
                     let manager = self.ctx.extension::<CatalogManager>()?;
@@ -778,24 +779,12 @@ impl PlanResolver<'_> {
                                 sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
                             )
                         });
-                    let catalog_supports_credential_vending = sink_info
-                        .lakehouse_table
-                        .as_ref()
-                        .and_then(|binding| {
-                            manager
-                                .catalog_capabilities(&binding.catalog_provider_id.0)
-                                .ok()
-                        })
-                        .is_some_and(|capabilities| {
-                            capabilities.contains(&LakehouseCapability::CredentialVending)
-                        });
                     // Stage Iceberg replacements and credential-vending Iceberg REST CTAS
                     // before physical planning so authoritative server metadata, location,
                     // and vended storage credentials are available before write stages
                     // execute in both local and cluster modes. Skip CTAS staging when WAP or
                     // an explicit branch target is configured so `plan_iceberg_write`
                     // preserves `spark.wap.id`, `spark.wap.branch`, and branch validation.
-                    let is_replace = matches!(mode, WriteMode::Replace { .. });
                     let supports_staged_ctas = if !is_replace && is_iceberg_rest && is_iceberg {
                         match data_source.as_ref() {
                             Some(ds) => {
@@ -809,7 +798,6 @@ impl PlanResolver<'_> {
                     let stage_iceberg_write = is_iceberg
                         && (is_replace
                             || (is_iceberg_rest
-                                && catalog_supports_credential_vending
                                 && create_options.bucket_by.is_none()
                                 && supports_staged_ctas
                                 && matches!(
@@ -819,7 +807,19 @@ impl PlanResolver<'_> {
                                         | WriteMode::Append {
                                             error_if_absent: false
                                         }
-                                )));
+                                )
+                                && sink_info
+                                    .lakehouse_table
+                                    .as_ref()
+                                    .and_then(|binding| {
+                                        manager
+                                            .catalog_capabilities(&binding.catalog_provider_id.0)
+                                            .ok()
+                                    })
+                                    .is_some_and(|capabilities| {
+                                        capabilities
+                                            .contains(&LakehouseCapability::CredentialVending)
+                                    })));
                     let mut existing_append = false;
                     if stage_iceberg_write {
                         let mut stage_options = create_options.clone();

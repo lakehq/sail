@@ -86,12 +86,30 @@ impl fmt::Debug for LakehouseResolvedTable {
     }
 }
 
+impl LakehouseResolvedTable {
+    #[inline]
+    fn structural_fields(
+        &self,
+    ) -> (
+        &Option<RegisteredFileTable>,
+        &LakehouseStatusHints,
+        &LakehouseExecutionContext,
+        &Option<LakehouseRuntimeAccess>,
+    ) {
+        let Self {
+            registered_file_table,
+            status,
+            execution,
+            runtime,
+            initial_credentials: _,
+        } = self;
+        (registered_file_table, status, execution, runtime)
+    }
+}
+
 impl PartialEq for LakehouseResolvedTable {
     fn eq(&self, other: &Self) -> bool {
-        self.registered_file_table == other.registered_file_table
-            && self.status == other.status
-            && self.execution == other.execution
-            && self.runtime == other.runtime
+        self.structural_fields() == other.structural_fields()
     }
 }
 
@@ -99,27 +117,14 @@ impl Eq for LakehouseResolvedTable {}
 
 impl Hash for LakehouseResolvedTable {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.registered_file_table.hash(state);
-        self.status.hash(state);
-        self.execution.hash(state);
-        self.runtime.hash(state);
+        self.structural_fields().hash(state);
     }
 }
 
 impl PartialOrd for LakehouseResolvedTable {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (
-            &self.registered_file_table,
-            &self.status,
-            &self.execution,
-            &self.runtime,
-        )
-            .partial_cmp(&(
-                &other.registered_file_table,
-                &other.status,
-                &other.execution,
-                &other.runtime,
-            ))
+        self.structural_fields()
+            .partial_cmp(&other.structural_fields())
     }
 }
 
@@ -200,13 +205,38 @@ impl fmt::Debug for TableAccessSession {
     }
 }
 
+impl TableAccessSession {
+    #[inline]
+    fn structural_fields(
+        &self,
+    ) -> (
+        &TableAccessSessionRef,
+        &LakehouseExecutionContext,
+        &Option<i64>,
+        &Option<String>,
+        &CapabilityFingerprint,
+    ) {
+        let Self {
+            reference,
+            context,
+            expires_at_ms,
+            credential_scope,
+            capability_fingerprint,
+            initial_credentials: _,
+        } = self;
+        (
+            reference,
+            context,
+            expires_at_ms,
+            credential_scope,
+            capability_fingerprint,
+        )
+    }
+}
+
 impl PartialEq for TableAccessSession {
     fn eq(&self, other: &Self) -> bool {
-        self.reference == other.reference
-            && self.context == other.context
-            && self.expires_at_ms == other.expires_at_ms
-            && self.credential_scope == other.credential_scope
-            && self.capability_fingerprint == other.capability_fingerprint
+        self.structural_fields() == other.structural_fields()
     }
 }
 
@@ -214,30 +244,14 @@ impl Eq for TableAccessSession {}
 
 impl Hash for TableAccessSession {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.reference.hash(state);
-        self.context.hash(state);
-        self.expires_at_ms.hash(state);
-        self.credential_scope.hash(state);
-        self.capability_fingerprint.hash(state);
+        self.structural_fields().hash(state);
     }
 }
 
 impl PartialOrd for TableAccessSession {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (
-            &self.reference,
-            &self.context,
-            &self.expires_at_ms,
-            &self.credential_scope,
-            &self.capability_fingerprint,
-        )
-            .partial_cmp(&(
-                &other.reference,
-                &other.context,
-                &other.expires_at_ms,
-                &other.credential_scope,
-                &other.capability_fingerprint,
-            ))
+        self.structural_fields()
+            .partial_cmp(&other.structural_fields())
     }
 }
 

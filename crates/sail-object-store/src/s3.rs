@@ -304,15 +304,6 @@ async fn discover_bucket_region(
     Ok(region)
 }
 
-fn apply_vended_s3_credentials(
-    builder: AmazonS3Builder,
-    credentials: AwsCredentialProvider,
-) -> AmazonS3Builder {
-    builder
-        .with_credentials(credentials)
-        .with_skip_signature(false)
-}
-
 /// Creates the S3 object store that uses the given credentials if any,
 /// or the credentials of the environment otherwise.
 /// The region of the bucket is not discovered if it is among the given regions.
@@ -332,7 +323,9 @@ pub(crate) async fn get_s3_object_store_with_credentials(
         .await;
 
     if let Some(credentials) = credentials {
-        builder = apply_vended_s3_credentials(builder, credentials);
+        builder = builder
+            .with_credentials(credentials)
+            .with_skip_signature(false);
     } else if let Some(provider) = config.credentials_provider() {
         let cache = config
             .identity_cache()

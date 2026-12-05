@@ -24,6 +24,7 @@ and exact HTTP request counters.
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import re
 import threading
@@ -212,8 +213,6 @@ def _parse_sigv4(auth_header: str | None) -> tuple[str | None, str | None]:
 def _now_timestamps() -> tuple[str, str]:
     http_ts = formatdate(usegmt=True)
     # RFC 3339 UTC timestamp for S3/GCS ListObjects XML.
-    import datetime  # noqa: PLC0415
-
     iso_ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     return http_ts, iso_ts
 
@@ -354,17 +353,9 @@ class CloudHttpHarness:
 
     # -- Auth / ACL / Fault / Barrier configuration -------------------------
 
-    def set_strict_auth(self, *, enabled: bool) -> None:
-        with self._lock:
-            self._strict_auth = enabled
-
     def add_acl(self, rule: CloudAclRule) -> None:
         with self._lock:
             self._acl_rules.append(rule)
-
-    def clear_acls(self) -> None:
-        with self._lock:
-            self._acl_rules.clear()
 
     def add_fault(self, rule: FaultRule) -> None:
         with self._lock:
@@ -479,7 +470,7 @@ class CloudHttpHarness:
             bucket_raw, _, key_raw = stripped.partition("/")
             bucket = urllib.parse.unquote(bucket_raw)
             key = urllib.parse.unquote(key_raw)
-            is_list = handler.command == "GET" and (not key_raw) and ("list-type" in query_params or not key)
+            is_list = handler.command == "GET" and not key_raw
             list_prefix = query_params.get("prefix", [""])[0] if is_list else None
         else:
             akid, region = _parse_sigv4(auth_header)
@@ -499,11 +490,7 @@ class CloudHttpHarness:
                 bucket_raw, _, key_raw = stripped.partition("/")
                 bucket = urllib.parse.unquote(bucket_raw)
             key = urllib.parse.unquote(key_raw)
-            is_list = (
-                handler.command == "GET"
-                and not key_raw
-                and ("list-type" in query_params or "prefix" in query_params or not key)
-            )
+            is_list = handler.command == "GET" and not key_raw
             list_prefix = query_params.get("prefix", [""])[0] if is_list else None
 
         return _ParsedRequest(

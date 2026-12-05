@@ -176,7 +176,7 @@ impl DataSource for IcebergLakeSource {
             return not_impl_err!("bucketing for Iceberg format");
         }
 
-        let plan = LogicalPlan::Extension(Extension {
+        Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(IcebergWriteNode::new(
                 Arc::new(input),
                 IcebergWriteNodeOptions {
@@ -199,8 +199,7 @@ impl DataSource for IcebergLakeSource {
                     rewrite_lineage: false,
                 },
             )?),
-        });
-        Ok(plan)
+        }))
     }
 }
 
@@ -1424,12 +1423,11 @@ async fn plan_iceberg_write_inner(
             .with_expected_snapshot_id(expected_snapshot_id)
             .with_dynamic_partition_overwrite(true);
     }
-    let plan = if defer_commit {
-        builder.build_writer().await?
+    if defer_commit {
+        builder.build_writer().await
     } else {
-        builder.build().await?
-    };
-    Ok(plan)
+        builder.build().await
+    }
 }
 
 impl IcebergLakeSource {

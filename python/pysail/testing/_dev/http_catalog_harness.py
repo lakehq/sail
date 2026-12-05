@@ -119,7 +119,6 @@ class BaseHttpCatalogServer:
         self._lock = threading.RLock()
         self._faults: list[CatalogFaultRule] = []
         self._requests: list[RecordedCatalogRequest] = []
-        self._before_response: Callable[[_CatalogRequest], None] | None = None
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -178,10 +177,6 @@ class BaseHttpCatalogServer:
     def clear_faults(self) -> None:
         with self._lock:
             self._faults.clear()
-
-    def set_before_response(self, hook: Callable[[_CatalogRequest], None] | None) -> None:
-        with self._lock:
-            self._before_response = hook
 
     def requests(self) -> list[RecordedCatalogRequest]:
         with self._lock:
@@ -256,10 +251,6 @@ class BaseHttpCatalogServer:
         else:
             status, payload, resp_headers = self._route(req)
 
-        hook = self._before_response
-        if hook is not None:
-            hook(req)
-
         body_bytes = json.dumps(payload).encode("utf-8") if isinstance(payload, (dict, list)) else payload
         with self._lock:
             self._requests.append(
@@ -307,8 +298,6 @@ class VendSpec:
 
     config: dict[str, str] = field(default_factory=dict)
     storage_credentials: list[dict[str, Any]] = field(default_factory=list)
-    refresh_storage_credentials: list[dict[str, Any]] | None = None
-    refresh_config: dict[str, str] | None = None
     # Dynamic callback `(location, call_index, *, is_refresh) -> (config, storage_credentials)`.
     resolver: VendResolver | None = None
 
@@ -326,7 +315,6 @@ class IcebergRestHttpHarness(BaseHttpCatalogServer):
         overrides: dict[str, str] | None = None,
         endpoints: list[str] | None = None,
         default_vend: VendSpec | None = None,
-        require_access_delegation: bool = True,
     ) -> None:
         super().__init__()
         self.cloud = cloud
@@ -338,13 +326,11 @@ class IcebergRestHttpHarness(BaseHttpCatalogServer):
             self.overrides.setdefault("prefix", prefix)
         self.endpoints: list[str] | None = list(DEFAULT_ENDPOINTS) if endpoints is None else list(endpoints)
         self.default_vend: VendSpec | None = default_vend
-        self.require_access_delegation = require_access_delegation
         self._namespaces: dict[str, dict[str, str]] = {}
         self._tables: dict[tuple[str, str], _StoredTable] = {}
         self._staged: dict[tuple[str, str], _StoredTable] = {}
         self._views: dict[tuple[str, str], _StoredView] = {}
         self._table_vends: dict[tuple[str, str], VendSpec] = {}
-        self._name_vends: dict[str, VendSpec] = {}
         self._vend_calls: dict[tuple[str, str, bool], int] = {}
         self._oauth_token: str = "test-oauth-token"  # noqa: S105
 
@@ -357,30 +343,6 @@ class IcebergRestHttpHarness(BaseHttpCatalogServer):
             else:
                 self._table_vends[(namespace, table)] = spec
 
-    def set_name_vend(self, table_name: str, spec: VendSpec | None) -> None:
-        with self._lock:
-            if spec is None:
-                self._name_vends.pop(table_name, None)
-            else:
-                self._name_vends[table_name] = spec
-
-    def set_config(
-        self,
-        *,
-        defaults: dict[str, str] | None = None,
-        overrides: dict[str, str] | None = None,
-        endpoints: list[str] | None = ...,  # type: ignore[assignment]
-    ) -> None:
-        with self._lock:
-            if defaults is not None:
-                self.defaults = dict(defaults)
-            if overrides is not None:
-                self.overrides = dict(overrides)
-                if self.prefix is not None:
-                    self.overrides.setdefault("prefix", self.prefix)
-            if endpoints is not ...:
-                self.endpoints = None if endpoints is None else list(endpoints)
-
     def reset_state(self, *, keep_config: bool = True) -> None:
         with self._lock:
             self._namespaces.clear()
@@ -388,11 +350,9 @@ class IcebergRestHttpHarness(BaseHttpCatalogServer):
             self._staged.clear()
             self._views.clear()
             self._table_vends.clear()
-            self._name_vends.clear()
             self._vend_calls.clear()
             self._faults.clear()
             self._requests.clear()
-            self._before_response = None
             if not keep_config:
                 self.defaults.clear()
                 self.overrides.clear()
@@ -428,9 +388,8 @@ class IcebergRestHttpHarness(BaseHttpCatalogServer):
             return None
         return rest
 
-    def _has_vended_delegation(self, req: _CatalogRequest) -> bool:
-        if not self.require_access_delegation:
-            return True
+    @staticmethod
+    def _has_vended_delegation(req: _CatalogRequest) -> bool:
         val = req.headers.get(ACCESS_DELEGATION_HEADER, "")
         tokens = [part.strip().lower() for part in val.split(",")]
         return "vended-credentials" in tokens
@@ -447,7 +406,7 @@ class IcebergRestHttpHarness(BaseHttpCatalogServer):
         if not delegated and not is_refresh:
             return {}, []
         with self._lock:
-            spec = self._table_vends.get((ns, table)) or self._name_vends.get(table) or self.default_vend
+            spec = self._table_vends.get((ns, table)) or self.default_vend
             call_key = (ns, table, is_refresh)
             call_idx = self._vend_calls.get(call_key, 0)
             self._vend_calls[call_key] = call_idx + 1
@@ -456,18 +415,13 @@ class IcebergRestHttpHarness(BaseHttpCatalogServer):
         if spec.resolver is not None:
             cfg, creds = spec.resolver(location, call_idx, is_refresh=is_refresh)
             return dict(cfg), copy.deepcopy(creds)
-        cfg = dict(spec.refresh_config if (is_refresh and spec.refresh_config is not None) else spec.config)
-        creds_raw = (
-            spec.refresh_storage_credentials
-            if (is_refresh and spec.refresh_storage_credentials is not None)
-            else spec.storage_credentials
-        )
+        cfg = dict(spec.config)
         creds = [
             {
                 "prefix": entry["prefix"].replace("{location}", location),
                 "config": {k: v.replace("{location}", location) for k, v in entry["config"].items()},
             }
-            for entry in creds_raw
+            for entry in spec.storage_credentials
         ]
         return cfg, creds
 

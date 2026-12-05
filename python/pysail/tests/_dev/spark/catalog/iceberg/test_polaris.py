@@ -12,7 +12,6 @@ only with real temporary STS credentials vended by Polaris and issued by Silo.
 
 from __future__ import annotations
 
-import urllib.parse
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -39,8 +38,9 @@ from pysail.testing.spark.session import spark_session_factory
 from pysail.tests._dev.spark.catalog.iceberg._vended_helpers import (
     exercise_vended_cross_table_isolation,
     exercise_vended_crud_lifecycle,
+    fetch_raw_credentials,
+    fetch_raw_table,
 )
-from pysail.tests._dev.spark.catalog.iceberg.conftest import ACCESS_DELEGATION
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -77,26 +77,20 @@ class _PolarisVendedStack:
         }
 
     def load_raw_table(self, namespace: str, table: str) -> dict[str, Any]:
-        quoted_ns = urllib.parse.quote(namespace, safe="")
-        quoted_table = urllib.parse.quote(table, safe="")
-        response = requests.get(
-            f"{self.catalog_uri}/v1/{_POLARIS_CATALOG_NAME}/namespaces/{quoted_ns}/tables/{quoted_table}",
-            headers={**self._auth_headers(), ACCESS_DELEGATION: VENDED_ACCESS_DELEGATION},
-            timeout=30,
+        return fetch_raw_table(
+            f"{self.catalog_uri}/v1/{_POLARIS_CATALOG_NAME}",
+            namespace,
+            table,
+            headers=self._auth_headers(),
         )
-        response.raise_for_status()
-        return response.json()
 
     def load_raw_credentials(self, namespace: str, table: str) -> dict[str, Any]:
-        quoted_ns = urllib.parse.quote(namespace, safe="")
-        quoted_table = urllib.parse.quote(table, safe="")
-        response = requests.get(
-            f"{self.catalog_uri}/v1/{_POLARIS_CATALOG_NAME}/namespaces/{quoted_ns}/tables/{quoted_table}/credentials",
+        return fetch_raw_credentials(
+            f"{self.catalog_uri}/v1/{_POLARIS_CATALOG_NAME}",
+            namespace,
+            table,
             headers=self._auth_headers(),
-            timeout=30,
         )
-        response.raise_for_status()
-        return response.json()
 
 
 def _bootstrap_polaris_catalog(polaris_endpoint: str, silo: SiloStsService) -> str:
