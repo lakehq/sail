@@ -237,12 +237,29 @@ where
     Ok(canonicalized)
 }
 
+pub(crate) fn is_materialized_row_tracking_property(key: &str) -> bool {
+    matches!(
+        canonicalize_table_property_key(key),
+        Some(
+            "delta.rowTracking.materializedRowIdColumnName"
+                | "delta.rowTracking.materializedRowCommitVersionColumnName"
+        )
+    )
+}
+
 pub(crate) fn canonicalize_and_validate_alter_table_properties(
     properties: &[(&str, &str)],
     allow_arbitrary_properties: bool,
 ) -> DeltaResult<HashMap<String, String>> {
     let mut canonicalized = HashMap::new();
     for &(key, value) in properties {
+        if let Some(canonical) = canonicalize_table_property_key(key)
+            && is_materialized_row_tracking_property(canonical)
+        {
+            return Err(DeltaTableError::generic(format!(
+                "Cannot modify table property '{canonical}'"
+            )));
+        }
         let lower = key.to_ascii_lowercase();
         if lower.starts_with("delta.")
             && canonicalize_table_property_key(key).is_none()
@@ -287,7 +304,7 @@ pub(crate) fn canonicalize_alter_table_property_key(key: &str) -> String {
 ///
 /// Returns `Some(canonical_key)` for recognized modeled properties and aliases, and `None`
 /// for unrecognized keys that should be preserved as-is.
-fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
+pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
     match key.to_ascii_lowercase().as_str() {
         "delta.appendonly" | "append_only" | "appendonly" => Some("delta.appendOnly"),
         "delta.minreaderversion" => Some("delta.minReaderVersion"),
@@ -822,6 +839,24 @@ mod tests {
             route_table_property_key("DELTA.ROWTRACKINGSUSPENDED"),
             Some("delta.rowTrackingSuspended".to_string())
         );
+
+        for allow_arbitrary in [false, true] {
+            for key in [
+                "delta.rowTracking.materializedRowIdColumnName",
+                "DELTA.ROWTRACKING.MATERIALIZEDROWIDCOLUMNNAME",
+                "delta.rowTracking.materializedRowCommitVersionColumnName",
+                "delta.rowtracking.materializedrowcommitversioncolumnname",
+            ] {
+                let err = canonicalize_and_validate_alter_table_properties(
+                    &[(key, "_hijacked")],
+                    allow_arbitrary,
+                );
+                assert!(
+                    matches!(&err, Err(e) if e.to_string().contains("Cannot modify table property")),
+                    "expected immutability error for {key} (allow_arbitrary={allow_arbitrary}): {err:?}"
+                );
+            }
+        }
         Ok(())
     }
 }

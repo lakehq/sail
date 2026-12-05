@@ -418,7 +418,7 @@ pub async fn build_log_replay_pipeline_with_options(
     let include_row_tracking_metadata = options.include_extended_add_metadata
         || snapshot
             .protocol()
-            .has_writer_feature(&crate::spec::TableFeature::RowTracking);
+            .supports_writer_feature(&crate::spec::TableFeature::RowTracking);
     let version = snapshot.version();
     let log_segment_files = resolve_log_segment_files(
         ctx,

@@ -112,6 +112,42 @@ pub struct DeltaWriteContext {
 }
 
 impl DeltaWriteContext {
+    pub fn effective_protocol_and_metadata(&self) -> (Option<&Protocol>, Option<&Metadata>) {
+        let protocol = self
+            .schema_actions
+            .iter()
+            .rev()
+            .chain(self.initial_actions.iter().rev())
+            .find_map(|action| match action {
+                Action::Protocol(protocol) => Some(protocol),
+                _ => None,
+            })
+            .or_else(|| {
+                self.commit_context
+                    .base_snapshot
+                    .as_ref()
+                    .map(|snapshot| &snapshot.protocol)
+            });
+
+        let metadata = self
+            .schema_actions
+            .iter()
+            .rev()
+            .chain(self.initial_actions.iter().rev())
+            .find_map(|action| match action {
+                Action::Metadata(metadata) => Some(metadata),
+                _ => None,
+            })
+            .or_else(|| {
+                self.commit_context
+                    .base_snapshot
+                    .as_ref()
+                    .map(|snapshot| &snapshot.metadata)
+            });
+
+        (protocol, metadata)
+    }
+
     pub fn final_schema_ref(&self) -> Result<SchemaRef> {
         Ok(Arc::new(
             Schema::try_from(&self.final_schema)
