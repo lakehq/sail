@@ -99,12 +99,6 @@ When Sail runs in the `local-cluster` or `kubernetes-cluster` mode, the driver r
 - A worker sends the token to the driver to get the storage credentials for a location when it first reads or writes the location, and again before the credentials expire.
 - With the token, a worker can get the storage credentials for reading or writing every table that the session has used, as far as the catalog issues them to the user of the session.
 
-::: warning
-The token and the storage credentials are sent between the driver and the workers without encryption. Sail serves the driver port and the worker ports without TLS, and the `cluster.enable_tls` option does not change this.
-
-You must run the driver and the workers in a network that protects their ports and the traffic between them, for example with a service mesh that uses mutual TLS, or with Kubernetes network policies that only let the driver pod and the worker pods of Sail connect to each other.
-:::
-
 ## Example
 
 ```bash
