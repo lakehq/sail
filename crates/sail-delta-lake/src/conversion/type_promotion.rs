@@ -385,45 +385,26 @@ mod tests {
     }
 
     #[test]
-    fn test_all_arrow_decimal_variants_promotion_and_cast_safety() -> Result<()> {
-        // can_promote_types across Decimal32, Decimal64, Decimal128, Decimal256
+    fn test_narrow_arrow_decimal_table_source_promotion_and_cast_safety() -> Result<()> {
+        // Delta always decodes persisted table decimals to Decimal128, so cases with
+        // Decimal32/Decimal64 as the existing table/target type are verified here directly.
         assert!(DeltaTypeConverter::can_promote_types(
             &DataType::Decimal32(9, 2),
             &DataType::Decimal64(15, 2)
         ));
         assert!(DeltaTypeConverter::can_promote_types(
-            &DataType::Decimal32(9, 2),
-            &DataType::Decimal128(10, 2)
-        ));
-        assert!(DeltaTypeConverter::can_promote_types(
             &DataType::Decimal64(15, 2),
             &DataType::Decimal256(20, 4)
         ));
-        assert!(DeltaTypeConverter::can_promote_types(
-            &DataType::Decimal128(10, 2),
-            &DataType::Decimal256(12, 2)
-        ));
         assert!(!DeltaTypeConverter::can_promote_types(
             &DataType::Decimal128(10, 2),
             &DataType::Decimal32(9, 2)
-        ));
-        assert!(!DeltaTypeConverter::can_promote_types(
-            &DataType::Decimal256(20, 2),
-            &DataType::Decimal128(10, 2)
         ));
         assert!(!DeltaTypeConverter::can_promote_types(
             &DataType::Decimal64(15, 2),
             &DataType::Decimal32(9, 2)
         ));
 
-        // promote_field_types must not narrow Decimal128(10, 2) to Decimal32(9, 2).
-        let promoted = DeltaTypeConverter::promote_field_types(
-            &Field::new("amount", DataType::Decimal128(10, 2), false),
-            &Field::new("amount", DataType::Decimal32(9, 2), true),
-        )?;
-        assert_eq!(promoted.data_type(), &DataType::Decimal128(10, 2));
-
-        // promote_field_types widens Decimal32 -> Decimal64 and Decimal64 -> Decimal256.
         let widened_64 = DeltaTypeConverter::promote_field_types(
             &Field::new("amount", DataType::Decimal32(9, 2), false),
             &Field::new("amount", DataType::Decimal64(15, 2), true),
@@ -436,19 +417,14 @@ mod tests {
         )?;
         assert_eq!(widened_256.data_type(), &DataType::Decimal256(20, 4));
 
-        // Incompatible precision/scale across Decimal32 and Decimal64 must error.
         let mismatch = DeltaTypeConverter::promote_field_types(
             &Field::new("amount", DataType::Decimal32(9, 2), false),
             &Field::new("amount", DataType::Decimal64(10, 5), true),
         );
         assert!(mismatch.is_err(), "expected mismatch error: {mismatch:?}");
 
-        // validate_cast_safety rejects narrowing across all Arrow Decimal variants.
         for (from, to) in [
-            (DataType::Decimal64(15, 2), DataType::Decimal128(10, 2)),
-            (DataType::Decimal256(20, 2), DataType::Decimal128(10, 2)),
             (DataType::Decimal128(10, 2), DataType::Decimal32(9, 2)),
-            (DataType::Decimal64(10, 4), DataType::Decimal128(12, 2)),
             (DataType::Decimal32(9, 3), DataType::Decimal64(12, 2)),
         ] {
             let err = DeltaTypeConverter::validate_cast_safety(&from, &to, "amount");
@@ -457,10 +433,7 @@ mod tests {
                 "expected precision loss error for {from} -> {to}: {err:?}"
             );
         }
-
-        // validate_cast_safety permits widening casts across Decimal variants.
         for (from, to) in [
-            (DataType::Decimal32(9, 2), DataType::Decimal128(10, 2)),
             (DataType::Decimal32(9, 2), DataType::Decimal64(15, 4)),
             (DataType::Decimal64(15, 2), DataType::Decimal256(20, 4)),
         ] {
