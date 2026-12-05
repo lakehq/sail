@@ -84,9 +84,10 @@ mod tests {
     use datafusion::physical_plan::union::UnionExec;
     use datafusion_physical_expr::{Partitioning, PhysicalExpr};
     use sail_physical_plan::barrier::BarrierExec;
+    use sail_physical_plan::partition_layout::has_query_partitions;
     use sail_physical_plan::repartition::ExplicitRepartitionExec;
     use sail_physical_plan::shared_cte::{SharedCte, SharedCteExec};
-    use sail_physical_plan::writer_input::{WriterInputExec, has_query_partitions};
+    use sail_physical_plan::writer_input::WriterInputExec;
 
     use super::*;
     use crate::{PhysicalOptimizerOptions, get_physical_optimizers};
@@ -771,8 +772,7 @@ mod tests {
         {
             let cte = Arc::new(
                 SharedCte::new(0, "c".to_string(), cte_body.output_partitioning().clone())
-                    .with_plan(Arc::clone(&cte_body))
-                    .with_query_partitions(true),
+                    .with_plan(Arc::clone(&cte_body)),
             );
             let scan: Arc<dyn ExecutionPlan> = Arc::new(SharedCteScanExec::new(
                 cte,
@@ -785,21 +785,17 @@ mod tests {
             assert_eq!(sink_input_partitions(&plan), expected_parts);
         }
 
-        // No-op COALESCE(4) on 4-partition CTE body records `SharedCteQueryPartitions == true`
-        // before `RewriteExplicitRepartition` erases the `ExplicitRepartitionExec` node.
-        let noop_coal_cte_body: Arc<dyn ExecutionPlan> = Arc::new(ExplicitRepartitionExec::new(
+        // No-op COALESCE(4) on 4-partition CTE body keeps `has_query_partitions == true`
+        // via `SharedCte::with_query_partitions(true)` (set by `SharedCtePlanner::add`).
+        let mut opt_cte_body: Arc<dyn ExecutionPlan> = Arc::new(ExplicitRepartitionExec::new(
             source(4)?,
             Partitioning::UnknownPartitioning(4),
         ));
-        let cte_probe = crate::SharedCteQueryPartitions::new();
         let mut cte_cfg = ConfigOptions::default();
         cte_cfg.execution.target_partitions = TARGET_PARTITIONS;
-        cte_cfg.extensions.insert(cte_probe.clone());
-        let mut opt_cte_body = noop_coal_cte_body;
         for rule in get_physical_optimizers(PhysicalOptimizerOptions::default()) {
             opt_cte_body = rule.optimize(opt_cte_body, &cte_cfg)?;
         }
-        assert_eq!(cte_probe.get(), Some(true));
         let noop_cte = Arc::new(
             SharedCte::new(
                 3,
@@ -807,7 +803,7 @@ mod tests {
                 opt_cte_body.output_partitioning().clone(),
             )
             .with_plan(opt_cte_body)
-            .with_query_partitions(cte_probe.get().unwrap_or(false)),
+            .with_query_partitions(true),
         );
         let noop_scan: Arc<dyn ExecutionPlan> = Arc::new(SharedCteScanExec::new(
             noop_cte,
@@ -815,6 +811,7 @@ mod tests {
             &Statistics::new_unknown(&schema()),
             None,
         ));
+        assert!(has_query_partitions(&noop_scan));
         let noop_plan = optimize_sink(noop_scan, vec![], true)?;
         assert_eq!(sink_input_partitions(&noop_plan), 4);
 
@@ -830,7 +827,7 @@ mod tests {
             .with_plan(sorted_cte_body),
         );
         let sorted_scan: Arc<dyn ExecutionPlan> = Arc::new(SharedCteScanExec::new(
-            sorted_cte,
+            Arc::clone(&sorted_cte),
             schema(),
             &Statistics::new_unknown(&schema()),
             None,
@@ -857,14 +854,45 @@ mod tests {
             scalar_partial,
             schema(),
         )?);
-        let cross: Arc<dyn ExecutionPlan> =
-            Arc::new(CrossJoinExec::new(scalar_final, Arc::clone(&sorted_scan)));
+        // SharedCteScanExec with visible SORT BY + CrossJoinExec(1-row Final scalar aggregate):
+        // because `SharedCteScanExec` propagates `EquivalenceProperties`, local mode merges the 4
+        // sorted partitions into 1 globally sorted writer via `SortPreservingMergeExec` with zero
+        // re-sort and zero `CoalescePartitionsExec`.
+        let cross: Arc<dyn ExecutionPlan> = Arc::new(CrossJoinExec::new(
+            Arc::clone(&scalar_final),
+            Arc::clone(&sorted_scan),
+        ));
         let cross_plain = optimize_sink(cross, vec![], true)?;
         let cross_text = displayable(cross_plain.as_ref()).indent(true).to_string();
-        assert_eq!(sink_input_partitions(&cross_plain), 4, "{cross_text}");
+        assert_eq!(sink_input_partitions(&cross_plain), 1, "{cross_text}");
+        assert!(
+            cross_text.contains("SortPreservingMergeExec"),
+            "{cross_text}"
+        );
         assert!(
             !cross_text.contains("CoalescePartitionsExec"),
             "{cross_text}"
+        );
+        assert!(!cross_text.contains("SortExec"), "{cross_text}");
+
+        // When the CTE sort column `o` is hidden (`projection = [0]`), local mode keeps the 4
+        // sorted partitions without coalescing them.
+        let hidden_cte_schema =
+            Arc::new(Schema::new(vec![Field::new("p", DataType::Int64, false)]));
+        let hidden_scan: Arc<dyn ExecutionPlan> = Arc::new(SharedCteScanExec::new(
+            Arc::clone(&sorted_cte),
+            hidden_cte_schema,
+            &Statistics::new_unknown(&schema()),
+            Some(vec![0]),
+        ));
+        let hidden_cross: Arc<dyn ExecutionPlan> =
+            Arc::new(CrossJoinExec::new(scalar_final, hidden_scan));
+        let hidden_plain = optimize_sink(hidden_cross, vec![], true)?;
+        let hidden_text = displayable(hidden_plain.as_ref()).indent(true).to_string();
+        assert_eq!(sink_input_partitions(&hidden_plain), 4, "{hidden_text}");
+        assert!(
+            !hidden_text.contains("CoalescePartitionsExec"),
+            "{hidden_text}"
         );
 
         // SharedCteScanExec with REPARTITION(3) + SORT BY + partitionBy("p") keeps 3 partitions,

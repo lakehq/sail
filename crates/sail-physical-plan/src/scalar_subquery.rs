@@ -3,9 +3,16 @@
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::Result;
+
+/// Returns whether `expr` contains a [`ScalarSubqueryExpr`].
+pub fn expr_uses_scalar_subquery(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.exists(|part| Ok(part.is::<ScalarSubqueryExpr>()))
+        .unwrap_or(true)
+}
 
 /// Returns whether an expression of the operator reads the result of a scalar subquery.
 /// The expressions of an operator include those that are pushed into a data source, so
