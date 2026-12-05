@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema, SchemaRef};
+use datafusion::arrow::datatypes::{
+    DataType as ArrowDataType, Field, Schema as ArrowSchema, SchemaRef,
+};
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{
@@ -17,6 +19,7 @@ use datafusion::logical_expr::{Expr, Operator, lit};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
 
+use crate::datasource::pruning::is_binary_arrow_type;
 use crate::datasource::{predicate_uses_struct_value, simplify_expr};
 use crate::physical_plan::DeltaMetadataStatsExec;
 use crate::schema::{logical_to_physical_arrow_paths, make_physical_arrow_schema};
@@ -64,9 +67,15 @@ pub(crate) fn build_metadata_filter(
     );
     let (input, predicate) = if needs_stats {
         let stats_schema = build_metadata_stats_schema(snapshot, &predicate)?;
+        let rewritten = rewrite_predicate_for_metadata(
+            predicate,
+            &partition_columns,
+            &stats_paths,
+            stats_schema.as_ref(),
+        );
         (
             Arc::new(DeltaMetadataStatsExec::new(input, stats_schema)) as Arc<dyn ExecutionPlan>,
-            rewrite_predicate_for_metadata(predicate, &partition_columns, &stats_paths),
+            rewritten,
         )
     } else {
         (input, predicate)
@@ -162,11 +171,13 @@ fn rewrite_predicate_for_metadata(
     expr: Expr,
     partition_columns: &[String],
     stats_paths: &HashMap<Vec<String>, Vec<String>>,
+    stats_schema: &ArrowSchema,
 ) -> Expr {
     let partition_columns = partition_columns.iter().cloned().collect::<HashSet<_>>();
     MetadataPredicateRewriter {
         partition_columns,
         stats_paths,
+        stats_schema,
     }
     .rewrite(expr)
 }
@@ -174,6 +185,7 @@ fn rewrite_predicate_for_metadata(
 struct MetadataPredicateRewriter<'a> {
     partition_columns: HashSet<String>,
     stats_paths: &'a HashMap<Vec<String>, Vec<String>>,
+    stats_schema: &'a ArrowSchema,
 }
 
 #[derive(Clone)]
@@ -285,8 +297,8 @@ impl MetadataPredicateRewriter<'_> {
             return None;
         }
 
-        let min_expr = template.apply(self.stats_bound_expr(&template.logical_path, true));
-        let max_expr = template.apply(self.stats_bound_expr(&template.logical_path, false));
+        let min_expr = template.apply(self.stats_bound_expr(&template.logical_path, true)?);
+        let max_expr = template.apply(self.stats_bound_expr(&template.logical_path, false)?);
         let missing = any_null([min_expr.clone(), max_expr.clone()]);
         let actual = if negated {
             disjunction(vec![
@@ -344,9 +356,9 @@ impl MetadataPredicateRewriter<'_> {
             return None;
         }
 
-        let null_count = template.apply(self.stats_null_count_expr(&template.logical_path));
+        let null_count = template.apply(self.stats_null_count_expr(&template.logical_path)?);
         if is_not_null {
-            let num_records = self.stats_num_records_expr();
+            let num_records = self.stats_num_records_expr()?;
             Some(
                 disjunction(vec![
                     null_count.clone().is_null(),
@@ -381,8 +393,14 @@ impl MetadataPredicateRewriter<'_> {
             return literal_true();
         }
 
-        let min_expr = template.apply(self.stats_bound_expr(&template.logical_path, true));
-        let max_expr = template.apply(self.stats_bound_expr(&template.logical_path, false));
+        let Some(min_expr) = self.stats_bound_expr(&template.logical_path, true) else {
+            return literal_true();
+        };
+        let Some(max_expr) = self.stats_bound_expr(&template.logical_path, false) else {
+            return literal_true();
+        };
+        let min_expr = template.apply(min_expr);
+        let max_expr = template.apply(max_expr);
         match op {
             Operator::Eq => or(
                 any_null([min_expr.clone(), max_expr.clone()]),
@@ -423,37 +441,74 @@ impl MetadataPredicateRewriter<'_> {
         template.logical_path.len() == 1 && self.partition_columns.contains(template.root_name())
     }
 
-    fn stats_num_records_expr(&self) -> Expr {
-        get_field(
+    fn resolve_stats_field<'s>(
+        schema: &'s ArrowSchema,
+        root: &str,
+        physical_path: &[String],
+    ) -> Option<&'s Field> {
+        let mut field = schema.field_with_name(root).ok()?;
+        for segment in physical_path {
+            let ArrowDataType::Struct(children) = field.data_type() else {
+                return None;
+            };
+            field = children
+                .iter()
+                .find(|child| child.name() == segment)?
+                .as_ref();
+        }
+        Some(field)
+    }
+
+    fn physical_path<'s>(&'s self, logical_path: &'s [String]) -> &'s [String] {
+        self.stats_paths
+            .get(logical_path)
+            .map(Vec::as_slice)
+            .unwrap_or(logical_path)
+    }
+
+    fn stats_num_records_expr(&self) -> Option<Expr> {
+        let field = self
+            .stats_schema
+            .field_with_name(STATS_FIELD_NUM_RECORDS)
+            .ok()?;
+        if !matches!(field.data_type(), ArrowDataType::Int64) {
+            return None;
+        }
+        Some(get_field(
             column_expr(FIELD_NAME_STATS_PARSED),
             STATS_FIELD_NUM_RECORDS,
-        )
+        ))
     }
 
-    fn stats_null_count_expr(&self, logical_path: &[String]) -> Expr {
-        self.stats_nested_expr(STATS_FIELD_NULL_COUNT, logical_path)
+    fn stats_null_count_expr(&self, logical_path: &[String]) -> Option<Expr> {
+        let path = self.physical_path(logical_path);
+        let field = Self::resolve_stats_field(self.stats_schema, STATS_FIELD_NULL_COUNT, path)?;
+        if !matches!(field.data_type(), ArrowDataType::Int64) {
+            return None;
+        }
+        Some(self.stats_nested_expr(STATS_FIELD_NULL_COUNT, path))
     }
 
-    fn stats_bound_expr(&self, logical_path: &[String], is_min: bool) -> Expr {
-        self.stats_nested_expr(
-            if is_min {
-                STATS_FIELD_MIN_VALUES
-            } else {
-                STATS_FIELD_MAX_VALUES
-            },
-            logical_path,
-        )
+    fn stats_bound_expr(&self, logical_path: &[String], is_min: bool) -> Option<Expr> {
+        let root = if is_min {
+            STATS_FIELD_MIN_VALUES
+        } else {
+            STATS_FIELD_MAX_VALUES
+        };
+        let path = self.physical_path(logical_path);
+        let field = Self::resolve_stats_field(self.stats_schema, root, path)?;
+        if matches!(field.data_type(), ArrowDataType::Struct(_))
+            || is_binary_arrow_type(field.data_type())
+        {
+            return None;
+        }
+        Some(self.stats_nested_expr(root, path))
     }
 
-    fn stats_nested_expr(&self, root: &str, logical_path: &[String]) -> Expr {
+    fn stats_nested_expr(&self, root: &str, path: &[String]) -> Expr {
         let mut expr = get_field(column_expr(FIELD_NAME_STATS_PARSED), root);
-        let path = self
-            .stats_paths
-            .get(logical_path)
-            .cloned()
-            .unwrap_or_else(|| logical_path.to_vec());
         for segment in path {
-            expr = get_field(expr, &segment);
+            expr = get_field(expr, segment);
         }
         expr
     }
@@ -566,7 +621,6 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::array::{Array, Int32Array, Int64Array, StringArray, StructArray};
-    use datafusion::arrow::datatypes::Field;
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::ToDFSchema;
     use datafusion::logical_expr::Expr;
@@ -646,8 +700,12 @@ mod tests {
             Operator::Eq,
             Expr::Literal(ScalarValue::Utf8(Some("b".to_string())), None),
         );
-        let rewritten =
-            rewrite_predicate_for_metadata(expr.clone(), &["p".to_string()], &HashMap::new());
+        let rewritten = rewrite_predicate_for_metadata(
+            expr.clone(),
+            &["p".to_string()],
+            &HashMap::new(),
+            &ArrowSchema::empty(),
+        );
         assert_eq!(rewritten, expr);
     }
 
@@ -714,6 +772,7 @@ mod tests {
                 binary(exact.clone(), op, unsupported.clone()),
                 &["p".to_string(), "q".to_string()],
                 &HashMap::new(),
+                &ArrowSchema::empty(),
             );
             assert_eq!(actual, binary(exact.clone(), op, literal_true()));
         }
@@ -727,7 +786,16 @@ mod tests {
             Operator::Gt,
             literal_i64(3),
         );
-        let rewritten = rewrite_predicate_for_metadata(expr, &["p".to_string()], &HashMap::new());
+        let stats_schema = match schema.field_with_name(FIELD_NAME_STATS_PARSED)?.data_type() {
+            ArrowDataType::Struct(fields) => ArrowSchema::new(fields.clone()),
+            _ => ArrowSchema::empty(),
+        };
+        let rewritten = rewrite_predicate_for_metadata(
+            expr,
+            &["p".to_string()],
+            &HashMap::new(),
+            &stats_schema,
+        );
         let ctx = SessionContext::new();
         let physical = simplify_expr(&ctx.state(), &schema.to_dfschema()?, rewritten)?;
         let values = physical.evaluate(&batch)?.into_array(batch.num_rows())?;

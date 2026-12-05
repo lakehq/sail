@@ -656,7 +656,7 @@ async fn removed_file(table: &mut DeltaTable, version: i64, remove: Remove) -> R
     if version == 0 {
         return plan_err!("Invalid remove action in Delta version 0");
     }
-    let mut config = table.snapshot()?.load_config().clone();
+    let mut config = table.config.clone();
     config.require_files = true;
     let mut previous = DeltaTable::new(table.log_store(), config);
     previous.load_version(version - 1).await?;

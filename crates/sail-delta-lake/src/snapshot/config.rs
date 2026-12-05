@@ -68,6 +68,29 @@ impl CatalogManagedCommitSet {
             })
             .map(|commit| catalog_managed_commit_path(&commit.file_name))
     }
+
+    /// Returns a copy of this commit set restricted to versions at or before `max_version`.
+    pub(crate) fn clamped_to_version(&self, max_version: i64) -> Self {
+        let latest_table_version = if self.latest_table_version >= 0 {
+            self.latest_table_version.min(max_version)
+        } else {
+            self.latest_table_version
+        };
+        let commit_upper_bound = if latest_table_version >= 0 {
+            latest_table_version
+        } else {
+            max_version
+        };
+        Self {
+            latest_table_version,
+            commits: self
+                .commits
+                .iter()
+                .filter(|commit| commit.version <= commit_upper_bound)
+                .cloned()
+                .collect(),
+        }
+    }
 }
 
 /// Returns the path of a commit file returned by the catalog. The catalog may return a commit
@@ -124,6 +147,17 @@ pub struct DeltaSnapshotConfig {
     pub log_batch_size: usize,
     /// Catalog-ratified commits for a catalog-managed Delta snapshot.
     pub catalog_managed_commits: Option<CatalogManagedCommitSet>,
+}
+
+impl DeltaSnapshotConfig {
+    /// Returns a copy of this config with any catalog-managed commits clamped to `max_version`.
+    pub(crate) fn clamped_to_version(mut self, max_version: i64) -> Self {
+        self.catalog_managed_commits = self
+            .catalog_managed_commits
+            .as_ref()
+            .map(|commits| commits.clamped_to_version(max_version));
+        self
+    }
 }
 
 impl Default for DeltaSnapshotConfig {

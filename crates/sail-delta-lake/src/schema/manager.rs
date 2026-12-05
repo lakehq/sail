@@ -244,9 +244,9 @@ pub fn protocol_for_metadata(metadata: &Metadata) -> DeltaResult<Protocol> {
     protocol_for_metadata_with_base(metadata, None)
 }
 
-/// Build Protocol for a metadata action, validating and merging any explicit
-/// `delta.minReaderVersion` / `delta.minWriterVersion` properties against `existing_protocol`
-/// (or the derived protocol when creating a new table).
+/// Build Protocol for a metadata action, preserving compatible preview table features and
+/// validating and merging any explicit `delta.minReaderVersion` / `delta.minWriterVersion`
+/// properties against `existing_protocol` (or the derived protocol when creating a new table).
 pub fn protocol_for_metadata_with_base(
     metadata: &Metadata,
     existing_protocol: Option<&Protocol>,
@@ -259,14 +259,17 @@ pub fn protocol_for_metadata_with_base(
         .is_some_and(|mode| !matches!(mode, ColumnMappingMode::None));
 
     let derived = derive_protocol_for_features(
-        enable_column_mapping,
-        contains_timestampntz(schema.fields()),
-        table_properties.enable_in_commit_timestamps(),
-        schema_has_generated_columns(&schema),
-        schema_has_column_defaults(&schema),
-        schema_has_identity_columns(&schema),
-        contains_variant(schema.fields()),
+        ProtocolFeatureFlags {
+            enable_column_mapping,
+            enable_timestamp_ntz: contains_timestampntz(schema.fields()),
+            enable_in_commit_timestamps: table_properties.enable_in_commit_timestamps(),
+            enable_generated_columns: schema_has_generated_columns(&schema),
+            enable_column_defaults: schema_has_column_defaults(&schema),
+            enable_identity_columns: schema_has_identity_columns(&schema),
+            enable_variant: contains_variant(schema.fields()),
+        },
         configuration,
+        existing_protocol,
     )?;
     apply_protocol_version_properties(derived, existing_protocol, configuration)
 }
@@ -289,8 +292,14 @@ fn enable_variant_type_features_for_schema(
     reader_features: &mut IndexSet<TableFeature>,
     writer_features: &mut IndexSet<TableFeature>,
     explicit_features: &[TableFeature],
+    existing_protocol: Option<&Protocol>,
 ) {
-    let feature = if explicit_features.contains(&TableFeature::VariantTypePreview)
+    let existing_uses_preview = existing_protocol.is_some_and(|protocol| {
+        protocol.supports_reader_writer_feature(&TableFeature::VariantTypePreview)
+            && !protocol.supports_reader_writer_feature(&TableFeature::VariantType)
+    });
+    let feature = if (explicit_features.contains(&TableFeature::VariantTypePreview)
+        || existing_uses_preview)
         && !explicit_features.contains(&TableFeature::VariantType)
     {
         TableFeature::VariantTypePreview
@@ -423,6 +432,16 @@ fn apply_protocol_version_properties(
     Ok(derived.merge_upgrade_requirements(&version_requirements))
 }
 
+struct ProtocolFeatureFlags {
+    enable_column_mapping: bool,
+    enable_timestamp_ntz: bool,
+    enable_in_commit_timestamps: bool,
+    enable_generated_columns: bool,
+    enable_column_defaults: bool,
+    enable_identity_columns: bool,
+    enable_variant: bool,
+}
+
 /// Build Protocol for a create/write path based on required table features.
 ///
 /// In addition to the explicitly toggled features, this function scans the table
@@ -440,27 +459,25 @@ pub fn protocol_for_create(
     configuration: &HashMap<String, String>,
 ) -> DeltaResult<Protocol> {
     let derived = derive_protocol_for_features(
-        enable_column_mapping,
-        enable_timestamp_ntz,
-        enable_in_commit_timestamps,
-        enable_generated_columns,
-        enable_column_defaults,
-        enable_identity_columns,
-        enable_variant,
+        ProtocolFeatureFlags {
+            enable_column_mapping,
+            enable_timestamp_ntz,
+            enable_in_commit_timestamps,
+            enable_generated_columns,
+            enable_column_defaults,
+            enable_identity_columns,
+            enable_variant,
+        },
         configuration,
+        None,
     )?;
     apply_protocol_version_properties(derived, None, configuration)
 }
 
 fn derive_protocol_for_features(
-    enable_column_mapping: bool,
-    enable_timestamp_ntz: bool,
-    enable_in_commit_timestamps: bool,
-    enable_generated_columns: bool,
-    enable_column_defaults: bool,
-    enable_identity_columns: bool,
-    enable_variant: bool,
+    flags: ProtocolFeatureFlags,
     configuration: &HashMap<String, String>,
+    existing_protocol: Option<&Protocol>,
 ) -> DeltaResult<Protocol> {
     let mut reader_features = IndexSet::new();
     let mut writer_features = IndexSet::new();
@@ -471,31 +488,32 @@ fn derive_protocol_for_features(
     let table_properties = TableProperties::from(configuration.iter());
     let explicit_features = explicit_table_features(configuration)?;
 
-    if enable_column_mapping {
+    if flags.enable_column_mapping {
         reader_features.insert(TableFeature::ColumnMapping);
         writer_features.insert(TableFeature::ColumnMapping);
     }
-    if enable_timestamp_ntz {
+    if flags.enable_timestamp_ntz {
         reader_features.insert(TableFeature::TimestampWithoutTimezone);
         writer_features.insert(TableFeature::TimestampWithoutTimezone);
     }
-    if enable_in_commit_timestamps {
+    if flags.enable_in_commit_timestamps {
         writer_features.insert(TableFeature::InCommitTimestamp);
     }
-    if enable_generated_columns {
+    if flags.enable_generated_columns {
         writer_features.insert(TableFeature::GeneratedColumns);
     }
-    if enable_column_defaults {
+    if flags.enable_column_defaults {
         writer_features.insert(TableFeature::AllowColumnDefaults);
     }
-    if enable_identity_columns {
+    if flags.enable_identity_columns {
         writer_features.insert(TableFeature::IdentityColumns);
     }
-    if enable_variant {
+    if flags.enable_variant {
         enable_variant_type_features_for_schema(
             &mut reader_features,
             &mut writer_features,
             &explicit_features,
+            existing_protocol,
         );
     }
 

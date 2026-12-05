@@ -29,6 +29,7 @@ use datafusion::physical_expr_adapter::{PhysicalExprAdapter, PhysicalExprAdapter
 use datafusion::physical_plan::ColumnarValue;
 use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use parquet_variant_compute::{VariantArray, unshred_variant};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 
 use crate::array::record_batch::cast_array_recursively;
 use crate::parquet_schema::{
@@ -1223,6 +1224,14 @@ fn struct_field_id(field: &Field) -> Option<&str> {
         .find_map(|key| field.metadata().get(key).map(String::as_str))
 }
 
+fn case_insensitive_field_name_eq(left: &str, right: &str) -> bool {
+    if left.is_ascii() && right.is_ascii() {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        spark_case_insensitive_name_eq(left, right) || left.to_lowercase() == right.to_lowercase()
+    }
+}
+
 pub fn find_matching_struct_field<'a>(
     source_fields: &'a [Arc<Field>],
     target_field: &Field,
@@ -1234,11 +1243,11 @@ pub fn find_matching_struct_field<'a>(
             .enumerate()
             .find(|(_, source)| source.name() == target_field.name()),
         StructFieldMatching::CaseInsensitiveName => {
-            let name = target_field.name().to_lowercase();
+            let name = target_field.name().as_str();
             let mut fields = source_fields
                 .iter()
                 .enumerate()
-                .filter(|(_, source)| source.name().to_lowercase() == name);
+                .filter(|(_, source)| case_insensitive_field_name_eq(source.name(), name));
             let field = fields.next();
             if fields.next().is_some() {
                 return exec_err!("Multiple physical fields match '{}'", target_field.name());
@@ -1305,7 +1314,10 @@ enum FieldIndexSlot {
 
 enum StructFieldIndexKind<'a> {
     Name(HashMap<&'a str, usize>),
-    CaseInsensitiveName(HashMap<String, FieldIndexSlot>),
+    CaseInsensitiveName {
+        by_ascii_lower: HashMap<String, FieldIndexSlot>,
+        non_ascii: Vec<usize>,
+    },
     PhysicalName(HashMap<&'a str, usize>),
     FieldId {
         by_id: HashMap<&'a str, FieldIndexSlot>,
@@ -1331,14 +1343,22 @@ impl<'a> StructFieldIndex<'a> {
                 StructFieldIndexKind::Name(by_name)
             }
             StructFieldMatching::CaseInsensitiveName => {
-                let mut by_lower = HashMap::with_capacity(source_fields.len());
+                let mut by_ascii_lower = HashMap::with_capacity(source_fields.len());
+                let mut non_ascii = Vec::new();
                 for (idx, field) in source_fields.iter().enumerate() {
-                    by_lower
-                        .entry(field.name().to_lowercase())
-                        .and_modify(|slot| *slot = FieldIndexSlot::Ambiguous)
-                        .or_insert(FieldIndexSlot::Single(idx));
+                    if field.name().is_ascii() {
+                        by_ascii_lower
+                            .entry(field.name().to_ascii_lowercase())
+                            .and_modify(|slot| *slot = FieldIndexSlot::Ambiguous)
+                            .or_insert(FieldIndexSlot::Single(idx));
+                    } else {
+                        non_ascii.push(idx);
+                    }
                 }
-                StructFieldIndexKind::CaseInsensitiveName(by_lower)
+                StructFieldIndexKind::CaseInsensitiveName {
+                    by_ascii_lower,
+                    non_ascii,
+                }
             }
             StructFieldMatching::PhysicalName => {
                 let mut by_name = HashMap::with_capacity(source_fields.len());
@@ -1383,16 +1403,42 @@ impl<'a> StructFieldIndex<'a> {
             StructFieldIndexKind::Name(by_name) => Ok(by_name
                 .get(target_field.name().as_str())
                 .and_then(|&idx| self.source_fields.get(idx).map(|f| (idx, f)))),
-            StructFieldIndexKind::CaseInsensitiveName(by_lower) => {
-                match by_lower.get(&target_field.name().to_lowercase()) {
-                    Some(&FieldIndexSlot::Single(idx)) => {
-                        Ok(self.source_fields.get(idx).map(|f| (idx, f)))
-                    }
-                    Some(FieldIndexSlot::Ambiguous) => {
-                        exec_err!("Multiple physical fields match '{}'", target_field.name())
-                    }
-                    None => Ok(None),
+            StructFieldIndexKind::CaseInsensitiveName {
+                by_ascii_lower,
+                non_ascii,
+            } => {
+                let target_name = target_field.name().as_str();
+                if !target_name.is_ascii() {
+                    return find_matching_struct_field(
+                        self.source_fields,
+                        target_field,
+                        StructFieldMatching::CaseInsensitiveName,
+                    );
                 }
+                let mut matched = match by_ascii_lower.get(&target_name.to_ascii_lowercase()) {
+                    Some(&FieldIndexSlot::Single(idx)) => Some(idx),
+                    Some(FieldIndexSlot::Ambiguous) => {
+                        return exec_err!(
+                            "Multiple physical fields match '{}'",
+                            target_field.name()
+                        );
+                    }
+                    None => None,
+                };
+                for &idx in non_ascii {
+                    if let Some(field) = self.source_fields.get(idx)
+                        && case_insensitive_field_name_eq(field.name(), target_name)
+                    {
+                        if matched.is_some() {
+                            return exec_err!(
+                                "Multiple physical fields match '{}'",
+                                target_field.name()
+                            );
+                        }
+                        matched = Some(idx);
+                    }
+                }
+                Ok(matched.and_then(|idx| self.source_fields.get(idx).map(|f| (idx, f))))
             }
             StructFieldIndexKind::PhysicalName(by_name) => {
                 let Some(physical_name) = target_field
@@ -1555,10 +1601,13 @@ fn map_entry_index(
     source_fields: &Fields,
     target_index: usize,
     target_field: &Field,
+    matching: StructFieldMatching,
     cast_mode: SchemaEvolutionCastMode,
 ) -> Option<usize> {
-    if cast_mode == SchemaEvolutionCastMode::Parquet {
-        // Legacy Parquet maps identify the key and value by their position.
+    if cast_mode == SchemaEvolutionCastMode::Parquet
+        || matching == StructFieldMatching::CaseInsensitiveName
+    {
+        // Legacy Parquet maps and case-insensitive map casts identify key and value by position.
         (target_index < source_fields.len()).then_some(target_index)
     } else {
         source_fields.find(target_field.name()).map(|(i, _)| i)
@@ -1578,8 +1627,8 @@ fn validate_map_entries_compatibility(
     };
 
     for (index, target_field) in target_fields.iter().enumerate() {
-        match map_entry_index(source_fields, index, target_field, cast_mode)
-            .map(|i| &source_fields[i])
+        match map_entry_index(source_fields, index, target_field, matching, cast_mode)
+            .and_then(|i| source_fields.get(i))
         {
             Some(source_field)
                 if can_cast_field_with_schema_evolution(
@@ -3593,23 +3642,34 @@ fn cast_map_array_with_schema_evolution(
 
     for (index, target_child) in target_kv_fields.iter().enumerate() {
         kv_fields.push(Arc::clone(target_child));
-        let kv_array =
-            match map_entry_index(prepared_entries.fields(), index, target_child, cast_mode) {
-                Some(i) => cast_array_with_schema_evolution_inner(
-                    prepared_entries.column(i),
-                    Some(&prepared_entries.fields()[i]),
+        let kv_array = match map_entry_index(
+            prepared_entries.fields(),
+            index,
+            target_child,
+            matching,
+            cast_mode,
+        ) {
+            Some(i) => {
+                let Some(column) = prepared_entries.columns().get(i) else {
+                    return exec_err!(
+                        "Map entry index {i} out of bounds for {} source entries",
+                        prepared_entries.num_columns()
+                    );
+                };
+                cast_array_with_schema_evolution_inner(
+                    column,
+                    prepared_entries.fields().get(i).map(Arc::as_ref),
                     target_child.as_ref(),
                     None,
                     cast_options,
                     matching,
                     cast_mode,
-                )?,
-                None => new_null_array_for_schema_evolution(
-                    target_child.data_type(),
-                    num_entries,
-                    false,
-                )?,
-            };
+                )?
+            }
+            None => {
+                new_null_array_for_schema_evolution(target_child.data_type(), num_entries, false)?
+            }
+        };
         validate_child_field_logical_nullability(
             &kv_array,
             target_child.as_ref(),
@@ -8637,9 +8697,12 @@ mod tests {
             Arc::new(Field::new("FOO", DataType::Int32, true)),
             Arc::new(Field::new("über", DataType::Int32, true)),
             Arc::new(Field::new("i\u{307}d", DataType::Int32, true)),
+            Arc::new(Field::new("I", DataType::Int32, true)),
+            Arc::new(Field::new("K", DataType::Int32, true)),
+            Arc::new(Field::new("ſ", DataType::Int32, true)),
         ];
         let ci_index = StructFieldIndex::new(&ci_source, StructFieldMatching::CaseInsensitiveName);
-        for target_name in ["ÜBER", "İD", "missing"] {
+        for target_name in ["ÜBER", "İD", "ı", "İ", "k", "S", "missing"] {
             let target = Field::new(target_name, DataType::Int32, true);
             assert_eq!(
                 ci_index.find_matching_field(&target)?,
@@ -8649,6 +8712,53 @@ mod tests {
                     StructFieldMatching::CaseInsensitiveName
                 )?
             );
+        }
+        assert_eq!(
+            ci_index
+                .find_matching_field(&Field::new("ı", DataType::Int32, true))?
+                .map(|(idx, _)| idx),
+            Some(4)
+        );
+        assert_eq!(
+            ci_index
+                .find_matching_field(&Field::new("İ", DataType::Int32, true))?
+                .map(|(idx, _)| idx),
+            Some(4)
+        );
+        assert_eq!(
+            ci_index
+                .find_matching_field(&Field::new("k", DataType::Int32, true))?
+                .map(|(idx, _)| idx),
+            Some(5)
+        );
+        assert_eq!(
+            ci_index
+                .find_matching_field(&Field::new("S", DataType::Int32, true))?
+                .map(|(idx, _)| idx),
+            Some(6)
+        );
+        let unicode_ambig_source = vec![
+            Arc::new(Field::new("id", DataType::Int32, true)),
+            Arc::new(Field::new("ıd", DataType::Int32, true)),
+        ];
+        let unicode_ambig_index = StructFieldIndex::new(
+            &unicode_ambig_source,
+            StructFieldMatching::CaseInsensitiveName,
+        );
+        for target_name in ["ID", "İD"] {
+            let target = Field::new(target_name, DataType::Int32, true);
+            let idx_err = unicode_ambig_index
+                .find_matching_field(&target)
+                .expect_err("expected unicode ambiguity error")
+                .to_string();
+            let ref_err = find_matching_struct_field(
+                &unicode_ambig_source,
+                &target,
+                StructFieldMatching::CaseInsensitiveName,
+            )
+            .expect_err("expected unicode ambiguity error")
+            .to_string();
+            assert_eq!(idx_err, ref_err);
         }
         let ambig_target = Field::new("Foo", DataType::Int32, true);
         let idx_err = ci_index

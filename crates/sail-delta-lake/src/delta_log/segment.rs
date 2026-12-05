@@ -40,6 +40,12 @@ pub(crate) struct ReplayedTableHeader {
     pub commit_timestamps: Arc<BTreeMap<i64, i64>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectedLogSegmentFiles<T> {
+    pub(crate) commit_files: Vec<(i64, T)>,
+    pub(crate) compaction_files: Vec<((i64, i64), T)>,
+}
+
 #[derive(Debug)]
 pub(crate) enum ResolvedLogSegment {
     ExactChecksum {
@@ -92,6 +98,44 @@ impl<'a> LogSegmentResolver<'a> {
             .unwrap_or(false)
     }
 
+    fn max_ratified_version(&self) -> Option<i64> {
+        self.catalog_managed_commits
+            .and_then(CatalogManagedCommitSet::latest_replay_version)
+    }
+
+    fn validate_target_version(&self) -> DeltaResult<()> {
+        if let Some(max_version) = self.max_ratified_version()
+            && self.target_version > max_version
+        {
+            return Err(DeltaError::MissingVersion);
+        }
+        Ok(())
+    }
+
+    async fn resolve_segment_files(
+        &self,
+        store: Arc<dyn ObjectStore>,
+        all_commits: Vec<(i64, ObjectMeta)>,
+        all_compactions: Vec<((i64, i64), ObjectMeta)>,
+        start_version: i64,
+        end_version: i64,
+    ) -> DeltaResult<SelectedLogSegmentFiles<ObjectMeta>> {
+        let max_ratified_version = self.max_ratified_version();
+        let catalog_end_version =
+            max_ratified_version.map_or(end_version, |version| end_version.min(version));
+        let catalog_commit_files = self
+            .resolve_catalog_managed_commit_files(store, start_version, catalog_end_version)
+            .await?;
+        select_segment_commits_and_compactions(
+            all_commits,
+            catalog_commit_files,
+            all_compactions,
+            start_version,
+            end_version,
+            max_ratified_version,
+        )
+    }
+
     async fn resolve_catalog_managed_commit_files(
         &self,
         store: Arc<dyn ObjectStore>,
@@ -131,6 +175,7 @@ impl<'a> LogSegmentResolver<'a> {
     }
 
     pub(crate) async fn resolve_for_header(&self) -> DeltaResult<ResolvedLogSegment> {
+        self.validate_target_version()?;
         let version = self.target_version;
 
         let store = self.log_store.object_store(None);
@@ -162,7 +207,10 @@ impl<'a> LogSegmentResolver<'a> {
 
         let mut older_crc_base: Option<ReplayedTableHeader> = None;
         for (crc_version, meta) in &checksum_candidates {
-            if *crc_version < lower_bound || *crc_version >= version {
+            if *crc_version < lower_bound
+                || *crc_version >= version
+                || self.has_catalog_managed_commits_in_range(0, *crc_version)
+            {
                 continue;
             }
             let bytes = match store.get(&meta.location).await {
@@ -222,27 +270,18 @@ impl<'a> LogSegmentResolver<'a> {
                     Some(checkpoint) => checkpoint.version().saturating_add(1),
                     None => 0,
                 };
-                let commit_files: Vec<(i64, ObjectMeta)> = all_commits
-                    .into_iter()
-                    .filter(|(v, _)| *v >= start_version && *v <= version)
-                    .collect();
-                let catalog_commit_files = self
-                    .resolve_catalog_managed_commit_files(store.clone(), start_version, version)
+                let SelectedLogSegmentFiles {
+                    commit_files,
+                    compaction_files,
+                } = self
+                    .resolve_segment_files(
+                        store,
+                        all_commits,
+                        all_compactions,
+                        start_version,
+                        version,
+                    )
                     .await?;
-                let compaction_files =
-                    filter_compactions_for_range(&all_compactions, start_version, version);
-                let compaction_files =
-                    filter_compactions_for_catalog_commits(compaction_files, &catalog_commit_files);
-                let commit_files =
-                    merge_catalog_managed_commits(commit_files, catalog_commit_files);
-                let (commit_files, compaction_files) =
-                    resolve_compactions(commit_files, compaction_files);
-                validate_commit_contiguity_with_compactions(
-                    &commit_files,
-                    &compaction_files,
-                    start_version,
-                    version,
-                )?;
                 return Ok(ResolvedLogSegment::FullReplay {
                     checkpoint: checkpoint_candidate,
                     commit_files,
@@ -258,45 +297,22 @@ impl<'a> LogSegmentResolver<'a> {
             .map(|v| v > base.version)
             .unwrap_or(false);
 
-        let (checkpoint, commit_files, start_version) = if use_checkpoint {
+        let (checkpoint, start_version) = if use_checkpoint {
             let checkpoint_files = checkpoint_candidate.ok_or_else(|| {
                 DeltaError::generic("checkpoint_candidate was None after use_checkpoint check")
             })?;
-            let checkpoint_version = checkpoint_files.version();
-            let commits: Vec<(i64, ObjectMeta)> = all_commits
-                .into_iter()
-                .filter(|(v, _)| *v > checkpoint_version && *v <= version)
-                .collect();
-            (
-                Some(checkpoint_files),
-                commits,
-                checkpoint_version.saturating_add(1),
-            )
+            let start = checkpoint_files.version().saturating_add(1);
+            (Some(checkpoint_files), start)
         } else {
-            let start = base.version.saturating_add(1);
-            let commits: Vec<(i64, ObjectMeta)> = all_commits
-                .into_iter()
-                .filter(|(v, _)| *v >= start && *v <= version)
-                .collect();
-            (None, commits, start)
+            (None, base.version.saturating_add(1))
         };
 
-        let catalog_commit_files = self
-            .resolve_catalog_managed_commit_files(store.clone(), start_version, version)
+        let SelectedLogSegmentFiles {
+            commit_files,
+            compaction_files,
+        } = self
+            .resolve_segment_files(store, all_commits, all_compactions, start_version, version)
             .await?;
-        let compaction_files =
-            filter_compactions_for_range(&all_compactions, start_version, version);
-        let compaction_files =
-            filter_compactions_for_catalog_commits(compaction_files, &catalog_commit_files);
-        let commit_files = merge_catalog_managed_commits(commit_files, catalog_commit_files);
-        let (commit_files, compaction_files) = resolve_compactions(commit_files, compaction_files);
-
-        validate_commit_contiguity_with_compactions(
-            &commit_files,
-            &compaction_files,
-            start_version,
-            version,
-        )?;
 
         Ok(ResolvedLogSegment::Incremental {
             base,
@@ -307,6 +323,7 @@ impl<'a> LogSegmentResolver<'a> {
     }
 
     pub(crate) async fn resolve_for_full_state(&self) -> DeltaResult<ResolvedLogSegment> {
+        self.validate_target_version()?;
         let version = self.target_version;
         let store = self.log_store.object_store(None);
 
@@ -323,25 +340,12 @@ impl<'a> LogSegmentResolver<'a> {
             Some(checkpoint) => checkpoint.version().saturating_add(1),
             None => 0,
         };
-        let commit_files: Vec<(i64, ObjectMeta)> = all_commits
-            .into_iter()
-            .filter(|(v, _)| *v >= start_version && *v <= version)
-            .collect();
-        let catalog_commit_files = self
-            .resolve_catalog_managed_commit_files(store.clone(), start_version, version)
+        let SelectedLogSegmentFiles {
+            commit_files,
+            compaction_files,
+        } = self
+            .resolve_segment_files(store, all_commits, all_compactions, start_version, version)
             .await?;
-        let compaction_files =
-            filter_compactions_for_range(&all_compactions, start_version, version);
-        let compaction_files =
-            filter_compactions_for_catalog_commits(compaction_files, &catalog_commit_files);
-        let commit_files = merge_catalog_managed_commits(commit_files, catalog_commit_files);
-        let (commit_files, compaction_files) = resolve_compactions(commit_files, compaction_files);
-        validate_commit_contiguity_with_compactions(
-            &commit_files,
-            &compaction_files,
-            start_version,
-            version,
-        )?;
 
         Ok(ResolvedLogSegment::FullReplay {
             checkpoint,
@@ -546,34 +550,78 @@ fn validate_commit_contiguity<T>(
     Ok(())
 }
 
-/// Filter compaction candidates to only include those fully contained within [start, end].
-fn filter_compactions_for_range(
-    compactions: &[((i64, i64), ObjectMeta)],
+/// Selects the minimal contiguous set of commit and log compaction files covering
+/// `[start_version, end_version]`, giving catalog-ratified commits priority over published
+/// commits and excluding any compaction overlapping a catalog-ratified commit or exceeding
+/// `max_ratified_version`.
+pub(crate) fn select_segment_commits_and_compactions<T>(
+    published_commits: Vec<(i64, T)>,
+    catalog_commits: Vec<(i64, T)>,
+    compactions: Vec<((i64, i64), T)>,
     start_version: i64,
     end_version: i64,
-) -> Vec<((i64, i64), ObjectMeta)> {
+    max_ratified_version: Option<i64>,
+) -> DeltaResult<SelectedLogSegmentFiles<T>> {
+    if start_version > end_version {
+        return Ok(SelectedLogSegmentFiles {
+            commit_files: Vec::new(),
+            compaction_files: Vec::new(),
+        });
+    }
+
+    let upper_bound = max_ratified_version.map_or(end_version, |version| end_version.min(version));
+
+    let published_commits: Vec<(i64, T)> = published_commits
+        .into_iter()
+        .filter(|(version, _)| *version >= start_version && *version <= upper_bound)
+        .collect();
+    let catalog_commits: Vec<(i64, T)> = catalog_commits
+        .into_iter()
+        .filter(|(version, _)| *version >= start_version && *version <= upper_bound)
+        .collect();
+    let compaction_files = filter_compactions_for_range(compactions, start_version, upper_bound);
+    let compaction_files =
+        filter_compactions_for_catalog_commits(compaction_files, &catalog_commits);
+    let commit_files = merge_catalog_managed_commits(published_commits, catalog_commits);
+    let selected = resolve_compactions(commit_files, compaction_files);
+    validate_commit_contiguity_with_compactions(
+        &selected.commit_files,
+        &selected.compaction_files,
+        start_version,
+        end_version,
+    )?;
+
+    Ok(selected)
+}
+
+/// Filter compaction candidates to only include those fully contained within
+/// `[start_version, end_version]`.
+fn filter_compactions_for_range<T>(
+    compactions: Vec<((i64, i64), T)>,
+    start_version: i64,
+    end_version: i64,
+) -> Vec<((i64, i64), T)> {
     compactions
-        .iter()
+        .into_iter()
         .filter(|((s, e), _)| *s >= start_version && *e <= end_version)
-        .cloned()
         .collect()
 }
 
-fn merge_catalog_managed_commits(
-    commit_files: Vec<(i64, ObjectMeta)>,
-    catalog_commit_files: Vec<(i64, ObjectMeta)>,
-) -> Vec<(i64, ObjectMeta)> {
+fn merge_catalog_managed_commits<T>(
+    commit_files: Vec<(i64, T)>,
+    catalog_commit_files: Vec<(i64, T)>,
+) -> Vec<(i64, T)> {
     let mut by_version = commit_files.into_iter().collect::<BTreeMap<_, _>>();
-    for (version, meta) in catalog_commit_files {
-        by_version.insert(version, meta);
+    for (version, file) in catalog_commit_files {
+        by_version.insert(version, file);
     }
     by_version.into_iter().collect()
 }
 
-fn filter_compactions_for_catalog_commits(
-    compaction_files: Vec<((i64, i64), ObjectMeta)>,
-    catalog_commit_files: &[(i64, ObjectMeta)],
-) -> Vec<((i64, i64), ObjectMeta)> {
+fn filter_compactions_for_catalog_commits<T>(
+    compaction_files: Vec<((i64, i64), T)>,
+    catalog_commit_files: &[(i64, T)],
+) -> Vec<((i64, i64), T)> {
     if catalog_commit_files.is_empty() {
         return compaction_files;
     }
@@ -589,30 +637,35 @@ fn filter_compactions_for_catalog_commits(
 
 /// Resolve which compaction files to use, removing covered individual commits.
 /// Returns the remaining commit files and the selected compaction files.
-#[expect(clippy::type_complexity)]
-fn resolve_compactions(
-    mut commit_files: Vec<(i64, ObjectMeta)>,
-    mut compaction_files: Vec<((i64, i64), ObjectMeta)>,
-) -> (Vec<(i64, ObjectMeta)>, Vec<((i64, i64), ObjectMeta)>) {
+fn resolve_compactions<T>(
+    mut commit_files: Vec<(i64, T)>,
+    mut compaction_files: Vec<((i64, i64), T)>,
+) -> SelectedLogSegmentFiles<T> {
     if compaction_files.is_empty() {
-        return (commit_files, Vec::new());
+        return SelectedLogSegmentFiles {
+            commit_files,
+            compaction_files: Vec::new(),
+        };
     }
 
-    // Sort compactions by end_version descending for greedy backward selection.
-    compaction_files.sort_by(|((_, a_end), _), ((_, b_end), _)| b_end.cmp(a_end));
+    // Sort compactions by end_version descending (and start_version ascending as a deterministic
+    // tie-breaker to prefer wider compactions) for greedy backward selection.
+    compaction_files.sort_by(|((a_start, a_end), _), ((b_start, b_end), _)| {
+        b_end.cmp(a_end).then_with(|| a_start.cmp(b_start))
+    });
 
     // Build a set of version ranges covered by selected compactions.
-    let mut selected_compactions: Vec<((i64, i64), ObjectMeta)> = Vec::new();
+    let mut selected_compactions: Vec<((i64, i64), T)> = Vec::new();
     let mut covered_up_to: Option<i64> = None; // lowest version covered so far
 
-    for ((start, end), meta) in compaction_files {
+    for ((start, end), file) in compaction_files {
         // Skip if this compaction overlaps with an already-selected one.
         if let Some(boundary) = covered_up_to
             && end >= boundary
         {
             continue;
         }
-        selected_compactions.push(((start, end), meta));
+        selected_compactions.push(((start, end), file));
         covered_up_to = Some(start);
     }
 
@@ -627,12 +680,15 @@ fn resolve_compactions(
     // Sort selected compactions by start_version ascending for ordered replay.
     selected_compactions.sort_by_key(|((a_start, _), _)| *a_start);
 
-    (commit_files, selected_compactions)
+    SelectedLogSegmentFiles {
+        commit_files,
+        compaction_files: selected_compactions,
+    }
 }
 
-/// Validate that commit files and compaction files together cover [start_version, end_version]
+/// Validate that commit files and compaction files together cover `[start_version, end_version]`
 /// contiguously with no gaps.
-pub(crate) fn validate_commit_contiguity_with_compactions<T>(
+fn validate_commit_contiguity_with_compactions<T>(
     commit_files: &[(i64, T)],
     compaction_files: &[((i64, i64), T)],
     start_version: i64,

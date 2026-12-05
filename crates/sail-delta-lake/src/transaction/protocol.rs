@@ -421,7 +421,7 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
     writer_features.insert(TableFeature::ColumnMapping);
     writer_features.insert(TableFeature::DeletionVectors);
     writer_features.insert(TableFeature::ChangeDataFeed);
-    // FIXME: implement delta.invariants
+    // Enforced during write and row-level DML planning in `sail-plan`.
     writer_features.insert(TableFeature::Invariants);
     writer_features.insert(TableFeature::CheckConstraints);
     writer_features.insert(TableFeature::GeneratedColumns);

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion::arrow::datatypes::{DataType, Field, Fields};
 use datafusion_common::{Result, plan_err};
 use datafusion_expr::LogicalPlan;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{
@@ -232,7 +234,32 @@ impl TableKind {
                 columns,
                 partition_by,
                 ..
-            } if !partition_by.is_empty() => columns.iter().filter(|c| c.is_partition).collect(),
+            } if !partition_by.is_empty() => {
+                let mut seen = HashSet::with_capacity(partition_by.len());
+                let mut ordered = Vec::with_capacity(partition_by.len());
+                for field in partition_by {
+                    let matched = columns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.name == field.column)
+                        .or_else(|| {
+                            columns.iter().enumerate().find(|(_, c)| {
+                                spark_case_insensitive_name_eq(&c.name, &field.column)
+                            })
+                        });
+                    if let Some((idx, col)) = matched
+                        && seen.insert(idx)
+                    {
+                        ordered.push(col);
+                    }
+                }
+                for (idx, col) in columns.iter().enumerate() {
+                    if col.is_partition && seen.insert(idx) {
+                        ordered.push(col);
+                    }
+                }
+                ordered
+            }
             _ => vec![],
         }
     }

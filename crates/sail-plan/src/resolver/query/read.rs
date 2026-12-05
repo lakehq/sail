@@ -356,7 +356,7 @@ impl PlanResolver<'_> {
         }
         let table_reference = match table_reference {
             Ok(table_reference) => table_reference,
-            Err(_) if lake_relation.is_some() => state.register_relation_name(reference.clone()),
+            Err(_) if reference.len() > 3 => state.register_relation_name(reference.clone()),
             Err(error) => return Err(error),
         };
         let plan = match &status.kind {

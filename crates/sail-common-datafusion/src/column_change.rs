@@ -74,16 +74,29 @@ pub fn validate_field_names(fields: &[FieldRef], case_sensitive: bool) -> Result
         if !names.insert(name) {
             return plan_err!("Column '{}' already exists", field.name());
         }
-        validate_type(field.data_type(), case_sensitive)?;
+        if !crate::variant::is_variant_storage_field(field.as_ref()) {
+            validate_type(field.data_type(), case_sensitive)?;
+        }
     }
     Ok(())
 }
 
 fn validate_type(ty: &DataType, case_sensitive: bool) -> Result<()> {
+    if crate::variant::is_marked_variant_storage_type(ty) {
+        return Ok(());
+    }
     match ty {
         DataType::Struct(fields) => validate_field_names(fields, case_sensitive),
-        DataType::List(field) | DataType::LargeList(field) | DataType::Map(field, _) => {
-            validate_type(field.data_type(), case_sensitive)
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => {
+            if !crate::variant::is_variant_storage_field(field.as_ref()) {
+                validate_type(field.data_type(), case_sensitive)?;
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -182,8 +195,11 @@ fn alter_fields(
     let i =
         found.ok_or_else(|| plan_datafusion_err!("Column '{}' does not exist", path.join(".")))?;
     if !rest.is_empty() {
-        let ty = alter_nested(fields[i].data_type(), rest, change, case_sensitive)?;
-        fields[i] = Arc::new(fields[i].as_ref().clone().with_data_type(ty));
+        let Some(target) = fields.get_mut(i) else {
+            return plan_err!("Column '{}' does not exist", path.join("."));
+        };
+        let ty = alter_nested(target.as_ref(), rest, change, case_sensitive)?;
+        *target = Arc::new(target.as_ref().clone().with_data_type(ty));
         return Ok(());
     }
     match change {
@@ -222,21 +238,31 @@ fn alter_fields(
 }
 
 fn alter_nested(
-    ty: &DataType,
+    field: &Field,
     path: &[String],
     change: &ColumnChange<DataType>,
     case_sensitive: bool,
 ) -> Result<DataType> {
-    match ty {
+    if crate::variant::is_variant_storage_field(field) {
+        return plan_err!(
+            "Cannot alter nested field '{}' inside VARIANT column '{}'",
+            path.join("."),
+            field.name()
+        );
+    }
+    let Some(first) = path.first() else {
+        return plan_err!("Column name must not be empty");
+    };
+    match field.data_type() {
         DataType::Struct(fields) => {
             let mut fields = fields.to_vec();
             alter_fields(&mut fields, path, change, case_sensitive)?;
             Ok(DataType::Struct(fields.into()))
         }
         DataType::List(element) | DataType::LargeList(element)
-            if names_match(&path[0], "element", case_sensitive) =>
+            if names_match(first, "element", case_sensitive) =>
         {
-            let is_large = matches!(ty, DataType::LargeList(_));
+            let is_large = matches!(field.data_type(), DataType::LargeList(_));
             let element = alter_collection_field(element, path, change, case_sensitive)?;
             Ok(if is_large {
                 DataType::LargeList(element)
@@ -244,12 +270,15 @@ fn alter_nested(
                 DataType::List(element)
             })
         }
-        DataType::Map(entries, sorted) if names_match(&path[0], "value", case_sensitive) => {
+        DataType::Map(entries, sorted) if names_match(first, "value", case_sensitive) => {
             let DataType::Struct(fields) = entries.data_type() else {
                 return plan_err!("Invalid map entries");
             };
             let mut fields = fields.to_vec();
-            fields[1] = alter_collection_field(&fields[1], path, change, case_sensitive)?;
+            let Some(value_field) = fields.get_mut(1) else {
+                return plan_err!("Invalid map entries");
+            };
+            *value_field = alter_collection_field(value_field, path, change, case_sensitive)?;
             Ok(DataType::Map(
                 Arc::new(
                     entries
@@ -273,8 +302,10 @@ fn alter_collection_field(
     change: &ColumnChange<DataType>,
     case_sensitive: bool,
 ) -> Result<FieldRef> {
-    if path.len() > 1 {
-        let ty = alter_nested(field.data_type(), &path[1..], change, case_sensitive)?;
+    if let Some((_, rest)) = path.split_first()
+        && !rest.is_empty()
+    {
+        let ty = alter_nested(field.as_ref(), rest, change, case_sensitive)?;
         return Ok(Arc::new(field.as_ref().clone().with_data_type(ty)));
     }
     if !matches!(

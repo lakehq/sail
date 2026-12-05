@@ -2,6 +2,7 @@
 
 pub mod pruning;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Formatter;
 use std::hash::Hash;
@@ -28,6 +29,7 @@ use educe::Educe;
 use log::trace;
 use sail_common_datafusion::column_features::ColumnFeaturesBuilder;
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::utils::datetime::arrow_timezone_label;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::misc::raise_error::RaiseError;
@@ -318,6 +320,7 @@ pub fn expand_merge(
     );
 
     let evolves_star_columns = options.with_schema_evolution && merge_has_star_action(&options);
+    let is_delta = options.target.format.eq_ignore_ascii_case("delta");
     let mut target_proj_exprs = target_plan
         .schema()
         .fields()
@@ -349,15 +352,17 @@ pub fn expand_merge(
             } else {
                 None
             };
-            let target_type = evolved_target
-                .as_ref()
-                .map(|field| field.data_type())
-                .unwrap_or_else(|| field.data_type());
+            let base_field = evolved_target.as_ref().unwrap_or(field.as_ref());
+            let target_type = if is_delta {
+                Cow::Owned(nullable_query_field(base_field).data_type().clone())
+            } else {
+                Cow::Borrowed(base_field.data_type())
+            };
             // Use unqualified column to avoid alias-mismatch when upstream qualifiers differ.
             Ok(align_row_level_value(
                 Expr::Column(Column::from_name(field.name().clone())),
                 field.data_type(),
-                target_type,
+                target_type.as_ref(),
                 options.case_sensitive,
                 StructFieldAlignment::FillMissingWithNull,
                 &arrow_timezone_label(&options.session_timezone),
