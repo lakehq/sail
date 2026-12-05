@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,23 +26,51 @@ const NOT_ISSUED_TTL: Duration = Duration::from_secs(300);
 /// which may be resolved soon.
 const FAILED_TTL: Duration = Duration::from_secs(15);
 
+/// Escapes literal `%` characters in the raw path portion of `location` (after
+/// `scheme://authority/` and before any `?` or `#`) so `Url::parse` followed by
+/// `Path::from_url_path` preserves literal `%`-sequences while still decoding spaces
+/// and non-ASCII UTF-8 bytes back to their raw characters.
+fn escape_raw_url_path_percents(location: &str) -> Cow<'_, str> {
+    let Some((scheme, rest)) = location.split_once("://") else {
+        return Cow::Borrowed(location);
+    };
+    let Some((authority, raw_path_and_tail)) = rest.split_once('/') else {
+        return Cow::Borrowed(location);
+    };
+    let (raw_path, tail) = match raw_path_and_tail.find(['?', '#']) {
+        Some(idx) => match (raw_path_and_tail.get(..idx), raw_path_and_tail.get(idx..)) {
+            (Some(path), Some(tail)) => (path, tail),
+            _ => (raw_path_and_tail, ""),
+        },
+        None => (raw_path_and_tail, ""),
+    };
+    if !raw_path.contains('%') {
+        return Cow::Borrowed(location);
+    }
+    let escaped_path = raw_path.replace('%', "%25");
+    Cow::Owned(format!("{scheme}://{authority}/{escaped_path}{tail}"))
+}
+
 /// Normalizes a storage location into the route URL registered with
 /// [`VendedObjectStores`], whose [`object_store::path::Path::from_url_path`] prefix
 /// matches the exact `Path` emitted by the table format's storage I/O.
 ///
 /// - [`LakehouseFormat::Delta`]: `sail-delta-lake` converts URLs with
 ///   `Path::from_url_path(url.path())`, so `Url::parse(location)` matches directly.
-/// - [`LakehouseFormat::Iceberg`]: `sail-iceberg::utils::url_to_object_path` parses
-///   `url.path()` verbatim with `Path::parse` without percent-decoding. Escaping `%`
-///   to `%25` in `url.path()` cancels `VendedObjectStores`'s `Path::from_url_path`
-///   decode so the registered prefix equals `Path::parse(url.path())` literally.
+/// - [`LakehouseFormat::Iceberg`]: `sail-iceberg` parses Hadoop `Path` strings in
+///   manifests and data files verbatim with `Path::parse` without URL percent-encoding
+///   spaces or non-ASCII UTF-8 and without percent-decoding literal `%` escapes.
+///   Escaping literal `%` to `%25` in the raw path portion before `Url::parse` lets
+///   `Url::parse` encode raw spaces/UTF-8 (which `Path::from_url_path` decodes back
+///   to raw characters) while preserving literal `%`-escapes verbatim.
 fn storage_route_url(location: &str, format: &LakehouseFormat) -> Option<Url> {
-    let mut url = Url::parse(location).ok()?;
-    if *format == LakehouseFormat::Iceberg && !url.cannot_be_a_base() && url.path().contains('%') {
-        let escaped = url.path().replace('%', "%25");
-        url.set_path(&escaped);
+    match format {
+        LakehouseFormat::Iceberg => {
+            let escaped = escape_raw_url_path_percents(location);
+            Url::parse(&escaped).ok()
+        }
+        _ => Url::parse(location).ok(),
     }
-    Some(url)
 }
 
 /// Formats a fully-qualified table name (`[catalog, db..., table]`) into an owner key.
@@ -1559,11 +1588,31 @@ pub(crate) mod tests {
     #[test]
     fn storage_route_url_matches_delta_and_iceberg_path_conventions() {
         let cases = [
-            ("s3://b/my table", "my table", "my%20table"),
+            (
+                "s3://bucket/external data/f1",
+                "external data/f1",
+                "external data/f1",
+            ),
+            (
+                "s3://bucket/external café/f1",
+                "external café/f1",
+                "external café/f1",
+            ),
+            (
+                "s3://bucket/external%20data/f1",
+                "external data/f1",
+                "external%20data/f1",
+            ),
+            ("s3://b/my table", "my table", "my table"),
             ("s3://b/my%20table", "my table", "my%20table"),
             ("s3://b/my%2520table", "my%20table", "my%2520table"),
-            ("s3://b/café", "café", "caf%C3%A9"),
+            ("s3://b/café", "café", "café"),
             ("s3://b/slash%2Ftable", "slash/table", "slash%2Ftable"),
+            (
+                "s3://b/mixed space%20and café/f1",
+                "mixed space and café/f1",
+                "mixed space%20and café/f1",
+            ),
         ];
 
         for (location, expected_delta, expected_iceberg) in cases {
@@ -1579,16 +1628,26 @@ pub(crate) mod tests {
                 "iceberg loc={location}"
             );
 
-            // Iceberg's registered prefix must equal `Path::parse(Url::parse(loc).path())`
-            // verbatim (matching `sail-iceberg::utils::url_to_object_path`).
-            let raw_parsed = Url::parse(location).unwrap();
-            let iceberg_io_path = Path::parse(raw_parsed.path().trim_start_matches('/')).unwrap();
+            // Iceberg's registered prefix must equal `Path::parse(raw_path)` verbatim,
+            // matching `sail-iceberg::io::StoreContext::resolve_to_absolute_path`.
+            let raw_path = location
+                .split_once("://")
+                .and_then(|(_, rest)| rest.split_once('/'))
+                .map(|(_, path)| path)
+                .unwrap();
+            let iceberg_io_path = Path::parse(raw_path).unwrap();
             assert_eq!(iceberg_path, iceberg_io_path, "iceberg io loc={location}");
         }
 
-        // `my%2520table` and `my table` produce distinct exact Iceberg prefixes with zero collision.
+        // `my%2520table`, `my%20table`, and `my table` produce distinct Iceberg prefixes.
         let pct25 = Path::from_url_path(
             storage_route_url("s3://b/my%2520table", &LakehouseFormat::Iceberg)
+                .unwrap()
+                .path(),
+        )
+        .unwrap();
+        let pct20 = Path::from_url_path(
+            storage_route_url("s3://b/my%20table", &LakehouseFormat::Iceberg)
                 .unwrap()
                 .path(),
         )
@@ -1600,7 +1659,10 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(pct25.as_ref(), "my%2520table");
-        assert_eq!(space.as_ref(), "my%20table");
+        assert_eq!(pct20.as_ref(), "my%20table");
+        assert_eq!(space.as_ref(), "my table");
+        assert_ne!(pct25, pct20);
+        assert_ne!(pct20, space);
         assert_ne!(pct25, space);
 
         // `slash%2Ftable` stays a single path segment on Iceberg instead of splitting on `/`.
@@ -1611,11 +1673,26 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(slash_iceberg.parts().count(), 1);
+
+        // Empty segments (`//`) remain rejected by `Path::from_url_path` / `VendedObjectStores`.
+        let empty_seg = storage_route_url("s3://bucket/a//b", &LakehouseFormat::Iceberg).unwrap();
+        assert!(Path::from_url_path(empty_seg.path()).is_err());
+
+        // Query strings and fragments are not double-escaped while path percents are preserved.
+        let with_query =
+            storage_route_url("s3://bucket/a%20b?k=%20#f%20", &LakehouseFormat::Iceberg).unwrap();
+        assert_eq!(
+            Path::from_url_path(with_query.path()).unwrap().as_ref(),
+            "a%20b"
+        );
+        assert_eq!(with_query.query(), Some("k=%20"));
+        assert_eq!(with_query.fragment(), Some("f%20"));
     }
 
     #[tokio::test]
     async fn iceberg_percent_and_space_tables_route_independently_and_refresh_raw_location() {
         const LOC_PCT25: &str = "memory:///ice/db/my%2520table";
+        const LOC_PCT20: &str = "memory:///ice/db/my%20table";
         const LOC_SPACE: &str = "memory:///ice/db/my table";
         const LOC_UTF8: &str = "memory:///ice/db/café";
         const LOC_SLASH: &str = "memory:///ice/db/slash%2Ftable";
@@ -1626,6 +1703,7 @@ pub(crate) mod tests {
         );
         let manager = single_catalog_manager(provider.clone()).unwrap();
         let pct25_store = Arc::new(InMemory::new());
+        let pct20_store = Arc::new(InMemory::new());
         let space_store = Arc::new(InMemory::new());
         let utf8_store = Arc::new(InMemory::new());
         let slash_store = Arc::new(InMemory::new());
@@ -1633,8 +1711,9 @@ pub(crate) mod tests {
             Arc::new(Mutex::new(Vec::new()));
 
         let factory: VendedStoreFactory = {
-            let (pct25_store, space_store, utf8_store, slash_store, fetches) = (
+            let (pct25_store, pct20_store, space_store, utf8_store, slash_store, fetches) = (
                 Arc::clone(&pct25_store),
+                Arc::clone(&pct20_store),
                 Arc::clone(&space_store),
                 Arc::clone(&utf8_store),
                 Arc::clone(&slash_store),
@@ -1656,6 +1735,7 @@ pub(crate) mod tests {
                     .push((key.to_string(), request.fetch));
                 match key {
                     "KEY_PCT25" => Ok(Arc::clone(&pct25_store) as Arc<dyn ObjectStore>),
+                    "KEY_PCT20" => Ok(Arc::clone(&pct20_store) as Arc<dyn ObjectStore>),
                     "KEY_SPACE" => Ok(Arc::clone(&space_store) as Arc<dyn ObjectStore>),
                     "KEY_UTF8" => Ok(Arc::clone(&utf8_store) as Arc<dyn ObjectStore>),
                     "KEY_SLASH" => Ok(Arc::clone(&slash_store) as Arc<dyn ObjectStore>),
@@ -1706,9 +1786,10 @@ pub(crate) mod tests {
             access: StorageAccess::ReadWrite,
         };
 
-        // Install `my%2520table` BEFORE `my table` (plus UTF-8 and `%2F` tables).
+        // Install `my%2520table`, `my%20table`, `my table`, UTF-8, and `%2F` tables.
         for (tbl_name, loc, key, expires) in [
             ("tbl_pct25", LOC_PCT25, "KEY_PCT25", Some(1)),
+            ("tbl_pct20", LOC_PCT20, "KEY_PCT20", None),
             ("tbl_space", LOC_SPACE, "KEY_SPACE", Some(1)),
             ("tbl_utf8", LOC_UTF8, "KEY_UTF8", None),
             ("tbl_slash", LOC_SLASH, "KEY_SLASH", None),
@@ -1735,20 +1816,27 @@ pub(crate) mod tests {
             .get_store(&Url::parse("memory:///").unwrap())
             .unwrap();
 
-        let pct25_path = Path::parse("ice/db/my%2520table/metadata/v1.json").unwrap();
-        let space_path = Path::parse("ice/db/my%20table/metadata/v1.json").unwrap();
-        let utf8_path = Path::parse("ice/db/caf%C3%A9/metadata/v1.json").unwrap();
-        let slash_path = Path::parse("ice/db/slash%2Ftable/metadata/v1.json").unwrap();
+        let pct25_path = Path::parse("ice/db/my%2520table/data/part-0.parquet").unwrap();
+        let pct20_path = Path::parse("ice/db/my%20table/data/part-0.parquet").unwrap();
+        let space_path = Path::parse("ice/db/my table/data/part-0.parquet").unwrap();
+        let utf8_path = Path::parse("ice/db/café/data/part-0.parquet").unwrap();
+        let slash_path = Path::parse("ice/db/slash%2Ftable/data/part-0.parquet").unwrap();
 
         store.put(&pct25_path, "pct25".into()).await.unwrap();
+        store.put(&pct20_path, "pct20".into()).await.unwrap();
         store.put(&space_path, "space".into()).await.unwrap();
         store.put(&utf8_path, "utf8".into()).await.unwrap();
         store.put(&slash_path, "slash".into()).await.unwrap();
 
         assert!(pct25_store.get(&pct25_path).await.is_ok());
+        assert!(pct20_store.get(&pct25_path).await.is_err());
         assert!(space_store.get(&pct25_path).await.is_err());
 
+        assert!(pct20_store.get(&pct20_path).await.is_ok());
+        assert!(space_store.get(&pct20_path).await.is_err());
+
         assert!(space_store.get(&space_path).await.is_ok());
+        assert!(pct20_store.get(&space_path).await.is_err());
         assert!(pct25_store.get(&space_path).await.is_err());
 
         assert!(utf8_store.get(&utf8_path).await.is_ok());
