@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use sail_common_datafusion::catalog::{
     CommitAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, S3Endpoint,
-    ScopedTableStorageCredentials, StorageAccess, TableStorageCredentials,
+    ScopedTableStorageCredentials, StorageAccess, TableAccessCleanup, TableStorageCredentials,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_object_store::{StorageCredentialFetch, VendedObjectStores};
@@ -446,6 +446,31 @@ pub fn remove_table_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
     if let Ok((_, owner)) = table_owner(&manager, table) {
         stores.remove(&owner);
     }
+}
+
+/// Returns a [`TableAccessCleanup`] handle that synchronously removes any installed
+/// storage credentials for `table` from the session's [`VendedObjectStores`] when run
+/// explicitly or when the last clone is dropped.
+///
+/// The owner key is resolved eagerly against the current catalog/database state so
+/// eviction targets the exact table even if the session switches databases before
+/// cleanup runs.
+pub fn table_storage_credentials_cleanup<C: SessionExtensionAccessor + ?Sized>(
+    ctx: &C,
+    table: &[String],
+) -> Option<TableAccessCleanup> {
+    let (Ok(stores), Ok(manager)) = (
+        ctx.extension::<VendedObjectStores>(),
+        ctx.extension::<CatalogManager>(),
+    ) else {
+        return None;
+    };
+    let Ok((_, owner)) = table_owner(&manager, table) else {
+        return None;
+    };
+    Some(TableAccessCleanup::new(move || {
+        stores.remove(&owner);
+    }))
 }
 
 #[cfg(test)]
@@ -1753,5 +1778,26 @@ pub(crate) mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].1.location, LOC_PCT25);
         assert_eq!(requests[1].1.location, LOC_SPACE);
+    }
+
+    #[tokio::test]
+    async fn table_storage_credentials_cleanup_evicts_on_last_drop_not_intermediate_clone()
+    -> CatalogResult<()> {
+        let session = TestSession::new(issued_storage_credentials, true);
+        session.install(CommitAuthority::IcebergRestCommit).await?;
+        assert!(session.is_vended().await);
+
+        let cleanup = table_storage_credentials_cleanup(&session.ctx, &["items".to_string()])
+            .ok_or_else(|| CatalogError::InvalidArgument("expected cleanup handle".to_string()))?;
+        let temp_clone = cleanup.clone();
+
+        // Dropping a temporary clone does not evict while a live handle remains.
+        drop(temp_clone);
+        assert!(session.is_vended().await);
+
+        // Dropping the last handle evicts immediately.
+        drop(cleanup);
+        assert!(!session.is_vended().await);
+        Ok(())
     }
 }

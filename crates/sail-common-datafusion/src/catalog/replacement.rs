@@ -210,4 +210,13 @@ impl ReplacementAuthority {
             | Self::IcebergMetadataLocationCas { execution, .. } => Some(execution),
         }
     }
+
+    pub fn execution_mut(&mut self) -> Option<&mut LakehouseExecutionContext> {
+        match self {
+            Self::Path { .. } => None,
+            Self::IcebergRestExisting { execution, .. }
+            | Self::IcebergRestStagedCreate { execution, .. }
+            | Self::IcebergMetadataLocationCas { execution, .. } => Some(execution),
+        }
+    }
 }
