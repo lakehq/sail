@@ -986,16 +986,6 @@ impl PrefixRoutingObjectStore {
         self.retain_routes(|route| !(&route.prefix == prefix && route.owner == owner));
     }
 
-    /// Whether the path prefix has a vended read route registered for the owner.
-    #[cfg(test)]
-    pub(super) fn has_route(&self, prefix: &Path, owner: &str) -> bool {
-        let table = read_unpoisoned(&self.routes);
-        table
-            .read
-            .iter()
-            .any(|route| route.read.is_vended() && &route.prefix == prefix && route.owner == owner)
-    }
-
     /// Whether `prefix` currently resolves to an active vended read route owned by `owner`.
     pub(super) fn is_active_read_route(&self, prefix: &Path, owner: &str) -> bool {
         let table = read_unpoisoned(&self.routes);

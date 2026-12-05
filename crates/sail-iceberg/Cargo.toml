@@ -68,7 +68,6 @@ sail-build-scripts = { path = "../sail-build-scripts" }
 
 [dev-dependencies]
 sail-catalog-memory = { path = "../sail-catalog-memory" }
-sail-object-store = { path = "../sail-object-store" }
 sail-telemetry = { path = "../sail-telemetry" }
 
 [lints]

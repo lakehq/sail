@@ -675,17 +675,6 @@ impl VendedObjectStores {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_multipart_factory(factory: StorePairFactory) -> Self {
-        Self::with_store_factory(
-            Arc::new(StoreFactory::Custom {
-                factory,
-                supports_multipart: true,
-            }),
-            None,
-        )
-    }
-
     /// Binds this instance directly to `registry` so that routing stores preserve
     /// multipart upload support in `registry`.
     pub fn with_dynamic_registry(mut self, registry: Arc<DynamicObjectStoreRegistry>) -> Self {
