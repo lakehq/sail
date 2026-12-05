@@ -30,10 +30,10 @@ const NOT_ISSUED_TTL: Duration = Duration::from_secs(300);
 /// which may be resolved soon.
 const FAILED_TTL: Duration = Duration::from_secs(15);
 
-/// Escapes literal `%` characters in the raw path portion of `location` (after
-/// `scheme://authority/` and before any `?` or `#`) so `Url::parse` followed by
-/// `Path::from_url_path` preserves literal `%`-sequences while still decoding spaces
-/// and non-ASCII UTF-8 bytes back to their raw characters.
+/// Escapes literal `%` characters in the path portion of a parsed URL (after
+/// `scheme://authority/` and before any `?` or `#`) so re-parsing followed by
+/// `Path::from_url_path` preserves every `%`-sequence verbatim (including `%20` / UTF-8
+/// sequences produced by `Url::parse` as well as literal `%` escapes).
 fn escape_raw_url_path_percents(location: &str) -> Cow<'_, str> {
     let Some((scheme, rest)) = location.split_once("://") else {
         return Cow::Borrowed(location);
@@ -70,19 +70,20 @@ fn escape_raw_url_path_percents(location: &str) -> Cow<'_, str> {
 ///
 /// - [`LakehouseFormat::Delta`]: `sail-delta-lake` converts URLs with
 ///   `Path::from_url_path(url.path())`, so `Url::parse(location)` matches directly.
-/// - [`LakehouseFormat::Iceberg`]: `sail-iceberg` parses Hadoop `Path` strings in
-///   manifests and data files verbatim with `Path::parse` without URL percent-encoding
-///   spaces or non-ASCII UTF-8 and without percent-decoding literal `%` escapes.
-///   Escaping literal `%` to `%25` in the raw path portion before `Url::parse` lets
-///   `Url::parse` encode raw spaces/UTF-8 (which `Path::from_url_path` decodes back
-///   to raw characters) while preserving literal `%`-escapes verbatim.
+/// - [`LakehouseFormat::Iceberg`]: `sail-iceberg` parses locations with `Url::parse`
+///   and feeds the resulting percent-encoded `url.path()` verbatim to `Path::parse`
+///   without percent-decoding. Calling `Url::parse(location)` first and then escaping
+///   `%` to `%25` in the parsed URL's path lets `Path::from_url_path` decode exactly
+///   one layer of `%25` back to the verbatim percent-encoded path emitted by `sail-iceberg`
+///   (handling raw spaces, non-ASCII UTF-8, `%20`, `%2520`, and `%2F` uniformly).
 fn storage_route_url(location: &str, format: &LakehouseFormat) -> Option<Url> {
+    let url = Url::parse(location).ok()?;
     match format {
-        LakehouseFormat::Iceberg => {
-            let escaped = escape_raw_url_path_percents(location);
-            Url::parse(&escaped).ok()
-        }
-        _ => Url::parse(location).ok(),
+        LakehouseFormat::Iceberg => match escape_raw_url_path_percents(url.as_str()) {
+            Cow::Borrowed(_) => Some(url),
+            Cow::Owned(escaped) => Url::parse(&escaped).ok(),
+        },
+        _ => Some(url),
     }
 }
 
@@ -141,6 +142,11 @@ pub enum InitialStorageCredentials {
     /// Install the provided scoped credentials directly without making an extra
     /// catalog request. An empty vector is treated as [`Self::NotProvided`].
     Provided(Vec<ScopedTableStorageCredentials>),
+    /// The authoritative catalog response for this table included no usable vended
+    /// credentials (e.g. credential vending was disabled or remote signing took effect);
+    /// evict any previously installed session routes for this table without making an
+    /// extra catalog request.
+    Clear,
     /// The catalog response that produced this table state did not include vended
     /// credentials; return immediately without making an extra catalog request.
     NotProvided,
@@ -164,19 +170,33 @@ impl InitialStorageCredentials {
         }
     }
 
+    /// Converts an authoritative catalog response's optional scoped credentials into
+    /// [`Self::Provided`] when non-empty or [`Self::Clear`] when absent or empty, so
+    /// stale session routes are evicted when vending is disabled or switched to remote signing.
+    pub fn from_authoritative(credentials: Option<Vec<ScopedTableStorageCredentials>>) -> Self {
+        match credentials {
+            Some(entries) if !entries.is_empty() => Self::Provided(entries),
+            _ => Self::Clear,
+        }
+    }
+
     /// Resolves initial credentials from table resolution and access-session responses,
-    /// preferring non-empty `resolved_credentials` over `session_credentials`, and returning
-    /// [`Self::NotProvided`] when neither response returned credentials.
+    /// preferring non-empty `resolved_credentials` over `session_credentials`. When neither
+    /// response returned credentials, returns [`Self::Clear`] for Iceberg REST tables so
+    /// previously installed stale routes are evicted, and [`Self::NotProvided`] otherwise.
     pub fn from_resolved_and_session(
         resolved_credentials: Option<Vec<ScopedTableStorageCredentials>>,
         session_credentials: Option<Vec<ScopedTableStorageCredentials>>,
+        commit: CommitAuthority,
     ) -> Self {
-        Self::from_optional_scoped(
-            resolved_credentials
-                .filter(|credentials| !credentials.is_empty())
-                .or(session_credentials),
-            false,
-        )
+        match resolved_credentials
+            .filter(|credentials| !credentials.is_empty())
+            .or(session_credentials)
+        {
+            Some(entries) if !entries.is_empty() => Self::Provided(entries),
+            _ if commit == CommitAuthority::IcebergRestCommit => Self::Clear,
+            _ => Self::NotProvided,
+        }
     }
 }
 
@@ -262,17 +282,22 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
     }
     enum InstallAction {
         Provided(Vec<ScopedTableStorageCredentials>),
+        Clear,
         Fetch,
     }
     let action = match initial {
         InitialStorageCredentials::NotProvided => return Ok(()),
         InitialStorageCredentials::Provided(entries) if entries.is_empty() => return Ok(()),
         InitialStorageCredentials::Provided(entries) => InstallAction::Provided(entries),
+        InitialStorageCredentials::Clear => InstallAction::Clear,
         InitialStorageCredentials::Fetch => InstallAction::Fetch,
     };
     let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
         return Ok(());
     };
+    if matches!(action, InstallAction::Clear) && stores.routes_version() == 0 {
+        return Ok(());
+    }
     let (owner, name, source) = if let Some(provider) = session_catalog {
         let [catalog, db @ .., table_name] = table else {
             return Ok(());
@@ -308,6 +333,10 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
             CredentialSource::Manager { manager, table },
         )
     };
+    if matches!(action, InstallAction::Clear) {
+        stores.remove(&owner);
+        return Ok(());
+    }
     let source = Arc::new(source);
     let make_fetch =
         |entry_location: String, s3_defaults: Option<S3Endpoint>| -> StorageCredentialFetch {
@@ -336,6 +365,7 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
         };
 
     match action {
+        InstallAction::Clear => Ok(()),
         InstallAction::Provided(entries) => {
             let prepared = entries
                 .into_iter()
@@ -620,6 +650,7 @@ pub async fn begin_table_access_and_install_credentials<C: SessionExtensionAcces
     let initial = InitialStorageCredentials::from_resolved_and_session(
         initial_credentials,
         session_credentials,
+        context.commit,
     );
     install_execution_storage_credentials(ctx, table, location, &context, session_catalog, initial)
         .await?;
@@ -646,7 +677,11 @@ pub async fn install_replacement_storage_credentials<C: SessionExtensionAccessor
     let Some(execution) = replacement.authority.execution() else {
         return Ok(None);
     };
-    let initial = InitialStorageCredentials::from_optional_scoped(credentials, false);
+    let initial = if execution.commit == CommitAuthority::IcebergRestCommit {
+        InitialStorageCredentials::from_authoritative(credentials)
+    } else {
+        InitialStorageCredentials::from_optional_scoped(credentials, false)
+    };
     let installed_staging =
         is_staged_create && matches!(initial, InitialStorageCredentials::Provided(_));
     install_execution_storage_credentials(

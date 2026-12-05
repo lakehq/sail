@@ -272,7 +272,7 @@ impl ScanByDataFilesState {
                     .cache_manager
                     .get_file_metadata_cache(),
                 &object_store_url,
-                &self.context.session_id(),
+                &self.context,
             ),
         ));
         let source = with_parquet_options(
@@ -551,7 +551,7 @@ impl ScanByDataFilesState {
                 .cache_manager
                 .get_file_metadata_cache(),
             object_store_url,
-            &context.session_id(),
+            context,
         );
         let file_groups = load_parquet_scan_metadata(
             file_groups,

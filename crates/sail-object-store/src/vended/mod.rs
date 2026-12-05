@@ -38,6 +38,7 @@ pub use self::credentials::StorageCredentialFetch;
 use self::credentials::{
     SessionCredentials, VendedCredentialAdapter, VendedCredentialProvider, credential_error,
 };
+pub use self::routing::RouteCacheScope;
 use self::routing::{LazyStorePair, PrefixRoutingObjectStore, StorePair};
 use crate::DynamicObjectStoreRegistry;
 use crate::layers::lazy::LazyObjectStore;
@@ -161,7 +162,7 @@ struct SessionRoute {
     credentials: Option<Arc<SessionCredentials>>,
     /// Preserved vended write `(ObjectStore, Option<MultipartStore>)` while `write_not_issued`
     /// is overlaid on a vended `Read` route, allowing zero-rebuild restoration on `ReadWrite`
-    /// upgrade (`S4 -> S1`) or overlay-only generation cleanup.
+    /// upgrade or overlay-only generation cleanup.
     vended_write: Option<StorePair>,
 }
 
@@ -188,9 +189,9 @@ impl SessionRoute {
 struct OwnerGeneration {
     generation: u64,
     /// `true` only when this generation was produced by overlaying `Write` `NotIssued`
-    /// onto an already-existing vended `Read` route (`S1 -> S4` or `S4 -> S4`).
+    /// onto an already-existing vended `Read` route.
     /// `remove_if_generation` at this generation clears only the `Write` `NotIssued`
-    /// overlay (restoring `S1`) instead of wiping the pre-existing warm `Read` route.
+    /// overlay (restoring full vended access) instead of wiping the pre-existing warm `Read` route.
     write_not_issued_overlay_only: bool,
 }
 
@@ -436,19 +437,19 @@ struct BuiltDriverRoute {
 }
 
 enum WorkerRouteAction {
-    /// Cold single-direction `Read` `NotIssued` (`S2`).
+    /// Cold single-direction `Read` `NotIssued`.
     NotIssued(String),
-    /// Split `NotIssued` (`S3` or `S5`).
+    /// Split `NotIssued` with independent read and write reasons.
     SplitNotIssued {
         read_reason: String,
         write_reason: String,
     },
-    /// Vended `Read` + ambient `Write` `NotIssued` (`S4`).
+    /// Vended `Read` paired with an ambient `Write` `NotIssued` overlay.
     VendedReadWriteNotIssued {
         read: Arc<dyn ObjectStore>,
         write_reason: String,
     },
-    /// Vended `Read` and `Write` (`S1`).
+    /// Vended `Read` and `Write`.
     Vended {
         read: Arc<dyn ObjectStore>,
         write: Arc<dyn ObjectStore>,
@@ -554,6 +555,8 @@ impl PendingRoutingStores {
     }
 }
 
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// The object stores of a session that access table locations with the storage
 /// credentials issued by catalogs.
 ///
@@ -562,6 +565,7 @@ impl PendingRoutingStores {
 ///
 /// Lock ordering: always acquire `session` before `stores` when both locks are held.
 pub struct VendedObjectStores {
+    instance_id: u64,
     factory: Arc<StoreFactory>,
     /// Concrete session registry used directly to preserve multipart upload support
     /// without going through the type-erased [`ObjectStoreRegistry`] trait.
@@ -628,6 +632,7 @@ impl VendedObjectStores {
         dynamic_registry: Option<Arc<DynamicObjectStoreRegistry>>,
     ) -> Self {
         Self {
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             factory,
             dynamic_registry,
             stores: Mutex::new(HashMap::new()),
@@ -638,6 +643,30 @@ impl VendedObjectStores {
             routes_version: AtomicU64::new(0),
             token: Arc::from(rand::random::<[u8; 32]>()),
         }
+    }
+
+    /// Returns the cache isolation scope for reading `path` under `url` in this session,
+    /// or `None` when the path is served by the ambient default store without any active route.
+    pub fn read_route_cache_scope(&self, url: &Url, path: &Path) -> Option<RouteCacheScope> {
+        if self.routes_version.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let store = lock_unpoisoned(&self.stores)
+            .get(&Self::key(url))
+            .cloned()?;
+        store.read_route_cache_scope(self.instance_id, path)
+    }
+
+    /// Returns the cache isolation scope for listing `prefix` under `url` in this session,
+    /// accounting for both a covering route and any descendant routes under `prefix`.
+    pub fn listing_route_cache_scope(&self, url: &Url, prefix: &Path) -> Option<RouteCacheScope> {
+        if self.routes_version.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let store = lock_unpoisoned(&self.stores)
+            .get(&Self::key(url))
+            .cloned()?;
+        store.listing_route_cache_scope(self.instance_id, prefix)
     }
 
     /// Reports once for the owner that the catalog refuses to issue storage credentials.
@@ -752,10 +781,29 @@ impl VendedObjectStores {
     /// the environment fails in a way that missing access can cause, so that the catalog
     /// is asked again when the table is next used.
     pub fn is_not_issued(&self, location: &Url, owner: &str, access: StorageAccess) -> bool {
+        // Canonical lock order: `session` -> `stores` -> `not_issued` (dropped before store check).
+        let session = self.session();
         let stores = lock_unpoisoned(&self.stores);
-        let remembered = lock_unpoisoned(&self.not_issued)
-            .get(&Self::not_issued_key(location, owner, access))
-            .is_some_and(|until| *until > tokio::time::Instant::now());
+        let now = tokio::time::Instant::now();
+        let place = Self::canonical_place(location);
+        let split_not_issued = access == StorageAccess::ReadWrite
+            && session
+                .routes
+                .get(&(owner.to_string(), place))
+                .is_some_and(|route| {
+                    route.credentials.is_none() && route.read_not_issued.is_some()
+                });
+        let remembered = {
+            let not_issued = lock_unpoisoned(&self.not_issued);
+            let access_remembered = not_issued
+                .get(&Self::not_issued_key(location, owner, access))
+                .is_some_and(|until| *until > now);
+            access_remembered
+                && (!split_not_issued
+                    || not_issued
+                        .get(&Self::not_issued_key(location, owner, StorageAccess::Read))
+                        .is_some_and(|until| *until > now))
+        };
         if !remembered {
             return false;
         }
@@ -846,44 +894,52 @@ impl VendedObjectStores {
                 continue;
             };
 
-            // In cold single-direction states (S2/S3), workers may observe a failure on the
+            // In cold single-direction `NotIssued` routes, workers may observe a failure on the
             // opposite fallback direction; map it back to the driver's actual declined access.
-            let effective_access = if failed.access == StorageAccess::Read
+            // In split `NotIssued` routes (both read and write declined, no vended credentials),
+            // a read failure also invalidates `ReadWrite` so subsequent write retries do not stay
+            // locked out behind a read-phase storage error.
+            let effective_accesses: &[StorageAccess] = if failed.access == StorageAccess::Read
                 && route.credentials.is_none()
-                && route.read_not_issued.is_none()
                 && route.write_not_issued.is_some()
             {
-                StorageAccess::ReadWrite
+                if route.read_not_issued.is_none() {
+                    &[StorageAccess::ReadWrite]
+                } else {
+                    &[StorageAccess::Read, StorageAccess::ReadWrite]
+                }
             } else if failed.access == StorageAccess::ReadWrite
                 && route.credentials.is_none()
                 && route.write_not_issued.is_none()
                 && route.read_not_issued.is_some()
             {
-                StorageAccess::Read
+                &[StorageAccess::Read]
             } else {
-                failed.access
+                std::slice::from_ref(&failed.access)
             };
 
-            let expected_version = match effective_access {
-                StorageAccess::Read => route.read_not_issued_version,
-                StorageAccess::ReadWrite => route.write_not_issued_version,
-            };
-            if expected_version == 0 || failed.version < expected_version {
-                continue;
-            }
+            for &effective_access in effective_accesses {
+                let expected_version = match effective_access {
+                    StorageAccess::Read => route.read_not_issued_version,
+                    StorageAccess::ReadWrite => route.write_not_issued_version,
+                };
+                if expected_version == 0 || failed.version < expected_version {
+                    continue;
+                }
 
-            if let Some(store) = stores.get(&req_key)
-                && store.mark_not_issued_failed(&req_prefix, &failed.owner, effective_access)
-            {
-                invalidated = true;
+                if let Some(store) = stores.get(&req_key)
+                    && store.mark_not_issued_failed(&req_prefix, &failed.owner, effective_access)
+                {
+                    invalidated = true;
+                }
+                resolved.push((
+                    failed.owner.as_str(),
+                    req_key.clone(),
+                    req_place.clone(),
+                    req_prefix.clone(),
+                    effective_access,
+                ));
             }
-            resolved.push((
-                failed.owner.as_str(),
-                req_key,
-                req_place,
-                req_prefix,
-                effective_access,
-            ));
         }
 
         if resolved.is_empty() {
@@ -1050,8 +1106,8 @@ impl VendedObjectStores {
     }
 
     /// Atomically installs a cold vended `Read` route paired with an ambient `Write`
-    /// `NotIssued` overlay (state S4) in a single version bump with
-    /// `write_not_issued_overlay_only = false`, avoiding any transient S1 window.
+    /// `NotIssued` overlay in a single version bump with
+    /// `write_not_issued_overlay_only = false`, avoiding any transient unguarded vended-write window.
     pub fn install_read_with_write_not_issued(
         &self,
         registry: &dyn ObjectStoreRegistry,
@@ -1243,8 +1299,8 @@ impl VendedObjectStores {
                     }
                     route.write_not_issued = None;
                     route.write_not_issued_version = 0;
-                    // Always bump `routes_version` when leaving S4 so workers drop `write_not_issued`,
-                    // even if the credential key material matches.
+                    // Always bump `routes_version` when clearing a `write_not_issued` overlay
+                    // so workers drop it, even if the credential key material matches.
                     changed_keys.push(key);
                 } else {
                     any_write_not_issued_remaining = true;
@@ -1423,7 +1479,8 @@ impl VendedObjectStores {
             .iter()
             .all(|(item, _)| item.initial_access == StorageAccess::Read);
 
-        // When upgrading S3/S5 -> S4 via `install(Read)`, preserve active `write_not_issued`
+        // When upgrading a write-declined `NotIssued` route to a vended `Read` route via
+        // `install(Read)`, preserve active `write_not_issued`
         // (and its existing `AtomicBool` handle and version so a tripped flag is never reset),
         // sharing that write overlay across all routes of `owner` (including out-of-root
         // locations such as `write.data.path` on another bucket).
@@ -1579,9 +1636,9 @@ impl VendedObjectStores {
                                             )))
                             });
                     if matches_existing_vended {
-                        // S1 -> S4 or S4 -> S4: overlay Write `NotIssued` onto all vended
-                        // routes of `owner` sharing one `failed` atomic without touching
-                        // warm vended `Read` stores or `storage_changed`.
+                        // Overlay `Write` `NotIssued` onto all active vended routes of `owner`,
+                        // sharing one `failed` atomic without touching warm vended `Read` stores
+                        // or `storage_changed`.
                         let write_failed = Arc::new(AtomicBool::new(false));
                         let version = session.version.saturating_add(1);
                         let mut overlaid_any = false;
@@ -1613,7 +1670,8 @@ impl VendedObjectStores {
                         }
                     }
 
-                    // S2 -> S5 or S5 -> S5: preserve active `Read` `NotIssued` on same place.
+                    // Preserve active `Read` `NotIssued` on the same location by overlaying
+                    // `Write` `NotIssued` in place into a split `NotIssued` route.
                     let now = tokio::time::Instant::now();
                     let next_version = session.version.saturating_add(1);
                     if let Some(route) = session.routes.get_mut(&session_key)
@@ -1646,7 +1704,8 @@ impl VendedObjectStores {
                     }
                 }
                 StorageAccess::Read => {
-                    // S3 -> S5 or S5 -> S5: preserve active `Write` `NotIssued` on same place.
+                    // Preserve active `Write` `NotIssued` on the same location by overlaying
+                    // `Read` `NotIssued` in place into a split `NotIssued` route.
                     let now = tokio::time::Instant::now();
                     let next_version = session.version.saturating_add(1);
                     if let Some(route) = session.routes.get_mut(&session_key)
@@ -1681,7 +1740,8 @@ impl VendedObjectStores {
             }
         }
 
-        // Cold S0, stale S2/S3, moved location, `storage_changed`, or S1/S4 + Read -> S2 or S3.
+        // Cold route, stale single-direction `NotIssued`, moved location, `storage_changed`,
+        // or a `Read` decline superseding an existing vended route.
         let mut pending = PendingRoutingStores::new();
         let routing_store = pending.resolve(self, &stores, registry, location, false)?;
         pending.commit(self, &mut stores, registry);
@@ -1864,8 +1924,8 @@ impl VendedObjectStores {
             match matched {
                 Some(route) => {
                     // Defense-in-depth: reject requests for a direction whose route is
-                    // `NotIssued` (e.g. a stale worker requesting `ReadWrite` in S4)
-                    // without calling the catalog.
+                    // `NotIssued` (e.g. a stale worker requesting `ReadWrite` when writes are
+                    // ambient-only) without calling the catalog.
                     match request.access {
                         StorageAccess::Read => {
                             if let Some(reason) = &route.read_not_issued {

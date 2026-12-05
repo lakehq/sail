@@ -22,6 +22,7 @@ pub(crate) struct TableCacheKey {
     pub(crate) table_url: String,
     pub(crate) version: i64,
     pub(crate) lakehouse_table: Option<LakehouseExecutionContext>,
+    pub(crate) vended_scope: Option<String>,
 }
 
 impl TableCacheKey {
@@ -29,11 +30,13 @@ impl TableCacheKey {
         table_url: &Url,
         version: i64,
         lakehouse_table: Option<&LakehouseExecutionContext>,
+        vended_scope: Option<String>,
     ) -> Self {
         Self {
             table_url: table_url.to_string(),
             version,
             lakehouse_table: lakehouse_table.cloned(),
+            vended_scope,
         }
     }
 }
@@ -61,7 +64,8 @@ impl DeltaTableCache {
         lakehouse_table: Option<&LakehouseExecutionContext>,
     ) -> Result<Arc<CachedTable>> {
         let lakehouse_table = catalog_managed_commit_context(lakehouse_table);
-        let key = TableCacheKey::new(table_url, version, lakehouse_table);
+        let vended_scope = sail_cache::scope::vended_table_cache_scope(context, table_url);
+        let key = TableCacheKey::new(table_url, version, lakehouse_table, vended_scope);
         let table_url = table_url.clone();
         let lakehouse_table = lakehouse_table.cloned();
         self.cache
@@ -198,8 +202,8 @@ mod tests {
         let url = Url::parse("file:///tmp/table").unwrap();
 
         assert_eq!(
-            TableCacheKey::new(&url, 7, None),
-            TableCacheKey::new(&url, 7, None)
+            TableCacheKey::new(&url, 7, None, None),
+            TableCacheKey::new(&url, 7, None, None)
         );
     }
 
@@ -210,8 +214,22 @@ mod tests {
         let session_b = lakehouse_context("session-b");
 
         assert_ne!(
-            TableCacheKey::new(&url, 7, Some(&session_a)),
-            TableCacheKey::new(&url, 7, Some(&session_b))
+            TableCacheKey::new(&url, 7, Some(&session_a), None),
+            TableCacheKey::new(&url, 7, Some(&session_b), None)
+        );
+    }
+
+    #[test]
+    fn table_cache_key_separates_vended_scopes() {
+        let url = Url::parse("s3://bucket/table").unwrap();
+
+        assert_ne!(
+            TableCacheKey::new(&url, 7, None, Some("vended 1:1:1".to_string())),
+            TableCacheKey::new(&url, 7, None, Some("vended 1:1:2".to_string()))
+        );
+        assert_ne!(
+            TableCacheKey::new(&url, 7, None, Some("vended 1:1:1".to_string())),
+            TableCacheKey::new(&url, 7, None, None)
         );
     }
 }

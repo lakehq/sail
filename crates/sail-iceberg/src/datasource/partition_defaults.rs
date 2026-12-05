@@ -128,7 +128,7 @@ pub(super) async fn create_data_scan(
                 .cache_manager
                 .get_file_metadata_cache(),
             &config.object_store_url,
-            session.session_id(),
+            session,
         );
         config.file_groups = load_parquet_scan_metadata(
             config.file_groups,
@@ -395,7 +395,7 @@ mod tests {
                 scoped_file_metadata_cache(
                     state.runtime_env().cache_manager.get_file_metadata_cache(),
                     &url,
-                    state.session_id(),
+                    &state,
                 ),
             ));
             let source = ParquetSource::new(TableSchema::from(schema))

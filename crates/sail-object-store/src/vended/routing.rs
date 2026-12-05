@@ -24,6 +24,56 @@ use super::{read_unpoisoned, write_unpoisoned};
 /// The number of locations that are grouped by object store when they are deleted.
 const DELETE_GROUP_SIZE: usize = 1000;
 
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Cache isolation scope identifying the active vended route (or subtree of routes)
+/// selected by a [`PrefixRoutingObjectStore`] within a session's [`super::VendedObjectStores`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RouteCacheScope {
+    Route {
+        instance_id: u64,
+        store_id: u64,
+        read_seq: u64,
+    },
+    Subtree {
+        instance_id: u64,
+        store_id: u64,
+        matching: Option<u64>,
+        descendants: Vec<u64>,
+    },
+}
+
+impl fmt::Display for RouteCacheScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Route {
+                instance_id,
+                store_id,
+                read_seq,
+            } => write!(f, "vended {instance_id}:{store_id}:{read_seq}"),
+            Self::Subtree {
+                instance_id,
+                store_id,
+                matching,
+                descendants,
+            } => {
+                write!(f, "vended {instance_id}:{store_id}:sub:")?;
+                if let Some(seq) = matching {
+                    write!(f, "{seq}")?;
+                }
+                write!(f, ":")?;
+                for (idx, seq) in descendants.iter().enumerate() {
+                    if idx > 0 {
+                        write!(f, ",")?;
+                    }
+                    write!(f, "{seq}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(super) type StorePair = (Arc<dyn ObjectStore>, Option<Arc<dyn MultipartStore>>);
 
 fn multipart_route_not_supported() -> object_store::Error {
@@ -646,6 +696,7 @@ fn build_route_table(mut read_routes: Vec<Route>) -> RouteTable {
 /// the location is written, while preserving multipart uploads for both vended and
 /// non-vended paths in the same bucket.
 pub(super) struct PrefixRoutingObjectStore {
+    store_id: u64,
     default: Arc<dyn ObjectStore>,
     default_multipart: Option<Arc<dyn MultipartStore>>,
     /// Pre-sorted directional route views for O(1)-per-route lookup and lock-free
@@ -658,6 +709,7 @@ pub(super) struct PrefixRoutingObjectStore {
 impl fmt::Debug for PrefixRoutingObjectStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PrefixRoutingObjectStore")
+            .field("store_id", &self.store_id)
             .field("default", &self.default)
             .field("default_multipart", &self.default_multipart.is_some())
             .field("routes", &*read_unpoisoned(&self.routes))
@@ -676,11 +728,56 @@ impl PrefixRoutingObjectStore {
         default_multipart: Option<Arc<dyn MultipartStore>>,
     ) -> Self {
         Self {
+            store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             default,
             default_multipart,
             routes: RwLock::new(RouteTable::default()),
             next_seq: AtomicU64::new(1),
             multipart_registered: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn read_route_cache_scope(
+        &self,
+        instance_id: u64,
+        path: &Path,
+    ) -> Option<RouteCacheScope> {
+        let table = read_unpoisoned(&self.routes);
+        let route = select_route(&table.read, path)?;
+        Some(RouteCacheScope::Route {
+            instance_id,
+            store_id: self.store_id,
+            read_seq: route.read_seq,
+        })
+    }
+
+    pub(super) fn listing_route_cache_scope(
+        &self,
+        instance_id: u64,
+        prefix: &Path,
+    ) -> Option<RouteCacheScope> {
+        let table = read_unpoisoned(&self.routes);
+        let matching = select_route(&table.read, prefix).map(|route| route.read_seq);
+        let mut descendants: Vec<u64> = table
+            .read
+            .iter()
+            .filter(|route| route.prefix != *prefix && route.prefix.prefix_matches(prefix))
+            .map(|route| route.read_seq)
+            .collect();
+        if descendants.is_empty() {
+            matching.map(|read_seq| RouteCacheScope::Route {
+                instance_id,
+                store_id: self.store_id,
+                read_seq,
+            })
+        } else {
+            descendants.sort_unstable();
+            Some(RouteCacheScope::Subtree {
+                instance_id,
+                store_id: self.store_id,
+                matching,
+                descendants,
+            })
         }
     }
 
@@ -761,7 +858,7 @@ impl PrefixRoutingObjectStore {
     }
 
     /// Registers vended read and write object stores (plus optional [`MultipartStore`])
-    /// for a path prefix and owner (state S1).
+    /// for a path prefix and owner.
     pub(super) fn set_route_with_multipart(
         &self,
         prefix: Path,
@@ -786,7 +883,7 @@ impl PrefixRoutingObjectStore {
         });
     }
 
-    /// Registers a hybrid route with vended reads and ambient `NotIssued` writes (state S4).
+    /// Registers a hybrid route with vended reads and ambient `NotIssued` writes.
     pub(super) fn set_route_with_write_not_issued(
         &self,
         prefix: Path,
@@ -809,9 +906,8 @@ impl PrefixRoutingObjectStore {
         });
     }
 
-    /// Registers a cold single-direction `NotIssued` route (state S2 for `Read`, S3 for
-    /// `ReadWrite`), where the opposite direction falls back to the same ambient wrapper
-    /// and failure flag.
+    /// Registers a cold single-direction `NotIssued` route for `Read` or `ReadWrite`,
+    /// where the opposite direction falls back to the same ambient wrapper and failure flag.
     pub(super) fn set_not_issued_route(
         &self,
         prefix: Path,
@@ -840,7 +936,7 @@ impl PrefixRoutingObjectStore {
     }
 
     /// Registers a split `NotIssued` route with independent read and write reasons and
-    /// failure flags (state S5, and worker representation for S3/S5).
+    /// failure flags (used when both directions are declined, and on workers for write-declined routes).
     pub(super) fn set_split_not_issued_route(
         &self,
         prefix: Path,
@@ -884,7 +980,7 @@ impl PrefixRoutingObjectStore {
 
     /// Overlays `Write` `NotIssued` in place on an existing route for `(prefix, owner)`,
     /// preserving the route's `read` store and `read_seq` so read routing and multi-owner
-    /// read priority are untouched (S1/S4 -> S4 or S2/S5 -> S5).
+    /// read priority are untouched.
     pub(super) fn overlay_write_not_issued(
         &self,
         prefix: &Path,
@@ -899,7 +995,7 @@ impl PrefixRoutingObjectStore {
     }
 
     /// Overlays `Read` `NotIssued` in place on an existing route for `(prefix, owner)`,
-    /// preserving the route's `write` side and `write_seq` (S3/S5 -> S5).
+    /// preserving the route's `write` side and `write_seq`.
     pub(super) fn overlay_read_not_issued(
         &self,
         prefix: &Path,
@@ -914,7 +1010,7 @@ impl PrefixRoutingObjectStore {
     }
 
     /// Restores a vended write store in place on an existing route for `(prefix, owner)`,
-    /// preserving the route's `read` store and `read_seq` (S4 -> S1).
+    /// preserving the route's `read` store and `read_seq`.
     pub(super) fn restore_vended_write(
         &self,
         prefix: &Path,
@@ -932,7 +1028,7 @@ impl PrefixRoutingObjectStore {
     }
 
     /// Returns the existing `Write` `NotIssued` failure atomic for `(prefix, owner)` if present,
-    /// so upgrading `read` from S3/S5 -> S4 preserves it without resetting a tripped flag.
+    /// so upgrading the read side to vended credentials preserves it without resetting a tripped flag.
     pub(super) fn write_not_issued_failed_handle(
         &self,
         prefix: &Path,
@@ -1027,14 +1123,26 @@ impl PrefixRoutingObjectStore {
             StorageAccess::ReadWrite => table.write.iter().any(|route| {
                 route.owner == owner
                     && route.prefix.prefix_matches(prefix)
-                    && matches!(
+                    && (matches!(
                         &route.write,
                         WriteRouteSide::NotIssued {
                             failed,
                             for_write_access: true,
                             ..
                         } if failed.load(Ordering::Acquire)
-                    )
+                    ) || matches!(
+                        (&route.read, &route.write),
+                        (
+                            ReadRouteSide::NotIssued {
+                                failed: read_failed,
+                                ..
+                            },
+                            WriteRouteSide::NotIssued {
+                                for_write_access: true,
+                                ..
+                            },
+                        ) if read_failed.load(Ordering::Acquire)
+                    ))
             }),
         }
     }

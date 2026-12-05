@@ -438,7 +438,7 @@ async fn list_files_for_scan<'a>(
         .config()
         .table_paths
         .iter()
-        .map(|(url, values)| (scoped_listing_url(url, ctx.session_id()), values.as_ref()))
+        .map(|(url, values)| (scoped_listing_url(url, ctx), values.as_ref()))
         .collect::<Vec<_>>();
     let partition_fields = source.config().schema.table_partition_cols();
     let base_path = source
@@ -619,7 +619,7 @@ async fn do_collect_statistics_and_ordering(
         )),
         // Scope the path explicitly, since the store in the table reference above depends on
         // DataFusion's `pruned_partition_list` copying it from the scoped listing URL.
-        path: scoped_path(object_store_url, ctx.session_id(), &meta.location),
+        path: scoped_path(object_store_url, ctx, &meta.location),
     };
 
     if let Some(cached) = file_statistic_cache
