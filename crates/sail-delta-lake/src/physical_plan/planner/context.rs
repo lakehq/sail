@@ -298,6 +298,10 @@ impl<'a> PlannerContext<'a> {
                     _ => None,
                 })
                 .unwrap_or_else(|| snapshot.protocol().clone());
+            let has_metadata_action = context
+                .schema_actions
+                .iter()
+                .any(|action| matches!(action, crate::spec::Action::Metadata(_)));
             let metadata = context
                 .schema_actions
                 .iter()
@@ -307,12 +311,61 @@ impl<'a> PlannerContext<'a> {
                     _ => None,
                 })
                 .unwrap_or_else(|| snapshot.metadata().clone());
+            if !has_metadata_action {
+                context
+                    .schema_actions
+                    .push(crate::spec::Action::Metadata(metadata.clone()));
+            }
             context.operation = Some(crate::spec::DeltaOperation::Create {
                 mode: crate::spec::SaveMode::Overwrite,
                 location: self.table_url().to_string(),
                 protocol: Box::new(protocol),
                 metadata: Box::new(metadata),
             });
+        }
+        // Validate the effective write target before `DeltaWriterExec` writes any Parquet files.
+        let (effective_protocol, effective_metadata) = context.effective_protocol_and_metadata();
+        if let Some(protocol) = effective_protocol {
+            crate::transaction::PROTOCOL
+                .can_write_to_protocol(protocol)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if protocol.supports_writer_feature(&crate::spec::TableFeature::Clustering) {
+                if !protocol.supports_writer_feature(&crate::spec::TableFeature::DomainMetadata) {
+                    return Err(DataFusionError::External(Box::new(
+                        crate::spec::DeltaError::from(
+                            crate::spec::TransactionError::TableFeaturesRequired(
+                                crate::spec::TableFeature::DomainMetadata,
+                            ),
+                        ),
+                    )));
+                }
+                if effective_metadata
+                    .is_some_and(|metadata| !metadata.partition_columns().is_empty())
+                {
+                    return Err(DataFusionError::External(Box::new(
+                        crate::spec::DeltaError::Unsupported(
+                            "A Delta table with the clustering table feature cannot be partitioned"
+                                .to_string(),
+                        ),
+                    )));
+                }
+                if let Some(snapshot) = self.table_snapshot()
+                    && !snapshot
+                        .protocol()
+                        .supports_writer_feature(&crate::spec::TableFeature::Clustering)
+                    && !context
+                        .operation
+                        .as_ref()
+                        .is_some_and(crate::spec::DeltaOperation::is_table_replace)
+                {
+                    return Err(DataFusionError::External(Box::new(
+                        crate::spec::DeltaError::Unsupported(
+                            "Enabling the clustering table feature on an existing Delta table is not supported"
+                                .to_string(),
+                        ),
+                    )));
+                }
+            }
         }
         Ok(context)
     }
