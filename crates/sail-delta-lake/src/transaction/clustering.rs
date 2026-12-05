@@ -27,7 +27,7 @@ use crate::spec::{
 };
 use crate::table::DeltaSnapshot;
 
-pub(crate) const CLUSTERING_DOMAIN: &str = "delta.clustering";
+const CLUSTERING_DOMAIN: &str = "delta.clustering";
 
 fn column_mapping_mode(configuration: &HashMap<String, String>) -> ColumnMappingMode {
     configuration
@@ -56,9 +56,7 @@ fn no_clustering_columns() -> DeltaResult<DomainMetadata> {
 
 /// Parses the clustering columns from the configuration of the `delta.clustering`
 /// metadata domain.
-pub(crate) fn parse_clustering_columns(
-    configuration: &str,
-) -> serde_json::Result<Vec<Vec<String>>> {
+fn parse_clustering_columns(configuration: &str) -> serde_json::Result<Vec<Vec<String>>> {
     serde_json::from_str::<ClusteringDomain>(configuration).map(|domain| domain.clustering_columns)
 }
 
@@ -135,7 +133,7 @@ pub(crate) fn validate_clustering_write_target(
     if !protocol.supports_writer_feature(&TableFeature::Clustering) {
         return Ok(false);
     }
-    if !protocol.supports_writer_feature(&TableFeature::DomainMetadata) {
+    if !protocol.supports_domain_metadata() {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into());
     }
     if metadata.is_some_and(|metadata| !metadata.partition_columns().is_empty()) {
@@ -319,7 +317,6 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use bytes::Bytes;
     use object_store::ObjectStore;
     use object_store::memory::InMemory;
     use url::Url;
@@ -353,16 +350,6 @@ mod tests {
         )
     }
 
-    fn log_bytes(actions: &[CommitAction]) -> DeltaResult<Bytes> {
-        let mut lines = String::new();
-        for action in actions {
-            let line = serde_json::to_string(&Action::from(action.clone()))?;
-            lines.push_str(&line);
-            lines.push('\n');
-        }
-        Ok(Bytes::from(lines))
-    }
-
     async fn snapshot_from_actions(actions: &[CommitAction]) -> DeltaResult<Arc<DeltaSnapshot>> {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let url = Url::parse("memory:///").map_err(DeltaError::generic_err)?;
@@ -370,7 +357,7 @@ mod tests {
         log_store
             .write_commit_entry(
                 0,
-                CommitOrBytes::LogBytes(log_bytes(actions)?),
+                CommitOrBytes::LogBytes(super::super::actions_to_log_bytes(actions)?),
                 Uuid::new_v4(),
             )
             .await?;
