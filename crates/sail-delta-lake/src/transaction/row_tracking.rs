@@ -366,7 +366,7 @@ pub(super) fn validate_row_tracking(
     if enabled && !supported {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::RowTracking).into());
     }
-    if supported && !protocol.supports_writer_feature(&TableFeature::DomainMetadata) {
+    if supported && !protocol.supports_domain_metadata() {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into());
     }
     // The files of an existing table need row IDs before the table can track rows. A table
@@ -523,14 +523,12 @@ mod tests {
     #[tokio::test]
     async fn validate_row_tracking_forbids_modifying_existing_materialized_columns()
     -> DeltaResult<()> {
-        use bytes::Bytes;
         use object_store::ObjectStore;
         use object_store::memory::InMemory;
         use url::Url;
         use uuid::Uuid;
 
         use crate::delta_log::{CommitOrBytes, StorageConfig, default_logstore};
-        use crate::spec::Action;
 
         let protocol = row_tracking_protocol();
         let initial_metadata = test_metadata(&[
@@ -544,17 +542,12 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let url = Url::parse("memory:///").map_err(DeltaError::generic_err)?;
         let log_store = default_logstore(store.clone(), store, &url, &StorageConfig);
-        let commit_bytes = format!(
-            "{}\n{}\n",
-            serde_json::to_string(&Action::Protocol(protocol.clone()))?,
-            serde_json::to_string(&Action::Metadata(initial_metadata))?
-        );
+        let commit_bytes = super::super::actions_to_log_bytes(&[
+            CommitAction::Protocol(protocol.clone()),
+            CommitAction::Metadata(initial_metadata),
+        ])?;
         log_store
-            .write_commit_entry(
-                0,
-                CommitOrBytes::LogBytes(Bytes::from(commit_bytes)),
-                Uuid::new_v4(),
-            )
+            .write_commit_entry(0, CommitOrBytes::LogBytes(commit_bytes), Uuid::new_v4())
             .await?;
         let snapshot = Arc::new(
             DeltaSnapshot::try_new(log_store.as_ref(), Default::default(), None, None).await?,

@@ -683,14 +683,14 @@ def test_memory_catalog_managed_delta_replace_and_cross_format_replace(spark, tm
     spark.sql(f"CREATE DATABASE {db} LOCATION '{warehouse}'").collect()
     try:
         spark.sql(f"CREATE TABLE {managed} (id INT) USING delta").collect()
-        spark.sql(f"INSERT INTO {managed} VALUES (1)").collect()
+        spark.sql(f"INSERT INTO {managed} VALUES (1)").collect()  # noqa: S608
         spark.sql(f"CREATE OR REPLACE TABLE {managed} (id BIGINT, name STRING) USING delta").collect()
-        spark.sql(f"INSERT INTO {managed} VALUES (2, 'two')").collect()
+        spark.sql(f"INSERT INTO {managed} VALUES (2, 'two')").collect()  # noqa: S608
         assert spark.table(managed).collect() == [Row(id=2, name="two")]
 
         spark.sql(f"REPLACE TABLE {managed} (id INT) USING delta").collect()
         assert spark.table(managed).collect() == []
-        spark.sql(f"INSERT INTO {managed} VALUES (3)").collect()
+        spark.sql(f"INSERT INTO {managed} VALUES (3)").collect()  # noqa: S608
         assert spark.table(managed).collect() == [Row(id=3)]
 
         # Cross-format CREATE OR REPLACE TABLE ... USING delta over an existing Parquet table succeeds.
@@ -698,7 +698,7 @@ def test_memory_catalog_managed_delta_replace_and_cross_format_replace(spark, tm
         spark.sql(f"INSERT INTO {cross} VALUES (10)")  # noqa: S608
         assert spark.table(cross).collect() == [Row(id=10)]
         spark.sql(f"CREATE OR REPLACE TABLE {cross} (id INT, tag STRING) USING delta").collect()
-        spark.sql(f"INSERT INTO {cross} VALUES (20, 'delta')").collect()
+        spark.sql(f"INSERT INTO {cross} VALUES (20, 'delta')").collect()  # noqa: S608
         assert spark.table(cross).collect() == [Row(id=20, tag="delta")]
         assert spark.sql(f"DESCRIBE DETAIL {cross}").first().format == "delta"
     finally:
