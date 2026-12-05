@@ -249,13 +249,16 @@ impl TryFrom<&ArrowDataType> for DataType {
             | ArrowDataType::FixedSizeBinary(_)
             | ArrowDataType::LargeBinary
             | ArrowDataType::BinaryView => Ok(DataType::BINARY),
-            ArrowDataType::Decimal128(p, s) => {
-                if *s < 0 {
-                    return Err(ArrowError::SchemaError(
+            ArrowDataType::Decimal32(p, s)
+            | ArrowDataType::Decimal64(p, s)
+            | ArrowDataType::Decimal128(p, s)
+            | ArrowDataType::Decimal256(p, s) => {
+                let scale = u8::try_from(*s).map_err(|_| {
+                    ArrowError::SchemaError(
                         "Negative scales are not supported in Delta".to_string(),
-                    ));
-                }
-                DataType::decimal(*p, *s as u8)
+                    )
+                })?;
+                DataType::decimal(*p, scale)
                     .map_err(|e| ArrowError::from_external_error(Box::new(e)))
             }
             ArrowDataType::Date32 | ArrowDataType::Date64 => Ok(DataType::DATE),
@@ -489,5 +492,20 @@ mod tests {
         };
         assert_eq!(value.extension_type_name(), Some(VariantType::NAME));
         Ok(())
+    }
+
+    #[test]
+    fn test_invalid_arrow_decimals_unreachable_in_pyarrow() {
+        // PyArrow refuses to construct precision-0 decimals and Decimal128 with precision > 38.
+        for arrow_type in [
+            ArrowDataType::Decimal32(0, 0),
+            ArrowDataType::Decimal128(0, 0),
+            ArrowDataType::Decimal128(39, 2),
+        ] {
+            assert!(
+                DataType::try_from(&arrow_type).is_err(),
+                "expected error for {arrow_type}"
+            );
+        }
     }
 }

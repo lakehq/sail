@@ -53,6 +53,9 @@ pub struct DeltaPlannerConfig {
     pub identity_columns_to_track: Vec<String>,
     pub table_snapshot: Option<Arc<DeltaSnapshot>>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    /// Whether the write replaces an existing table (`REPLACE TABLE ... AS SELECT`,
+    /// `CREATE OR REPLACE TABLE ... AS SELECT`, or DataFrameWriterV2 replace).
+    pub replace_table: bool,
 }
 
 impl DeltaPlannerConfig {
@@ -80,6 +83,7 @@ impl DeltaPlannerConfig {
             identity_columns_to_track: Vec::new(),
             table_snapshot: None,
             lakehouse_table: None,
+            replace_table: false,
         }
     }
 
@@ -137,6 +141,11 @@ impl DeltaPlannerConfig {
         lakehouse_table: Option<LakehouseExecutionContext>,
     ) -> Self {
         self.lakehouse_table = lakehouse_table;
+        self
+    }
+
+    pub fn with_replace_table(mut self, replace_table: bool) -> Self {
+        self.replace_table = replace_table;
         self
     }
 }
@@ -277,6 +286,60 @@ impl<'a> PlannerContext<'a> {
             operation_override,
         )?;
         self.configure_write_commit(&mut context.commit_context);
+        if self.config.replace_table
+            && let Some(snapshot) = self.table_snapshot()
+        {
+            let mut protocol = None;
+            let mut metadata = None;
+            for action in context.schema_actions.iter().rev() {
+                match action {
+                    crate::spec::Action::Protocol(p) if protocol.is_none() => {
+                        protocol = Some(p.clone());
+                    }
+                    crate::spec::Action::Metadata(m) if metadata.is_none() => {
+                        metadata = Some(m.clone());
+                    }
+                    _ => {}
+                }
+                if protocol.is_some() && metadata.is_some() {
+                    break;
+                }
+            }
+            let protocol = protocol.unwrap_or_else(|| snapshot.protocol().clone());
+            let metadata = match metadata {
+                Some(metadata) => metadata,
+                None => {
+                    let metadata = snapshot.metadata().clone();
+                    context
+                        .schema_actions
+                        .push(crate::spec::Action::Metadata(metadata.clone()));
+                    metadata
+                }
+            };
+            context.operation = Some(crate::spec::DeltaOperation::Create {
+                mode: crate::spec::SaveMode::Overwrite,
+                location: self.table_url().to_string(),
+                protocol: Box::new(protocol),
+                metadata: Box::new(metadata),
+            });
+        }
+        // Validate the effective write target before `DeltaWriterExec` writes any Parquet files.
+        let (effective_protocol, effective_metadata) = context.effective_protocol_and_metadata();
+        if let Some(protocol) = effective_protocol {
+            crate::transaction::PROTOCOL
+                .can_write_to_protocol(protocol)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            crate::transaction::clustering::validate_clustering_write_target(
+                self.table_snapshot().map(|snapshot| snapshot.protocol()),
+                protocol,
+                effective_metadata,
+                context
+                    .operation
+                    .as_ref()
+                    .is_some_and(crate::spec::DeltaOperation::is_table_replace),
+            )
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
         Ok(context)
     }
 

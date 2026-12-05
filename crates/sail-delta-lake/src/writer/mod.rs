@@ -28,7 +28,7 @@ use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
 use partitioning::partition_ranges;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
-use stats::create_add;
+use stats::{StatsSelection, create_add};
 use uuid::Uuid;
 use variant_shredding::{
     VariantShreddingConfig, VariantShreddingPlan, apply_variant_shredding_plan,
@@ -75,8 +75,14 @@ pub struct WriterConfig {
     pub write_batch_size: usize,
     /// Number of indexed columns for statistics
     pub num_indexed_cols: i32,
-    /// Specific columns to collect stats from
+    /// Specific columns to collect stats from (overrides `num_indexed_cols`)
     pub stats_columns: Option<Vec<ColumnName>>,
+    /// Columns that must always have stats collected (e.g. clustering columns),
+    /// in addition to `stats_columns` or the first `num_indexed_cols` columns.
+    pub required_stats_columns: Vec<ColumnName>,
+    /// Whether `required_stats_columns` should be matched case-insensitively
+    /// (true when column mapping is disabled).
+    pub required_stats_case_insensitive: bool,
     /// Top-level data columns that must not appear in Delta stats.
     pub stats_excluded_columns: HashSet<String>,
     /// Variant shredding behavior for data files written by this writer.
@@ -113,9 +119,22 @@ impl WriterConfig {
             write_batch_size,
             num_indexed_cols,
             stats_columns,
+            required_stats_columns: Vec::new(),
+            required_stats_case_insensitive: false,
             stats_excluded_columns,
             variant_shredding,
         }
+    }
+
+    /// Configure columns that must always have statistics collected (such as clustering columns).
+    pub fn with_required_stats_columns(
+        mut self,
+        required_stats_columns: Vec<ColumnName>,
+        case_insensitive: bool,
+    ) -> Self {
+        self.required_stats_columns = required_stats_columns;
+        self.required_stats_case_insensitive = case_insensitive;
+        self
     }
 
     /// Schema of files written to disk (without partition columns)
@@ -282,7 +301,11 @@ impl DeltaWriter {
             self.config.num_indexed_cols,
             self.config.stats_columns.clone(),
             self.config.stats_excluded_columns.clone(),
-        )?;
+        )?
+        .with_required_stats_columns(
+            self.config.required_stats_columns.clone(),
+            self.config.required_stats_case_insensitive,
+        );
 
         self.current_writer = Some(writer);
         Ok(())
@@ -360,6 +383,8 @@ pub struct PartitionWriter {
     files_written: Vec<Add>,
     num_indexed_cols: i32,
     stats_columns: Option<Vec<ColumnName>>,
+    required_stats_columns: Vec<ColumnName>,
+    required_stats_case_insensitive: bool,
     stats_excluded_columns: HashSet<String>,
     repeated_null_counts: HashMap<ColumnName, u64>,
 }
@@ -389,6 +414,8 @@ impl PartitionWriter {
             files_written: Vec::new(),
             num_indexed_cols,
             stats_columns,
+            required_stats_columns: Vec::new(),
+            required_stats_case_insensitive: false,
             stats_excluded_columns,
             repeated_null_counts: HashMap::new(),
         };
@@ -396,6 +423,16 @@ impl PartitionWriter {
             writer.reset_writer()?;
         }
         Ok(writer)
+    }
+
+    pub fn with_required_stats_columns(
+        mut self,
+        required_stats_columns: Vec<ColumnName>,
+        case_insensitive: bool,
+    ) -> Self {
+        self.required_stats_columns = required_stats_columns;
+        self.required_stats_case_insensitive = case_insensitive;
+        self
     }
 
     pub async fn write(&mut self, batch: &RecordBatch) -> Result<(), DeltaTableError> {
@@ -703,14 +740,19 @@ impl PartitionWriter {
         file_size: i64,
         metadata: &ParquetMetaData,
     ) -> Result<Add, DeltaTableError> {
+        let selection = StatsSelection {
+            num_indexed_cols: self.num_indexed_cols,
+            stats_columns: &self.stats_columns,
+            required_stats_columns: &self.required_stats_columns,
+            required_stats_case_insensitive: self.required_stats_case_insensitive,
+            stats_excluded_columns: &self.stats_excluded_columns,
+        };
         create_add(
             &self.config.partition_values,
             path.to_string(),
             file_size,
             metadata,
-            self.num_indexed_cols,
-            &self.stats_columns,
-            &self.stats_excluded_columns,
+            &selection,
             &self.repeated_null_counts,
         )
     }

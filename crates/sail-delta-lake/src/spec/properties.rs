@@ -237,15 +237,37 @@ where
     Ok(canonicalized)
 }
 
+fn is_canonical_materialized_row_tracking_property(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "delta.rowTracking.materializedRowIdColumnName"
+            | "delta.rowTracking.materializedRowCommitVersionColumnName"
+    )
+}
+
+pub(crate) fn is_materialized_row_tracking_property(key: &str) -> bool {
+    canonicalize_table_property_key(key)
+        .is_some_and(is_canonical_materialized_row_tracking_property)
+}
+
 pub(crate) fn canonicalize_and_validate_alter_table_properties(
     properties: &[(&str, &str)],
     allow_arbitrary_properties: bool,
 ) -> DeltaResult<HashMap<String, String>> {
     let mut canonicalized = HashMap::new();
     for &(key, value) in properties {
+        let canonical = canonicalize_table_property_key(key);
+        if let Some(canonical) = canonical
+            && is_canonical_materialized_row_tracking_property(canonical)
+        {
+            return Err(DeltaTableError::generic(format!(
+                "Cannot modify table property '{canonical}'"
+            )));
+        }
         let lower = key.to_ascii_lowercase();
-        if lower.starts_with("delta.")
-            && canonicalize_table_property_key(key).is_none()
+        let is_delta_key = lower.starts_with("delta.");
+        if is_delta_key
+            && canonical.is_none()
             && !lower.starts_with("delta.feature.")
             && !allow_arbitrary_properties
         {
@@ -253,8 +275,14 @@ pub(crate) fn canonicalize_and_validate_alter_table_properties(
                 "[DELTA_UNKNOWN_CONFIGURATION] Unknown configuration was specified: {key}"
             )));
         }
-        let key = canonicalize_alter_table_property_key(key);
-        if lower.starts_with("delta.") {
+        let key = if lower.starts_with("delta.feature.") {
+            lower
+        } else if is_delta_key {
+            canonical.unwrap_or(key).to_string()
+        } else {
+            key.to_string()
+        };
+        if is_delta_key {
             validate_table_property(&key, value)?;
         }
         canonicalized.insert(key, value.to_string());
@@ -287,7 +315,7 @@ pub(crate) fn canonicalize_alter_table_property_key(key: &str) -> String {
 ///
 /// Returns `Some(canonical_key)` for recognized modeled properties and aliases, and `None`
 /// for unrecognized keys that should be preserved as-is.
-fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
+pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
     match key.to_ascii_lowercase().as_str() {
         "delta.appendonly" | "append_only" | "appendonly" => Some("delta.appendOnly"),
         "delta.minreaderversion" => Some("delta.minReaderVersion"),
@@ -296,6 +324,14 @@ fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
         "delta.randomizefileprefixes" => Some("delta.randomizeFilePrefixes"),
         "delta.enabledeletionvectors" => Some("delta.enableDeletionVectors"),
         "delta.enablechangedatafeed" => Some("delta.enableChangeDataFeed"),
+        "delta.enablerowtracking" => Some("delta.enableRowTracking"),
+        "delta.rowtrackingsuspended" => Some("delta.rowTrackingSuspended"),
+        "delta.rowtracking.materializedrowidcolumnname" => {
+            Some("delta.rowTracking.materializedRowIdColumnName")
+        }
+        "delta.rowtracking.materializedrowcommitversioncolumnname" => {
+            Some("delta.rowTracking.materializedRowCommitVersionColumnName")
+        }
         "delta.checkpointinterval" | "checkpoint_interval" | "checkpointinterval" => {
             Some("delta.checkpointInterval")
         }
@@ -395,6 +431,8 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
         | "delta.enableExpiredLogCleanup"
         | "delta.enableDeletionVectors"
         | "delta.enableChangeDataFeed"
+        | "delta.enableRowTracking"
+        | "delta.rowTrackingSuspended"
         | "delta.randomizeFilePrefixes" => parse_bool(value).map(|_| ()).ok_or_else(|| {
             DeltaTableError::generic(format!("invalid boolean value for {key}: {value}"))
         }),

@@ -155,6 +155,7 @@ impl DataSource for DeltaLakeSource {
             input,
             identity_columns_to_track,
             sql_insert,
+            replace_table,
             mode,
             partition_by,
             bucket_by,
@@ -195,6 +196,7 @@ impl DataSource for DeltaLakeSource {
                     },
                     path,
                     mode,
+                    replace_table,
                     partition_by,
                     bucket_by,
                     sort_order,
@@ -487,6 +489,13 @@ impl LakeSource for DeltaLakeSource {
             .unwrap_or_default();
 
         let mut configuration = metadata_configuration;
+        if let Some(snapshot) = replace_snapshot.as_ref() {
+            crate::transaction::row_tracking::retain_for_replace(
+                snapshot.protocol(),
+                snapshot.metadata().configuration(),
+                &mut configuration,
+            );
+        }
         let metadata_schema = if !matches!(effective_mode, ColumnMappingMode::None) {
             let annotated = annotate_for_column_mapping(&kernel_schema);
             configuration.insert(
@@ -771,6 +780,7 @@ pub struct DeltaWriteNodeOptions {
     pub output: CommandOutput,
     pub path: String,
     pub mode: SinkMode,
+    pub replace_table: bool,
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
     pub sort_order: Vec<Sort>,
@@ -846,6 +856,7 @@ pub(crate) async fn plan_delta_write(
         output,
         path,
         mode,
+        replace_table,
         partition_by,
         bucket_by: _,
         sort_order,
@@ -888,7 +899,7 @@ pub(crate) async fn plan_delta_write(
         .as_str()
     {
         "static" => {}
-        "dynamic" if matches!(mode, PhysicalSinkMode::Overwrite) => {
+        "dynamic" if matches!(mode, PhysicalSinkMode::Overwrite) && !replace_table => {
             mode = PhysicalSinkMode::OverwritePartitions
         }
         "dynamic" => {}
@@ -1009,6 +1020,12 @@ pub(crate) async fn plan_delta_write(
         }
         _ => {}
     }
+    // The table is rejected here, before the write produces any data file.
+    if let Some(snapshot) = &table_snapshot {
+        crate::transaction::PROTOCOL
+            .can_write_to_protocol(snapshot.protocol())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    }
 
     let partition_by = if requested_partition_columns.is_empty() {
         requested_partition_columns
@@ -1110,7 +1127,10 @@ pub(crate) async fn plan_delta_write(
     .with_identity_columns(extract_identity_columns(Some(logical_schema)))
     .with_identity_columns_to_track(identity_columns_to_track)
     .with_table_snapshot(table_snapshot)
-    .with_lakehouse_table(lakehouse_table);
+    .with_lakehouse_table(lakehouse_table)
+    .with_replace_table(
+        replace_table && table_exists && matches!(mode, PhysicalSinkMode::Overwrite),
+    );
     let planner_ctx = PlannerContext::new(ctx, table_config);
     let planner = DeltaPhysicalPlanner::new(planner_ctx);
     planner
@@ -1367,6 +1387,12 @@ impl DeltaLakeSource {
             .iter()
             .map(|(key, _)| crate::spec::properties::canonicalize_alter_table_property_key(key))
             .collect();
+        if let Some(key) = canonical_unsets
+            .iter()
+            .find(|key| crate::spec::properties::is_materialized_row_tracking_property(key))
+        {
+            return plan_err!("Cannot unset table property '{key}'");
+        }
         validate_delta_retention_properties(ctx.session_config(), &validated_sets)?;
 
         let existing_config = snapshot.metadata().configuration().clone();

@@ -155,7 +155,7 @@ impl ProtocolChecker {
         let writer_features = protocol.writer_features().unwrap_or(&[]);
 
         for feature in reader_features {
-            if !feature.is_reader_feature() && !matches!(feature, TableFeature::Unknown) {
+            if !feature.is_reader_feature() && !matches!(feature, TableFeature::Unknown(_)) {
                 return Err(TransactionError::InvalidProtocol(format!(
                     "writer-only feature {} must not be listed in readerFeatures",
                     feature.as_str()
@@ -197,10 +197,11 @@ impl ProtocolChecker {
         Ok(())
     }
 
-    fn unsupported_reader_features_for_valid_protocol(
+    pub(crate) fn unsupported_reader_features(
         &self,
         protocol: &Protocol,
     ) -> Result<Vec<TableFeature>, TransactionError> {
+        self.validate_feature_lists(protocol)?;
         let Some(features) = self.required_reader_features(protocol)? else {
             return Ok(vec![]);
         };
@@ -210,18 +211,11 @@ impl ProtocolChecker {
             .collect::<Vec<_>>())
     }
 
-    pub(crate) fn unsupported_reader_features(
+    pub(crate) fn unsupported_writer_features(
         &self,
         protocol: &Protocol,
     ) -> Result<Vec<TableFeature>, TransactionError> {
         self.validate_feature_lists(protocol)?;
-        self.unsupported_reader_features_for_valid_protocol(protocol)
-    }
-
-    fn unsupported_writer_features_for_valid_protocol(
-        &self,
-        protocol: &Protocol,
-    ) -> Result<Vec<TableFeature>, TransactionError> {
         let Some(features) = self.required_writer_features(protocol)? else {
             return Ok(vec![]);
         };
@@ -231,17 +225,35 @@ impl ProtocolChecker {
             .collect::<Vec<_>>())
     }
 
-    pub(crate) fn unsupported_writer_features(
-        &self,
-        protocol: &Protocol,
-    ) -> Result<Vec<TableFeature>, TransactionError> {
-        self.validate_feature_lists(protocol)?;
-        self.unsupported_writer_features_for_valid_protocol(protocol)
+    pub(crate) fn has_unsupported_features(&self, protocol: &Protocol) -> bool {
+        if self.validate_feature_lists(protocol).is_err() {
+            return true;
+        }
+        let reader_unsupported = match protocol.min_reader_version() {
+            1..=2 => false,
+            3 => protocol
+                .reader_features()
+                .unwrap_or(&[])
+                .iter()
+                .any(|feature| !self.reader_features.contains(feature)),
+            _ => true,
+        };
+        if reader_unsupported {
+            return true;
+        }
+        match protocol.min_writer_version() {
+            1..=6 => false,
+            7 => protocol
+                .writer_features()
+                .unwrap_or(&[])
+                .iter()
+                .any(|feature| !self.writer_features.contains(feature)),
+            _ => true,
+        }
     }
 
     pub fn can_read_from_protocol(&self, protocol: &Protocol) -> Result<(), TransactionError> {
-        self.validate_feature_lists(protocol)?;
-        let diff = self.unsupported_reader_features_for_valid_protocol(protocol)?;
+        let diff = self.unsupported_reader_features(protocol)?;
         if !diff.is_empty() {
             return Err(TransactionError::UnsupportedTableFeatures(diff));
         }
@@ -275,10 +287,7 @@ impl ProtocolChecker {
     }
 
     pub fn supports_timestamp_ntz_schema(&self, protocol: &Protocol) -> bool {
-        protocol.min_reader_version() >= 3
-            && protocol.min_writer_version() >= 7
-            && protocol.has_reader_feature(&TableFeature::TimestampWithoutTimezone)
-            && protocol.has_writer_feature(&TableFeature::TimestampWithoutTimezone)
+        protocol.supports_reader_writer_feature(&TableFeature::TimestampWithoutTimezone)
     }
 
     pub fn supports_variant_schema(&self, protocol: &Protocol) -> bool {
@@ -318,9 +327,8 @@ impl ProtocolChecker {
     }
 
     pub fn can_write_to_protocol(&self, protocol: &Protocol) -> Result<(), TransactionError> {
-        self.validate_feature_lists(protocol)?;
         // NOTE: writers must always support all required reader features
-        let mut reader_diff = self.unsupported_reader_features_for_valid_protocol(protocol)?;
+        let mut reader_diff = self.unsupported_reader_features(protocol)?;
         // catalogManaged is unsafe for data reads until catalog-ratified commits are replayed,
         // but writes can proceed through the catalog-managed commit path when the protocol also
         // declares the matching writer feature.
@@ -332,7 +340,7 @@ impl ProtocolChecker {
         if !reader_diff.is_empty() {
             return Err(TransactionError::UnsupportedTableFeatures(reader_diff));
         }
-        let diff = self.unsupported_writer_features_for_valid_protocol(protocol)?;
+        let diff = self.unsupported_writer_features(protocol)?;
         if !diff.is_empty() {
             return Err(TransactionError::UnsupportedTableFeatures(diff));
         }
@@ -405,7 +413,8 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
     writer_features.insert(TableFeature::AppendOnly);
     writer_features.insert(TableFeature::InCommitTimestamp);
     writer_features.insert(TableFeature::TimestampWithoutTimezone);
-    // writer_features.insert(TableFeature::DomainMetadata);
+    writer_features.insert(TableFeature::DomainMetadata);
+    writer_features.insert(TableFeature::RowTracking);
     writer_features.insert(TableFeature::ColumnMapping);
     writer_features.insert(TableFeature::DeletionVectors);
     writer_features.insert(TableFeature::ChangeDataFeed);
@@ -424,6 +433,9 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
     writer_features.insert(TableFeature::VariantShredding);
     writer_features.insert(TableFeature::VariantShreddingPreview);
     writer_features.insert(TableFeature::VacuumProtocolCheck);
+    // Sail does not cluster data, which a writer is not required to do. The requirements
+    // for writers of clustered tables are in `transaction::clustering`.
+    writer_features.insert(TableFeature::Clustering);
 
     ProtocolChecker::new(reader_features, writer_features)
 });
@@ -653,15 +665,18 @@ mod tests {
         let protocol = Protocol::new(
             3,
             7,
-            Some(vec![TableFeature::Unknown]),
-            Some(vec![TableFeature::AppendOnly, TableFeature::Unknown]),
+            Some(vec![TableFeature::Unknown("mystery".to_string())]),
+            Some(vec![
+                TableFeature::AppendOnly,
+                TableFeature::Unknown("mystery".to_string()),
+            ]),
         );
 
         let err = INSTANCE.can_read_from_protocol(&protocol).unwrap_err();
         assert!(matches!(
             err,
             TransactionError::UnsupportedTableFeatures(features)
-                if features.contains(&TableFeature::Unknown)
+                if features.contains(&TableFeature::Unknown("mystery".to_string()))
         ));
     }
 

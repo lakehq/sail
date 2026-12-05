@@ -20,6 +20,13 @@ impl DeltaTypeConverter {
             return true;
         }
 
+        if let (Some((from_precision, from_scale)), Some((to_precision, to_scale))) = (
+            decimal_precision_scale(from_type),
+            decimal_precision_scale(to_type),
+        ) {
+            return decimal_widening_supported(from_precision, from_scale, to_precision, to_scale);
+        }
+
         match (from_type, to_type) {
             (
                 DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
@@ -29,11 +36,6 @@ impl DeltaTypeConverter {
                 DataType::Binary | DataType::BinaryView | DataType::LargeBinary,
                 DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
             ) => true,
-            (
-                DataType::Decimal128(from_precision, from_scale)
-                | DataType::Decimal256(from_precision, from_scale),
-                DataType::Decimal128(to_precision, to_scale),
-            ) => decimal_widening_supported(*from_precision, *from_scale, *to_precision, *to_scale),
             (from_dt, to_dt) => can_cast_types(from_dt, to_dt) || can_cast_types(to_dt, from_dt),
         }
     }
@@ -130,36 +132,37 @@ impl DeltaTypeConverter {
                 DataType::Binary | DataType::BinaryView | DataType::LargeBinary,
                 DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
             ) => Some(input_type.clone()),
-            (
-                DataType::Decimal128(table_precision, table_scale)
-                | DataType::Decimal256(table_precision, table_scale),
-                DataType::Decimal128(input_precision, input_scale),
-            ) => {
-                if decimal_widening_supported(
-                    *input_precision,
-                    *input_scale,
-                    *table_precision,
-                    *table_scale,
-                ) {
-                    Some(table_type.clone())
-                } else if decimal_widening_supported(
-                    *table_precision,
-                    *table_scale,
-                    *input_precision,
-                    *input_scale,
-                ) {
-                    Some(input_type.clone())
-                } else {
-                    return Err(DataFusionError::Plan(format!(
-                        "Cannot merge field {} from {} to {}. Decimal precision/scale mismatch.",
-                        table_field.name(),
-                        input_type,
-                        table_type
-                    )));
-                }
-            }
             (table_dt, input_dt) => {
-                if can_cast_types(table_dt, input_dt) {
+                if let (
+                    Some((table_precision, table_scale)),
+                    Some((input_precision, input_scale)),
+                ) = (
+                    decimal_precision_scale(table_dt),
+                    decimal_precision_scale(input_dt),
+                ) {
+                    if decimal_widening_supported(
+                        input_precision,
+                        input_scale,
+                        table_precision,
+                        table_scale,
+                    ) {
+                        Some(table_type.clone())
+                    } else if decimal_widening_supported(
+                        table_precision,
+                        table_scale,
+                        input_precision,
+                        input_scale,
+                    ) {
+                        Some(input_type.clone())
+                    } else {
+                        return Err(DataFusionError::Plan(format!(
+                            "Cannot merge field {} from {} to {}. Decimal precision/scale mismatch.",
+                            table_field.name(),
+                            input_type,
+                            table_type
+                        )));
+                    }
+                } else if can_cast_types(table_dt, input_dt) {
                     Some(input_type.clone())
                 } else if can_cast_types(input_dt, table_dt) {
                     Some(table_type.clone())
@@ -200,19 +203,14 @@ impl DeltaTypeConverter {
             )));
         }
 
-        match (from_type, to_type) {
-            (
-                DataType::Decimal128(from_precision, from_scale),
-                DataType::Decimal128(to_precision, to_scale),
-            ) if (from_precision > to_precision || from_scale > to_scale) => {
-                return Err(DataFusionError::Plan(format!(
-                    "Potential precision loss in decimal cast for field '{field_name}': from Decimal({from_precision},{from_scale}) to Decimal({to_precision},{to_scale})"
-                )));
-            }
-            (DataType::Int64, DataType::Int32)
-            | (DataType::Int32, DataType::Int16)
-            | (DataType::Int16, DataType::Int8) => {}
-            _ => {}
+        if let (Some((from_precision, from_scale)), Some((to_precision, to_scale))) = (
+            decimal_precision_scale(from_type),
+            decimal_precision_scale(to_type),
+        ) && (from_precision > to_precision || from_scale > to_scale)
+        {
+            return Err(DataFusionError::Plan(format!(
+                "Potential precision loss in decimal cast for field '{field_name}': from Decimal({from_precision},{from_scale}) to Decimal({to_precision},{to_scale})"
+            )));
         }
 
         Ok(())
@@ -248,6 +246,16 @@ impl DeltaTypeConverter {
 
             _ => None,
         }
+    }
+}
+
+fn decimal_precision_scale(dt: &DataType) -> Option<(u8, i8)> {
+    match dt {
+        DataType::Decimal32(precision, scale)
+        | DataType::Decimal64(precision, scale)
+        | DataType::Decimal128(precision, scale)
+        | DataType::Decimal256(precision, scale) => Some((*precision, *scale)),
+        _ => None,
     }
 }
 
@@ -374,5 +382,63 @@ mod tests {
             DeltaTypeConverter::get_wider_type(&DataType::Utf8, &DataType::Int32),
             None
         );
+    }
+
+    #[test]
+    fn test_narrow_arrow_decimal_table_source_promotion_and_cast_safety() -> Result<()> {
+        // Delta always decodes persisted table decimals to Decimal128, so cases with
+        // Decimal32/Decimal64 as the existing table/target type are verified here directly.
+        assert!(DeltaTypeConverter::can_promote_types(
+            &DataType::Decimal32(9, 2),
+            &DataType::Decimal64(15, 2)
+        ));
+        assert!(DeltaTypeConverter::can_promote_types(
+            &DataType::Decimal64(15, 2),
+            &DataType::Decimal256(20, 4)
+        ));
+        assert!(!DeltaTypeConverter::can_promote_types(
+            &DataType::Decimal128(10, 2),
+            &DataType::Decimal32(9, 2)
+        ));
+        assert!(!DeltaTypeConverter::can_promote_types(
+            &DataType::Decimal64(15, 2),
+            &DataType::Decimal32(9, 2)
+        ));
+
+        let widened_64 = DeltaTypeConverter::promote_field_types(
+            &Field::new("amount", DataType::Decimal32(9, 2), false),
+            &Field::new("amount", DataType::Decimal64(15, 2), true),
+        )?;
+        assert_eq!(widened_64.data_type(), &DataType::Decimal64(15, 2));
+
+        let widened_256 = DeltaTypeConverter::promote_field_types(
+            &Field::new("amount", DataType::Decimal64(15, 2), false),
+            &Field::new("amount", DataType::Decimal256(20, 4), true),
+        )?;
+        assert_eq!(widened_256.data_type(), &DataType::Decimal256(20, 4));
+
+        let mismatch = DeltaTypeConverter::promote_field_types(
+            &Field::new("amount", DataType::Decimal32(9, 2), false),
+            &Field::new("amount", DataType::Decimal64(10, 5), true),
+        );
+        assert!(mismatch.is_err(), "expected mismatch error: {mismatch:?}");
+
+        for (from, to) in [
+            (DataType::Decimal128(10, 2), DataType::Decimal32(9, 2)),
+            (DataType::Decimal32(9, 3), DataType::Decimal64(12, 2)),
+        ] {
+            let err = DeltaTypeConverter::validate_cast_safety(&from, &to, "amount");
+            assert!(
+                matches!(&err, Err(e) if e.to_string().contains("Potential precision loss")),
+                "expected precision loss error for {from} -> {to}: {err:?}"
+            );
+        }
+        for (from, to) in [
+            (DataType::Decimal32(9, 2), DataType::Decimal64(15, 4)),
+            (DataType::Decimal64(15, 2), DataType::Decimal256(20, 4)),
+        ] {
+            DeltaTypeConverter::validate_cast_safety(&from, &to, "amount")?;
+        }
+        Ok(())
     }
 }

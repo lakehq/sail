@@ -372,17 +372,31 @@ fn validate_and_build_header(
         );
         return None;
     }
+    let domain_metadata = match checksum.domain_metadata {
+        Some(domains) => {
+            let Some(map) = crate::spec::checksum::parse_checksum_domain_metadata(domains) else {
+                debug!(
+                    "crc-header: invalid domainMetadata entry in checksum at version \
+                     {version}; falling back to log replay"
+                );
+                return None;
+            };
+            map
+        }
+        None if checksum.protocol.may_have_domain_metadata() => {
+            debug!(
+                "crc-header: checksum at version {version} omits optional domainMetadata \
+                 for domainMetadata-enabled protocol; falling back to log replay"
+            );
+            return None;
+        }
+        None => HashMap::new(),
+    };
     let txns = checksum
         .set_transactions
         .unwrap_or_default()
         .into_iter()
         .map(|txn| (txn.app_id.clone(), txn))
-        .collect::<HashMap<_, _>>();
-    let domain_metadata = checksum
-        .domain_metadata
-        .unwrap_or_default()
-        .into_iter()
-        .map(|domain| (domain.domain.clone(), domain))
         .collect::<HashMap<_, _>>();
     let commit_timestamps =
         if version_uses_in_commit_timestamps(version, &checksum.protocol, &checksum.metadata) {
