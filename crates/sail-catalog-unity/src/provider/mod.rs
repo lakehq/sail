@@ -679,12 +679,7 @@ impl CatalogProvider for UnityCatalogProvider {
                 col.metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             )
         }) && self
-            .get_delta_commit_api(
-                &self.get_delta_client().await?,
-                &catalog_name,
-                &schema_name,
-                table,
-            )
+            .get_delta_commit_api(&catalog_name, &schema_name, table)
             .await?
             == DeltaCommitApi::V1;
 
@@ -702,7 +697,11 @@ impl CatalogProvider for UnityCatalogProvider {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                let (type_precision, type_scale) = match &col.data_type {
+                let mut unwrapped_type = &col.data_type;
+                while let DataType::Dictionary(_, value_type) = unwrapped_type {
+                    unwrapped_type = value_type.as_ref();
+                }
+                let (type_precision, type_scale) = match unwrapped_type {
                     DataType::Decimal32(precision, scale)
                     | DataType::Decimal64(precision, scale)
                     | DataType::Decimal128(precision, scale)
@@ -711,7 +710,7 @@ impl CatalogProvider for UnityCatalogProvider {
                     }
                     _ => (None, None),
                 };
-                let type_interval_type = match &col.data_type {
+                let type_interval_type = match unwrapped_type {
                     DataType::Interval(arrow::datatypes::IntervalUnit::YearMonth) => {
                         Some("YearMonth".to_string())
                     }
@@ -1180,8 +1179,7 @@ fn contains_variant_in_data_type(data_type: &DataType) -> bool {
             .iter()
             .any(|field| contains_variant_in_field(field.as_ref())),
         DataType::Dictionary(_, value_type) => {
-            is_variant_type_with_metadata(value_type, std::iter::empty())
-                || contains_variant_in_data_type(value_type)
+            contains_variant_type(value_type, std::iter::empty())
         }
         _ => false,
     }

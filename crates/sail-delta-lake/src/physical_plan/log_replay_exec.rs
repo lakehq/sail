@@ -80,8 +80,18 @@ fn take_replay_output_batch(
     if *out_rows == 0 {
         return internal_err!("DeltaLogReplayExec produced an empty output batch");
     }
-    let mut cols = Vec::with_capacity(out_col_slices.len());
-    for slices in out_col_slices.iter_mut() {
+    let (output_slices, stats_parsed_slices) = if stats_json_fallback_idx.is_some() {
+        let (last, rest) = out_col_slices.split_last_mut().ok_or_else(|| {
+            DataFusionError::Internal(
+                "DeltaLogReplayExec missing internal stats_parsed column".to_string(),
+            )
+        })?;
+        (rest, Some(last))
+    } else {
+        (out_col_slices, None)
+    };
+    let mut cols = Vec::with_capacity(output_slices.len());
+    for slices in output_slices.iter_mut() {
         if slices.is_empty() {
             return internal_err!(
                 "DeltaLogReplayExec produced an incomplete output batch (missing column slices)"
@@ -94,18 +104,27 @@ fn take_replay_output_batch(
     }
     *out_rows = 0;
 
-    if let Some(stats_json_idx) = stats_json_fallback_idx {
-        let stats_parsed = cols.pop().ok_or_else(|| {
-            DataFusionError::Internal(
-                "DeltaLogReplayExec missing internal stats_parsed column".to_string(),
-            )
-        })?;
-        if let Some(stats_json) = cols.get_mut(stats_json_idx)
-            && stats_json.null_count() > 0
-        {
-            *stats_json = coalesce_stats_json_from_stats_parsed(stats_json, &stats_parsed)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    if let (Some(stats_json_idx), Some(stats_parsed_slices)) =
+        (stats_json_fallback_idx, stats_parsed_slices)
+    {
+        if stats_parsed_slices.is_empty() {
+            return internal_err!(
+                "DeltaLogReplayExec produced an incomplete output batch (missing column slices)"
+            );
         }
+        let needs_fallback = cols
+            .get(stats_json_idx)
+            .is_some_and(|stats_json| stats_json.null_count() > 0);
+        if needs_fallback {
+            let parts: Vec<&dyn Array> = stats_parsed_slices.iter().map(|a| a.as_ref()).collect();
+            let stats_parsed =
+                concat(&parts).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+            if let Some(stats_json) = cols.get_mut(stats_json_idx) {
+                *stats_json = coalesce_stats_json_from_stats_parsed(stats_json, &stats_parsed)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            }
+        }
+        stats_parsed_slices.clear();
     }
 
     RecordBatch::try_new(Arc::clone(output_schema), cols)

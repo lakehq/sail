@@ -29,8 +29,8 @@ use sail_common_datafusion::column_features::ColumnFeaturesBuilder;
 use super::commit::is_delta_derived_property;
 use super::credentials::select_storage_credentials;
 use super::delta_api::{
-    DeltaCommitApi, delta_error_message, delta_protocol, delta_schema, delta_schema_to_wire_type,
-    get_with_resends, is_delta_already_exists_error,
+    ResolvedDeltaCommitApi, delta_error_message, delta_protocol, delta_schema,
+    delta_schema_to_wire_type, get_with_resends, is_delta_already_exists_error,
 };
 use super::{UnityCatalogProvider, ensure_table_access, is_already_exists_error, request_error};
 use crate::r#gen::ApiClient;
@@ -123,11 +123,12 @@ impl UnityCatalogProvider {
             &self.lakehouse_capabilities(),
         );
         if request.options.format.eq_ignore_ascii_case("delta") && !request.options.is_external {
-            let delta_client = self.get_delta_client().await?;
-            if self
-                .get_delta_commit_api(&delta_client, &catalog_name, &schema_name, table)
+            if let ResolvedDeltaCommitApi::V1 {
+                client: delta_client,
+                ..
+            } = self
+                .resolve_delta_commit_api(&catalog_name, &schema_name, table)
                 .await?
-                == DeltaCommitApi::V1
             {
                 let ignore_if_exists = request.options.mode.ignore_if_exists();
                 let is_write_precondition = request.options.is_write_precondition;
@@ -514,9 +515,10 @@ impl UnityCatalogProvider {
             .filter(|(key, _)| {
                 !key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY)
                     && !key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
+                    && !key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_OLD_KEY)
             })
             .collect::<Vec<_>>();
-        // Collect non-null server-required properties (excluding `io.unitycatalog.tableId`)
+        // Collect non-null server-required properties (excluding Unity table ID keys)
         // verbatim for `sail-delta-lake`, which canonicalizes Delta property aliases and
         // enforces `TBLPROPERTIES` vs `OPTIONS` precedence before writing version 0.
         // Entries with `None` are writer-generated when the protocol needs the property.
@@ -524,10 +526,12 @@ impl UnityCatalogProvider {
             .unwrap_or_default()
             .into_iter()
             .filter_map(|(key, required)| {
-                (!key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY))
-                    .then_some(required)
-                    .flatten()
-                    .map(|value| (key, value))
+                (!key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY)
+                    && !key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
+                    && !key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_OLD_KEY))
+                .then_some(required)
+                .flatten()
+                .map(|value| (key, value))
             })
             .collect();
         let initial_credentials =

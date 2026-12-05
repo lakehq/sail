@@ -196,7 +196,7 @@ pub async fn install_create_plan_storage_credentials<C: SessionExtensionAccessor
     ctx: &C,
     table: &[String],
     create_plan: &mut LakehouseCreatePlan,
-) -> CatalogResult<()> {
+) -> CatalogResult<Option<TableAccessCleanup>> {
     let (staging_table_id, initial_credentials) = create_plan
         .staged
         .as_mut()
@@ -227,7 +227,12 @@ pub async fn install_create_plan_storage_credentials<C: SessionExtensionAccessor
         None => InitialStorageCredentials::NotProvided,
     };
     install_table_storage_credentials(ctx, table, &create_plan.table, staging_table_id, initial)
-        .await
+        .await?;
+    Ok(create_plan
+        .staged
+        .is_some()
+        .then(|| table_storage_credentials_cleanup(ctx, table))
+        .flatten())
 }
 
 enum CredentialSource {

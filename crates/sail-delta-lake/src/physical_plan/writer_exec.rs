@@ -1880,7 +1880,8 @@ mod tests {
             ColumnMappingMode::Id,
             ColumnMappingBase::After(0),
             &mut v0_config,
-        );
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let v0_metadata = metadata_for_create_with_struct_type(
             v0_schema.clone(),
             vec!["grp".to_string()],

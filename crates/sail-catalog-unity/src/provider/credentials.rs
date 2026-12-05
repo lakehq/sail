@@ -11,7 +11,7 @@ use sail_common_datafusion::catalog::{
     canonical_storage_location, is_unsafe_decoded_path_segment,
 };
 
-use super::delta_api::{DeltaCommitApi, delta_error_message};
+use super::delta_api::{ResolvedDeltaCommitApi, delta_error_message};
 use super::{UnityCatalogProvider, request_error};
 use crate::delta_gen;
 
@@ -34,15 +34,13 @@ impl UnityCatalogProvider {
         request: TableStorageCredentialsRequest,
     ) -> CatalogResult<Option<TableStorageCredentials>> {
         let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
-        let client = self.get_delta_client().await?;
         // The legacy API does not issue credentials with the Delta REST API.
-        if self
-            .get_delta_commit_api(&client, &catalog_name, &schema_name, table)
+        let ResolvedDeltaCommitApi::V1 { client, .. } = self
+            .resolve_delta_commit_api(&catalog_name, &schema_name, table)
             .await?
-            == DeltaCommitApi::Preview
-        {
+        else {
             return Ok(None);
-        }
+        };
         // The response body and the error are not reported in full, since a response
         // that is not understood can contain credentials.
         let result = if let Some(table_id) = request.staging_table_id {

@@ -539,22 +539,20 @@ impl CatalogCommand {
                 } else {
                     false
                 };
-                let Some((options, create_plan)) = prepare_create_table_storage_metadata(
-                    ctx,
-                    manager,
-                    &table,
-                    options,
-                    existed_before,
-                )
-                .await?
+                let Some((options, create_plan, mut cleanup_guard)) =
+                    prepare_create_table_storage_metadata(
+                        ctx,
+                        manager,
+                        &table,
+                        options,
+                        existed_before,
+                    )
+                    .await?
                 else {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 };
-                let was_staged = options.staged.is_some();
                 let created = manager.create_table_with_credentials(&table, options).await;
-                if was_staged {
-                    remove_table_storage_credentials(ctx, &table);
-                }
+                cleanup_guard.run_now();
                 let (status, initial_credentials) = created?;
                 if let Some(entries) = initial_credentials
                     && !entries.is_empty()
@@ -1313,7 +1311,13 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
     table: &[String],
     mut options: CreateTableOptions,
     existed_before: bool,
-) -> CatalogResult<Option<(CreateTableOptions, LakehouseCreatePlan)>> {
+) -> CatalogResult<
+    Option<(
+        CreateTableOptions,
+        LakehouseCreatePlan,
+        TableAccessCleanupGuard,
+    )>,
+> {
     if options.mode.ignore_if_exists() && existed_before {
         return Ok(None);
     }
@@ -1347,41 +1351,29 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
         )
         .await?;
 
-    install_create_plan_storage_credentials(ctx, table, &mut create_plan).await?;
+    let cleanup = install_create_plan_storage_credentials(ctx, table, &mut create_plan).await?;
+    let cleanup_guard = TableAccessCleanupGuard::new(cleanup);
 
     let LakehouseCreateMaterialization::BeforeCatalogLakeSource { context, .. } =
         &create_plan.materialization
     else {
-        return Ok(Some((options, create_plan)));
+        return Ok(Some((options, create_plan, cleanup_guard)));
     };
     // The catalog may plan the storage metadata at a location it allocated and, for a
     // staged table, with properties it requires.
-    if create_plan.table.status.location.is_some() {
-        options.location = create_plan.table.status.location.clone();
+    if let Some(location) = &create_plan.table.status.location {
+        options.location = Some(location.clone());
     }
     if let Some(staged) = &create_plan.staged {
         options.properties = staged.properties.clone();
     }
     options.staged = create_plan.staged.clone();
-    let is_staged = options.staged.is_some();
-    let metadata = async {
-        let info = lake_source_create_table_info(
-            &options,
-            options.mode.is_replace(),
-            context.as_deref().cloned(),
-        )?;
-        materialize_lake_source_create_metadata(ctx, &options.format, info).await
-    }
-    .await;
-    let metadata = match metadata {
-        Ok(metadata) => metadata,
-        Err(err) => {
-            if is_staged {
-                remove_table_storage_credentials(ctx, table);
-            }
-            return Err(err);
-        }
-    };
+    let info = lake_source_create_table_info(
+        &options,
+        options.mode.is_replace(),
+        context.as_deref().cloned(),
+    )?;
+    let metadata = materialize_lake_source_create_metadata(ctx, &options.format, info).await?;
     if let Some(staged) = options.staged.as_mut() {
         staged.created_metadata = metadata.created_metadata;
     }
@@ -1398,7 +1390,7 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
         }
     }
     options.properties.extend(metadata.properties);
-    Ok(Some((options, create_plan)))
+    Ok(Some((options, create_plan, cleanup_guard)))
 }
 
 async fn prepare_created_table_storage_metadata<C: SessionExtensionAccessor>(

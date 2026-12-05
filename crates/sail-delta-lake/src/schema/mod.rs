@@ -16,8 +16,8 @@ pub use converter::{
 };
 pub use manager::{
     evolve_schema, metadata_for_create_with_struct_type, protocol_for_create,
-    protocol_for_metadata, schema_has_column_defaults, schema_has_generated_columns,
-    schema_has_identity_columns,
+    protocol_for_metadata, protocol_for_metadata_with_base, schema_has_column_defaults,
+    schema_has_generated_columns, schema_has_identity_columns,
 };
 pub(crate) use manager::{
     inject_default_expressions, inject_generation_expressions, inject_identity_columns,

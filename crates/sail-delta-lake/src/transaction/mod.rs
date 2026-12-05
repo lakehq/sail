@@ -26,7 +26,7 @@ use crate::checkpoint::{
 use crate::delta_log::cleanup::cleanup_expired_delta_log_files;
 use crate::delta_log::{CommitOrBytes, LogStoreRef, ObjectStoreRef, resolve_version_timestamp};
 use crate::options::session_user_metadata;
-use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig, catalog_managed_commit_path};
+use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig};
 use crate::spec::{
     Action, CommitAction, DeltaError, DeltaOperation, DeltaResult, Metadata, Protocol, SaveMode,
     TableFeature, Transaction, VersionChecksum, checksum_path, commit_path, logical_file_key,
@@ -1889,10 +1889,12 @@ pub(crate) async fn check_catalog_managed_commit_conflicts(
     let store = log_store.object_store(None);
     let transaction_info =
         TransactionInfo::try_new(read_snapshot, actions, operation.read_whole_table())?;
-    for version in (read_snapshot.version() + 1)..=latest_version {
+    let Some(start_version) = read_snapshot.version().checked_add(1) else {
+        return Ok(());
+    };
+    for version in start_version..=latest_version {
         let path = commits
-            .and_then(|commits| commits.commits.iter().find(|x| x.version == version))
-            .map(|commit| catalog_managed_commit_path(&commit.file_name))
+            .and_then(|commits| commits.commit_path(version))
             .unwrap_or_else(|| commit_path(version));
         let bytes = store.get(&path).await?.bytes().await?;
         let summary = WinningCommitSummary::try_from_bytes(version, &bytes)?;

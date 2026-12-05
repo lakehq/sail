@@ -186,7 +186,8 @@ where
 {
     let properties = properties.into_iter();
     managed::property_value(properties.clone(), DELTA_UNITY_TABLE_ID_KEY)
-        .or_else(|| managed::property_value(properties, DELTA_UNITY_TABLE_ID_LEGACY_KEY))
+        .or_else(|| managed::property_value(properties.clone(), DELTA_UNITY_TABLE_ID_LEGACY_KEY))
+        .or_else(|| managed::property_value(properties, DELTA_UNITY_TABLE_ID_OLD_KEY))
 }
 
 #[cfg(test)]

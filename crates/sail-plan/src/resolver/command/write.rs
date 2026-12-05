@@ -818,19 +818,13 @@ impl PlanResolver<'_> {
                                 items: vec![("path".to_string(), location)],
                             });
                         }
-                        sail_catalog::storage_credentials::install_create_plan_storage_credentials(
-                            self.ctx,
-                            &catalog_table,
-                            &mut create_plan,
-                        )
-                        .await?;
-                        if create_plan.staged.is_some() {
-                            create_plan.table.execution.access_cleanup =
-                                sail_catalog::storage_credentials::table_storage_credentials_cleanup(
-                                    self.ctx,
-                                    &catalog_table,
-                                );
-                        }
+                        create_plan.table.execution.access_cleanup =
+                            sail_catalog::storage_credentials::install_create_plan_storage_credentials(
+                                self.ctx,
+                                &catalog_table,
+                                &mut create_plan,
+                            )
+                            .await?;
                         // The catalog may stage the table and require properties for it.
                         if let Some(staged) = &create_plan.staged {
                             create_options.properties = staged.properties.clone();

@@ -1544,3 +1544,165 @@ def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejectio
     _, actions = _latest_commit(ext_path)
     (ci,) = _actions(actions, "commitInfo")
     assert ci["isBlindAppend"] is False
+
+
+def test_replace_table_column_mapping_metadata_and_commit_info_protocol(
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
+    # 1. Query REPLACE TABLE on a column-mapped table must not leak old column DEFAULT or COMMENT
+    # metadata onto same-named replacement columns (both when keeping column mapping and when
+    # replacing to an unmapped table).
+    cm_tbl = f"{database}.cm_query_replace_meta"
+    spark.sql(
+        f"CREATE TABLE {cm_tbl} ("
+        "id INT DEFAULT 42 COMMENT 'old id comment', "
+        "val STRING COMMENT 'old val comment'"
+        ") USING delta TBLPROPERTIES ("
+        "'delta.columnMapping.mode' = 'name', "
+        "'delta.feature.allowColumnDefaults' = 'supported'"
+        ")"
+    )
+    spark.sql(f"INSERT INTO {cm_tbl} VALUES (1, 'a')")
+    cm_loc = _location_to_path(_table_location(spark, cm_tbl))
+    _, v0_actions = _latest_commit(cm_loc)
+    assert v0_actions
+
+    spark.sql(
+        f"REPLACE TABLE {cm_tbl} USING delta "
+        "TBLPROPERTIES ('delta.columnMapping.mode' = 'name') "
+        "AS SELECT 2 AS id, 'b' AS val"
+    )
+    _, actions = _latest_commit(cm_loc)
+    (metadata,) = _actions(actions, "metaData")
+    fields = {f["name"]: f for f in json.loads(metadata["schemaString"])["fields"]}
+    for name in ("id", "val"):
+        meta = fields[name]["metadata"]
+        assert "delta.columnMapping.id" in meta
+        assert "delta.columnMapping.physicalName" in meta
+        for leaked_key in (
+            "CURRENT_DEFAULT",
+            "EXISTS_DEFAULT",
+            "comment",
+            "delta.generationExpression",
+            "delta.identity.start",
+            "delta.typeChanges",
+        ):
+            assert leaked_key not in meta, f"leaked {leaked_key} onto {name}: {meta}"
+    assert _rows(spark, cm_tbl, "id") == [(2, "b")]
+
+    cm_to_none = f"{database}.cm_query_replace_to_none"
+    spark.sql(
+        f"CREATE TABLE {cm_to_none} ("
+        "id INT DEFAULT 7 COMMENT 'old id'"
+        ") USING delta TBLPROPERTIES ("
+        "'delta.columnMapping.mode' = 'name', "
+        "'delta.feature.allowColumnDefaults' = 'supported'"
+        ")"
+    )
+    spark.sql(f"REPLACE TABLE {cm_to_none} USING delta AS SELECT 3 AS id")
+    cm_to_none_loc = _location_to_path(_table_location(spark, cm_to_none))
+    _, actions = _latest_commit(cm_to_none_loc)
+    (metadata,) = _actions(actions, "metaData")
+    (id_field,) = json.loads(metadata["schemaString"])["fields"]
+    assert id_field["metadata"] == {}
+    assert _rows(spark, cm_to_none, "id") == [(3,)]
+
+    # 2. Empty REPLACE TABLE CommitInfo.operationParameters.protocol records the merged protocol
+    # rather than an unmerged fresh protocol that drops existing table features.
+    empty_tbl = f"{database}.cm_empty_replace_commit_info_protocol"
+    spark.sql(
+        f"CREATE TABLE {empty_tbl} (id INT) USING delta "
+        "TBLPROPERTIES ('delta.enableRowTracking' = 'true', 'delta.columnMapping.mode' = 'name')"
+    )
+    empty_loc = _location_to_path(_table_location(spark, empty_tbl))
+    spark.sql(f"REPLACE TABLE {empty_tbl} (id INT) USING delta")
+    _, actions = _latest_commit(empty_loc)
+    (ci,) = _actions(actions, "commitInfo")
+    ci_protocol = json.loads(ci["operationParameters"]["protocol"])
+    assert ci_protocol["minReaderVersion"] == 3
+    assert ci_protocol["minWriterVersion"] == 7
+    assert {"catalogManaged", "columnMapping", "rowTracking", "domainMetadata"} <= set(ci_protocol["writerFeatures"])
+    assert {"catalogManaged", "columnMapping"} <= set(ci_protocol["readerFeatures"])
+
+    # 3. Staged CREATE and REPLACE honor mixed-case DELTA.FEATURE.*, delta.minReaderVersion /
+    # delta.minWriterVersion (valid pairs merged & stripped, invalid pairs rejected), and
+    # multi-byte UTF-8 option/property keys without panicking.
+    proto_tbl = f"{database}.cm_staged_protocol_versions"
+    spark.sql(
+        f"CREATE TABLE {proto_tbl} (id INT) USING delta "
+        "OPTIONS ('éééééé' = 'opt_val') "
+        "TBLPROPERTIES ("
+        "'DELTA.FEATURE.RowTracking' = 'supported', "
+        "'delta.minReaderVersion' = '2', "
+        "'delta.minWriterVersion' = '6', "
+        "'éééééé' = 'prop_val'"
+        ")"
+    )
+    proto_loc = _location_to_path(_table_location(spark, proto_tbl))
+    _, v0_actions = _latest_commit(proto_loc)
+    (v0_proto,) = _actions(v0_actions, "protocol")
+    (v0_meta,) = _actions(v0_actions, "metaData")
+    assert v0_proto["minReaderVersion"] == 3
+    assert v0_proto["minWriterVersion"] == 7
+    assert {"rowTracking", "domainMetadata", "columnMapping", "identityColumns"} <= set(v0_proto["writerFeatures"])
+    assert "columnMapping" in v0_proto["readerFeatures"]
+    assert v0_meta["configuration"].get("éééééé") == "prop_val"
+    for key in v0_meta["configuration"]:
+        low = key.lower()
+        assert low not in ("delta.minreaderversion", "delta.minwriterversion")
+        if unity_uses_delta_api or low != "delta.feature.catalogmanaged":
+            assert not low.startswith("delta.feature."), key
+
+    if unity_uses_delta_api:
+        uc_props = _delta_api_table_properties(unity_rest_url, proto_tbl)
+        assert uc_props.get("delta.minReaderVersion") == "3"
+        assert uc_props.get("delta.minWriterVersion") == "7"
+        assert uc_props.get("delta.feature.rowTracking") == "supported"
+        assert uc_props.get("delta.feature.columnMapping") == "supported"
+
+    bad_create = f"{database}.cm_staged_invalid_protocol_pair"
+    with pytest.raises(Exception, match="minReaderVersion 3 requires minWriterVersion 7"):
+        spark.sql(
+            f"CREATE TABLE {bad_create} (id INT) USING delta "
+            "TBLPROPERTIES ('delta.minReaderVersion' = '3', 'delta.minWriterVersion' = '2')"
+        )
+
+    # Catalog-managed REPLACE TABLE also honors mixed-case DELTA.FEATURE.* + minReader/minWriter
+    # and rejects invalid reader/writer pairs.
+    rep_tbl = f"{database}.cm_replace_protocol_versions"
+    spark.sql(f"CREATE TABLE {rep_tbl} (id INT) USING delta")
+    rep_loc = _location_to_path(_table_location(spark, rep_tbl))
+
+    with pytest.raises(Exception, match="minReaderVersion 3 requires minWriterVersion 7"):
+        spark.sql(
+            f"REPLACE TABLE {rep_tbl} (id INT) USING delta "
+            "TBLPROPERTIES ('delta.minReaderVersion' = '3', 'delta.minWriterVersion' = '2')"
+        )
+    with pytest.raises(Exception, match="minReaderVersion 3 requires minWriterVersion 7"):
+        spark.sql(
+            f"REPLACE TABLE {rep_tbl} USING delta "
+            "TBLPROPERTIES ('delta.minReaderVersion' = '3', 'delta.minWriterVersion' = '2') "
+            "AS SELECT 1 AS id"
+        )
+
+    spark.sql(
+        f"REPLACE TABLE {rep_tbl} USING delta "
+        "TBLPROPERTIES ("
+        "'DELTA.FEATURE.RowTracking' = 'supported', "
+        "'delta.minReaderVersion' = '2', "
+        "'delta.minWriterVersion' = '5'"
+        ") AS SELECT 10 AS id"
+    )
+    _, rep_actions = _latest_commit(rep_loc)
+    (rep_proto,) = _actions(rep_actions, "protocol")
+    (rep_meta,) = _actions(rep_actions, "metaData")
+    assert {"rowTracking", "domainMetadata", "columnMapping"} <= set(rep_proto["writerFeatures"])
+    assert "columnMapping" in rep_proto["readerFeatures"]
+    for key in rep_meta["configuration"]:
+        low = key.lower()
+        assert low not in ("delta.minreaderversion", "delta.minwriterversion")
+        assert not low.startswith("delta.feature.")
+    assert _rows(spark, rep_tbl, "id") == [(10,)]

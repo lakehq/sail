@@ -70,7 +70,7 @@ use crate::schema::{
     inject_default_expressions, inject_generation_expressions, inject_identity_columns,
     is_supported_type_change_for_write, metadata_for_create_with_struct_type,
     normalize_delta_schema, protocol_can_write_type_widening, protocol_for_metadata,
-    strip_column_mapping_metadata,
+    protocol_for_metadata_with_base, strip_column_mapping_metadata,
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
@@ -1566,6 +1566,12 @@ impl DeltaLakeSource {
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .log_store()
         };
+        let (effective_protocol, protocol_upgraded) =
+            if let Some(snapshot) = replace_snapshot.as_ref() {
+                merge_protocol_for_upgrade(snapshot.protocol(), &protocol)
+            } else {
+                (protocol, true)
+            };
         let operation = DeltaOperation::Create {
             mode: if replace {
                 SaveMode::Overwrite
@@ -1573,19 +1579,13 @@ impl DeltaLakeSource {
                 SaveMode::ErrorIfExists
             },
             location: table_url.to_string(),
-            protocol: Box::new(protocol.clone()),
+            protocol: Box::new(effective_protocol.clone()),
             metadata: Box::new(metadata.clone()),
         };
 
         let mut actions = Vec::new();
-        if let Some(snapshot) = replace_snapshot.as_ref() {
-            let (merged_protocol, protocol_upgraded) =
-                merge_protocol_for_upgrade(snapshot.protocol(), &protocol);
-            if protocol_upgraded {
-                actions.push(CommitAction::Protocol(merged_protocol));
-            }
-        } else {
-            actions.push(CommitAction::Protocol(protocol));
+        if protocol_upgraded {
+            actions.push(CommitAction::Protocol(effective_protocol));
         }
         actions.push(CommitAction::Metadata(metadata));
         if let Some(snapshot) = replace_snapshot.as_ref() {
@@ -1768,46 +1768,21 @@ impl DeltaLakeSource {
         // Derive the desired protocol from the new configuration and merge it with the
         // existing protocol. Features already supported by the table are preserved;
         // equivalent legacy protocol representations may use lower version numbers.
-        let desired_protocol = protocol_for_metadata(&new_metadata)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let existing_protocol = snapshot.protocol();
+        let desired_protocol =
+            protocol_for_metadata_with_base(&new_metadata, Some(existing_protocol))
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let desired_protocol = avoid_stable_type_widening_auto_upgrade_for_preview_tables(
-            snapshot.protocol(),
+            existing_protocol,
             &desired_protocol,
             new_metadata.configuration(),
         );
-
-        let existing_protocol = snapshot.protocol();
         let desired_protocol = append_only_protocol_for_existing_table(
             existing_protocol,
             &desired_protocol,
             &new_metadata,
         );
-        // Version properties request the corresponding implicit feature set, not metadata keys.
-        let reader_version = validated_sets
-            .get("delta.minReaderVersion")
-            .map(|value| value.parse::<i32>())
-            .transpose()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .unwrap_or(existing_protocol.min_reader_version());
-        let writer_version = validated_sets
-            .get("delta.minWriterVersion")
-            .map(|value| value.parse::<i32>())
-            .transpose()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .unwrap_or(existing_protocol.min_writer_version());
-        // Validate the requested pair before merging can hide an invalid reader/writer dependency.
-        if reader_version >= 3 && writer_version < 7 {
-            return plan_err!("minReaderVersion 3 requires minWriterVersion 7");
-        }
-        let version_requirements = Protocol::new(
-            reader_version,
-            writer_version,
-            (reader_version >= 3).then(Vec::new),
-            (writer_version >= 7).then(Vec::new),
-        );
-        let merged_protocol = existing_protocol
-            .merge_upgrade_requirements(&version_requirements)
-            .merge_upgrade_requirements(&desired_protocol);
+        let merged_protocol = existing_protocol.merge_upgrade_requirements(&desired_protocol);
         let has_protocol_request = validated_sets.keys().any(|key| {
             matches!(
                 key.as_str(),
@@ -2768,6 +2743,7 @@ fn create_table_protocol_and_metadata(
             .flatten()
             .unwrap_or(ColumnMappingBase::After(0));
         assign_column_mapping(&kernel_schema, effective_mode, base, &mut configuration)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
     } else {
         kernel_schema
     };
@@ -2790,7 +2766,8 @@ fn create_table_protocol_and_metadata(
         metadata = metadata.with_description(Some(comment));
     }
     let mut protocol =
-        protocol_for_metadata(&metadata).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        protocol_for_metadata_with_base(&metadata, replace_snapshot.map(DeltaSnapshot::protocol))
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
     if let Some(snapshot) = replace_snapshot {
         protocol = avoid_stable_type_widening_auto_upgrade_for_preview_tables(
             snapshot.protocol(),
@@ -2798,6 +2775,9 @@ fn create_table_protocol_and_metadata(
             metadata.configuration(),
         );
     }
+    // Protocol versions and table features are creation/replacement directives
+    // that belong to the protocol action, not `metaData.configuration`.
+    metadata = strip_protocol_properties(metadata);
     // A replaced table keeps the protocol and the catalog properties that it has.
     if let Some(table_id) = catalog_managed_table_id.filter(|_| replace_snapshot.is_none()) {
         protocol = protocol_with_catalog_managed(&protocol);
@@ -2806,10 +2786,7 @@ fn create_table_protocol_and_metadata(
     if let Some(required_protocol) = unity_required_protocol {
         protocol = protocol.merge_upgrade_requirements(required_protocol);
         validate_unity_required_protocol(&protocol)?;
-    }
-    if replace_snapshot.is_some() || unity_required_protocol.is_some() {
-        // Protocol versions and table features are creation/replacement directives
-        // that belong to the protocol action, not `metaData.configuration`.
+        // UC Delta REST API (`/delta/v1`) rejects `delta.feature.*` keys in `metaData.configuration`.
         metadata = strip_protocol_properties(metadata);
     }
     Ok((protocol, metadata))
@@ -3262,6 +3239,8 @@ fn delta_data_types_match(
     }
 }
 
+// Exact-case matching is intentional: `merge_schemas` and `promote_field_types` are case-sensitive,
+// so accepting case-mismatched names here would silently add duplicate columns to `_delta_log`.
 fn delta_struct_is_merge_subset(existing: &StructType, new: &StructType) -> bool {
     new.fields().all(|n| {
         existing

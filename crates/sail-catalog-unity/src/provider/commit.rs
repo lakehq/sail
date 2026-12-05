@@ -17,8 +17,8 @@ use sail_common_datafusion::catalog::delta::{
 };
 
 use super::delta_api::{
-    DeltaCommitApi, delta_error_type, delta_protocol, delta_schema, delta_schema_to_wire_type,
-    get_with_resends, load_table_or_probed, retry_after_header,
+    ResolvedDeltaCommitApi, delta_error_type, delta_protocol, delta_schema,
+    delta_schema_to_wire_type, get_with_resends, load_table_or_probed, retry_after_header,
 };
 use super::{UnityCatalogProvider, ensure_table_access, legacy_error_code, request_error};
 use crate::legacy_commit::legacy_commit_metadata;
@@ -32,12 +32,14 @@ impl UnityCatalogProvider {
         commit: DeltaCatalogCommit,
     ) -> CatalogResult<DeltaCommitOutcome> {
         let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
-        let delta_client = self.get_delta_client().await?;
         let (status, error, retry_after, unpublished_commit_limit, request_failed) = match self
-            .get_delta_commit_api(&delta_client, &catalog_name, &schema_name, table)
+            .resolve_delta_commit_api(&catalog_name, &schema_name, table)
             .await?
         {
-            DeltaCommitApi::V1 => {
+            ResolvedDeltaCommitApi::V1 {
+                client: delta_client,
+                ..
+            } => {
                 let request = delta_update_table_request(commit)?;
                 match delta_client
                     .update_table(catalog_name, schema_name, table.to_string(), request)
@@ -53,7 +55,7 @@ impl UnityCatalogProvider {
                     ),
                 }
             }
-            DeltaCommitApi::Preview => {
+            ResolvedDeltaCommitApi::Preview => {
                 let commit = legacy_delta_commit(commit)?;
                 let client = self.get_client().await?;
                 match client.commit(commit).await {
@@ -128,9 +130,8 @@ impl UnityCatalogProvider {
         request: DeltaRatifiedCommitRequest,
     ) -> CatalogResult<DeltaRatifiedCommitResponse> {
         let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
-        let delta_client = self.get_delta_client().await?;
-        let (api, probed_table) = self
-            .get_delta_commit_api_with_probe(&delta_client, &catalog_name, &schema_name, table)
+        let resolved_api = self
+            .resolve_delta_commit_api(&catalog_name, &schema_name, table)
             .await?;
         // The table is the one that the catalog resolved, so it is not looked up again. A
         // table that the statement itself registered is resolved without its ID, and is
@@ -161,8 +162,11 @@ impl UnityCatalogProvider {
             }
         };
         let (table_id, table_uri) = (&table_id, &table_uri);
-        let (status, error) = match api {
-            DeltaCommitApi::V1 => {
+        let (status, error) = match resolved_api {
+            ResolvedDeltaCommitApi::V1 {
+                client: delta_client,
+                probed_table,
+            } => {
                 let result = load_table_or_probed(
                     &delta_client,
                     probed_table,
@@ -186,7 +190,7 @@ impl UnityCatalogProvider {
                     Err(e) => (e.status(), e.to_string()),
                 }
             }
-            DeltaCommitApi::Preview => {
+            ResolvedDeltaCommitApi::Preview => {
                 let legacy_request = r#gen::DeltaGetCommits {
                     end_version: request.end_version,
                     start_version: request.start_version,

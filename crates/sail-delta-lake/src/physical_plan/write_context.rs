@@ -21,8 +21,8 @@ use crate::schema::{
     inject_default_expressions, inject_generation_expressions, inject_identity_columns,
     is_supported_type_change_for_schema_evolution, metadata_for_create_with_struct_type,
     normalize_delta_schema, protocol_can_write_type_widening, protocol_for_metadata,
-    resolve_physical_partition_columns, schema_contains_type_widening_metadata,
-    strip_column_mapping_metadata,
+    protocol_for_metadata_with_base, resolve_physical_partition_columns,
+    schema_contains_type_widening_metadata, strip_column_mapping_metadata,
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
@@ -199,15 +199,18 @@ impl DeltaTableReplacement {
         snapshot: &DeltaSnapshot,
         table_url: &Url,
     ) -> Result<()> {
-        let mut metadata = context
-            .schema_actions
-            .iter()
-            .rev()
-            .find_map(|action| match action {
-                Action::Metadata(metadata) => Some(metadata.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| snapshot.metadata().clone());
+        let (mut metadata, schema_overwritten) =
+            match context
+                .schema_actions
+                .iter()
+                .rev()
+                .find_map(|action| match action {
+                    Action::Metadata(metadata) => Some(metadata.clone()),
+                    _ => None,
+                }) {
+                Some(metadata) => (metadata, true),
+                None => (snapshot.metadata().clone(), false),
+            };
         let mut configuration = self.configuration.clone();
         let mode = column_mapping_mode(&configuration);
         if mode == ColumnMappingMode::None
@@ -227,6 +230,7 @@ impl DeltaTableReplacement {
             metadata = self.apply_column_mapping_mode(
                 mode,
                 metadata,
+                schema_overwritten,
                 &mut configuration,
                 context,
                 snapshot,
@@ -235,8 +239,8 @@ impl DeltaTableReplacement {
         let metadata = metadata
             .with_configuration(configuration)
             .with_description(self.description.clone());
-        let desired =
-            protocol_for_metadata(&metadata).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let desired = protocol_for_metadata_with_base(&metadata, Some(snapshot.protocol()))
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let desired =
             crate::lake_source::avoid_stable_type_widening_auto_upgrade_for_preview_tables(
                 snapshot.protocol(),
@@ -268,15 +272,20 @@ impl DeltaTableReplacement {
         &self,
         mode: ColumnMappingMode,
         metadata: Metadata,
+        schema_overwritten: bool,
         configuration: &mut HashMap<String, String>,
         context: &mut DeltaWriteContext,
         snapshot: &DeltaSnapshot,
     ) -> Result<Metadata> {
-        let schema = crate::schema::without_column_mapping_metadata(
-            &metadata
-                .parse_schema()
-                .map_err(|e| DataFusionError::External(Box::new(e)))?,
-        );
+        let schema = if schema_overwritten {
+            crate::schema::without_column_mapping_metadata(&context.final_schema)
+        } else {
+            crate::schema::without_column_mapping_metadata(
+                &metadata
+                    .parse_schema()
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            )
+        };
         let schema = if matches!(mode, ColumnMappingMode::None) {
             configuration.remove("delta.columnMapping.maxColumnId");
             schema
@@ -285,6 +294,7 @@ impl DeltaTableReplacement {
                 .map_err(|e| DataFusionError::External(Box::new(e)))?
                 .unwrap_or(ColumnMappingBase::After(0));
             assign_column_mapping(&schema, mode, base, configuration)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
         };
         context.physical_partition_columns =
             resolve_physical_partition_columns(&schema, metadata.partition_columns(), mode)?;
@@ -426,7 +436,8 @@ pub fn prepare_delta_write_context(
                     effective_mode,
                     ColumnMappingBase::After(0),
                     &mut configuration,
-                );
+                )
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 annotated_schema_opt = Some(annotated_schema.clone());
                 annotated_schema
             } else {
@@ -442,6 +453,7 @@ pub fn prepare_delta_write_context(
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let protocol = protocol_for_metadata(&metadata)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let metadata = crate::lake_source::strip_protocol_properties(metadata);
             (protocol, metadata)
         };
 

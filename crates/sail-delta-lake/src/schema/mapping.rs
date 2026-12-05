@@ -145,24 +145,21 @@ pub fn annotate_new_fields_for_column_mapping(
     let merged = merge_struct(existing, candidate, &counter);
     let last = counter.load(Ordering::Relaxed);
     let last_used = if last > start_id {
-        last - 1
+        last.saturating_sub(1)
     } else {
-        start_id - 1
+        start_id.saturating_sub(1)
     };
     (merged, last_used)
 }
 
 /// Where the column mapping of a table definition starts from.
-pub enum ColumnMappingBase<'a> {
-    /// The columns keep the column mapping that this schema has for them, and the other
-    /// columns get the IDs after the IDs of this schema.
-    Assigned(&'a StructType),
+pub enum ColumnMappingBase {
     /// Every column gets a new physical name, and an ID after this one. A new table
     /// starts after zero.
     After(i64),
 }
 
-impl ColumnMappingBase<'_> {
+impl ColumnMappingBase {
     /// Returns the base for a table that replaces the table of the snapshot, which is
     /// after the column IDs that the table has used, or `None` if the table has no
     /// column mapping.
@@ -218,25 +215,32 @@ pub(crate) fn resolve_physical_partition_columns(
 pub fn assign_column_mapping(
     schema: &StructType,
     mode: ColumnMappingMode,
-    base: ColumnMappingBase<'_>,
+    base: ColumnMappingBase,
     configuration: &mut HashMap<String, String>,
-) -> StructType {
-    let (annotated, max_column_id) = match base {
-        ColumnMappingBase::Assigned(assigned) => annotate_new_fields_for_column_mapping(
-            assigned,
-            schema,
-            compute_max_column_id(assigned) + 1,
-        ),
-        ColumnMappingBase::After(used) => {
-            annotate_new_fields_for_column_mapping(&empty_struct_type(), schema, used + 1)
-        }
-    };
+) -> crate::spec::DeltaResult<StructType> {
+    let ColumnMappingBase::After(used) = base;
+    let start_id = used
+        .checked_add(1)
+        .ok_or_else(|| crate::spec::DeltaError::generic("Column mapping ID overflow"))?;
+    let mut field_count: usize = 0;
+    visit_fields(schema, &mut |_| {
+        field_count = field_count.saturating_add(1);
+    });
+    let field_count_i64 = i64::try_from(field_count)
+        .map_err(|_| crate::spec::DeltaError::generic("Column mapping ID overflow"))?;
+    if start_id.checked_add(field_count_i64).is_none() {
+        return Err(crate::spec::DeltaError::generic(
+            "Column mapping ID overflow",
+        ));
+    }
+    let (annotated, max_column_id) =
+        annotate_new_fields_for_column_mapping(&empty_struct_type(), schema, start_id);
     configuration.insert(
         COLUMN_MAPPING_MODE_KEY.to_string(),
         mode.as_ref().to_string(),
     );
     configuration.insert(MAX_COLUMN_ID_KEY.to_string(), max_column_id.to_string());
-    annotated
+    Ok(annotated)
 }
 
 fn visit_fields(schema: &StructType, visit: &mut impl FnMut(&StructField)) {
@@ -595,7 +599,8 @@ mod tests {
                 ("kept".to_string(), "true".to_string()),
             ]);
             let mode = column_mapping_mode(&configuration);
-            let annotated = assign_column_mapping(schema, mode, base, &mut configuration);
+            let annotated = assign_column_mapping(schema, mode, base, &mut configuration)
+                .expect("assign column mapping");
             (annotated, configuration)
         };
 
@@ -622,46 +627,25 @@ mod tests {
         assert_eq!(column_ids(&annotated), ids(42));
         assert_eq!(assigned, configuration("47"));
 
-        // The columns keep the column mapping of the schema that the table is created
-        // with. The maximum column ID is not less than an ID of that schema, also for a
-        // column that the written schema does not have.
-        let created = StructType::try_new(vec![
-            mapped("id", DataType::LONG, 1, "col-id"),
-            mapped(
-                "point",
-                point(vec![
-                    mapped("x", DataType::LONG, 3, "col-x"),
-                    mapped("y", DataType::LONG, 4, "col-y"),
-                ]),
-                2,
-                "col-point",
-            ),
-            mapped("gone", DataType::LONG, 12, "col-gone"),
-        ])
-        .expect("created schema");
-        let written = without_column_mapping_metadata(&schema);
-        let (annotated, assigned) = assign(&written, ColumnMappingBase::Assigned(&created));
-        assert_eq!(
-            column_ids(&annotated),
-            [
-                ("id", 1),
-                ("point", 2),
-                ("x", 3),
-                ("y", 4),
-                ("tags", 13),
-                ("tag", 14)
-            ]
-            .map(|(name, id)| (name.to_string(), Some(id)))
+        // Untrusted maxColumnId values that would overflow i64 return an error instead of panicking.
+        let mut overflow_config = HashMap::new();
+        assert!(
+            assign_column_mapping(
+                &schema,
+                ColumnMappingMode::Name,
+                ColumnMappingBase::After(i64::MAX),
+                &mut overflow_config,
+            )
+            .is_err()
         );
-        assert_eq!(
-            annotated.field("id").and_then(column_mapping_physical_name),
-            Some("col-id")
+        assert!(
+            assign_column_mapping(
+                &schema,
+                ColumnMappingMode::Name,
+                ColumnMappingBase::After(i64::MAX - 1),
+                &mut overflow_config,
+            )
+            .is_err()
         );
-        assert_eq!(assigned, configuration("14"));
-        let written = StructType::try_new(vec![StructField::new("id", DataType::LONG, true)])
-            .expect("written schema");
-        let (annotated, assigned) = assign(&written, ColumnMappingBase::Assigned(&created));
-        assert_eq!(column_ids(&annotated), [("id".to_string(), Some(1))]);
-        assert_eq!(assigned, configuration("12"));
     }
 }

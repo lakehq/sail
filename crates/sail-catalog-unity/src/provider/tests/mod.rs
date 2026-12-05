@@ -319,9 +319,8 @@ pub(super) async fn received_user_agents(
         UnityCatalogProvider::new("test".to_string(), options_from_config("main", config)).unwrap();
     let database = Namespace::try_from(vec!["main", "default"]).unwrap();
     provider.get_database(&database).await.unwrap();
-    let client = provider.get_delta_client().await.unwrap();
     provider
-        .get_delta_commit_api(&client, "main", "default", "t")
+        .get_delta_commit_api("main", "default", "t")
         .await
         .unwrap();
 

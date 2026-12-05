@@ -136,7 +136,7 @@ fn null_legacy_int96_stats_expr(expr: Expr, data_type: &DataType, paths: &[&[Str
     if !has_matching_child || fields.iter().any(|field| field.name().is_empty()) {
         return expr;
     }
-    let mut args = Vec::with_capacity(fields.len() * 2);
+    let mut args = Vec::with_capacity(fields.len().saturating_mul(2));
     for field in fields {
         let child_expr = struct_field_expr(expr.clone(), field.name());
         let child_paths: Vec<&[String]> = paths

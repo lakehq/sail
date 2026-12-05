@@ -51,6 +51,15 @@ pub(super) enum DeltaCommitApi {
     Preview,
 }
 
+/// Resolved Delta commit API along with a lazily constructed Delta REST API client when `V1`.
+pub(super) enum ResolvedDeltaCommitApi {
+    V1 {
+        client: delta_gen::ApiClient,
+        probed_table: Option<Box<delta_gen::DeltaLoadTableResponse>>,
+    },
+    Preview,
+}
+
 /// Parses an HTTP `Retry-After` header value as either delta-seconds or an HTTP-date.
 pub(super) fn parse_retry_after(value: &str) -> Option<Duration> {
     let trimmed = value.trim();
@@ -159,13 +168,13 @@ fn transient_failure_delay<E: ApiRetryError>(error: &E, resends: u32) -> Option<
 /// table from the Delta REST API with transient-failure retries.
 pub(super) async fn load_table_or_probed(
     client: &delta_gen::ApiClient,
-    probed_table: Option<delta_gen::DeltaLoadTableResponse>,
+    probed_table: Option<Box<delta_gen::DeltaLoadTableResponse>>,
     catalog_name: &str,
     schema_name: &str,
     table: &str,
 ) -> Result<delta_gen::DeltaLoadTableResponse, delta_gen::ApiError<delta_gen::LoadTableError>> {
     match probed_table {
-        Some(response) => Ok(response),
+        Some(response) => Ok(*response),
         None => get_with_resends(|| {
             client.load_table(
                 catalog_name.to_string(),
@@ -225,15 +234,62 @@ impl UnityCatalogProvider {
     /// Determines which API the catalog has for Delta tables.
     pub(super) async fn get_delta_commit_api(
         &self,
-        client: &delta_gen::ApiClient,
         catalog_name: &str,
         schema_name: &str,
         table: &str,
     ) -> CatalogResult<DeltaCommitApi> {
+        if let Some(api) = self.fixed_delta_commit_api {
+            return Ok(api);
+        }
+        let cell = self.delta_commit_api_cell(catalog_name)?;
+        if let Some(api) = cell.get().copied() {
+            return Ok(api);
+        }
+        let client = self.get_delta_client().await?;
         let (api, _) = self
-            .get_delta_commit_api_with_probe(client, catalog_name, schema_name, table)
+            .init_delta_commit_api_with_probe(&cell, &client, catalog_name, schema_name, table)
             .await?;
         Ok(api)
+    }
+
+    /// Resolves the Delta commit API and lazily obtains a Delta REST API client only when
+    /// needed (for an uncached capability probe or a confirmed `V1` catalog).
+    pub(super) async fn resolve_delta_commit_api(
+        &self,
+        catalog_name: &str,
+        schema_name: &str,
+        table: &str,
+    ) -> CatalogResult<ResolvedDeltaCommitApi> {
+        if let Some(api) = self.fixed_delta_commit_api {
+            return match api {
+                DeltaCommitApi::V1 => Ok(ResolvedDeltaCommitApi::V1 {
+                    client: self.get_delta_client().await?,
+                    probed_table: None,
+                }),
+                DeltaCommitApi::Preview => Ok(ResolvedDeltaCommitApi::Preview),
+            };
+        }
+        let cell = self.delta_commit_api_cell(catalog_name)?;
+        if let Some(api) = cell.get().copied() {
+            return match api {
+                DeltaCommitApi::V1 => Ok(ResolvedDeltaCommitApi::V1 {
+                    client: self.get_delta_client().await?,
+                    probed_table: None,
+                }),
+                DeltaCommitApi::Preview => Ok(ResolvedDeltaCommitApi::Preview),
+            };
+        }
+        let client = self.get_delta_client().await?;
+        let (api, probed_table) = self
+            .init_delta_commit_api_with_probe(&cell, &client, catalog_name, schema_name, table)
+            .await?;
+        match api {
+            DeltaCommitApi::V1 => Ok(ResolvedDeltaCommitApi::V1 {
+                client,
+                probed_table: probed_table.map(Box::new),
+            }),
+            DeltaCommitApi::Preview => Ok(ResolvedDeltaCommitApi::Preview),
+        }
     }
 
     /// Determines which API the catalog has for Delta tables with per-catalog single-flight
@@ -252,20 +308,14 @@ impl UnityCatalogProvider {
     ///     Delta error envelope) missing -> `DeltaCommitApi::Preview`
     ///   - Otherwise (e.g. genuine `401`/`403` auth errors) -> surface error without caching
     /// - Transient failures (`429`/`5xx`/network) -> surface error without caching
-    pub(super) async fn get_delta_commit_api_with_probe(
+    async fn init_delta_commit_api_with_probe(
         &self,
+        cell: &OnceCell<DeltaCommitApi>,
         client: &delta_gen::ApiClient,
         catalog_name: &str,
         schema_name: &str,
         table: &str,
     ) -> CatalogResult<(DeltaCommitApi, Option<delta_gen::DeltaLoadTableResponse>)> {
-        if let Some(api) = self.fixed_delta_commit_api {
-            return Ok((api, None));
-        }
-        let cell = self.delta_commit_api_cell(catalog_name)?;
-        if let Some(api) = cell.get().copied() {
-            return Ok((api, None));
-        }
         let mut probed_table = None;
         let api = *cell
             .get_or_try_init(|| async {
@@ -379,10 +429,6 @@ impl UnityCatalogProvider {
         resolved: &LakehouseResolvedTable,
     ) -> CatalogResult<DeltaCatalogState> {
         let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
-        let client = self.get_delta_client().await?;
-        let (api, probed_table) = self
-            .get_delta_commit_api_with_probe(&client, &catalog_name, &schema_name, table)
-            .await?;
         let from_properties = |registered_before_log| {
             let catalog_managed = resolved
                 .status
@@ -399,10 +445,16 @@ impl UnityCatalogProvider {
                 registered_before_log,
             }
         };
-        if api == DeltaCommitApi::Preview {
+        let ResolvedDeltaCommitApi::V1 {
+            client,
+            probed_table,
+        } = self
+            .resolve_delta_commit_api(&catalog_name, &schema_name, table)
+            .await?
+        else {
             // The legacy API registers a table before version 0 of the table is written.
             return Ok(from_properties(true));
-        }
+        };
         let result =
             load_table_or_probed(&client, probed_table, &catalog_name, &schema_name, table).await;
         match result {

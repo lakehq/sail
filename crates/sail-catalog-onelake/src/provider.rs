@@ -25,8 +25,7 @@ use sail_catalog_unity::{UnityCatalogOptions, UnityCatalogProvider};
 use sail_common::utils::http::SAIL_USER_AGENT;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
 use sail_common_datafusion::catalog::{
-    DatabaseStatus, ReplacementAuthority, ScopedTableStorageCredentials, TableKind, TableStatus,
-    TableStorageCredentials,
+    DatabaseStatus, ScopedTableStorageCredentials, TableKind, TableStatus, TableStorageCredentials,
 };
 use tokio::sync::OnceCell;
 use url::Url;
@@ -350,9 +349,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
             && let Some(abfss) = normalize_onelake_location(&replacement.location)
         {
             replacement.location = abfss.clone();
-            if let ReplacementAuthority::DeltaInPlaceReplace { execution, .. } =
-                &mut replacement.authority
-            {
+            if let Some(execution) = replacement.authority.execution_mut() {
                 execution.table_identity.table_uri = Some(abfss);
             }
         }
