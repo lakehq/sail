@@ -18,7 +18,7 @@ from pyspark.sql import Row
 from pyspark.sql import functions as F  # noqa: N812
 
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
-from pysail.tests._dev.spark.delta.utils import _commits, _effective, _settings
+from pysail.tests._dev.spark.delta.utils import _commits, _effective, _settings, _table_name
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -29,10 +29,6 @@ _ROW_TRACKING = "'delta.enableRowTracking' = 'true'"
 _DELETION_VECTORS = "'delta.enableDeletionVectors' = 'true'"
 _ROW_ID_COLUMN = "delta.rowTracking.materializedRowIdColumnName"
 _ROW_COMMIT_VERSION_COLUMN = "delta.rowTracking.materializedRowCommitVersionColumnName"
-
-
-def _table_name(prefix: str) -> str:
-    return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
 
 def _row_tracking_state(path: Path) -> dict:
@@ -315,7 +311,9 @@ def test_table_with_row_tracking_property_without_the_feature_is_refused(spark, 
     assert "writerFeatures" not in _effective(path, "protocol")
     metadata = _effective(path, "metaData")
     metadata["configuration"] = {**metadata.get("configuration", {}), "delta.enableRowTracking": "true"}
-    (path / "_delta_log" / "00000000000000000001.json").write_text(json.dumps({"metaData": metadata}) + "\n")
+    (path / "_delta_log" / "00000000000000000001.json").write_text(
+        json.dumps({"metaData": metadata}) + "\n", encoding="utf-8"
+    )
     spark.sql(f"CREATE TABLE {name} USING delta LOCATION '{escape_sql_string_literal(str(path))}'").collect()
     try:
         for statement in [
@@ -492,7 +490,9 @@ def test_row_tracking_supported_suspended_and_property_validation(spark, tmp_pat
     try:
         assert _effective(canon_path, "metaData")["configuration"]["delta.enableRowTracking"] == "true"
         with pytest.raises(Exception, match=r"invalid boolean value"):
-            spark.sql(f"ALTER TABLE {canon_name} SET TBLPROPERTIES ('delta.rowTrackingSuspended' = 'not_a_bool')")
+            spark.sql(
+                f"ALTER TABLE {canon_name} SET TBLPROPERTIES ('delta.rowTrackingSuspended' = 'not_a_bool')"
+            ).collect()
         # Tombstoned delta.rowTracking domain is ignored on subsequent writes.
         v_tomb = max(_commits(canon_path)) + 1
         (canon_path / "_delta_log" / f"{v_tomb:020d}.json").write_text(
@@ -570,7 +570,12 @@ def test_row_tracking_enable_on_replace_empty_and_rtas(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-def _write_crafted_row_tracking_v0(path: Path, domain_configuration: str) -> None:
+def _write_crafted_row_tracking_v0(
+    path: Path,
+    domain_configuration: str | None = None,
+    *,
+    configuration: dict[str, str] | None = None,
+) -> None:
     log_dir = path / "_delta_log"
     log_dir.mkdir(parents=True, exist_ok=True)
     protocol = {
@@ -584,29 +589,38 @@ def _write_crafted_row_tracking_v0(path: Path, domain_configuration: str) -> Non
         "type": "struct",
         "fields": [{"name": "id", "type": "long", "nullable": True, "metadata": {}}],
     }
+    effective_configuration = (
+        configuration
+        if configuration is not None
+        else {
+            "delta.enableRowTracking": "true",
+            _ROW_ID_COLUMN: "_row-id-col-crafted",
+            _ROW_COMMIT_VERSION_COLUMN: "_row-commit-version-col-crafted",
+        }
+    )
     metadata = {
         "metaData": {
             "id": str(uuid.uuid4()),
             "format": {"provider": "parquet", "options": {}},
             "schemaString": json.dumps(schema),
             "partitionColumns": [],
-            "configuration": {
-                "delta.enableRowTracking": "true",
-                _ROW_ID_COLUMN: "_row-id-col-crafted",
-                _ROW_COMMIT_VERSION_COLUMN: "_row-commit-version-col-crafted",
-            },
+            "configuration": effective_configuration,
             "createdTime": 0,
         }
     }
-    domain = {
-        "domainMetadata": {
-            "domain": "delta.rowTracking",
-            "configuration": domain_configuration,
-            "removed": False,
-        }
-    }
+    actions: list[dict[str, object]] = [protocol, metadata]
+    if domain_configuration is not None:
+        actions.append(
+            {
+                "domainMetadata": {
+                    "domain": "delta.rowTracking",
+                    "configuration": domain_configuration,
+                    "removed": False,
+                }
+            }
+        )
     (log_dir / "00000000000000000000.json").write_text(
-        "\n".join(json.dumps(action) for action in (protocol, metadata, domain)) + "\n",
+        "\n".join(json.dumps(action) for action in actions) + "\n",
         encoding="utf-8",
     )
 
@@ -681,33 +695,7 @@ def test_row_tracking_rejects_missing_materialized_column_names_on_corrupt_log(s
     ]
     for label, configuration, expected_missing in cases:
         corrupt_path = tmp_path / f"rt_corrupt_{label}"
-        log_dir = corrupt_path / "_delta_log"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        protocol = {
-            "protocol": {
-                "minReaderVersion": 1,
-                "minWriterVersion": 7,
-                "writerFeatures": ["appendOnly", "invariants", "rowTracking", "domainMetadata"],
-            }
-        }
-        schema = {
-            "type": "struct",
-            "fields": [{"name": "id", "type": "long", "nullable": True, "metadata": {}}],
-        }
-        metadata = {
-            "metaData": {
-                "id": str(uuid.uuid4()),
-                "format": {"provider": "parquet", "options": {}},
-                "schemaString": json.dumps(schema),
-                "partitionColumns": [],
-                "configuration": configuration,
-                "createdTime": 0,
-            }
-        }
-        (log_dir / "00000000000000000000.json").write_text(
-            json.dumps(protocol) + "\n" + json.dumps(metadata) + "\n",
-            encoding="utf-8",
-        )
+        _write_crafted_row_tracking_v0(corrupt_path, configuration=configuration)
         with pytest.raises(Exception, match=rf"{expected_missing}.*required"):
             single_row.write.format("delta").mode("append").save(str(corrupt_path))
         assert list(_commits(corrupt_path)) == [0]
