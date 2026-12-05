@@ -164,18 +164,20 @@ fn parse_normalized_prefix(raw: &str) -> Option<NormalizedPrefix> {
     None
 }
 
-/// Returns a specificity rank if `prefix` covers `target` on a path segment boundary.
+/// Specificity rank for a covering prefix match:
+/// `(kind, raw_match_len, segment_len, exact_raw)`.
 ///
-/// Full URL prefixes always outrank scheme-only prefixes, longer URL prefixes outrank
-/// shorter ancestors, and exact raw-segment matches outrank percent-decoded fallback
-/// matches of the same length.
-fn prefix_covers(
-    prefix: &NormalizedPrefix,
-    target: &NormalizedPrefix,
-) -> Option<(u8, usize, bool)> {
+/// Full URL prefixes (`kind = 1`) always outrank scheme-only prefixes (`kind = 0`).
+/// Among full URL prefixes, a longer verbatim-matching raw path prefix outranks a
+/// shorter one, longer decoded segment prefixes outrank shorter ancestors, and exact
+/// raw-segment matches outrank percent-decoded fallback matches of the same length.
+type PrefixRank = (u8, usize, usize, bool);
+
+/// Returns a specificity rank if `prefix` covers `target` on a path segment boundary.
+fn prefix_covers(prefix: &NormalizedPrefix, target: &NormalizedPrefix) -> Option<PrefixRank> {
     match (prefix, target) {
         (NormalizedPrefix::SchemeOnly(p_scheme), target) if target.scheme() == p_scheme => {
-            Some((0, p_scheme.len(), false))
+            Some((0, 0, p_scheme.len(), false))
         }
         (
             NormalizedPrefix::Url {
@@ -194,8 +196,13 @@ fn prefix_covers(
             && p_authority == t_authority
             && t_segments.starts_with(p_segments) =>
         {
-            let exact_raw = t_raw_segments.starts_with(p_raw_segments);
-            Some((1, p_segments.len(), exact_raw))
+            let raw_match_len = p_raw_segments
+                .iter()
+                .zip(t_raw_segments.iter())
+                .take_while(|(p, t)| p == t)
+                .count();
+            let exact_raw = raw_match_len == p_raw_segments.len();
+            Some((1, raw_match_len, p_segments.len(), exact_raw))
         }
         _ => None,
     }
@@ -217,15 +224,15 @@ fn is_routable_disjoint_prefix_parsed(raw: &str, prefix: &NormalizedPrefix) -> b
 
 /// Rewrites the leading `table_prefix` segments of a strict sub-prefix entry to match
 /// `trimmed_table_location`'s raw spelling when they differ in percent-encoding (e.g.
-/// `my%20table/data` under `my table`), so `storage_route_url` produces a prefix matching
-/// Iceberg's raw `StoreContext` object paths.
+/// `my%20table/data` under `my table`), returning `Some(aligned_location)` when rewritten
+/// so `storage_route_url` produces a prefix matching Iceberg's raw `StoreContext` object
+/// paths, or `None` when no alignment is needed.
 fn align_subprefix_location(
     trimmed_table_location: &str,
     table_prefix: &NormalizedPrefix,
-    entry_raw: &str,
     entry_prefix: &NormalizedPrefix,
-) -> String {
-    if let Some((_, _, false)) = prefix_covers(table_prefix, entry_prefix)
+) -> Option<String> {
+    if let Some((_, _, _, false)) = prefix_covers(table_prefix, entry_prefix)
         && let (
             NormalizedPrefix::Url {
                 raw_segments: table_raw,
@@ -240,9 +247,9 @@ fn align_subprefix_location(
         && !trailing.is_empty()
     {
         let base = trimmed_table_location.trim_end_matches('/');
-        return format!("{base}/{}", trailing.join("/"));
+        return Some(format!("{base}/{}", trailing.join("/")));
     }
-    entry_raw.trim().to_string()
+    None
 }
 
 fn non_empty_secret(config: &HashMap<String, String>, key: &str) -> Option<String> {
@@ -456,7 +463,29 @@ fn extract_credential(
     }
 }
 
-type PrefixRank = (u8, usize, bool);
+fn extract_covering_credential(
+    entry: &crate::r#gen::StorageCredential,
+    entry_prefix: &NormalizedPrefix,
+    target_location: &str,
+    catalog_props: &HashMap<String, String>,
+    table_config: Option<&HashMap<String, String>>,
+    s3_defaults: Option<&S3Endpoint>,
+) -> CatalogResult<Option<TableStorageCredentials>> {
+    let location_hint = if is_routable_url(&entry.prefix) {
+        entry.prefix.as_str()
+    } else {
+        target_location
+    };
+    extract_credential(
+        entry_prefix.scheme(),
+        location_hint,
+        &entry.config,
+        catalog_props,
+        table_config,
+        Some(&entry.config),
+        s3_defaults,
+    )
+}
 
 fn try_match_covering_entry(
     entry: &crate::r#gen::StorageCredential,
@@ -470,18 +499,12 @@ fn try_match_covering_entry(
     let Some(rank) = prefix_covers(entry_prefix, target_prefix) else {
         return Ok(None);
     };
-    let location_hint = if is_routable_url(&entry.prefix) {
-        entry.prefix.as_str()
-    } else {
-        target_location
-    };
-    let Some(credentials) = extract_credential(
-        entry_prefix.scheme(),
-        location_hint,
-        &entry.config,
+    let Some(credentials) = extract_covering_credential(
+        entry,
+        entry_prefix,
+        target_location,
         catalog_props,
         table_config,
-        Some(&entry.config),
         s3_defaults,
     )?
     else {
@@ -578,31 +601,40 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
     }
 
     let mut best_table_match: Option<(PrefixRank, TableStorageCredentials)> = None;
-    let mut additional: Vec<(NormalizedPrefix, ScopedTableStorageCredentials)> = Vec::new();
+    let mut additional: Vec<(NormalizedPrefix, PrefixRank, ScopedTableStorageCredentials)> =
+        Vec::new();
 
     if let Some(entries) = storage_credentials {
+        let mut usable_prefixes: Vec<NormalizedPrefix> = Vec::new();
+        let mut disjoint_entries: Vec<(&str, NormalizedPrefix, TableStorageCredentials)> =
+            Vec::new();
+
+        // Pass 1: extract credentials once for every usable entry and record all usable
+        // prefixes so Pass 2 can make order-independent alignment decisions.
         for entry in entries {
             let Some(entry_prefix) = parse_normalized_prefix(&entry.prefix) else {
                 continue;
             };
-            if let Some((rank, credentials)) = try_match_covering_entry(
-                entry,
-                &entry_prefix,
-                trimmed_table_location,
-                &table_prefix,
-                catalog_props,
-                table_config,
-                None,
-            )? {
+            if let Some(rank) = prefix_covers(&entry_prefix, &table_prefix) {
+                let Some(credentials) = extract_covering_credential(
+                    entry,
+                    &entry_prefix,
+                    trimmed_table_location,
+                    catalog_props,
+                    table_config,
+                    None,
+                )?
+                else {
+                    continue;
+                };
+                usable_prefixes.push(entry_prefix);
                 if best_table_match
                     .as_ref()
                     .is_none_or(|(best_rank, _)| rank >= *best_rank)
                 {
                     best_table_match = Some((rank, credentials));
                 }
-            } else if prefix_covers(&entry_prefix, &table_prefix).is_none()
-                && is_routable_disjoint_prefix_parsed(&entry.prefix, &entry_prefix)
-            {
+            } else if is_routable_disjoint_prefix_parsed(&entry.prefix, &entry_prefix) {
                 let Some(credentials) = extract_credential(
                     entry_prefix.scheme(),
                     &entry.prefix,
@@ -615,22 +647,50 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
                 else {
                     continue;
                 };
-                let aligned_location = align_subprefix_location(
-                    trimmed_table_location,
-                    &table_prefix,
-                    &entry.prefix,
-                    &entry_prefix,
-                );
-                let dedup_key = parse_normalized_prefix(&aligned_location).unwrap_or(entry_prefix);
-                let scoped = ScopedTableStorageCredentials {
-                    location: aligned_location,
-                    credentials,
+                usable_prefixes.push(entry_prefix.clone());
+                disjoint_entries.push((entry.prefix.as_str(), entry_prefix, credentials));
+            }
+        }
+
+        // Pass 2: install disjoint entries, rewriting percent-mismatched sub-prefixes only
+        // when no higher-ranked usable entry already covers the aligned prefix.
+        for (entry_raw, entry_prefix, credentials) in disjoint_entries {
+            let (aligned_location, dedup_key, rank) = if let Some(aligned_location) =
+                align_subprefix_location(trimmed_table_location, &table_prefix, &entry_prefix)
+            {
+                let Some(aligned_prefix) = parse_normalized_prefix(&aligned_location) else {
+                    continue;
                 };
-                if let Some((_, existing)) = additional.iter_mut().find(|(k, _)| k == &dedup_key) {
-                    *existing = scoped;
-                } else {
-                    additional.push((dedup_key, scoped));
+                let Some(entry_rank) = prefix_covers(&entry_prefix, &aligned_prefix) else {
+                    continue;
+                };
+                if usable_prefixes.iter().any(|other| {
+                    prefix_covers(other, &aligned_prefix)
+                        .is_some_and(|other_rank| other_rank > entry_rank)
+                }) {
+                    continue;
                 }
+                (aligned_location, aligned_prefix, entry_rank)
+            } else {
+                let Some(entry_rank) = prefix_covers(&entry_prefix, &entry_prefix) else {
+                    continue;
+                };
+                (entry_raw.trim().to_string(), entry_prefix, entry_rank)
+            };
+
+            let scoped = ScopedTableStorageCredentials {
+                location: aligned_location,
+                credentials,
+            };
+            if let Some((_, existing_rank, existing)) =
+                additional.iter_mut().find(|(k, _, _)| k == &dedup_key)
+            {
+                if rank >= *existing_rank {
+                    *existing_rank = rank;
+                    *existing = scoped;
+                }
+            } else {
+                additional.push((dedup_key, rank, scoped));
             }
         }
 
@@ -648,26 +708,29 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             if best_table_match.is_some()
                 && matches!(
                     prefix_covers(&table_prefix, &extra_prefix),
-                    Some((_, _, true))
+                    Some((_, _, _, true))
                 )
             {
                 continue;
             }
-            if additional.iter().any(|(prefix, _)| {
-                matches!(prefix_covers(prefix, &extra_prefix), Some((_, _, true)))
+            if additional.iter().any(|(prefix, _, _)| {
+                matches!(prefix_covers(prefix, &extra_prefix), Some((_, _, _, true)))
             }) {
                 continue;
             }
-            if let Some(credentials) = find_best_covering_credential(
-                trimmed_extra,
-                &extra_prefix,
-                catalog_props,
-                table_config,
-                None,
-                entries,
-            )? {
+            if let Some(rank) = prefix_covers(&extra_prefix, &extra_prefix)
+                && let Some(credentials) = find_best_covering_credential(
+                    trimmed_extra,
+                    &extra_prefix,
+                    catalog_props,
+                    table_config,
+                    None,
+                    entries,
+                )?
+            {
                 additional.push((
                     extra_prefix,
+                    rank,
                     ScopedTableStorageCredentials {
                         location: trimmed_extra.to_string(),
                         credentials,
@@ -688,7 +751,7 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             credentials,
         });
     }
-    result.extend(additional.into_iter().map(|(_, scoped)| scoped));
+    result.extend(additional.into_iter().map(|(_, _, scoped)| scoped));
 
     if !result.is_empty() {
         return Ok(result);
@@ -716,10 +779,10 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             if !is_routable_disjoint_prefix_parsed(trimmed_extra, &extra_prefix)
                 || matches!(
                     prefix_covers(&table_prefix, &extra_prefix),
-                    Some((_, _, true))
+                    Some((_, _, _, true))
                 )
                 || legacy_extra_prefixes.iter().any(|prefix| {
-                    matches!(prefix_covers(prefix, &extra_prefix), Some((_, _, true)))
+                    matches!(prefix_covers(prefix, &extra_prefix), Some((_, _, _, true)))
                 })
             {
                 continue;
