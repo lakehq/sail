@@ -1842,6 +1842,123 @@ def test_multi_prefix_ancestor_clamping_out_of_root_and_percent_subprefix(
             spark.sql(f"DROP TABLE IF EXISTS {tbl}").collect()
 
 
+def test_percent_encoded_subprefix_order_independence_and_refresh(
+    spark: SparkSession,
+    remote: str,
+    vending_catalog: _VendingProxy,
+) -> None:
+    """Verify exact-raw routes beat percent-mismatched sub-prefixes in both array orders across read, write, and refresh."""
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {NAMESPACE}").collect()
+    uid = uuid.uuid4().hex[:8]
+
+    def _entries_for(
+        case_kind: Literal["sub_valid_first", "sub_invalid_first", "root_valid_first", "root_invalid_first"],
+        loc: str,
+        unencoded: str,
+        *,
+        expires_at_ms: int,
+    ) -> list[dict[str, Any]]:
+        valid_cfg = vending_catalog.s3_credential_config(valid=True, expires_at_ms=expires_at_ms)
+        invalid_cfg = vending_catalog.s3_credential_config(valid=False, expires_at_ms=expires_at_ms)
+        if case_kind == "sub_valid_first":
+            return [
+                {"prefix": f"{loc}/metadata", "config": dict(valid_cfg)},
+                {"prefix": f"{loc}/data", "config": dict(valid_cfg)},
+                {"prefix": f"{unencoded}/data", "config": dict(invalid_cfg)},
+            ]
+        if case_kind == "sub_invalid_first":
+            return [
+                {"prefix": f"{unencoded}/data", "config": dict(invalid_cfg)},
+                {"prefix": f"{loc}/data", "config": dict(valid_cfg)},
+                {"prefix": f"{loc}/metadata", "config": dict(valid_cfg)},
+            ]
+        if case_kind == "root_valid_first":
+            return [
+                {"prefix": loc, "config": dict(valid_cfg)},
+                {"prefix": f"{unencoded}/data", "config": dict(invalid_cfg)},
+            ]
+        return [
+            {"prefix": f"{unencoded}/data", "config": dict(invalid_cfg)},
+            {"prefix": loc, "config": dict(valid_cfg)},
+        ]
+
+    case_kinds: tuple[
+        Literal["sub_valid_first", "sub_invalid_first", "root_valid_first", "root_invalid_first"], ...
+    ] = (
+        "sub_valid_first",
+        "sub_invalid_first",
+        "root_valid_first",
+        "root_invalid_first",
+    )
+    cases = [
+        (
+            kind,
+            _unique_name(f"pct_ord_{kind}"),
+            f"s3://{_BUCKET}/demo/my%20table_{kind}_{uid}",
+            f"s3://{_BUCKET}/demo/my table_{kind}_{uid}",
+        )
+        for kind in case_kinds
+    ]
+
+    try:
+        # Phase 1: create, write, and read each table with long-TTL credentials in that exact array order.
+        long_exp_ms = int(time.time() * 1000) + _LONG_EXPIRY_MS
+        for kind, tbl_name, loc, unencoded in cases:
+            tbl = f"{NAMESPACE}.{tbl_name}"
+            vending_catalog.set_policy(
+                tbl_name,
+                _TableVendPolicy(
+                    mode="storage_credentials",
+                    raw_storage_credentials=_entries_for(kind, loc, unencoded, expires_at_ms=long_exp_ms),
+                ),
+            )
+            spark.sql(f"CREATE TABLE {tbl} (id BIGINT) USING iceberg LOCATION '{loc}'").collect()
+            spark.sql(f"INSERT INTO {tbl} VALUES (1)").collect()
+
+        with spark_session_factory(remote) as sessions:
+            fresh_read = sessions.create()
+            for kind, tbl_name, _loc, _unencoded in cases:
+                tbl = f"{NAMESPACE}.{tbl_name}"
+                assert [r.id for r in fresh_read.sql(f"SELECT id FROM {tbl} ORDER BY id").collect()] == [1], kind
+
+        # Phase 2: install short-TTL routes, wait past expiry, then refresh via GET /credentials in the
+        # exact same array order and verify both write and read succeed.
+        short_exp_ms = int(time.time() * 1000) + 5_000
+        refresh_exp_ms = int(time.time() * 1000) + _LONG_EXPIRY_MS
+        for kind, tbl_name, loc, unencoded in cases:
+            vending_catalog.set_policy(
+                tbl_name,
+                _TableVendPolicy(
+                    mode="storage_credentials",
+                    raw_storage_credentials=_entries_for(kind, loc, unencoded, expires_at_ms=short_exp_ms),
+                    credentials_raw_storage_credentials=_entries_for(
+                        kind, loc, unencoded, expires_at_ms=refresh_exp_ms
+                    ),
+                ),
+            )
+
+        with spark_session_factory(remote) as sessions:
+            fresh = sessions.create()
+            for kind, tbl_name, _loc, _unencoded in cases:
+                tbl = f"{NAMESPACE}.{tbl_name}"
+                assert [r.id for r in fresh.sql(f"SELECT id FROM {tbl} ORDER BY id").collect()] == [1], kind
+
+            _wait_past_ms(short_exp_ms)
+
+            for kind, tbl_name, _loc, _unencoded in cases:
+                tbl = f"{NAMESPACE}.{tbl_name}"
+                start = vending_catalog.mark()
+                fresh.sql(f"INSERT INTO {tbl} VALUES (2)").collect()
+                assert [r.id for r in fresh.sql(f"SELECT id FROM {tbl} ORDER BY id").collect()] == [1, 2], kind
+                assert (f"{NAMESPACE}/tables/{tbl_name}/credentials", 200) in _load_credentials_requests(
+                    vending_catalog, start
+                ), kind
+    finally:
+        for _kind, tbl_name, _loc, _unencoded in cases:
+            vending_catalog.clear_policy(tbl_name)
+            spark.sql(f"DROP TABLE IF EXISTS {NAMESPACE}.{tbl_name}").collect()
+
+
 @pytest.mark.parametrize("endpoints_mode", ["advertised", "omitted", "absent_405", "absent_501"])
 def test_credential_refresh_load_credentials_and_fallback(
     iceberg_rest_endpoint: str,

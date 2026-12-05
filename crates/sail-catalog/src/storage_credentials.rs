@@ -399,11 +399,11 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                         },
                     );
                 }
-                // Option B (Delta Spark `UCDeltaTokenBasedRestClient` parity): when a cold
-                // `ReadWrite` fetch fails with `403 Forbidden` (e.g. a SELECT-only principal
-                // running `EXPLAIN INSERT` or `INSERT` with CHECK constraints), attempt ONE
-                // `Read` fetch so cold and warm tables behave identically (`S4` on grant,
-                // `S5` on decline/error). Non-`Forbidden` declines stay single-RPC.
+                // When a cold `ReadWrite` fetch fails with `403 Forbidden` (e.g. a SELECT-only
+                // principal running `EXPLAIN INSERT` or `INSERT` with CHECK constraints), attempt
+                // one `Read` fetch so cold and warm tables behave identically (vended read with
+                // a write-`NotIssued` overlay on grant, split `NotIssued` on decline or error),
+                // while non-`Forbidden` declines stay single-RPC.
                 Err(CatalogError::Forbidden(write_message))
                     if requested_access == StorageAccess::ReadWrite
                         && !stores.contains_access(&url, &owner, StorageAccess::Read)

@@ -26,7 +26,7 @@ import time
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING, Any
 
 import requests
@@ -44,6 +44,7 @@ from pysail.testing._dev.containers.cloud_storage import (
     azurite_service,
     fake_gcs_service,
     gcs_bearer_proxy,
+    serve_local_http,
 )
 from pysail.testing._dev.containers.silo_sts import (
     SILO_ADMIN_PASSWORD,
@@ -294,21 +295,14 @@ def _multicloud_vending_proxy(
         do_DELETE = _handle  # noqa: N815
         do_HEAD = _handle  # noqa: N815
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    proxy = MultiCloudVendingProxy(
-        url=f"http://127.0.0.1:{server.server_port}",
-        target=target,
-        default_resolver=default_resolver,
-    )
-    proxy_holder.append(proxy)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with serve_local_http(Handler) as url:
+        proxy = MultiCloudVendingProxy(
+            url=url,
+            target=target,
+            default_resolver=default_resolver,
+        )
+        proxy_holder.append(proxy)
         yield proxy
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=10)
 
 
 @dataclass

@@ -327,21 +327,14 @@ def _silo_vending_proxy(target: str, default_resolver: SiloVendResolver) -> Iter
         do_DELETE = _handle  # noqa: N815
         do_HEAD = _handle  # noqa: N815
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    proxy = _SiloVendingProxy(
-        url=f"http://127.0.0.1:{server.server_port}",
-        target=target,
-        default_resolver=default_resolver,
-    )
-    proxy_holder.append(proxy)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with serve_local_http(Handler) as url:
+        proxy = _SiloVendingProxy(
+            url=url,
+            target=target,
+            default_resolver=default_resolver,
+        )
+        proxy_holder.append(proxy)
         yield proxy
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=10)
 
 
 @dataclass
