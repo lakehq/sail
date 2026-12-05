@@ -6,6 +6,10 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
+import time
+import uuid
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 import pyarrow.parquet as pq
@@ -14,17 +18,21 @@ from pyspark.sql import Row
 from pyspark.sql import functions as F  # noqa: N812
 
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
-from pysail.tests._dev.spark.delta.utils import _commits, _effective
+from pysail.tests._dev.spark.delta.utils import _commits, _effective, _settings
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from pyspark.sql import SparkSession
 
-pytestmark = pytest.mark.integration
-
 _ROW_TRACKING = "'delta.enableRowTracking' = 'true'"
 _DELETION_VECTORS = "'delta.enableDeletionVectors' = 'true'"
+_ROW_ID_COLUMN = "delta.rowTracking.materializedRowIdColumnName"
+_ROW_COMMIT_VERSION_COLUMN = "delta.rowTracking.materializedRowCommitVersionColumnName"
+
+
+def _table_name(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
 
 def _row_tracking_state(path: Path) -> dict:
@@ -35,6 +43,10 @@ def _row_tracking_state(path: Path) -> dict:
     high_water_mark = -1
     preserved = {}
     for version, actions in sorted(_commits(path).items()):
+        raw = (path / "_delta_log" / f"{version:020d}.json").read_bytes()
+        assert raw.endswith(b"\n"), (version, raw[-20:])
+        assert all(line.endswith(b"}") for line in raw.splitlines()), version
+
         removes = [action["remove"] for action in actions if "remove" in action]
         adds = [action["add"] for action in actions if "add" in action]
         domains = [
@@ -89,7 +101,7 @@ def _row_tracking_state(path: Path) -> dict:
 @pytest.fixture
 def row_tracking_table(spark, tmp_path, request):
     properties = getattr(request, "param", _ROW_TRACKING)
-    name = "row_tracking_writes"
+    name = _table_name("row_tracking_writes")
     path = tmp_path / "row_tracking"
     spark.sql(
         f"CREATE TABLE {name} (id BIGINT, value STRING) USING delta "
@@ -109,8 +121,8 @@ def test_row_tracking_table_creation(spark, row_tracking_table):
     assert "rowTracking" not in (protocol.get("readerFeatures") or [])
     configuration = _effective(path, "metaData")["configuration"]
     assert configuration["delta.enableRowTracking"] == "true"
-    row_id_column = configuration["delta.rowTracking.materializedRowIdColumnName"]
-    row_commit_version_column = configuration["delta.rowTracking.materializedRowCommitVersionColumnName"]
+    row_id_column = configuration[_ROW_ID_COLUMN]
+    row_commit_version_column = configuration[_ROW_COMMIT_VERSION_COLUMN]
     assert row_id_column.startswith("_row-id-col-")
     assert row_commit_version_column.startswith("_row-commit-version-col-")
     assert spark.table(name).collect() == []
@@ -217,7 +229,7 @@ def test_row_tracking_replace_where(spark, tmp_path):
 
 
 def test_row_tracking_write_to_overwrite(spark, tmp_path):
-    name = "row_tracking_write_to_overwrite"
+    name = _table_name("row_tracking_write_to_overwrite")
     path = tmp_path / "row_tracking"
     spark.sql(
         f"CREATE TABLE {name} (id BIGINT, value STRING) USING delta "
@@ -241,7 +253,7 @@ def test_row_tracking_write_to_overwrite(spark, tmp_path):
 
 
 def test_row_tracking_with_checkpoints(spark, tmp_path):
-    name = "row_tracking_checkpoints"
+    name = _table_name("row_tracking_checkpoints")
     path = tmp_path / "row_tracking"
     spark.sql(
         f"CREATE TABLE {name} (id BIGINT, value STRING) USING delta "
@@ -277,7 +289,7 @@ def test_row_tracking_with_checkpoints(spark, tmp_path):
 
 
 def test_row_tracking_cannot_be_enabled_on_existing_table(spark, tmp_path):
-    name = "row_tracking_existing"
+    name = _table_name("row_tracking_existing")
     path = tmp_path / "row_tracking"
     spark.sql(
         f"CREATE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
@@ -297,7 +309,7 @@ def test_row_tracking_cannot_be_enabled_on_existing_table(spark, tmp_path):
 
 def test_table_with_row_tracking_property_without_the_feature_is_refused(spark, tmp_path):
     # As in Delta Spark, a table that sets the property without the feature cannot be written.
-    name = "row_tracking_property_only"
+    name = _table_name("row_tracking_property_only")
     path = tmp_path / "row_tracking_property_only"
     spark.createDataFrame([(1,)], "id BIGINT").write.format("delta").save(str(path))
     assert "writerFeatures" not in _effective(path, "protocol")
@@ -322,12 +334,590 @@ def test_table_with_row_tracking_property_without_the_feature_is_refused(spark, 
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
-_ROW_ID_COLUMN = "delta.rowTracking.materializedRowIdColumnName"
-_ROW_COMMIT_VERSION_COLUMN = "delta.rowTracking.materializedRowCommitVersionColumnName"
+def test_row_tracking_materialized_columns_cannot_be_altered_or_collide(spark, tmp_path):
+    # 1. Materialized row-tracking properties cannot be modified or unset via ALTER TABLE,
+    # even when `spark.databricks.delta.allowArbitraryProperties.enabled = true`.
+    rt_name = _table_name("rt_immutable_props")
+    rt_path = tmp_path / "rt_immutable_props"
+    plain_name = _table_name("plain_immutable_props")
+    plain_path = tmp_path / "plain_immutable_props"
+    spark.sql(
+        f"CREATE TABLE {rt_name} (id BIGINT) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(rt_path))}' TBLPROPERTIES ({_ROW_TRACKING})"
+    ).collect()
+    spark.sql(
+        f"CREATE TABLE {plain_name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(plain_path))}'"
+    ).collect()
+    try:
+        before_config = _effective(rt_path, "metaData")["configuration"]
+        for allow_arbitrary in ("false", "true"):
+            with _settings(spark, **{"spark.databricks.delta.allowArbitraryProperties.enabled": allow_arbitrary}):
+                for key in (
+                    _ROW_ID_COLUMN,
+                    _ROW_ID_COLUMN.upper(),
+                    _ROW_COMMIT_VERSION_COLUMN,
+                    _ROW_COMMIT_VERSION_COLUMN.lower(),
+                ):
+                    with pytest.raises(Exception, match=r"Cannot modify table property"):
+                        spark.sql(f"ALTER TABLE {rt_name} SET TBLPROPERTIES ('{key}' = '_hijacked')").collect()
+                    with pytest.raises(Exception, match=r"Cannot modify table property"):
+                        spark.sql(f"ALTER TABLE {plain_name} SET TBLPROPERTIES ('{key}' = '_hijacked')").collect()
+
+        # Even after disabling row tracking on the table, UNSET must still be rejected.
+        spark.sql(f"ALTER TABLE {rt_name} SET TBLPROPERTIES ('delta.enableRowTracking' = 'false')").collect()
+        for allow_arbitrary in ("false", "true"):
+            with _settings(spark, **{"spark.databricks.delta.allowArbitraryProperties.enabled": allow_arbitrary}):
+                for key in (_ROW_ID_COLUMN, _ROW_COMMIT_VERSION_COLUMN):
+                    with pytest.raises(Exception, match=r"Cannot unset table property"):
+                        spark.sql(f"ALTER TABLE {rt_name} UNSET TBLPROPERTIES ('{key}')").collect()
+
+        after_config = _effective(rt_path, "metaData")["configuration"]
+        assert after_config[_ROW_ID_COLUMN] == before_config[_ROW_ID_COLUMN]
+        assert after_config[_ROW_COMMIT_VERSION_COLUMN] == before_config[_ROW_COMMIT_VERSION_COLUMN]
+        assert _ROW_ID_COLUMN not in _effective(plain_path, "metaData")["configuration"]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {rt_name}").collect()
+        spark.sql(f"DROP TABLE IF EXISTS {plain_name}").collect()
+
+    # 2. CREATE TABLE rejects materialized column names that collide with table columns,
+    # are empty/whitespace, or are identical to each other.
+    bad_props = [
+        (f"{_ROW_TRACKING}, '{_ROW_ID_COLUMN}' = 'id'", r"conflicts"),
+        (f"'delta.feature.rowTracking' = 'supported', '{_ROW_COMMIT_VERSION_COLUMN}' = 'id'", r"conflicts"),
+        (f"{_ROW_TRACKING}, '{_ROW_ID_COLUMN}' = ''", r"must not be empty"),
+        (f"{_ROW_TRACKING}, '{_ROW_COMMIT_VERSION_COLUMN}' = '   '", r"must not be empty"),
+        (
+            f"{_ROW_TRACKING}, '{_ROW_ID_COLUMN}' = '_same', '{_ROW_COMMIT_VERSION_COLUMN}' = '_same'",
+            r"must not have the same column name",
+        ),
+    ]
+    for index, (props_sql, pattern) in enumerate(bad_props):
+        bad_name = _table_name(f"rt_bad_mat_{index}")
+        bad_path = tmp_path / f"rt_bad_mat_{index}"
+        try:
+            with pytest.raises(Exception, match=pattern):
+                spark.sql(
+                    f"CREATE TABLE {bad_name} (id BIGINT) USING delta "
+                    f"LOCATION '{escape_sql_string_literal(str(bad_path))}' TBLPROPERTIES ({props_sql})"
+                ).collect()
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {bad_name}").collect()
 
 
+def test_row_tracking_supported_suspended_and_property_validation(spark, tmp_path):
+    # 1. `delta.feature.rowTracking = supported` alone assigns row IDs and omits preserved tag.
+    supported_name = _table_name("rt_supported")
+    supported_path = tmp_path / "rt_supported"
+    spark.sql(
+        f"CREATE TABLE {supported_name} (id BIGINT) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(supported_path))}' "
+        "TBLPROPERTIES ('delta.feature.rowTracking' = 'supported')"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {supported_name} VALUES (1), (2), (3)").collect()
+        actions = _commits(supported_path)[1]
+        (add,) = [a["add"] for a in actions if "add" in a]
+        assert add["baseRowId"] == 0
+        assert add["defaultRowCommitVersion"] == 1
+        (domain,) = [a["domainMetadata"] for a in actions if "domainMetadata" in a]
+        assert json.loads(domain["configuration"])["rowIdHighWaterMark"] == 2
+        (info,) = [a["commitInfo"] for a in actions if "commitInfo" in a]
+        assert (info.get("tags") or {}).get("delta.rowTracking.preserved") is None
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {supported_name}").collect()
+
+    # 2. Suspended row tracking (with or without the feature) emits no baseRowId or domain metadata,
+    # and suspending an existing RT + DV table strips row IDs from recommitted and fresh Add actions.
+    suspended_name = _table_name("rt_suspended")
+    suspended_path = tmp_path / "rt_suspended"
+    spark.sql(
+        f"CREATE TABLE {suspended_name} (id BIGINT, value STRING) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(suspended_path))}' "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, {_DELETION_VECTORS})"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {suspended_name} VALUES (1, 'a'), (2, 'b')").collect()
+        spark.sql(
+            f"ALTER TABLE {suspended_name} SET TBLPROPERTIES "
+            "('delta.enableRowTracking' = 'false', 'delta.rowTrackingSuspended' = 'true')"
+        ).collect()
+        spark.sql(f"DELETE FROM {suspended_name} WHERE id = 1").collect()
+        delete_actions = _commits(suspended_path)[max(_commits(suspended_path))]
+        for action in delete_actions:
+            if "add" in action:
+                assert action["add"].get("baseRowId") is None
+                assert action["add"].get("defaultRowCommitVersion") is None
+            assert action.get("domainMetadata", {}).get("domain") != "delta.rowTracking"
+        spark.sql(f"INSERT INTO {suspended_name} VALUES (3, 'c')").collect()
+        insert_actions = _commits(suspended_path)[max(_commits(suspended_path))]
+        (add,) = [a["add"] for a in insert_actions if "add" in a]
+        assert add.get("baseRowId") is None
+        assert add.get("defaultRowCommitVersion") is None
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {suspended_name}").collect()
+
+    # Suspended alone does not add the rowTracking feature.
+    plain_susp_path = tmp_path / "rt_plain_suspended"
+    spark.createDataFrame([(1,)], "id BIGINT").write.format("delta").option("delta.rowTrackingSuspended", "true").save(
+        str(plain_susp_path)
+    )
+    assert "rowTracking" not in (_effective(plain_susp_path, "protocol").get("writerFeatures") or [])
+
+    # 3. Mutual exclusion, invalid booleans, case-insensitive canonicalization, and plain ALTER.
+    bad_combo_name = _table_name("rt_bad_combo")
+    bad_combo_path = tmp_path / "rt_bad_combo"
+    try:
+        with pytest.raises(Exception, match=r"cannot both be true"):
+            spark.sql(
+                f"CREATE TABLE {bad_combo_name} (id BIGINT) USING delta "
+                f"LOCATION '{escape_sql_string_literal(str(bad_combo_path))}' "
+                f"TBLPROPERTIES ({_ROW_TRACKING}, 'delta.rowTrackingSuspended' = 'true')"
+            ).collect()
+        with pytest.raises(Exception, match=r"invalid boolean value"):
+            spark.sql(
+                f"CREATE TABLE {bad_combo_name} (id BIGINT) USING delta "
+                f"LOCATION '{escape_sql_string_literal(str(bad_combo_path))}' "
+                "TBLPROPERTIES ('delta.enableRowTracking' = 'not_a_bool')"
+            ).collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {bad_combo_name}").collect()
+
+    canon_name = _table_name("rt_canon")
+    canon_path = tmp_path / "rt_canon"
+    spark.sql(
+        f"CREATE TABLE {canon_name} (id BIGINT) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(canon_path))}' "
+        "TBLPROPERTIES ('delta.enablerowtracking' = 'true')"
+    ).collect()
+    try:
+        assert _effective(canon_path, "metaData")["configuration"]["delta.enableRowTracking"] == "true"
+        with pytest.raises(Exception, match=r"invalid boolean value"):
+            spark.sql(f"ALTER TABLE {canon_name} SET TBLPROPERTIES ('delta.rowTrackingSuspended' = 'not_a_bool')")
+        # Tombstoned delta.rowTracking domain is ignored on subsequent writes.
+        v_tomb = max(_commits(canon_path)) + 1
+        (canon_path / "_delta_log" / f"{v_tomb:020d}.json").write_text(
+            json.dumps(
+                {
+                    "domainMetadata": {
+                        "domain": "delta.rowTracking",
+                        "configuration": json.dumps({"rowIdHighWaterMark": 42}),
+                        "removed": True,
+                    }
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        spark.sql(f"INSERT INTO {canon_name} VALUES (10)").collect()
+        (add,) = [a["add"] for a in _commits(canon_path)[v_tomb + 1] if "add" in a]
+        assert add["baseRowId"] == 0
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {canon_name}").collect()
+
+    # 4. Hand-crafted protocol with `rowTracking` but missing `domainMetadata` is refused.
+    missing_dm_path = tmp_path / "rt_missing_dm"
+    spark.createDataFrame([(1,)], "id BIGINT").write.format("delta").save(str(missing_dm_path))
+    broken_protocol = {
+        **_effective(missing_dm_path, "protocol"),
+        "minWriterVersion": 7,
+        "writerFeatures": ["rowTracking"],
+    }
+    (missing_dm_path / "_delta_log" / "00000000000000000001.json").write_text(
+        json.dumps({"protocol": broken_protocol}) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(Exception, match=r"(?i)domainMetadata|domain metadata"):
+        spark.createDataFrame([(2,)], "id BIGINT").write.format("delta").mode("append").save(str(missing_dm_path))
+
+
+def test_row_tracking_enable_on_replace_empty_and_rtas(spark, tmp_path):
+    # Pure-Sail coverage of enabling row tracking via empty REPLACE and RTAS (runs on PR CI).
+    name = _table_name("rt_enable_replace")
+    path = tmp_path / "rt_enable_replace"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1), (2)").collect()
+        before = max(_commits(path))
+        spark.sql(
+            f"REPLACE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}' "
+            f"TBLPROPERTIES ({_ROW_TRACKING})"
+        ).collect()
+        replace_actions = _commits(path)[before + 1]
+        assert not any("domainMetadata" in a for a in replace_actions)
+        removes = [a["remove"] for a in replace_actions if "remove" in a]
+        assert removes
+        assert all(r.get("baseRowId") is None for r in removes)
+
+        spark.sql(f"INSERT INTO {name} VALUES (10), (11)").collect()
+        (add,) = [a["add"] for a in _commits(path)[before + 2] if "add" in a]
+        assert add["baseRowId"] == 0
+        assert add["defaultRowCommitVersion"] == before + 2
+
+        # RTAS on an already-tracked table continues HWM and sets preserved = true.
+        spark.sql(
+            f"REPLACE TABLE {name} USING delta LOCATION '{escape_sql_string_literal(str(path))}' "
+            "AS SELECT CAST(id AS BIGINT) AS id FROM VALUES (20), (21), (22) AS t(id)"
+        ).collect()
+        rtas_actions = _commits(path)[before + 3]
+        (rtas_add,) = [a["add"] for a in rtas_actions if "add" in a]
+        assert rtas_add["baseRowId"] == 2
+        assert rtas_add["defaultRowCommitVersion"] == before + 3
+        (info,) = [a["commitInfo"] for a in rtas_actions if "commitInfo" in a]
+        assert info["tags"]["delta.rowTracking.preserved"] == "true"
+        assert spark.table(name).orderBy("id").collect() == [Row(id=20), Row(id=21), Row(id=22)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def _write_crafted_row_tracking_v0(path: Path, domain_configuration: str) -> None:
+    log_dir = path / "_delta_log"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    protocol = {
+        "protocol": {
+            "minReaderVersion": 1,
+            "minWriterVersion": 7,
+            "writerFeatures": ["appendOnly", "invariants", "rowTracking", "domainMetadata"],
+        }
+    }
+    schema = {
+        "type": "struct",
+        "fields": [{"name": "id", "type": "long", "nullable": True, "metadata": {}}],
+    }
+    metadata = {
+        "metaData": {
+            "id": str(uuid.uuid4()),
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": json.dumps(schema),
+            "partitionColumns": [],
+            "configuration": {
+                "delta.enableRowTracking": "true",
+                _ROW_ID_COLUMN: "_row-id-col-crafted",
+                _ROW_COMMIT_VERSION_COLUMN: "_row-commit-version-col-crafted",
+            },
+            "createdTime": 0,
+        }
+    }
+    domain = {
+        "domainMetadata": {
+            "domain": "delta.rowTracking",
+            "configuration": domain_configuration,
+            "removed": False,
+        }
+    }
+    (log_dir / "00000000000000000000.json").write_text(
+        "\n".join(json.dumps(action) for action in (protocol, metadata, domain)) + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_row_tracking_parses_numeric_and_string_high_water_mark_and_rejects_malformed(spark, tmp_path):
+    # String-encoded `"rowIdHighWaterMark": "42"` in crafted v0 JSON -> SQL INSERT assigns baseRowId == 43.
+    str_path = tmp_path / "hwm_string_42"
+    str_name = _table_name("rt_hwm_string")
+    _write_crafted_row_tracking_v0(str_path, '{"rowIdHighWaterMark":"42"}')
+    spark.sql(f"CREATE TABLE {str_name} USING delta LOCATION '{escape_sql_string_literal(str(str_path))}'").collect()
+    try:
+        spark.sql(f"INSERT INTO {str_name} VALUES (100)").collect()
+        v1_actions = _commits(str_path)[1]
+        (add,) = [a["add"] for a in v1_actions if "add" in a]
+        assert add["baseRowId"] == 43
+        assert add["defaultRowCommitVersion"] == 1
+        (domain,) = [a["domainMetadata"] for a in v1_actions if "domainMetadata" in a]
+        assert json.loads(domain["configuration"]) == {"rowIdHighWaterMark": 43}
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {str_name}").collect()
+
+    # Numeric `42` and `-1` high-water marks advance to `43` and `0` respectively.
+    single_row = spark.createDataFrame([(100,)], "id BIGINT").coalesce(1)
+    for label, domain_config, expected_base_row_id in [
+        ("num_42", '{"rowIdHighWaterMark":42}', 43),
+        ("num_neg1", '{"rowIdHighWaterMark":-1}', 0),
+    ]:
+        case_path = tmp_path / f"hwm_{label}"
+        _write_crafted_row_tracking_v0(case_path, domain_config)
+        single_row.write.format("delta").mode("append").save(str(case_path))
+        v1_actions = _commits(case_path)[1]
+        (add,) = [a["add"] for a in v1_actions if "add" in a]
+        assert add["baseRowId"] == expected_base_row_id
+        assert add["defaultRowCommitVersion"] == 1
+        (domain,) = [a["domainMetadata"] for a in v1_actions if "domainMetadata" in a]
+        assert json.loads(domain["configuration"]) == {"rowIdHighWaterMark": expected_base_row_id}
+
+    # Missing, non-integer, float, boolean, overflow, and syntactically malformed HWM values fail closed.
+    for index, (bad_config, pattern) in enumerate(
+        [
+            ("{}", r"missing rowIdHighWaterMark"),
+            ('{"rowIdHighWaterMark":"not-an-int"}', r"integer string"),
+            ('{"rowIdHighWaterMark":1.5}', r"representable as i64"),
+            ('{"rowIdHighWaterMark":true}', r"JSON number or string"),
+            ('{"rowIdHighWaterMark":999999999999999999999999}', r"representable as i64"),
+            ("{", r"EOF while parsing"),
+        ]
+    ):
+        bad_path = tmp_path / f"hwm_invalid_{index}"
+        _write_crafted_row_tracking_v0(bad_path, bad_config)
+        with pytest.raises(Exception, match=pattern):
+            single_row.write.format("delta").mode("append").save(str(bad_path))
+        assert list(_commits(bad_path)) == [0]
+
+
+def test_domain_metadata_crc_fallback_and_empty_array(spark, tmp_path):
+    # 1. Table with rowTracking + clustering + custom domain whose `.crc` omits optional `domainMetadata`
+    # must fall back to log replay on append and preserve all live domains across full-replay UPDATE + append.
+    name = _table_name("crc_domain_fallback")
+    path = tmp_path / "crc_domain_fallback"
+    spark.sql(
+        f"CREATE TABLE {name} (c1 BIGINT, c2 BIGINT, c3 BIGINT) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ({_ROW_TRACKING}, 'delta.dataSkippingNumIndexedCols' = '0')"
+    ).collect()
+    try:
+        protocol = _effective(path, "protocol")
+        writer_features = sorted(set(protocol["writerFeatures"]) | {"clustering", "domainMetadata"})
+        v1 = max(_commits(path)) + 1
+        (path / "_delta_log" / f"{v1:020d}.json").write_text(
+            json.dumps({"protocol": {**protocol, "writerFeatures": writer_features}})
+            + "\n"
+            + json.dumps(
+                {
+                    "domainMetadata": {
+                        "domain": "delta.clustering",
+                        "configuration": json.dumps({"clusteringColumns": [["c3"]]}),
+                        "removed": False,
+                    }
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "domainMetadata": {
+                        "domain": "com.example.meta",
+                        "configuration": json.dumps({"owner": "test"}),
+                        "removed": False,
+                    }
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        spark.sql(f"INSERT INTO {name} VALUES (1, 2, 10), (3, 4, 20), (5, 6, 30)").collect()
+        v2 = max(_commits(path))
+        crc_v2 = path / "_delta_log" / f"{v2:020d}.crc"
+        assert crc_v2.is_file()
+        crc_data = json.loads(crc_v2.read_text(encoding="utf-8"))
+        crc_data.pop("domainMetadata", None)
+        crc_v2.write_text(json.dumps(crc_data), encoding="utf-8")
+
+        # Fresh append via path must fall back to log replay, continue baseRowId=3, collect c3 stats,
+        # and emit all 3 live domains into the next `.crc`.
+        spark.createDataFrame([(7, 8, 60), (9, 10, 70)], "c1 BIGINT, c2 BIGINT, c3 BIGINT").coalesce(1).write.format(
+            "delta"
+        ).mode("append").save(str(path))
+        v3 = max(_commits(path))
+        (add_v3,) = [a["add"] for a in _commits(path)[v3] if "add" in a]
+        assert add_v3["baseRowId"] == 3
+        stats_v3 = json.loads(add_v3["stats"])
+        assert stats_v3["minValues"] == {"c3": 60}
+        assert stats_v3["maxValues"] == {"c3": 70}
+        crc_v3 = json.loads((path / "_delta_log" / f"{v3:020d}.crc").read_text(encoding="utf-8"))
+        assert {d["domain"] for d in crc_v3["domainMetadata"]} == {
+            "com.example.meta",
+            "delta.clustering",
+            "delta.rowTracking",
+        }
+
+        # Strip domainMetadata again, run full-replay UPDATE, then append again.
+        crc_v3.pop("domainMetadata", None)
+        (path / "_delta_log" / f"{v3:020d}.crc").write_text(json.dumps(crc_v3), encoding="utf-8")
+        spark.sql(f"UPDATE {name} SET c3 = 15 WHERE c1 = 1").collect()
+        v4 = max(_commits(path))
+        crc_v4 = json.loads((path / "_delta_log" / f"{v4:020d}.crc").read_text(encoding="utf-8"))
+        assert {d["domain"] for d in crc_v4["domainMetadata"]} == {
+            "com.example.meta",
+            "delta.clustering",
+            "delta.rowTracking",
+        }
+        spark.createDataFrame([(11, 12, 80)], "c1 BIGINT, c2 BIGINT, c3 BIGINT").write.format("delta").mode(
+            "append"
+        ).save(str(path))
+        v5 = max(_commits(path))
+        (add_v5,) = [a["add"] for a in _commits(path)[v5] if "add" in a]
+        assert json.loads(add_v5["stats"])["minValues"] == {"c3": 80}
+        crc_v5 = json.loads((path / "_delta_log" / f"{v5:020d}.crc").read_text(encoding="utf-8"))
+        assert {d["domain"] for d in crc_v5["domainMetadata"]} == {
+            "com.example.meta",
+            "delta.clustering",
+            "delta.rowTracking",
+        }
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+    # 2. domainMetadata-enabled table with zero active domains writes `"domainMetadata": []`
+    # and supports CRC fast-path inspection; disabling `delta.writeChecksumFile.enabled` takes
+    # effect on the same ALTER commit.
+    dm_name = _table_name("crc_empty_domains")
+    dm_path = tmp_path / "crc_empty_domains"
+    spark.sql(
+        f"CREATE TABLE {dm_name} (id BIGINT) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(dm_path))}' "
+        "TBLPROPERTIES ('delta.feature.domainMetadata' = 'supported')"
+    ).collect()
+    try:
+        v0_crc = json.loads((dm_path / "_delta_log" / "00000000000000000000.crc").read_text(encoding="utf-8"))
+        assert v0_crc["domainMetadata"] == []
+        spark.sql(f"INSERT INTO {dm_name} VALUES (1), (2)").collect()
+        v1_crc = json.loads((dm_path / "_delta_log" / "00000000000000000001.crc").read_text(encoding="utf-8"))
+        assert v1_crc["domainMetadata"] == []
+
+        # Disabling writeChecksumFile in commit v2 suppresses writing 000...2.crc on that commit.
+        spark.sql(f"ALTER TABLE {dm_name} SET TBLPROPERTIES ('delta.writeChecksumFile.enabled' = 'false')").collect()
+        assert not (dm_path / "_delta_log" / "00000000000000000002.crc").exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dm_name}").collect()
+
+    # Deleting v0.json (which carries protocol & metadata) while keeping v1.json (add-only) and
+    # v1.crc (`"domainMetadata": []`) proves append succeeds via the CRC fast path (and fails
+    # via log-replay fallback once `domainMetadata` is stripped from v2.crc).
+    fast_path = tmp_path / "crc_empty_domains_fast_path"
+    fast_name = _table_name("crc_empty_domains_fast")
+    spark.sql(
+        f"CREATE TABLE {fast_name} (id BIGINT) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(fast_path))}' "
+        "TBLPROPERTIES ('delta.feature.domainMetadata' = 'supported')"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {fast_name} VALUES (1), (2)").collect()
+        v1_actions = _commits(fast_path)[1]
+        assert not any("protocol" in a or "metaData" in a for a in v1_actions)
+        (fast_path / "_delta_log" / "00000000000000000000.json").unlink()
+        spark.createDataFrame([(3,)], "id BIGINT").write.format("delta").mode("append").save(str(fast_path))
+        v2_crc_path = fast_path / "_delta_log" / "00000000000000000002.crc"
+        v2_crc = json.loads(v2_crc_path.read_text(encoding="utf-8"))
+        assert v2_crc["domainMetadata"] == []
+
+        # Negative control: stripping `domainMetadata` from all CRC files forces log-replay fallback,
+        # which fails without v0.json.
+        for v in (0, 1, 2):
+            crc_p = fast_path / "_delta_log" / f"{v:020d}.crc"
+            data = json.loads(crc_p.read_text(encoding="utf-8"))
+            data.pop("domainMetadata", None)
+            crc_p.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(Exception, match=r"Missing commit file"):
+            spark.createDataFrame([(4,)], "id BIGINT").write.format("delta").mode("append").save(str(fast_path))
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {fast_name}").collect()
+
+    plain_path = tmp_path / "crc_no_dm_feature"
+    spark.createDataFrame([(1,)], "id BIGINT").write.format("delta").save(str(plain_path))
+    plain_crc = json.loads((plain_path / "_delta_log" / "00000000000000000000.crc").read_text(encoding="utf-8"))
+    assert "domainMetadata" not in plain_crc
+
+
+def test_replace_table_retains_in_commit_timestamp_enablement_for_time_travel(spark, tmp_path):
+    name = _table_name("ict_replace_retain")
+    path = tmp_path / "ict_replace_retain"
+    # v0: created without in-commit timestamps; pin mtime 60s in the past for deterministic time travel.
+    spark.createDataFrame([(1,)], "id BIGINT").write.format("delta").save(str(path))
+    v0_file = path / "_delta_log" / "00000000000000000000.json"
+    t0_sec = int(time.time()) - 60
+    os.utime(v0_file, (t0_sec, t0_sec))
+
+    spark.sql(f"CREATE TABLE {name} USING delta LOCATION '{escape_sql_string_literal(str(path))}'").collect()
+    try:
+        # v1: enable ICT on existing table -> records enablement version 1 and enablement timestamp.
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')").collect()
+        v1_cfg = _effective(path, "metaData")["configuration"]
+        assert v1_cfg["delta.inCommitTimestampEnablementVersion"] == "1"
+        enablement_ts = v1_cfg["delta.inCommitTimestampEnablementTimestamp"]
+
+        # v2: DDL REPLACE TABLE keeping ICT enabled constructs fresh metadata without enablement
+        # keys and must retain enablement version & timestamp from v1.
+        spark.sql(
+            f"REPLACE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}' "
+            "TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')"
+        ).collect()
+        v2_cfg = _effective(path, "metaData")["configuration"]
+        assert v2_cfg["delta.inCommitTimestampEnablementVersion"] == "1"
+        assert v2_cfg["delta.inCommitTimestampEnablementTimestamp"] == enablement_ts
+
+        # v3: DDL REPLACE TABLE repeating exact enablement provenance values succeeds.
+        spark.sql(
+            f"REPLACE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}' "
+            "TBLPROPERTIES ("
+            "'delta.enableInCommitTimestamps' = 'true', "
+            "'delta.inCommitTimestampEnablementVersion' = '1', "
+            f"'delta.inCommitTimestampEnablementTimestamp' = '{enablement_ts}'"
+            ")"
+        ).collect()
+        v3_cfg = _effective(path, "metaData")["configuration"]
+        assert v3_cfg["delta.inCommitTimestampEnablementVersion"] == "1"
+        assert v3_cfg["delta.inCommitTimestampEnablementTimestamp"] == enablement_ts
+        spark.sql(f"INSERT INTO {name} VALUES (3)").collect()
+
+        # Partial unsets and conflicting overwrites of enablement provenance are rejected.
+        commits_before_bad = set(_commits(path))
+        for bad_sql in [
+            f"ALTER TABLE {name} UNSET TBLPROPERTIES ('delta.inCommitTimestampEnablementVersion')",
+            f"ALTER TABLE {name} UNSET TBLPROPERTIES ('delta.inCommitTimestampEnablementTimestamp')",
+            f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.inCommitTimestampEnablementVersion' = '999')",
+            (
+                f"REPLACE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}' "
+                "TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true', "
+                "'delta.inCommitTimestampEnablementVersion' = '1')"
+            ),
+            (
+                f"REPLACE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}' "
+                "TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true', "
+                "'delta.inCommitTimestampEnablementVersion' = '999', "
+                f"'delta.inCommitTimestampEnablementTimestamp' = '{enablement_ts}')"
+            ),
+        ]:
+            with pytest.raises(Exception, match=r"Cannot modify or partially unset"):
+                spark.sql(bad_sql).collect()
+        assert set(_commits(path)) == commits_before_bad
+
+        # Time travel to a timestamp between v0's mtime and v1's enablement timestamp resolves v0.
+        t_between = datetime.fromtimestamp(t0_sec + 10, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert spark.sql(f"SELECT id FROM {name} TIMESTAMP AS OF '{t_between}'").collect() == [Row(id=1)]
+        assert spark.table(name).collect() == [Row(id=3)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+    # Table with ICT enabled since v0 has no enablement provenance keys and rejects forging them.
+    v0_name = _table_name("ict_v0_no_forgery")
+    v0_path = tmp_path / "ict_v0_no_forgery"
+    spark.sql(
+        f"CREATE TABLE {v0_name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(v0_path))}' "
+        "TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')"
+    ).collect()
+    try:
+        v0_cfg = _effective(v0_path, "metaData")["configuration"]
+        assert "delta.inCommitTimestampEnablementVersion" not in v0_cfg
+        assert "delta.inCommitTimestampEnablementTimestamp" not in v0_cfg
+        for forge_sql in [
+            (
+                f"ALTER TABLE {v0_name} SET TBLPROPERTIES ("
+                "'delta.inCommitTimestampEnablementVersion' = '0', "
+                "'delta.inCommitTimestampEnablementTimestamp' = '100')"
+            ),
+            (
+                f"REPLACE TABLE {v0_name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(v0_path))}' "
+                "TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true', "
+                "'delta.inCommitTimestampEnablementVersion' = '0', "
+                "'delta.inCommitTimestampEnablementTimestamp' = '100')"
+            ),
+        ]:
+            with pytest.raises(Exception, match=r"Cannot modify or partially unset"):
+                spark.sql(forge_sql).collect()
+        assert list(_commits(v0_path)) == [0]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {v0_name}").collect()
+
+
+@pytest.mark.integration
 def test_row_tracking_can_be_enabled_by_replacing_a_table(spark, delta_jvm_spark: SparkSession, tmp_path):
-    name = "row_tracking_replace"
+    name = _table_name("row_tracking_replace")
     path = tmp_path / "row_tracking"
     spark.sql(
         f"CREATE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
@@ -392,7 +982,7 @@ def test_row_tracking_can_be_enabled_by_replacing_a_table(spark, delta_jvm_spark
     ],
 )
 def test_row_tracking_is_retained_when_replacing_a_table(spark, tmp_path, kind, enabled):
-    name = "row_tracking_replace"
+    name = _table_name("row_tracking_replace")
     path = tmp_path / "row_tracking"
     spark.sql(
         f"CREATE TABLE {name} (id BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}' "
@@ -446,8 +1036,9 @@ def _jvm_row_tracking(delta_jvm_spark: SparkSession, path: Path) -> list[Row]:
     ).collect()
 
 
+@pytest.mark.integration
 def test_delta_spark_reads_row_tracking_written_by_sail(spark, delta_jvm_spark: SparkSession, tmp_path):
-    name = "row_tracking_interop"
+    name = _table_name("row_tracking_interop")
     path = tmp_path / "row_tracking"
     spark.sql(
         f"CREATE TABLE {name} (id BIGINT, value STRING) USING delta "
@@ -497,6 +1088,7 @@ def test_delta_spark_reads_row_tracking_written_by_sail(spark, delta_jvm_spark: 
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("deletion_vectors", [False, True], ids=["copy-on-write", "deletion-vectors"])
 def test_sail_writes_row_tracking_table_of_delta_spark(
     spark, delta_jvm_spark: SparkSession, tmp_path, deletion_vectors
@@ -512,7 +1104,7 @@ def test_sail_writes_row_tracking_table_of_delta_spark(
     before = _jvm_row_tracking(delta_jvm_spark, path)
     high_water_mark = _row_tracking_state(path)["high_water_mark"]
 
-    name = "row_tracking_interop"
+    name = _table_name("row_tracking_interop")
     spark.sql(f"CREATE TABLE {name} USING delta LOCATION '{escape_sql_string_literal(str(path))}'").collect()
     try:
         assert spark.table(name).orderBy("id").collect() == [

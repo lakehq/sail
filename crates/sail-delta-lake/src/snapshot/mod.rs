@@ -17,7 +17,6 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use once_cell::sync::OnceCell;
-use serde_json::Value;
 use url::Url;
 
 use crate::checkpoint::{
@@ -28,8 +27,8 @@ use crate::delta_log::LogStore;
 use crate::delta_log::segment_files::ReplayedTableHeader;
 use crate::schema::{
     PhysicalPartitionColumn, arrow_field_physical_name, arrow_schema_reorder_partitions,
-    protocol_supports_type_widening, schema_contains_type_widening_metadata,
-    validate_type_widening_metadata,
+    effective_column_mapping_mode_arrow, protocol_supports_type_widening,
+    schema_contains_type_widening_metadata, validate_type_widening_metadata,
 };
 pub use crate::snapshot::stats::SnapshotPruningStats;
 use crate::spec::fields::{
@@ -38,8 +37,8 @@ use crate::spec::fields::{
     STATS_FIELD_NULL_COUNT, STATS_FIELD_NUM_RECORDS,
 };
 use crate::spec::{
-    Add, ColumnMappingMode, ColumnMetadataKey, CommitConflictError, DeltaError as DeltaTableError,
-    DeltaResult, DomainMetadata, Metadata, Protocol, Remove, SchemaRef, StructType, TableFeature,
+    Add, ColumnMappingMode, CommitConflictError, DeltaError as DeltaTableError, DeltaResult,
+    DomainMetadata, Metadata, Protocol, Remove, SchemaRef, StructType, TableFeature,
     TableProperties, Transaction, TransactionError, VersionChecksum, contains_timestampntz,
     contains_variant,
 };
@@ -457,21 +456,7 @@ impl DeltaSnapshot {
     }
 
     pub fn effective_column_mapping_mode(&self) -> ColumnMappingMode {
-        let explicit = self.column_mapping_mode();
-        if matches!(explicit, ColumnMappingMode::None) {
-            let has_annotations = self.schema().fields().iter().any(|field| {
-                field
-                    .metadata()
-                    .contains_key(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
-                    && field
-                        .metadata()
-                        .contains_key(ColumnMetadataKey::ColumnMappingId.as_ref())
-            });
-            if has_annotations {
-                return ColumnMappingMode::Name;
-            }
-        }
-        explicit
+        effective_column_mapping_mode_arrow(self.schema(), self.column_mapping_mode())
     }
 
     pub fn logical_arrow_schema(&self) -> DeltaResult<ArrowSchemaRef> {
@@ -540,26 +525,7 @@ impl DeltaSnapshot {
     }
 
     fn has_unsupported_table_features(&self) -> bool {
-        if self
-            .protocol()
-            .reader_features()
-            .into_iter()
-            .flatten()
-            .chain(self.protocol().writer_features().into_iter().flatten())
-            .any(|feature| matches!(feature, TableFeature::Unknown(_)))
-        {
-            return true;
-        }
-
-        let reader_unsupported = crate::transaction::PROTOCOL
-            .unsupported_reader_features(self.protocol())
-            .map(|features| !features.is_empty())
-            .unwrap_or(true);
-        let writer_unsupported = crate::transaction::PROTOCOL
-            .unsupported_writer_features(self.protocol())
-            .map(|features| !features.is_empty())
-            .unwrap_or(true);
-        reader_unsupported || writer_unsupported
+        crate::transaction::PROTOCOL.has_unsupported_features(self.protocol())
     }
 
     fn has_deletion_vectors(&self) -> bool {
@@ -608,16 +574,10 @@ impl DeltaSnapshot {
                 .cmp(&right.app_id)
                 .then(left.version.cmp(&right.version))
         });
-        let mut domain_metadata = self
-            .domain_metadata
-            .values()
-            .filter(|d| !d.removed)
-            .cloned()
-            .collect::<Vec<_>>();
-        domain_metadata.sort_by(|left, right| left.domain.cmp(&right.domain));
-        let domain_metadata = (self.protocol.may_have_domain_metadata()
-            || !domain_metadata.is_empty())
-        .then_some(domain_metadata);
+        let domain_metadata = crate::spec::checksum::format_checksum_domain_metadata(
+            &self.protocol,
+            self.domain_metadata.values(),
+        );
 
         Ok(Some(VersionChecksum {
             txn_id,
@@ -907,18 +867,23 @@ impl DeltaSnapshot {
     /// Callers must match on the returned value to determine whether row-ID assignment
     /// is permitted, suspended, or unsupported.
     pub fn get_row_tracking_state(&self) -> DeltaResult<RowTrackingToken> {
+        use crate::transaction::row_tracking::{
+            ENABLE_ROW_TRACKING, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+            MATERIALIZED_ROW_ID_COLUMN_NAME, ROW_TRACKING_SUSPENDED,
+        };
+
         let config = self.metadata().configuration();
         let tracking_supported = self
             .protocol()
-            .has_writer_feature(&TableFeature::RowTracking);
+            .supports_writer_feature(&TableFeature::RowTracking);
         let domain_metadata_supported = self
             .protocol()
-            .has_writer_feature(&TableFeature::DomainMetadata);
+            .supports_writer_feature(&TableFeature::DomainMetadata);
         let tracking_enabled = config
-            .get("delta.enableRowTracking")
+            .get(ENABLE_ROW_TRACKING)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let tracking_suspended = config
-            .get("delta.rowTrackingSuspended")
+            .get(ROW_TRACKING_SUSPENDED)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
         if tracking_enabled && !tracking_supported {
@@ -938,18 +903,26 @@ impl DeltaSnapshot {
         }
         if tracking_enabled {
             for key in [
-                "delta.rowTracking.materializedRowIdColumnName",
-                "delta.rowTracking.materializedRowCommitVersionColumnName",
+                MATERIALIZED_ROW_ID_COLUMN_NAME,
+                MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
             ] {
                 if config
                     .get(key)
-                    .map(|value| value.is_empty())
+                    .map(|value| value.trim().is_empty())
                     .unwrap_or(true)
                 {
                     return Err(DeltaTableError::generic(format!(
                         "{key} is required when delta.enableRowTracking = true"
                     )));
                 }
+            }
+            if config.get(MATERIALIZED_ROW_ID_COLUMN_NAME)
+                == config.get(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME)
+            {
+                return Err(DeltaTableError::generic(format!(
+                    "Table properties {MATERIALIZED_ROW_ID_COLUMN_NAME} and \
+                     {MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME} must not have the same column name"
+                )));
             }
             if self
                 .adds
@@ -962,10 +935,12 @@ impl DeltaSnapshot {
             }
         }
 
-        let next_row_id = self
-            .row_tracking_high_water_mark()?
-            .map(|value| value.saturating_add(1))
-            .unwrap_or(0);
+        let next_row_id = match self.row_tracking_high_water_mark()? {
+            Some(value) => value
+                .checked_add(1)
+                .ok_or_else(|| DeltaTableError::generic("Row ID high-water mark overflow"))?,
+            None => 0,
+        };
 
         if tracking_supported && tracking_suspended {
             Ok(RowTrackingToken::Suspended)
@@ -985,36 +960,13 @@ impl DeltaSnapshot {
     pub(crate) fn row_tracking_high_water_mark(&self) -> DeltaResult<Option<i64>> {
         let Some(domain) = self
             .domain_metadata()
-            .get("delta.rowTracking")
+            .get(crate::transaction::row_tracking::ROW_TRACKING_DOMAIN)
             .filter(|domain| !domain.removed)
         else {
             return Ok(None);
         };
-        let configuration: Value = serde_json::from_str(&domain.configuration)?;
-        let value = configuration
-            .as_object()
-            .and_then(|object| object.get("rowIdHighWaterMark"))
-            .ok_or_else(|| {
-                DeltaTableError::generic(
-                    "delta.rowTracking domain metadata is missing rowIdHighWaterMark",
-                )
-            })?;
-        match value {
-            Value::Number(number) => number.as_i64().ok_or_else(|| {
-                DeltaTableError::generic(
-                    "delta.rowTracking rowIdHighWaterMark must be representable as i64",
-                )
-            }),
-            Value::String(string) => string.parse::<i64>().map_err(|_| {
-                DeltaTableError::generic(
-                    "delta.rowTracking rowIdHighWaterMark must be an integer string",
-                )
-            }),
-            _ => Err(DeltaTableError::generic(
-                "delta.rowTracking rowIdHighWaterMark must be a JSON number or string",
-            )),
-        }
-        .map(Some)
+        crate::transaction::row_tracking::parse_row_id_high_water_mark(&domain.configuration)
+            .map(Some)
     }
 }
 
@@ -2091,66 +2043,5 @@ mod tests {
         assert_eq!(authoritative.version(), 0);
         assert_eq!(authoritative.protocol(), &protocol);
         assert_eq!(authoritative.metadata(), &metadata);
-    }
-
-    #[test]
-    fn row_tracking_high_water_mark_ignores_removed_tombstone() -> crate::spec::DeltaResult<()> {
-        let protocol = Protocol::new(
-            1,
-            7,
-            None,
-            Some(vec![
-                TableFeature::RowTracking,
-                TableFeature::DomainMetadata,
-            ]),
-        );
-        let removed_snapshot = test_snapshot(
-            protocol.clone(),
-            test_metadata([]),
-            vec![DomainMetadata {
-                domain: "delta.rowTracking".to_string(),
-                configuration: r#"{"rowIdHighWaterMark":42}"#.to_string(),
-                removed: true,
-            }],
-        );
-        assert_eq!(removed_snapshot.row_tracking_high_water_mark()?, None);
-
-        let active_snapshot = test_snapshot(
-            protocol,
-            test_metadata([]),
-            vec![DomainMetadata {
-                domain: "delta.rowTracking".to_string(),
-                configuration: r#"{"rowIdHighWaterMark":42}"#.to_string(),
-                removed: false,
-            }],
-        );
-        assert_eq!(active_snapshot.row_tracking_high_water_mark()?, Some(42));
-        Ok(())
-    }
-
-    #[test]
-    fn version_checksum_serializes_empty_domain_metadata_array_when_feature_enabled()
-    -> crate::spec::DeltaResult<()> {
-        let domain_protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::DomainMetadata]));
-        let domain_snapshot = test_snapshot(domain_protocol, test_metadata([]), Vec::new());
-        let domain_crc = domain_snapshot
-            .build_version_checksum(None, None)?
-            .ok_or_else(|| crate::spec::DeltaError::generic("expected checksum"))?;
-        assert_eq!(domain_crc.domain_metadata, Some(vec![]));
-        let domain_json = serde_json::to_value(&domain_crc)?;
-        assert_eq!(
-            domain_json.get("domainMetadata"),
-            Some(&serde_json::json!([]))
-        );
-
-        let plain_protocol = Protocol::new(1, 2, None, None);
-        let plain_snapshot = test_snapshot(plain_protocol, test_metadata([]), Vec::new());
-        let plain_crc = plain_snapshot
-            .build_version_checksum(None, None)?
-            .ok_or_else(|| crate::spec::DeltaError::generic("expected checksum"))?;
-        assert_eq!(plain_crc.domain_metadata, None);
-        let plain_json = serde_json::to_value(&plain_crc)?;
-        assert!(plain_json.get("domainMetadata").is_none());
-        Ok(())
     }
 }

@@ -5,7 +5,8 @@ use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::TaskContext;
 use sail_common_datafusion::array::serde::ArrowSerializer;
 use sail_common_datafusion::catalog::{
-    FunctionStatus, LakehouseExecutionContext, LakehouseOperation, TableKind,
+    FunctionStatus, LakehouseExecutionContext, LakehouseOperation, TableAccessCleanupGuard,
+    TableKind,
 };
 use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -29,7 +30,8 @@ use crate::provider::{
 };
 use crate::storage_credentials::{
     InitialStorageCredentials, install_create_plan_storage_credentials,
-    install_execution_storage_credentials, install_table_storage_credentials,
+    install_execution_storage_credentials, install_replacement_storage_credentials,
+    install_table_storage_credentials,
     remove_table_storage_credentials,
 };
 use crate::utils::{quote_names_if_needed, quote_namespace_if_needed};
@@ -518,36 +520,13 @@ impl CatalogCommand {
                         replacement.authority,
                         sail_common_datafusion::catalog::ReplacementAuthority::Path { .. }
                     ) {
-                        let is_staged_create = matches!(
-                            replacement.authority,
-                            sail_common_datafusion::catalog::ReplacementAuthority::IcebergRestStagedCreate { .. }
-                        );
-                        let mut installed_staging_credentials = false;
-                        if let Some(execution) = replacement.authority.execution() {
-                            let initial = InitialStorageCredentials::from_optional_scoped(
-                                replacement.initial_credentials.take(),
-                                false,
-                            );
-                            installed_staging_credentials =
-                                matches!(initial, InitialStorageCredentials::Provided(_));
-                            install_execution_storage_credentials(
-                                ctx,
-                                &table,
-                                Some(&replacement.location),
-                                execution,
-                                None,
-                                None,
-                                initial,
-                            )
-                            .await?;
-                        }
+                        let cleanup =
+                            install_replacement_storage_credentials(ctx, &table, &mut replacement)
+                                .await?;
+                        let mut cleanup_guard = TableAccessCleanupGuard::new(cleanup);
                         let replace_result =
                             execute_empty_table_replacement(ctx, "iceberg", replacement).await;
-                        if installed_staging_credentials
-                            && (is_staged_create || replace_result.is_err())
-                        {
-                            remove_table_storage_credentials(ctx, &table);
-                        }
+                        cleanup_guard.run_now();
                         replace_result?;
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }

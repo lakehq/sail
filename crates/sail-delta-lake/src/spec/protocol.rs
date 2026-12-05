@@ -385,8 +385,23 @@ impl Protocol {
             || self.has_writer_feature(&TableFeature::CatalogManaged)
     }
 
+    /// Returns `true` if the protocol uses table features (`minWriterVersion >= 7`) and declares
+    /// the given writer feature.
+    pub fn supports_writer_feature(&self, feature: &TableFeature) -> bool {
+        self.min_writer_version() >= 7 && self.has_writer_feature(feature)
+    }
+
+    /// Returns `true` if the protocol uses table features (`minReaderVersion >= 3` and
+    /// `minWriterVersion >= 7`) and declares the given feature in both reader and writer lists.
+    pub fn supports_reader_writer_feature(&self, feature: &TableFeature) -> bool {
+        self.min_reader_version() >= 3
+            && self.min_writer_version() >= 7
+            && self.has_reader_feature(feature)
+            && self.has_writer_feature(feature)
+    }
+
     pub fn supports_in_commit_timestamps(&self) -> bool {
-        self.min_writer_version() >= 7 && self.has_writer_feature(&TableFeature::InCommitTimestamp)
+        self.supports_writer_feature(&TableFeature::InCommitTimestamp)
     }
 
     pub fn is_in_commit_timestamps_enabled(&self, table_properties: &TableProperties) -> bool {
@@ -395,15 +410,15 @@ impl Protocol {
 
     /// Returns `true` if the table protocol supports the `domainMetadata` writer feature.
     pub fn supports_domain_metadata(&self) -> bool {
-        self.min_writer_version() >= 7 && self.has_writer_feature(&TableFeature::DomainMetadata)
+        self.supports_writer_feature(&TableFeature::DomainMetadata)
     }
 
     /// Returns `true` if the table protocol enables `domainMetadata` or any feature that
     /// stores state in `domainMetadata` actions.
     pub(crate) fn may_have_domain_metadata(&self) -> bool {
         self.supports_domain_metadata()
-            || self.has_writer_feature(&TableFeature::RowTracking)
-            || self.has_writer_feature(&TableFeature::Clustering)
+            || self.supports_writer_feature(&TableFeature::RowTracking)
+            || self.supports_writer_feature(&TableFeature::Clustering)
     }
 
     pub(crate) fn table_features_for_upgrade(&self) -> (Vec<TableFeature>, Vec<TableFeature>) {

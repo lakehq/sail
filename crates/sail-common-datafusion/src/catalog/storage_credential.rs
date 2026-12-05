@@ -62,8 +62,17 @@ pub fn canonical_storage_location(location: &str) -> String {
     format!("{normalized_scheme}://{rest}")
 }
 
+/// Returns whether a percent-decoded URL path segment contains empty sub-segments
+/// (for example from `%2F`), dot traversal (`.` / `..`), or ASCII control characters.
+pub fn is_unsafe_decoded_path_segment(decoded: &str) -> bool {
+    decoded
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+        || decoded.bytes().any(|b| b.is_ascii_control())
+}
+
 /// The access level of a storage credential issued by a catalog.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum StorageAccess {
     Read,
     ReadWrite,
@@ -80,6 +89,24 @@ pub struct S3Endpoint {
     /// addressing (`Some(false)`). When `None`, custom endpoints default to path-style
     /// addressing and AWS S3 keeps the default of the environment/client.
     pub path_style_access: Option<bool>,
+}
+
+impl S3Endpoint {
+    /// Validates an S3-compatible endpoint URL, requiring `http` or `https` with a host
+    /// and rejecting embedded userinfo, query parameters, and fragments.
+    pub fn validate_url(raw: &str) -> Result<Url, &'static str> {
+        let parsed = Url::parse(raw).map_err(|_| "invalid S3 endpoint URL")?;
+        if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+            return Err("S3 endpoint URL must use http or https with a host");
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("S3 endpoint URL must not contain userinfo");
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err("S3 endpoint URL must not contain a query or fragment");
+        }
+        Ok(parsed)
+    }
 }
 
 /// A temporary storage credential issued by a catalog.

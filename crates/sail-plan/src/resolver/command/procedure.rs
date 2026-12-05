@@ -11,10 +11,7 @@ use datafusion::prelude::SessionContext;
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{ExprSchemable, Extension, LogicalPlan};
-use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::{
-    BeginTableAccessRequest, ResolveLakehouseTableRequest, TableAccessPurpose,
-};
+use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
 use sail_common_datafusion::catalog::{
@@ -717,30 +714,14 @@ async fn resolve_procedure_table_planning(
         )
         .await?;
     let binding = resolved.execution.clone();
-    let (access, session_credentials) = match manager
-        .begin_table_access(
-            table,
-            BeginTableAccessRequest {
-                context: binding.clone(),
-                purpose: procedure_access_purpose(access),
-            },
-        )
-        .await
-    {
-        Ok(session) => (session.context, session.initial_credentials),
-        Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-            (binding.clone(), None)
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let initial =
-        sail_catalog::storage_credentials::InitialStorageCredentials::from_resolved_and_session(
-            resolved.initial_credentials.clone(),
-            session_credentials,
-            resolved.execution.format.clone(),
-        );
-    sail_catalog::storage_credentials::install_table_storage_credentials(
-        ctx, table, &resolved, None, initial,
+    let access = sail_catalog::storage_credentials::begin_table_access_and_install_credentials(
+        ctx,
+        table,
+        resolved.status.location.as_deref(),
+        None,
+        binding.clone(),
+        procedure_access_purpose(access),
+        resolved.initial_credentials,
     )
     .await?;
     Ok(ProcedureTablePlanning { binding, access })

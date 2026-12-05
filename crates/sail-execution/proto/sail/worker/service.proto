@@ -23,9 +23,11 @@ message StorageRoute {
   // The version of the routes in which the route was added. The worker replaces
   // the object stores of a route that the driver added again.
   uint64 version = 3;
-  // The reason why no storage credentials are issued for the owner, in which case
-  // the location is accessed with the storage credentials of the environment.
+  // The reason why reads use the environment's object store (unset when reads are vended).
   optional string not_issued = 4;
+  // The reason why writes use the environment's object store (unset when writes follow
+  // vended credentials, or fall back to `not_issued` when `not_issued` is set).
+  optional string write_not_issued = 5;
 }
 
 // The storage locations that the worker accesses with the storage credentials

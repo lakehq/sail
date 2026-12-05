@@ -13,6 +13,7 @@ use datafusion::arrow::array::{Array, NullBufferBuilder, StringArray, StructArra
 use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datafusion::arrow::json::ReaderBuilder as JsonReaderBuilder;
 use datafusion::arrow::record_batch::RecordBatch;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::error::DeltaError as DeltaTableError;
@@ -21,8 +22,8 @@ use crate::spec::fields::{
     STATS_FIELD_NUM_RECORDS, STATS_FIELD_TIGHT_BOUNDS,
 };
 use crate::spec::{
-    ColumnName, DataSkippingNumIndexedCols, DataType, DeltaResult, PrimitiveType, Schema,
-    StructField, StructType, TableProperties,
+    ColumnMappingMode, ColumnName, DataSkippingNumIndexedCols, DataType, DeltaResult,
+    PrimitiveType, Schema, StructField, StructType, TableProperties,
 };
 
 /// Column statistics stored in `Stats`.
@@ -311,8 +312,10 @@ impl MaxStat {
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta-kernel-rs/blob/f105333a003232d7284f1a8f06cca3b6d6b232a9/kernel/src/scan/data_skipping.rs#L79-L124
 pub(crate) fn stats_schema(
-    physical_file_schema: &Schema,
+    schema: &Schema,
     table_properties: &TableProperties,
+    column_mapping_mode: ColumnMappingMode,
+    required_physical_columns: &[ColumnName],
 ) -> crate::spec::DeltaResult<Schema> {
     let mut fields = Vec::with_capacity(5);
     fields.push(StructField::nullable(
@@ -324,7 +327,12 @@ pub(crate) fn stats_schema(
         DataType::BOOLEAN,
     ));
 
-    if let Some(base_schema) = base_stats_schema(physical_file_schema, table_properties) {
+    if let Some(base_schema) = base_stats_schema(
+        schema,
+        table_properties,
+        column_mapping_mode,
+        required_physical_columns,
+    ) {
         if let Some(null_count_schema) = null_count_stats_schema(&base_schema) {
             fields.push(StructField::nullable(
                 STATS_FIELD_NULL_COUNT,
@@ -376,8 +384,104 @@ fn null_count_stats_schema(schema: &StructType) -> Option<StructType> {
     }
 }
 
-fn base_stats_schema(schema: &StructType, props: &TableProperties) -> Option<StructType> {
-    let column_names = props.data_skipping_stats_columns.clone();
+struct BaseStatsSelector<'a, 's> {
+    column_names: Option<&'a [ColumnName]>,
+    n_columns: Option<DataSkippingNumIndexedCols>,
+    column_mapping_mode: ColumnMappingMode,
+    required_physical_columns: &'a [ColumnName],
+    added_columns: u64,
+    logical_path: Vec<&'s str>,
+    physical_path: Vec<&'s str>,
+}
+
+impl<'s> BaseStatsSelector<'_, 's> {
+    fn limit_reached(&self) -> bool {
+        matches!(
+            self.n_columns,
+            Some(DataSkippingNumIndexedCols::NumColumns(n_cols)) if self.added_columns >= n_cols
+        )
+    }
+
+    fn select_fields(&mut self, schema: &'s StructType) -> Vec<StructField> {
+        let mut result = Vec::new();
+        let track_logical = self.column_names.is_some();
+        let track_physical = !self.required_physical_columns.is_empty();
+        let required_case_insensitive = self.column_mapping_mode == ColumnMappingMode::None;
+        for field in schema.fields() {
+            if self.limit_reached() && !track_physical {
+                break;
+            }
+
+            if track_logical {
+                self.logical_path.push(field.name.as_str());
+            }
+            if track_physical {
+                self.physical_path
+                    .push(field.physical_name(self.column_mapping_mode));
+            }
+
+            let selected_field = match field.data_type() {
+                DataType::Struct(inner) => {
+                    let inner_fields = self.select_fields(inner);
+                    if inner_fields.is_empty() {
+                        None
+                    } else {
+                        Some(StructField {
+                            name: field.name.clone(),
+                            data_type: DataType::from(StructType::new_unchecked(inner_fields)),
+                            nullable: true,
+                            metadata: field.metadata.clone(),
+                        })
+                    }
+                }
+                data_type => {
+                    let included_by_config = match self.column_names {
+                        Some(ns) => should_include_column(self.logical_path.as_slice(), ns),
+                        None => !self.limit_reached(),
+                    };
+                    if included_by_config {
+                        self.added_columns = self.added_columns.saturating_add(1);
+                    }
+                    let included = included_by_config
+                        || (track_physical
+                            && self.required_physical_columns.iter().any(|req| {
+                                physical_path_starts_with(
+                                    self.physical_path.as_slice(),
+                                    req.path(),
+                                    required_case_insensitive,
+                                )
+                            }));
+                    included.then(|| StructField {
+                        name: field.name.clone(),
+                        data_type: data_type.clone(),
+                        nullable: true,
+                        metadata: field.metadata.clone(),
+                    })
+                }
+            };
+
+            if track_logical {
+                self.logical_path.pop();
+            }
+            if track_physical {
+                self.physical_path.pop();
+            }
+
+            if let Some(selected_field) = selected_field {
+                result.push(selected_field);
+            }
+        }
+        result
+    }
+}
+
+fn base_stats_schema(
+    schema: &StructType,
+    props: &TableProperties,
+    column_mapping_mode: ColumnMappingMode,
+    required_physical_columns: &[ColumnName],
+) -> Option<StructType> {
+    let column_names = props.data_skipping_stats_columns.as_deref();
     let n_columns = if column_names.is_some() {
         None
     } else {
@@ -388,78 +492,22 @@ fn base_stats_schema(schema: &StructType, props: &TableProperties) -> Option<Str
         )
     };
 
-    let mut added_columns: u64 = 0;
-    let fields = base_stats_schema_fields(
-        schema,
-        &column_names,
-        &n_columns,
-        &mut added_columns,
-        &mut Vec::new(),
-    );
+    let mut selector = BaseStatsSelector {
+        column_names,
+        n_columns,
+        column_mapping_mode,
+        required_physical_columns,
+        added_columns: 0,
+        logical_path: Vec::new(),
+        physical_path: Vec::new(),
+    };
+    let fields = selector.select_fields(schema);
 
     if fields.is_empty() {
         None
     } else {
         StructType::try_new(fields).ok()
     }
-}
-
-fn base_stats_schema_fields(
-    schema: &StructType,
-    column_names: &Option<Vec<ColumnName>>,
-    n_columns: &Option<DataSkippingNumIndexedCols>,
-    added_columns: &mut u64,
-    path: &mut Vec<String>,
-) -> Vec<StructField> {
-    let mut result = Vec::new();
-    for field in schema.fields() {
-        if let Some(DataSkippingNumIndexedCols::NumColumns(n_cols)) = n_columns
-            && *added_columns >= *n_cols
-        {
-            break;
-        }
-
-        path.push(field.name.clone());
-        let data_type = field.data_type();
-
-        let should_include = matches!(data_type, DataType::Struct(_))
-            || column_names
-                .as_ref()
-                .map(|ns| should_include_column(&ColumnName::new(path.as_slice()), ns))
-                .unwrap_or(true);
-
-        if !should_include {
-            path.pop();
-            continue;
-        }
-
-        let new_field = if let DataType::Struct(inner) = data_type {
-            let inner_fields =
-                base_stats_schema_fields(inner, column_names, n_columns, added_columns, path);
-            path.pop();
-            if inner_fields.is_empty() {
-                continue;
-            }
-            StructField {
-                name: field.name.clone(),
-                data_type: DataType::from(StructType::new_unchecked(inner_fields)),
-                nullable: true,
-                metadata: field.metadata.clone(),
-            }
-        } else {
-            *added_columns += 1;
-            path.pop();
-            StructField {
-                name: field.name.clone(),
-                data_type: data_type.clone(),
-                nullable: true,
-                metadata: field.metadata.clone(),
-            }
-        };
-
-        result.push(new_field);
-    }
-    result
 }
 
 fn min_max_stats_schema(schema: &StructType) -> Option<StructType> {
@@ -496,19 +544,29 @@ fn min_max_stats_schema(schema: &StructType) -> Option<StructType> {
     }
 }
 
-fn should_include_column(column_name: &ColumnName, column_names: &[ColumnName]) -> bool {
-    column_names.iter().any(|name: &ColumnName| {
-        path_starts_with_case_insensitive(name.as_ref(), column_name.as_ref())
-            || path_starts_with_case_insensitive(column_name.as_ref(), name.as_ref())
-    })
+fn should_include_column(column_path: &[&str], column_names: &[ColumnName]) -> bool {
+    column_names
+        .iter()
+        .any(|name| physical_path_starts_with(column_path, name.path(), true))
 }
 
-fn path_starts_with_case_insensitive(path: &[String], prefix: &[String]) -> bool {
-    path.len() >= prefix.len()
-        && path
+pub(crate) fn physical_path_starts_with<A: AsRef<str>>(
+    column_path: &[A],
+    prefix: &[String],
+    case_insensitive: bool,
+) -> bool {
+    !prefix.is_empty()
+        && column_path.len() >= prefix.len()
+        && column_path
             .iter()
             .zip(prefix)
-            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+            .all(|(column_part, prefix_part)| {
+                if case_insensitive {
+                    spark_case_insensitive_name_eq(column_part.as_ref(), prefix_part)
+                } else {
+                    column_part.as_ref() == prefix_part
+                }
+            })
 }
 
 /// Resolve configured logical data-skipping paths to the physical paths written to Parquet and
@@ -516,17 +574,20 @@ fn path_starts_with_case_insensitive(path: &[String], prefix: &[String]) -> bool
 pub(crate) fn physical_data_skipping_columns(
     schema: &StructType,
     columns: &[ColumnName],
-    mode: crate::spec::ColumnMappingMode,
+    mode: ColumnMappingMode,
 ) -> Vec<ColumnName> {
     columns
         .iter()
         .filter_map(|column| {
+            if column.path().is_empty() {
+                return None;
+            }
             let mut current = schema;
             let mut physical = Vec::with_capacity(column.path().len());
             for (index, segment) in column.path().iter().enumerate() {
                 let field = current
                     .fields()
-                    .find(|field| field.name().eq_ignore_ascii_case(segment))?;
+                    .find(|field| spark_case_insensitive_name_eq(field.name(), segment))?;
                 physical.push(field.physical_name(mode).to_string());
                 if index + 1 < column.path().len() {
                     let DataType::Struct(children) = field.data_type() else {
@@ -540,7 +601,7 @@ pub(crate) fn physical_data_skipping_columns(
         .collect()
 }
 
-fn is_skipping_eligible_datatype(data_type: &PrimitiveType) -> bool {
+pub(crate) fn is_skipping_eligible_datatype(data_type: &PrimitiveType) -> bool {
     matches!(
         data_type,
         &PrimitiveType::Byte
@@ -818,5 +879,109 @@ mod tests {
         let json = StringArray::from(Vec::<Option<&str>>::new());
         let parsed = parse_stats_json_array(&json, &schema).unwrap();
         assert_eq!(parsed.len(), 0);
+    }
+
+    #[test]
+    fn stats_schema_covers_non_spark_arrow_and_ineligible_types() -> super::DeltaResult<()> {
+        use datafusion::arrow::datatypes::TimeUnit as ArrowTimeUnit;
+
+        use crate::spec::{
+            ArrayType, ColumnMappingMode, ColumnName, DataSkippingNumIndexedCols, DataType,
+            MapType, StructField, StructType, TableProperties,
+        };
+
+        let zero_props = TableProperties {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(0)),
+            ..Default::default()
+        };
+
+        // Non-eligible Delta types (including unshredded variant) get nullCount only, never empty min/max structs.
+        let non_eligible_schema = StructType::try_new([
+            StructField::nullable("arr", DataType::from(ArrayType::new(DataType::LONG, true))),
+            StructField::nullable(
+                "mp",
+                DataType::from(MapType::new(DataType::STRING, DataType::LONG, true)),
+            ),
+            StructField::nullable("var", DataType::unshredded_variant()),
+        ])?;
+        let non_eligible_stats = super::stats_schema(
+            &non_eligible_schema,
+            &zero_props,
+            ColumnMappingMode::None,
+            &[
+                ColumnName::new(["arr"]),
+                ColumnName::new(["mp"]),
+                ColumnName::new(["var"]),
+                ColumnName::new(["missing"]),
+                ColumnName::new(Vec::<String>::new()),
+            ],
+        )?;
+        assert!(non_eligible_stats.field(STATS_FIELD_MIN_VALUES).is_none());
+        assert!(non_eligible_stats.field(STATS_FIELD_MAX_VALUES).is_none());
+        let Some(DataType::Struct(null_struct)) = non_eligible_stats
+            .field(STATS_FIELD_NULL_COUNT)
+            .map(StructField::data_type)
+        else {
+            return Err(super::DeltaTableError::schema("missing nullCount"));
+        };
+        assert_eq!(null_struct.fields().count(), 3);
+
+        // Non-Spark Arrow types: unsigned integers, LargeUtf8, Utf8View, FixedSizeBinary, timestamps.
+        let arrow_schema = ArrowSchema::new(vec![
+            Field::new("u8", ArrowDataType::UInt8, true),
+            Field::new("u16", ArrowDataType::UInt16, true),
+            Field::new("u32", ArrowDataType::UInt32, true),
+            Field::new("i8", ArrowDataType::Int8, true),
+            Field::new("f32", ArrowDataType::Float32, true),
+            Field::new("dec", ArrowDataType::Decimal128(10, 2), true),
+            Field::new("large_utf8", ArrowDataType::LargeUtf8, true),
+            Field::new("utf8_view", ArrowDataType::Utf8View, true),
+            Field::new("date32", ArrowDataType::Date32, true),
+            Field::new(
+                "ts_utc",
+                ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new(
+                "ts_ntz",
+                ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, None),
+                true,
+            ),
+            Field::new("fixed_bin", ArrowDataType::FixedSizeBinary(4), true),
+            Field::new("bool_col", ArrowDataType::Boolean, true),
+        ]);
+        let converted = StructType::try_from(&arrow_schema)?;
+        let arrow_stats = super::stats_schema(
+            &converted,
+            &zero_props,
+            ColumnMappingMode::None,
+            &[
+                ColumnName::new(["u8"]),
+                ColumnName::new(["large_utf8"]),
+                ColumnName::new(["utf8_view"]),
+                ColumnName::new(["ts_ntz"]),
+                ColumnName::new(["fixed_bin"]),
+                ColumnName::new(["bool_col"]),
+            ],
+        )?;
+        let Some(DataType::Struct(arrow_min)) = arrow_stats
+            .field(STATS_FIELD_MIN_VALUES)
+            .map(StructField::data_type)
+        else {
+            return Err(super::DeltaTableError::schema("missing arrow minValues"));
+        };
+        let min_names = arrow_min
+            .fields()
+            .map(|f| f.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(min_names, vec!["u8", "large_utf8", "utf8_view", "ts_ntz"]);
+        let Some(DataType::Struct(arrow_null)) = arrow_stats
+            .field(STATS_FIELD_NULL_COUNT)
+            .map(StructField::data_type)
+        else {
+            return Err(super::DeltaTableError::schema("missing arrow nullCount"));
+        };
+        assert_eq!(arrow_null.fields().count(), 6);
+        Ok(())
     }
 }

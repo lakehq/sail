@@ -177,11 +177,12 @@ pub fn prepare_iceberg_write_context(
         variant_shredding,
     ) = if let Some(table_metadata) = base_metadata {
         crate::properties::validate_write_properties(&table_metadata.properties)?;
-        let data_location = write_location::resolve_data_location_from_options_and_properties(
+        let data_location = write_location::resolve_raw_data_location_from_options_and_properties(
             options.write_data_path.as_deref(),
             options.write_folder_storage_path.as_deref(),
             &table_metadata.properties,
             table_url,
+            Some(&table_metadata.location),
         )?;
         let variant_shredding = options.variant_shredding_config(&table_metadata.properties)?;
         let schema_outcome = SchemaEvolver::evolve(table_metadata, input_schema, schema_mode)?;
@@ -282,11 +283,12 @@ pub fn prepare_iceberg_write_context(
             }
         }
         let partition_spec = Some(builder.build());
-        let data_location = write_location::resolve_data_location_from_options_and_properties(
+        let data_location = write_location::resolve_raw_data_location_from_options_and_properties(
             options.write_data_path.as_deref(),
             options.write_folder_storage_path.as_deref(),
             &metadata_properties,
             table_url,
+            None,
         )?;
         (
             writer_schema,
@@ -305,7 +307,7 @@ pub fn prepare_iceberg_write_context(
         base_table: base_metadata.map(IcebergBaseWriteContext::from_metadata),
         writer_schema,
         writer_partition_spec,
-        data_location: data_location.to_string(),
+        data_location,
         commit_writer_schema,
         commit_writer_partition_spec,
         requirements,

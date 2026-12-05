@@ -14,11 +14,12 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::json::LineDelimitedWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 
+use crate::schema::effective_column_mapping_mode;
 use crate::snapshot::materialize::parse_partition_values_array;
 use crate::spec::fields::{FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_STATS_PARSED};
 use crate::spec::{
-    ColumnMappingMode, ColumnMetadataKey, DeltaError as DeltaTableError, DeltaResult, Metadata,
-    StructField, StructType, TableProperties, add_struct_type, parse_stats_json_array,
+    ColumnMappingMode, DeltaError as DeltaTableError, DeltaResult, DomainMetadata, Metadata,
+    Protocol, StructField, StructType, TableProperties, add_struct_type, parse_stats_json_array,
     remove_struct_type, stats_schema,
 };
 
@@ -31,7 +32,11 @@ pub(crate) struct AddAugmentationConfig {
 }
 
 impl AddAugmentationConfig {
-    pub(crate) fn from_metadata(metadata: &Metadata) -> DeltaResult<Self> {
+    pub(crate) fn from_table_state(
+        protocol: &Protocol,
+        metadata: &Metadata,
+        domain_metadata: &HashMap<String, DomainMetadata>,
+    ) -> DeltaResult<Self> {
         let properties = TableProperties::from(metadata.configuration().iter());
         let write_stats_as_struct = properties.checkpoint_write_stats_as_struct.unwrap_or(true);
         let write_stats_as_json = properties.checkpoint_write_stats_as_json.unwrap_or(true);
@@ -44,6 +49,8 @@ impl AddAugmentationConfig {
                 let table_schema = metadata.parse_schema()?;
                 let column_mapping_mode =
                     effective_column_mapping_mode(&table_schema, explicit_column_mapping_mode);
+                let clustering_columns =
+                    crate::transaction::clustering::clustering_columns(protocol, domain_metadata)?;
                 let partition_cols = metadata.partition_columns();
 
                 let non_partition_fields: Vec<StructField> = table_schema
@@ -52,8 +59,13 @@ impl AddAugmentationConfig {
                     .cloned()
                     .collect();
                 let non_partition_schema = StructType::try_new(non_partition_fields)?;
-                let stats_struct = stats_schema(&non_partition_schema, &properties)?
-                    .make_physical(column_mapping_mode);
+                let stats_struct = stats_schema(
+                    &non_partition_schema,
+                    &properties,
+                    column_mapping_mode,
+                    &clustering_columns,
+                )?
+                .make_physical(column_mapping_mode);
                 let stats_arrow = Arc::new(ArrowSchema::try_from(&stats_struct)?);
 
                 let partition_schema = if partition_cols.is_empty() {
@@ -442,26 +454,6 @@ fn stats_parsed_to_json_array(stats_parsed: &StructArray) -> DeltaResult<ArrayRe
         ));
     }
     Ok(Arc::new(StringArray::from(values)))
-}
-
-fn effective_column_mapping_mode(
-    table_schema: &StructType,
-    explicit: ColumnMappingMode,
-) -> ColumnMappingMode {
-    if matches!(explicit, ColumnMappingMode::None)
-        && table_schema.fields().any(|field| {
-            field
-                .metadata()
-                .contains_key(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
-                && field
-                    .metadata()
-                    .contains_key(ColumnMetadataKey::ColumnMappingId.as_ref())
-        })
-    {
-        ColumnMappingMode::Name
-    } else {
-        explicit
-    }
 }
 
 fn add_field_refs() -> DeltaResult<Vec<FieldRef>> {

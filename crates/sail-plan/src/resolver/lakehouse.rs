@@ -3,15 +3,12 @@
 use std::sync::Arc;
 
 use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::{
-    BeginTableAccessRequest, LakehouseResolvedTable, TableAccessPurpose,
-};
-use sail_catalog::manager::CatalogManager;
+use sail_catalog::lakehouse::{LakehouseResolvedTable, TableAccessPurpose};
 use sail_catalog::provider::{CatalogProvider, Namespace};
+use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
 use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseOperation, ScopedTableStorageCredentials,
 };
-use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
@@ -44,44 +41,16 @@ impl PlanResolver<'_> {
         access_purpose: TableAccessPurpose,
         initial_credentials: Option<Vec<ScopedTableStorageCredentials>>,
     ) -> PlanResult<LakehouseExecutionContext> {
-        let request = BeginTableAccessRequest {
-            context: execution.clone(),
-            purpose: access_purpose,
-        };
-        let session = match session_catalog {
-            Some(provider) => {
-                let (database, name) = split_fqn_database_and_table(table)?;
-                provider.begin_table_access(&database, name, request).await
-            }
-            None => {
-                let manager = self.ctx.extension::<CatalogManager>()?;
-                manager.begin_table_access(table, request).await
-            }
-        };
-        let (context, session_credentials) = match session {
-            Ok(session) => (session.context, session.initial_credentials),
-            Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-                (execution, None)
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let initial =
-            sail_catalog::storage_credentials::InitialStorageCredentials::from_resolved_and_session(
-                initial_credentials,
-                session_credentials,
-                context.format.clone(),
-            );
-        sail_catalog::storage_credentials::install_execution_storage_credentials(
+        Ok(begin_table_access_and_install_credentials(
             self.ctx,
             table,
             None,
-            &context,
             session_catalog,
-            None,
-            initial,
+            execution,
+            access_purpose,
+            initial_credentials,
         )
-        .await?;
-        Ok(context)
+        .await?)
     }
 }
 

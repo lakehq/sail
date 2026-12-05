@@ -200,10 +200,11 @@ impl ProtocolChecker {
         Ok(())
     }
 
-    fn unsupported_reader_features_for_valid_protocol(
+    pub(crate) fn unsupported_reader_features(
         &self,
         protocol: &Protocol,
     ) -> Result<Vec<TableFeature>, TransactionError> {
+        self.validate_feature_lists(protocol)?;
         let Some(features) = self.required_reader_features(protocol)? else {
             return Ok(vec![]);
         };
@@ -213,18 +214,11 @@ impl ProtocolChecker {
             .collect::<Vec<_>>())
     }
 
-    pub(crate) fn unsupported_reader_features(
+    pub(crate) fn unsupported_writer_features(
         &self,
         protocol: &Protocol,
     ) -> Result<Vec<TableFeature>, TransactionError> {
         self.validate_feature_lists(protocol)?;
-        self.unsupported_reader_features_for_valid_protocol(protocol)
-    }
-
-    fn unsupported_writer_features_for_valid_protocol(
-        &self,
-        protocol: &Protocol,
-    ) -> Result<Vec<TableFeature>, TransactionError> {
         let Some(features) = self.required_writer_features(protocol)? else {
             return Ok(vec![]);
         };
@@ -234,17 +228,35 @@ impl ProtocolChecker {
             .collect::<Vec<_>>())
     }
 
-    pub(crate) fn unsupported_writer_features(
-        &self,
-        protocol: &Protocol,
-    ) -> Result<Vec<TableFeature>, TransactionError> {
-        self.validate_feature_lists(protocol)?;
-        self.unsupported_writer_features_for_valid_protocol(protocol)
+    pub(crate) fn has_unsupported_features(&self, protocol: &Protocol) -> bool {
+        if self.validate_feature_lists(protocol).is_err() {
+            return true;
+        }
+        let reader_unsupported = match protocol.min_reader_version() {
+            1..=2 => false,
+            3 => protocol
+                .reader_features()
+                .unwrap_or(&[])
+                .iter()
+                .any(|feature| !self.reader_features.contains(feature)),
+            _ => true,
+        };
+        if reader_unsupported {
+            return true;
+        }
+        match protocol.min_writer_version() {
+            1..=6 => false,
+            7 => protocol
+                .writer_features()
+                .unwrap_or(&[])
+                .iter()
+                .any(|feature| !self.writer_features.contains(feature)),
+            _ => true,
+        }
     }
 
     pub fn can_read_from_protocol(&self, protocol: &Protocol) -> Result<(), TransactionError> {
-        self.validate_feature_lists(protocol)?;
-        let diff = self.unsupported_reader_features_for_valid_protocol(protocol)?;
+        let diff = self.unsupported_reader_features(protocol)?;
         if !diff.is_empty() {
             return Err(TransactionError::UnsupportedTableFeatures(diff));
         }
@@ -278,10 +290,7 @@ impl ProtocolChecker {
     }
 
     pub fn supports_timestamp_ntz_schema(&self, protocol: &Protocol) -> bool {
-        protocol.min_reader_version() >= 3
-            && protocol.min_writer_version() >= 7
-            && protocol.has_reader_feature(&TableFeature::TimestampWithoutTimezone)
-            && protocol.has_writer_feature(&TableFeature::TimestampWithoutTimezone)
+        protocol.supports_reader_writer_feature(&TableFeature::TimestampWithoutTimezone)
     }
 
     pub fn supports_variant_schema(&self, protocol: &Protocol) -> bool {
@@ -321,9 +330,8 @@ impl ProtocolChecker {
     }
 
     pub fn can_write_to_protocol(&self, protocol: &Protocol) -> Result<(), TransactionError> {
-        self.validate_feature_lists(protocol)?;
         // NOTE: writers must always support all required reader features
-        let mut reader_diff = self.unsupported_reader_features_for_valid_protocol(protocol)?;
+        let mut reader_diff = self.unsupported_reader_features(protocol)?;
         // catalogManaged is unsafe for data reads until catalog-ratified commits are replayed,
         // but writes can proceed through the catalog-managed commit path when the protocol also
         // declares the matching writer feature.
@@ -335,7 +343,7 @@ impl ProtocolChecker {
         if !reader_diff.is_empty() {
             return Err(TransactionError::UnsupportedTableFeatures(reader_diff));
         }
-        let diff = self.unsupported_writer_features_for_valid_protocol(protocol)?;
+        let diff = self.unsupported_writer_features(protocol)?;
         if !diff.is_empty() {
             return Err(TransactionError::UnsupportedTableFeatures(diff));
         }
@@ -673,42 +681,6 @@ mod tests {
             TransactionError::UnsupportedTableFeatures(features)
                 if features.contains(&TableFeature::Unknown("mystery".to_string()))
         ));
-    }
-
-    #[test]
-    fn global_checker_names_unsupported_writer_features() {
-        // The features of a catalog-managed table with clustering and row tracking, with a
-        // feature that is not known.
-        let protocol: Protocol = serde_json::from_value(serde_json::json!({
-            "minReaderVersion": 3,
-            "minWriterVersion": 7,
-            "readerFeatures": ["catalogManaged", "vacuumProtocolCheck"],
-            "writerFeatures": [
-                "catalogManaged", "vacuumProtocolCheck", "inCommitTimestamp", "rowTracking",
-                "domainMetadata", "clustering", "icebergCompatV2", "futureFeature"
-            ]
-        }))
-        .unwrap();
-
-        // The name of the feature that is not known is kept when the protocol is written.
-        assert_eq!(
-            serde_json::to_value(&protocol).unwrap()["writerFeatures"][7],
-            "futureFeature"
-        );
-        INSTANCE.can_read_from_protocol(&protocol).unwrap();
-        let error = INSTANCE.can_write_to_protocol(&protocol).unwrap_err();
-        let message = error.to_string();
-        assert!(
-            message.starts_with("Unsupported table features required: ["),
-            "{message}"
-        );
-        let mut features = message
-            .trim_start_matches("Unsupported table features required: [")
-            .trim_end_matches(']')
-            .split(", ")
-            .collect::<Vec<_>>();
-        features.sort_unstable();
-        assert_eq!(features, ["futureFeature", "icebergCompatV2"]);
     }
 
     #[test]

@@ -537,6 +537,38 @@ pub fn find_path_in_options(options: &[OptionLayer]) -> Option<String> {
         .or_else(|| find("location").filter(|v| !v.trim().is_empty()))
 }
 
+/// Runs any deferred table access cleanups attached to a write node's execution context
+/// or staged create / replacement mode.
+pub fn run_write_access_cleanups(
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    mode: &SinkMode,
+) {
+    if let Some(cleanup) = lakehouse_table.and_then(|execution| execution.access_cleanup.as_ref()) {
+        cleanup.run_now();
+    }
+    match mode {
+        SinkMode::ReplaceTable(replacement) => {
+            if let Some(cleanup) = replacement
+                .authority
+                .execution()
+                .and_then(|execution| execution.access_cleanup.as_ref())
+            {
+                cleanup.run_now();
+            }
+        }
+        SinkMode::CreateStagedTable { info, .. } => {
+            if let Some(cleanup) = info
+                .lakehouse_table
+                .as_ref()
+                .and_then(|execution| execution.access_cleanup.as_ref())
+            {
+                cleanup.run_now();
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The kind of row-level DML command being executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RowLevelCommand {
@@ -598,6 +630,12 @@ pub trait DataSource: Send + Sync {
         _is_replace: bool,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Returns whether CTAS writes can be pre-staged in the catalog before physical planning
+    /// for the given session and write options.
+    fn supports_staged_ctas(&self, _ctx: &dyn Session, _options: &[OptionLayer]) -> Result<bool> {
+        Ok(true)
     }
 
     /// Creates a logical plan for write.

@@ -13,7 +13,6 @@ use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use sail_common_datafusion::schema_evolution::{
     StructFieldMatching, cast_array_with_schema_evolution_relaxed_tz,
 };
-use url::Url;
 
 use crate::operations::write::arrow_parquet::{ArrowParquetWriter, ParquetObjectSink};
 use crate::operations::write::base_writer::DataFileWriter;
@@ -49,7 +48,7 @@ pub struct IcebergTableWriter {
     pub store: Arc<dyn object_store::ObjectStore>,
     pub config: WriterConfig,
     pub generator: DefaultLocationGenerator,
-    pub data_url: Url,
+    pub data_uri: String,
     // Typed partition tuple -> writer.
     writers: HashMap<Vec<Option<Literal>>, PartitionWriter>,
     written: Vec<DataFile>,
@@ -62,13 +61,13 @@ impl IcebergTableWriter {
         root: ObjectPath,
         config: WriterConfig,
         partition_spec_id: i32,
-        data_url: Url,
+        data_uri: String,
     ) -> Self {
         Self {
             generator: DefaultLocationGenerator::new(root),
             store,
             config,
-            data_url,
+            data_uri,
             writers: HashMap::new(),
             written: Vec::new(),
             partition_spec_id,
@@ -254,11 +253,7 @@ impl IcebergTableWriter {
             );
         }
         let (relative, path) = self.generator.next_data_path(Some(partition_dir))?;
-        let file_path = self
-            .data_url
-            .join(&format!("./{relative}"))
-            .map_err(|error| error.to_string())?
-            .to_string();
+        let file_path = crate::utils::join_raw_directory_uri(&self.data_uri, &relative);
         let output = ParquetObjectSink::new(BufWriter::new(Arc::clone(&self.store), path));
         let writer = ArrowParquetWriter::try_new(
             schema.as_ref(),

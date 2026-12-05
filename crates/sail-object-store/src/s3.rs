@@ -351,7 +351,7 @@ pub(crate) async fn get_s3_object_store_with_credentials(
         return with_s3_endpoint(builder, endpoint)?.build();
     }
     if let Some(path_style) = endpoint.and_then(|e| e.path_style_access) {
-        builder = builder.with_virtual_hosted_style_request(!path_style);
+        builder = apply_env_endpoint_addressing(builder, !path_style);
     }
     let bucket = builder
         .get_config_value(&AmazonS3ConfigKey::Bucket)
@@ -418,35 +418,78 @@ pub(crate) async fn get_s3_object_store_with_credentials(
 /// Validates an S3-compatible endpoint URL, requiring `http` or `https` with a host
 /// and rejecting embedded userinfo, query parameters, and fragments.
 pub(crate) fn validate_s3_endpoint_url(raw: &str) -> object_store::Result<Url> {
-    let parsed = Url::parse(raw).map_err(|_| object_store::Error::Generic {
+    S3Endpoint::validate_url(raw).map_err(|reason| object_store::Error::Generic {
         store: "S3",
-        source: Box::new(plan_datafusion_err!("invalid S3 endpoint URL")),
-    })?;
-    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
-        return Err(object_store::Error::Generic {
-            store: "S3",
-            source: Box::new(plan_datafusion_err!(
-                "S3 endpoint URL must use http or https with a host"
-            )),
-        });
+        source: Box::new(plan_datafusion_err!("{reason}")),
+    })
+}
+
+/// Rewrites a custom S3 endpoint URL for virtual-hosted-style addressing when
+/// `virtual_hosted` is `true`, because `object_store`'s `AmazonS3Builder` uses custom
+/// endpoints verbatim when `virtual_hosted_style_request` is enabled without prepending
+/// `{bucket}.`.
+///
+/// Returns `(effective_endpoint_url, effective_virtual_hosted)`. IP literal endpoints
+/// cannot use virtual-hosted buckets and fall back to path-style addressing.
+fn resolve_custom_endpoint_addressing(
+    parsed: &Url,
+    raw: &str,
+    bucket: Option<&str>,
+    virtual_hosted: bool,
+) -> (String, bool) {
+    if !virtual_hosted {
+        return (raw.to_string(), false);
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(object_store::Error::Generic {
-            store: "S3",
-            source: Box::new(plan_datafusion_err!(
-                "S3 endpoint URL must not contain userinfo"
-            )),
-        });
+    let Some(bucket) = bucket.filter(|b| !b.is_empty()) else {
+        return (raw.to_string(), false);
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let mut rewritten = parsed.clone();
+            let prefix = format!("{bucket}.");
+            let already_prefixed = domain
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix));
+            if !already_prefixed {
+                let new_host = format!("{bucket}.{domain}");
+                if rewritten.set_host(Some(&new_host)).is_err() {
+                    return (raw.to_string(), false);
+                }
+            }
+            let effective = rewritten.as_str().trim_end_matches('/').to_string();
+            (effective, true)
+        }
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) | None => (raw.to_string(), false),
     }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(object_store::Error::Generic {
-            store: "S3",
-            source: Box::new(plan_datafusion_err!(
-                "S3 endpoint URL must not contain a query or fragment"
-            )),
-        });
+}
+
+fn apply_env_endpoint_addressing(
+    builder: AmazonS3Builder,
+    virtual_hosted: bool,
+) -> AmazonS3Builder {
+    if !virtual_hosted {
+        return builder.with_virtual_hosted_style_request(false);
     }
-    Ok(parsed)
+    let bucket = builder.get_config_value(&AmazonS3ConfigKey::Bucket);
+    let env_endpoint = builder
+        .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+        .filter(|e| !e.is_empty())
+        .or_else(|| {
+            builder
+                .get_config_value(&AmazonS3ConfigKey::Endpoint)
+                .filter(|e| !e.is_empty())
+        });
+    if let Some(env_ep) = env_endpoint
+        && let Ok(parsed) = S3Endpoint::validate_url(&env_ep)
+    {
+        let (effective_url, effective_vh) =
+            resolve_custom_endpoint_addressing(&parsed, &env_ep, bucket.as_deref(), true);
+        return builder
+            .with_endpoint(effective_url.as_str())
+            .with_config(AmazonS3ConfigKey::S3Endpoint, effective_url.as_str())
+            .with_virtual_hosted_style_request(effective_vh);
+    }
+    builder.with_virtual_hosted_style_request(true)
 }
 
 fn sanitize_endpoint_for_display(raw: &str) -> String {
@@ -483,14 +526,21 @@ fn with_s3_endpoint(
         .as_deref()
         .filter(|r| !r.is_empty())
         .unwrap_or("us-east-1");
-    let path_style = endpoint.path_style_access.unwrap_or(true);
+    let virtual_hosted = !endpoint.path_style_access.unwrap_or(true);
+    let bucket = builder.get_config_value(&AmazonS3ConfigKey::Bucket);
+    let (effective_url, effective_virtual_hosted) = resolve_custom_endpoint_addressing(
+        &parsed,
+        &endpoint.url,
+        bucket.as_deref(),
+        virtual_hosted,
+    );
     // Override both `Endpoint` and `S3Endpoint` because `AmazonS3Builder::build`
     // gives `AWS_ENDPOINT_URL_S3` (`S3Endpoint`) precedence over `Endpoint`.
     Ok(builder
-        .with_endpoint(endpoint.url.as_str())
-        .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint.url.as_str())
+        .with_endpoint(effective_url.as_str())
+        .with_config(AmazonS3ConfigKey::S3Endpoint, effective_url.as_str())
         .with_allow_http(parsed.scheme() == "http")
-        .with_virtual_hosted_style_request(!path_style)
+        .with_virtual_hosted_style_request(effective_virtual_hosted)
         .with_s3_express(false)
         .with_region(region))
 }
@@ -1670,5 +1720,104 @@ mod tests {
                 .as_deref(),
             Some("false")
         );
+    }
+
+    #[tokio::test]
+    async fn s3_custom_endpoint_virtual_hosted_style_includes_bucket_in_request_url() {
+        use std::time::Duration;
+
+        use object_store::path::Path;
+        use object_store::signer::Signer;
+
+        let url = Url::parse("s3://my-bucket/warehouse/tbl").unwrap();
+        let object_path = Path::from("warehouse/tbl/part-0.parquet");
+
+        // Domain custom endpoint with virtual-hosted style prepends `{bucket}.` and strips trailing `/`.
+        let vh_endpoint = S3Endpoint {
+            url: "https://s3.custom.example.com:8443/".to_string(),
+            region: Some("us-west-2".to_string()),
+            path_style_access: Some(false),
+        };
+        let store = with_s3_endpoint(
+            parse_s3_url(AmazonS3Builder::new(), &url).unwrap(),
+            &vh_endpoint,
+        )
+        .unwrap()
+        .with_access_key_id("AKIA_TEST")
+        .with_secret_access_key("SECRET_TEST")
+        .build()
+        .unwrap();
+        let signed = store
+            .signed_url(reqwest::Method::GET, &object_path, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(signed.host_str(), Some("my-bucket.s3.custom.example.com"));
+        assert_eq!(signed.port(), Some(8443));
+        assert_eq!(signed.path(), "/warehouse/tbl/part-0.parquet");
+
+        // Already-prefixed host (case-insensitive) is not double-prefixed.
+        let pre_prefixed = S3Endpoint {
+            url: "https://MY-BUCKET.s3.custom.example.com/".to_string(),
+            region: Some("us-west-2".to_string()),
+            path_style_access: Some(false),
+        };
+        let store = with_s3_endpoint(
+            parse_s3_url(AmazonS3Builder::new(), &url).unwrap(),
+            &pre_prefixed,
+        )
+        .unwrap()
+        .with_access_key_id("AKIA_TEST")
+        .with_secret_access_key("SECRET_TEST")
+        .build()
+        .unwrap();
+        let signed = store
+            .signed_url(reqwest::Method::GET, &object_path, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(signed.host_str(), Some("my-bucket.s3.custom.example.com"));
+        assert_eq!(signed.path(), "/warehouse/tbl/part-0.parquet");
+
+        // IP-literal custom endpoint with virtual-hosted style falls back to path-style.
+        let ip_endpoint = S3Endpoint {
+            url: "http://127.0.0.1:9000".to_string(),
+            region: Some("us-east-1".to_string()),
+            path_style_access: Some(false),
+        };
+        let store = with_s3_endpoint(
+            parse_s3_url(AmazonS3Builder::new(), &url).unwrap(),
+            &ip_endpoint,
+        )
+        .unwrap()
+        .with_access_key_id("AKIA_TEST")
+        .with_secret_access_key("SECRET_TEST")
+        .build()
+        .unwrap();
+        let signed = store
+            .signed_url(reqwest::Method::GET, &object_path, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(signed.host_str(), Some("127.0.0.1"));
+        assert_eq!(signed.port(), Some(9000));
+        assert_eq!(signed.path(), "/my-bucket/warehouse/tbl/part-0.parquet");
+
+        // Env custom endpoint with `path_style_access = Some(false)` also prepends `{bucket}.`.
+        let env_builder = parse_s3_url(
+            AmazonS3Builder::new()
+                .with_endpoint("https://s3.env.example.com/")
+                .with_region("us-west-2")
+                .with_access_key_id("AKIA_TEST")
+                .with_secret_access_key("SECRET_TEST"),
+            &url,
+        )
+        .unwrap();
+        let store = apply_env_endpoint_addressing(env_builder, true)
+            .build()
+            .unwrap();
+        let signed = store
+            .signed_url(reqwest::Method::GET, &object_path, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(signed.host_str(), Some("my-bucket.s3.env.example.com"));
+        assert_eq!(signed.path(), "/warehouse/tbl/part-0.parquet");
     }
 }

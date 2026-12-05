@@ -245,6 +245,7 @@ impl TaskRunnerActor {
                             status,
                             message,
                             cause,
+                            failed_not_issued_routes: Vec::new(),
                             sequence: None,
                         })
                         .await;
@@ -261,6 +262,15 @@ impl TaskRunnerActor {
                 match seq.checked_add(1) {
                     Some(next_seq) => {
                         *sequence = next_seq;
+                        let failed_not_issued_routes = if matches!(status, TaskStatus::Failed) {
+                            self.storage_session
+                                .as_ref()
+                                .and_then(WorkerStorageState::session)
+                                .map(WorkerStorageSession::take_failed_not_issued_routes)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         let driver = driver.core.clone();
                         let worker = worker.clone();
                         let retry_strategy = retry_strategy.clone();
@@ -272,9 +282,17 @@ impl TaskRunnerActor {
                                     let key = key.clone();
                                     let message = message.clone();
                                     let cause = cause.clone();
+                                    let failed_not_issued_routes = failed_not_issued_routes.clone();
                                     async move {
                                         driver
-                                            .report_task_status(key, status, message, cause, seq)
+                                            .report_task_status(
+                                                key,
+                                                status,
+                                                message,
+                                                cause,
+                                                failed_not_issued_routes,
+                                                seq,
+                                            )
                                             .await
                                     }
                                 })

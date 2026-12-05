@@ -5,7 +5,7 @@ use std::sync::Arc;
 use log::debug;
 use opentelemetry_proto::tonic::metrics::v1::ResourceMetrics;
 use prost::Message;
-use sail_object_store::{StorageCredentialsError, StorageCredentialsRequest};
+use sail_object_store::{FailedNotIssuedRoute, StorageCredentialsError, StorageCredentialsRequest};
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 
@@ -131,6 +131,7 @@ impl DriverService for DriverServer {
             status,
             message,
             cause,
+            failed_not_issued_routes,
             sequence,
         } = request;
         let status = r#gen::TaskStatus::try_from(status).map_err(ExecutionError::from)?;
@@ -138,6 +139,10 @@ impl DriverService for DriverServer {
             .map(|x| serde_json::from_str(&x))
             .transpose()
             .map_err(ExecutionError::from)?;
+        let failed_not_issued_routes = failed_not_issued_routes
+            .into_iter()
+            .map(FailedNotIssuedRoute::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
         let message = DriverMessage::UpdateTask {
             key: TaskKey {
                 job_id: job_id.into(),
@@ -148,6 +153,7 @@ impl DriverService for DriverServer {
             status: status.into(),
             message,
             cause,
+            failed_not_issued_routes,
             sequence: Some(sequence),
         };
         self.registry

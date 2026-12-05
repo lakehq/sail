@@ -2,7 +2,7 @@
 
 use sail_common_datafusion::catalog::TableStorageCredentials;
 use sail_common_datafusion::error::CommonErrorCause;
-use sail_object_store::StorageCredentialsRequest;
+use sail_object_store::{FailedNotIssuedRoute, StorageCredentialsRequest};
 use tonic::Request;
 
 use crate::driver::r#gen::celeborn_lifecycle_manager_service_client::CelebornLifecycleManagerServiceClient;
@@ -253,6 +253,7 @@ impl DriverClient {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+        failed_not_issued_routes: Vec<FailedNotIssuedRoute>,
         sequence: u64,
     ) -> ExecutionResult<()> {
         let cause = cause
@@ -262,6 +263,10 @@ impl DriverClient {
                 })
             })
             .transpose()?;
+        let failed_not_issued_routes = failed_not_issued_routes
+            .into_iter()
+            .map(r#gen::FailedNotIssuedRoute::from)
+            .collect();
         let request = Request::new(ReportTaskStatusRequest {
             driver_id: self.driver_id.into(),
             job_id: key.job_id.into(),
@@ -271,6 +276,7 @@ impl DriverClient {
             status: r#gen::TaskStatus::from(status) as i32,
             message,
             cause,
+            failed_not_issued_routes,
             sequence,
         });
         let response = self.inner.get().await?.report_task_status(request).await?;

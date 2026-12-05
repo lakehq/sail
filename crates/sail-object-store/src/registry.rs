@@ -17,7 +17,7 @@ use object_store::memory::InMemory;
 use object_store::multipart::MultipartStore;
 use object_store::{ObjectStore, ObjectStoreScheme};
 use sail_common::runtime::RuntimeHandle;
-use sail_common_datafusion::catalog::canonical_storage_key;
+use sail_common_datafusion::catalog::{canonical_storage_key, canonical_storage_scheme};
 use url::Url;
 
 use crate::hugging_face::HuggingFaceObjectStore;
@@ -206,6 +206,26 @@ impl ObjectStoreRegistry for DynamicObjectStoreRegistry {
     }
 }
 
+pub(crate) fn rewrite_url_scheme(url: &Url, target_scheme: &str) -> Option<Url> {
+    if url.scheme() == target_scheme {
+        return None;
+    }
+    let rest = url.as_str().strip_prefix(url.scheme())?;
+    Url::parse(&format!("{target_scheme}{rest}")).ok()
+}
+
+/// Rewrites storage URL scheme aliases into a scheme understood by `object_store`
+/// builders (`s3a`/`s3n` -> `s3`, `gcs` -> `gs`, `abfss` -> `abfs`,
+/// `wasb`/`wasbs` -> `abfs`). Returns `None` when the URL scheme already matches.
+pub(crate) fn canonical_object_store_url(url: &Url) -> Option<Url> {
+    let canonical = canonical_storage_scheme(url.scheme());
+    let target = match canonical.as_ref() {
+        "wasb" => "abfs",
+        other => other,
+    };
+    rewrite_url_scheme(url, target)
+}
+
 fn without_multipart(store: impl ObjectStore) -> StoreWithMultipart {
     (Arc::new(store), None)
 }
@@ -245,18 +265,18 @@ fn get_dynamic_object_store(url: &Url) -> object_store::Result<StoreWithMultipar
             with_multipart(store)
         }
         "gs" if url.host_str().is_some() => {
-            let url = if url.scheme() == "gs" {
-                url.clone()
-            } else if let Some(rest) = url.as_str().strip_prefix(url.scheme())
-                && let Ok(rewritten) = Url::parse(&format!("gs{rest}"))
-            {
-                rewritten
-            } else {
-                url.clone()
-            };
+            let url = canonical_object_store_url(url).unwrap_or_else(|| url.clone());
             let store = LazyObjectStore::new(move || {
                 let url = url.clone();
                 async move { get_gcs_object_store(&url).await }
+            });
+            with_multipart(store)
+        }
+        "wasb" if url.host_str().is_some() => {
+            let url = canonical_object_store_url(url).unwrap_or_else(|| url.clone());
+            let store = LazyObjectStore::new(move || {
+                let url = url.clone();
+                async move { get_azure_object_store(&url).await }
             });
             with_multipart(store)
         }
@@ -656,5 +676,23 @@ mod tests {
 
         // Different bucket case MUST NOT collide.
         assert!(!Arc::ptr_eq(&mixed_store, &lower_store));
+    }
+
+    #[tokio::test]
+    async fn wasb_and_wasbs_resolve_shared_azure_store_with_multipart() {
+        let registry = test_registry();
+        let wasb = Url::parse("wasb://container@account.blob.core.windows.net/a").unwrap();
+        let wasbs = Url::parse("wasbs://container@account.blob.core.windows.net/b").unwrap();
+
+        let (wasb_store, wasb_mp) = registry.get_store_with_multipart(&wasb).unwrap();
+        let (wasbs_store, wasbs_mp) = registry.get_store_with_multipart(&wasbs).unwrap();
+        assert!(Arc::ptr_eq(&wasb_store, &wasbs_store));
+        assert!(wasb_mp.is_some() && wasbs_mp.is_some());
+        assert_eq!(
+            super::canonical_object_store_url(&wasbs)
+                .as_ref()
+                .map(Url::as_str),
+            Some("abfs://container@account.blob.core.windows.net/b")
+        );
     }
 }

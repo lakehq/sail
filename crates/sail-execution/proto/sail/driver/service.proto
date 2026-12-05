@@ -42,6 +42,9 @@ message ReportTaskStatusRequest {
   optional string message = 7;
   // An optional JSON string that contains the cause of the task failure.
   optional string cause = 8;
+  // Structured `NotIssued` routes on the worker that observed access-related failures.
+  // Populated only when `status == TASK_STATUS_FAILED` and non-empty.
+  repeated FailedNotIssuedRoute failed_not_issued_routes = 9;
   uint64 sequence = 101;
 }
 
@@ -67,6 +70,15 @@ message ReportMetricsResponse {
 enum StorageAccess {
   STORAGE_ACCESS_READ = 0;
   STORAGE_ACCESS_READ_WRITE = 1;
+}
+
+// A `NotIssued` storage route on a worker that observed an access-related failure
+// when falling back to environment credentials.
+message FailedNotIssuedRoute {
+  string owner = 1;
+  string location = 2;
+  StorageAccess access = 3;
+  uint64 version = 4;
 }
 
 // A request of a worker for the temporary storage credentials that a catalog issued

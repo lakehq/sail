@@ -15,7 +15,7 @@ from pyspark.sql import Row
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.plan import normalize_plan_text
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
-from pysail.tests._dev.spark.delta.utils import _active_files, _commits, _tree
+from pysail.tests._dev.spark.delta.utils import _active_files, _commits, _effective, _tree
 
 
 @pytest.fixture
@@ -621,3 +621,85 @@ def test_history_limit_and_operation_boundaries(spark, semantic_table, limit):
             assert result[0].operationParameters["mode"] == "Overwrite"
     assert _tree(path) == before
     assert spark.table(name).collect() == [Row(id=2, part="b")]
+
+
+def test_detail_handles_tombstoned_and_unicode_clustering_columns(spark, tmp_path):
+    name = "inspection_unicode_clustered"
+    path = tmp_path / name
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT, `Éclair` BIGINT, value STRING) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    ).collect()
+    try:
+        protocol = _effective(path, "protocol")
+        writer_features = sorted(
+            set(protocol.get("writerFeatures") or ["appendOnly", "invariants"]) | {"clustering", "domainMetadata"}
+        )
+        # Unmapped clustering domain uses lowercase Unicode `éclair`, matching `Éclair` case-insensitively.
+        (path / "_delta_log" / "00000000000000000001.json").write_text(
+            json.dumps({"protocol": {**protocol, "minWriterVersion": 7, "writerFeatures": writer_features}})
+            + "\n"
+            + json.dumps(
+                {
+                    "domainMetadata": {
+                        "domain": "delta.clustering",
+                        "configuration": json.dumps({"clusteringColumns": [["éclair"]]}),
+                        "removed": False,
+                    }
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        detail = spark.sql(f"DESCRIBE DETAIL {name}").first()
+        assert detail.clusteringColumns == ["`Éclair`"]
+
+        # Tombstoning `delta.clustering` (`removed: true`) must report empty clusteringColumns.
+        (path / "_delta_log" / "00000000000000000002.json").write_text(
+            json.dumps(
+                {
+                    "domainMetadata": {
+                        "domain": "delta.clustering",
+                        "configuration": json.dumps({"clusteringColumns": [["éclair"]]}),
+                        "removed": True,
+                    }
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        detail = spark.sql(f"DESCRIBE DETAIL {name}").first()
+        assert detail.clusteringColumns == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_memory_catalog_managed_delta_replace_and_cross_format_replace(spark, tmp_path):
+    """Non-ratified memory catalog preserves managed Delta CREATE OR REPLACE, REPLACE, and Parquet->Delta replace."""
+    db = "mem_managed_delta_replace_db"
+    warehouse = escape_sql_string_literal(str(tmp_path / "warehouse"))
+    managed = f"{db}.mem_managed_delta_replace"
+    cross = f"{db}.mem_cross_format_replace"
+    spark.sql(f"CREATE DATABASE {db} LOCATION '{warehouse}'").collect()
+    try:
+        spark.sql(f"CREATE TABLE {managed} (id INT) USING delta").collect()
+        spark.sql(f"INSERT INTO {managed} VALUES (1)").collect()
+        spark.sql(f"CREATE OR REPLACE TABLE {managed} (id BIGINT, name STRING) USING delta").collect()
+        spark.sql(f"INSERT INTO {managed} VALUES (2, 'two')").collect()
+        assert spark.table(managed).collect() == [Row(id=2, name="two")]
+
+        spark.sql(f"REPLACE TABLE {managed} (id INT) USING delta").collect()
+        assert spark.table(managed).collect() == []
+        spark.sql(f"INSERT INTO {managed} VALUES (3)").collect()
+        assert spark.table(managed).collect() == [Row(id=3)]
+
+        # Cross-format CREATE OR REPLACE TABLE ... USING delta over an existing Parquet table succeeds.
+        spark.sql(f"CREATE TABLE {cross} (id INT) USING parquet").collect()
+        spark.sql(f"INSERT INTO {cross} VALUES (10)")  # noqa: S608
+        assert spark.table(cross).collect() == [Row(id=10)]
+        spark.sql(f"CREATE OR REPLACE TABLE {cross} (id INT, tag STRING) USING delta").collect()
+        spark.sql(f"INSERT INTO {cross} VALUES (20, 'delta')").collect()
+        assert spark.table(cross).collect() == [Row(id=20, tag="delta")]
+        assert spark.sql(f"DESCRIBE DETAIL {cross}").first().format == "delta"
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE").collect()

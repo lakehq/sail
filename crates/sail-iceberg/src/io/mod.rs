@@ -41,6 +41,21 @@ impl StoreContext {
         })
     }
 
+    pub fn from_raw_location(
+        base: Arc<dyn object_store::ObjectStore>,
+        raw_location: &str,
+    ) -> Result<Self, DataFusionError> {
+        let base_path = crate::utils::raw_url_to_object_path(raw_location)?;
+        let prefixed: Arc<dyn object_store::ObjectStore> = Arc::new(
+            object_store::prefix::PrefixStore::new(base.clone(), base_path.clone()),
+        );
+        Ok(Self {
+            base,
+            prefixed,
+            prefix_path: base_path,
+        })
+    }
+
     pub fn resolve<'a>(
         &'a self,
         raw: &str,
@@ -90,39 +105,8 @@ impl StoreContext {
     }
 
     pub fn resolve_to_absolute_path(&self, raw_path: &str) -> Result<ObjectPath, DataFusionError> {
-        if let Some(url) = crate::utils::parse_absolute_url(raw_path) {
-            // Hadoop Path strings in manifests contain literal object keys, including
-            // spaces and Hive percent escapes. URL parsing would re-encode them.
-            if let Some((_, rest)) = raw_path.split_once(':') {
-                let path = match rest.strip_prefix("//") {
-                    Some(authority_path) => authority_path.split_once('/').map(|(_, path)| path),
-                    None => rest.strip_prefix('/'),
-                };
-                if let Some(path) = path {
-                    #[cfg(windows)]
-                    if url.scheme() == "file" {
-                        let path = url::Url::parse(&raw_path.replace('%', "%25"))
-                            .map_err(|e| DataFusionError::Plan(e.to_string()))?
-                            .to_file_path()
-                            .map_err(|_| {
-                                DataFusionError::Plan(format!("Invalid file path: {raw_path}"))
-                            })?;
-                        return Ok(ObjectPath::from_absolute_path(path)?);
-                    }
-                    // Local filesystems treat repeated separators as one. Preserve literal
-                    // percent escapes and let ObjectPath validate the remaining segments.
-                    if url.scheme() == "file" && path.contains("//") {
-                        let path = path
-                            .split('/')
-                            .filter(|segment| !segment.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("/");
-                        return Ok(ObjectPath::parse(path)?);
-                    }
-                    return Ok(ObjectPath::parse(path)?);
-                }
-            }
-            return crate::utils::url_to_object_path(&url);
+        if crate::utils::parse_absolute_url(raw_path).is_some() {
+            return crate::utils::raw_url_to_object_path(raw_path);
         }
 
         if raw_path.starts_with(object_store::path::DELIMITER) {

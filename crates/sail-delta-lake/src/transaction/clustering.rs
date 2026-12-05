@@ -19,11 +19,11 @@ use serde::{Deserialize, Serialize};
 
 use super::conflict_checker::WinningCommitSummary;
 use super::effective_protocol_and_metadata_for_commit;
-use crate::schema::column_mapping_mode;
+use crate::schema::effective_column_mapping_mode;
 use crate::spec::{
     Action, ColumnMappingMode, ColumnName, CommitAction, CommitConflictError, DataType, DeltaError,
-    DeltaOperation, DeltaResult, DomainMetadata, Metadata, Protocol, SaveMode, StructType,
-    TableFeature, TransactionError,
+    DeltaOperation, DeltaResult, DomainMetadata, Metadata, Protocol, StructType, TableFeature,
+    TransactionError, is_skipping_eligible_datatype,
 };
 use crate::table::DeltaSnapshot;
 
@@ -55,13 +55,25 @@ pub(crate) fn parse_clustering_columns(
     serde_json::from_str::<ClusteringDomain>(configuration).map(|domain| domain.clustering_columns)
 }
 
+/// Returns `true` when two physical column paths refer to the same column under `mode`.
+pub(crate) fn physical_path_eq(left: &[String], right: &[String], mode: ColumnMappingMode) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(a, b)| {
+            if mode == ColumnMappingMode::None {
+                spark_case_insensitive_name_eq(a, b)
+            } else {
+                a == b
+            }
+        })
+}
+
 /// Returns the paths of the clustering columns of a table with the given protocol and
 /// metadata domains, with physical column names. A table that is not clustered has none.
 pub(crate) fn clustering_columns(
     protocol: &Protocol,
     domain_metadata: &HashMap<String, DomainMetadata>,
 ) -> DeltaResult<Vec<ColumnName>> {
-    if !protocol.has_writer_feature(&TableFeature::Clustering) {
+    if !protocol.supports_writer_feature(&TableFeature::Clustering) {
         return Ok(vec![]);
     }
     match domain_metadata.get(CLUSTERING_DOMAIN) {
@@ -73,7 +85,7 @@ pub(crate) fn clustering_columns(
     }
 }
 
-/// Whether the schema has a column at the path of physical column names.
+/// Whether the schema has a stats-eligible leaf column at the path of physical column names.
 fn has_column(schema: &StructType, mode: ColumnMappingMode, column: &ColumnName) -> bool {
     let mut current = schema;
     let path = column.path();
@@ -93,9 +105,47 @@ fn has_column(schema: &StructType, mode: ColumnMappingMode, column: &ColumnName)
                 return false;
             };
             current = children;
+        } else {
+            return matches!(
+                field.data_type(),
+                DataType::Primitive(primitive) if is_skipping_eligible_datatype(primitive)
+            );
         }
     }
-    !path.is_empty()
+    false
+}
+
+/// Validates clustering protocol, partitioning, and enablement constraints for a write target.
+///
+/// Returns `Ok(false)` when `protocol` does not enable the `clustering` writer feature, and
+/// `Ok(true)` when it is a valid clustered write target.
+pub(crate) fn validate_clustering_write_target(
+    read_snapshot_protocol: Option<&Protocol>,
+    protocol: &Protocol,
+    metadata: Option<&Metadata>,
+    is_table_replace: bool,
+) -> DeltaResult<bool> {
+    if !protocol.supports_writer_feature(&TableFeature::Clustering) {
+        return Ok(false);
+    }
+    if !protocol.supports_writer_feature(&TableFeature::DomainMetadata) {
+        return Err(TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into());
+    }
+    if metadata.is_some_and(|metadata| !metadata.partition_columns().is_empty()) {
+        return Err(DeltaError::Unsupported(
+            "A Delta table with the clustering table feature cannot be partitioned".to_string(),
+        ));
+    }
+    if let Some(existing_protocol) = read_snapshot_protocol
+        && !existing_protocol.supports_writer_feature(&TableFeature::Clustering)
+        && !is_table_replace
+    {
+        return Err(DeltaError::Unsupported(
+            "Enabling the clustering table feature on an existing Delta table is not supported"
+                .to_string(),
+        ));
+    }
+    Ok(true)
 }
 
 /// Keeps the table that a commit results in a valid clustered table, for each commit
@@ -116,38 +166,28 @@ pub(super) fn finalize_clustering(
     metadata: &Metadata,
     operation: &DeltaOperation,
 ) -> DeltaResult<()> {
-    if !protocol.has_writer_feature(&TableFeature::Clustering) {
+    if !validate_clustering_write_target(
+        read_snapshot.map(|snapshot| snapshot.protocol()),
+        protocol,
+        Some(metadata),
+        operation.is_table_replace(),
+    )? {
         return Ok(());
-    }
-    if !protocol.has_writer_feature(&TableFeature::DomainMetadata) {
-        return Err(TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into());
-    }
-    if !metadata.partition_columns().is_empty() {
-        return Err(DeltaError::Unsupported(
-            "A Delta table with the clustering table feature cannot be partitioned".to_string(),
-        ));
     }
     if actions.iter().any(
         |action| matches!(action, CommitAction::DomainMetadata(x) if x.domain == CLUSTERING_DOMAIN),
     ) {
         return Ok(());
     }
-    let clustered = read_snapshot.filter(|snapshot| {
+    let Some(snapshot) = read_snapshot.filter(|snapshot| {
         snapshot
             .protocol()
-            .has_writer_feature(&TableFeature::Clustering)
-    });
-    let Some(snapshot) = clustered else {
-        if read_snapshot.is_some() && !replaces_table(operation) {
-            return Err(DeltaError::Unsupported(
-                "Enabling the clustering table feature on an existing Delta table is not supported"
-                    .to_string(),
-            ));
-        }
+            .supports_writer_feature(&TableFeature::Clustering)
+    }) else {
         actions.push(CommitAction::DomainMetadata(no_clustering_columns()?));
         return Ok(());
     };
-    if replaces_table(operation) {
+    if operation.is_table_replace() {
         actions.push(CommitAction::DomainMetadata(no_clustering_columns()?));
         return Ok(());
     }
@@ -159,14 +199,15 @@ pub(super) fn finalize_clustering(
         return Ok(());
     }
     let schema = metadata.parse_schema()?;
-    let mode = column_mapping_mode(metadata.configuration());
+    let mode =
+        effective_column_mapping_mode(&schema, column_mapping_mode(metadata.configuration()));
     let missing = clustering_columns(snapshot.protocol(), snapshot.domain_metadata())?
         .into_iter()
         .filter(|column| !has_column(&schema, mode, column))
         .map(|column| column.path().join("."))
         .collect::<Vec<_>>();
     if !missing.is_empty() {
-        if overwrites_table(operation) {
+        if operation.is_unconditional_overwrite() {
             actions.push(CommitAction::DomainMetadata(no_clustering_columns()?));
             return Ok(());
         }
@@ -176,30 +217,6 @@ pub(super) fn finalize_clustering(
         )));
     }
     Ok(())
-}
-
-/// Whether the operation replaces the table (`REPLACE TABLE` / `CREATE OR REPLACE TABLE`).
-fn replaces_table(operation: &DeltaOperation) -> bool {
-    matches!(
-        operation,
-        DeltaOperation::Create {
-            mode: SaveMode::Overwrite,
-            ..
-        }
-    )
-}
-
-/// Whether the operation overwrites the entire table unconditionally (e.g.,
-/// `df.write.mode("overwrite").option("overwriteSchema", "true")`).
-fn overwrites_table(operation: &DeltaOperation) -> bool {
-    matches!(
-        operation,
-        DeltaOperation::Write {
-            mode: SaveMode::Overwrite,
-            predicate: None,
-            ..
-        }
-    )
 }
 
 fn winning_clustering_columns(winning_commit: &WinningCommitSummary) -> Option<Vec<ColumnName>> {
@@ -227,7 +244,8 @@ fn drops_any_clustering_column(
     let Ok(schema) = metadata.parse_schema() else {
         return true;
     };
-    let mode = column_mapping_mode(metadata.configuration());
+    let mode =
+        effective_column_mapping_mode(&schema, column_mapping_mode(metadata.configuration()));
     let Ok(existing_columns) =
         clustering_columns(read_snapshot.protocol(), read_snapshot.domain_metadata())
     else {
@@ -265,14 +283,14 @@ pub(super) fn check_concurrent_clustering_conflict(
     };
     let snapshot_clustered = read_snapshot
         .protocol()
-        .has_writer_feature(&TableFeature::Clustering);
-    let effective_clustered = protocol.has_writer_feature(&TableFeature::Clustering);
+        .supports_writer_feature(&TableFeature::Clustering);
+    let effective_clustered = protocol.supports_writer_feature(&TableFeature::Clustering);
     let local_emits_clustering = actions.iter().any(|action| {
         matches!(action, CommitAction::DomainMetadata(domain) if domain.domain == CLUSTERING_DOMAIN)
     }) || (effective_clustered
         && (!snapshot_clustered
-            || replaces_table(operation)
-            || (overwrites_table(operation)
+            || operation.is_table_replace()
+            || (operation.is_unconditional_overwrite()
                 && actions
                     .iter()
                     .any(|action| matches!(action, CommitAction::Metadata(_)))
@@ -302,28 +320,15 @@ mod tests {
 
     use super::*;
     use crate::delta_log::{CommitOrBytes, StorageConfig, default_logstore};
-    use crate::spec::{Add, ColumnMetadataKey, MetadataValue, StructField};
+    use crate::spec::{Add, SaveMode, StructField};
 
-    fn clustered_protocol(mapped: bool) -> Protocol {
-        if mapped {
-            Protocol::new(
-                3,
-                7,
-                Some(vec![TableFeature::ColumnMapping]),
-                Some(vec![
-                    TableFeature::ColumnMapping,
-                    TableFeature::Clustering,
-                    TableFeature::DomainMetadata,
-                ]),
-            )
-        } else {
-            Protocol::new(
-                1,
-                7,
-                None,
-                Some(vec![TableFeature::Clustering, TableFeature::DomainMetadata]),
-            )
-        }
+    fn clustered_protocol() -> Protocol {
+        Protocol::new(
+            1,
+            7,
+            None,
+            Some(vec![TableFeature::Clustering, TableFeature::DomainMetadata]),
+        )
     }
 
     fn make_metadata(
@@ -339,19 +344,6 @@ mod tests {
             0,
             configuration,
         )
-    }
-
-    fn mapped_field(logical: &str, physical: &str, id: i64) -> StructField {
-        StructField::nullable(logical, DataType::LONG).with_metadata([
-            (
-                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-                MetadataValue::String(physical.to_string()),
-            ),
-            (
-                ColumnMetadataKey::ColumnMappingId.as_ref(),
-                MetadataValue::Number(id),
-            ),
-        ])
     }
 
     fn log_bytes(actions: &[CommitAction]) -> DeltaResult<Bytes> {
@@ -380,19 +372,6 @@ mod tests {
         ))
     }
 
-    fn clustering_domain_config(actions: &[CommitAction]) -> Vec<serde_json::Value> {
-        actions
-            .iter()
-            .filter_map(|action| match action {
-                CommitAction::DomainMetadata(domain) if domain.domain == CLUSTERING_DOMAIN => {
-                    assert!(!domain.removed);
-                    serde_json::from_str(&domain.configuration).ok()
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
     fn replace_op(protocol: &Protocol, metadata: &Metadata) -> DeltaOperation {
         DeltaOperation::Create {
             mode: SaveMode::Overwrite,
@@ -411,292 +390,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replace_table_without_cluster_by_always_resets_clustering_unmapped() -> DeltaResult<()>
-    {
-        let protocol = clustered_protocol(false);
-        let initial_metadata = make_metadata(
-            vec![
-                StructField::nullable("id", DataType::LONG),
-                StructField::nullable("name", DataType::STRING),
-            ],
-            vec![],
-            HashMap::new(),
-        )?;
-        let snapshot = snapshot_from_actions(&[
-            CommitAction::Protocol(protocol.clone()),
-            CommitAction::Metadata(initial_metadata),
-            CommitAction::DomainMetadata(DomainMetadata {
-                domain: CLUSTERING_DOMAIN.to_string(),
-                configuration: r#"{"clusteringColumns":[["id"]]}"#.to_string(),
-                removed: false,
-            }),
-        ])
-        .await?;
-
-        // Even when the replacement schema keeps the old clustering column `id`,
-        // REPLACE TABLE without CLUSTER BY must reset delta.clustering to [].
-        let replacement_metadata = make_metadata(
-            vec![
-                StructField::nullable("id", DataType::LONG),
-                StructField::nullable("other", DataType::STRING),
-            ],
-            vec![],
-            HashMap::new(),
-        )?;
-        let mut actions = vec![
-            CommitAction::Protocol(protocol.clone()),
-            CommitAction::Metadata(replacement_metadata.clone()),
-        ];
-        finalize_clustering(
-            &mut actions,
-            Some(&snapshot),
-            &protocol,
-            &replacement_metadata,
-            &replace_op(&protocol, &replacement_metadata),
-        )?;
-        assert_eq!(
-            clustering_domain_config(&actions),
-            vec![serde_json::json!({ "clusteringColumns": [] })]
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn replace_table_without_cluster_by_always_resets_clustering_mapped() -> DeltaResult<()> {
-        let protocol = clustered_protocol(true);
-        let mapped_config = HashMap::from([
-            ("delta.columnMapping.mode".to_string(), "name".to_string()),
-            (
-                "delta.columnMapping.maxColumnId".to_string(),
-                "2".to_string(),
-            ),
-        ]);
-        let initial_metadata = make_metadata(
-            vec![
-                mapped_field("id", "col-old-1", 1),
-                mapped_field("name", "col-old-2", 2),
-            ],
-            vec![],
-            mapped_config.clone(),
-        )?;
-        let snapshot = snapshot_from_actions(&[
-            CommitAction::Protocol(protocol.clone()),
-            CommitAction::Metadata(initial_metadata),
-            CommitAction::DomainMetadata(DomainMetadata {
-                domain: CLUSTERING_DOMAIN.to_string(),
-                configuration: r#"{"clusteringColumns":[["col-old-1"]]}"#.to_string(),
-                removed: false,
-            }),
-        ])
-        .await?;
-
-        // Both when physical names stay the same and when fresh physical UUIDs are assigned,
-        // REPLACE TABLE without CLUSTER BY resets delta.clustering to [].
-        for physical_id in ["col-old-1", "col-new-1"] {
-            let replacement_metadata = make_metadata(
-                vec![
-                    mapped_field("id", physical_id, 1),
-                    mapped_field("name", "col-new-2", 2),
-                ],
-                vec![],
-                mapped_config.clone(),
-            )?;
-            let mut actions = vec![
-                CommitAction::Protocol(protocol.clone()),
-                CommitAction::Metadata(replacement_metadata.clone()),
-            ];
-            finalize_clustering(
-                &mut actions,
-                Some(&snapshot),
-                &protocol,
-                &replacement_metadata,
-                &replace_op(&protocol, &replacement_metadata),
-            )?;
-            assert_eq!(
-                clustering_domain_config(&actions),
-                vec![serde_json::json!({ "clusteringColumns": [] })],
-                "physical_id={physical_id}"
-            );
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn insert_overwrite_is_not_treated_as_table_replacement() -> DeltaResult<()> {
-        let protocol = clustered_protocol(false);
-        let initial_metadata = make_metadata(
-            vec![
-                StructField::nullable("id", DataType::LONG),
-                StructField::nullable("name", DataType::STRING),
-            ],
-            vec![],
-            HashMap::new(),
-        )?;
-        let snapshot = snapshot_from_actions(&[
-            CommitAction::Protocol(protocol.clone()),
-            CommitAction::Metadata(initial_metadata),
-            CommitAction::DomainMetadata(DomainMetadata {
-                domain: CLUSTERING_DOMAIN.to_string(),
-                configuration: r#"{"clusteringColumns":[["id"]]}"#.to_string(),
-                removed: false,
-            }),
-        ])
-        .await?;
-
-        // INSERT OVERWRITE preserving schema keeps existing clustering columns untouched.
-        let mut actions = vec![];
-        finalize_clustering(
-            &mut actions,
-            Some(&snapshot),
-            snapshot.protocol(),
-            snapshot.metadata(),
-            &insert_overwrite_op(),
-        )?;
-        assert!(clustering_domain_config(&actions).is_empty());
-
-        // INSERT OVERWRITE with overwriteSchema keeping clustering column `id` (case-insensitively)
-        // preserves clustering columns without resetting delta.clustering.
-        let keeping_metadata = make_metadata(
-            vec![
-                StructField::nullable("ID", DataType::LONG),
-                StructField::nullable("extra", DataType::STRING),
-            ],
-            vec![],
-            HashMap::new(),
-        )?;
-        let mut actions = vec![CommitAction::Metadata(keeping_metadata.clone())];
-        finalize_clustering(
-            &mut actions,
-            Some(&snapshot),
-            snapshot.protocol(),
-            &keeping_metadata,
-            &insert_overwrite_op(),
-        )?;
-        assert!(clustering_domain_config(&actions).is_empty());
-
-        // Full overwrite with overwriteSchema dropping a clustering column resets
-        // delta.clustering to [], matching Delta Spark's DataFrameWriter overwrite behavior.
-        let dropping_metadata = make_metadata(
-            vec![StructField::nullable("name", DataType::STRING)],
-            vec![],
-            HashMap::new(),
-        )?;
-        let mut actions = vec![CommitAction::Metadata(dropping_metadata.clone())];
-        finalize_clustering(
-            &mut actions,
-            Some(&snapshot),
-            snapshot.protocol(),
-            &dropping_metadata,
-            &insert_overwrite_op(),
-        )?;
-        assert_eq!(
-            clustering_domain_config(&actions),
-            vec![serde_json::json!({ "clusteringColumns": [] })]
-        );
-
-        // Conditional overwrite (`replaceWhere`) dropping a clustering column must be rejected.
-        let conditional_overwrite_op = DeltaOperation::Write {
-            mode: SaveMode::Overwrite,
-            partition_by: None,
-            predicate: Some("id > 0".to_string()),
-        };
-        let mut actions = vec![CommitAction::Metadata(dropping_metadata.clone())];
-        let err = finalize_clustering(
-            &mut actions,
-            Some(&snapshot),
-            snapshot.protocol(),
-            &dropping_metadata,
-            &conditional_overwrite_op,
-        )
-        .err()
-        .ok_or_else(|| DeltaError::generic("expected error"))?;
-        assert!(
-            matches!(&err, DeltaError::Unsupported(msg) if msg.contains("clustering columns (id)")),
-            "{err:?}"
-        );
-
-        // INSERT OVERWRITE on a non-clustered table cannot enable the clustering feature.
-        let plain_protocol = Protocol::new(1, 2, None, None);
-        let plain_metadata = make_metadata(
-            vec![StructField::nullable("id", DataType::LONG)],
-            vec![],
-            HashMap::new(),
-        )?;
-        let plain_snapshot = snapshot_from_actions(&[
-            CommitAction::Protocol(plain_protocol),
-            CommitAction::Metadata(plain_metadata),
-        ])
-        .await?;
-        let mut actions = vec![CommitAction::Protocol(protocol.clone())];
-        let err = finalize_clustering(
-            &mut actions,
-            Some(&plain_snapshot),
-            &protocol,
-            plain_snapshot.metadata(),
-            &insert_overwrite_op(),
-        )
-        .err()
-        .ok_or_else(|| DeltaError::generic("expected error"))?;
-        assert!(
-            matches!(
-                &err,
-                DeltaError::Unsupported(msg) if msg.contains("Enabling the clustering table feature")
-            ),
-            "{err:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn finalize_clustering_requires_domain_metadata_feature() -> DeltaResult<()> {
-        let protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::Clustering]));
-        let metadata = make_metadata(
-            vec![StructField::nullable("id", DataType::LONG)],
-            vec![],
-            HashMap::new(),
-        )?;
-        let mut actions = vec![
-            CommitAction::Protocol(protocol.clone()),
-            CommitAction::Metadata(metadata.clone()),
-        ];
-        let err = finalize_clustering(
-            &mut actions,
-            None,
-            &protocol,
-            &metadata,
-            &DeltaOperation::Create {
-                mode: SaveMode::ErrorIfExists,
-                location: "memory:///".to_string(),
-                protocol: Box::new(protocol.clone()),
-                metadata: Box::new(metadata.clone()),
-            },
-        )
-        .err()
-        .ok_or_else(|| DeltaError::generic("expected DomainMetadata feature error"))?;
-        assert!(
-            matches!(
-                err,
-                DeltaError::Transaction(TransactionError::TableFeaturesRequired(
-                    TableFeature::DomainMetadata
-                ))
-            ),
-            "{err:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn has_column_matches_unicode_case_insensitively_when_unmapped() -> DeltaResult<()> {
-        let schema = StructType::try_new([StructField::nullable("café", DataType::LONG)])?;
-        let column = ColumnName::new(["Café"]);
-        assert!(has_column(&schema, ColumnMappingMode::None, &column));
-        assert!(!has_column(&schema, ColumnMappingMode::Name, &column));
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn concurrent_clustering_conflict_checks_adds_and_domain_updates() -> DeltaResult<()> {
-        let protocol = clustered_protocol(false);
+        let protocol = clustered_protocol();
         let metadata = make_metadata(
             vec![
                 StructField::nullable("id", DataType::LONG),

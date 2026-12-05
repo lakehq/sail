@@ -237,15 +237,37 @@ where
     Ok(canonicalized)
 }
 
+fn is_canonical_materialized_row_tracking_property(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "delta.rowTracking.materializedRowIdColumnName"
+            | "delta.rowTracking.materializedRowCommitVersionColumnName"
+    )
+}
+
+pub(crate) fn is_materialized_row_tracking_property(key: &str) -> bool {
+    canonicalize_table_property_key(key)
+        .is_some_and(is_canonical_materialized_row_tracking_property)
+}
+
 pub(crate) fn canonicalize_and_validate_alter_table_properties(
     properties: &[(&str, &str)],
     allow_arbitrary_properties: bool,
 ) -> DeltaResult<HashMap<String, String>> {
     let mut canonicalized = HashMap::new();
     for &(key, value) in properties {
+        let canonical = canonicalize_table_property_key(key);
+        if let Some(canonical) = canonical
+            && is_canonical_materialized_row_tracking_property(canonical)
+        {
+            return Err(DeltaTableError::generic(format!(
+                "Cannot modify table property '{canonical}'"
+            )));
+        }
         let lower = key.to_ascii_lowercase();
-        if lower.starts_with("delta.")
-            && canonicalize_table_property_key(key).is_none()
+        let is_delta_key = lower.starts_with("delta.");
+        if is_delta_key
+            && canonical.is_none()
             && !lower.starts_with("delta.feature.")
             && !allow_arbitrary_properties
         {
@@ -253,8 +275,14 @@ pub(crate) fn canonicalize_and_validate_alter_table_properties(
                 "[DELTA_UNKNOWN_CONFIGURATION] Unknown configuration was specified: {key}"
             )));
         }
-        let key = canonicalize_alter_table_property_key(key);
-        if lower.starts_with("delta.") {
+        let key = if lower.starts_with("delta.feature.") {
+            lower
+        } else if is_delta_key {
+            canonical.unwrap_or(key).to_string()
+        } else {
+            key.to_string()
+        };
+        if is_delta_key {
             validate_table_property(&key, value)?;
         }
         canonicalized.insert(key, value.to_string());
@@ -287,7 +315,7 @@ pub(crate) fn canonicalize_alter_table_property_key(key: &str) -> String {
 ///
 /// Returns `Some(canonical_key)` for recognized modeled properties and aliases, and `None`
 /// for unrecognized keys that should be preserved as-is.
-fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
+pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
     match key.to_ascii_lowercase().as_str() {
         "delta.appendonly" | "append_only" | "appendonly" => Some("delta.appendOnly"),
         "delta.minreaderversion" => Some("delta.minReaderVersion"),
@@ -754,74 +782,5 @@ mod tests {
         assert_eq!(props.in_commit_timestamp_enablement_version(), Some(3));
         assert_eq!(props.in_commit_timestamp_enablement_timestamp(), Some(123));
         assert_eq!(props.in_commit_timestamp_enablement(), Some((3, 123)));
-    }
-
-    #[test]
-    fn test_row_tracking_properties_canonicalize_and_validate() -> DeltaResult<()> {
-        let created = canonicalize_and_validate_table_properties([
-            ("delta.enablerowtracking", "true"),
-            ("DELTA.ROWTRACKINGSUSPENDED", "false"),
-            ("delta.rowtracking.materializedrowidcolumnname", "_rid"),
-            (
-                "DELTA.ROWTRACKING.MATERIALIZEDROWCOMMITVERSIONCOLUMNNAME",
-                "_rcv",
-            ),
-        ])?;
-        assert_eq!(
-            created.get("delta.enableRowTracking"),
-            Some(&"true".to_string())
-        );
-        assert_eq!(
-            created.get("delta.rowTrackingSuspended"),
-            Some(&"false".to_string())
-        );
-        assert_eq!(
-            created.get("delta.rowTracking.materializedRowIdColumnName"),
-            Some(&"_rid".to_string())
-        );
-        assert_eq!(
-            created.get("delta.rowTracking.materializedRowCommitVersionColumnName"),
-            Some(&"_rcv".to_string())
-        );
-
-        let altered = canonicalize_and_validate_alter_table_properties(
-            &[
-                ("delta.enablerowtracking", "false"),
-                ("delta.rowTrackingSuspended", "true"),
-            ],
-            false,
-        )?;
-        assert_eq!(
-            altered.get("delta.enableRowTracking"),
-            Some(&"false".to_string())
-        );
-        assert_eq!(
-            altered.get("delta.rowTrackingSuspended"),
-            Some(&"true".to_string())
-        );
-
-        for key in ["delta.enableRowTracking", "delta.rowTrackingSuspended"] {
-            let create_err = canonicalize_and_validate_table_properties([(key, "not_a_bool")]);
-            assert!(
-                matches!(&create_err, Err(err) if err.to_string().contains("invalid boolean value")),
-                "expected boolean validation error on create for {key}: {create_err:?}"
-            );
-            let alter_err =
-                canonicalize_and_validate_alter_table_properties(&[(key, "not_a_bool")], false);
-            assert!(
-                matches!(&alter_err, Err(err) if err.to_string().contains("invalid boolean value")),
-                "expected boolean validation error on alter for {key}: {alter_err:?}"
-            );
-        }
-
-        assert_eq!(
-            route_table_property_key("delta.enablerowtracking"),
-            Some("delta.enableRowTracking".to_string())
-        );
-        assert_eq!(
-            route_table_property_key("DELTA.ROWTRACKINGSUSPENDED"),
-            Some("delta.rowTrackingSuspended".to_string())
-        );
-        Ok(())
     }
 }

@@ -25,7 +25,8 @@ use sail_common_datafusion::session::time_zone::{
 #[cfg(test)]
 use sail_object_store::VendedStoreFactory;
 use sail_object_store::{
-    DynamicObjectStoreRegistry, SessionStorageCredentialFetch, StorageRoutes, VendedObjectStores,
+    DynamicObjectStoreRegistry, FailedNotIssuedRoute, SessionStorageCredentialFetch, StorageRoutes,
+    VendedObjectStores,
 };
 
 use crate::driver::DriverClient;
@@ -167,6 +168,10 @@ pub(crate) struct WorkerStorageSession {
 impl WorkerStorageSession {
     pub(crate) fn runtime_env(&self) -> &Arc<RuntimeEnv> {
         &self.runtime_env
+    }
+
+    pub(crate) fn take_failed_not_issued_routes(&self) -> Vec<FailedNotIssuedRoute> {
+        self.stores.take_failed_not_issued_routes()
     }
 }
 

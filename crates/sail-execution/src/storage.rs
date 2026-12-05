@@ -8,7 +8,7 @@
 use sail_common_datafusion::catalog::{
     S3Endpoint, StorageAccess, StorageCredential, TableStorageCredentials,
 };
-use sail_object_store::{StorageRoute, StorageRoutes};
+use sail_object_store::{FailedNotIssuedRoute, StorageRoute, StorageRoutes};
 
 use crate::driver::r#gen as driver;
 use crate::driver::r#gen::get_storage_credentials_response::Credential;
@@ -27,6 +27,7 @@ impl From<&StorageRoutes> for worker::StorageRoutes {
                     location: route.location.clone(),
                     owner: route.owner.clone(),
                     not_issued: route.not_issued.clone(),
+                    write_not_issued: route.write_not_issued.clone(),
                     version: route.version,
                 })
                 .collect(),
@@ -47,9 +48,35 @@ impl From<worker::StorageRoutes> for StorageRoutes {
                     owner: route.owner,
                     version: route.version,
                     not_issued: route.not_issued,
+                    write_not_issued: route.write_not_issued,
                 })
                 .collect(),
         }
+    }
+}
+
+impl From<FailedNotIssuedRoute> for driver::FailedNotIssuedRoute {
+    fn from(value: FailedNotIssuedRoute) -> Self {
+        Self {
+            owner: value.owner,
+            location: value.location,
+            access: driver::StorageAccess::from(value.access) as i32,
+            version: value.version,
+        }
+    }
+}
+
+impl TryFrom<driver::FailedNotIssuedRoute> for FailedNotIssuedRoute {
+    type Error = ExecutionError;
+
+    fn try_from(value: driver::FailedNotIssuedRoute) -> ExecutionResult<Self> {
+        let access = driver::StorageAccess::try_from(value.access)?;
+        Ok(Self {
+            owner: value.owner,
+            location: value.location,
+            access: access.into(),
+            version: value.version,
+        })
     }
 }
 
@@ -181,12 +208,28 @@ mod tests {
                     owner: "[\"c\", \"s\", \"t\"]".to_string(),
                     version: 1,
                     not_issued: None,
+                    write_not_issued: None,
                 },
                 StorageRoute {
                     location: "s3://bucket/other".to_string(),
                     owner: "other".to_string(),
                     version: 3,
                     not_issued: Some("no privilege".to_string()),
+                    write_not_issued: None,
+                },
+                StorageRoute {
+                    location: "s3://bucket/hybrid".to_string(),
+                    owner: "hybrid".to_string(),
+                    version: 4,
+                    not_issued: None,
+                    write_not_issued: Some("write 403".to_string()),
+                },
+                StorageRoute {
+                    location: "s3://bucket/split".to_string(),
+                    owner: "split".to_string(),
+                    version: 5,
+                    not_issued: Some("read 403".to_string()),
+                    write_not_issued: Some("write 403".to_string()),
                 },
             ],
         };
@@ -581,6 +624,7 @@ mod tests {
                 owner: "table".to_string(),
                 version: 1,
                 not_issued: None,
+                write_not_issued: None,
             }],
         };
         let routes_b = StorageRoutes {
@@ -591,6 +635,7 @@ mod tests {
                 owner: "table".to_string(),
                 version: 1,
                 not_issued: None,
+                write_not_issued: None,
             }],
         };
 
@@ -840,12 +885,14 @@ mod tests {
                     owner: "iceberg.db.t1".to_string(),
                     version: 1,
                     not_issued: None,
+                    write_not_issued: None,
                 },
                 StorageRoute {
                     location: data_loc,
                     owner: "iceberg.db.t1".to_string(),
                     version: 1,
                     not_issued: None,
+                    write_not_issued: None,
                 },
             ],
         };
@@ -1038,6 +1085,29 @@ mod tests {
 
         runner.driver().shutdown_and_wait().await?;
         gateway.stop().await;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_not_issued_route_round_trips_through_proto() -> ExecutionResult<()> {
+        for access in [StorageAccess::Read, StorageAccess::ReadWrite] {
+            let route = FailedNotIssuedRoute {
+                owner: "[\"c\", \"s\", \"t\"]".to_string(),
+                location: "s3://bucket/wh/t".to_string(),
+                access,
+                version: 7,
+            };
+            let proto = driver::FailedNotIssuedRoute::from(route.clone());
+            let decoded = FailedNotIssuedRoute::try_from(proto)?;
+            assert_eq!(decoded, route);
+        }
+        let invalid = driver::FailedNotIssuedRoute {
+            owner: "owner".to_string(),
+            location: "s3://bucket/wh/t".to_string(),
+            access: 99,
+            version: 1,
+        };
+        assert!(FailedNotIssuedRoute::try_from(invalid).is_err());
         Ok(())
     }
 }

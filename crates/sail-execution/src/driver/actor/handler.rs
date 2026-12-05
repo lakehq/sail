@@ -12,7 +12,7 @@ use sail_celeborn::lifecycle::{LifecycleManagerActor, LocalLifecycleManager};
 use sail_common::actor::{ActorAction, ActorContext, ActorHandle};
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_data_source::listing::commit::AbortedWriteCleanup;
-use sail_object_store::{StorageRoutes, VendedObjectStores};
+use sail_object_store::{FailedNotIssuedRoute, StorageRoutes, VendedObjectStores};
 use sail_physical_plan::range_split::range_split_from_batches;
 use sail_python_udf::error::PyErrExtractor;
 use tokio::sync::oneshot;
@@ -33,6 +33,15 @@ use crate::stream::reader::TaskStreamSource;
 use crate::task::scheduling::{TaskAssignment, TaskAssignmentGetter, TaskStreamAssignment};
 use crate::task_runner::{TaskBatchContext, TaskRunnerMessage};
 use crate::worker::WorkerTaskBatch;
+
+pub(super) struct TaskStatusUpdate {
+    pub(super) key: TaskKey,
+    pub(super) status: TaskStatus,
+    pub(super) message: Option<String>,
+    pub(super) cause: Option<CommonErrorCause>,
+    pub(super) failed_not_issued_routes: Vec<FailedNotIssuedRoute>,
+    pub(super) sequence: Option<u64>,
+}
 
 impl DriverActor {
     pub(super) fn handle_celeborn_get_lifecycle_manager(
@@ -262,12 +271,16 @@ impl DriverActor {
     pub(super) fn handle_update_task(
         &mut self,
         ctx: &mut ActorContext<Self>,
-        key: TaskKey,
-        status: TaskStatus,
-        message: Option<String>,
-        cause: Option<CommonErrorCause>,
-        sequence: Option<u64>,
+        update: TaskStatusUpdate,
     ) -> ActorAction {
+        let TaskStatusUpdate {
+            key,
+            status,
+            message,
+            cause,
+            failed_not_issued_routes,
+            sequence,
+        } = update;
         if let Some(sequence) = sequence {
             if self
                 .task_sequences
@@ -295,15 +308,11 @@ impl DriverActor {
                 self.reconcile_worker_demands(ctx);
             }
             TaskStatus::Failed => {
-                if let Some(stores) = self.vended_object_stores.as_ref()
+                if !failed_not_issued_routes.is_empty()
+                    && let Some(stores) = self.vended_object_stores.as_ref()
                     && stores.routes_version() > 0
                 {
-                    if let Some(error_message) = message.as_deref() {
-                        stores.invalidate_not_issued_from_error(error_message);
-                    }
-                    if let Some(cause_message) = cause.as_ref().and_then(cause_leaf_message) {
-                        stores.invalidate_not_issued_from_error(cause_message);
-                    }
+                    stores.invalidate_not_issued_routes(&failed_not_issued_routes);
                 }
                 // Some canceled tasks may report failed status due to closed streams,
                 // but it is fine to handle them as failed tasks again.
@@ -391,6 +400,7 @@ impl DriverActor {
                     status: TaskStatus::Failed,
                     message: Some(message),
                     cause: Some(cause),
+                    failed_not_issued_routes: Vec::new(),
                     sequence: None,
                 })
             }
@@ -479,6 +489,7 @@ impl DriverActor {
                             status: TaskStatus::Failed,
                             message: Some(e.to_string()),
                             cause: Some(CommonErrorCause::new::<PyErrExtractor>(&e)),
+                            failed_not_issued_routes: Vec::new(),
                             sequence: None,
                         });
                     }
@@ -759,6 +770,7 @@ impl DriverActor {
                         status: TaskStatus::Failed,
                         message: Some("task region not found".into()),
                         cause: None,
+                        failed_not_issued_routes: Vec::new(),
                         sequence: None,
                     });
                     continue;
@@ -806,6 +818,7 @@ impl DriverActor {
                             status: TaskStatus::Failed,
                             message: Some(message.clone()),
                             cause: Some(cause.clone()),
+                            failed_not_issued_routes: Vec::new(),
                             sequence: None,
                         });
                     }
@@ -888,6 +901,7 @@ impl DriverActor {
                                     status: TaskStatus::Failed,
                                     message: Some(error.to_string()),
                                     cause: Some(CommonErrorCause::new::<PyErrExtractor>(&error)),
+                                    failed_not_issued_routes: Vec::new(),
                                     sequence: None,
                                 })
                                 .await;
@@ -951,46 +965,6 @@ impl DriverActor {
     }
 }
 
-fn cause_leaf_message(mut cause: &CommonErrorCause) -> Option<&str> {
-    loop {
-        match cause {
-            CommonErrorCause::StreamAborted(Some(inner))
-            | CommonErrorCause::NonRetryable(inner) => {
-                cause = inner.as_ref();
-            }
-            CommonErrorCause::StreamAborted(None) => return None,
-            CommonErrorCause::Unknown(x)
-            | CommonErrorCause::Internal(x)
-            | CommonErrorCause::NotImplemented(x)
-            | CommonErrorCause::InvalidArgument(x)
-            | CommonErrorCause::Io(x)
-            | CommonErrorCause::ArrowCast(x)
-            | CommonErrorCause::ArrowMemory(x)
-            | CommonErrorCause::ArrowParse(x)
-            | CommonErrorCause::ArrowCompute(x)
-            | CommonErrorCause::ArrowIpc(x)
-            | CommonErrorCause::ArrowCDataInterface(x)
-            | CommonErrorCause::ArrowDivideByZero(x)
-            | CommonErrorCause::ArrowArithmeticOverflow(x)
-            | CommonErrorCause::ArrowDictionaryKeyOverflow(x)
-            | CommonErrorCause::ArrowRunEndIndexOverflow(x)
-            | CommonErrorCause::ArrowOffsetOverflow(x)
-            | CommonErrorCause::FormatCsv(x)
-            | CommonErrorCause::FormatJson(x)
-            | CommonErrorCause::FormatParquet(x)
-            | CommonErrorCause::FormatAvro(x)
-            | CommonErrorCause::Plan(x)
-            | CommonErrorCause::Schema(x)
-            | CommonErrorCause::Configuration(x)
-            | CommonErrorCause::Execution(x)
-            | CommonErrorCause::DeltaTable(x)
-            | CommonErrorCause::CommitStateUnknown(x)
-            | CommonErrorCause::CommitRequiresReplanning(x) => return Some(x.as_str()),
-            CommonErrorCause::Python(py) => return Some(py.summary.as_str()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1005,7 +979,6 @@ mod tests {
     use object_store::path::Path as ObjectPath;
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
     use sail_common::actor::{Actor, ActorContext, ActorSystem};
-    use sail_common_datafusion::error::CommonErrorCause;
     use sail_data_source::listing::commit::FileWriteCommitExec;
     use url::Url;
     use uuid::Uuid;
@@ -1103,16 +1076,19 @@ mod tests {
             let _staged_late = stage_object().await?;
             let _ = actor.handle_update_task(
                 &mut ctx,
-                TaskKey {
-                    job_id,
-                    stage: 0,
-                    partition: 0,
-                    attempt: 0,
+                super::TaskStatusUpdate {
+                    key: TaskKey {
+                        job_id,
+                        stage: 0,
+                        partition: 0,
+                        attempt: 0,
+                    },
+                    status,
+                    message: None,
+                    cause: None,
+                    failed_not_issued_routes: Vec::new(),
+                    sequence: Some(seq),
                 },
-                status,
-                None,
-                None,
-                Some(seq),
             );
             wait_until_only_keep().await?;
         }
@@ -1416,16 +1392,19 @@ mod tests {
             let non_writer_stage = if i % 2 == 0 { 0 } else { 2 };
             let _ = actor.handle_update_task(
                 &mut ctx,
-                TaskKey {
-                    job_id,
-                    stage: non_writer_stage,
-                    partition: 0,
-                    attempt: 0,
+                super::TaskStatusUpdate {
+                    key: TaskKey {
+                        job_id,
+                        stage: non_writer_stage,
+                        partition: 0,
+                        attempt: 0,
+                    },
+                    status: statuses[i % statuses.len()],
+                    message: None,
+                    cause: None,
+                    failed_not_issued_routes: Vec::new(),
+                    sequence: None,
                 },
-                statuses[i % statuses.len()],
-                None,
-                None,
-                None,
             );
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1439,16 +1418,19 @@ mod tests {
         for i in 0..50usize {
             let _ = actor.handle_update_task(
                 &mut ctx,
-                TaskKey {
-                    job_id,
-                    stage: writer_stage,
-                    partition: i % 2,
-                    attempt: 0,
+                super::TaskStatusUpdate {
+                    key: TaskKey {
+                        job_id,
+                        stage: writer_stage,
+                        partition: i % 2,
+                        attempt: 0,
+                    },
+                    status: statuses[i % statuses.len()],
+                    message: None,
+                    cause: None,
+                    failed_not_issued_routes: Vec::new(),
+                    sequence: None,
                 },
-                statuses[i % statuses.len()],
-                None,
-                None,
-                None,
             );
         }
         store.wait_for_list_waiting(1).await?;
@@ -1458,16 +1440,19 @@ mod tests {
         for i in 0..50usize {
             let _ = actor.handle_update_task(
                 &mut ctx,
-                TaskKey {
-                    job_id,
-                    stage: writer_stage,
-                    partition: i % 2,
-                    attempt: 0,
+                super::TaskStatusUpdate {
+                    key: TaskKey {
+                        job_id,
+                        stage: writer_stage,
+                        partition: i % 2,
+                        attempt: 0,
+                    },
+                    status: statuses[i % statuses.len()],
+                    message: None,
+                    cause: None,
+                    failed_not_issued_routes: Vec::new(),
+                    sequence: None,
                 },
-                statuses[i % statuses.len()],
-                None,
-                None,
-                None,
             );
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1493,8 +1478,12 @@ mod tests {
         use std::time::Duration;
 
         use datafusion::execution::context::SessionConfig;
-        use sail_common_datafusion::catalog::StorageAccess;
-        use sail_object_store::{VendedObjectStores, VendedStoreFactory};
+        use sail_common_datafusion::catalog::{
+            StorageAccess, StorageCredential, TableStorageCredentials,
+        };
+        use sail_object_store::{
+            FailedNotIssuedRoute, StorageCredentialFetch, VendedObjectStores, VendedStoreFactory,
+        };
 
         let mut system = ActorSystem::new();
         let sink = system.spawn::<DriverActor>(test_driver_args("driver-not-issued-sink")?);
@@ -1510,78 +1499,143 @@ mod tests {
         let location = Url::parse("memory://test/wh/t_neg_w")?;
         session.register_object_store(&location, Arc::new(InMemory::new()));
 
-        let reason = "the catalog did not issue storage credentials for table uc.default.t_neg_w, so the storage credentials of the environment were used: UC_REFUSED_WRITE_403";
-        stores.set_not_issued(
-            &location,
-            "owner_neg_w",
-            StorageAccess::ReadWrite,
-            Duration::from_secs(300),
-        );
+        // Case 1 (S4): warm Vended(Read) + Write NotIssued -> worker write failure invalidates
+        // ONLY ReadWrite while preserving warm Vended(Read).
+        let read_creds = TableStorageCredentials {
+            credential: StorageCredential::GcsOauth {
+                token: "ro-token".to_string(),
+            },
+            expires_at_ms: None,
+            access: StorageAccess::Read,
+        };
+        let fetch: StorageCredentialFetch = Arc::new(move |_| {
+            let creds = read_creds.clone();
+            Box::pin(async move { Ok(creds) })
+        });
+        stores.install_all(
+            session.runtime_env().object_store_registry.as_ref(),
+            "owner_s4",
+            vec![(
+                location.clone(),
+                TableStorageCredentials {
+                    credential: StorageCredential::GcsOauth {
+                        token: "ro-token".to_string(),
+                    },
+                    expires_at_ms: None,
+                    access: StorageAccess::Read,
+                },
+                fetch,
+            )],
+        )?;
         stores.install_not_issued(
             session.runtime_env().object_store_registry.as_ref(),
             &location,
-            "owner_neg_w",
-            reason,
+            "owner_s4",
+            StorageAccess::ReadWrite,
+            "UC_REFUSED_WRITE_403",
         )?;
-        assert!(stores.is_not_issued(&location, "owner_neg_w", StorageAccess::ReadWrite));
+        stores.set_not_issued(
+            &location,
+            "owner_s4",
+            StorageAccess::ReadWrite,
+            Duration::from_secs(300),
+        );
+        assert!(stores.contains_access(&location, "owner_s4", StorageAccess::Read));
+        assert!(stores.is_not_issued(&location, "owner_s4", StorageAccess::ReadWrite));
 
         actor.vended_object_stores = Some(Arc::clone(&stores));
+        let s4_version = stores.routes_version();
         let _ = actor.handle_update_task(
             &mut ctx,
-            TaskKey {
-                job_id: 1.into(),
-                stage: 0,
-                partition: 0,
-                attempt: 0,
+            super::TaskStatusUpdate {
+                key: TaskKey {
+                    job_id: 1.into(),
+                    stage: 0,
+                    partition: 0,
+                    attempt: 0,
+                },
+                status: TaskStatus::Failed,
+                message: Some("task error: write failed".to_string()),
+                cause: None,
+                failed_not_issued_routes: vec![FailedNotIssuedRoute {
+                    owner: "owner_s4".to_string(),
+                    location: location.to_string(),
+                    access: StorageAccess::ReadWrite,
+                    version: s4_version,
+                }],
+                sequence: Some(1),
             },
-            TaskStatus::Failed,
-            Some(format!(
-                "task error: External: PermissionDenied: 403 Forbidden ({reason})"
-            )),
-            None,
-            Some(1),
         );
         assert!(
-            !stores.is_not_issued(&location, "owner_neg_w", StorageAccess::ReadWrite),
-            "driver must invalidate negative cache when a worker task fails on a NotIssued route"
+            !stores.is_not_issued(&location, "owner_s4", StorageAccess::ReadWrite),
+            "driver must invalidate ReadWrite negative cache on structured worker failure"
+        );
+        assert!(
+            stores.contains_access(&location, "owner_s4", StorageAccess::Read),
+            "warm vended Read route must stay active after worker write failure"
         );
 
-        // Also verify invalidation through `cause` (up to 64 KiB untruncated) even when
-        // `message` is omitted or loses the reason during 4 KiB truncation.
-        let long_reason = format!("{reason}: {}", "X".repeat(4096));
+        // Case 2 (S5): split Read + Write NotIssued -> worker Write failure invalidates ONLY
+        // ReadWrite, leaving Read negative cache intact.
+        let loc_s5 = Url::parse("memory://test/wh/t_s5")?;
+        stores.install_not_issued(
+            session.runtime_env().object_store_registry.as_ref(),
+            &loc_s5,
+            "owner_s5",
+            StorageAccess::Read,
+            "read refused",
+        )?;
         stores.set_not_issued(
-            &location,
-            "owner_neg_w",
-            StorageAccess::ReadWrite,
+            &loc_s5,
+            "owner_s5",
+            StorageAccess::Read,
             Duration::from_secs(300),
         );
         stores.install_not_issued(
             session.runtime_env().object_store_registry.as_ref(),
-            &location,
-            "owner_neg_w",
-            &long_reason,
+            &loc_s5,
+            "owner_s5",
+            StorageAccess::ReadWrite,
+            "write refused",
         )?;
-        assert!(stores.is_not_issued(&location, "owner_neg_w", StorageAccess::ReadWrite));
+        stores.set_not_issued(
+            &loc_s5,
+            "owner_s5",
+            StorageAccess::ReadWrite,
+            Duration::from_secs(300),
+        );
+        assert!(stores.is_not_issued(&loc_s5, "owner_s5", StorageAccess::Read));
+        assert!(stores.is_not_issued(&loc_s5, "owner_s5", StorageAccess::ReadWrite));
+
+        let s5_version = stores.routes_version();
         let _ = actor.handle_update_task(
             &mut ctx,
-            TaskKey {
-                job_id: 2.into(),
-                stage: 0,
-                partition: 0,
-                attempt: 0,
+            super::TaskStatusUpdate {
+                key: TaskKey {
+                    job_id: 2.into(),
+                    stage: 0,
+                    partition: 0,
+                    attempt: 0,
+                },
+                status: TaskStatus::Failed,
+                message: Some("task error: write failed".to_string()),
+                cause: None,
+                failed_not_issued_routes: vec![FailedNotIssuedRoute {
+                    owner: "owner_s5".to_string(),
+                    location: loc_s5.to_string(),
+                    access: StorageAccess::ReadWrite,
+                    version: s5_version,
+                }],
+                sequence: Some(1),
             },
-            TaskStatus::Failed,
-            Some("task error: truncated without reason".to_string()),
-            Some(CommonErrorCause::NonRetryable(Box::new(
-                CommonErrorCause::Io(format!(
-                    "External: PermissionDenied: 403 Forbidden ({long_reason})"
-                )),
-            ))),
-            Some(1),
         );
         assert!(
-            !stores.is_not_issued(&location, "owner_neg_w", StorageAccess::ReadWrite),
-            "driver must invalidate negative cache from `cause` when `message` lacks the reason"
+            !stores.is_not_issued(&loc_s5, "owner_s5", StorageAccess::ReadWrite),
+            "driver must invalidate ReadWrite negative cache on worker write failure"
+        );
+        assert!(
+            stores.is_not_issued(&loc_s5, "owner_s5", StorageAccess::Read),
+            "driver must preserve Read negative cache when only Write failed"
         );
         Ok(())
     }

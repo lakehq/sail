@@ -158,6 +158,7 @@ impl<C> CurrentCredential<C> {
 }
 
 struct CredentialState<C> {
+    fetch: StorageCredentialFetch,
     current: Option<CurrentCredential<C>>,
     /// The time and the error of the last fetch, if it failed.
     failure: Option<(tokio::time::Instant, String)>,
@@ -175,7 +176,6 @@ impl<C> CredentialState<C> {
 
 pub(super) struct CredentialSource<C> {
     access: StorageAccess,
-    fetch: StorageCredentialFetch,
     state: Mutex<CredentialState<C>>,
     /// Held while the credential is fetched, so that it is fetched once at a time.
     pub(super) refresh: Arc<tokio::sync::Mutex<()>>,
@@ -201,7 +201,8 @@ impl<C: VendedCredential> CredentialSource<C> {
     /// Fetches the credential. The state is not locked while the credential is fetched.
     /// A fetch that times out or returns an expired credential fails.
     async fn fetch(&self) -> Result<(Arc<C>, Option<i64>)> {
-        let fetched = match tokio::time::timeout(FETCH_TIMEOUT, (self.fetch)(self.access)).await {
+        let fetch = Arc::clone(&self.state().fetch);
+        let fetched = match tokio::time::timeout(FETCH_TIMEOUT, fetch(self.access)).await {
             Ok(Ok(credentials)) => Self::current(credentials).and_then(|current| {
                 if current.is_expired() {
                     Err("the storage credential has expired when it is issued".to_string())
@@ -258,8 +259,8 @@ impl<C: VendedCredential> VendedCredentialProvider<C> {
         Ok(Self {
             source: Arc::new(CredentialSource {
                 access,
-                fetch,
                 state: Mutex::new(CredentialState {
+                    fetch,
                     current,
                     failure: None,
                 }),
@@ -348,6 +349,11 @@ impl<C: VendedCredential> VendedCredentialProvider<C> {
     /// Whether this provider has received at least one credential for its access level.
     pub(super) fn has_credential(&self) -> bool {
         self.source.state().current.is_some()
+    }
+
+    /// Replaces the refresh fetch callback in place when reusing an existing route.
+    pub(super) fn set_fetch(&self, fetch: StorageCredentialFetch) {
+        self.source.state().fetch = fetch;
     }
 
     /// Updates the cached credential in place when `credentials` is valid and at least
@@ -521,6 +527,12 @@ impl SessionCredentials {
         access: StorageAccess,
     ) -> std::result::Result<TableStorageCredentials, String> {
         self.get_credentials(access, false).await
+    }
+
+    /// Replaces the refresh fetch callback on both read and write providers in place.
+    pub(super) fn set_fetch(&self, fetch: StorageCredentialFetch) {
+        self.read.set_fetch(Arc::clone(&fetch));
+        self.write.set_fetch(fetch);
     }
 
     /// Updates cached initial credentials in place and returns whether any active
