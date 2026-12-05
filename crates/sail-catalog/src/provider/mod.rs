@@ -10,7 +10,9 @@ use datafusion::arrow::datatypes::SchemaRef;
 pub use namespace::*;
 pub use options::*;
 pub use runtime::*;
-use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
+use sail_common_datafusion::catalog::{
+    DatabaseStatus, ScopedTableStorageCredentials, TableStatus, TableStorageCredentials,
+};
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
@@ -18,7 +20,8 @@ use crate::lakehouse::{
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
     LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, TableAccessSession,
-    plan_lakehouse_create_from_requirement, resolve_lakehouse_table_status,
+    TableStorageCredentialsRequest, plan_lakehouse_create_from_requirement,
+    resolve_lakehouse_table_status,
 };
 
 /// Storage publication performed only after the catalog has reserved and prevalidated the
@@ -51,10 +54,27 @@ pub trait CatalogProvider: Send + Sync {
         }
     }
 
+    /// Returns the canonical namespace for `database` within this catalog.
+    ///
+    /// Providers that resolve multiple namespace forms to the same underlying database
+    /// (for example, Unity Catalog expanding a 1-segment `[schema]` to
+    /// `[default_catalog, schema]`) override this so session-scoped caches such as
+    /// vended storage credentials treat all aliases as one canonical owner.
+    fn canonical_namespace(&self, database: &Namespace) -> Namespace {
+        database.clone()
+    }
+
     /// Whether each session has its own catalog of this name, with its own tables, as
     /// for a catalog that keeps its tables in the memory of the session. A catalog of
     /// the same name in another session is otherwise the same catalog.
     fn is_session_local(&self) -> bool {
+        false
+    }
+
+    /// Whether database and table identifiers in this catalog are matched ASCII
+    /// case-insensitively (for example, Unity Catalog folds object names to lowercase).
+    /// Case-sensitive catalogs (such as Iceberg REST) return `false`.
+    fn case_insensitive_identifiers(&self) -> bool {
         false
     }
 
@@ -90,6 +110,19 @@ pub trait CatalogProvider: Send + Sync {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus>;
+
+    /// Creates a table in the catalog and returns any initial storage credentials
+    /// vended by the create response.
+    async fn create_table_with_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, Option<Vec<ScopedTableStorageCredentials>>)> {
+        self.create_table(database, table, options)
+            .await
+            .map(|status| (status, None))
+    }
 
     /// Register a metadata file on the catalog server and return its current snapshot summary.
     async fn register_iceberg_table(
@@ -193,6 +226,19 @@ pub trait CatalogProvider: Send + Sync {
         Err(CatalogError::UnsupportedCapability(
             "table access sessions".to_string(),
         ))
+    }
+
+    /// Gets the temporary storage credentials that the catalog issues for the table.
+    /// Returns nothing if the catalog does not issue storage credentials for the table,
+    /// in which case the storage is accessed with the credentials of the environment.
+    async fn get_table_storage_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: TableStorageCredentialsRequest,
+    ) -> CatalogResult<Option<TableStorageCredentials>> {
+        let _ = (database, table, request);
+        Ok(None)
     }
 
     async fn plan_lakehouse_scan(

@@ -10,6 +10,7 @@ use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
 use sail_delta_lake::session_extension::DeltaTableCache;
+use sail_object_store::VendedObjectStores;
 
 use crate::runtime::RuntimeEnvFactory;
 use crate::session_factory::SessionFactory;
@@ -17,21 +18,23 @@ use crate::session_factory::SessionFactory;
 pub struct WorkerSessionFactory {
     runtime_env: RuntimeEnvFactory,
     config: Arc<AppConfig>,
+    runtime: RuntimeHandle,
 }
 
 impl WorkerSessionFactory {
     pub fn new(config: Arc<AppConfig>, runtime: RuntimeHandle) -> Self {
-        let runtime_env = RuntimeEnvFactory::new(Arc::clone(&config), runtime);
+        let runtime_env = RuntimeEnvFactory::new(Arc::clone(&config), runtime.clone());
         Self {
             runtime_env,
             config,
+            runtime,
         }
     }
 }
 
 impl SessionFactory<()> for WorkerSessionFactory {
     fn create(&mut self, _info: ()) -> Result<SessionContext> {
-        let (runtime, multipart) = self.runtime_env.create(Ok)?;
+        let (runtime, multipart, registry) = self.runtime_env.create_with_registry(Ok)?;
         // We still add default features for the worker session
         // since we need built-in functions to be available for the codec
         // when decoding the execution plan.
@@ -43,6 +46,13 @@ impl SessionFactory<()> for WorkerSessionFactory {
             )))
             .with_extension(Arc::new(ShuffleWriteConfig::new(
                 self.config.cluster.shuffle_write_buffer_size,
+            )))
+            // Carried on the base worker session as the store factory template;
+            // each worker binds an isolated `VendedObjectStores` to its own
+            // `DynamicObjectStoreRegistry` when driver storage routes arrive.
+            .with_extension(Arc::new(VendedObjectStores::with_registry(
+                self.runtime.clone(),
+                registry,
             )));
         // Tasks run with the options of the driver session, so only the options that stay
         // worker-local are set here (see `create_job_context` in `sail-execution`).

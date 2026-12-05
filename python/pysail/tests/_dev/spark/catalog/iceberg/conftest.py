@@ -20,18 +20,19 @@ import pytest
 import requests
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.network import Network
-from testcontainers.core.wait_strategies import LogMessageWaitStrategy
-from testcontainers.core.waiting_utils import wait_for_logs
+from testcontainers.core.wait_strategies import HttpWaitStrategy, LogMessageWaitStrategy
 
+from pysail.testing._dev.containers.silo_sts import pull_image
 from pysail.testing.spark.session import spark_connect_server
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
     from pathlib import Path
 
-LAKEKEEPER_IMAGE = "quay.io/lakekeeper/catalog:v0.12.1"
+LAKEKEEPER_IMAGE = "quay.io/lakekeeper/catalog:v0.15.1"
 LAKEKEEPER_DATABASE_URL = "postgresql://postgres:postgres@lakekeeper-db:5432/postgres"
 LAKEKEEPER_PROJECT_ID = "00000000-0000-0000-0000-000000000000"
+NESSIE_IMAGE = "ghcr.io/projectnessie/nessie:0.110.1"
 NESSIE_NAMESPACE_SEPARATOR = "-"
 ACCESS_DELEGATION = "X-Iceberg-Access-Delegation"
 
@@ -120,6 +121,7 @@ def lakekeeper_command_container(
     command: str,
 ) -> DockerContainer:
     """Configure a Lakekeeper container for the test PostgreSQL database."""
+    pull_image(LAKEKEEPER_IMAGE)
     return (
         DockerContainer(LAKEKEEPER_IMAGE)
         .with_command([command])
@@ -179,7 +181,7 @@ def lakekeeper_container(
         lakekeeper_command_container(docker_network, "serve")
         .with_exposed_ports(8181)
         .with_network_aliases("lakekeeper")
-        .waiting_for(LogMessageWaitStrategy("Starting server on 0.0.0.0:8181").with_startup_timeout(120))
+        .waiting_for(HttpWaitStrategy(8181, "/health").with_startup_timeout(120))
     )
     container.start()
     try:
@@ -409,8 +411,9 @@ def make_nessie_container(
     config_path: Path | None = None,
 ) -> DockerContainer:
     """Build a Nessie server container with Iceberg REST enabled."""
+    pull_image(NESSIE_IMAGE)
     container = (
-        DockerContainer("ghcr.io/projectnessie/nessie:0.107.5")
+        DockerContainer(NESSIE_IMAGE)
         .with_exposed_ports(19120)
         .with_env("NESSIE_CATALOG_DEFAULT_WAREHOUSE", "warehouse")
         .with_env("NESSIE_CATALOG_WAREHOUSES_WAREHOUSE_LOCATION", "s3://icebergdata/nessie")
@@ -426,6 +429,7 @@ def make_nessie_container(
         .with_env("NESSIE_CATALOG_SECRETS_S3DEFAULT_SECRET", "password")
         .with_network(docker_network)
         .with_network_aliases("nessie")
+        .waiting_for(HttpWaitStrategy(19120, "/iceberg/v1/config").with_startup_timeout(120))
     )
     if config_path is not None:
         container = container.with_volume_mapping(
@@ -449,7 +453,6 @@ def nessie_container(
         seaweedfs_internal_endpoint,
     )
     container.start()
-    wait_for_logs(container, "Nessie 0.107.5", timeout=120)
     yield container
     container.stop()
 
@@ -480,7 +483,6 @@ def nessie_container_custom_separator(
         config_path=config_path,
     )
     container.start()
-    wait_for_logs(container, "Nessie 0.107.5", timeout=120)
     yield container
     container.stop()
 

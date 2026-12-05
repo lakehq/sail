@@ -23,7 +23,7 @@ use sail_common_datafusion::catalog::{
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     BucketBy, DataSource, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
-    create_sort_order, find_path_in_options,
+    create_sort_order, find_path_in_options, run_write_access_cleanups,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureProvider;
@@ -109,8 +109,54 @@ impl DataSource for IcebergLakeSource {
         Ok(self.create_source(ctx, info).await?.schema())
     }
 
-    async fn create_writer(&self, _ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
-        crate::options::snapshot_properties_from_options(&info.options)?;
+    fn validate_write_options(
+        &self,
+        ctx: &dyn Session,
+        options: &[OptionLayer],
+        is_replace: bool,
+    ) -> Result<()> {
+        let (clean_options, table_properties) =
+            split_iceberg_write_options_and_table_properties(options.to_vec())?;
+        let variant_shredding_option_presence =
+            IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
+        let iceberg_options = IcebergWriteOptions::resolve(ctx, clean_options)?;
+        validate_overwrite_mode(iceberg_options.overwrite_mode.as_deref())?;
+        let (_, properties) =
+            crate::properties::metadata_properties_from_table_properties(&table_properties)?;
+        let operation = if is_replace { "replacement" } else { "write" };
+        crate::operations::replacement::validate_write_file_format_properties(
+            &properties,
+            operation,
+        )?;
+        crate::table::metadata_loader::MetadataFileCodec::from_properties(&properties)?;
+        let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
+        writer_options.apply_variant_shredding_option_presence(variant_shredding_option_presence);
+        writer_options.target_file_size(&properties)?;
+        writer_options.parquet_properties(&properties)?;
+        writer_options.variant_shredding_config(&properties)?;
+        Ok(())
+    }
+
+    fn supports_staged_ctas(&self, ctx: &dyn Session, options: &[OptionLayer]) -> Result<bool> {
+        let has_explicit_branch = options.iter().any(|layer| match layer {
+            OptionLayer::OptionList { items } => items
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("branch")),
+            _ => false,
+        });
+        if has_explicit_branch {
+            return Ok(false);
+        }
+        let wap = crate::wap::SessionWapConfig::from_session(ctx)?;
+        Ok(wap.wap_branch.is_none() && wap.wap_id.is_none())
+    }
+
+    async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
+        self.validate_write_options(
+            ctx,
+            &info.options,
+            matches!(info.mode, SinkMode::ReplaceTable(_)),
+        )?;
         let Some(path) = find_path_in_options(&info.options) else {
             return plan_err!("missing path in Iceberg table options");
         };
@@ -130,7 +176,7 @@ impl DataSource for IcebergLakeSource {
             return not_impl_err!("bucketing for Iceberg format");
         }
 
-        Ok(LogicalPlan::Extension(Extension {
+        let plan = LogicalPlan::Extension(Extension {
             node: Arc::new(IcebergWriteNode::new(
                 Arc::new(input),
                 IcebergWriteNodeOptions {
@@ -153,7 +199,8 @@ impl DataSource for IcebergLakeSource {
                     rewrite_lineage: false,
                 },
             )?),
-        }))
+        });
+        Ok(plan)
     }
 }
 
@@ -932,6 +979,22 @@ pub(crate) async fn plan_iceberg_write(
     physical_input: Arc<dyn ExecutionPlan>,
     node: &IcebergWriteNode,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    let result = plan_iceberg_write_inner(ctx, logical_input, physical_input, node).await;
+    if result.is_err() {
+        run_write_access_cleanups(
+            node.options().lakehouse_table.as_ref(),
+            &node.options().mode,
+        );
+    }
+    result
+}
+
+async fn plan_iceberg_write_inner(
+    ctx: &dyn Session,
+    logical_input: &LogicalPlan,
+    physical_input: Arc<dyn ExecutionPlan>,
+    node: &IcebergWriteNode,
+) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_plan::empty::EmptyExec;
 
     let IcebergWriteNodeOptions {
@@ -974,20 +1037,15 @@ pub(crate) async fn plan_iceberg_write(
     let variant_shredding_option_presence =
         IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
     let iceberg_options = IcebergWriteOptions::resolve(ctx, clean_options)?;
+    validate_overwrite_mode(iceberg_options.overwrite_mode.as_deref())?;
     if let Some(overwrite_mode) = iceberg_options.overwrite_mode.as_deref()
         && replacement.is_none()
+        && overwrite_mode.eq_ignore_ascii_case("dynamic")
+        && (matches!(mode, PhysicalSinkMode::Overwrite)
+            || matches!(&mode, PhysicalSinkMode::OverwriteIf { condition: Some(condition), .. }
+                if matches!(condition.expr, Expr::Literal(datafusion_common::ScalarValue::Boolean(Some(true)), _))))
     {
-        match overwrite_mode.to_ascii_lowercase().as_str() {
-            "dynamic"
-                if matches!(mode, PhysicalSinkMode::Overwrite)
-                    || matches!(&mode, PhysicalSinkMode::OverwriteIf { condition: Some(condition), .. }
-                    if matches!(condition.expr, Expr::Literal(datafusion_common::ScalarValue::Boolean(Some(true)), _))) =>
-            {
-                mode = PhysicalSinkMode::OverwritePartitions;
-            }
-            "dynamic" | "static" => {}
-            _ => return plan_err!("Invalid Iceberg overwrite-mode: {overwrite_mode}"),
-        }
+        mode = PhysicalSinkMode::OverwritePartitions;
     }
 
     let sort_order = create_sort_order(ctx, sort_order, logical_input.schema())?;
@@ -1366,11 +1424,12 @@ pub(crate) async fn plan_iceberg_write(
             .with_expected_snapshot_id(expected_snapshot_id)
             .with_dynamic_partition_overwrite(true);
     }
-    if defer_commit {
-        builder.build_writer().await
+    let plan = if defer_commit {
+        builder.build_writer().await?
     } else {
-        builder.build().await
-    }
+        builder.build().await?
+    };
+    Ok(plan)
 }
 
 impl IcebergLakeSource {
@@ -1634,17 +1693,6 @@ pub(crate) fn validate_iceberg_lakehouse_storage_access(
         // TODO: Wire REST remote signing into Iceberg FileIO/object-store access.
         warn!(
             "Iceberg REST catalog table {} advertises remote signing, which is not implemented yet",
-            context.catalog_table().join(".")
-        );
-    }
-    if context
-        .rest_session
-        .as_ref()
-        .is_some_and(|session| session.storage_credential_count > 0)
-    {
-        // TODO: Apply REST vended credentials to operation-scoped storage access.
-        warn!(
-            "Iceberg REST catalog table {} advertises vended storage credentials, which is not implemented yet",
             context.catalog_table().join(".")
         );
     }
@@ -1929,6 +1977,16 @@ fn alter_table_properties_conflict_error() -> DataFusionError {
     DataFusionError::Execution(format!(
         "Iceberg ALTER TABLE SET/UNSET TBLPROPERTIES failed after {MAX_ALTER_TABLE_PROPERTIES_COMMIT_RETRIES} retries due to concurrent metadata updates"
     ))
+}
+
+fn validate_overwrite_mode(overwrite_mode: Option<&str>) -> Result<()> {
+    if let Some(overwrite_mode) = overwrite_mode
+        && !overwrite_mode.eq_ignore_ascii_case("dynamic")
+        && !overwrite_mode.eq_ignore_ascii_case("static")
+    {
+        return plan_err!("Invalid Iceberg overwrite-mode: {overwrite_mode}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

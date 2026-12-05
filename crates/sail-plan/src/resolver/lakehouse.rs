@@ -4,13 +4,13 @@ use std::sync::Arc;
 
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{
-    BeginTableAccessRequest, LakehouseResolvedTable, ResolveLakehouseTableRequest,
-    TableAccessPurpose,
+    LakehouseResolvedTable, ResolveLakehouseTableRequest, TableAccessPurpose,
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{CatalogProvider, Namespace};
+use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
 use sail_common_datafusion::catalog::{
-    LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
+    LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, ScopedTableStorageCredentials,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 
@@ -42,6 +42,7 @@ impl PlanResolver<'_> {
             None,
             resolved.execution,
             table_access_purpose(operation),
+            resolved.initial_credentials,
         )
         .await
     }
@@ -57,6 +58,7 @@ impl PlanResolver<'_> {
             None,
             resolved.execution.for_operation(operation),
             table_access_purpose(operation),
+            resolved.initial_credentials.clone(),
         )
         .await
     }
@@ -70,28 +72,18 @@ impl PlanResolver<'_> {
         session_catalog: Option<&Arc<dyn CatalogProvider>>,
         execution: LakehouseExecutionContext,
         access_purpose: TableAccessPurpose,
+        initial_credentials: Option<Vec<ScopedTableStorageCredentials>>,
     ) -> PlanResult<LakehouseExecutionContext> {
-        let request = BeginTableAccessRequest {
-            context: execution.clone(),
-            purpose: access_purpose,
-        };
-        let session = match session_catalog {
-            Some(provider) => {
-                let (database, name) = split_fqn_database_and_table(table)?;
-                provider.begin_table_access(&database, name, request).await
-            }
-            None => {
-                let manager = self.ctx.extension::<CatalogManager>()?;
-                manager.begin_table_access(table, request).await
-            }
-        };
-        match session {
-            Ok(session) => Ok(session.context),
-            Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-                Ok(execution)
-            }
-            Err(error) => Err(error.into()),
-        }
+        Ok(begin_table_access_and_install_credentials(
+            self.ctx,
+            table,
+            None,
+            session_catalog,
+            execution,
+            access_purpose,
+            initial_credentials,
+        )
+        .await?)
     }
 }
 

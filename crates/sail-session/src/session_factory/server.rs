@@ -24,6 +24,7 @@ use sail_common_datafusion::session::shared_cte::SharedCteConfig;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
 use sail_delta_lake::session_extension::DeltaTableCache;
 use sail_execution::job_runner::apply_cluster_constraints;
+use sail_object_store::VendedObjectStores;
 use sail_physical_optimizer::{PhysicalOptimizerOptions, get_physical_optimizers};
 use sail_telemetry::telemetry::global_system_store_reader;
 
@@ -171,10 +172,17 @@ impl ServerSessionFactory {
 
     fn create_session_state(&mut self, info: &mut ServerSessionInfo) -> Result<SessionState> {
         let config = self.create_session_config(info)?;
-        let (runtime, multipart) = self
+        let (runtime, multipart, registry) = self
             .runtime_env
-            .create(|builder| self.mutator.mutate_runtime_env(builder, info))?;
-        let config = config.with_extension(multipart);
+            .create_with_registry(|builder| self.mutator.mutate_runtime_env(builder, info))?;
+        let config = config
+            .with_extension(multipart)
+            // The storage credentials issued by catalogs stay in the session.
+            // In cluster mode, the workers of the session request them from the driver.
+            .with_extension(Arc::new(VendedObjectStores::with_registry(
+                self.runtime.clone(),
+                registry,
+            )));
         // We do not add default features to the session state,
         // since we manage data sources and functions ourselves.
         let builder = SessionStateBuilder::new()

@@ -12,6 +12,7 @@ use sail_celeborn::lifecycle::LifecycleManagerActor;
 use sail_common::actor::ActorHandle;
 use sail_common::telemetry::{SpanAssociation, SpanAttribute};
 use sail_common_datafusion::error::CommonErrorCause;
+use sail_object_store::{FailedNotIssuedRoute, VendedObjectStores};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -38,6 +39,10 @@ pub enum DriverMessage {
     WorkerKnownPeers {
         worker_id: WorkerId,
         peer_worker_ids: Vec<WorkerId>,
+    },
+    WorkerKnownStorageRoutes {
+        worker_id: WorkerId,
+        version: u64,
     },
     ProbePendingWorker {
         worker_id: WorkerId,
@@ -71,6 +76,7 @@ pub enum DriverMessage {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+        failed_not_issued_routes: Vec<FailedNotIssuedRoute>,
         /// The sequence number from the worker,
         /// or [None] if it is a forced update within the driver.
         sequence: Option<u64>,
@@ -97,6 +103,11 @@ pub enum DriverMessage {
     },
     CelebornGetLifecycleManager {
         result: oneshot::Sender<Option<ActorHandle<LifecycleManagerActor>>>,
+    },
+    /// Gets the object stores of the session that use storage credentials issued by
+    /// catalogs, if the session has run a job.
+    GetVendedObjectStores {
+        result: oneshot::Sender<Option<Arc<VendedObjectStores>>>,
     },
     Shutdown {
         result: Option<oneshot::Sender<()>>,
@@ -152,6 +163,7 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::RegisterWorker { .. } => "RegisterWorker",
             DriverMessage::WorkerHeartbeat { .. } => "WorkerHeartbeat",
             DriverMessage::WorkerKnownPeers { .. } => "WorkerKnownPeers",
+            DriverMessage::WorkerKnownStorageRoutes { .. } => "WorkerKnownStorageRoutes",
             DriverMessage::ProbePendingWorker { .. } => "ProbePendingWorker",
             DriverMessage::WorkerFailedToStart { .. } => "WorkerFailedToStart",
             DriverMessage::RetryWorkerDemand { .. } => "RetryWorkerDemand",
@@ -165,6 +177,7 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::FetchDriverStream { .. } => "FetchDriverStream",
             DriverMessage::FetchWorkerStreams { .. } => "FetchWorkerStreams",
             DriverMessage::CelebornGetLifecycleManager { .. } => "CelebornGetLifecycleManager",
+            DriverMessage::GetVendedObjectStores { .. } => "GetVendedObjectStores",
             DriverMessage::Shutdown { .. } => "Shutdown",
         };
         name.into()
@@ -188,6 +201,10 @@ impl SpanAssociation for DriverMessage {
             | DriverMessage::WorkerKnownPeers {
                 worker_id,
                 peer_worker_ids: _,
+            }
+            | DriverMessage::WorkerKnownStorageRoutes {
+                worker_id,
+                version: _,
             }
             | DriverMessage::ProbePendingWorker { worker_id }
             | DriverMessage::WorkerFailedToStart {
@@ -226,6 +243,7 @@ impl SpanAssociation for DriverMessage {
                 status,
                 message,
                 cause,
+                failed_not_issued_routes: _,
                 sequence: _,
             } => {
                 p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
@@ -292,6 +310,7 @@ impl SpanAssociation for DriverMessage {
                 p.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));
             }
             DriverMessage::CelebornGetLifecycleManager { result: _ } => {}
+            DriverMessage::GetVendedObjectStores { result: _ } => {}
             DriverMessage::Shutdown { .. } => {}
         }
         p.into_iter().map(|(k, v)| (k.into(), v.into()))

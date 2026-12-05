@@ -4,7 +4,9 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::TaskContext;
 use sail_common_datafusion::array::serde::ArrowSerializer;
-use sail_common_datafusion::catalog::{FunctionStatus, LakehouseOperation, TableKind};
+use sail_common_datafusion::catalog::{
+    FunctionStatus, LakehouseOperation, TableAccessCleanupGuard, TableKind,
+};
 use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
@@ -24,6 +26,11 @@ use crate::provider::{
     AlterTableOptions, CreateDatabaseOptions, CreateTableOptions, CreateTemporaryViewOptions,
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropTemporaryViewOptions,
     DropViewOptions,
+};
+use crate::storage_credentials::{
+    InitialStorageCredentials, install_execution_storage_credentials,
+    install_replacement_storage_credentials, install_table_storage_credentials,
+    remove_table_storage_credentials,
 };
 use crate::utils::{quote_names_if_needed, quote_namespace_if_needed};
 
@@ -379,7 +386,42 @@ impl CatalogCommand {
                 display.databases().to_record_batch(rows)?
             }
             CatalogCommand::DropDatabase { database, options } => {
+                let tables_to_evict = if options.cascade
+                    && ctx
+                        .extension::<sail_object_store::VendedObjectStores>()
+                        .is_ok()
+                {
+                    manager
+                        .list_tables(&database, None)
+                        .await
+                        .ok()
+                        .unwrap_or_default()
+                } else {
+                    vec![]
+                };
                 manager.drop_database(&database, options).await?;
+                for status in tables_to_evict {
+                    let mut by_input = Vec::with_capacity(database.len().saturating_add(1));
+                    by_input.extend(database.iter().cloned());
+                    by_input.push(status.name.clone());
+                    remove_table_storage_credentials(ctx, &by_input);
+
+                    let mut by_status = Vec::with_capacity(
+                        status
+                            .database
+                            .len()
+                            .saturating_add(usize::from(status.catalog.is_some()))
+                            .saturating_add(1),
+                    );
+                    if let Some(catalog) = status.catalog {
+                        by_status.push(catalog);
+                    }
+                    by_status.extend(status.database);
+                    by_status.push(status.name);
+                    if by_status != by_input {
+                        remove_table_storage_credentials(ctx, &by_status);
+                    }
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateTable { table, options } => {
@@ -433,7 +475,7 @@ impl CatalogCommand {
                             stage_options.location = Some(existing_location.clone());
                         }
                     }
-                    let replacement = manager
+                    let mut replacement = manager
                         .stage_table_replacement(&table, stage_options)
                         .await?;
                     if !matches!(
@@ -448,7 +490,14 @@ impl CatalogCommand {
                         let lake_source = registry.get_lake_source("iceberg").map_err(|e| {
                             CatalogError::External(format!("unknown lake source 'iceberg': {e}"))
                         })?;
-                        lake_source.replace_empty_table(ctx, replacement).await?;
+                        let cleanup =
+                            install_replacement_storage_credentials(ctx, &table, &mut replacement)
+                                .await?;
+                        let mut cleanup_guard = TableAccessCleanupGuard::new(cleanup);
+                        let replace_result =
+                            lake_source.replace_empty_table(ctx, replacement).await;
+                        cleanup_guard.run_now();
+                        replace_result?;
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
                 }
@@ -466,7 +515,29 @@ impl CatalogCommand {
                 else {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 };
-                let status = manager.create_table(&table, options).await?;
+                let (status, initial_credentials) = manager
+                    .create_table_with_credentials(&table, options)
+                    .await?;
+                if let Some(entries) = initial_credentials
+                    && !entries.is_empty()
+                    && create_plan.table.execution.commit
+                        == sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
+                {
+                    let location = match &status.kind {
+                        TableKind::Table { location, .. } => location.as_deref(),
+                        _ => None,
+                    }
+                    .or(create_plan.table.status.location.as_deref());
+                    install_execution_storage_credentials(
+                        ctx,
+                        &table,
+                        location,
+                        &create_plan.table.execution,
+                        None,
+                        InitialStorageCredentials::Provided(entries),
+                    )
+                    .await?;
+                }
                 if !existed_before {
                     prepare_created_table_storage_metadata(
                         ctx,
@@ -583,6 +654,7 @@ impl CatalogCommand {
             }
             CatalogCommand::DropTable { table, options } => {
                 manager.drop_table(&table, options).await?;
+                remove_table_storage_credentials(ctx, &table);
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::RenameTable {
@@ -590,10 +662,22 @@ impl CatalogCommand {
                 destination,
                 if_exists,
             } => {
-                match manager.rename_table(&table, &destination).await {
-                    Err(CatalogError::NotFound(CatalogObject::Table, _)) if if_exists => {}
-                    result => result?,
+                let resolved_target = manager.resolve_rename_target(&table, &destination).ok();
+                let renamed = match manager.rename_table(&table, &destination).await {
+                    Err(CatalogError::NotFound(CatalogObject::Table, _)) if if_exists => false,
+                    result => {
+                        result?;
+                        true
+                    }
                 };
+                if let Some((_, source, target)) = resolved_target {
+                    remove_table_storage_credentials(ctx, &source.into_parts());
+                    if renamed {
+                        remove_table_storage_credentials(ctx, &target.into_parts());
+                    }
+                } else {
+                    remove_table_storage_credentials(ctx, &table);
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::AlterTable {
@@ -614,10 +698,29 @@ impl CatalogCommand {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 }
 
-                // Fetch the table status before altering so we can propagate
-                // property changes to the underlying storage (e.g. Delta log).
-                let table_status = match manager.get_table_or_view(&table).await {
-                    Ok(status) => status,
+                // Fetch the table status (and lakehouse resolution, including any vended
+                // storage credentials) in a single catalog lookup before altering.
+                let (table_status, resolved_table) = match manager.find_temporary_view(&table).await
+                {
+                    Ok(Some(view)) => (view, None),
+                    Ok(None) => match manager
+                        .get_catalog_lakehouse_table_or_view(
+                            &table,
+                            crate::lakehouse::ResolveLakehouseTableRequest {
+                                catalog_table: table.clone(),
+                                operation: LakehouseOperation::Alter,
+                                requested_format: None,
+                                options: vec![],
+                            },
+                        )
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(CatalogError::NotFound(_, _)) if if_exists => {
+                            return Ok(display.bools().to_record_batch(vec![true])?);
+                        }
+                        Err(e) => return Err(e),
+                    },
                     Err(CatalogError::NotFound(_, _)) if if_exists => {
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
@@ -728,22 +831,35 @@ impl CatalogCommand {
                         ))
                     })?;
                     let storage_operation = (&options).into();
-                    let lakehouse_table = manager
-                        .resolve_lakehouse_table_status(
-                            &table,
-                            &table_status,
-                            LakehouseOperation::Alter,
-                        )
-                        .await?
-                        .execution;
+                    let resolved = match resolved_table {
+                        Some(resolved) => resolved,
+                        None => {
+                            manager
+                                .resolve_lakehouse_table_status(
+                                    &table,
+                                    &table_status,
+                                    LakehouseOperation::Alter,
+                                )
+                                .await?
+                        }
+                    };
                     if !matches!(options, AlterTableOptions::AlterSnapshotReference { .. })
-                        && matches!(lakehouse_table.commit,
-                        sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
-                        | sail_common_datafusion::catalog::CommitAuthority::VersionedCatalogCommit)
+                        && matches!(
+                            resolved.execution.commit,
+                            sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
+                                | sail_common_datafusion::catalog::CommitAuthority::VersionedCatalogCommit
+                        )
                     {
                         manager.alter_table(&table, options).await?;
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
+                    let initial = InitialStorageCredentials::from_optional_scoped(
+                        resolved.initial_credentials.clone(),
+                        resolved.execution.format
+                            == sail_common_datafusion::catalog::LakehouseFormat::Delta,
+                    );
+                    install_table_storage_credentials(ctx, &table, &resolved, initial).await?;
+                    let lakehouse_table = resolved.execution;
                     let result = lake_source
                         .alter_table(ctx, &location, storage_operation, Some(lakehouse_table))
                         .await

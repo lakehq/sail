@@ -15,6 +15,7 @@ use futures::stream::SelectAll;
 use futures::{Stream, StreamExt};
 use indexmap::IndexMap;
 use sail_common::actor::ActorContext;
+use sail_common_datafusion::catalog::TableAccessCleanup;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::session::job::QueryCancellation;
 use tokio::sync::mpsc;
@@ -106,11 +107,18 @@ impl JobOutputStream {
     }
 }
 
+fn run_access_cleanups(cleanups: &[TableAccessCleanup]) {
+    for cleanup in cleanups {
+        cleanup.run_now();
+    }
+}
+
 pub fn build_job_output(
     ctx: &mut ActorContext<DriverActor>,
     job_id: JobId,
     schema: SchemaRef,
     shutdown: Arc<QueryCancellation>,
+    access_cleanups: Vec<TableAccessCleanup>,
 ) -> (JobOutputManager, SendableRecordBatchStream) {
     let (sender, receiver) = mpsc::channel(JobOutputItem::CHANNEL_SIZE);
     let (tx, rx) = mpsc::channel(1);
@@ -122,8 +130,15 @@ pub fn build_job_output(
     ctx.spawn(async move {
         let outcome = tokio::select! {
             biased;
-            () = shutdown.cancelled() => return,
-            outcome = forward_job_output(JobOutputStream::new(receiver), &tx) => outcome,
+            () = shutdown.cancelled() => {
+                run_access_cleanups(&access_cleanups);
+                return;
+            }
+            outcome = forward_job_output(
+                JobOutputStream::new(receiver),
+                &tx,
+                &access_cleanups,
+            ) => outcome,
         };
         // Output errors and consumer cancellation can precede terminal task updates.
         // Tell the scheduler why output ended so cleanup records the correct job status.
@@ -141,24 +156,33 @@ pub fn build_job_output(
 async fn forward_job_output(
     mut stream: JobOutputStream,
     sender: &mpsc::Sender<Result<RecordBatch>>,
+    access_cleanups: &[TableAccessCleanup],
 ) -> JobOutputOutcome {
     loop {
         let next = tokio::select! {
             biased;
             x = stream.next() => x,
-            _ = sender.closed() => return JobOutputOutcome::Canceled,
+            _ = sender.closed() => {
+                run_access_cleanups(access_cleanups);
+                return JobOutputOutcome::Canceled;
+            }
         };
         let Some(batch) = next else {
+            run_access_cleanups(access_cleanups);
             return JobOutputOutcome::Completed;
         };
         // Preserve an observed failure even if the consumer disconnects before
         // receiving the error. No more output can be delivered after a failure.
         let failed = batch.is_err();
+        if failed {
+            run_access_cleanups(access_cleanups);
+        }
         let sent = sender.send(batch).await.is_ok();
         if failed {
             return JobOutputOutcome::Failed;
         }
         if !sent {
+            run_access_cleanups(access_cleanups);
             return JobOutputOutcome::Canceled;
         }
     }
@@ -790,7 +814,7 @@ mod tests {
                     rx.close();
                 }
 
-                let outcome = forward_job_output(stream, &tx).await;
+                let outcome = forward_job_output(stream, &tx, &[]).await;
                 state.finish_output(outcome);
 
                 assert_eq!(outcome, JobOutputOutcome::Failed);
@@ -824,7 +848,7 @@ mod tests {
             );
             let (tx, mut rx) = mpsc::channel(1);
 
-            let outcome = forward_job_output(JobOutputStream::new(receiver), &tx).await;
+            let outcome = forward_job_output(JobOutputStream::new(receiver), &tx, &[]).await;
             state.finish_output(outcome);
 
             assert_eq!(state.status(), "FAILED");
@@ -842,7 +866,7 @@ mod tests {
             let (tx, rx) = mpsc::channel(1);
             drop(rx);
 
-            let outcome = forward_job_output(JobOutputStream::new(receiver), &tx).await;
+            let outcome = forward_job_output(JobOutputStream::new(receiver), &tx, &[]).await;
             state.finish_output(outcome);
 
             assert_eq!(outcome, JobOutputOutcome::Canceled);
@@ -857,7 +881,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1);
         let mut state = JobState::Draining;
 
-        let outcome = forward_job_output(JobOutputStream::new(receiver), &tx).await;
+        let outcome = forward_job_output(JobOutputStream::new(receiver), &tx, &[]).await;
         state.finish_output(outcome);
 
         assert_eq!(outcome, JobOutputOutcome::Completed);
@@ -899,10 +923,9 @@ mod tests {
                 .is_ok()
         );
         let (tx, mut rx) = mpsc::channel(2);
-        let forward =
-            tokio::spawn(
-                async move { forward_job_output(JobOutputStream::new(receiver), &tx).await },
-            );
+        let forward = tokio::spawn(async move {
+            forward_job_output(JobOutputStream::new(receiver), &tx, &[]).await
+        });
         tokio::task::yield_now().await;
         assert!(!forward.is_finished());
 
@@ -946,7 +969,7 @@ mod tests {
                 .is_ok()
         );
         let (tx, mut rx) = mpsc::channel(2);
-        let outcome = forward_job_output(JobOutputStream::new(receiver), &tx).await;
+        let outcome = forward_job_output(JobOutputStream::new(receiver), &tx, &[]).await;
         assert_eq!(outcome, JobOutputOutcome::Failed);
         assert!(matches!(
             rx.recv().await,
@@ -969,7 +992,7 @@ mod tests {
         );
         drop(sender);
         let (tx, mut rx) = mpsc::channel(2);
-        let outcome = forward_job_output(JobOutputStream::new(receiver), &tx).await;
+        let outcome = forward_job_output(JobOutputStream::new(receiver), &tx, &[]).await;
         assert_eq!(outcome, JobOutputOutcome::Failed);
         assert!(matches!(
             rx.recv().await,
@@ -997,10 +1020,9 @@ mod tests {
                 .is_ok()
         );
         let (tx, mut rx) = mpsc::channel(2);
-        let forward =
-            tokio::spawn(
-                async move { forward_job_output(JobOutputStream::new(receiver), &tx).await },
-            );
+        let forward = tokio::spawn(async move {
+            forward_job_output(JobOutputStream::new(receiver), &tx, &[]).await
+        });
         tokio::task::yield_now().await;
         assert!(!forward.is_finished());
 
@@ -1162,6 +1184,131 @@ mod tests {
             Poll::Ready(None)
         ));
         assert!(matches!(&output.state, JobOutputState::Completed));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn access_cleanups_wait_through_retry_abort_until_completion() -> Result<()> {
+        let batch = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(Int32Array::from(vec![42])) as ArrayRef,
+        )])?;
+        let cleanups_run = Arc::new(AtomicUsize::new(0));
+        let cleanups_run_clone = Arc::clone(&cleanups_run);
+        let cleanups = vec![TableAccessCleanup::new(move || {
+            cleanups_run_clone.fetch_add(1, Ordering::SeqCst);
+        })];
+
+        let (sender, receiver) = mpsc::channel(4);
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::aborted(None))])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        let (tx, mut rx) = mpsc::channel(2);
+        let forward = tokio::spawn(async move {
+            forward_job_output(JobOutputStream::new(receiver), &tx, &cleanups).await
+        });
+        tokio::task::yield_now().await;
+        assert!(!forward.is_finished());
+        // Retryable abort must NOT trigger access cleanup before retry attempt runs.
+        assert_eq!(cleanups_run.load(Ordering::SeqCst), 0);
+
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: TaskStreamKey {
+                        attempt: 1,
+                        ..stream_key()
+                    },
+                    stream: Box::pin(futures::stream::iter([Ok(batch.clone())])),
+                    retry_cause: Some(CommonErrorCause::Execution("transient failure".into())),
+                })
+                .is_ok()
+        );
+        assert_eq!(rx.recv().await.transpose()?, Some(batch));
+        assert_eq!(cleanups_run.load(Ordering::SeqCst), 0);
+
+        drop(sender);
+        assert_eq!(
+            forward
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            JobOutputOutcome::Completed
+        );
+        assert_eq!(cleanups_run.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn access_cleanups_run_before_consumer_receives_terminal_error() -> Result<()> {
+        let cleanups_run = Arc::new(AtomicUsize::new(0));
+        let cleanups_run_clone = Arc::clone(&cleanups_run);
+        let cleanups = vec![TableAccessCleanup::new(move || {
+            cleanups_run_clone.fetch_add(1, Ordering::SeqCst);
+        })];
+
+        let (sender, receiver) = mpsc::channel(2);
+        assert!(
+            sender
+                .try_send(JobOutputItem::Stream {
+                    key: stream_key(),
+                    stream: Box::pin(futures::stream::iter([Err(TaskStreamError::Unknown(
+                        "terminal failure".to_string(),
+                    ))])),
+                    retry_cause: None,
+                })
+                .is_ok()
+        );
+        let (tx, mut rx) = mpsc::channel(1);
+        let forward = tokio::spawn(async move {
+            forward_job_output(JobOutputStream::new(receiver), &tx, &cleanups).await
+        });
+
+        let received = rx.recv().await;
+        // Cleanup must have already executed before the error reaches the consumer.
+        assert_eq!(cleanups_run.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            received,
+            Some(Err(err)) if err.to_string().contains("terminal failure")
+        ));
+        assert_eq!(
+            forward
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            JobOutputOutcome::Failed
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn access_cleanups_run_on_early_consumer_drop() -> Result<()> {
+        let cleanups_run = Arc::new(AtomicUsize::new(0));
+        let cleanups_run_clone = Arc::clone(&cleanups_run);
+        let cleanups = vec![TableAccessCleanup::new(move || {
+            cleanups_run_clone.fetch_add(1, Ordering::SeqCst);
+        })];
+
+        let (_sender, receiver) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(1);
+        let forward = tokio::spawn(async move {
+            forward_job_output(JobOutputStream::new(receiver), &tx, &cleanups).await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(cleanups_run.load(Ordering::SeqCst), 0);
+
+        drop(rx);
+        assert_eq!(
+            forward
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            JobOutputOutcome::Canceled
+        );
+        assert_eq!(cleanups_run.load(Ordering::SeqCst), 1);
         Ok(())
     }
 

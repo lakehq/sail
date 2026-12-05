@@ -78,7 +78,8 @@ def test_create_write_uses_configured_credentials_with_lakekeeper_session_hints(
 
     table = _load_lakekeeper_table(lakekeeper_endpoint, lakekeeper_warehouse_id)
     assert table["config"]["s3.remote-signing-enabled"] == "true"
-    assert table["storage-credentials"]
+    assert table["config"]["s3.signer.uri"]
+    assert table["config"]["s3.signer.endpoint"]
 
 
 def test_lakekeeper_lakehouse_ddl(spark: SparkSession, lakekeeper_endpoint: str) -> None:
@@ -101,13 +102,10 @@ def test_lakekeeper_lakehouse_ddl(spark: SparkSession, lakekeeper_endpoint: str)
 
 
 @pytest.mark.parametrize("client", ["sail", "pyiceberg"])
-@pytest.mark.xfail(
-    strict=True, reason="Lakekeeper 0.12.1 retains the last removed property on load-table, including with PyIceberg"
-)
 def test_lakekeeper_remove_last_property(spark: SparkSession, lakekeeper_endpoint: str, client: str) -> None:
     from pyiceberg.catalog.rest import RestCatalog
 
-    table = f"{NAMESPACE}.remove_last_property"
+    table = f"{NAMESPACE}.remove_last_property_{client}"
     try:
         spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg TBLPROPERTIES ('custom'='v')")
         reference = RestCatalog("reference", uri=f"{lakekeeper_endpoint}/catalog", warehouse="demo").load_table(table)

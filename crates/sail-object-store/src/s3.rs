@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::fmt::Formatter;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -20,7 +21,9 @@ use aws_smithy_runtime_api::client::runtime_components::{
 use aws_smithy_types::config_bag::ConfigBag;
 use datafusion_common::plan_datafusion_err;
 use log::{debug, warn};
-use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsCredential};
+use object_store::aws::{
+    AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsCredential, AwsCredentialProvider,
+};
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpRequestBody,
     HttpResponse, ReqwestConnector,
@@ -28,6 +31,7 @@ use object_store::client::{
 use object_store::{BackoffConfig, ClientOptions, CredentialProvider, RetryConfig};
 use rand::RngExt;
 use reqwest::{Method, StatusCode};
+use sail_common_datafusion::catalog::S3Endpoint;
 use tokio::sync::OnceCell;
 use url::Url;
 
@@ -44,6 +48,32 @@ impl std::fmt::Display for IdentityDataError {
 
 impl std::error::Error for IdentityDataError {}
 
+/// The failure to load the S3 credentials of the environment for a storage that a
+/// catalog named without issuing credentials for it.
+///
+/// The message has the cause and is the innermost error, since the error that a client
+/// gets for a failed statement can be the innermost error only.
+#[derive(Debug)]
+struct EndpointWithoutCredentialsError {
+    endpoint: String,
+    cause: String,
+}
+
+impl std::fmt::Display for EndpointWithoutCredentialsError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the catalog issued only the S3 endpoint {} for the table and no credentials, \
+             so the table is accessed with the S3 credentials of Sail, which could not be \
+             loaded ({}). Provide S3 credentials to Sail, for example with the environment \
+             variables AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.",
+            self.endpoint, self.cause
+        )
+    }
+}
+
+impl std::error::Error for EndpointWithoutCredentialsError {}
+
 /// Provide AWS credentials for S3.
 /// Cached credentials are used when available.
 ///
@@ -54,6 +84,9 @@ pub(crate) struct S3CredentialProvider {
     identity_resolver: SharedIdentityResolver,
     runtime_components: RuntimeComponents,
     config_bag: ConfigBag,
+    /// The S3-compatible storage that a catalog named without issuing credentials for
+    /// it, if the credentials of the environment are used for such a storage.
+    endpoint_without_credentials: Option<String>,
 }
 
 impl S3CredentialProvider {
@@ -74,7 +107,15 @@ impl S3CredentialProvider {
             identity_resolver: SharedIdentityResolver::new(provider),
             runtime_components,
             config_bag: ConfigBag::base(),
+            endpoint_without_credentials: None,
         })
+    }
+
+    fn with_endpoint_without_credentials(mut self, endpoint: Option<&S3Endpoint>) -> Self {
+        self.endpoint_without_credentials = endpoint
+            .filter(|endpoint| !endpoint.url.is_empty())
+            .map(|endpoint| sanitize_endpoint_for_display(&endpoint.url));
+        self
     }
 }
 
@@ -93,7 +134,13 @@ impl CredentialProvider for S3CredentialProvider {
             .await
             .map_err(|e| object_store::Error::Generic {
                 store: "S3",
-                source: e,
+                source: match &self.endpoint_without_credentials {
+                    Some(endpoint) => Box::new(EndpointWithoutCredentialsError {
+                        endpoint: endpoint.clone(),
+                        cause: e.to_string(),
+                    }),
+                    None => e,
+                },
             })?;
         let Some(creds) = identity.data::<Credentials>() else {
             return Err(object_store::Error::Generic {
@@ -210,6 +257,73 @@ impl Backoff {
 }
 
 pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
+    get_s3_object_store_with_credentials(url, None, None, None).await
+}
+
+/// The regions of buckets that are discovered already.
+#[derive(Debug, Default)]
+pub(crate) struct BucketRegions(Mutex<HashMap<String, String>>);
+
+impl BucketRegions {
+    fn get(&self, bucket: &str) -> Option<String> {
+        let regions = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        regions.get(bucket).cloned()
+    }
+
+    fn set(&self, bucket: &str, region: &str) {
+        let mut regions = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        regions.insert(bucket.to_string(), region.to_string());
+    }
+}
+
+/// Discovers the region of the bucket, unless it is among the given regions.
+async fn discover_bucket_region(
+    url: &Url,
+    bucket: &str,
+    configured_region: Option<&str>,
+    virtual_hosted_style: bool,
+    regions: Option<&BucketRegions>,
+) -> object_store::Result<String> {
+    if let Some(region) = regions.and_then(|x| x.get(bucket)) {
+        debug!("S3 object store bucket: {bucket} using cached region: {region}");
+        return Ok(region);
+    }
+    let client = ReqwestConnector::default().connect(&client_options_from_env())?;
+    let region = resolve_bucket_region_with_fallback(
+        &client,
+        url,
+        bucket,
+        configured_region,
+        virtual_hosted_style,
+        &bucket_region_retry_config(),
+    )
+    .await?;
+    if let Some(regions) = regions {
+        regions.set(bucket, &region);
+    }
+    Ok(region)
+}
+
+fn apply_vended_s3_credentials(
+    builder: AmazonS3Builder,
+    credentials: AwsCredentialProvider,
+) -> AmazonS3Builder {
+    builder
+        .with_credentials(credentials)
+        .with_skip_signature(false)
+}
+
+/// Creates the S3 object store that uses the given credentials if any,
+/// or the credentials of the environment otherwise.
+/// The region of the bucket is not discovered if it is among the given regions.
+/// The requests go to the given S3-compatible storage if any, instead of AWS S3
+/// or the storage that the environment configures.
+pub(crate) async fn get_s3_object_store_with_credentials(
+    url: &Url,
+    credentials: Option<AwsCredentialProvider>,
+    regions: Option<&BucketRegions>,
+    endpoint: Option<&S3Endpoint>,
+) -> object_store::Result<AmazonS3> {
     debug!("Creating S3 object store for url: {url}");
     let mut builder = AmazonS3Builder::from_env();
     let has_env_endpoint = has_custom_endpoint(&builder);
@@ -217,15 +331,28 @@ pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
         .get_or_init(|| aws_config::defaults(BehaviorVersion::latest()).load())
         .await;
 
-    if let Some(provider) = config.credentials_provider() {
+    if let Some(credentials) = credentials {
+        builder = apply_vended_s3_credentials(builder, credentials);
+    } else if let Some(provider) = config.credentials_provider() {
         let cache = config
             .identity_cache()
             .unwrap_or_else(|| IdentityCache::lazy().build());
-        let credentials = S3CredentialProvider::try_new(provider, cache)?;
+        // A storage endpoint without credentials is what a catalog issues when it only
+        // names the storage of a table.
+        let credentials = S3CredentialProvider::try_new(provider, cache)?
+            .with_endpoint_without_credentials(endpoint);
         builder = builder.with_credentials(Arc::new(credentials));
     }
 
     let mut builder = parse_s3_url(builder, url)?;
+    if let Some(endpoint) = endpoint
+        && !endpoint.url.is_empty()
+    {
+        return with_s3_endpoint(builder, endpoint)?.build();
+    }
+    if let Some(path_style) = endpoint.and_then(|e| e.path_style_access) {
+        builder = apply_env_endpoint_addressing(builder, !path_style);
+    }
     let bucket = builder
         .get_config_value(&AmazonS3ConfigKey::Bucket)
         .ok_or_else(|| object_store::Error::Generic {
@@ -234,6 +361,15 @@ pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
                 "S3 bucket name must be specified in url: {url}"
             )),
         })?;
+    // Honor a region hint from vended credentials even when no custom endpoint URL is set.
+    if let Some(region) = endpoint
+        .and_then(|e| e.region.as_deref())
+        .filter(|r| !r.is_empty())
+    {
+        debug!("S3 object store bucket: {bucket} using explicit credential region: {region}");
+        builder = builder.with_region(region);
+        return builder.build();
+    }
     let region = builder
         .get_config_value(&AmazonS3ConfigKey::Region)
         .filter(|r| !r.is_empty());
@@ -254,15 +390,13 @@ pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
     let should_discover = should_resolve_bucket_region(&builder, url)?
         || (configured_region.is_none() && !has_env_endpoint && url.scheme() != "oss");
     let resolved_region = if should_discover {
-        let client = ReqwestConnector::default().connect(&client_options_from_env())?;
         Some(
-            resolve_bucket_region_with_fallback(
-                &client,
+            discover_bucket_region(
                 url,
                 bucket.as_str(),
                 configured_region.as_deref(),
                 virtual_hosted_style,
-                &bucket_region_retry_config(),
+                regions,
             )
             .await?,
         )
@@ -279,6 +413,136 @@ pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
     }
 
     builder.build()
+}
+
+/// Validates an S3-compatible endpoint URL, requiring `http` or `https` with a host
+/// and rejecting embedded userinfo, query parameters, and fragments.
+pub(crate) fn validate_s3_endpoint_url(raw: &str) -> object_store::Result<Url> {
+    S3Endpoint::validate_url(raw).map_err(|reason| object_store::Error::Generic {
+        store: "S3",
+        source: Box::new(plan_datafusion_err!("{reason}")),
+    })
+}
+
+/// Rewrites a custom S3 endpoint URL for virtual-hosted-style addressing when
+/// `virtual_hosted` is `true`, because `object_store`'s `AmazonS3Builder` uses custom
+/// endpoints verbatim when `virtual_hosted_style_request` is enabled without prepending
+/// `{bucket}.`.
+///
+/// Returns `(effective_endpoint_url, effective_virtual_hosted)`. IP literal endpoints
+/// cannot use virtual-hosted buckets and fall back to path-style addressing.
+fn resolve_custom_endpoint_addressing(
+    parsed: &Url,
+    raw: &str,
+    bucket: Option<&str>,
+    virtual_hosted: bool,
+) -> (String, bool) {
+    if !virtual_hosted {
+        return (raw.to_string(), false);
+    }
+    let Some(bucket) = bucket.filter(|b| !b.is_empty()) else {
+        return (raw.to_string(), false);
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let mut rewritten = parsed.clone();
+            let prefix = format!("{bucket}.");
+            let already_prefixed = domain
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix));
+            if !already_prefixed {
+                let new_host = format!("{bucket}.{domain}");
+                if rewritten.set_host(Some(&new_host)).is_err() {
+                    return (raw.to_string(), false);
+                }
+            }
+            let effective = rewritten.as_str().trim_end_matches('/').to_string();
+            (effective, true)
+        }
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) | None => (raw.to_string(), false),
+    }
+}
+
+fn apply_env_endpoint_addressing(
+    builder: AmazonS3Builder,
+    virtual_hosted: bool,
+) -> AmazonS3Builder {
+    if !virtual_hosted {
+        return builder.with_virtual_hosted_style_request(false);
+    }
+    let bucket = builder.get_config_value(&AmazonS3ConfigKey::Bucket);
+    let env_endpoint = builder
+        .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+        .filter(|e| !e.is_empty())
+        .or_else(|| {
+            builder
+                .get_config_value(&AmazonS3ConfigKey::Endpoint)
+                .filter(|e| !e.is_empty())
+        });
+    if let Some(env_ep) = env_endpoint
+        && let Ok(parsed) = S3Endpoint::validate_url(&env_ep)
+    {
+        let (effective_url, effective_vh) =
+            resolve_custom_endpoint_addressing(&parsed, &env_ep, bucket.as_deref(), true);
+        return builder
+            .with_endpoint(effective_url.as_str())
+            .with_config(AmazonS3ConfigKey::S3Endpoint, effective_url.as_str())
+            .with_virtual_hosted_style_request(effective_vh);
+    }
+    builder.with_virtual_hosted_style_request(true)
+}
+
+fn sanitize_endpoint_for_display(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut url) => {
+            if url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+            {
+                return raw.to_string();
+            }
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string().trim_end_matches('/').to_string()
+        }
+        Err(_) => "<invalid endpoint>".to_string(),
+    }
+}
+
+/// Sends the requests to the S3-compatible storage, honoring `path_style_access`
+/// (defaulting to path-style addressing when `None`).
+/// The region of the bucket is not discovered, since the bucket is not in AWS S3.
+fn with_s3_endpoint(
+    builder: AmazonS3Builder,
+    endpoint: &S3Endpoint,
+) -> object_store::Result<AmazonS3Builder> {
+    let parsed = validate_s3_endpoint_url(&endpoint.url)?;
+    // The region of the environment is not for this storage.
+    let region = endpoint
+        .region
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .unwrap_or("us-east-1");
+    let virtual_hosted = !endpoint.path_style_access.unwrap_or(true);
+    let bucket = builder.get_config_value(&AmazonS3ConfigKey::Bucket);
+    let (effective_url, effective_virtual_hosted) = resolve_custom_endpoint_addressing(
+        &parsed,
+        &endpoint.url,
+        bucket.as_deref(),
+        virtual_hosted,
+    );
+    // Override both `Endpoint` and `S3Endpoint` because `AmazonS3Builder::build`
+    // gives `AWS_ENDPOINT_URL_S3` (`S3Endpoint`) precedence over `Endpoint`.
+    Ok(builder
+        .with_endpoint(effective_url.as_str())
+        .with_config(AmazonS3ConfigKey::S3Endpoint, effective_url.as_str())
+        .with_allow_http(parsed.scheme() == "http")
+        .with_virtual_hosted_style_request(effective_virtual_hosted)
+        .with_s3_express(false)
+        .with_region(region))
 }
 
 fn client_options_from_env() -> ClientOptions {
@@ -518,7 +782,7 @@ pub fn parse_s3_url(
     );
 
     match scheme {
-        "s3" | "s3a" | "oss" => {
+        "s3" | "s3a" | "s3n" | "oss" => {
             builder = builder.with_bucket_name(host);
             if let Some(bucket_prefix) = host.strip_suffix("--x-s3")
                 && let Some(_bucket_az) = bucket_prefix.rsplit_once("--")
@@ -623,7 +887,6 @@ pub fn parse_s3_url(
 #[expect(clippy::unwrap_used)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::Mutex;
 
     use object_store::ClientConfigKey;
     use object_store::client::{HttpResponseBody, HttpService};
@@ -705,6 +968,7 @@ mod tests {
         for (raw_url, discover) in [
             ("s3://bucket/path", true),
             ("s3a://bucket/path", true),
+            ("s3n://bucket/path", true),
             ("https://bucket.s3.amazonaws.com/path", true),
             ("https://s3.amazonaws.com/bucket/path", true),
             ("https://bucket.s3.ap-south-1.amazonaws.com/path", false),
@@ -1134,5 +1398,57 @@ mod tests {
             builder.get_config_value(&AmazonS3ConfigKey::Endpoint),
             Some("https://s3.oss-cn-hangzhou.aliyuncs.com:9443".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn s3_region_without_custom_endpoint_is_honored_without_discovery() {
+        use object_store::StaticCredentialProvider;
+
+        let url = Url::parse("s3://nonexistent-bucket-for-region-hint/table").unwrap();
+        let endpoint = S3Endpoint {
+            url: String::new(),
+            region: Some("eu-west-1".to_string()),
+            path_style_access: None,
+        };
+        let credentials = Arc::new(StaticCredentialProvider::new(AwsCredential {
+            key_id: "vended-key".to_string(),
+            secret_key: "secret".to_string(),
+            token: None,
+        }));
+        // Succeeds without attempting network bucket region discovery for the nonexistent bucket.
+        let store =
+            get_s3_object_store_with_credentials(&url, Some(credentials), None, Some(&endpoint))
+                .await;
+        assert!(store.is_ok(), "{store:?}");
+    }
+
+    #[tokio::test]
+    async fn s3_without_custom_endpoint_honors_path_style_access() {
+        use object_store::StaticCredentialProvider;
+
+        let url = Url::parse("s3://nonexistent-bucket-path-style/table").unwrap();
+        for path_style_access in [Some(false), Some(true), None] {
+            let endpoint = S3Endpoint {
+                url: String::new(),
+                region: Some("us-west-2".to_string()),
+                path_style_access,
+            };
+            let credentials = Arc::new(StaticCredentialProvider::new(AwsCredential {
+                key_id: "vended-key".to_string(),
+                secret_key: "secret".to_string(),
+                token: None,
+            }));
+            let store = get_s3_object_store_with_credentials(
+                &url,
+                Some(credentials),
+                None,
+                Some(&endpoint),
+            )
+            .await;
+            assert!(
+                store.is_ok(),
+                "path_style_access={path_style_access:?}: {store:?}"
+            );
+        }
     }
 }

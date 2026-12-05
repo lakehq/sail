@@ -67,6 +67,83 @@ pub fn url_to_object_path(url: &Url) -> Result<object_store::path::Path> {
         .map_err(|e| DataFusionError::External(Box::new(e)))
 }
 
+/// Converts a raw Iceberg location string (absolute URI or relative/local path) to an
+/// [`object_store::path::Path`] without URL-encoding literal spaces/UTF-8 and without
+/// percent-decoding literal `%` escapes, matching Apache Iceberg's `S3URI` / Hadoop `Path`
+/// key semantics.
+pub fn raw_url_to_object_path(raw: &str) -> Result<object_store::path::Path> {
+    if let Some(url) = parse_absolute_url(raw) {
+        if let Some((_, rest)) = raw.split_once(':') {
+            let path = match rest.strip_prefix("//") {
+                Some(authority_path) => authority_path.split_once('/').map(|(_, path)| path),
+                None => rest.strip_prefix('/'),
+            };
+            if let Some(path) = path {
+                #[cfg(windows)]
+                if url.scheme() == "file" {
+                    let path = Url::parse(&raw.replace('%', "%25"))
+                        .map_err(|e| DataFusionError::Plan(e.to_string()))?
+                        .to_file_path()
+                        .map_err(|_| DataFusionError::Plan(format!("Invalid file path: {raw}")))?;
+                    return Ok(object_store::path::Path::from_absolute_path(path)?);
+                }
+                if url.scheme() == "file" && path.contains("//") {
+                    let collapsed = path
+                        .split('/')
+                        .filter(|segment| !segment.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    return object_store::path::Path::parse(collapsed)
+                        .map_err(|e| DataFusionError::External(Box::new(e)));
+                }
+                let path = if url.scheme() == "file" {
+                    path
+                } else {
+                    path.split(['?', '#']).next().unwrap_or(path)
+                };
+                return object_store::path::Path::parse(path)
+                    .map_err(|e| DataFusionError::External(Box::new(e)));
+            }
+        }
+        return url_to_object_path(&url);
+    }
+    object_store::path::Path::parse(raw.trim_start_matches('/'))
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+}
+
+/// Returns the raw directory URI (with trailing `/`) from `metadata_location` when it
+/// parses to the same store and path as `table_url`, preserving literal spaces, UTF-8,
+/// and `%`-escapes that `Url::parse` would otherwise re-encode.
+pub(crate) fn raw_table_directory_uri(table_url: &Url, metadata_location: &str) -> String {
+    let trimmed = metadata_location.trim();
+    if let Some(parsed) = parse_absolute_url(trimmed) {
+        let schemes_compatible = parsed.scheme() == table_url.scheme()
+            || matches!(
+                (table_url.scheme(), parsed.scheme()),
+                ("s3", "s3a") | ("s3a", "s3")
+            );
+        if schemes_compatible
+            && parsed.authority() == table_url.authority()
+            && parsed.path().trim_end_matches('/') == table_url.path().trim_end_matches('/')
+        {
+            return if trimmed.ends_with('/') {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}/")
+            };
+        }
+    }
+    table_url.to_string()
+}
+
+pub(crate) fn join_raw_directory_uri(base_uri: &str, relative_path: &str) -> String {
+    let base = base_uri.trim_end_matches('/');
+    let rel = relative_path
+        .trim_start_matches("./")
+        .trim_start_matches('/');
+    format!("{base}/{rel}")
+}
+
 pub fn get_object_store_from_context(
     context: &Arc<TaskContext>,
     table_url: &Url,

@@ -17,6 +17,7 @@ use object_store::memory::InMemory;
 use object_store::multipart::MultipartStore;
 use object_store::{ObjectStore, ObjectStoreScheme};
 use sail_common::runtime::RuntimeHandle;
+use sail_common_datafusion::catalog::{canonical_storage_key, canonical_storage_scheme};
 use url::Url;
 
 use crate::hugging_face::HuggingFaceObjectStore;
@@ -25,6 +26,9 @@ use crate::layers::logging::LoggingObjectStore;
 use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
 use crate::s3::get_s3_object_store;
+
+/// An object store and its multipart upload interface if it has one.
+pub type StoreWithMultipart = (Arc<dyn ObjectStore>, Option<Arc<dyn MultipartStore>>);
 
 #[derive(Debug, Eq, PartialEq, Hash)]
 struct ObjectStoreKey {
@@ -35,9 +39,10 @@ struct ObjectStoreKey {
 
 impl ObjectStoreKey {
     fn new(url: &Url, session_fingerprint: Option<&str>) -> Self {
+        let (scheme, authority) = canonical_storage_key(url);
         let key = Self {
-            scheme: url.scheme().to_string(),
-            authority: url.authority().to_string(),
+            scheme,
+            authority,
             session_fingerprint: session_fingerprint.map(ToString::to_string),
         };
         debug!("ObjectStoreKey::new({url}, {session_fingerprint:?}) = {key:?}");
@@ -50,7 +55,8 @@ impl ObjectStoreKey {
 struct StoreEntry {
     store: Arc<dyn ObjectStore>,
     /// The multipart upload interface of the same object store, if the object
-    /// store has one and the registry has created the object store itself.
+    /// store has one and the registry created it or it was registered via
+    /// [`DynamicObjectStoreRegistry::register_store_with_multipart`].
     multipart: Option<Arc<dyn MultipartStore>>,
 }
 
@@ -100,10 +106,19 @@ impl DynamicObjectStoreRegistry {
     ///
     /// The interface is available for the object stores that the registry
     /// creates for Amazon S3 and the object stores with the same protocol,
-    /// Google Cloud Storage, Azure Blob Storage, and the in-memory object store.
-    /// It is not available for an object store that was registered.
+    /// Google Cloud Storage, Azure Blob Storage, and the in-memory object store,
+    /// as well as object stores registered via [`Self::register_store_with_multipart`].
+    /// It is not available for an object store registered via
+    /// [`ObjectStoreRegistry::register_store`].
     pub fn multipart_store(&self, url: &Url) -> Result<Option<Arc<dyn MultipartStore>>> {
         Ok(self.entry(url)?.multipart)
+    }
+
+    /// Returns the object store for `url` together with its multipart upload
+    /// interface, if available.
+    pub fn get_store_with_multipart(&self, url: &Url) -> Result<StoreWithMultipart> {
+        let entry = self.entry(url)?;
+        Ok((entry.store, entry.multipart))
     }
 
     fn entry(&self, url: &Url) -> Result<StoreEntry> {
@@ -135,6 +150,19 @@ impl DynamicObjectStoreRegistry {
             .clone();
 
         Ok(entry)
+    }
+
+    /// Registers an object store together with an optional multipart upload interface.
+    pub fn register_store_with_multipart(
+        &self,
+        url: &Url,
+        store: Arc<dyn ObjectStore>,
+        multipart: Option<Arc<dyn MultipartStore>>,
+    ) -> Option<Arc<dyn ObjectStore>> {
+        let key = ObjectStoreKey::new(url, None);
+        self.stores
+            .insert(key, StoreEntry { store, multipart })
+            .map(|x| x.store)
     }
 
     pub fn register_session_store(
@@ -170,10 +198,7 @@ impl ObjectStoreRegistry for DynamicObjectStoreRegistry {
         url: &Url,
         store: Arc<dyn ObjectStore>,
     ) -> Option<Arc<dyn ObjectStore>> {
-        let key = ObjectStoreKey::new(url, None);
-        self.stores
-            .insert(key, StoreEntry::new(store))
-            .map(|x| x.store)
+        self.register_store_with_multipart(url, store, None)
     }
 
     fn get_store(&self, url: &Url) -> Result<Arc<dyn ObjectStore>> {
@@ -181,20 +206,36 @@ impl ObjectStoreRegistry for DynamicObjectStoreRegistry {
     }
 }
 
-/// An object store that is created for a URL, and its multipart upload
-/// interface if it has one.
-type DynamicObjectStore = (Arc<dyn ObjectStore>, Option<Arc<dyn MultipartStore>>);
+pub(crate) fn rewrite_url_scheme(url: &Url, target_scheme: &str) -> Option<Url> {
+    if url.scheme() == target_scheme {
+        return None;
+    }
+    let rest = url.as_str().strip_prefix(url.scheme())?;
+    Url::parse(&format!("{target_scheme}{rest}")).ok()
+}
 
-fn without_multipart(store: impl ObjectStore) -> DynamicObjectStore {
+/// Rewrites storage URL scheme aliases into a scheme understood by `object_store`
+/// builders (`s3a`/`s3n` -> `s3`, `gcs` -> `gs`, `abfss` -> `abfs`,
+/// `wasb`/`wasbs` -> `abfs`). Returns `None` when the URL scheme already matches.
+pub(crate) fn canonical_object_store_url(url: &Url) -> Option<Url> {
+    let canonical = canonical_storage_scheme(url.scheme());
+    let target = match canonical.as_ref() {
+        "wasb" => "abfs",
+        other => other,
+    };
+    rewrite_url_scheme(url, target)
+}
+
+fn without_multipart(store: impl ObjectStore) -> StoreWithMultipart {
     (Arc::new(store), None)
 }
 
-fn with_multipart(store: impl ObjectStore + MultipartStore) -> DynamicObjectStore {
+fn with_multipart(store: impl ObjectStore + MultipartStore) -> StoreWithMultipart {
     let store = Arc::new(store);
     (store.clone(), Some(store))
 }
 
-fn get_dynamic_object_store(url: &Url) -> object_store::Result<DynamicObjectStore> {
+fn get_dynamic_object_store(url: &Url) -> object_store::Result<StoreWithMultipart> {
     let key = ObjectStoreKey::new(url, None);
     let (store, multipart) = match key.scheme.as_str() {
         #[cfg(feature = "hdfs")]
@@ -214,6 +255,30 @@ fn get_dynamic_object_store(url: &Url) -> object_store::Result<DynamicObjectStor
                 });
             }
             without_multipart(HuggingFaceObjectStore::try_new()?)
+        }
+        "s3" if url.host_str().is_some() => {
+            let url = url.clone();
+            let store = LazyObjectStore::new(move || {
+                let url = url.clone();
+                async move { get_s3_object_store(&url).await }
+            });
+            with_multipart(store)
+        }
+        "gs" if url.host_str().is_some() => {
+            let url = canonical_object_store_url(url).unwrap_or_else(|| url.clone());
+            let store = LazyObjectStore::new(move || {
+                let url = url.clone();
+                async move { get_gcs_object_store(&url).await }
+            });
+            with_multipart(store)
+        }
+        "wasb" if url.host_str().is_some() => {
+            let url = canonical_object_store_url(url).unwrap_or_else(|| url.clone());
+            let store = LazyObjectStore::new(move || {
+                let url = url.clone();
+                async move { get_azure_object_store(&url).await }
+            });
+            with_multipart(store)
         }
         "oss" => {
             let url = url.clone();

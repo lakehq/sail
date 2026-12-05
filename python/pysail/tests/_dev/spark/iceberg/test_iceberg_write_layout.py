@@ -346,3 +346,54 @@ def test_deletion_vectors_share_puffin_and_preserve_siblings_after_replacement(s
         assert [row.id for row in history.orderBy("id").collect()] == [i for i in range(row_count) if i % 1000]
     finally:
         spark.sql("DROP TABLE IF EXISTS packed_vectors")
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "match"),
+    [
+        (
+            "write.parquet.compression-codec",
+            "bogus_codec",
+            "Unsupported Iceberg Parquet compression codec: bogus_codec",
+        ),
+        (
+            "write.format.default",
+            "avro",
+            "unsupported Iceberg write file format avro for write.format.default",
+        ),
+        (
+            "write.delete.format.default",
+            "orc",
+            "unsupported Iceberg write file format orc for write.delete.format.default",
+        ),
+        (
+            "write.metadata.compression-codec",
+            "lz4",
+            "Unsupported Iceberg metadata compression codec: lz4",
+        ),
+        (
+            "format-version",
+            "99",
+            "cannot use unsupported Iceberg table format version v99",
+        ),
+    ],
+)
+def test_iceberg_rejects_invalid_write_table_properties(spark, tmp_path, key, value, match):
+    path = tmp_path / f"invalid_prop_{key.replace('.', '_')}"
+    try:
+        with pytest.raises(Exception, match=match):
+            spark.sql(
+                f"CREATE TABLE invalid_write_prop USING iceberg LOCATION '{path.as_uri()}' "
+                f"TBLPROPERTIES ('{key}'='{value}') AS SELECT 1 AS id"
+            ).collect()
+    finally:
+        spark.sql("DROP TABLE IF EXISTS invalid_write_prop")
+
+
+def test_iceberg_rejects_invalid_overwrite_mode(spark, tmp_path):
+    path = tmp_path / "invalid_overwrite_mode"
+    spark.range(1).write.format("iceberg").save(path.as_uri())
+    with pytest.raises(Exception, match="Invalid Iceberg overwrite-mode: bogus_mode"):
+        spark.range(1).write.format("iceberg").mode("overwrite").option("overwrite-mode", "bogus_mode").save(
+            path.as_uri()
+        )

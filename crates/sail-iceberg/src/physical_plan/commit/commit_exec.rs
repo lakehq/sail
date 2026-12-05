@@ -21,7 +21,9 @@ use datafusion_common::{DataFusionError, Result, internal_err};
 use futures::StreamExt;
 use futures::stream::once;
 use object_store::ObjectStoreExt;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::catalog::{
+    LakehouseExecutionContext, TableAccessCleanup, TableAccessCleanupGuard,
+};
 use sail_common_datafusion::command::CommandOutput;
 use url::Url;
 
@@ -303,6 +305,18 @@ impl IcebergCommitExec {
 
     pub fn lakehouse_table(&self) -> Option<&LakehouseExecutionContext> {
         self.lakehouse_table.as_ref()
+    }
+
+    pub fn access_cleanup(&self) -> Option<&TableAccessCleanup> {
+        self.table_replacement
+            .as_ref()
+            .and_then(|replacement| replacement.catalog.authority.execution())
+            .and_then(|execution| execution.access_cleanup.as_ref())
+            .or_else(|| {
+                self.lakehouse_table
+                    .as_ref()
+                    .and_then(|execution| execution.access_cleanup.as_ref())
+            })
     }
 
     pub fn snapshot_update_kind(&self) -> SnapshotUpdateKind {
@@ -769,6 +783,8 @@ impl ExecutionPlan for IcebergCommitExec {
             );
         }
 
+        let mut staged_cleanup = TableAccessCleanupGuard::new(self.access_cleanup().cloned());
+
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
         let table_url = self.table_url.clone();
@@ -1053,6 +1069,10 @@ impl ExecutionPlan for IcebergCommitExec {
                 .await?;
                 let mut table_meta = TableMetadata::from_json(&bytes)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let commit_table_uri =
+                    crate::utils::raw_table_directory_uri(&table_url, &table_meta.location);
+                let commit_store_ctx =
+                    StoreContext::from_raw_location(object_store.clone(), &commit_table_uri)?;
                 let retry_policy = CommitRetryPolicy::from_properties(&table_meta.properties);
                 let base_codec = BaseMetadataCodec::capture(Some(&table_meta))?;
                 Self::validate_requirements(Some(&table_meta), &commit_info.requirements)?;
@@ -1188,7 +1208,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 let existing_for_next = if catalog_commit_mode.uses_catalog_metadata() {
                     vec![]
                 } else {
-                    metadata_files_for_version(&store_ctx, next_version).await?
+                    metadata_files_for_version(&commit_store_ctx, next_version).await?
                 };
                 if !existing_for_next.is_empty() {
                     log::warn!(
@@ -1207,7 +1227,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 // prepare the first snapshot; otherwise build on top of the current snapshot.
                 let mut prepared_snapshot = if let Some(snapshot) = maybe_snapshot {
                     let tx = Transaction::new(
-                        table_url.to_string(),
+                        commit_table_uri,
                         snapshot,
                         table_meta.last_sequence_number,
                     );
@@ -1219,7 +1239,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     SnapshotProducer::new(
                         &tx,
                         commit_info.data_files.clone(),
-                        Some(store_ctx.clone()),
+                        Some(commit_store_ctx.clone()),
                         Some(manifest_meta),
                     )
                     .with_snapshot_properties(commit_info.snapshot_properties.clone())
@@ -1251,8 +1271,13 @@ impl ExecutionPlan for IcebergCommitExec {
                     .await
                     .map_err(DataFusionError::Execution)?
                 } else {
-                    prepare_bootstrap_snapshot(&table_url, &store_ctx, &commit_info, &table_meta)
-                        .await?
+                    prepare_bootstrap_snapshot(
+                        &table_url,
+                        &commit_store_ctx,
+                        &commit_info,
+                        &table_meta,
+                    )
+                    .await?
                 };
 
                 // Apply updates (only handle the ones we emit: AddSnapshot, SetSnapshotRef)
@@ -1395,7 +1420,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     }
                 };
                 prepared_snapshot.publication_started();
-                match prepared_metadata.write(&store_ctx).await? {
+                match prepared_metadata.write(&commit_store_ctx).await? {
                     MetadataWriteOutcome::Written => {}
                     MetadataWriteOutcome::Conflict => {
                         prepared_snapshot.publication_did_not_happen();
@@ -1406,7 +1431,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         continue;
                     }
                 }
-                prepared_metadata.write_hint(&store_ctx).await;
+                prepared_metadata.write_hint(&commit_store_ctx).await;
                 let metadata_location = prepared_metadata.location();
 
                 if let Some(catalog_table) = catalog_fallback_table {
@@ -1425,8 +1450,10 @@ impl ExecutionPlan for IcebergCommitExec {
                         Err(error) if is_catalog_conflict(&error) => {
                             prepared_snapshot.publication_did_not_happen();
                             prepared_snapshot.cleanup().await;
-                            if let Err(delete_err) =
-                                store_ctx.prefixed.delete(prepared_metadata.path()).await
+                            if let Err(delete_err) = commit_store_ctx
+                                .prefixed
+                                .delete(prepared_metadata.path())
+                                .await
                             {
                                 log::warn!(
                                     "Failed to clean up uncommitted Iceberg metadata {}: {delete_err}",
@@ -1464,6 +1491,12 @@ impl ExecutionPlan for IcebergCommitExec {
                     removed_delete_files_count,
                 );
             }
+        };
+
+        let future = async move {
+            let result = future.await;
+            staged_cleanup.run_now();
+            result
         };
 
         let stream = once(future);

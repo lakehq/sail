@@ -15,6 +15,31 @@ message TaskAttempt {
   uint64 attempt = 2;
 }
 
+// A storage location that the worker accesses in the same way as the session of the driver.
+message StorageRoute {
+  string location = 1;
+  // The table that the storage credentials are issued for.
+  string owner = 2;
+  // The version of the routes in which the route was added. The worker replaces
+  // the object stores of a route that the driver added again.
+  uint64 version = 3;
+  // The reason why reads use the environment's object store (unset when reads are vended).
+  optional string not_issued = 4;
+  // The reason why writes use the environment's object store (unset when writes follow
+  // vended credentials, or fall back to `not_issued` when `not_issued` is set).
+  optional string write_not_issued = 5;
+}
+
+// The storage locations that the worker accesses with the storage credentials
+// that it requests from the driver. There are no storage credentials here.
+message StorageRoutes {
+  // The worker ignores the routes if it has the routes of this or a later version.
+  uint64 version = 1;
+  // The value to send to the driver when requesting storage credentials.
+  bytes token = 2;
+  repeated StorageRoute routes = 3;
+}
+
 // Accepts all tasks together. Tasks share a stage and belong to one task region.
 // Completion is reported separately for each task attempt.
 message RunTaskBatchRequest {
@@ -32,6 +57,9 @@ message RunTaskBatchRequest {
   repeated WorkerLocation peers = 6;
   // The settings of the driver session that the job was submitted with.
   JobSession session = 7;
+  // The storage routes of the session, when updated since the last batch acknowledged by
+  // the worker.
+  optional StorageRoutes storage_routes = 8;
 }
 
 // The settings of a driver session that tasks of a job need on a worker.
