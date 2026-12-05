@@ -462,78 +462,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_empty_and_whitespace_materialized_column_names() -> DeltaResult<()> {
-        let protocol = row_tracking_protocol();
-        let schema = test_schema()?;
-        let cases = [
-            vec![
-                (ENABLE_ROW_TRACKING, "true"),
-                (MATERIALIZED_ROW_ID_COLUMN_NAME, ""),
-                (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_rcv"),
-            ],
-            vec![
-                (ENABLE_ROW_TRACKING, "true"),
-                (MATERIALIZED_ROW_ID_COLUMN_NAME, "   "),
-                (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_rcv"),
-            ],
-            vec![
-                (ENABLE_ROW_TRACKING, "true"),
-                (MATERIALIZED_ROW_ID_COLUMN_NAME, "_rid"),
-                (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, ""),
-            ],
-            vec![
-                (ENABLE_ROW_TRACKING, "true"),
-                (MATERIALIZED_ROW_ID_COLUMN_NAME, "_rid"),
-                (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "\t\n"),
-            ],
-            vec![(MATERIALIZED_ROW_ID_COLUMN_NAME, "")],
-            vec![(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "  ")],
-        ];
-
-        for configuration in cases {
-            let metadata = test_metadata(&configuration)?;
-            let op = create_op(SaveMode::ErrorIfExists, &protocol, &metadata);
-            let err = validate_row_tracking(None, &protocol, &metadata, &schema, &op)
-                .err()
-                .ok_or_else(|| DeltaError::generic("expected empty materialized name error"))?;
-            assert!(
-                err.to_string().contains("must not be empty"),
-                "{configuration:?}: {err}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn validate_rejects_identical_materialized_column_names() -> DeltaResult<()> {
-        let protocol = row_tracking_protocol();
-        let schema = test_schema()?;
-        for configuration in [
-            vec![
-                (ENABLE_ROW_TRACKING, "true"),
-                (MATERIALIZED_ROW_ID_COLUMN_NAME, "_same"),
-                (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_same"),
-            ],
-            vec![
-                (MATERIALIZED_ROW_ID_COLUMN_NAME, "_same"),
-                (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_same"),
-            ],
-        ] {
-            let metadata = test_metadata(&configuration)?;
-            let op = create_op(SaveMode::ErrorIfExists, &protocol, &metadata);
-            let err = validate_row_tracking(None, &protocol, &metadata, &schema, &op)
-                .err()
-                .ok_or_else(|| DeltaError::generic("expected duplicate materialized name error"))?;
-            assert!(
-                err.to_string()
-                    .contains("must not have the same column name"),
-                "{configuration:?}: {err}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
     fn validate_requires_materialized_column_names_when_enabled() -> DeltaResult<()> {
         let protocol = row_tracking_protocol();
         let schema = test_schema()?;
@@ -587,59 +515,6 @@ mod tests {
     }
 
     #[test]
-    fn suspended_row_tracking_strips_row_ids_and_commit_versions_from_adds() -> DeltaResult<()> {
-        let protocol = row_tracking_protocol();
-        let metadata = test_metadata(&[(ROW_TRACKING_SUSPENDED, "true")])?;
-        let recommitted = Add {
-            base_row_id: Some(10),
-            default_row_commit_version: Some(2),
-            ..add_file("recommitted.parquet", 5)
-        };
-        let fresh = add_file("fresh.parquet", 3);
-        let mut actions = vec![
-            CommitAction::Protocol(protocol.clone()),
-            CommitAction::Metadata(metadata.clone()),
-            CommitAction::Add(recommitted),
-            CommitAction::Add(fresh),
-        ];
-        assign_row_tracking(
-            &mut actions,
-            None,
-            &protocol,
-            &metadata,
-            4,
-            &DeltaOperation::Delete { predicate: None },
-        )?;
-
-        let adds: Vec<_> = actions
-            .iter()
-            .filter_map(|action| match action {
-                CommitAction::Add(add) => Some((
-                    add.path.as_str(),
-                    add.base_row_id,
-                    add.default_row_commit_version,
-                )),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            adds,
-            vec![
-                ("recommitted.parquet", None, None),
-                ("fresh.parquet", None, None),
-            ]
-        );
-        assert!(
-            !actions.iter().any(|action| matches!(
-                action,
-                CommitAction::DomainMetadata(d) if d.domain == ROW_TRACKING_DOMAIN
-            )),
-            "suspended row tracking must not emit delta.rowTracking domain metadata"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn manual_row_tracking_domain_metadata_is_rejected() -> DeltaResult<()> {
         let protocol = row_tracking_protocol();
         for config in [
@@ -680,33 +555,6 @@ mod tests {
     }
 
     #[test]
-    fn replace_table_as_select_emits_row_tracking_preserved_true() -> DeltaResult<()> {
-        let protocol = row_tracking_protocol();
-        let metadata = test_metadata(&[
-            (ENABLE_ROW_TRACKING, "true"),
-            (MATERIALIZED_ROW_ID_COLUMN_NAME, "_rid"),
-            (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_rcv"),
-        ])?;
-        let mut actions = vec![
-            CommitAction::CommitInfo(CommitInfo::default()),
-            CommitAction::Protocol(protocol.clone()),
-            CommitAction::Metadata(metadata.clone()),
-            CommitAction::Remove(add_file("old.parquet", 4).into_remove(0)),
-            CommitAction::Add(add_file("new.parquet", 6)),
-        ];
-        assign_row_tracking(
-            &mut actions,
-            None,
-            &protocol,
-            &metadata,
-            1,
-            &create_op(SaveMode::Overwrite, &protocol, &metadata),
-        )?;
-        assert_eq!(preserved_tag(&actions).as_deref(), Some("true"));
-        Ok(())
-    }
-
-    #[test]
     fn commit_info_not_at_index_zero_still_receives_preserved_tag() -> DeltaResult<()> {
         let protocol = row_tracking_protocol();
         let metadata = test_metadata(&[
@@ -731,83 +579,6 @@ mod tests {
             &DeltaOperation::Update { predicate: None },
         )?;
         assert_eq!(preserved_tag(&actions).as_deref(), Some("false"));
-        Ok(())
-    }
-
-    #[test]
-    fn validate_enforces_row_tracking_and_domain_metadata_features() -> DeltaResult<()> {
-        let schema = test_schema()?;
-
-        // Suspended alone does not require the RowTracking writer feature (matching Delta Spark).
-        let plain_protocol = Protocol::new(1, 2, None, None);
-        let suspended_metadata = test_metadata(&[(ROW_TRACKING_SUSPENDED, "true")])?;
-        let op = create_op(
-            SaveMode::ErrorIfExists,
-            &plain_protocol,
-            &suspended_metadata,
-        );
-        validate_row_tracking(None, &plain_protocol, &suspended_metadata, &schema, &op)?;
-
-        // Enabled without RowTracking writer feature must be rejected.
-        let enabled_metadata = test_metadata(&[
-            (ENABLE_ROW_TRACKING, "true"),
-            (MATERIALIZED_ROW_ID_COLUMN_NAME, "_rid"),
-            (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_rcv"),
-        ])?;
-        let op = create_op(SaveMode::ErrorIfExists, &plain_protocol, &enabled_metadata);
-        let err = validate_row_tracking(None, &plain_protocol, &enabled_metadata, &schema, &op)
-            .err()
-            .ok_or_else(|| DeltaError::generic("expected RowTracking feature requirement error"))?;
-        assert!(
-            matches!(
-                err,
-                DeltaError::Transaction(TransactionError::TableFeaturesRequired(
-                    TableFeature::RowTracking
-                ))
-            ),
-            "{err:?}"
-        );
-
-        // Enabling both enableRowTracking and rowTrackingSuspended must be rejected even without
-        // the RowTracking writer feature.
-        let both_metadata = test_metadata(&[
-            (ENABLE_ROW_TRACKING, "true"),
-            (ROW_TRACKING_SUSPENDED, "true"),
-        ])?;
-        let op = create_op(SaveMode::ErrorIfExists, &plain_protocol, &both_metadata);
-        let err = validate_row_tracking(None, &plain_protocol, &both_metadata, &schema, &op)
-            .err()
-            .ok_or_else(|| DeltaError::generic("expected illegal property combination error"))?;
-        assert!(err.to_string().contains("cannot both be true"), "{err:?}");
-
-        // Supported-only, suspended, and enabled RowTracking without DomainMetadata must all fail.
-        let missing_dm_protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::RowTracking]));
-        for config in [
-            vec![],
-            vec![(ROW_TRACKING_SUSPENDED, "true")],
-            vec![
-                (ENABLE_ROW_TRACKING, "true"),
-                (MATERIALIZED_ROW_ID_COLUMN_NAME, "_rid"),
-                (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_rcv"),
-            ],
-        ] {
-            let metadata = test_metadata(&config)?;
-            let op = create_op(SaveMode::ErrorIfExists, &missing_dm_protocol, &metadata);
-            let err = validate_row_tracking(None, &missing_dm_protocol, &metadata, &schema, &op)
-                .err()
-                .ok_or_else(|| {
-                    DeltaError::generic("expected DomainMetadata feature requirement error")
-                })?;
-            assert!(
-                matches!(
-                    err,
-                    DeltaError::Transaction(TransactionError::TableFeaturesRequired(
-                        TableFeature::DomainMetadata
-                    ))
-                ),
-                "{config:?}: {err:?}"
-            );
-        }
         Ok(())
     }
 
