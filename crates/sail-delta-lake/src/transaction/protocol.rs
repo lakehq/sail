@@ -210,14 +210,6 @@ impl ProtocolChecker {
             .collect::<Vec<_>>())
     }
 
-    pub(crate) fn unsupported_reader_features(
-        &self,
-        protocol: &Protocol,
-    ) -> Result<Vec<TableFeature>, TransactionError> {
-        self.validate_feature_lists(protocol)?;
-        self.unsupported_reader_features_for_valid_protocol(protocol)
-    }
-
     fn unsupported_writer_features_for_valid_protocol(
         &self,
         protocol: &Protocol,
@@ -231,12 +223,19 @@ impl ProtocolChecker {
             .collect::<Vec<_>>())
     }
 
-    pub(crate) fn unsupported_writer_features(
-        &self,
-        protocol: &Protocol,
-    ) -> Result<Vec<TableFeature>, TransactionError> {
-        self.validate_feature_lists(protocol)?;
-        self.unsupported_writer_features_for_valid_protocol(protocol)
+    pub(crate) fn has_unsupported_features(&self, protocol: &Protocol) -> bool {
+        if self.validate_feature_lists(protocol).is_err() {
+            return true;
+        }
+        let reader_unsupported = self
+            .unsupported_reader_features_for_valid_protocol(protocol)
+            .map(|features| !features.is_empty())
+            .unwrap_or(true);
+        let writer_unsupported = self
+            .unsupported_writer_features_for_valid_protocol(protocol)
+            .map(|features| !features.is_empty())
+            .unwrap_or(true);
+        reader_unsupported || writer_unsupported
     }
 
     pub fn can_read_from_protocol(&self, protocol: &Protocol) -> Result<(), TransactionError> {
@@ -275,10 +274,7 @@ impl ProtocolChecker {
     }
 
     pub fn supports_timestamp_ntz_schema(&self, protocol: &Protocol) -> bool {
-        protocol.min_reader_version() >= 3
-            && protocol.min_writer_version() >= 7
-            && protocol.has_reader_feature(&TableFeature::TimestampWithoutTimezone)
-            && protocol.has_writer_feature(&TableFeature::TimestampWithoutTimezone)
+        protocol.supports_reader_writer_feature(&TableFeature::TimestampWithoutTimezone)
     }
 
     pub fn supports_variant_schema(&self, protocol: &Protocol) -> bool {
