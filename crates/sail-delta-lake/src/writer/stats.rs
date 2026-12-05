@@ -32,7 +32,6 @@ pub(crate) struct StatsSelection<'a> {
     pub num_indexed_cols: i32,
     pub stats_columns: &'a Option<Vec<ColumnName>>,
     pub required_stats_columns: &'a [ColumnName],
-    pub required_stats_case_insensitive: bool,
     pub stats_excluded_columns: &'a HashSet<String>,
 }
 
@@ -181,13 +180,10 @@ fn stats_from_metadata(
     // whichever selection applies.
     let num_columns = schema_descriptor.num_columns();
     let is_required = |parts: &[String]| {
-        selection.required_stats_columns.iter().any(|required| {
-            column_path_starts_with(
-                parts,
-                required.path(),
-                selection.required_stats_case_insensitive,
-            )
-        })
+        selection
+            .required_stats_columns
+            .iter()
+            .any(|required| column_path_starts_with(parts, required.path(), true))
     };
     if let Some(stats_cols) = selection.stats_columns {
         if !stats_cols.is_empty() || !selection.required_stats_columns.is_empty() {
