@@ -167,6 +167,7 @@ impl DataSource for DeltaLakeSource {
             input,
             identity_columns_to_track,
             sql_insert,
+            replace_table,
             mode,
             partition_by,
             bucket_by,
@@ -225,6 +226,7 @@ impl DataSource for DeltaLakeSource {
                     },
                     path,
                     mode,
+                    replace_table,
                     partition_by,
                     bucket_by,
                     sort_order,
@@ -595,6 +597,20 @@ impl LakeSource for DeltaLakeSource {
             && replace_context.is_none()
         {
             ensure_not_catalog_managed_delta(snapshot, "REPLACE TABLE without the catalog")?;
+            if replace
+                && let Some(lakehouse) = catalog_managed_commit_context(lakehouse_table.as_ref())
+            {
+                let declared_partitions = partition_by
+                    .iter()
+                    .map(|field| field.column.clone())
+                    .collect::<Vec<_>>();
+                ensure_non_catalog_managed_replace_keeps_schema(
+                    lakehouse,
+                    snapshot,
+                    &declared_schema,
+                    &declared_partitions,
+                )?;
+            }
         }
 
         let (protocol, metadata) = create_table_protocol_and_metadata(CreateTableMetadataSpec {
@@ -887,6 +903,7 @@ pub struct DeltaWriteNodeOptions {
     pub output: CommandOutput,
     pub path: String,
     pub mode: SinkMode,
+    pub replace_table: bool,
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
     pub sort_order: Vec<Sort>,
@@ -1006,6 +1023,7 @@ async fn plan_delta_write_inner(
         output,
         path,
         mode,
+        replace_table,
         partition_by,
         bucket_by: _,
         sort_order,
@@ -1019,6 +1037,7 @@ async fn plan_delta_write_inner(
     }
 
     let mut replace_table_metadata = false;
+    let mut in_place_replace = false;
     let mut create_table: Option<Box<LakeSourceCreateTableInfo>> = None;
     let mut mode = match mode {
         SinkMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
@@ -1038,6 +1057,7 @@ async fn plan_delta_write_inner(
                 replace_metadata,
                 execution,
             } => {
+                in_place_replace = true;
                 replace_table_metadata = replace_metadata;
                 lakehouse_table = Some(execution);
                 PhysicalSinkMode::Overwrite
@@ -1074,13 +1094,14 @@ async fn plan_delta_write_inner(
     let table_url = DeltaLakeSource::parse_table_url(ctx, vec![path]).await?;
     let (options, table_properties) = split_delta_write_options_and_table_properties(options)?;
     let mut delta_options = DeltaWriteOptions::resolve(ctx, options)?;
+    let is_replace_table = replace_table_metadata || replace_table;
     match delta_options
         .partition_overwrite_mode
         .to_ascii_lowercase()
         .as_str()
     {
         "static" => {}
-        "dynamic" if matches!(mode, PhysicalSinkMode::Overwrite) && !replace_table_metadata => {
+        "dynamic" if matches!(mode, PhysicalSinkMode::Overwrite) && !is_replace_table => {
             mode = PhysicalSinkMode::OverwritePartitions
         }
         "dynamic" => {}
@@ -1157,7 +1178,6 @@ async fn plan_delta_write_inner(
                     LakehouseOperation::Create | LakehouseOperation::Register
                 )
         });
-    let catalog_managed_write = lakehouse_planning_context.is_some();
 
     let table_snapshot = match pinned {
         Some(pinned) => Some(
@@ -1198,6 +1218,10 @@ async fn plan_delta_write_inner(
         }
     };
     let table_exists = table_snapshot.is_some();
+    let snapshot_is_catalog_managed = table_snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.protocol().is_catalog_managed());
+    let catalog_managed_write = lakehouse_planning_context.is_some() && snapshot_is_catalog_managed;
     if let (Some(snapshot), Some(app_id), Some(version)) = (
         &table_snapshot,
         &delta_options.txn_app_id,
@@ -1289,6 +1313,20 @@ async fn plan_delta_write_inner(
     let existing_partition_columns = table_snapshot
         .as_ref()
         .map(|snapshot| snapshot.metadata().partition_columns().clone());
+
+    if in_place_replace
+        && (replace_table_metadata || delta_options.overwrite_schema)
+        && !snapshot_is_catalog_managed
+        && let Some(snapshot) = &table_snapshot
+        && let Some(lakehouse) = catalog_managed_commit_context(lakehouse_table.as_ref())
+    {
+        ensure_non_catalog_managed_replace_keeps_schema(
+            lakehouse,
+            snapshot,
+            &physical_input.schema(),
+            &partition_by,
+        )?;
+    }
 
     if existing_partition_columns
         .as_ref()
@@ -1384,7 +1422,9 @@ async fn plan_delta_write_inner(
     .with_table_snapshot(table_snapshot)
     .with_lakehouse_table(lakehouse_table)
     .with_replacement(replacement)
-    .with_replace_table(replace_table_metadata && table_exists)
+    .with_replace_table(
+        is_replace_table && table_exists && matches!(mode, PhysicalSinkMode::Overwrite),
+    )
     .with_create_actions(create_actions);
     let planner_ctx = PlannerContext::new(ctx, table_config);
     let planner = DeltaPhysicalPlanner::new(planner_ctx);
@@ -2622,10 +2662,27 @@ fn create_table_protocol_and_metadata(
         replace_snapshot,
         catalog_replace,
     } = spec;
-    let properties = if catalog_managed_table_id.is_some() {
-        delta_catalog_managed_create_table_properties(properties)
+    let is_catalog_managed_table = if replace_snapshot.is_some() {
+        catalog_replace
     } else {
-        properties
+        catalog_managed_table_id.is_some()
+    };
+    let (comment, properties) = if is_catalog_managed_table {
+        let mut extracted_comment = None;
+        let mut remaining = Vec::with_capacity(properties.len());
+        for (key, value) in properties {
+            if key.eq_ignore_ascii_case("comment") {
+                extracted_comment = Some(value);
+            } else {
+                remaining.push((key, value));
+            }
+        }
+        (
+            comment.or(extracted_comment),
+            delta_catalog_managed_create_table_properties(remaining),
+        )
+    } else {
+        (comment, properties)
     };
     let mut metadata_configuration = delta_create_table_metadata_configuration(properties)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -3069,6 +3126,86 @@ fn extract_identity_columns(
         .collect()
 }
 
+fn delta_struct_types_match(existing: &StructType, new: &StructType) -> bool {
+    existing.fields().len() == new.fields().len()
+        && existing.fields().zip(new.fields()).all(|(e, n)| {
+            e.name().eq_ignore_ascii_case(n.name())
+                && delta_data_types_match(e.data_type(), n.data_type())
+        })
+}
+
+fn delta_data_types_match(existing: &crate::spec::DataType, new: &crate::spec::DataType) -> bool {
+    use crate::spec::DataType;
+    match (existing, new) {
+        (DataType::Primitive(e), DataType::Primitive(n)) => e == n,
+        (DataType::Array(e), DataType::Array(n)) => {
+            delta_data_types_match(e.element_type(), n.element_type())
+        }
+        (DataType::Map(e), DataType::Map(n)) => {
+            delta_data_types_match(e.key_type(), n.key_type())
+                && delta_data_types_match(e.value_type(), n.value_type())
+        }
+        (DataType::Struct(e), DataType::Struct(n)) => delta_struct_types_match(e, n),
+        (DataType::Variant(_), DataType::Variant(_)) => true,
+        _ => false,
+    }
+}
+
+/// Rejects replacing or schema-overwriting a Unity Catalog Delta table whose commits
+/// bypass Unity Catalog (`!snapshot.protocol().is_catalog_managed()`) when the replacement
+/// changes columns or partitioning.
+fn ensure_non_catalog_managed_replace_keeps_schema(
+    lakehouse: &LakehouseExecutionContext,
+    snapshot: &DeltaSnapshot,
+    new_schema: &SchemaRef,
+    new_partition_columns: &[String],
+) -> Result<()> {
+    let existing_schema = snapshot
+        .metadata()
+        .parse_schema()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let normalized_new = normalize_delta_schema(new_schema);
+    let new_delta_schema = StructType::try_from(normalized_new.as_ref())
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let same_columns = delta_struct_types_match(&existing_schema, &new_delta_schema);
+    let existing_partitions = snapshot.metadata().partition_columns();
+    let same_partitioning = existing_partitions.len() == new_partition_columns.len()
+        && existing_partitions
+            .iter()
+            .zip(new_partition_columns)
+            .all(|(existing, new)| existing.eq_ignore_ascii_case(new));
+    if same_columns && same_partitioning {
+        return Ok(());
+    }
+    not_impl_err!(
+        "Unity Catalog cannot change the columns or the partitioning of table {} with \
+         REPLACE, since it does not manage the commits of the table. Drop the table and \
+         create it with the new columns instead.",
+        sail_catalog::utils::quote_names_if_needed(lakehouse.catalog_table())
+    )
+}
+
+/// Extracts and removes any case-insensitive `comment` table property from `configuration`.
+/// An exact lowercase `"comment"` entry (used by SQL `COMMENT '...'` clauses) takes
+/// precedence over other casing variants such as `"COMMENT"` or `"Comment"`.
+fn extract_table_comment(configuration: &mut HashMap<String, String>) -> Option<String> {
+    let mut description = configuration.remove("comment");
+    let mut other_keys: Vec<String> = configuration
+        .keys()
+        .filter(|key| key.eq_ignore_ascii_case("comment"))
+        .cloned()
+        .collect();
+    other_keys.sort();
+    for key in other_keys {
+        if let Some(value) = configuration.remove(&key)
+            && description.is_none()
+        {
+            description = Some(value);
+        }
+    }
+    description
+}
+
 /// The table definition that a write gives an existing table that it replaces, from the
 /// properties of the statement, with the property rules of REPLACE.
 fn delta_write_replacement(
@@ -3079,16 +3216,17 @@ fn delta_write_replacement(
     let mut configuration = canonicalize_and_validate_table_properties(table_properties)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     validate_delta_retention_properties(ctx.config(), &configuration)?;
-    let description = configuration.remove("comment");
-    let configuration =
+    let description = extract_table_comment(&mut configuration);
+    let is_catalog_managed = snapshot.protocol().is_catalog_managed();
+    let configuration = if is_catalog_managed {
         delta_catalog_managed_create_table_properties(configuration.into_iter().collect())
             .into_iter()
-            .collect();
-    let mut configuration = delta_replace_configuration(
-        snapshot,
-        snapshot.protocol().is_catalog_managed(),
-        configuration,
-    )?;
+            .collect()
+    } else {
+        configuration
+    };
+    let mut configuration =
+        delta_replace_configuration(snapshot, is_catalog_managed, configuration)?;
     crate::transaction::row_tracking::add_materialized_column_names(&mut configuration);
     Ok(DeltaTableReplacement {
         configuration,
@@ -4828,6 +4966,7 @@ mod tests {
                 output: CommandOutput::Empty,
                 path: table_url.to_string(),
                 mode: SinkMode::ReplaceTable(Box::new(replacement)),
+                replace_table: true,
                 partition_by: vec![],
                 bucket_by: None,
                 sort_order: vec![],
@@ -5165,6 +5304,7 @@ mod tests {
                 output: CommandOutput::Empty,
                 path: table_url.to_string(),
                 mode: SinkMode::ReplaceTable(Box::new(replacement)),
+                replace_table: true,
                 partition_by: vec![],
                 bucket_by: None,
                 sort_order: vec![],
@@ -5320,6 +5460,7 @@ mod tests {
                 output: CommandOutput::Empty,
                 path: table_url.to_string(),
                 mode: SinkMode::Append,
+                replace_table: false,
                 partition_by: vec![],
                 bucket_by: None,
                 sort_order: vec![],
@@ -5443,6 +5584,7 @@ mod tests {
                 output: CommandOutput::Empty,
                 path: table_url.to_string(),
                 mode: SinkMode::Append,
+                replace_table: false,
                 partition_by: vec![],
                 bucket_by: None,
                 sort_order: vec![],
@@ -5692,6 +5834,901 @@ mod tests {
                 ("delta.rowTracking", r#"{"rowIdHighWaterMark":11}"#),
             ]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_unity_clustered_table_replace_resets_clustering_while_overwrite_preserves_it()
+    -> Result<()> {
+        use datafusion::arrow::array::{Int64Array, StringArray};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::common::ToDFSchema;
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::logical_expr::EmptyRelation;
+        use datafusion::physical_plan::collect;
+        use datafusion::physical_plan::repartition::RepartitionExec;
+        use datafusion::prelude::SessionContext;
+        use sail_physical_plan::repartition::ExplicitRepartitionExec;
+
+        use crate::spec::DomainMetadata;
+        use crate::transaction::clustering::{CLUSTERING_DOMAIN, parse_clustering_columns};
+
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let table_url = Url::parse("memory:///non_unity_clustered/")
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let log_store =
+            create_logstore_with_object_store(store.clone(), table_url.clone(), StorageConfig)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let schema = StructType::try_new(vec![
+            StructField::new("c1", DeltaDataType::LONG, true),
+            StructField::new("c2", DeltaDataType::STRING, true),
+        ])
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let metadata = metadata_for_create_with_struct_type(
+            schema,
+            vec![],
+            0,
+            HashMap::from([(
+                "delta.feature.clustering".to_string(),
+                "supported".to_string(),
+            )]),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let protocol =
+            protocol_for_metadata(&metadata).map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+                CommitAction::DomainMetadata(DomainMetadata {
+                    domain: CLUSTERING_DOMAIN.to_string(),
+                    configuration: r#"{"clusteringColumns":[["c1"]]}"#.to_string(),
+                    removed: false,
+                }),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: table_url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let arrow_schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("c1", ArrowDataType::Int64, true),
+            Field::new("c2", ArrowDataType::Utf8, true),
+        ]));
+        let run_overwrite = |replace_table: bool, val: i64| {
+            let store = store.clone();
+            let table_url = table_url.clone();
+            let arrow_schema = arrow_schema.clone();
+            async move {
+                let batch = RecordBatch::try_new(
+                    arrow_schema.clone(),
+                    vec![
+                        Arc::new(Int64Array::from(vec![val])),
+                        Arc::new(StringArray::from(vec!["v"])),
+                    ],
+                )?;
+                let ctx = SessionContext::new();
+                ctx.runtime_env()
+                    .register_object_store(&table_url, store.clone());
+                let logical_input = LogicalPlan::EmptyRelation(EmptyRelation {
+                    produce_one_row: false,
+                    schema: Arc::new(arrow_schema.clone().to_dfschema()?),
+                });
+                let physical_input: Arc<dyn ExecutionPlan> =
+                    MemorySourceConfig::try_new_exec(&[vec![batch]], arrow_schema, None)?;
+                let node = DeltaWriteNode::new(
+                    Arc::new(logical_input.clone()),
+                    DeltaWriteNodeOptions {
+                        identity_columns_to_track: vec![],
+                        output: CommandOutput::Empty,
+                        path: table_url.to_string(),
+                        mode: SinkMode::Overwrite,
+                        replace_table,
+                        partition_by: vec![],
+                        bucket_by: None,
+                        sort_order: vec![],
+                        options: vec![],
+                        lakehouse_table: None,
+                        snapshot_pins: None,
+                    },
+                );
+                let plan =
+                    plan_delta_write(&ctx.state(), &logical_input, physical_input, &node).await?;
+                let plan = plan
+                    .transform_up(|node| {
+                        if let Some(repartition) = node.downcast_ref::<ExplicitRepartitionExec>() {
+                            let partitioning =
+                                repartition.properties().output_partitioning().clone();
+                            let input = Arc::clone(repartition.input());
+                            return Ok(Transformed::yes(Arc::new(RepartitionExec::try_new(
+                                input,
+                                partitioning,
+                            )?)));
+                        }
+                        Ok(Transformed::no(node))
+                    })?
+                    .data;
+                collect(plan, ctx.task_ctx()).await?;
+                Ok::<(), DataFusionError>(())
+            }
+        };
+
+        // Plain overwrite (`INSERT OVERWRITE` / V1 `saveAsTable(overwrite)`) preserves clustering.
+        run_overwrite(false, 1).await?;
+        let table = open_table_with_object_store_and_table_config(
+            table_url.clone(),
+            store.clone(),
+            StorageConfig,
+            DeltaSnapshotConfig::default(),
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let snap1 = table
+            .snapshot()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let domain1 = snap1
+            .domain_metadata()
+            .get(CLUSTERING_DOMAIN)
+            .ok_or_else(|| DataFusionError::Internal("missing clustering domain".to_string()))?;
+        assert_eq!(
+            parse_clustering_columns(&domain1.configuration)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            vec![vec!["c1".to_string()]]
+        );
+
+        // Table replacement (`CREATE OR REPLACE` / `REPLACE TABLE` / V2 `replace` / `createOrReplace`)
+        // resets `clusteringColumns` to `[]`.
+        run_overwrite(true, 2).await?;
+        let table2 = open_table_with_object_store_and_table_config(
+            table_url.clone(),
+            store.clone(),
+            StorageConfig,
+            DeltaSnapshotConfig::default(),
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let snap2 = table2
+            .snapshot()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let domain2 = snap2
+            .domain_metadata()
+            .get(CLUSTERING_DOMAIN)
+            .ok_or_else(|| DataFusionError::Internal("missing clustering domain".to_string()))?;
+        assert_eq!(
+            parse_clustering_columns(&domain2.configuration)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            Vec::<Vec<String>>::new()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_unity_non_catalog_managed_replace_enforces_schema_and_partition_preservation()
+    -> Result<()> {
+        use std::collections::BTreeMap;
+
+        use datafusion::common::ToDFSchema;
+        use datafusion::logical_expr::EmptyRelation;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::prelude::SessionContext;
+        use sail_common_datafusion::catalog::delta::DeltaCatalogState;
+        use sail_common_datafusion::catalog::{
+            CatalogPartitionField, CatalogProviderId, CatalogTableIdentity, LakehouseAuthority,
+            LakehouseFormat, MetadataPointerAuthority, ScanAuthority, TableLifecycle,
+        };
+
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let plain_url = Url::parse("memory:///legacy_uc_plain/")
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let cm_url = Url::parse("memory:///legacy_uc_cm/")
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        struct EmptyRatifiedCatalog;
+
+        #[async_trait]
+        impl sail_catalog::provider::CatalogProvider for EmptyRatifiedCatalog {
+            fn get_name(&self) -> &str {
+                "unity"
+            }
+
+            fn lakehouse_capabilities(&self) -> Vec<sail_catalog::lakehouse::LakehouseCapability> {
+                vec![sail_catalog::lakehouse::LakehouseCapability::DeltaRatifiedCommits]
+            }
+
+            async fn get_delta_ratified_commits(
+                &self,
+                _database: &sail_catalog::provider::Namespace,
+                _table: &str,
+                _request: sail_catalog::lakehouse::DeltaRatifiedCommitRequest,
+            ) -> sail_catalog::error::CatalogResult<
+                sail_catalog::lakehouse::DeltaRatifiedCommitResponse,
+            > {
+                Ok(sail_catalog::lakehouse::DeltaRatifiedCommitResponse {
+                    commits: vec![],
+                    latest_table_version: 0,
+                })
+            }
+
+            async fn create_database(
+                &self,
+                _database: &sail_catalog::provider::Namespace,
+                _options: sail_catalog::provider::CreateDatabaseOptions,
+            ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::DatabaseStatus>
+            {
+                Err(sail_catalog::error::CatalogError::NotSupported(
+                    "unused".to_string(),
+                ))
+            }
+
+            async fn get_database(
+                &self,
+                _database: &sail_catalog::provider::Namespace,
+            ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::DatabaseStatus>
+            {
+                Err(sail_catalog::error::CatalogError::NotSupported(
+                    "unused".to_string(),
+                ))
+            }
+
+            async fn list_databases(
+                &self,
+                _prefix: Option<&sail_catalog::provider::Namespace>,
+            ) -> sail_catalog::error::CatalogResult<
+                Vec<sail_common_datafusion::catalog::DatabaseStatus>,
+            > {
+                Err(sail_catalog::error::CatalogError::NotSupported(
+                    "unused".to_string(),
+                ))
+            }
+
+            async fn drop_database(
+                &self,
+                _database: &sail_catalog::provider::Namespace,
+                _options: sail_catalog::provider::DropDatabaseOptions,
+            ) -> sail_catalog::error::CatalogResult<()> {
+                Err(sail_catalog::error::CatalogError::NotSupported(
+                    "unused".to_string(),
+                ))
+            }
+
+            async fn create_table(
+                &self,
+                _database: &sail_catalog::provider::Namespace,
+                _table: &str,
+                _options: sail_catalog::provider::CreateTableOptions,
+            ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+            {
+                Err(sail_catalog::error::CatalogError::NotSupported(
+                    "unused".to_string(),
+                ))
+            }
+
+            async fn get_table(
+                &self,
+                _database: &sail_catalog::provider::Namespace,
+                _table: &str,
+            ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+            {
+                Err(sail_catalog::error::CatalogError::NotSupported(
+                    "unused".to_string(),
+                ))
+            }
+
+            async fn list_tables(
+                &self,
+                _database: &sail_catalog::provider::Namespace,
+            ) -> sail_catalog::error::CatalogResult<Vec<sail_common_datafusion::catalog::TableStatus>>
+            {
+                Err(sail_catalog::error::CatalogError::NotSupported(
+                    "unused".to_string(),
+                ))
+            }
+
+            async fn drop_table(
+                &self,
+                _database: &sail_catalog::provider::Namespace,
+                _table: &str,
+                _options: sail_catalog::provider::DropTableOptions,
+            ) -> sail_catalog::error::CatalogResult<()> {
+                Err(sail_catalog::error::CatalogError::NotSupported(
+                    "unused".to_string(),
+                ))
+            }
+
+            async fn alter_table(
+                &self,
+                _database: &sail_catalog::provider::Namespace,
+                _table: &str,
+                _options: sail_catalog::provider::AlterTableOptions,
+            ) -> sail_catalog::error::CatalogResult<()> {
+                Err(sail_catalog::error::CatalogError::NotSupported(
+                    "unused".to_string(),
+                ))
+            }
+
+            async fn create_view(
+                &self,
+                _database: &sail_catalog::provider::Namespace,
+                _view: &str,
+                _options: sail_catalog::provider::CreateViewOptions,
+            ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+            {
+                Err(sail_catalog::error::CatalogError::NotSupported(
+                    "unused".to_string(),
+                ))
+            }
+
+            async fn get_view(
+                &self,
+                _database: &sail_catalog::provider::Namespace,
+                _view: &str,
+            ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
+            {
+                Err(sail_catalog::error::CatalogError::NotSupported(
+                    "unused".to_string(),
+                ))
+            }
+
+            async fn list_views(
+                &self,
+                _database: &sail_catalog::provider::Namespace,
+            ) -> sail_catalog::error::CatalogResult<Vec<sail_common_datafusion::catalog::TableStatus>>
+            {
+                Err(sail_catalog::error::CatalogError::NotSupported(
+                    "unused".to_string(),
+                ))
+            }
+
+            async fn drop_view(
+                &self,
+                _database: &sail_catalog::provider::Namespace,
+                _view: &str,
+                _options: sail_catalog::provider::DropViewOptions,
+            ) -> sail_catalog::error::CatalogResult<()> {
+                Err(sail_catalog::error::CatalogError::NotSupported(
+                    "unused".to_string(),
+                ))
+            }
+        }
+
+        let manager = sail_catalog::testing::single_catalog_manager(Arc::new(EmptyRatifiedCatalog))
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let ctx =
+            SessionContext::new_with_config(SessionConfig::new().with_extension(Arc::new(manager)));
+        ctx.runtime_env()
+            .register_object_store(&plain_url, store.clone());
+
+        let base_schema =
+            StructType::try_new(vec![StructField::new("id", DeltaDataType::INTEGER, true)])
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        // 1. Standard non-catalog-managed Delta table on a legacy UC server (`Undetermined`).
+        let plain_metadata =
+            metadata_for_create_with_struct_type(base_schema.clone(), vec![], 0, HashMap::new())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let plain_protocol = Protocol::new(1, 2, None, None);
+        let plain_log =
+            create_logstore_with_object_store(store.clone(), plain_url.clone(), StorageConfig)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(plain_protocol.clone()),
+                CommitAction::Metadata(plain_metadata.clone()),
+            ])
+            .build(
+                None,
+                plain_log,
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: plain_url.to_string(),
+                    protocol: Box::new(plain_protocol),
+                    metadata: Box::new(plain_metadata),
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        // 2. True catalog-managed Delta table on a legacy UC server (`Undetermined`).
+        let cm_metadata = metadata_with_catalog_managed(
+            metadata_for_create_with_struct_type(base_schema, vec![], 0, HashMap::new())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            "cm-table-id",
+        );
+        let cm_protocol =
+            protocol_with_catalog_managed(&Protocol::new(3, 7, Some(vec![]), Some(vec![])));
+        let cm_log =
+            create_logstore_with_object_store(store.clone(), cm_url.clone(), StorageConfig)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(cm_protocol.clone()),
+                CommitAction::Metadata(cm_metadata.clone()),
+            ])
+            .build(
+                None,
+                cm_log,
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: cm_url.to_string(),
+                    protocol: Box::new(cm_protocol),
+                    metadata: Box::new(cm_metadata),
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let make_execution = |url: &Url, table_name: &str, table_id: &str| {
+            let mut execution = LakehouseExecutionContext::catalog_table_context(
+                CatalogProviderId("unity".to_string()),
+                vec![
+                    "unity".to_string(),
+                    "default".to_string(),
+                    table_name.to_string(),
+                ],
+                CatalogTableIdentity {
+                    table_id: Some(table_id.to_string()),
+                    table_uri: Some(url.to_string()),
+                },
+                LakehouseOperation::Write,
+                LakehouseFormat::Delta,
+                LakehouseAuthority::CatalogAuthoritative {
+                    lifecycle: TableLifecycle::Managed,
+                    pointer: MetadataPointerAuthority::StorageDiscovery,
+                    commit: CommitAuthority::DeltaRatifiedCommit,
+                },
+                ScanAuthority::ClientLakeSource,
+            );
+            execution.delta = Some(DeltaCatalogState {
+                catalog_managed: DeltaCatalogManaged::Undetermined,
+                ..Default::default()
+            });
+            execution
+        };
+        let identity_partition = |column: &str| CatalogPartitionField {
+            column: column.to_string(),
+            transform: None,
+        };
+
+        // 1a. Empty DDL REPLACE changing columns on legacy UC non-CM table must be rejected.
+        let Err(err) = DeltaLakeSource
+            .create_table_metadata(
+                ctx.runtime_env(),
+                ctx.state().config(),
+                LakeSourceCreateTableInfo {
+                    path: plain_url.to_string(),
+                    columns: vec![
+                        LakeSourceCreateTableColumn {
+                            name: "id".to_string(),
+                            data_type: ArrowDataType::Int32,
+                            nullable: true,
+                            comment: None,
+                            default: None,
+                            generated_always_as: None,
+                            identity: None,
+                            metadata: BTreeMap::new(),
+                        },
+                        LakeSourceCreateTableColumn {
+                            name: "brand_new".to_string(),
+                            data_type: ArrowDataType::Utf8,
+                            nullable: true,
+                            comment: None,
+                            default: None,
+                            generated_always_as: None,
+                            identity: None,
+                            metadata: BTreeMap::new(),
+                        },
+                    ],
+                    comment: None,
+                    partition_by: vec![],
+                    properties: vec![],
+                    replace: true,
+                    lakehouse_table: Some(make_execution(&plain_url, "leg_ddl", "plain-id")),
+                    staging_table_id: None,
+                    required_protocol: None,
+                },
+            )
+            .await
+        else {
+            return plan_err!("expected legacy non-CM DDL REPLACE column change to fail");
+        };
+        assert!(
+            err.to_string()
+                .contains("Unity Catalog cannot change the columns or the partitioning of table"),
+            "{err}"
+        );
+
+        // 1b. Empty DDL REPLACE changing partitioning on legacy UC non-CM table must be rejected.
+        let Err(err) = DeltaLakeSource
+            .create_table_metadata(
+                ctx.runtime_env(),
+                ctx.state().config(),
+                LakeSourceCreateTableInfo {
+                    path: plain_url.to_string(),
+                    columns: vec![LakeSourceCreateTableColumn {
+                        name: "id".to_string(),
+                        data_type: ArrowDataType::Int32,
+                        nullable: true,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                        metadata: BTreeMap::new(),
+                    }],
+                    comment: None,
+                    partition_by: vec![identity_partition("id")],
+                    properties: vec![],
+                    replace: true,
+                    lakehouse_table: Some(make_execution(&plain_url, "leg_ddl", "plain-id")),
+                    staging_table_id: None,
+                    required_protocol: None,
+                },
+            )
+            .await
+        else {
+            return plan_err!("expected legacy non-CM DDL REPLACE partition change to fail");
+        };
+        assert!(
+            err.to_string()
+                .contains("Unity Catalog cannot change the columns or the partitioning of table"),
+            "{err}"
+        );
+
+        // 1c. Empty DDL REPLACE with identical schema & partitioning succeeds.
+        DeltaLakeSource
+            .create_table_metadata(
+                ctx.runtime_env(),
+                ctx.state().config(),
+                LakeSourceCreateTableInfo {
+                    path: plain_url.to_string(),
+                    columns: vec![LakeSourceCreateTableColumn {
+                        name: "id".to_string(),
+                        data_type: ArrowDataType::Int32,
+                        nullable: true,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                        metadata: BTreeMap::new(),
+                    }],
+                    comment: None,
+                    partition_by: vec![],
+                    properties: vec![],
+                    replace: true,
+                    lakehouse_table: Some(make_execution(&plain_url, "leg_ddl", "plain-id")),
+                    staging_table_id: None,
+                    required_protocol: None,
+                },
+            )
+            .await?;
+
+        let plan_replace_write =
+            |url: &Url,
+             table_name: &str,
+             table_id: &str,
+             replace_metadata: bool,
+             overwrite_schema: bool,
+             fields: Vec<Field>,
+             partition_by: Vec<CatalogPartitionField>| {
+                let ctx = ctx.clone();
+                let execution = make_execution(url, table_name, table_id);
+                let url = url.clone();
+                async move {
+                    let arrow_schema: SchemaRef = Arc::new(Schema::new(fields));
+                    let logical_input = LogicalPlan::EmptyRelation(EmptyRelation {
+                        produce_one_row: false,
+                        schema: Arc::new(arrow_schema.clone().to_dfschema()?),
+                    });
+                    let physical_input: Arc<dyn ExecutionPlan> =
+                        Arc::new(EmptyExec::new(arrow_schema));
+                    let replacement = TableReplacement {
+                        migration_backup: None,
+                        catalog_table: execution.catalog_table.clone(),
+                        authority: ReplacementAuthority::DeltaInPlaceReplace {
+                            replace_metadata,
+                            execution,
+                        },
+                        require_existing: true,
+                        existing: true,
+                        columns: vec![],
+                        location: url.to_string(),
+                        format: "delta".to_string(),
+                        partition_by: partition_by.clone(),
+                        sort_by: vec![],
+                        properties: vec![],
+                        property_updates: vec![],
+                        is_external: false,
+                        initial_credentials: None,
+                    };
+                    let options = if overwrite_schema {
+                        vec![OptionLayer::OptionList {
+                            items: vec![("overwriteSchema".to_string(), "true".to_string())],
+                        }]
+                    } else {
+                        vec![]
+                    };
+                    let node = DeltaWriteNode::new(
+                        Arc::new(logical_input.clone()),
+                        DeltaWriteNodeOptions {
+                            identity_columns_to_track: vec![],
+                            output: CommandOutput::Empty,
+                            path: url.to_string(),
+                            mode: SinkMode::ReplaceTable(Box::new(replacement)),
+                            replace_table: replace_metadata,
+                            partition_by,
+                            bucket_by: None,
+                            sort_order: vec![],
+                            options,
+                            lakehouse_table: None,
+                            snapshot_pins: None,
+                        },
+                    );
+                    plan_delta_write(&ctx.state(), &logical_input, physical_input, &node).await
+                }
+            };
+
+        // 1d. REPLACE ... AS SELECT adding a column on legacy non-CM table must fail at planning.
+        let Err(err) = plan_replace_write(
+            &plain_url,
+            "leg_as",
+            "plain-id",
+            true,
+            false,
+            vec![
+                Field::new("id", ArrowDataType::Int32, true),
+                Field::new("added_col", ArrowDataType::Utf8, true),
+            ],
+            vec![],
+        )
+        .await
+        else {
+            return plan_err!("expected legacy non-CM REPLACE AS SELECT column change to fail");
+        };
+        assert!(
+            err.to_string()
+                .contains("Unity Catalog cannot change the columns or the partitioning of table"),
+            "{err}"
+        );
+
+        // 1e. saveAsTable(overwrite, overwriteSchema=true, partitionBy("part")) must fail at planning.
+        let Err(err) = plan_replace_write(
+            &plain_url,
+            "leg_sat",
+            "plain-id",
+            false,
+            true,
+            vec![
+                Field::new("id", ArrowDataType::Int32, true),
+                Field::new("part", ArrowDataType::Utf8, true),
+            ],
+            vec![identity_partition("part")],
+        )
+        .await
+        else {
+            return plan_err!("expected legacy non-CM overwriteSchema partition change to fail");
+        };
+        assert!(
+            err.to_string()
+                .contains("Unity Catalog cannot change the columns or the partitioning of table"),
+            "{err}"
+        );
+
+        // 1f. REPLACE ... AS SELECT with same schema & partitioning on legacy non-CM table succeeds.
+        plan_replace_write(
+            &plain_url,
+            "leg_same",
+            "plain-id",
+            true,
+            false,
+            vec![Field::new("id", ArrowDataType::Int32, true)],
+            vec![],
+        )
+        .await?;
+
+        // 2. True catalogManaged table on legacy server STILL allows schema & partition-changing REPLACE.
+        plan_replace_write(
+            &cm_url,
+            "leg_cm",
+            "cm-table-id",
+            true,
+            false,
+            vec![
+                Field::new("id", ArrowDataType::Int32, true),
+                Field::new("part", ArrowDataType::Utf8, true),
+            ],
+            vec![identity_partition("part")],
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn case_insensitive_comment_and_external_owner_property_handling() -> Result<()> {
+        use std::collections::BTreeMap;
+
+        let schema = StructType::try_new(vec![StructField::new(
+            "id",
+            crate::spec::DataType::LONG,
+            true,
+        )])
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let state = datafusion::prelude::SessionContext::new().state();
+        let properties = |items: &[(&str, &str)]| {
+            items
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<HashMap<_, _>>()
+        };
+
+        // Catalog-managed snapshot: uppercase/mixed-case COMMENT -> description; explicit
+        // lowercase `comment` takes precedence over `COMMENT`; system `owner` is stripped.
+        let cm_metadata = metadata_for_create_with_struct_type(
+            schema.clone(),
+            vec![],
+            0,
+            HashMap::from([(DELTA_UNITY_TABLE_ID_KEY.to_string(), "cm-id".to_string())]),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let cm_snapshot = crate::physical_plan::metadata_only_snapshot(
+            protocol_with_catalog_managed(&Protocol::new(3, 7, Some(vec![]), Some(vec![]))),
+            cm_metadata,
+        )?;
+
+        let upper = delta_write_replacement(
+            &state,
+            &cm_snapshot,
+            &properties(&[
+                ("COMMENT", "upper_ok"),
+                ("MixedCase", "kept"),
+                ("owner", "uc-system"),
+            ]),
+        )?;
+        assert_eq!(upper.description.as_deref(), Some("upper_ok"));
+        assert!(!upper.configuration.contains_key("COMMENT"));
+        assert!(!upper.configuration.contains_key("owner"));
+        assert_eq!(
+            upper.configuration.get("MixedCase").map(String::as_str),
+            Some("kept")
+        );
+
+        let mixed = delta_write_replacement(
+            &state,
+            &cm_snapshot,
+            &properties(&[("Comment", "v2_mixed_ok")]),
+        )?;
+        assert_eq!(mixed.description.as_deref(), Some("v2_mixed_ok"));
+        assert!(!mixed.configuration.contains_key("Comment"));
+
+        let explicit_wins = delta_write_replacement(
+            &state,
+            &cm_snapshot,
+            &properties(&[("COMMENT", "prop_comment"), ("comment", "clause_comment")]),
+        )?;
+        assert_eq!(explicit_wins.description.as_deref(), Some("clause_comment"));
+        assert!(!explicit_wins.configuration.contains_key("COMMENT"));
+        assert!(!explicit_wins.configuration.contains_key("comment"));
+
+        // External (non-catalog-managed) snapshot: preserves user `owner` and extracts `COMMENT`.
+        let ext_metadata = metadata_for_create_with_struct_type(schema, vec![], 0, HashMap::new())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let ext_snapshot = crate::physical_plan::metadata_only_snapshot(
+            Protocol::new(1, 2, None, None),
+            ext_metadata,
+        )?;
+        let ext_replacement = delta_write_replacement(
+            &state,
+            &ext_snapshot,
+            &properties(&[
+                ("owner", "team-a"),
+                ("COMMENT", "ext_upper"),
+                ("MyTag", "ok"),
+            ]),
+        )?;
+        assert_eq!(ext_replacement.description.as_deref(), Some("ext_upper"));
+        assert_eq!(
+            ext_replacement
+                .configuration
+                .get("owner")
+                .map(String::as_str),
+            Some("team-a")
+        );
+        assert_eq!(
+            ext_replacement
+                .configuration
+                .get("MyTag")
+                .map(String::as_str),
+            Some("ok")
+        );
+        assert!(!ext_replacement.configuration.contains_key("COMMENT"));
+
+        // Staged UC CREATE TABLE preserves case-insensitive TBLPROPERTIES('COMMENT'=...) in
+        // `description` when SQL `COMMENT` clause is omitted, and prefers explicit `comment`.
+        let arrow_schema: SchemaRef = Arc::new(Schema::new(vec![Field::new(
+            "id",
+            ArrowDataType::Int32,
+            true,
+        )]));
+        let cols = vec![LakeSourceCreateTableColumn {
+            name: "id".to_string(),
+            data_type: ArrowDataType::Int32,
+            nullable: true,
+            comment: None,
+            default: None,
+            generated_always_as: None,
+            identity: None,
+            metadata: BTreeMap::new(),
+        }];
+        let (_, created_upper) = create_table_protocol_and_metadata(CreateTableMetadataSpec {
+            config: state.config(),
+            declared_schema: &arrow_schema,
+            columns: &cols,
+            comment: None,
+            partition_by: &[],
+            properties: vec![
+                ("COMMENT".to_string(), "create_upper".to_string()),
+                ("CustomKey".to_string(), "v".to_string()),
+            ],
+            catalog_managed_table_id: Some("staged-id"),
+            unity_required_protocol: None,
+            replace_snapshot: None,
+            catalog_replace: false,
+        })?;
+        assert_eq!(created_upper.description(), Some("create_upper"));
+        assert!(!created_upper.configuration().contains_key("COMMENT"));
+        assert_eq!(
+            created_upper
+                .configuration()
+                .get("CustomKey")
+                .map(String::as_str),
+            Some("v")
+        );
+
+        let (_, created_explicit) = create_table_protocol_and_metadata(CreateTableMetadataSpec {
+            config: state.config(),
+            declared_schema: &arrow_schema,
+            columns: &cols,
+            comment: Some("explicit_clause".to_string()),
+            partition_by: &[],
+            properties: vec![("COMMENT".to_string(), "prop_ignored".to_string())],
+            catalog_managed_table_id: Some("staged-id"),
+            unity_required_protocol: None,
+            replace_snapshot: None,
+            catalog_replace: false,
+        })?;
+        assert_eq!(created_explicit.description(), Some("explicit_clause"));
+        assert!(!created_explicit.configuration().contains_key("COMMENT"));
+
+        // External empty-DDL replace (`replace_snapshot: Some(..)`, `catalog_replace: false`)
+        // preserves user `owner` property.
+        let (_, ext_ddl) = create_table_protocol_and_metadata(CreateTableMetadataSpec {
+            config: state.config(),
+            declared_schema: &arrow_schema,
+            columns: &cols,
+            comment: Some("ext_ddl_comment".to_string()),
+            partition_by: &[],
+            properties: vec![("owner".to_string(), "team-a".to_string())],
+            catalog_managed_table_id: Some("ext-id"),
+            unity_required_protocol: None,
+            replace_snapshot: Some(&ext_snapshot),
+            catalog_replace: false,
+        })?;
+        assert_eq!(ext_ddl.description(), Some("ext_ddl_comment"));
+        assert_eq!(
+            ext_ddl.configuration().get("owner").map(String::as_str),
+            Some("team-a")
+        );
+
         Ok(())
     }
 }

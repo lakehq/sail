@@ -354,11 +354,7 @@ impl UnityCatalogProvider {
             .collect();
 
         let mut property_updates = definition.properties;
-        if let Some(comment) = definition.comment
-            && !property_updates
-                .iter()
-                .any(|(key, _)| key.eq_ignore_ascii_case("comment"))
-        {
+        if let Some(comment) = definition.comment {
             property_updates.push(("comment".to_string(), comment));
         }
 

@@ -7,7 +7,7 @@ use sail_catalog::lakehouse::TableStorageCredentialsRequest;
 use sail_catalog::provider::Namespace;
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::{
-    S3Endpoint, StorageAccess, StorageCredential, TableStorageCredentials,
+    S3Endpoint, StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_key,
     canonical_storage_location,
 };
 
@@ -105,6 +105,84 @@ impl UnityCatalogProvider {
     }
 }
 
+/// Normalized representation of a storage location for segment-boundary prefix matching.
+///
+/// Parseable hierarchical URLs are compared by canonical scheme (folding aliases such as
+/// `s3a`/`s3n` -> `s3`, `gcs` -> `gs`, `abfss` -> `abfs`, `wasbs` -> `wasb`), verbatim
+/// authority case, and percent-decoded path segments (matching `Path::from_url_path` in
+/// Delta storage I/O so RFC 3986 percent-encoding hex case and raw UTF-8 match identically).
+/// Unparseable locations fall back to [`canonical_storage_location`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum NormalizedStorageLocation {
+    Parsed {
+        scheme: String,
+        authority: String,
+        segments: Vec<String>,
+    },
+    Raw(String),
+}
+
+impl NormalizedStorageLocation {
+    fn parse(location: &str) -> Self {
+        let trimmed = location.trim();
+        if let Ok(url) = reqwest::Url::parse(trimmed)
+            && !url.cannot_be_a_base()
+            && let Ok(decoded) = percent_encoding::percent_decode_str(url.path()).decode_utf8()
+        {
+            let path = decoded.strip_prefix('/').unwrap_or(&decoded);
+            let path = path.strip_suffix('/').unwrap_or(path);
+            let segments: Vec<String> = if path.is_empty() {
+                Vec::new()
+            } else {
+                path.split('/').map(ToOwned::to_owned).collect()
+            };
+            if !segments
+                .iter()
+                .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+            {
+                let (scheme, authority) = canonical_storage_key(&url);
+                return Self::Parsed {
+                    scheme,
+                    authority,
+                    segments,
+                };
+            }
+        }
+        Self::Raw(canonical_storage_location(trimmed))
+    }
+
+    /// Returns a specificity rank if `self` covers `target` on a path segment boundary.
+    fn covers(&self, target: &Self) -> Option<usize> {
+        match (self, target) {
+            (
+                Self::Parsed {
+                    scheme: prefix_scheme,
+                    authority: prefix_authority,
+                    segments: prefix_segments,
+                },
+                Self::Parsed {
+                    scheme: target_scheme,
+                    authority: target_authority,
+                    segments: target_segments,
+                },
+            ) if prefix_scheme == target_scheme
+                && prefix_authority == target_authority
+                && target_segments.starts_with(prefix_segments) =>
+            {
+                Some(prefix_segments.len())
+            }
+            (Self::Raw(prefix), Self::Raw(target))
+                if target
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) =>
+            {
+                Some(prefix.len())
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Selects the credential with the longest prefix that covers the storage location
 /// among the credentials issued for the access, preferring a credential issued for
 /// exactly the access. A credential for reading and writing can be used for reading,
@@ -118,7 +196,7 @@ pub(super) fn select_storage_credentials(
     access: StorageAccess,
 ) -> CatalogResult<Option<TableStorageCredentials>> {
     let raw_location = location.trim_end_matches('/');
-    let normalized_location = canonical_storage_location(raw_location);
+    let normalized_location = NormalizedStorageLocation::parse(raw_location);
     // The prefixes of the credentials that are not for the location.
     let mut other_prefixes = vec![];
     let selected = response
@@ -127,14 +205,11 @@ pub(super) fn select_storage_credentials(
         .into_iter()
         .filter_map(|item| {
             let raw_prefix = item.prefix.as_deref()?.trim_end_matches('/');
-            let normalized_prefix = canonical_storage_location(raw_prefix);
-            if !normalized_location
-                .strip_prefix(&normalized_prefix)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            {
+            let normalized_prefix = NormalizedStorageLocation::parse(raw_prefix);
+            let Some(length) = normalized_prefix.covers(&normalized_location) else {
                 other_prefixes.push(raw_prefix.to_string());
                 return None;
-            }
+            };
             let granted_write = item
                 .operation
                 .as_deref()
@@ -146,7 +221,6 @@ pub(super) fn select_storage_credentials(
                 (Some(x), StorageAccess::Read) if x.eq_ignore_ascii_case("READ_WRITE") => false,
                 (Some(_), _) => return None,
             };
-            let length = normalized_prefix.len();
             let mut config = item.config?;
             let mut take = |key: &str| config.remove(key).flatten().filter(|x| !x.is_empty());
             let endpoint = take(S3_ENDPOINT_STORAGE_CREDENTIAL_KEY).map(|url| S3Endpoint {
@@ -227,5 +301,128 @@ pub(super) fn select_storage_credentials(
             )))
         }
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn s3_response(entries: &[(&str, &str)]) -> delta_gen::DeltaCredentialsResponse {
+        delta_gen::DeltaCredentialsResponse {
+            storage_credentials: Some(
+                entries
+                    .iter()
+                    .map(|(prefix, key_id)| delta_gen::DeltaStorageCredential {
+                        prefix: Some((*prefix).to_string()),
+                        operation: Some("READ_WRITE".to_string()),
+                        config: Some(HashMap::from([
+                            ("s3.access-key-id".to_string(), Some((*key_id).to_string())),
+                            (
+                                "s3.secret-access-key".to_string(),
+                                Some("secret".to_string()),
+                            ),
+                        ])),
+                        expiration_time_ms: None,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn access_key(creds: Option<TableStorageCredentials>) -> Option<String> {
+        match creds?.credential {
+            StorageCredential::S3 { access_key_id, .. } => Some(access_key_id),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn matches_rfc3986_percent_encoding_hex_case_and_raw_utf8() {
+        for (location, prefix) in [
+            ("s3://bucket/uc/caf%c3%a9/t1", "s3://bucket/uc/caf%C3%A9/t1"),
+            ("s3://bucket/uc/caf%c3%a9/t1", "s3://bucket/uc/café/t1"),
+            ("s3://bucket/uc/café/t1", "s3://bucket/uc/caf%c3%a9/t1"),
+            ("s3://bucket/uc/caf%c3%a9/t1/sub", "s3://bucket/uc/café/t1"),
+            ("s3://bucket/uc/my%20table/t1", "s3://bucket/uc/my table/t1"),
+        ] {
+            let selected = select_storage_credentials(
+                s3_response(&[(prefix, "KEY_MATCH")]),
+                location,
+                StorageAccess::Read,
+            )
+            .unwrap();
+            assert_eq!(
+                access_key(selected).as_deref(),
+                Some("KEY_MATCH"),
+                "location={location}, prefix={prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_scheme_aliases_and_preserves_bucket_case() {
+        for (location, prefix) in [
+            ("s3a://bucket/uc/t1", "s3://bucket/uc/t1"),
+            ("s3n://bucket/uc/t1", "s3a://bucket/uc"),
+            ("gcs://bucket/uc/t1", "gs://bucket/uc"),
+            (
+                "abfss://c@acct.dfs.core.windows.net/uc/t1",
+                "abfs://c@acct.dfs.core.windows.net/uc",
+            ),
+            (
+                "wasbs://c@acct.blob.core.windows.net/uc/t1",
+                "wasb://c@acct.blob.core.windows.net/uc",
+            ),
+        ] {
+            let selected = select_storage_credentials(
+                s3_response(&[(prefix, "KEY_ALIAS")]),
+                location,
+                StorageAccess::Read,
+            )
+            .unwrap();
+            assert_eq!(
+                access_key(selected).as_deref(),
+                Some("KEY_ALIAS"),
+                "location={location}, prefix={prefix}"
+            );
+        }
+
+        // Mixed-case bucket names must NOT match each other.
+        let err = select_storage_credentials(
+            s3_response(&[("s3://MixedBucket/uc/t1", "KEY_MIXED")]),
+            "s3://mixedbucket/uc/t1",
+            StorageAccess::Read,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CatalogError::CredentialUnavailable(_)));
+    }
+
+    #[test]
+    fn enforces_segment_boundaries_and_selects_longest_prefix() {
+        // Sibling prefix `uc/t` must not match `uc/t2`.
+        let err = select_storage_credentials(
+            s3_response(&[("s3://bucket/uc/t", "KEY_T")]),
+            "s3://bucket/uc/t2",
+            StorageAccess::Read,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CatalogError::CredentialUnavailable(_)));
+
+        // Longest matching prefix wins, including bucket-root vs nested path.
+        let selected = select_storage_credentials(
+            s3_response(&[
+                ("s3://bucket/", "KEY_ROOT"),
+                ("s3://bucket/uc", "KEY_UC"),
+                ("s3://bucket/uc/café", "KEY_CAFE"),
+            ]),
+            "s3://bucket/uc/caf%c3%a9/t1",
+            StorageAccess::Read,
+        )
+        .unwrap();
+        assert_eq!(access_key(selected).as_deref(), Some("KEY_CAFE"));
     }
 }
