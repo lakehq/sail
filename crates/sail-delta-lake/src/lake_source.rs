@@ -610,6 +610,7 @@ impl LakeSource for DeltaLakeSource {
                     &declared_schema,
                     &declared_partitions,
                     true,
+                    false,
                 )?;
             }
         }
@@ -1321,10 +1322,10 @@ async fn plan_delta_write_inner(
         && let Some(snapshot) = &table_snapshot
         && let Some(lakehouse) = catalog_managed_commit_context(lakehouse_table.as_ref())
     {
-        let effective_partitions = if partition_by.is_empty()
+        let merge_subset_only = delta_options.merge_schema
             && !replace_table_metadata
-            && !delta_options.overwrite_schema
-        {
+            && !delta_options.overwrite_schema;
+        let effective_partitions = if partition_by.is_empty() && merge_subset_only {
             snapshot.metadata().partition_columns().as_slice()
         } else {
             partition_by.as_slice()
@@ -1335,6 +1336,7 @@ async fn plan_delta_write_inner(
             &physical_input.schema(),
             effective_partitions,
             delta_options.overwrite_schema,
+            merge_subset_only,
         )?;
     }
 
@@ -3174,6 +3176,34 @@ fn delta_data_types_match(
     }
 }
 
+fn delta_struct_is_merge_subset(existing: &StructType, new: &StructType) -> bool {
+    new.fields().all(|n| {
+        existing
+            .field(n.name())
+            .is_some_and(|e| delta_data_type_is_merge_subset(e.data_type(), n.data_type()))
+    })
+}
+
+fn delta_data_type_is_merge_subset(
+    existing: &crate::spec::DataType,
+    new: &crate::spec::DataType,
+) -> bool {
+    use crate::spec::DataType;
+    match (existing, new) {
+        (DataType::Primitive(e), DataType::Primitive(n)) => e == n,
+        (DataType::Array(e), DataType::Array(n)) => {
+            delta_data_type_is_merge_subset(e.element_type(), n.element_type())
+        }
+        (DataType::Map(e), DataType::Map(n)) => {
+            delta_data_type_is_merge_subset(e.key_type(), n.key_type())
+                && delta_data_type_is_merge_subset(e.value_type(), n.value_type())
+        }
+        (DataType::Struct(e), DataType::Struct(n)) => delta_struct_is_merge_subset(e, n),
+        (DataType::Variant(_), DataType::Variant(_)) => true,
+        _ => false,
+    }
+}
+
 /// Rejects replacing or schema-overwriting a Unity Catalog Delta table whose commits
 /// bypass Unity Catalog (`!snapshot.protocol().is_catalog_managed()`) when the replacement
 /// changes columns or partitioning.
@@ -3183,6 +3213,7 @@ fn ensure_non_catalog_managed_replace_keeps_schema(
     new_schema: &SchemaRef,
     new_partition_columns: &[String],
     check_nullability: bool,
+    merge_subset_only: bool,
 ) -> Result<()> {
     let existing_schema = snapshot
         .metadata()
@@ -3191,8 +3222,11 @@ fn ensure_non_catalog_managed_replace_keeps_schema(
     let normalized_new = normalize_delta_schema(new_schema);
     let new_delta_schema = StructType::try_from(normalized_new.as_ref())
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let same_columns =
-        delta_struct_types_match(&existing_schema, &new_delta_schema, check_nullability);
+    let same_columns = if merge_subset_only {
+        delta_struct_is_merge_subset(&existing_schema, &new_delta_schema)
+    } else {
+        delta_struct_types_match(&existing_schema, &new_delta_schema, check_nullability)
+    };
     let existing_partitions = snapshot.metadata().partition_columns();
     let same_partitioning = existing_partitions.len() == new_partition_columns.len()
         && existing_partitions
@@ -6714,6 +6748,76 @@ mod tests {
             assert!(!delta_struct_types_match(&base, &changed, true));
             assert!(delta_struct_types_match(&base, &changed, false));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn delta_struct_is_merge_subset_allows_reordered_and_subset_and_rejects_drift() -> Result<()> {
+        use crate::spec::DataType;
+
+        let make_struct = |fields: Vec<StructField>| -> Result<StructType> {
+            StructType::try_new(fields).map_err(|e| DataFusionError::External(Box::new(e)))
+        };
+
+        let nested_existing = make_struct(vec![
+            StructField::new("a", DataType::INTEGER, true),
+            StructField::new("b", DataType::STRING, true),
+        ])?;
+        let existing = make_struct(vec![
+            StructField::new("p", DataType::STRING, true),
+            StructField::new("id", DataType::INTEGER, true),
+            StructField::new("s", DataType::Struct(Box::new(nested_existing)), true),
+        ])?;
+
+        // Reordered top-level columns (e.g. partitioned `(p, id)` read back as `(id, p)`)
+        // and reordered/subset nested struct fields succeed.
+        let nested_reordered = make_struct(vec![
+            StructField::new("b", DataType::STRING, false),
+            StructField::new("a", DataType::INTEGER, true),
+        ])?;
+        let reordered = make_struct(vec![
+            StructField::new("id", DataType::INTEGER, false),
+            StructField::new("s", DataType::Struct(Box::new(nested_reordered)), true),
+            StructField::new("p", DataType::STRING, true),
+        ])?;
+        assert!(delta_struct_is_merge_subset(&existing, &reordered));
+
+        // Top-level and nested struct subsets succeed.
+        let nested_subset = make_struct(vec![StructField::new("a", DataType::INTEGER, true)])?;
+        let subset = make_struct(vec![
+            StructField::new("id", DataType::INTEGER, true),
+            StructField::new("s", DataType::Struct(Box::new(nested_subset)), true),
+        ])?;
+        assert!(delta_struct_is_merge_subset(&existing, &subset));
+
+        // Added top-level column is rejected.
+        let added_col = make_struct(vec![
+            StructField::new("id", DataType::INTEGER, true),
+            StructField::new("extra", DataType::STRING, true),
+        ])?;
+        assert!(!delta_struct_is_merge_subset(&existing, &added_col));
+
+        // Added nested struct field is rejected.
+        let nested_added = make_struct(vec![
+            StructField::new("a", DataType::INTEGER, true),
+            StructField::new("b", DataType::STRING, true),
+            StructField::new("c", DataType::DOUBLE, true),
+        ])?;
+        let added_nested = make_struct(vec![StructField::new(
+            "s",
+            DataType::Struct(Box::new(nested_added)),
+            true,
+        )])?;
+        assert!(!delta_struct_is_merge_subset(&existing, &added_nested));
+
+        // Type change is rejected.
+        let changed_type = make_struct(vec![StructField::new("id", DataType::LONG, true)])?;
+        assert!(!delta_struct_is_merge_subset(&existing, &changed_type));
+
+        // Case-mismatched column name is rejected (since `merge_schemas` is case-sensitive).
+        let wrong_case = make_struct(vec![StructField::new("ID", DataType::INTEGER, true)])?;
+        assert!(!delta_struct_is_merge_subset(&existing, &wrong_case));
+
         Ok(())
     }
 

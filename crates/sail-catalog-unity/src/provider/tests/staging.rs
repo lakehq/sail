@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field, Fields};
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{LakehouseCreateMaterialization, LakehouseCreatePlan};
 use sail_catalog::provider::{
@@ -10,13 +10,13 @@ use sail_catalog::provider::{
 use sail_common_datafusion::catalog::delta::{DELTA_UNITY_TABLE_ID_KEY, DeltaProtocolInfo};
 use sail_common_datafusion::catalog::{
     CatalogTableColumnIdentity, CommitAuthority, LakehouseOperation, ReplacementAuthority,
-    identity_partition_fields,
+    TableColumnStatus, TableKind, TableStatus, identity_partition_fields,
 };
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
-use crate::provider::staging::delta_create_table_request;
+use crate::provider::staging::{delta_create_table_request, ensure_replace_keeps_columns};
 
 #[tokio::test]
 async fn test_managed_delta_create_uses_delta_api() {
@@ -1561,5 +1561,155 @@ async fn test_non_delta_replace_rejected_with_not_supported() {
     assert!(
         received_targets(&server).await.is_empty(),
         "non-Delta REPLACE must not issue Unity Catalog HTTP requests"
+    );
+}
+
+#[test]
+fn test_ensure_replace_keeps_columns_merge_schema_subset_and_last_wins() {
+    let make_col_status = |name: &str, data_type: DataType, is_partition: bool| TableColumnStatus {
+        metadata: Default::default(),
+        name: name.to_string(),
+        data_type,
+        nullable: true,
+        comment: None,
+        default: None,
+        generated_always_as: None,
+        identity: None,
+        is_partition,
+        is_bucket: false,
+        is_cluster: false,
+    };
+    let make_col_opt = |name: &str, data_type: DataType, nullable: bool| CreateTableColumnOptions {
+        metadata: Default::default(),
+        name: name.to_string(),
+        data_type,
+        nullable,
+        comment: None,
+        default: None,
+        generated_always_as: None,
+        identity: None,
+    };
+
+    let nested_existing = DataType::Struct(Fields::from(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("b", DataType::Utf8, true),
+    ]));
+    let status = TableStatus {
+        catalog: Some("main".to_string()),
+        database: vec!["default".to_string()],
+        name: "events".to_string(),
+        kind: TableKind::Table {
+            columns: vec![
+                make_col_status("p", DataType::Utf8, true),
+                make_col_status("id", DataType::Int32, false),
+                make_col_status("s", nested_existing, false),
+            ],
+            comment: None,
+            constraints: vec![],
+            location: Some(DELTA_TABLE_URI.to_string()),
+            format: "delta".to_string(),
+            partition_by: identity_partition_fields(&["p".to_string()]),
+            sort_by: vec![],
+            bucket_by: None,
+            properties: vec![],
+            is_external: true,
+        },
+    };
+
+    let merge_opts = |cols: Vec<CreateTableColumnOptions>| {
+        let mut opts = replace_options(CreateTableMode::CreateOrReplace, true);
+        opts.is_external = true;
+        opts.columns = cols;
+        opts.properties = vec![("option.mergeSchema".to_string(), "true".to_string())];
+        opts
+    };
+
+    // Reordered columns (including partitioned `(p, id)` written back as `(id, p)`) and
+    // reordered nested struct fields succeed under `mergeSchema=true`.
+    let nested_reordered = DataType::Struct(Fields::from(vec![
+        Field::new("b", DataType::Utf8, false),
+        Field::new("a", DataType::Int32, true),
+    ]));
+    assert!(
+        ensure_replace_keeps_columns(
+            &status,
+            &merge_opts(vec![
+                make_col_opt("id", DataType::Int32, false),
+                make_col_opt("s", nested_reordered, true),
+                make_col_opt("p", DataType::Utf8, true),
+            ]),
+            false,
+        )
+        .is_ok()
+    );
+
+    // Subset of columns and nested struct fields succeeds under `mergeSchema=true`.
+    let nested_subset =
+        DataType::Struct(Fields::from(vec![Field::new("a", DataType::Int32, true)]));
+    assert!(
+        ensure_replace_keeps_columns(
+            &status,
+            &merge_opts(vec![
+                make_col_opt("id", DataType::Int32, true),
+                make_col_opt("s", nested_subset, true),
+            ]),
+            false,
+        )
+        .is_ok()
+    );
+
+    // Added column, added nested struct field, type change, and case-mismatched duplicate
+    // are all rejected under `mergeSchema=true`.
+    let nested_added = DataType::Struct(Fields::from(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("b", DataType::Utf8, true),
+        Field::new("c", DataType::Float64, true),
+    ]));
+    for (label, cols) in [
+        (
+            "added column",
+            vec![
+                make_col_opt("id", DataType::Int32, true),
+                make_col_opt("extra", DataType::Utf8, true),
+            ],
+        ),
+        (
+            "added nested struct field",
+            vec![make_col_opt("s", nested_added, true)],
+        ),
+        (
+            "type change",
+            vec![make_col_opt("id", DataType::Int64, true)],
+        ),
+        (
+            "case-mismatched duplicate",
+            vec![make_col_opt("ID", DataType::Int32, true)],
+        ),
+    ] {
+        let err = ensure_replace_keeps_columns(&status, &merge_opts(cols), false).unwrap_err();
+        assert!(
+            matches!(&err, CatalogError::NotSupported(msg) if msg.contains("cannot change the columns")),
+            "{label}: unexpected error {err:?}"
+        );
+    }
+
+    // Last-wins option semantics: `mergeSchema=true` overridden by `mergeschema=false`
+    // does not trigger the mergeSchema guard.
+    let mut overridden_false = merge_opts(vec![make_col_opt("extra", DataType::Utf8, true)]);
+    overridden_false
+        .properties
+        .push(("option.mergeschema".to_string(), "false".to_string()));
+    assert!(ensure_replace_keeps_columns(&status, &overridden_false, false).is_ok());
+
+    // Conversely, `mergeschema=false` overridden by `mergeSchema=true` rejects drift.
+    let mut overridden_true = merge_opts(vec![make_col_opt("extra", DataType::Utf8, true)]);
+    overridden_true.properties = vec![
+        ("option.mergeschema".to_string(), "false".to_string()),
+        ("option.mergeSchema".to_string(), "true".to_string()),
+    ];
+    let err = ensure_replace_keeps_columns(&status, &overridden_true, false).unwrap_err();
+    assert!(
+        matches!(&err, CatalogError::NotSupported(msg) if msg.contains("cannot change the columns")),
+        "expected NotSupported for last-wins true, got {err:?}"
     );
 }

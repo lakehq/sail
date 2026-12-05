@@ -105,31 +105,13 @@ impl UnityCatalogProvider {
     }
 }
 
-/// Returns `true` if `location` has a hierarchical `scheme://authority/...` path containing
-/// empty segments (`//`), invalid UTF-8 percent-encoding, or dot segments (`.`, `..`,
-/// `%2e`, `%2e%2e`, etc.) that WHATWG `Url::parse` would silently collapse.
-fn has_unsafe_url_path_segments(location: &str) -> bool {
-    let Some((scheme, rest)) = location.split_once("://") else {
-        return false;
-    };
-    let is_special_scheme = matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "file" | "http" | "https" | "ftp" | "ws" | "wss"
-    );
-    let Some(delim_idx) =
-        rest.find(|c| c == '/' || c == '?' || c == '#' || (is_special_scheme && c == '\\'))
-    else {
-        return false;
-    };
-    let Some(delim) = rest.as_bytes().get(delim_idx).copied() else {
-        return false;
-    };
-    if delim != b'/' && !(is_special_scheme && delim == b'\\') {
-        return false;
-    }
-    let Some(path_and_tail) = rest.get(delim_idx.saturating_add(1)..) else {
-        return false;
-    };
+fn is_valid_url_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn has_unsafe_path_tail(path_and_tail: &str, is_special_scheme: bool) -> bool {
     let raw_path = match path_and_tail.find(['?', '#']) {
         Some(idx) => path_and_tail.get(..idx).unwrap_or(path_and_tail),
         None => path_and_tail,
@@ -150,10 +132,79 @@ fn has_unsafe_url_path_segments(location: &str) -> bool {
             let Ok(decoded) = percent_encoding::percent_decode_str(segment).decode_utf8() else {
                 return true;
             };
+            if decoded.bytes().any(|b| b.is_ascii_control()) {
+                return true;
+            }
             decoded
                 .split(|c| c == '/' || (is_special_scheme && c == '\\'))
                 .any(|part| part.is_empty() || part == "." || part == "..")
         })
+}
+
+/// Returns `true` if `location` contains ASCII control characters or has a hierarchical URL path
+/// containing empty segments (`//`), invalid UTF-8 percent-encoding, decoded control characters,
+/// or dot segments (`.`, `..`, `%2e`, `%2e%2e`, etc.) that WHATWG `Url::parse` would silently
+/// strip or collapse.
+fn has_unsafe_url_path_segments(location: &str) -> bool {
+    if location.bytes().any(|b| b.is_ascii_control()) {
+        return true;
+    }
+    let (is_special_scheme, path_and_tail) =
+        if let Some((scheme, rest)) = location.split_once("://") {
+            let is_special_scheme = matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "file" | "http" | "https" | "ftp" | "ws" | "wss"
+            );
+            let Some(delim_idx) =
+                rest.find(|c| c == '/' || c == '?' || c == '#' || (is_special_scheme && c == '\\'))
+            else {
+                return false;
+            };
+            let Some(delim) = rest.as_bytes().get(delim_idx).copied() else {
+                return false;
+            };
+            if delim != b'/' && !(is_special_scheme && delim == b'\\') {
+                return false;
+            }
+            let Some(path_and_tail) = rest.get(delim_idx.saturating_add(1)..) else {
+                return false;
+            };
+            (is_special_scheme, path_and_tail)
+        } else if let Some((scheme, rest)) = location.split_once(':')
+            && is_valid_url_scheme(scheme)
+        {
+            let is_special_scheme = matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "file" | "http" | "https" | "ftp" | "ws" | "wss"
+            );
+            if rest.starts_with('/') || (is_special_scheme && rest.starts_with('\\')) {
+                let Some(path_and_tail) = rest.get(1..) else {
+                    return false;
+                };
+                (is_special_scheme, path_and_tail)
+            } else if scheme.eq_ignore_ascii_case("file") {
+                (true, rest)
+            } else if is_special_scheme {
+                let Some(delim_idx) = rest.find(['/', '\\', '?', '#']) else {
+                    return false;
+                };
+                let Some(delim) = rest.as_bytes().get(delim_idx).copied() else {
+                    return false;
+                };
+                if delim != b'/' && delim != b'\\' {
+                    return false;
+                }
+                let Some(path_and_tail) = rest.get(delim_idx.saturating_add(1)..) else {
+                    return false;
+                };
+                (true, path_and_tail)
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        };
+    has_unsafe_path_tail(path_and_tail, is_special_scheme)
 }
 
 /// Normalized representation of a storage location for segment-boundary prefix matching.
@@ -177,6 +228,9 @@ enum NormalizedStorageLocation {
 
 impl NormalizedStorageLocation {
     fn parse(location: &str) -> Option<Self> {
+        if location.bytes().any(|b| b.is_ascii_control()) {
+            return None;
+        }
         let trimmed = location.trim();
         if has_unsafe_url_path_segments(trimmed) {
             return None;
@@ -187,6 +241,9 @@ impl NormalizedStorageLocation {
             let Ok(decoded) = percent_encoding::percent_decode_str(url.path()).decode_utf8() else {
                 return None;
             };
+            if decoded.bytes().any(|b| b.is_ascii_control()) {
+                return None;
+            }
             let path = decoded.strip_prefix('/').unwrap_or(&decoded);
             let path = path.strip_suffix('/').unwrap_or(path);
             let segments: Vec<String> = if path.is_empty() {
@@ -507,6 +564,26 @@ mod tests {
             ("s3://bucket/uc/t1", "s3://bucket/uc//t1"),
             ("s3://bucket/uc/t1", "s3://bucket/uc//"),
             ("s3://bucket/uc/t1", "s3://bucket//"),
+            // WHATWG ASCII control-character stripping bypasses
+            ("s3://bucket/uc/other5/tbl", "s3://bucket/uc/safe5/.\t."),
+            ("s3://bucket/uc/other6/tbl", "s3://bucket/uc/safe6/.\n."),
+            ("s3://bucket/uc/other7/tbl", "s3://bucket/uc/safe7/%2e\r%2e"),
+            ("s3://bucket/uc/other8/tbl", "s3:\t//bucket/uc/safe8/.."),
+            (
+                "s3://bucket/uc/safe9/tbl",
+                "s3://bucket/uc/other/.\t./safe9",
+            ),
+            ("s3://bucket/uc/other3/tbl", "s3://bucket/uc/safe3/..\x01"),
+            ("s3://bucket/uc/safe5/tbl", "s3://bucket/uc/safe5/%2e%09%2e"),
+            // Single-slash and backslash hierarchical file URLs without `://`
+            ("file:///tmp/uc/safe1/tbl", "file:/tmp/uc/other/../safe1"),
+            ("file:///tmp/uc/safe1/tbl", "file:/tmp/uc/./safe1"),
+            (
+                "file:///tmp/uc/safe1/tbl",
+                "file:/tmp/uc/other/%2e%2e/safe1",
+            ),
+            ("file:///tmp/uc/safe1/tbl", r"file:\tmp\uc\other\..\safe1"),
+            ("file:///tmp/uc/safe1/tbl", "file:tmp/uc/other/../safe1"),
         ] {
             assert!(
                 NormalizedStorageLocation::parse(unsafe_prefix).is_none(),
@@ -523,6 +600,15 @@ mod tests {
                 "location={location}, prefix={unsafe_prefix}, err={err:?}"
             );
         }
+
+        // Valid single-slash `file:/...` prefix without unsafe segments still matches `file:///...`.
+        let selected = select_storage_credentials(
+            s3_response(&[("file:/tmp/uc/safe1", "KEY_FILE_SINGLE")]),
+            "file:///tmp/uc/safe1/tbl",
+            StorageAccess::Read,
+        )
+        .unwrap();
+        assert_eq!(access_key(selected).as_deref(), Some("KEY_FILE_SINGLE"));
 
         // Percent-encoded slashes still match Delta `Path::from_url_path` segments.
         let selected = select_storage_credentials(

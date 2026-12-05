@@ -760,6 +760,55 @@ fn arrow_nested_nullability_matches(existing: &DataType, new: &DataType) -> bool
     }
 }
 
+fn unity_column_type(data_type: &DataType) -> String {
+    data_type_to_unity_type(data_type, false)
+        .map(|x| x.type_text)
+        .unwrap_or_else(|_| data_type.to_string())
+}
+
+/// Returns `true` if `new` is a by-name subset of `existing` with matching types, matching
+/// Delta `mergeSchema=true` semantics (which preserves existing column order and omitted
+/// columns/struct fields without altering table metadata).
+fn arrow_data_type_is_merge_subset(existing: &DataType, new: &DataType) -> bool {
+    match (existing, new) {
+        (DataType::Dictionary(_, ev), DataType::Dictionary(_, nv)) => {
+            arrow_data_type_is_merge_subset(ev, nv)
+        }
+        (DataType::Dictionary(_, ev), n) => arrow_data_type_is_merge_subset(ev, n),
+        (e, DataType::Dictionary(_, nv)) => arrow_data_type_is_merge_subset(e, nv),
+        (
+            DataType::List(e)
+            | DataType::ListView(e)
+            | DataType::LargeList(e)
+            | DataType::LargeListView(e)
+            | DataType::FixedSizeList(e, _),
+            DataType::List(n)
+            | DataType::ListView(n)
+            | DataType::LargeList(n)
+            | DataType::LargeListView(n)
+            | DataType::FixedSizeList(n, _),
+        ) => arrow_data_type_is_merge_subset(e.data_type(), n.data_type()),
+        (DataType::Map(e, _), DataType::Map(n, _)) => match (e.data_type(), n.data_type()) {
+            (DataType::Struct(ef), DataType::Struct(nf)) => {
+                match (ef.first(), ef.get(1), nf.first(), nf.get(1)) {
+                    (Some(ek), Some(ev), Some(nk), Some(nv)) => {
+                        arrow_data_type_is_merge_subset(ek.data_type(), nk.data_type())
+                            && arrow_data_type_is_merge_subset(ev.data_type(), nv.data_type())
+                    }
+                    _ => unity_column_type(existing) == unity_column_type(new),
+                }
+            }
+            _ => unity_column_type(existing) == unity_column_type(new),
+        },
+        (DataType::Struct(ef), DataType::Struct(nf)) => nf.iter().all(|n| {
+            ef.iter()
+                .find(|e| e.name() == n.name())
+                .is_some_and(|e| arrow_data_type_is_merge_subset(e.data_type(), n.data_type()))
+        }),
+        _ => unity_column_type(existing) == unity_column_type(new),
+    }
+}
+
 /// Rejects the replacement of a Delta table whose commits the catalog does not ratify with
 /// other columns or another partitioning.
 ///
@@ -779,42 +828,56 @@ pub(super) fn ensure_replace_keeps_columns(
     else {
         return Ok(());
     };
-    let overwrites_schema = options.properties.iter().any(|(key, value)| {
-        ["option.overwriteschema", "option.overwrite_schema"]
-            .contains(&key.to_ascii_lowercase().as_str())
-            && value.eq_ignore_ascii_case("true")
-    });
-    let merges_schema = options.properties.iter().any(|(key, value)| {
-        ["option.mergeschema", "option.merge_schema"].contains(&key.to_ascii_lowercase().as_str())
-            && value.eq_ignore_ascii_case("true")
-    });
+    let overwrites_schema = options
+        .properties
+        .iter()
+        .rfind(|(key, _)| {
+            ["option.overwriteschema", "option.overwrite_schema"]
+                .contains(&key.to_ascii_lowercase().as_str())
+        })
+        .is_some_and(|(_, value)| value.eq_ignore_ascii_case("true"));
+    let merges_schema = options
+        .properties
+        .iter()
+        .rfind(|(key, _)| {
+            ["option.mergeschema", "option.merge_schema"]
+                .contains(&key.to_ascii_lowercase().as_str())
+        })
+        .is_some_and(|(_, value)| value.eq_ignore_ascii_case("true"));
     let changes_schema = replace_metadata || overwrites_schema || merges_schema;
     if options.columns.is_empty() || !changes_schema {
         return Ok(());
     }
     let check_nullability =
         overwrites_schema || (replace_metadata && !options.is_write_precondition);
-    // The types are compared as the catalog has them.
-    let column_type = |data_type: &DataType| {
-        data_type_to_unity_type(data_type, false)
-            .map(|x| x.type_text)
-            .unwrap_or_else(|_| data_type.to_string())
-    };
+    let merge_subset_only = merges_schema && !replace_metadata && !overwrites_schema;
     // When Unity Catalog returned no convertible columns (e.g. an unknown UC column type
     // such as `GEOGRAPHY`, or a table registered without columns), `columns` is empty and
     // schema authority comes from the Delta transaction log; partitioning is still checked.
     let same_columns = columns.is_empty()
-        || (columns.len() == options.columns.len()
-            && columns.iter().zip(&options.columns).all(|(existing, new)| {
-                existing.name.eq_ignore_ascii_case(&new.name)
-                    && column_type(&existing.data_type) == column_type(&new.data_type)
-                    && (!check_nullability
-                        || (existing.nullable == new.nullable
-                            && arrow_nested_nullability_matches(
-                                &existing.data_type,
-                                &new.data_type,
-                            )))
-            }));
+        || if merge_subset_only {
+            options.columns.iter().all(|new| {
+                columns
+                    .iter()
+                    .find(|existing| existing.name == new.name)
+                    .is_some_and(|existing| {
+                        arrow_data_type_is_merge_subset(&existing.data_type, &new.data_type)
+                    })
+            })
+        } else {
+            columns.len() == options.columns.len()
+                && columns.iter().zip(&options.columns).all(|(existing, new)| {
+                    existing.name.eq_ignore_ascii_case(&new.name)
+                        && unity_column_type(&existing.data_type)
+                            == unity_column_type(&new.data_type)
+                        && (!check_nullability
+                            || (existing.nullable == new.nullable
+                                && arrow_nested_nullability_matches(
+                                    &existing.data_type,
+                                    &new.data_type,
+                                )))
+                })
+        };
     let preserves_partitioning =
         options.partition_by.is_empty() && !replace_metadata && !overwrites_schema;
     let same_partitioning = preserves_partitioning
