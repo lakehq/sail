@@ -146,8 +146,13 @@ pub(crate) fn build_metadata_stats_schema(
     parsing_properties.data_skipping_stats_columns = None;
     parsing_properties.data_skipping_num_indexed_cols =
         Some(DataSkippingNumIndexedCols::AllColumns);
-    let stats_schema = stats_schema(&physical_kernel, &parsing_properties)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let stats_schema = stats_schema(
+        &physical_kernel,
+        &parsing_properties,
+        ColumnMappingMode::None,
+        &[],
+    )
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
     Ok(Arc::new(
         ArrowSchema::try_from(&stats_schema).map_err(|e| DataFusionError::External(Box::new(e)))?,
     ))
