@@ -78,6 +78,7 @@ message FailedNotIssuedRoute {
   string owner = 1;
   string location = 2;
   StorageAccess access = 3;
+  uint64 version = 4;
 }
 
 // A request of a worker for the temporary storage credentials that a catalog issued

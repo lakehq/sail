@@ -193,7 +193,7 @@ pub(crate) async fn prepare_bootstrap_snapshot_for_commit(
         .map_err(DataFusionError::Execution)?;
 
     let transaction = Transaction::new(
-        table_url.to_string(),
+        crate::utils::raw_table_directory_uri(table_url, &table_metadata.location),
         empty_snapshot,
         table_metadata.last_sequence_number,
     );

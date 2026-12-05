@@ -1287,6 +1287,7 @@ async fn invalidate_not_issued_routes_isolates_owner_direction_and_warm_reads() 
         Duration::from_secs(300),
     );
 
+    let v_owner_a_write = stores.routes_version();
     stores
         .install_not_issued(
             &session,
@@ -1302,12 +1303,26 @@ async fn invalidate_not_issued_routes_isolates_owner_direction_and_warm_reads() 
         StorageAccess::ReadWrite,
         Duration::from_secs(300),
     );
+    let v_owner_b = stores.routes_version();
 
-    // Invalidating `(owner_a, loc_a, ReadWrite)` leaves `(owner_a, Read)` and `owner_b` intact.
+    // Stale worker report (version < write_not_issued_version) MUST be ignored.
+    assert!(
+        !stores.invalidate_not_issued_routes(&[FailedNotIssuedRoute {
+            owner: "owner_a".to_string(),
+            location: loc_a.to_string(),
+            access: StorageAccess::ReadWrite,
+            version: v_owner_a_write - 1,
+        }])
+    );
+    assert!(stores.is_not_issued(&loc_a, "owner_a", StorageAccess::ReadWrite));
+
+    // Invalidating `(owner_a, loc_a, ReadWrite)` at current version leaves `(owner_a, Read)`
+    // and `owner_b` intact.
     assert!(stores.invalidate_not_issued_routes(&[FailedNotIssuedRoute {
         owner: "owner_a".to_string(),
         location: loc_a.to_string(),
         access: StorageAccess::ReadWrite,
+        version: v_owner_a_write,
     }]));
     assert!(stores.is_not_issued(&loc_a, "owner_a", StorageAccess::Read));
     assert!(!stores.is_not_issued(&loc_a, "owner_a", StorageAccess::ReadWrite));
@@ -1318,9 +1333,42 @@ async fn invalidate_not_issued_routes_isolates_owner_direction_and_warm_reads() 
         owner: "owner_b".to_string(),
         location: loc_b.to_string(),
         access: StorageAccess::Read,
+        version: v_owner_b,
     }]));
     assert!(!stores.is_not_issued(&loc_b, "owner_b", StorageAccess::ReadWrite));
     assert!(stores.is_not_issued(&loc_a, "owner_a", StorageAccess::Read));
+
+    // Wipe-and-replace fallthrough (`S4 -> install_not_issued(Read) -> S2`) clears ghost
+    // opposite-direction `ReadWrite` negative-cache entries so they cannot linger.
+    let loc_c = Url::parse("memory:///warehouse/t_c").unwrap();
+    let (fetch_c, _) = counting_fetch(None);
+    stores
+        .install_read_with_write_not_issued(
+            &session,
+            &loc_c,
+            "owner_c",
+            s3_credentials("K_C", None),
+            fetch_c,
+            "write 403 c",
+        )
+        .unwrap();
+    stores.set_not_issued(
+        &loc_c,
+        "owner_c",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+    assert!(stores.is_not_issued(&loc_c, "owner_c", StorageAccess::ReadWrite));
+    stores
+        .install_not_issued(
+            &session,
+            &loc_c,
+            "owner_c",
+            StorageAccess::Read,
+            "read 403 c",
+        )
+        .unwrap();
+    assert!(!stores.is_not_issued(&loc_c, "owner_c", StorageAccess::ReadWrite));
 }
 
 #[tokio::test]
@@ -1803,15 +1851,18 @@ async fn not_issued_multipart_upload_explains_errors_and_invalidates_cache() {
     assert!(err.to_string().contains(reason), "{err}");
     assert!(!stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
 
-    // Structured worker failure reporting matches the tripped route.
+    // Structured worker failure reporting matches and drains the tripped route.
+    let v1 = stores.routes_version();
     assert_eq!(
-        stores.failed_not_issued_routes(),
+        stores.take_failed_not_issued_routes(),
         vec![FailedNotIssuedRoute {
             owner: "tbl".to_string(),
             location: loc.to_string(),
             access: StorageAccess::ReadWrite,
+            version: v1,
         }]
     );
+    assert!(stores.take_failed_not_issued_routes().is_empty());
 
     // 2. `complete` returning 403 appends the refusal reason and invalidates `not_issued`.
     *fail_on.lock().unwrap() = MultipartFailure::CompleteForbidden;

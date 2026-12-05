@@ -660,7 +660,7 @@ impl fmt::Debug for PrefixRoutingObjectStore {
         f.debug_struct("PrefixRoutingObjectStore")
             .field("default", &self.default)
             .field("default_multipart", &self.default_multipart.is_some())
-            .field("routes", &self.table())
+            .field("routes", &*read_unpoisoned(&self.routes))
             .finish()
     }
 }
@@ -694,10 +694,6 @@ impl PrefixRoutingObjectStore {
 
     pub(super) fn mark_multipart_registered(&self) {
         self.multipart_registered.store(true, Ordering::Release);
-    }
-
-    fn table(&self) -> RouteTable {
-        read_unpoisoned(&self.routes).clone()
     }
 
     fn next_sequence(&self) -> u64 {
@@ -869,16 +865,7 @@ impl PrefixRoutingObjectStore {
         });
     }
 
-    /// Overlays `Write` `NotIssued` in place on an existing route for `(prefix, owner)`,
-    /// preserving the route's `read` store and `read_seq` so read routing and multi-owner
-    /// read priority are untouched (S1/S4 -> S4 or S2/S5 -> S5).
-    pub(super) fn overlay_write_not_issued(
-        &self,
-        prefix: &Path,
-        owner: &str,
-        reason: &str,
-        failed: Arc<AtomicBool>,
-    ) -> bool {
+    fn update_route(&self, prefix: &Path, owner: &str, update: impl FnOnce(&mut Route)) -> bool {
         let mut guard = write_unpoisoned(&self.routes);
         let Some(pos) = guard
             .read
@@ -889,11 +876,26 @@ impl PrefixRoutingObjectStore {
         };
         let mut updated: Vec<Route> = guard.read.to_vec();
         if let Some(route) = updated.get_mut(pos) {
-            route.write = self.make_not_issued_write_side(reason, failed, true);
-            route.write_seq = self.next_sequence();
+            update(route);
         }
         *guard = build_route_table(updated);
         true
+    }
+
+    /// Overlays `Write` `NotIssued` in place on an existing route for `(prefix, owner)`,
+    /// preserving the route's `read` store and `read_seq` so read routing and multi-owner
+    /// read priority are untouched (S1/S4 -> S4 or S2/S5 -> S5).
+    pub(super) fn overlay_write_not_issued(
+        &self,
+        prefix: &Path,
+        owner: &str,
+        reason: &str,
+        failed: Arc<AtomicBool>,
+    ) -> bool {
+        self.update_route(prefix, owner, |route| {
+            route.write = self.make_not_issued_write_side(reason, failed, true);
+            route.write_seq = self.next_sequence();
+        })
     }
 
     /// Overlays `Read` `NotIssued` in place on an existing route for `(prefix, owner)`,
@@ -905,21 +907,10 @@ impl PrefixRoutingObjectStore {
         reason: &str,
         failed: Arc<AtomicBool>,
     ) -> bool {
-        let mut guard = write_unpoisoned(&self.routes);
-        let Some(pos) = guard
-            .read
-            .iter()
-            .position(|x| &x.prefix == prefix && x.owner == owner)
-        else {
-            return false;
-        };
-        let mut updated: Vec<Route> = guard.read.to_vec();
-        if let Some(route) = updated.get_mut(pos) {
+        self.update_route(prefix, owner, |route| {
             route.read = self.make_not_issued_read_side(reason, failed, true);
             route.read_seq = self.next_sequence();
-        }
-        *guard = build_route_table(updated);
-        true
+        })
     }
 
     /// Restores a vended write store in place on an existing route for `(prefix, owner)`,
@@ -931,24 +922,13 @@ impl PrefixRoutingObjectStore {
         write: Arc<dyn ObjectStore>,
         write_multipart: Option<Arc<dyn MultipartStore>>,
     ) -> bool {
-        let mut guard = write_unpoisoned(&self.routes);
-        let Some(pos) = guard
-            .read
-            .iter()
-            .position(|x| &x.prefix == prefix && x.owner == owner)
-        else {
-            return false;
-        };
-        let mut updated: Vec<Route> = guard.read.to_vec();
-        if let Some(route) = updated.get_mut(pos) {
+        self.update_route(prefix, owner, |route| {
             route.write = WriteRouteSide::Vended {
                 store: write,
                 multipart: write_multipart,
             };
             route.write_seq = self.next_sequence();
-        }
-        *guard = build_route_table(updated);
-        true
+        })
     }
 
     /// Returns the existing `Write` `NotIssued` failure atomic for `(prefix, owner)` if present,
@@ -958,7 +938,8 @@ impl PrefixRoutingObjectStore {
         prefix: &Path,
         owner: &str,
     ) -> Option<Arc<AtomicBool>> {
-        self.table().write.iter().find_map(|route| {
+        let table = read_unpoisoned(&self.routes);
+        table.write.iter().find_map(|route| {
             if &route.prefix == prefix
                 && route.owner == owner
                 && let WriteRouteSide::NotIssued {
@@ -1008,7 +989,8 @@ impl PrefixRoutingObjectStore {
     /// Whether the path prefix has a vended read route registered for the owner.
     #[cfg(test)]
     pub(super) fn has_route(&self, prefix: &Path, owner: &str) -> bool {
-        self.table()
+        let table = read_unpoisoned(&self.routes);
+        table
             .read
             .iter()
             .any(|route| route.read.is_vended() && &route.prefix == prefix && route.owner == owner)
@@ -1016,7 +998,7 @@ impl PrefixRoutingObjectStore {
 
     /// Whether `prefix` currently resolves to an active vended read route owned by `owner`.
     pub(super) fn is_active_read_route(&self, prefix: &Path, owner: &str) -> bool {
-        let table = self.table();
+        let table = read_unpoisoned(&self.routes);
         select_route(&table.read, prefix).is_some_and(|route| {
             route.read.is_vended() && &route.prefix == prefix && route.owner == owner
         })
@@ -1024,7 +1006,7 @@ impl PrefixRoutingObjectStore {
 
     /// Whether `prefix` currently resolves to an active vended write route owned by `owner`.
     pub(super) fn is_active_write_route(&self, prefix: &Path, owner: &str) -> bool {
-        let table = self.table();
+        let table = read_unpoisoned(&self.routes);
         select_route(&table.write, prefix).is_some_and(|route| {
             route.write.is_vended() && &route.prefix == prefix && route.owner == owner
         })
@@ -1038,7 +1020,7 @@ impl PrefixRoutingObjectStore {
         owner: &str,
         access: StorageAccess,
     ) -> bool {
-        let table = self.table();
+        let table = read_unpoisoned(&self.routes);
         match access {
             StorageAccess::Read => table.read.iter().any(|route| {
                 &route.prefix == prefix
@@ -1067,6 +1049,51 @@ impl PrefixRoutingObjectStore {
         }
     }
 
+    /// Atomically drains the failure flag for an exact `(prefix, owner, access)` route on a
+    /// worker, returning `true` iff it had tripped since the last drain.
+    pub(super) fn take_not_issued_failed(
+        &self,
+        prefix: &Path,
+        owner: &str,
+        access: StorageAccess,
+    ) -> bool {
+        let table = read_unpoisoned(&self.routes);
+        let mut drained = false;
+        match access {
+            StorageAccess::Read => {
+                for route in table.read.iter() {
+                    if &route.prefix == prefix
+                        && route.owner == owner
+                        && let ReadRouteSide::NotIssued {
+                            failed,
+                            for_read_access: true,
+                            ..
+                        } = &route.read
+                        && failed.swap(false, Ordering::AcqRel)
+                    {
+                        drained = true;
+                    }
+                }
+            }
+            StorageAccess::ReadWrite => {
+                for route in table.write.iter() {
+                    if &route.prefix == prefix
+                        && route.owner == owner
+                        && let WriteRouteSide::NotIssued {
+                            failed,
+                            for_write_access: true,
+                            ..
+                        } = &route.write
+                        && failed.swap(false, Ordering::AcqRel)
+                    {
+                        drained = true;
+                    }
+                }
+            }
+        }
+        drained
+    }
+
     /// Marks the matching `NotIssued` side(s) for `(prefix, owner, access)` as failed so
     /// cluster-mode invalidation has exact parity with local-mode atomic failure flags.
     pub(super) fn mark_not_issued_failed(
@@ -1075,7 +1102,7 @@ impl PrefixRoutingObjectStore {
         owner: &str,
         access: StorageAccess,
     ) -> bool {
-        let table = self.table();
+        let table = read_unpoisoned(&self.routes);
         let mut marked = false;
         match access {
             StorageAccess::Read => {
@@ -1115,7 +1142,7 @@ impl PrefixRoutingObjectStore {
     }
 
     fn reader(&self, location: Option<&Path>) -> Arc<dyn ObjectStore> {
-        let table = self.table();
+        let table = read_unpoisoned(&self.routes);
         select_route(&table.read, location.unwrap_or(&Path::ROOT)).map_or_else(
             || Arc::clone(&self.default),
             |route| Arc::clone(route.read.store()),
@@ -1123,7 +1150,7 @@ impl PrefixRoutingObjectStore {
     }
 
     fn writer(&self, location: &Path) -> Arc<dyn ObjectStore> {
-        let table = self.table();
+        let table = read_unpoisoned(&self.routes);
         select_route(&table.write, location).map_or_else(
             || Arc::clone(&self.default),
             |route| Arc::clone(route.write.store()),
@@ -1141,7 +1168,7 @@ impl PrefixRoutingObjectStore {
         to: &Path,
         operation: &str,
     ) -> Result<Arc<dyn ObjectStore>> {
-        let table = self.table();
+        let table = read_unpoisoned(&self.routes);
         let from_route = select_route(&table.write, from);
         let to_route = select_route(&table.write, to);
         match (from_route, to_route) {
@@ -1169,7 +1196,7 @@ impl PrefixRoutingObjectStore {
     }
 
     fn multipart_writer(&self, location: &Path) -> Result<Arc<dyn MultipartStore>> {
-        let table = self.table();
+        let table = read_unpoisoned(&self.routes);
         match select_route(&table.write, location) {
             Some(route) => route
                 .write
@@ -1233,10 +1260,13 @@ impl ObjectStore for PrefixRoutingObjectStore {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
-        let routes = self.table().write;
-        if routes.is_empty() {
-            return self.default.delete_stream(locations);
-        }
+        let routes = {
+            let table = read_unpoisoned(&self.routes);
+            if table.write.is_empty() {
+                return self.default.delete_stream(locations);
+            }
+            Arc::clone(&table.write)
+        };
         // The locations are deleted in groups, each with the batched deletion
         // of the store for writing the locations.
         let default = Arc::clone(&self.default);

@@ -419,25 +419,26 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                             Ok(Some(read_initial)) => {
                                 let s3_defaults = read_initial.credential.s3_endpoint().cloned();
                                 let fetch = make_fetch(location.to_string(), s3_defaults);
+                                let write_reason =
+                                    format_not_issued_reason(&name, Some(&write_message));
+                                stores.report_refused(&owner, &name, &write_message);
                                 stores
-                                    .install_all(
+                                    .install_read_with_write_not_issued(
                                         ctx.runtime_env().object_store_registry.as_ref(),
+                                        &url,
                                         &owner,
-                                        vec![(url.clone(), read_initial, fetch)],
+                                        read_initial,
+                                        fetch,
+                                        &write_reason,
                                     )
                                     .map_err(|e| CatalogError::External(e.to_string()))?;
-                                return not_issued(
-                                    ctx,
-                                    &stores,
-                                    NotIssuedInstall {
-                                        url: &url,
-                                        owner: &owner,
-                                        name: &name,
-                                        message: Some(&write_message),
-                                        access: StorageAccess::ReadWrite,
-                                        duration: NOT_ISSUED_TTL,
-                                    },
+                                stores.set_not_issued(
+                                    &url,
+                                    &owner,
+                                    StorageAccess::ReadWrite,
+                                    NOT_ISSUED_TTL,
                                 );
+                                return Ok(());
                             }
                             Ok(None) => (None, NOT_ISSUED_TTL),
                             Err(
@@ -536,6 +537,19 @@ struct NotIssuedInstall<'a> {
 /// environment for the given time, after the catalog refused or failed to issue storage
 /// credentials for the table. When a message is provided, it is logged once and added to
 /// the errors of the storage that missing access can cause.
+fn format_not_issued_reason(name: &str, message: Option<&str>) -> String {
+    match message {
+        Some(message) => format!(
+            "the catalog did not issue storage credentials for table {name}, \
+             so the storage credentials of the environment were used: {message}"
+        ),
+        None => format!(
+            "the catalog did not issue storage credentials for table {name}, \
+             so the storage credentials of the environment were used"
+        ),
+    }
+}
+
 fn not_issued<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     stores: &VendedObjectStores,
@@ -544,18 +558,7 @@ fn not_issued<C: SessionExtensionAccessor + ?Sized>(
     if let Some(message) = install.message {
         stores.report_refused(install.owner, install.name, message);
     }
-    let reason = match install.message {
-        Some(message) => format!(
-            "the catalog did not issue storage credentials for table {}, \
-             so the storage credentials of the environment were used: {message}",
-            install.name
-        ),
-        None => format!(
-            "the catalog did not issue storage credentials for table {}, \
-             so the storage credentials of the environment were used",
-            install.name
-        ),
-    };
+    let reason = format_not_issued_reason(install.name, install.message);
     stores
         .install_not_issued(
             ctx.runtime_env().object_store_registry.as_ref(),
@@ -2513,13 +2516,20 @@ pub(crate) mod tests {
             assert!(ambient.head(&write_path).await.is_ok());
             assert!(vended.head(&write_path).await.is_err());
 
-            // Follow-up Read and Write reuse S4 with 0 extra catalog calls.
+            // Follow-up Read and Write reuse S4 with 0 extra catalog calls, and the cold
+            // atomic S4 install bumped routes_version once with `overlay_only = false` so
+            // generation-scoped cleanup fully evicts it back to S0.
+            assert_eq!(stores.routes_version(), 1);
             install_op(&ctx, LakehouseOperation::Read).await?;
             install_op(&ctx, LakehouseOperation::Write).await?;
             assert_eq!(
                 provider.requests.lock().unwrap().as_slice(),
                 &[StorageAccess::ReadWrite, StorageAccess::Read]
             );
+            let cold_gen = stores.owner_generation(&owner).unwrap();
+            assert!(stores.remove_if_generation(&owner, cold_gen));
+            assert!(!stores.contains_access(&url, &owner, StorageAccess::Read));
+            assert!(!stores.is_not_issued(&url, &owner, StorageAccess::ReadWrite));
         }
 
         // 4. Cold Write non-403 decline (`501`) followed by Read (`MERGE INTO t USING t`):

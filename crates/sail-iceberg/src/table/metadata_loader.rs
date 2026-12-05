@@ -88,11 +88,7 @@ pub(crate) fn metadata_file_version_from_path(path: &str) -> Option<i32> {
 }
 
 pub(crate) fn metadata_location_to_object_path(metadata_location: &str) -> Result<ObjectPath> {
-    match crate::utils::parse_absolute_url(metadata_location) {
-        Some(url) => crate::utils::url_to_object_path(&url),
-        None => ObjectPath::parse(metadata_location.trim_start_matches('/'))
-            .map_err(|e| DataFusionError::External(Box::new(e))),
-    }
+    crate::utils::raw_url_to_object_path(metadata_location)
 }
 
 pub(crate) fn metadata_location_to_object_path_string(metadata_location: &str) -> Result<String> {

@@ -170,8 +170,8 @@ impl WorkerStorageSession {
         &self.runtime_env
     }
 
-    pub(crate) fn failed_not_issued_routes(&self) -> Vec<FailedNotIssuedRoute> {
-        self.stores.failed_not_issued_routes()
+    pub(crate) fn take_failed_not_issued_routes(&self) -> Vec<FailedNotIssuedRoute> {
+        self.stores.take_failed_not_issued_routes()
     }
 }
 

@@ -651,13 +651,17 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             if !is_routable_disjoint_prefix_parsed(trimmed_extra, &extra_prefix) {
                 continue;
             }
-            if best_table_match.is_some() && prefix_covers(&table_prefix, &extra_prefix).is_some() {
+            if best_table_match.is_some()
+                && matches!(
+                    prefix_covers(&table_prefix, &extra_prefix),
+                    Some((_, _, true))
+                )
+            {
                 continue;
             }
-            if additional
-                .iter()
-                .any(|(prefix, _)| prefix_covers(prefix, &extra_prefix).is_some())
-            {
+            if additional.iter().any(|(prefix, _)| {
+                matches!(prefix_covers(prefix, &extra_prefix), Some((_, _, true)))
+            }) {
                 continue;
             }
             if let Some(credentials) = find_best_covering_credential(
@@ -716,10 +720,13 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
                 continue;
             };
             if !is_routable_disjoint_prefix_parsed(trimmed_extra, &extra_prefix)
-                || prefix_covers(&table_prefix, &extra_prefix).is_some()
-                || legacy_extra_prefixes
-                    .iter()
-                    .any(|prefix| prefix_covers(prefix, &extra_prefix).is_some())
+                || matches!(
+                    prefix_covers(&table_prefix, &extra_prefix),
+                    Some((_, _, true))
+                )
+                || legacy_extra_prefixes.iter().any(|prefix| {
+                    matches!(prefix_covers(prefix, &extra_prefix), Some((_, _, true)))
+                })
             {
                 continue;
             }

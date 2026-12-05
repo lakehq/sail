@@ -234,17 +234,6 @@ impl TaskRunnerActor {
             None
         };
         let mut action = ActorAction::Continue;
-        let failed_not_issued_routes = if matches!(status, TaskStatus::Failed)
-            && matches!(self.placement, TaskRunnerPlacement::Worker { .. })
-        {
-            self.storage_session
-                .as_ref()
-                .and_then(WorkerStorageState::session)
-                .map(WorkerStorageSession::failed_not_issued_routes)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         match &mut self.placement {
             TaskRunnerPlacement::Driver { driver } => {
                 let driver = driver.clone();
@@ -273,6 +262,15 @@ impl TaskRunnerActor {
                 match seq.checked_add(1) {
                     Some(next_seq) => {
                         *sequence = next_seq;
+                        let failed_not_issued_routes = if matches!(status, TaskStatus::Failed) {
+                            self.storage_session
+                                .as_ref()
+                                .and_then(WorkerStorageState::session)
+                                .map(WorkerStorageSession::take_failed_not_issued_routes)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         let driver = driver.core.clone();
                         let worker = worker.clone();
                         let retry_strategy = retry_strategy.clone();

@@ -5,6 +5,46 @@ use std::collections::HashMap;
 use datafusion_common::{DataFusionError, Result};
 use url::Url;
 
+pub(crate) fn resolve_raw_data_location_from_options_and_properties(
+    write_data_path: Option<&str>,
+    write_folder_storage_path: Option<&str>,
+    properties: &HashMap<String, String>,
+    table_url: &Url,
+    raw_table_location: Option<&str>,
+) -> Result<String> {
+    let validated = resolve_data_location_from_options_and_properties(
+        write_data_path,
+        write_folder_storage_path,
+        properties,
+        table_url,
+    )?;
+    let explicit = write_data_path
+        .or(write_folder_storage_path)
+        .or_else(|| {
+            properties
+                .get("write.data.path")
+                .or_else(|| properties.get("write.folder-storage.path"))
+                .map(String::as_str)
+        })
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if let Some(raw) = explicit {
+        if crate::utils::parse_absolute_url(raw).is_some() {
+            return Ok(if raw.ends_with('/') {
+                raw.to_string()
+            } else {
+                format!("{raw}/")
+            });
+        }
+        return Ok(validated.to_string());
+    }
+    if let Some(raw_table) = raw_table_location {
+        let base = crate::utils::raw_table_directory_uri(table_url, raw_table);
+        return Ok(format!("{base}data/"));
+    }
+    Ok(validated.to_string())
+}
+
 pub(crate) fn resolve_data_location_from_options_and_properties(
     write_data_path: Option<&str>,
     write_folder_storage_path: Option<&str>,

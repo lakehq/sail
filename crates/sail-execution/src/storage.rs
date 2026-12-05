@@ -61,6 +61,7 @@ impl From<FailedNotIssuedRoute> for driver::FailedNotIssuedRoute {
             owner: value.owner,
             location: value.location,
             access: driver::StorageAccess::from(value.access) as i32,
+            version: value.version,
         }
     }
 }
@@ -74,6 +75,7 @@ impl TryFrom<driver::FailedNotIssuedRoute> for FailedNotIssuedRoute {
             owner: value.owner,
             location: value.location,
             access: access.into(),
+            version: value.version,
         })
     }
 }
@@ -1093,6 +1095,7 @@ mod tests {
                 owner: "[\"c\", \"s\", \"t\"]".to_string(),
                 location: "s3://bucket/wh/t".to_string(),
                 access,
+                version: 7,
             };
             let proto = driver::FailedNotIssuedRoute::from(route.clone());
             let decoded = FailedNotIssuedRoute::try_from(proto)?;
@@ -1102,6 +1105,7 @@ mod tests {
             owner: "owner".to_string(),
             location: "s3://bucket/wh/t".to_string(),
             access: 99,
+            version: 1,
         };
         assert!(FailedNotIssuedRoute::try_from(invalid).is_err());
         Ok(())

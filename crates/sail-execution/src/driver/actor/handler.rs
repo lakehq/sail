@@ -1544,6 +1544,7 @@ mod tests {
         assert!(stores.is_not_issued(&location, "owner_s4", StorageAccess::ReadWrite));
 
         actor.vended_object_stores = Some(Arc::clone(&stores));
+        let s4_version = stores.routes_version();
         let _ = actor.handle_update_task(
             &mut ctx,
             super::TaskStatusUpdate {
@@ -1560,6 +1561,7 @@ mod tests {
                     owner: "owner_s4".to_string(),
                     location: location.to_string(),
                     access: StorageAccess::ReadWrite,
+                    version: s4_version,
                 }],
                 sequence: Some(1),
             },
@@ -1605,6 +1607,7 @@ mod tests {
         assert!(stores.is_not_issued(&loc_s5, "owner_s5", StorageAccess::Read));
         assert!(stores.is_not_issued(&loc_s5, "owner_s5", StorageAccess::ReadWrite));
 
+        let s5_version = stores.routes_version();
         let _ = actor.handle_update_task(
             &mut ctx,
             super::TaskStatusUpdate {
@@ -1621,6 +1624,7 @@ mod tests {
                     owner: "owner_s5".to_string(),
                     location: loc_s5.to_string(),
                     access: StorageAccess::ReadWrite,
+                    version: s5_version,
                 }],
                 sequence: Some(1),
             },

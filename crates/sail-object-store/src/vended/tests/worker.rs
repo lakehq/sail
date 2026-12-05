@@ -1206,7 +1206,7 @@ async fn worker_tracks_warm_read_to_read_write_upgrade_and_not_issued_fallback()
         .await
         .unwrap_err();
     assert!(matches!(err, object_store::Error::NotFound { .. }));
-    assert!(worker.failed_not_issued_routes().is_empty());
+    assert!(worker.take_failed_not_issued_routes().is_empty());
 
     // Simulate a Read NotIssued (S2) failure on another owner to test structured
     // worker -> driver invalidation round-trip alongside S4 warm Read preservation.
@@ -1240,17 +1240,39 @@ async fn worker_tracks_warm_read_to_read_write_upgrade_and_not_issued_fallback()
         err.to_string().contains("read declined 403"),
         "expected catalog refusal reason on worker NotIssued route, got: {err}"
     );
-    let failed = worker.failed_not_issued_routes();
+    let failed = worker.take_failed_not_issued_routes();
     assert_eq!(
         failed,
         vec![FailedNotIssuedRoute {
             owner: "t_s2".to_string(),
             location: loc_s2.to_string(),
             access: StorageAccess::Read,
+            version: routes_v4.version,
         }]
     );
+    // Drained on the worker so subsequent unrelated task failures never re-emit it.
+    assert!(worker.take_failed_not_issued_routes().is_empty());
     assert!(session.invalidate_not_issued_routes(&failed));
     assert!(!session.is_not_issued(&loc_s2, "t_s2", StorageAccess::Read));
     assert!(session.contains_access(&loc, "t_upgrade", StorageAccess::Read));
     assert!(session.is_not_issued(&loc, "t_upgrade", StorageAccess::ReadWrite));
+
+    // Re-installing `t_s2` at v5 must NOT be poisoned by a delayed duplicate report at v4.
+    session
+        .install_not_issued(
+            &session_registry,
+            &loc_s2,
+            "t_s2",
+            StorageAccess::Read,
+            "read declined 403 again",
+        )
+        .unwrap();
+    session.set_not_issued(
+        &loc_s2,
+        "t_s2",
+        StorageAccess::Read,
+        Duration::from_secs(300),
+    );
+    assert!(!session.invalidate_not_issued_routes(&failed));
+    assert!(session.is_not_issued(&loc_s2, "t_s2", StorageAccess::Read));
 }
