@@ -227,7 +227,8 @@ impl ReconciledCheckpointState {
 
         let add_count = i64::try_from(self.adds.len())
             .map_err(|_| DeltaTableError::generic("add action count overflow"))?;
-        let augment = AddAugmentationConfig::from_metadata(&metadata)?;
+        let augment =
+            AddAugmentationConfig::from_table_state(&protocol, &metadata, &self.domain_metadata)?;
 
         Ok((
             CheckpointBatchIter {
@@ -636,7 +637,8 @@ impl<'a> CheckpointManager<'a> {
         let metadata = state.metadata.ok_or_else(|| {
             DeltaTableError::generic("Cannot create checkpoint without metadata action")
         })?;
-        let sidecar_augment = AddAugmentationConfig::from_metadata(&metadata)?;
+        let sidecar_augment =
+            AddAugmentationConfig::from_table_state(&protocol, &metadata, &state.domain_metadata)?;
 
         // Step 1: Write add/remove actions into a sidecar file using batched writes.
         const SIDECAR_WRITE_BATCH_SIZE: usize = 16_384;
@@ -1566,7 +1568,11 @@ mod tests {
         configuration: impl IntoIterator<Item = (&'static str, &'static str)>,
     ) -> DeltaResult<RecordBatch> {
         let metadata = test_metadata(configuration)?;
-        let augment = AddAugmentationConfig::from_metadata(&metadata)?;
+        let augment = AddAugmentationConfig::from_table_state(
+            &Protocol::new(1, 2, None, None),
+            &metadata,
+            &HashMap::new(),
+        )?;
         encode_checkpoint_rows(rows, &augment)
     }
 

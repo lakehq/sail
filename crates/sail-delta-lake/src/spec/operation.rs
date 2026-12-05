@@ -349,6 +349,30 @@ impl DeltaOperation {
         })
     }
 
+    /// Whether this operation replaces an existing table (`REPLACE TABLE` / `CREATE OR REPLACE TABLE`).
+    pub fn is_table_replace(&self) -> bool {
+        matches!(
+            self,
+            Self::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            }
+        )
+    }
+
+    /// Whether this operation unconditionally overwrites the entire table without a predicate
+    /// (e.g., `INSERT OVERWRITE` or `df.write.mode("overwrite")`).
+    pub fn is_unconditional_overwrite(&self) -> bool {
+        matches!(
+            self,
+            Self::Write {
+                mode: SaveMode::Overwrite,
+                predicate: None,
+                ..
+            }
+        )
+    }
+
     pub fn changes_data(&self) -> bool {
         !matches!(self, Self::FileSystemCheck {})
     }
