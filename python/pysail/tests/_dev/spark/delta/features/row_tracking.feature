@@ -68,6 +68,53 @@ Feature: Delta Lake Row Tracking
         | 21 |
         | 22 |
 
+    Scenario: CREATE OR REPLACE TABLE AS SELECT on a row-tracking table preserves row tracking and advances high-water mark
+      Given variable location for temporary directory delta_row_tracking_rtas_continue
+      Given variable delta_log for delta log of location
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_row_tracking_rtas_continue_test
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_row_tracking_rtas_continue_test (id BIGINT)
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES ('delta.enableRowTracking' = 'true')
+        """
+      Given statement
+        """
+        INSERT INTO delta_row_tracking_rtas_continue_test VALUES (1), (2), (3)
+        """
+      Given statement template
+        """
+        CREATE OR REPLACE TABLE delta_row_tracking_rtas_continue_test
+        USING DELTA
+        LOCATION {{ location.sql }}
+        AS SELECT CAST(id AS BIGINT) AS id FROM VALUES (10), (11) AS v(id)
+        """
+      Then delta log latest effective protocol and metadata contains
+        | path                                              | value                                                         |
+        | protocol.minWriterVersion                         | 7                                                             |
+        | protocol.writerFeatures                           | ["rowTracking", "domainMetadata", "appendOnly", "invariants"] |
+        | metaData.configuration['delta.enableRowTracking'] | "true"                                                        |
+      Then delta log latest commit info contains
+        | path                                | value  |
+        | tags['delta.rowTracking.preserved'] | "true" |
+      Then delta log JSON file 00000000000000000002.crc in delta_log contains
+        | path                            | value                        |
+        | domainMetadata[0].domain        | "delta.rowTracking"          |
+        | domainMetadata[0].configuration | "{\"rowIdHighWaterMark\":4}" |
+        | domainMetadata[0].removed       | false                        |
+      When query
+        """
+        SELECT id FROM delta_row_tracking_rtas_continue_test ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 10 |
+        | 11 |
+
   Rule: ALTER TABLE rejects modifying or unsetting materialized row-tracking column properties
 
     Scenario Outline: ALTER TABLE SET TBLPROPERTIES rejects materialized row-tracking column name overrides
