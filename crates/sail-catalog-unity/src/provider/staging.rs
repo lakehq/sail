@@ -809,6 +809,18 @@ fn arrow_data_type_is_merge_subset(existing: &DataType, new: &DataType) -> bool 
     }
 }
 
+/// Returns `true` if the last option matching any of `keys` (case-insensitively) is enabled,
+/// matching `sail_data_source::options::parsers::parse_bool` (`"true"` case-insensitively or `"1"`).
+fn has_enabled_bool_option(properties: &[(String, String)], keys: &[&str]) -> bool {
+    properties
+        .iter()
+        .rfind(|(key, _)| {
+            keys.iter()
+                .any(|candidate| key.eq_ignore_ascii_case(candidate))
+        })
+        .is_some_and(|(_, value)| value.eq_ignore_ascii_case("true") || value == "1")
+}
+
 /// Rejects the replacement of a Delta table whose commits the catalog does not ratify with
 /// other columns or another partitioning.
 ///
@@ -828,22 +840,14 @@ pub(super) fn ensure_replace_keeps_columns(
     else {
         return Ok(());
     };
-    let overwrites_schema = options
-        .properties
-        .iter()
-        .rfind(|(key, _)| {
-            ["option.overwriteschema", "option.overwrite_schema"]
-                .contains(&key.to_ascii_lowercase().as_str())
-        })
-        .is_some_and(|(_, value)| value.eq_ignore_ascii_case("true"));
-    let merges_schema = options
-        .properties
-        .iter()
-        .rfind(|(key, _)| {
-            ["option.mergeschema", "option.merge_schema"]
-                .contains(&key.to_ascii_lowercase().as_str())
-        })
-        .is_some_and(|(_, value)| value.eq_ignore_ascii_case("true"));
+    let overwrites_schema = has_enabled_bool_option(
+        &options.properties,
+        &["option.overwriteschema", "option.overwrite_schema"],
+    );
+    let merges_schema = has_enabled_bool_option(
+        &options.properties,
+        &["option.mergeschema", "option.merge_schema"],
+    );
     let changes_schema = replace_metadata || overwrites_schema || merges_schema;
     if options.columns.is_empty() || !changes_schema {
         return Ok(());

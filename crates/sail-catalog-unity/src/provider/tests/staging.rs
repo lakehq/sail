@@ -1712,4 +1712,58 @@ fn test_ensure_replace_keeps_columns_merge_schema_subset_and_last_wins() {
         matches!(&err, CatalogError::NotSupported(msg) if msg.contains("cannot change the columns")),
         "expected NotSupported for last-wins true, got {err:?}"
     );
+
+    // Numeric boolean literals (`"1"` / `"0"`) match `parse_bool` with last-wins semantics.
+    for (label, properties, rejected) in [
+        ("mergeSchema=1", vec![("option.mergeSchema", "1")], true),
+        (
+            "overwriteSchema=1",
+            vec![("option.overwriteSchema", "1")],
+            true,
+        ),
+        (
+            "mergeSchema=true then merge_schema=1",
+            vec![("option.mergeSchema", "true"), ("option.merge_schema", "1")],
+            true,
+        ),
+        (
+            "overwriteSchema=true then overwrite_schema=1",
+            vec![
+                ("option.overwriteSchema", "true"),
+                ("option.overwrite_schema", "1"),
+            ],
+            true,
+        ),
+        (
+            "mergeSchema=1 then mergeschema=0",
+            vec![("option.mergeSchema", "1"), ("option.mergeschema", "0")],
+            false,
+        ),
+        (
+            "mergeSchema=1 then mergeschema=false",
+            vec![("option.mergeSchema", "1"), ("option.mergeschema", "false")],
+            false,
+        ),
+        (
+            "overwriteSchema=1 then overwriteschema=0",
+            vec![
+                ("option.overwriteSchema", "1"),
+                ("option.overwriteschema", "0"),
+            ],
+            false,
+        ),
+    ] {
+        let mut opts = merge_opts(vec![make_col_opt("extra", DataType::Utf8, true)]);
+        opts.properties = properties
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let res = ensure_replace_keeps_columns(&status, &opts, false);
+        assert_eq!(
+            matches!(&res, Err(CatalogError::NotSupported(msg)) if msg.contains("cannot change the columns")),
+            rejected,
+            "{label}: unexpected result {res:?}"
+        );
+        assert_eq!(res.is_ok(), !rejected, "{label}: unexpected result {res:?}");
+    }
 }

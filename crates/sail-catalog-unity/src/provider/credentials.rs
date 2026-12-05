@@ -141,6 +141,32 @@ fn has_unsafe_path_tail(path_and_tail: &str, is_special_scheme: bool) -> bool {
         })
 }
 
+fn is_special_url_scheme(scheme: &str) -> bool {
+    ["file", "http", "https", "ftp", "ws", "wss"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
+fn strip_two_special_slashes(s: &str) -> Option<&str> {
+    let mut chars = s.chars();
+    let is_slash = |c: char| matches!(c, '/' | '\\');
+    if chars.next().is_some_and(is_slash) && chars.next().is_some_and(is_slash) {
+        Some(chars.as_str())
+    } else {
+        None
+    }
+}
+
+fn authority_path_tail(rest: &str, is_special_scheme: bool) -> Option<&str> {
+    let delim_idx =
+        rest.find(|c| c == '/' || c == '?' || c == '#' || (is_special_scheme && c == '\\'))?;
+    let delim = rest.as_bytes().get(delim_idx).copied()?;
+    if delim != b'/' && !(is_special_scheme && delim == b'\\') {
+        return None;
+    }
+    rest.get(delim_idx.saturating_add(1)..)
+}
+
 /// Returns `true` if `location` contains ASCII control characters or has a hierarchical URL path
 /// containing empty segments (`//`), invalid UTF-8 percent-encoding, decoded control characters,
 /// or dot segments (`.`, `..`, `%2e`, `%2e%2e`, etc.) that WHATWG `Url::parse` would silently
@@ -149,62 +175,39 @@ fn has_unsafe_url_path_segments(location: &str) -> bool {
     if location.bytes().any(|b| b.is_ascii_control()) {
         return true;
     }
-    let (is_special_scheme, path_and_tail) =
-        if let Some((scheme, rest)) = location.split_once("://") {
-            let is_special_scheme = matches!(
-                scheme.to_ascii_lowercase().as_str(),
-                "file" | "http" | "https" | "ftp" | "ws" | "wss"
-            );
-            let Some(delim_idx) =
-                rest.find(|c| c == '/' || c == '?' || c == '#' || (is_special_scheme && c == '\\'))
-            else {
+    let Some((scheme, after_colon)) = location.split_once(':') else {
+        return false;
+    };
+    if !is_valid_url_scheme(scheme) {
+        return false;
+    }
+    let is_special = is_special_url_scheme(scheme);
+    let path_and_tail = if scheme.eq_ignore_ascii_case("file") {
+        if let Some(rest) = strip_two_special_slashes(after_colon) {
+            let Some(tail) = authority_path_tail(rest, true) else {
                 return false;
             };
-            let Some(delim) = rest.as_bytes().get(delim_idx).copied() else {
-                return false;
-            };
-            if delim != b'/' && !(is_special_scheme && delim == b'\\') {
-                return false;
-            }
-            let Some(path_and_tail) = rest.get(delim_idx.saturating_add(1)..) else {
-                return false;
-            };
-            (is_special_scheme, path_and_tail)
-        } else if let Some((scheme, rest)) = location.split_once(':')
-            && is_valid_url_scheme(scheme)
-        {
-            let is_special_scheme = matches!(
-                scheme.to_ascii_lowercase().as_str(),
-                "file" | "http" | "https" | "ftp" | "ws" | "wss"
-            );
-            if rest.starts_with('/') || (is_special_scheme && rest.starts_with('\\')) {
-                let Some(path_and_tail) = rest.get(1..) else {
-                    return false;
-                };
-                (is_special_scheme, path_and_tail)
-            } else if scheme.eq_ignore_ascii_case("file") {
-                (true, rest)
-            } else if is_special_scheme {
-                let Some(delim_idx) = rest.find(['/', '\\', '?', '#']) else {
-                    return false;
-                };
-                let Some(delim) = rest.as_bytes().get(delim_idx).copied() else {
-                    return false;
-                };
-                if delim != b'/' && delim != b'\\' {
-                    return false;
-                }
-                let Some(path_and_tail) = rest.get(delim_idx.saturating_add(1)..) else {
-                    return false;
-                };
-                (true, path_and_tail)
-            } else {
-                return false;
-            }
+            tail
         } else {
+            after_colon.strip_prefix(['/', '\\']).unwrap_or(after_colon)
+        }
+    } else if is_special {
+        let rest = after_colon.trim_start_matches(['/', '\\']);
+        let Some(tail) = authority_path_tail(rest, true) else {
             return false;
         };
-    has_unsafe_path_tail(path_and_tail, is_special_scheme)
+        tail
+    } else if let Some(rest) = after_colon.strip_prefix("//") {
+        let Some(tail) = authority_path_tail(rest, false) else {
+            return false;
+        };
+        tail
+    } else if let Some(tail) = after_colon.strip_prefix('/') {
+        tail
+    } else {
+        return false;
+    };
+    has_unsafe_path_tail(path_and_tail, is_special)
 }
 
 /// Normalized representation of a storage location for segment-boundary prefix matching.
@@ -584,6 +587,33 @@ mod tests {
             ),
             ("file:///tmp/uc/safe1/tbl", r"file:\tmp\uc\other\..\safe1"),
             ("file:///tmp/uc/safe1/tbl", "file:tmp/uc/other/../safe1"),
+            // Single-slash/backslash/scheme-relative URLs with `://` in query or fragment
+            ("file:///tmp/uc/other_tbl", "file:/tmp/uc/safe1/..#://"),
+            ("file:///tmp/uc/other_tbl", r"file:\tmp\uc\safe1\..#://"),
+            (
+                "file:///tmp/uc/safe1/tbl",
+                "file:/tmp/uc/other/../safe1?x=a://b",
+            ),
+            ("file:///tmp/uc/safe1/tbl", "file:/tmp/uc/./safe1#://"),
+            (
+                "file:///tmp/uc/safe1/tbl",
+                "file:/tmp/uc/other/%2e%2e/safe1?x=://",
+            ),
+            (
+                "file:///tmp/uc/safe1/tbl",
+                "file:/tmp/uc/bad%00/../safe1#://",
+            ),
+            ("http://host/safe1/tbl", "http:host/other/../safe1#://"),
+            ("http://host/safe1/tbl", "http:/host/other/../safe1#://"),
+            (
+                "file:///tmp/uc/safe1/tbl",
+                r"file:\\\tmp\uc\other\..\safe1#://",
+            ),
+            ("file://host/safe1/tbl", r"file:/\host/other/../safe1#://"),
+            (
+                "s3:/bucket/uc/safe1/tbl",
+                "s3:/bucket/uc/other/../safe1#://",
+            ),
         ] {
             assert!(
                 NormalizedStorageLocation::parse(unsafe_prefix).is_none(),
