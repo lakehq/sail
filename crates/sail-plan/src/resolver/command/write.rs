@@ -899,14 +899,13 @@ impl PlanResolver<'_> {
                                 replacement.authority,
                                 ReplacementAuthority::IcebergRestStagedCreate { .. }
                             );
-                            let mut installed_staging = false;
-                            if let Some(execution) = replacement.authority.execution() {
+                            if let Some(execution) = replacement.authority.execution_mut() {
                                 let initial =
                                     sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
                                         replacement_credentials,
                                         false,
                                     );
-                                installed_staging = is_staged_create
+                                let installed_staging = is_staged_create
                                     && matches!(
                                         initial,
                                         sail_catalog::storage_credentials::InitialStorageCredentials::Provided(_)
@@ -920,22 +919,18 @@ impl PlanResolver<'_> {
                                     initial,
                                 )
                                 .await?;
-                            }
-                            if installed_staging
-                                && let Some(execution) = replacement.authority.execution_mut()
-                            {
-                                execution.access_cleanup =
-                                    sail_catalog::storage_credentials::table_storage_credentials_cleanup(
-                                        self.ctx,
-                                        &catalog_table,
-                                    );
+                                if installed_staging {
+                                    execution.access_cleanup =
+                                        sail_catalog::storage_credentials::table_storage_credentials_cleanup(
+                                            self.ctx,
+                                            &catalog_table,
+                                        );
+                                }
+                                sink_info.lakehouse_table = Some(execution.clone());
                             }
                             sink_info.options.push(OptionLayer::OptionList {
                                 items: vec![("path".to_string(), replacement.location.clone())],
                             });
-                            if let Some(execution) = replacement.authority.execution() {
-                                sink_info.lakehouse_table = Some(execution.clone());
-                            }
                             table_replacement = Some(replacement);
                         }
                     }

@@ -254,23 +254,69 @@ pub struct LakehouseExecutionContext {
     pub access_cleanup: Option<TableAccessCleanup>,
 }
 
+#[derive(PartialEq, Eq, Hash, PartialOrd)]
+struct LakehouseExecutionStructuralFields<'a> {
+    catalog_provider_id: &'a CatalogProviderId,
+    catalog_table: &'a Vec<String>,
+    table_identity: &'a CatalogTableIdentity,
+    operation: &'a LakehouseOperation,
+    format: &'a LakehouseFormat,
+    authority: &'a LakehouseAuthority,
+    pointer: &'a MetadataPointerAuthority,
+    commit: &'a CommitAuthority,
+    scan: &'a ScanAuthority,
+    access_session: &'a Option<TableAccessSessionRef>,
+    rest_session: &'a Option<IcebergRestTableSessionRef>,
+    versioned_catalog: &'a Option<VersionedCatalogContext>,
+    cross_format: &'a Option<CrossFormatMetadata>,
+    governance: &'a Option<GovernanceContext>,
+    capability_fingerprint: &'a CapabilityFingerprint,
+}
+
+impl LakehouseExecutionContext {
+    #[inline]
+    fn structural_fields(&self) -> LakehouseExecutionStructuralFields<'_> {
+        let Self {
+            catalog_provider_id,
+            catalog_table,
+            table_identity,
+            operation,
+            format,
+            authority,
+            pointer,
+            commit,
+            scan,
+            access_session,
+            rest_session,
+            versioned_catalog,
+            cross_format,
+            governance,
+            capability_fingerprint,
+            access_cleanup: _,
+        } = self;
+        LakehouseExecutionStructuralFields {
+            catalog_provider_id,
+            catalog_table,
+            table_identity,
+            operation,
+            format,
+            authority,
+            pointer,
+            commit,
+            scan,
+            access_session,
+            rest_session,
+            versioned_catalog,
+            cross_format,
+            governance,
+            capability_fingerprint,
+        }
+    }
+}
+
 impl PartialEq for LakehouseExecutionContext {
     fn eq(&self, other: &Self) -> bool {
-        self.catalog_provider_id == other.catalog_provider_id
-            && self.catalog_table == other.catalog_table
-            && self.table_identity == other.table_identity
-            && self.operation == other.operation
-            && self.format == other.format
-            && self.authority == other.authority
-            && self.pointer == other.pointer
-            && self.commit == other.commit
-            && self.scan == other.scan
-            && self.access_session == other.access_session
-            && self.rest_session == other.rest_session
-            && self.versioned_catalog == other.versioned_catalog
-            && self.cross_format == other.cross_format
-            && self.governance == other.governance
-            && self.capability_fingerprint == other.capability_fingerprint
+        self.structural_fields() == other.structural_fields()
     }
 }
 
@@ -278,68 +324,14 @@ impl Eq for LakehouseExecutionContext {}
 
 impl Hash for LakehouseExecutionContext {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.catalog_provider_id.hash(state);
-        self.catalog_table.hash(state);
-        self.table_identity.hash(state);
-        self.operation.hash(state);
-        self.format.hash(state);
-        self.authority.hash(state);
-        self.pointer.hash(state);
-        self.commit.hash(state);
-        self.scan.hash(state);
-        self.access_session.hash(state);
-        self.rest_session.hash(state);
-        self.versioned_catalog.hash(state);
-        self.cross_format.hash(state);
-        self.governance.hash(state);
-        self.capability_fingerprint.hash(state);
+        self.structural_fields().hash(state);
     }
 }
 
 impl PartialOrd for LakehouseExecutionContext {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (
-            (
-                &self.catalog_provider_id,
-                &self.catalog_table,
-                &self.table_identity,
-                &self.operation,
-                &self.format,
-                &self.authority,
-                &self.pointer,
-                &self.commit,
-            ),
-            (
-                &self.scan,
-                &self.access_session,
-                &self.rest_session,
-                &self.versioned_catalog,
-                &self.cross_format,
-                &self.governance,
-                &self.capability_fingerprint,
-            ),
-        )
-            .partial_cmp(&(
-                (
-                    &other.catalog_provider_id,
-                    &other.catalog_table,
-                    &other.table_identity,
-                    &other.operation,
-                    &other.format,
-                    &other.authority,
-                    &other.pointer,
-                    &other.commit,
-                ),
-                (
-                    &other.scan,
-                    &other.access_session,
-                    &other.rest_session,
-                    &other.versioned_catalog,
-                    &other.cross_format,
-                    &other.governance,
-                    &other.capability_fingerprint,
-                ),
-            ))
+        self.structural_fields()
+            .partial_cmp(&other.structural_fields())
     }
 }
 

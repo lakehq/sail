@@ -78,8 +78,13 @@ impl JobScheduler {
         let (context, abort_cleanups) = Self::register_abort_cleanups(&graph, &context)?;
         let access_cleanups = Self::collect_access_cleanups(&graph)?;
 
-        let (output, stream) =
-            build_job_output(ctx, job_id, graph.schema().clone(), self.shutdown.clone());
+        let (output, stream) = build_job_output(
+            ctx,
+            job_id,
+            graph.schema().clone(),
+            self.shutdown.clone(),
+            access_cleanups.clone(),
+        );
         let mut descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
         descriptor.abort_cleanups = abort_cleanups;
         descriptor.access_cleanups = access_cleanups;
@@ -177,24 +182,13 @@ impl JobScheduler {
         for stage in graph.stages() {
             stage.plan.apply(|node| {
                 if let Some(commit) = node.downcast_ref::<IcebergCommitExec>() {
-                    if let Some(cleanup) = commit
-                        .table_replacement()
-                        .and_then(|replacement| replacement.catalog.authority.execution())
-                        .and_then(|execution| execution.access_cleanup.clone())
-                        .or_else(|| {
-                            commit
-                                .lakehouse_table()
-                                .and_then(|execution| execution.access_cleanup.clone())
-                        })
-                    {
-                        cleanups.push(cleanup);
+                    if let Some(cleanup) = commit.access_cleanup() {
+                        cleanups.push(cleanup.clone());
                     }
                 } else if let Some(commit) = node.downcast_ref::<DeltaCommitExec>()
-                    && let Some(cleanup) = commit
-                        .lakehouse_table()
-                        .and_then(|execution| execution.access_cleanup.clone())
+                    && let Some(cleanup) = commit.access_cleanup()
                 {
-                    cleanups.push(cleanup);
+                    cleanups.push(cleanup.clone());
                 }
                 Ok(TreeNodeRecursion::Continue)
             })?;

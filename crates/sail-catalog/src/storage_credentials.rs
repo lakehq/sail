@@ -448,13 +448,14 @@ pub fn remove_table_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
     }
 }
 
-/// Returns a [`TableAccessCleanup`] handle that synchronously removes any installed
-/// storage credentials for `table` from the session's [`VendedObjectStores`] when run
-/// explicitly or when the last clone is dropped.
+/// Returns a [`TableAccessCleanup`] handle that synchronously removes the storage
+/// credentials currently installed for `table` from the session's [`VendedObjectStores`]
+/// when run explicitly or when the last clone is dropped.
 ///
-/// The owner key is resolved eagerly against the current catalog/database state so
-/// eviction targets the exact table even if the session switches databases before
-/// cleanup runs.
+/// The owner key and install generation are captured eagerly against the current
+/// catalog/database and vended-store state so eviction targets the exact table even if
+/// the session switches databases and never evicts credentials installed by a subsequent
+/// statement.
 pub fn table_storage_credentials_cleanup<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     table: &[String],
@@ -468,8 +469,9 @@ pub fn table_storage_credentials_cleanup<C: SessionExtensionAccessor + ?Sized>(
     let Ok((_, owner)) = table_owner(&manager, table) else {
         return None;
     };
+    let expected_generation = stores.owner_generation(&owner)?;
     Some(TableAccessCleanup::new(move || {
-        stores.remove(&owner);
+        let _ = stores.remove_if_generation(&owner, expected_generation);
     }))
 }
 
@@ -1797,6 +1799,74 @@ pub(crate) mod tests {
 
         // Dropping the last handle evicts immediately.
         drop(cleanup);
+        assert!(!session.is_vended().await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_table_storage_credentials_cleanup_does_not_evict_newer_install()
+    -> CatalogResult<()> {
+        let session = TestSession::new(issued_storage_credentials, true);
+        let table = vec!["default".to_string(), "items".to_string()];
+
+        // Returns None when nothing is installed yet.
+        assert!(table_storage_credentials_cleanup(&session.ctx, &table).is_none());
+
+        // First statement installs credentials and creates a cleanup handle.
+        let execution = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("iceberg".to_string()),
+            table.clone(),
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some(LOCATION.to_string()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::IcebergRest,
+                commit: CommitAuthority::IcebergRestCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        let first_creds = issued_storage_credentials()?.unwrap();
+        install_execution_storage_credentials(
+            &session.ctx,
+            &table,
+            Some(LOCATION),
+            &execution,
+            None,
+            InitialStorageCredentials::Provided(vec![ScopedTableStorageCredentials {
+                location: LOCATION.to_string(),
+                credentials: first_creds.clone(),
+            }]),
+        )
+        .await?;
+        let stale_cleanup = table_storage_credentials_cleanup(&session.ctx, &table)
+            .ok_or_else(|| CatalogError::InvalidArgument("expected first cleanup".to_string()))?;
+
+        // Second statement re-installs (in-place reuse) for the same table.
+        install_execution_storage_credentials(
+            &session.ctx,
+            &table,
+            Some(LOCATION),
+            &execution,
+            None,
+            InitialStorageCredentials::Provided(vec![ScopedTableStorageCredentials {
+                location: LOCATION.to_string(),
+                credentials: first_creds,
+            }]),
+        )
+        .await?;
+        let fresh_cleanup = table_storage_credentials_cleanup(&session.ctx, &table)
+            .ok_or_else(|| CatalogError::InvalidArgument("expected second cleanup".to_string()))?;
+
+        // Running the stale cleanup must NOT evict the second statement's credentials.
+        stale_cleanup.run_now();
+        assert!(session.is_vended().await);
+
+        // Running the current generation's cleanup evicts normally.
+        fresh_cleanup.run_now();
         assert!(!session.is_vended().await);
         Ok(())
     }

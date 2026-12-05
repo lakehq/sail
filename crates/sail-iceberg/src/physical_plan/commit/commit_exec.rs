@@ -21,7 +21,9 @@ use datafusion_common::{DataFusionError, Result, internal_err};
 use futures::StreamExt;
 use futures::stream::once;
 use object_store::ObjectStoreExt;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::catalog::{
+    LakehouseExecutionContext, TableAccessCleanup, TableAccessCleanupGuard,
+};
 use sail_common_datafusion::command::CommandOutput;
 use url::Url;
 
@@ -303,6 +305,18 @@ impl IcebergCommitExec {
 
     pub fn lakehouse_table(&self) -> Option<&LakehouseExecutionContext> {
         self.lakehouse_table.as_ref()
+    }
+
+    pub fn access_cleanup(&self) -> Option<&TableAccessCleanup> {
+        self.table_replacement
+            .as_ref()
+            .and_then(|replacement| replacement.catalog.authority.execution())
+            .and_then(|execution| execution.access_cleanup.as_ref())
+            .or_else(|| {
+                self.lakehouse_table
+                    .as_ref()
+                    .and_then(|execution| execution.access_cleanup.as_ref())
+            })
     }
 
     pub fn snapshot_update_kind(&self) -> SnapshotUpdateKind {
@@ -769,68 +783,7 @@ impl ExecutionPlan for IcebergCommitExec {
             );
         }
 
-        struct StagedCreateCleanupGuard {
-            cleanup: Option<sail_common_datafusion::catalog::TableAccessCleanup>,
-            fallback: Option<(Arc<TaskContext>, Vec<String>)>,
-        }
-
-        impl StagedCreateCleanupGuard {
-            fn new(exec: &IcebergCommitExec, context: &Arc<TaskContext>) -> Self {
-                let cleanup = exec
-                    .table_replacement
-                    .as_ref()
-                    .and_then(|replacement| replacement.catalog.authority.execution())
-                    .and_then(|execution| execution.access_cleanup.clone())
-                    .or_else(|| {
-                        exec.lakehouse_table
-                            .as_ref()
-                            .and_then(|execution| execution.access_cleanup.clone())
-                    });
-                // When IcebergCommitExec crossed a protobuf codec boundary (e.g. driver
-                // stage execution in cluster mode), the non-serialized `access_cleanup`
-                // handle is absent on the decoded node; fall back to evicting by table
-                // owner directly from this TaskContext's session extensions.
-                let fallback = if cleanup.is_none() {
-                    exec.table_replacement
-                        .as_ref()
-                        .filter(|replacement| {
-                            matches!(
-                                replacement.catalog.authority,
-                                sail_common_datafusion::catalog::ReplacementAuthority::IcebergRestStagedCreate { .. }
-                            )
-                        })
-                        .map(|replacement| {
-                            (
-                                Arc::clone(context),
-                                replacement.catalog.catalog_table.clone(),
-                            )
-                        })
-                } else {
-                    None
-                };
-                Self { cleanup, fallback }
-            }
-
-            fn run_now(&mut self) {
-                if let Some(cleanup) = self.cleanup.take() {
-                    cleanup.run_now();
-                }
-                if let Some((context, catalog_table)) = self.fallback.take() {
-                    sail_catalog::storage_credentials::remove_table_storage_credentials(
-                        context.as_ref(),
-                        &catalog_table,
-                    );
-                }
-            }
-        }
-
-        impl Drop for StagedCreateCleanupGuard {
-            fn drop(&mut self) {
-                self.run_now();
-            }
-        }
-
-        let mut staged_cleanup = StagedCreateCleanupGuard::new(self, &context);
+        let mut staged_cleanup = TableAccessCleanupGuard::new(self.access_cleanup().cloned());
 
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
@@ -3077,6 +3030,12 @@ mod tests {
         )
         .await
         .expect("install staging credentials");
+        let execution = execution.with_access_cleanup(
+            sail_catalog::storage_credentials::table_storage_credentials_cleanup(
+                &ctx,
+                &catalog_table,
+            ),
+        );
 
         let probe_path = Path::from("warehouse/staged_ctas_fail/probe.parquet");
         vended_store
@@ -3248,6 +3207,12 @@ mod tests {
         )
         .await
         .expect("install staging credentials");
+        let execution = execution.with_access_cleanup(
+            sail_catalog::storage_credentials::table_storage_credentials_cleanup(
+                &ctx,
+                &catalog_table,
+            ),
+        );
 
         let probe_path = Path::from("warehouse/staged_ctas_ok/probe.parquet");
         vended_store

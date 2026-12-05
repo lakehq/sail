@@ -149,6 +149,10 @@ struct SessionRoutes {
     /// The number of changes to the routes in the session, or for a worker, the version
     /// of the routes that it has from its session.
     version: u64,
+    /// Monotonic counter used to assign a unique install generation per owner.
+    next_generation: u64,
+    /// The latest install generation recorded for each owner.
+    owner_generations: HashMap<String, u64>,
     /// The routes by `(owner, canonical_place)`. A single owner may have multiple
     /// prefix routes, and multiple owners may share the same canonical storage location.
     routes: HashMap<SessionRouteKey, SessionRoute>,
@@ -157,6 +161,15 @@ struct SessionRoutes {
     /// For a worker, the token of the session whose routes it has. The worker only
     /// follows the routes that come with this token.
     token: Option<Arc<[u8]>>,
+}
+
+impl SessionRoutes {
+    fn bump_owner_generation(&mut self, owner: &str) -> u64 {
+        let generation = self.next_generation.saturating_add(1);
+        self.next_generation = generation;
+        self.owner_generations.insert(owner.to_string(), generation);
+        generation
+    }
 }
 
 fn same_token(a: &[u8], b: &[u8]) -> bool {
@@ -717,17 +730,43 @@ impl VendedObjectStores {
         lock_unpoisoned(&self.reported_refused).remove(owner);
     }
 
+    /// Returns the current install generation for `owner`, if any routes are installed.
+    pub fn owner_generation(&self, owner: &str) -> Option<u64> {
+        self.session().owner_generations.get(owner).copied()
+    }
+
     /// Stops accessing storage locations with the credentials issued for the owner,
     /// and forgets what is remembered about the owner.
     pub fn remove(&self, owner: &str) {
         {
             let mut session = self.session();
             let stores = lock_unpoisoned(&self.stores);
+            session.owner_generations.remove(owner);
             remove_owner_routes(&stores, owner);
             Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, Vec::new());
         }
         self.clear_not_issued_state(owner);
         lock_unpoisoned(&self.storage_changed).remove(owner);
+    }
+
+    /// Stops accessing storage locations with the credentials issued for `owner` only if
+    /// `owner` is still at `expected_generation`. Returns `true` if the routes were removed,
+    /// or `false` if a newer install or reuse superseded `expected_generation` or the owner
+    /// was already removed.
+    pub fn remove_if_generation(&self, owner: &str, expected_generation: u64) -> bool {
+        {
+            let mut session = self.session();
+            if session.owner_generations.get(owner).copied() != Some(expected_generation) {
+                return false;
+            }
+            session.owner_generations.remove(owner);
+            let stores = lock_unpoisoned(&self.stores);
+            remove_owner_routes(&stores, owner);
+            Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, Vec::new());
+        }
+        self.clear_not_issued_state(owner);
+        lock_unpoisoned(&self.storage_changed).remove(owner);
+        true
     }
 
     /// Accesses the storage location with the credentials issued for the owner
@@ -858,6 +897,7 @@ impl VendedObjectStores {
             session.snapshot = None;
             self.routes_version.store(version, Ordering::Release);
         }
+        session.bump_owner_generation(owner);
         true
     }
 
@@ -1039,6 +1079,7 @@ impl VendedObjectStores {
             });
         }
         Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, session_routes);
+        session.bump_owner_generation(owner);
         drop(stores);
         drop(session);
         self.clear_not_issued_state(owner);
@@ -1077,6 +1118,7 @@ impl VendedObjectStores {
                 credentials: None,
             }],
         );
+        session.bump_owner_generation(owner);
         Ok(())
     }
 
