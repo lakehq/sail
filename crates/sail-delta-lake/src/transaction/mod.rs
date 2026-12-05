@@ -911,7 +911,6 @@ fn finalize_attempt_actions(
     } else if let Some(snapshot) = read_snapshot
         && old_in_commit_timestamps_enabled
         && new_in_commit_timestamps_enabled
-        && snapshot.in_commit_timestamp_enablement().is_some()
         && let Some(metadata) = finalized_actions
             .iter_mut()
             .rev()
@@ -921,30 +920,42 @@ fn finalize_attempt_actions(
             })
     {
         let config = metadata.configuration();
-        let missing_enablement = !config.contains_key("delta.inCommitTimestampEnablementVersion")
-            && !config.contains_key("delta.inCommitTimestampEnablementTimestamp");
-        if missing_enablement
-            && let (Some(enablement_version), Some(enablement_timestamp)) = (
-                snapshot
-                    .metadata()
-                    .configuration()
-                    .get("delta.inCommitTimestampEnablementVersion"),
-                snapshot
-                    .metadata()
-                    .configuration()
-                    .get("delta.inCommitTimestampEnablementTimestamp"),
-            )
-        {
-            *metadata = metadata
-                .clone()
-                .add_config_key(
-                    "delta.inCommitTimestampEnablementVersion".to_string(),
-                    enablement_version.clone(),
-                )
-                .add_config_key(
-                    "delta.inCommitTimestampEnablementTimestamp".to_string(),
-                    enablement_timestamp.clone(),
-                );
+        let new_ver = config.get("delta.inCommitTimestampEnablementVersion");
+        let new_ts = config.get("delta.inCommitTimestampEnablementTimestamp");
+        match snapshot.in_commit_timestamp_enablement() {
+            Some((existing_ver, existing_ts)) => match (new_ver, new_ts) {
+                (None, None) => {
+                    *metadata = metadata
+                        .clone()
+                        .add_config_key(
+                            "delta.inCommitTimestampEnablementVersion".to_string(),
+                            existing_ver.to_string(),
+                        )
+                        .add_config_key(
+                            "delta.inCommitTimestampEnablementTimestamp".to_string(),
+                            existing_ts.to_string(),
+                        );
+                }
+                (Some(v), Some(t))
+                    if v.parse::<i64>().ok() == Some(existing_ver)
+                        && t.parse::<i64>().ok() == Some(existing_ts) => {}
+                _ => {
+                    return Err(DeltaError::generic(
+                        "Cannot modify or partially unset delta.inCommitTimestampEnablementVersion \
+                         or delta.inCommitTimestampEnablementTimestamp while in-commit timestamps \
+                         remain enabled",
+                    ));
+                }
+            },
+            None => {
+                if new_ver.is_some() || new_ts.is_some() {
+                    return Err(DeltaError::generic(
+                        "Cannot modify or partially unset delta.inCommitTimestampEnablementVersion \
+                         or delta.inCommitTimestampEnablementTimestamp while in-commit timestamps \
+                         remain enabled",
+                    ));
+                }
+            }
         }
     }
 
@@ -1929,7 +1940,7 @@ impl PostCommit {
             apply_domain_metadata_actions(&mut domain_map, commit_domains);
             let domain_metadata = crate::spec::checksum::format_checksum_domain_metadata(
                 protocol,
-                domain_map.into_values(),
+                domain_map.values(),
             );
 
             return Some(VersionChecksum {
@@ -2015,7 +2026,7 @@ impl PostCommit {
                 apply_domain_metadata_actions(&mut domain_map, commit_domains);
                 crate::spec::checksum::format_checksum_domain_metadata(
                     protocol,
-                    domain_map.into_values(),
+                    domain_map.values(),
                 )
             }
             None if !prev_checksum.protocol.may_have_domain_metadata() => {
@@ -2023,7 +2034,7 @@ impl PostCommit {
                 apply_domain_metadata_actions(&mut domain_map, commit_domains);
                 crate::spec::checksum::format_checksum_domain_metadata(
                     protocol,
-                    domain_map.into_values(),
+                    domain_map.values(),
                 )
             }
             Some(None) | None => {
@@ -2031,7 +2042,7 @@ impl PostCommit {
                 {
                     crate::spec::checksum::format_checksum_domain_metadata(
                         protocol,
-                        snapshot.domain_metadata().values().cloned(),
+                        snapshot.domain_metadata().values(),
                     )
                 } else if let Some(prev_snapshot) = self
                     .table_data
@@ -2042,7 +2053,7 @@ impl PostCommit {
                     apply_domain_metadata_actions(&mut domain_map, commit_domains);
                     crate::spec::checksum::format_checksum_domain_metadata(
                         protocol,
-                        domain_map.into_values(),
+                        domain_map.values(),
                     )
                 } else {
                     None
@@ -2159,14 +2170,15 @@ impl PostCommit {
         operation_id: Uuid,
         post_commit_snapshot: Option<&DeltaSnapshot>,
     ) {
-        let write_checksum_enabled = find_last_protocol_and_metadata(&self.data.actions)
-            .1
-            .or_else(|| self.table_data.as_deref().map(DeltaSnapshot::metadata))
-            .map(|metadata| {
-                crate::spec::TableProperties::from(metadata.configuration().iter())
-                    .write_checksum_file_enabled()
-            })
-            .unwrap_or(true);
+        let write_checksum_enabled = match find_last_protocol_and_metadata(&self.data.actions).1 {
+            Some(metadata) => crate::spec::TableProperties::from(metadata.configuration().iter())
+                .write_checksum_file_enabled(),
+            None => self
+                .table_data
+                .as_deref()
+                .map(|snapshot| snapshot.table_properties().write_checksum_file_enabled())
+                .unwrap_or(true),
+        };
         if !write_checksum_enabled {
             debug!(
                 "Skipping version checksum for version {} because delta.writeChecksumFile.enabled=false",
@@ -3917,6 +3929,198 @@ mod tests {
                 .configuration()
                 .get("delta.inCommitTimestampEnablementTimestamp"),
             Some(&upgrade_timestamp.to_string())
+        );
+
+        // Commit v1 (enabling ICT), then verify v2 retains enablement on omit, allows exact match,
+        // and rejects partial unset or modified values.
+        let v1_protocol = protocol_for_create(
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &HashMap::new(),
+        )?;
+        let v1 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(v1_protocol),
+                CommitAction::Metadata(test_metadata([("delta.enableInCommitTimestamps", "true")])),
+            ])
+            .build(
+                created.snapshot.clone(),
+                log_store.clone(),
+                DeltaOperation::SetTableProperties {
+                    properties: HashMap::new(),
+                },
+            )
+            .await?;
+        let v1_snap = v1
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| DeltaError::generic("missing v1 snapshot"))?;
+        let (v1_ver, v1_ts) = v1_snap
+            .in_commit_timestamp_enablement()
+            .ok_or_else(|| DeltaError::generic("missing v1 ICT enablement"))?;
+        let v1_ver_s = v1_ver.to_string();
+        let v1_ts_s = v1_ts.to_string();
+
+        let mk_actions = |cfg: Vec<(&str, &str)>| {
+            let mut md = test_metadata([]);
+            for (k, v) in cfg {
+                md = md.add_config_key(k.to_string(), v.to_string());
+            }
+            CommitData::new(
+                vec![CommitAction::Metadata(md)],
+                DeltaOperation::SetTableProperties {
+                    properties: HashMap::new(),
+                },
+                HashMap::new(),
+                OperationMetrics::default(),
+                vec![],
+                None,
+            )
+            .actions
+        };
+        let retained = finalize_attempt_actions(
+            &mk_actions(vec![("delta.enableInCommitTimestamps", "true")]),
+            Some(v1_snap),
+            2,
+            Some(v1_ts),
+            v1_ts + 10,
+        )?;
+        let retained_md = retained
+            .iter()
+            .rev()
+            .find_map(|a| match a {
+                CommitAction::Metadata(m) => Some(m),
+                _ => None,
+            })
+            .ok_or_else(|| DeltaError::generic("missing metadata"))?;
+        assert_eq!(
+            retained_md
+                .configuration()
+                .get("delta.inCommitTimestampEnablementVersion"),
+            Some(&v1_ver_s)
+        );
+        assert_eq!(
+            retained_md
+                .configuration()
+                .get("delta.inCommitTimestampEnablementTimestamp"),
+            Some(&v1_ts_s)
+        );
+
+        // Exact matching values succeed.
+        finalize_attempt_actions(
+            &mk_actions(vec![
+                ("delta.enableInCommitTimestamps", "true"),
+                (
+                    "delta.inCommitTimestampEnablementVersion",
+                    v1_ver_s.as_str(),
+                ),
+                (
+                    "delta.inCommitTimestampEnablementTimestamp",
+                    v1_ts_s.as_str(),
+                ),
+            ]),
+            Some(v1_snap),
+            2,
+            Some(v1_ts),
+            v1_ts + 10,
+        )?;
+
+        // Partial unset or modified values fail.
+        for bad_cfg in [
+            vec![
+                ("delta.enableInCommitTimestamps", "true"),
+                (
+                    "delta.inCommitTimestampEnablementVersion",
+                    v1_ver_s.as_str(),
+                ),
+            ],
+            vec![
+                ("delta.enableInCommitTimestamps", "true"),
+                (
+                    "delta.inCommitTimestampEnablementTimestamp",
+                    v1_ts_s.as_str(),
+                ),
+            ],
+            vec![
+                ("delta.enableInCommitTimestamps", "true"),
+                ("delta.inCommitTimestampEnablementVersion", "999"),
+                (
+                    "delta.inCommitTimestampEnablementTimestamp",
+                    v1_ts_s.as_str(),
+                ),
+            ],
+        ] {
+            let err = finalize_attempt_actions(
+                &mk_actions(bad_cfg),
+                Some(v1_snap),
+                2,
+                Some(v1_ts),
+                v1_ts + 10,
+            )
+            .err()
+            .ok_or_else(|| DeltaError::generic("expected ICT immutability error"))?;
+            assert!(
+                err.to_string().contains("Cannot modify or partially unset"),
+                "{err}"
+            );
+        }
+
+        // Table with ICT enabled since v0 rejects injecting enablement provenance keys.
+        let v0_store = test_log_store(Arc::new(InMemory::new()));
+        let v0_protocol = protocol_for_create(
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &HashMap::new(),
+        )?;
+        let v0_meta = test_metadata([("delta.enableInCommitTimestamps", "true")]);
+        let v0 = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(v0_protocol.clone()),
+                CommitAction::Metadata(v0_meta.clone()),
+            ])
+            .build(
+                None,
+                v0_store,
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: "memory:///".to_string(),
+                    protocol: Box::new(v0_protocol),
+                    metadata: Box::new(v0_meta),
+                },
+            )
+            .await?;
+        let v0_snap = v0
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| DeltaError::generic("missing v0 snapshot"))?;
+        let forged_err = finalize_attempt_actions(
+            &mk_actions(vec![
+                ("delta.enableInCommitTimestamps", "true"),
+                ("delta.inCommitTimestampEnablementVersion", "0"),
+                ("delta.inCommitTimestampEnablementTimestamp", "100"),
+            ]),
+            Some(v0_snap),
+            1,
+            Some(100),
+            200,
+        )
+        .err()
+        .ok_or_else(|| DeltaError::generic("expected v0 forgery error"))?;
+        assert!(
+            forged_err
+                .to_string()
+                .contains("Cannot modify or partially unset"),
+            "{forged_err}"
         );
         Ok(())
     }
