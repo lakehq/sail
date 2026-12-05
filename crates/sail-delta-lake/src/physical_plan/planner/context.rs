@@ -289,33 +289,33 @@ impl<'a> PlannerContext<'a> {
         if self.config.replace_table
             && let Some(snapshot) = self.table_snapshot()
         {
-            let protocol = context
-                .schema_actions
-                .iter()
-                .rev()
-                .find_map(|action| match action {
-                    crate::spec::Action::Protocol(protocol) => Some(protocol.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| snapshot.protocol().clone());
-            let has_metadata_action = context
-                .schema_actions
-                .iter()
-                .any(|action| matches!(action, crate::spec::Action::Metadata(_)));
-            let metadata = context
-                .schema_actions
-                .iter()
-                .rev()
-                .find_map(|action| match action {
-                    crate::spec::Action::Metadata(metadata) => Some(metadata.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| snapshot.metadata().clone());
-            if !has_metadata_action {
-                context
-                    .schema_actions
-                    .push(crate::spec::Action::Metadata(metadata.clone()));
+            let mut protocol = None;
+            let mut metadata = None;
+            for action in context.schema_actions.iter().rev() {
+                match action {
+                    crate::spec::Action::Protocol(p) if protocol.is_none() => {
+                        protocol = Some(p.clone());
+                    }
+                    crate::spec::Action::Metadata(m) if metadata.is_none() => {
+                        metadata = Some(m.clone());
+                    }
+                    _ => {}
+                }
+                if protocol.is_some() && metadata.is_some() {
+                    break;
+                }
             }
+            let protocol = protocol.unwrap_or_else(|| snapshot.protocol().clone());
+            let metadata = match metadata {
+                Some(metadata) => metadata,
+                None => {
+                    let metadata = snapshot.metadata().clone();
+                    context
+                        .schema_actions
+                        .push(crate::spec::Action::Metadata(metadata.clone()));
+                    metadata
+                }
+            };
             context.operation = Some(crate::spec::DeltaOperation::Create {
                 mode: crate::spec::SaveMode::Overwrite,
                 location: self.table_url().to_string(),
@@ -329,43 +329,16 @@ impl<'a> PlannerContext<'a> {
             crate::transaction::PROTOCOL
                 .can_write_to_protocol(protocol)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            if protocol.supports_writer_feature(&crate::spec::TableFeature::Clustering) {
-                if !protocol.supports_writer_feature(&crate::spec::TableFeature::DomainMetadata) {
-                    return Err(DataFusionError::External(Box::new(
-                        crate::spec::DeltaError::from(
-                            crate::spec::TransactionError::TableFeaturesRequired(
-                                crate::spec::TableFeature::DomainMetadata,
-                            ),
-                        ),
-                    )));
-                }
-                if effective_metadata
-                    .is_some_and(|metadata| !metadata.partition_columns().is_empty())
-                {
-                    return Err(DataFusionError::External(Box::new(
-                        crate::spec::DeltaError::Unsupported(
-                            "A Delta table with the clustering table feature cannot be partitioned"
-                                .to_string(),
-                        ),
-                    )));
-                }
-                if let Some(snapshot) = self.table_snapshot()
-                    && !snapshot
-                        .protocol()
-                        .supports_writer_feature(&crate::spec::TableFeature::Clustering)
-                    && !context
-                        .operation
-                        .as_ref()
-                        .is_some_and(crate::spec::DeltaOperation::is_table_replace)
-                {
-                    return Err(DataFusionError::External(Box::new(
-                        crate::spec::DeltaError::Unsupported(
-                            "Enabling the clustering table feature on an existing Delta table is not supported"
-                                .to_string(),
-                        ),
-                    )));
-                }
-            }
+            crate::transaction::clustering::validate_clustering_write_target(
+                self.table_snapshot().map(|snapshot| snapshot.protocol()),
+                protocol,
+                effective_metadata,
+                context
+                    .operation
+                    .as_ref()
+                    .is_some_and(crate::spec::DeltaOperation::is_table_replace),
+            )
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
         }
         Ok(context)
     }
