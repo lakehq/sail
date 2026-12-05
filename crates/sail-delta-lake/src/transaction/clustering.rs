@@ -122,6 +122,39 @@ fn has_column(schema: &StructType, mode: ColumnMappingMode, column: &ColumnName)
     false
 }
 
+/// Validates clustering protocol, partitioning, and enablement constraints for a write target.
+///
+/// Returns `Ok(false)` when `protocol` does not enable the `clustering` writer feature, and
+/// `Ok(true)` when it is a valid clustered write target.
+pub(crate) fn validate_clustering_write_target(
+    read_snapshot_protocol: Option<&Protocol>,
+    protocol: &Protocol,
+    metadata: Option<&Metadata>,
+    is_table_replace: bool,
+) -> DeltaResult<bool> {
+    if !protocol.supports_writer_feature(&TableFeature::Clustering) {
+        return Ok(false);
+    }
+    if !protocol.supports_writer_feature(&TableFeature::DomainMetadata) {
+        return Err(TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into());
+    }
+    if metadata.is_some_and(|metadata| !metadata.partition_columns().is_empty()) {
+        return Err(DeltaError::Unsupported(
+            "A Delta table with the clustering table feature cannot be partitioned".to_string(),
+        ));
+    }
+    if let Some(existing_protocol) = read_snapshot_protocol
+        && !existing_protocol.supports_writer_feature(&TableFeature::Clustering)
+        && !is_table_replace
+    {
+        return Err(DeltaError::Unsupported(
+            "Enabling the clustering table feature on an existing Delta table is not supported"
+                .to_string(),
+        ));
+    }
+    Ok(true)
+}
+
 /// Keeps the table that a commit results in a valid clustered table, for each commit
 /// attempt on the latest snapshot of the table.
 ///
@@ -140,34 +173,24 @@ pub(super) fn finalize_clustering(
     metadata: &Metadata,
     operation: &DeltaOperation,
 ) -> DeltaResult<()> {
-    if !protocol.supports_writer_feature(&TableFeature::Clustering) {
+    if !validate_clustering_write_target(
+        read_snapshot.map(|snapshot| snapshot.protocol()),
+        protocol,
+        Some(metadata),
+        operation.is_table_replace(),
+    )? {
         return Ok(());
-    }
-    if !protocol.supports_writer_feature(&TableFeature::DomainMetadata) {
-        return Err(TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into());
-    }
-    if !metadata.partition_columns().is_empty() {
-        return Err(DeltaError::Unsupported(
-            "A Delta table with the clustering table feature cannot be partitioned".to_string(),
-        ));
     }
     if actions.iter().any(
         |action| matches!(action, CommitAction::DomainMetadata(x) if x.domain == CLUSTERING_DOMAIN),
     ) {
         return Ok(());
     }
-    let clustered = read_snapshot.filter(|snapshot| {
+    let Some(snapshot) = read_snapshot.filter(|snapshot| {
         snapshot
             .protocol()
             .supports_writer_feature(&TableFeature::Clustering)
-    });
-    let Some(snapshot) = clustered else {
-        if read_snapshot.is_some() && !operation.is_table_replace() {
-            return Err(DeltaError::Unsupported(
-                "Enabling the clustering table feature on an existing Delta table is not supported"
-                    .to_string(),
-            ));
-        }
+    }) else {
         actions.push(CommitAction::DomainMetadata(no_clustering_columns()?));
         return Ok(());
     };
