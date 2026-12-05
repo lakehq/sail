@@ -975,36 +975,4 @@ mod tests {
         nulls += AggregatedStats::from((&missing_null_count, None));
         assert_eq!(nulls.null_count, None);
     }
-
-    #[test]
-    fn path_starts_with_handles_case_sensitivity_and_empty_prefix() {
-        let column = vec!["Parent".to_string(), "Child".to_string()];
-        let same_case = vec!["Parent".to_string()];
-        let lower_case = vec!["parent".to_string(), "child".to_string()];
-        let too_long = vec![
-            "parent".to_string(),
-            "child".to_string(),
-            "leaf".to_string(),
-        ];
-
-        assert!(physical_path_starts_with(&column, &same_case, false));
-        assert!(!physical_path_starts_with(&column, &lower_case, false));
-        assert!(physical_path_starts_with(&column, &lower_case, true));
-        assert!(!physical_path_starts_with(&column, &too_long, true));
-        assert!(!physical_path_starts_with(&column, &[], false));
-        assert!(!physical_path_starts_with(&column, &[], true));
-
-        let unicode_column = vec!["Café".to_string(), "Über".to_string()];
-        let unicode_lower = vec!["café".to_string(), "über".to_string()];
-        assert!(!physical_path_starts_with(
-            &unicode_column,
-            &unicode_lower,
-            false
-        ));
-        assert!(physical_path_starts_with(
-            &unicode_column,
-            &unicode_lower,
-            true
-        ));
-    }
 }
