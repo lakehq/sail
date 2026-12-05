@@ -12,7 +12,6 @@ which is what the Delta protocol requires.
 from __future__ import annotations
 
 import json
-import uuid
 from typing import TYPE_CHECKING
 
 import pyarrow.parquet as pq
@@ -20,14 +19,10 @@ import pytest
 from pyspark.sql import Row
 
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
-from pysail.tests._dev.spark.delta.utils import _commits, _effective
+from pysail.tests._dev.spark.delta.utils import _commits, _effective, _table_name
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-
-def _table_name(prefix: str) -> str:
-    return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
 
 def _clustering_columns(path: Path) -> list[list[str]]:
@@ -86,7 +81,7 @@ def _checkpoint_parquet(path: Path, version: int, policy: str) -> Path:
     for line in manifests[0].read_text(encoding="utf-8").splitlines():
         action = json.loads(line)
         if "sidecar" in action:
-            sidecars.append(log_path / "_sidecars" / path.__class__(action["sidecar"]["path"]).name)
+            sidecars.append(log_path / "_sidecars" / action["sidecar"]["path"].rsplit("/", 1)[-1])
     assert len(sidecars) == 1, f"expected one V2 sidecar for v{version}, found {sidecars}"
     assert sidecars[0].is_file()
     return sidecars[0]
@@ -399,22 +394,22 @@ def test_clustering_feature_creation_and_guard_rejections(spark, tmp_path):
                 .save(str(mapped_path))
             )
         assert _clustering_columns(mapped_path) == [physical_key]
-
-        # Hand-crafted protocol with `clustering` but missing `domainMetadata` is refused on write.
-        broken_path = tmp_path / "clustered_missing_dm"
-        spark.createDataFrame([(1,)], "id BIGINT").write.format("delta").save(str(broken_path))
-        broken_protocol = {
-            **_effective(broken_path, "protocol"),
-            "minWriterVersion": 7,
-            "writerFeatures": ["clustering"],
-        }
-        (broken_path / "_delta_log" / "00000000000000000001.json").write_text(
-            json.dumps({"protocol": broken_protocol}) + "\n", encoding="utf-8"
-        )
-        with pytest.raises(Exception, match=r"(?i)domainMetadata|domain metadata"):
-            spark.createDataFrame([(2,)], "id BIGINT").write.format("delta").mode("append").save(str(broken_path))
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {mapped_name}").collect()
+
+    # Hand-crafted protocol with `clustering` but missing `domainMetadata` is refused on write.
+    broken_path = tmp_path / "clustered_missing_dm"
+    spark.createDataFrame([(1,)], "id BIGINT").write.format("delta").save(str(broken_path))
+    broken_protocol = {
+        **_effective(broken_path, "protocol"),
+        "minWriterVersion": 7,
+        "writerFeatures": ["clustering"],
+    }
+    (broken_path / "_delta_log" / "00000000000000000001.json").write_text(
+        json.dumps({"protocol": broken_protocol}) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(Exception, match=r"(?i)domainMetadata|domain metadata"):
+        spark.createDataFrame([(2,)], "id BIGINT").write.format("delta").mode("append").save(str(broken_path))
 
 
 def test_early_write_validation_leaves_zero_orphan_parquet_files(spark, tmp_path):
@@ -486,7 +481,9 @@ def test_early_write_validation_leaves_zero_orphan_parquet_files(spark, tmp_path
         "readerFeatures": ["vacuumProtocolCheck"],
         "writerFeatures": ["vacuumProtocolCheck", "icebergCompatV2", "futureFeature"],
     }
-    (p4 / "_delta_log" / "00000000000000000001.json").write_text(json.dumps({"protocol": protocol}) + "\n")
+    (p4 / "_delta_log" / "00000000000000000001.json").write_text(
+        json.dumps({"protocol": protocol}) + "\n", encoding="utf-8"
+    )
     assert spark.read.format("delta").load(str(p4)).collect() == [Row(id=1)]
     before_p4 = sorted(p.relative_to(p4) for p in p4.rglob("*.parquet"))
     with pytest.raises(Exception, match=r"Unsupported table features required") as exc_info:
