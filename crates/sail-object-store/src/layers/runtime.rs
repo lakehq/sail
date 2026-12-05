@@ -270,10 +270,17 @@ impl MultipartUpload for RuntimeAwareMultipartUpload {
     }
 
     async fn complete(&mut self) -> Result<PutResult> {
-        let inner = self.inner.clone();
+        // Acquire the lock before spawning so `Drop` cannot race ahead and abort
+        // before the detached completion starts.
+        let mut inner = self.inner.clone().lock_owned().await;
+        if inner.finished {
+            return Err(object_store::Error::Generic {
+                store: "RuntimeAwareMultipartUpload",
+                source: "multipart upload already finished".into(),
+            });
+        }
         self.handle
             .spawn_detached(async move {
-                let mut inner = inner.lock().await;
                 let result = inner.upload.complete().await;
                 if result.is_ok() {
                     inner.finished = true;
@@ -328,6 +335,7 @@ mod tests {
         started: Arc<Notify>,
         dropped: Arc<Notify>,
         aborted: Arc<AtomicUsize>,
+        completed: Arc<AtomicUsize>,
         released: Arc<Notify>,
         fail_part: bool,
         completion: Option<(Arc<Notify>, Arc<Notify>)>,
@@ -343,6 +351,7 @@ mod tests {
                 started: Arc::new(Notify::new()),
                 dropped: Arc::new(Notify::new()),
                 aborted: Arc::new(AtomicUsize::new(0)),
+                completed: Arc::new(AtomicUsize::new(0)),
                 released: Arc::new(Notify::new()),
                 fail_part: false,
                 completion: None,
@@ -394,6 +403,7 @@ mod tests {
         }
 
         async fn complete(&mut self) -> Result<PutResult> {
+            self.completed.fetch_add(1, Ordering::SeqCst);
             if let Some((started, resume)) = &self.completion {
                 started.notify_one();
                 resume.notified().await;
@@ -515,6 +525,19 @@ mod tests {
         resume.notify_one();
         timeout(Duration::from_secs(5), released.notified()).await?;
         assert_eq!(aborted.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn complete_after_abort_is_rejected() -> Result<(), Box<dyn Error>> {
+        let (inner, _) = RecordingMultipartUpload::new(1);
+        let aborted = inner.aborted.clone();
+        let completed = inner.completed.clone();
+        let mut upload = RuntimeAwareMultipartUpload::new(Box::new(inner), Handle::current());
+        upload.abort().await?;
+        assert!(upload.complete().await.is_err());
+        assert_eq!(aborted.load(Ordering::SeqCst), 1);
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
         Ok(())
     }
 

@@ -71,15 +71,20 @@ impl StreamingQuery {
     }
 
     async fn run(
-        signal: oneshot::Receiver<()>,
+        mut signal: oneshot::Receiver<()>,
         error: watch::Sender<Option<SparkThrowable>>,
         stopped: watch::Sender<bool>,
         mut stream: SendableRecordBatchStream,
         compute: Handle,
     ) {
+        if !matches!(signal.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            drop(stream);
+            let _ = stopped.send(true);
+            return;
+        }
         let error = Arc::new(error);
         let task_error = Arc::clone(&error);
-        let task = compute.spawn_abortable(async move {
+        let mut task = compute.spawn_abortable(async move {
             while let Some(x) = stream.next().await {
                 match x {
                     Ok(_) => {}
@@ -91,8 +96,17 @@ impl StreamingQuery {
             }
         });
         tokio::select! {
-            _ = signal => {}
-            result = task => {
+            _ = signal => {
+                task.abort();
+                if let Err(e) = task.await
+                    && !e.is_cancelled()
+                {
+                    let cause =
+                        CommonErrorCause::Internal(format!("streaming query task failed: {e}"));
+                    let _ = error.send(Some(cause.into()));
+                }
+            }
+            result = &mut task => {
                 if let Err(e) = result {
                     let cause =
                         CommonErrorCause::Internal(format!("streaming query task failed: {e}"));
@@ -338,19 +352,61 @@ impl StreamingQueryAwaitHandleSet {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+
+    use datafusion::arrow::array::RecordBatch;
     use datafusion::arrow::datatypes::Schema;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-    use futures::stream;
+    use futures::Stream;
     use tokio::runtime::Builder;
 
     use super::*;
 
+    struct ProbeStream {
+        polled: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+        on_poll: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl Stream for ProbeStream {
+        type Item = datafusion::common::Result<RecordBatch>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.polled.store(true, Ordering::SeqCst);
+            if let Some(on_poll) = self.on_poll.take() {
+                on_poll();
+            }
+            Poll::Pending
+        }
+    }
+
+    impl Drop for ProbeStream {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn probe_stream(
+        polled: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+        on_poll: Option<Box<dyn FnOnce() + Send>>,
+    ) -> SendableRecordBatchStream {
+        Box::pin(RecordBatchStreamAdapter::new(
+            Arc::new(Schema::empty()),
+            ProbeStream {
+                polled,
+                dropped,
+                on_poll,
+            },
+        ))
+    }
+
     #[test]
-    fn stop_completes_while_compute_is_saturated() -> Result<(), Box<dyn std::error::Error>> {
-        let primary = Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()?;
+    fn stop_aborts_consumer_on_primary_and_waits_for_exit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let primary = Builder::new_current_thread().enable_all().build()?;
         let compute = Builder::new_multi_thread().worker_threads(1).build()?;
         let (started, ready) = oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
@@ -361,7 +417,9 @@ mod tests {
         primary.block_on(ready)?;
 
         let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
-        let stream = RecordBatchStreamAdapter::new(Arc::new(Schema::empty()), stream::pending());
+        let polled = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stream = probe_stream(Arc::clone(&polled), Arc::clone(&dropped), None);
         let id = StreamingQueryId {
             query_id: "q1".to_string(),
             run_id: "r1".to_string(),
@@ -369,21 +427,196 @@ mod tests {
         let mut manager = StreamingQueryManager::new();
         manager.add_query(
             id.clone(),
-            StreamingQuery::new("test".to_string(), vec![], Box::pin(stream), &runtime),
+            StreamingQuery::new("test".to_string(), vec![], stream, &runtime),
         );
-        let await_handle = manager
-            .await_query(&id)?
-            .ok_or("expected await handle for active streaming query")?;
-        manager.stop_query(&id)?;
 
         primary.block_on(async {
+            // On a current-thread runtime, yielding lets the supervisor spawn the consumer
+            // onto the saturated compute runtime and enter `select!`.
+            tokio::task::yield_now().await;
+            manager.stop_query(&id)?;
+            tokio::task::yield_now().await;
+            let await_handle = manager
+                .await_query(&id)?
+                .ok_or("expected await handle for active streaming query")?;
+            assert!(
+                !await_handle
+                    .terminated(Some(Duration::from_millis(50)))
+                    .await?
+            );
+            assert!(manager.get_query_status(&id)?.is_active);
+            assert!(!dropped.load(Ordering::SeqCst));
+
+            release.send(())?;
+            busy.await??;
+
+            let await_handle = manager
+                .await_query(&id)?
+                .ok_or("expected await handle for stopping streaming query")?;
             let terminated =
                 tokio::time::timeout(Duration::from_secs(5), await_handle.terminated(None))
                     .await??;
             assert!(terminated);
             assert!(!manager.get_query_status(&id)?.is_active);
+            assert!(dropped.load(Ordering::SeqCst));
+            assert!(!polled.load(Ordering::SeqCst));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stop_waits_for_in_flight_poll_before_publishing_termination()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary = Builder::new_current_thread().enable_all().build()?;
+        let compute = Builder::new_multi_thread().worker_threads(1).build()?;
+        let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
+
+        let (poll_started_tx, poll_started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let polled = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stream = probe_stream(
+            Arc::clone(&polled),
+            Arc::clone(&dropped),
+            Some(Box::new(move || {
+                let _ = poll_started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            })),
+        );
+        let id = StreamingQueryId {
+            query_id: "q2".to_string(),
+            run_id: "r2".to_string(),
+        };
+        let mut manager = StreamingQueryManager::new();
+        manager.add_query(
+            id.clone(),
+            StreamingQuery::new("test".to_string(), vec![], stream, &runtime),
+        );
+
+        primary.block_on(async {
+            poll_started_rx.await?;
+            manager.stop_query(&id)?;
+            tokio::task::yield_now().await;
+            let await_handle = manager
+                .await_query(&id)?
+                .ok_or("expected await handle for active streaming query")?;
+            assert!(
+                !await_handle
+                    .terminated(Some(Duration::from_millis(50)))
+                    .await?
+            );
+            assert!(manager.get_query_status(&id)?.is_active);
+            assert!(!dropped.load(Ordering::SeqCst));
+
+            release_tx.send(())?;
+
+            let await_handle = manager
+                .await_query(&id)?
+                .ok_or("expected await handle for stopping streaming query")?;
+            let terminated =
+                tokio::time::timeout(Duration::from_secs(5), await_handle.terminated(None))
+                    .await??;
+            assert!(terminated);
+            assert!(!manager.get_query_status(&id)?.is_active);
+            assert!(polled.load(Ordering::SeqCst));
+            assert!(dropped.load(Ordering::SeqCst));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stop_before_consumer_spawn_skips_compute() -> Result<(), Box<dyn std::error::Error>> {
+        let primary = Builder::new_current_thread().enable_all().build()?;
+        let compute = Builder::new_multi_thread().worker_threads(1).build()?;
+        let (started, ready) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let busy = compute.spawn(async move {
+            let _ = started.send(());
+            blocked.recv_timeout(Duration::from_secs(10))
+        });
+        primary.block_on(ready)?;
+
+        let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
+        let polled = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stream = probe_stream(Arc::clone(&polled), Arc::clone(&dropped), None);
+        let id = StreamingQueryId {
+            query_id: "q3".to_string(),
+            run_id: "r3".to_string(),
+        };
+        let mut manager = StreamingQueryManager::new();
+        manager.add_query(
+            id.clone(),
+            StreamingQuery::new("test".to_string(), vec![], stream, &runtime),
+        );
+        // Stop before `primary.block_on` polls `StreamingQuery::run`.
+        manager.stop_query(&id)?;
+
+        primary.block_on(async {
+            let await_handle = manager
+                .await_query(&id)?
+                .ok_or("expected await handle for streaming query")?;
+            let terminated =
+                tokio::time::timeout(Duration::from_secs(5), await_handle.terminated(None))
+                    .await??;
+            assert!(terminated);
+            assert!(!manager.get_query_status(&id)?.is_active);
+            assert!(dropped.load(Ordering::SeqCst));
+            assert!(!polled.load(Ordering::SeqCst));
             release.send(())?;
             busy.await??;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stop_preserves_in_flight_panic() -> Result<(), Box<dyn std::error::Error>> {
+        let primary = Builder::new_current_thread().enable_all().build()?;
+        let compute = Builder::new_multi_thread().worker_threads(1).build()?;
+        let runtime = RuntimeHandle::new(primary.handle().clone(), compute.handle().clone());
+
+        let (poll_started_tx, poll_started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let polled = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stream = probe_stream(
+            Arc::clone(&polled),
+            Arc::clone(&dropped),
+            Some(Box::new(move || {
+                let _ = poll_started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                std::panic::resume_unwind(Box::new("streaming in-flight panic"));
+            })),
+        );
+        let id = StreamingQueryId {
+            query_id: "q4".to_string(),
+            run_id: "r4".to_string(),
+        };
+        let mut manager = StreamingQueryManager::new();
+        manager.add_query(
+            id.clone(),
+            StreamingQuery::new("test".to_string(), vec![], stream, &runtime),
+        );
+
+        primary.block_on(async {
+            poll_started_rx.await?;
+            manager.stop_query(&id)?;
+            tokio::task::yield_now().await;
+            release_tx.send(())?;
+
+            let await_handle = manager
+                .await_query(&id)?
+                .ok_or("expected await handle for stopping streaming query")?;
+            let terminated =
+                tokio::time::timeout(Duration::from_secs(5), await_handle.terminated(None))
+                    .await??;
+            assert!(terminated);
+            assert!(!manager.get_query_status(&id)?.is_active);
+            let error = manager
+                .get_query_error(&id)?
+                .ok_or("expected streaming query panic error")?;
+            assert!(error.message().contains("streaming in-flight panic"));
+            assert!(dropped.load(Ordering::SeqCst));
             Ok(())
         })
     }

@@ -9,6 +9,7 @@ use datafusion_common::{DataFusionError, Result, plan_err};
 use object_store::ObjectStoreExt;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
+use sail_common::runtime::HandleExt;
 use sail_common_datafusion::catalog::{ReplacementAuthority, TableReplacement};
 use sail_common_datafusion::error::CommitRequiresReplanningError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -1089,7 +1090,10 @@ async fn publish_rest_replacement_snapshot(
             DataFusionError::Plan("Missing REST replacement execution binding".into())
         })?;
     // This task owns publication and cleanup. A cancelled caller cannot delete committed manifests.
-    tokio::spawn(async move {
+    context
+        .runtime_handle()
+        .primary()
+        .spawn_detached(async move {
         snapshot.publication_started();
         match commit_catalog_updates(&manager, &replacement.catalog.catalog_table, &execution, requirements, updates).await {
             Ok(CatalogCommitOutcome::Committed(response)) => {

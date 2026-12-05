@@ -2553,6 +2553,7 @@ mod tests {
                     write.publisher = Publisher::Multipart {
                         store: Arc::clone(&write.store) as Arc<dyn ObjectStore>,
                         multipart: Arc::new(OkAbortMultipart(Arc::clone(&write.store))),
+                        runtime: RuntimeHandle::try_current().ok(),
                     };
                     let old = ["table/_SUCCESS", "table/old.parquet"];
                     for path in old {

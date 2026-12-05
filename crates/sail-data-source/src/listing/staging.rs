@@ -87,6 +87,8 @@ use object_store::{
     MultipartId, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, PutResult, UploadPart,
     WriteMultipart,
 };
+use sail_common::runtime::{HandleExt, RuntimeHandle};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -168,6 +170,7 @@ pub enum Publisher {
     Multipart {
         store: Arc<dyn ObjectStore>,
         multipart: Arc<dyn MultipartStore>,
+        runtime: Option<RuntimeHandle>,
     },
 }
 
@@ -193,7 +196,11 @@ impl Publisher {
             .transpose()?
             .flatten();
         Ok(match multipart {
-            Some(multipart) => Self::Multipart { store, multipart },
+            Some(multipart) => Self::Multipart {
+                store,
+                multipart,
+                runtime: context.try_runtime_handle(),
+            },
             None => Self::Rename { store },
         })
     }
@@ -232,12 +239,15 @@ impl Publisher {
                     size: 0,
                 }
             }
-            Self::Multipart { multipart, .. } => {
+            Self::Multipart {
+                multipart, runtime, ..
+            } => {
                 let parts = Arc::new(UploadedParts {
                     buffered: Arc::clone(&buffered),
                     ..Default::default()
                 });
-                let upload = DeferredUpload::new(Arc::clone(multipart), location, &parts);
+                let upload =
+                    DeferredUpload::new(Arc::clone(multipart), location, &parts, runtime.clone());
                 UploadState::Multipart {
                     writer: Box::new(WriteMultipart::new_with_chunk_size(
                         Box::new(upload),
@@ -577,6 +587,7 @@ struct DeferredUpload {
     store: Arc<dyn MultipartStore>,
     location: Path,
     parts: Arc<UploadedParts>,
+    runtime: Option<RuntimeHandle>,
     created: Option<CreatedUpload>,
     next_part: usize,
     /// Whether the upload is no longer owned by this.
@@ -597,12 +608,18 @@ impl fmt::Debug for DeferredUpload {
 }
 
 impl DeferredUpload {
-    fn new(store: Arc<dyn MultipartStore>, location: Path, parts: &Arc<UploadedParts>) -> Self {
+    fn new(
+        store: Arc<dyn MultipartStore>,
+        location: Path,
+        parts: &Arc<UploadedParts>,
+        runtime: Option<RuntimeHandle>,
+    ) -> Self {
         let (in_flight, ended) = mpsc::channel(1);
         Self {
             store,
             location,
             parts: Arc::clone(parts),
+            runtime,
             created: None,
             next_part: 0,
             released: false,
@@ -714,10 +731,12 @@ impl MultipartUpload for DeferredUpload {
 
 impl Drop for DeferredUpload {
     fn drop(&mut self) {
-        if let Some(abort) = self.release()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(abort);
+        if let Some(abort) = self.release() {
+            if let Some(runtime) = &self.runtime {
+                runtime.primary().spawn_detached(abort);
+            } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_detached(abort);
+            }
         }
     }
 }
@@ -1035,6 +1054,7 @@ mod tests {
         let publisher = Publisher::Multipart {
             store: Arc::new(object_store::memory::InMemory::new()),
             multipart: Arc::clone(&blocks) as Arc<dyn MultipartStore>,
+            runtime: RuntimeHandle::try_current().ok(),
         };
         let location = Path::from("table/p=1/file.parquet");
         let mut attempts = vec![];
@@ -1095,6 +1115,109 @@ mod tests {
                 "{multipart:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_deferred_upload_aborts_on_primary_runtime() -> Result<()> {
+        let primary = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let compute = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let primary_id = primary.handle().id();
+        let compute_id = compute.handle().id();
+        let (aborted_tx, aborted_rx) = std::sync::mpsc::channel();
+
+        #[derive(Debug)]
+        struct RecordingAbortStore {
+            aborted_tx: Mutex<Option<std::sync::mpsc::Sender<tokio::runtime::Id>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl MultipartStore for RecordingAbortStore {
+            async fn create_multipart(&self, _path: &Path) -> object_store::Result<MultipartId> {
+                Ok("u1".to_string())
+            }
+
+            async fn put_part(
+                &self,
+                _path: &Path,
+                _id: &MultipartId,
+                _part_idx: usize,
+                _data: PutPayload,
+            ) -> object_store::Result<PartId> {
+                Ok(PartId {
+                    content_id: "p0".to_string(),
+                })
+            }
+
+            async fn complete_multipart(
+                &self,
+                _path: &Path,
+                _id: &MultipartId,
+                _parts: Vec<PartId>,
+            ) -> object_store::Result<PutResult> {
+                Ok(PutResult {
+                    e_tag: None,
+                    version: None,
+                    extensions: Default::default(),
+                })
+            }
+
+            async fn abort_multipart(
+                &self,
+                _path: &Path,
+                _id: &MultipartId,
+            ) -> object_store::Result<()> {
+                if let Some(tx) = self
+                    .aborted_tx
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take())
+                {
+                    let _ = tx.send(tokio::runtime::Handle::current().id());
+                }
+                Ok(())
+            }
+        }
+
+        let store = Arc::new(RecordingAbortStore {
+            aborted_tx: Mutex::new(Some(aborted_tx)),
+        });
+        let publisher = Publisher::Multipart {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            multipart: store,
+            runtime: Some(RuntimeHandle::new(
+                primary.handle().clone(),
+                compute.handle().clone(),
+            )),
+        };
+
+        compute.block_on(async {
+            let mut upload = publisher.upload(
+                &Path::from("table"),
+                &WRITE_ID,
+                Path::from("table/p=1/file.parquet"),
+                4,
+                1,
+            );
+            upload.put(Bytes::from_static(b"abcd")).await?;
+            drop(upload);
+            Ok::<_, DataFusionError>(())
+        })?;
+
+        let abort_runtime_id = aborted_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        assert_eq!(abort_runtime_id, primary_id);
+        assert_ne!(abort_runtime_id, compute_id);
         Ok(())
     }
 }
