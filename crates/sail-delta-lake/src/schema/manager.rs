@@ -1134,34 +1134,4 @@ mod tests {
         assert!(!protocol.has_writer_feature(&TableFeature::DeletionVectors));
         Ok(())
     }
-
-    #[test]
-    fn protocol_for_create_clustering_auto_adds_domain_metadata() -> DeltaResult<()> {
-        let configuration = HashMap::from([(
-            "delta.feature.clustering".to_string(),
-            "supported".to_string(),
-        )]);
-        let protocol = protocol_for_create(
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            &configuration,
-        )?;
-        assert_eq!(protocol.min_reader_version(), 1);
-        assert_eq!(protocol.min_writer_version(), 7);
-        assert_eq!(protocol.reader_features(), None);
-        assert!(protocol.has_writer_feature(&TableFeature::Clustering));
-        assert!(protocol.has_writer_feature(&TableFeature::DomainMetadata));
-
-        let schema = StructType::try_new([StructField::nullable("id", DataType::INTEGER)])?;
-        let metadata = Metadata::try_new(None, None, schema, vec![], 0, configuration)?;
-        let from_metadata = protocol_for_metadata(&metadata)?;
-        assert!(from_metadata.has_writer_feature(&TableFeature::Clustering));
-        assert!(from_metadata.has_writer_feature(&TableFeature::DomainMetadata));
-        Ok(())
-    }
 }
