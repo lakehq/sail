@@ -172,3 +172,28 @@ Feature: Iceberg REST catalog view operations
       """
     Then query result row where "col_name" is "Comment" has "data_type" equal to "view comment"
     Then query result row where "col_name" is "View Text" has "data_type" containing "SELECT"
+
+  Scenario: Inserting into an Iceberg REST view fails cleanly
+    Given statement
+      """
+      CREATE TABLE iceberg_view_test.insert_src (id INT) USING iceberg
+      """
+    Given statement
+      """
+      INSERT INTO iceberg_view_test.insert_src VALUES (1)
+      """
+    Given statement
+      """
+      CREATE VIEW iceberg_view_test.insert_view AS SELECT id FROM iceberg_view_test.insert_src
+      """
+    Given statement with error (?i)(view|not supported|cannot|table)
+      """
+      INSERT INTO iceberg_view_test.insert_view VALUES (2)
+      """
+    When query
+      """
+      SELECT id FROM iceberg_view_test.insert_src
+      """
+    Then query result
+      | id |
+      | 1  |

@@ -67,6 +67,9 @@ pub struct IcebergWriteContext {
     pub base_table: Option<IcebergBaseWriteContext>,
     pub writer_schema: IcebergSchema,
     pub writer_partition_spec: Option<PartitionSpec>,
+    /// Raw table directory URI preserving literal spaces/UTF-8 from base metadata when available.
+    #[serde(default)]
+    pub table_location: Option<String>,
     pub data_location: String,
     pub commit_writer_schema: bool,
     pub commit_writer_partition_spec: bool,
@@ -307,6 +310,8 @@ pub fn prepare_iceberg_write_context(
         base_table: base_metadata.map(IcebergBaseWriteContext::from_metadata),
         writer_schema,
         writer_partition_spec,
+        table_location: base_metadata
+            .map(|metadata| crate::utils::raw_table_directory_uri(table_url, &metadata.location)),
         data_location,
         commit_writer_schema,
         commit_writer_partition_spec,

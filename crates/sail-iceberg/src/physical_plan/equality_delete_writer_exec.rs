@@ -215,7 +215,11 @@ impl ExecutionPlan for IcebergEqualityDeleteWriterExec {
                 ));
             }
             let data_location = write_context.data_location()?;
-            let data_store_ctx = delete_writer_common::store_context(&context, &data_location)?;
+            let data_store_ctx = delete_writer_common::store_context(
+                &context,
+                &data_location,
+                &write_context.data_location,
+            )?;
 
             // TODO: Prefer identifier/configured equality fields over full-row keys.
             let delete_spec = EqualityDeleteSpec::full_row(current_schema, &input_schema)?;
@@ -261,7 +265,7 @@ impl ExecutionPlan for IcebergEqualityDeleteWriterExec {
 
             let delete_file = write_equality_delete_file(
                 &data_store_ctx,
-                &data_location,
+                &write_context.data_location,
                 writer,
                 default_spec.spec_id(),
                 total_rows,
@@ -444,7 +448,7 @@ fn project_delete_batch(
 
 async fn write_equality_delete_file(
     data_store_ctx: &crate::io::StoreContext,
-    data_url: &Url,
+    data_location: &str,
     writer: ArrowParquetWriter,
     partition_spec_id: i32,
     total_rows: u64,
@@ -452,7 +456,7 @@ async fn write_equality_delete_file(
 ) -> Result<DataFile> {
     let mut delete_file = delete_writer_common::write_delete_parquet_file(
         data_store_ctx,
-        data_url,
+        data_location,
         "equality-delete",
         writer,
         partition_spec_id,

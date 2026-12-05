@@ -1293,7 +1293,7 @@ impl RewritePositionDeleteFiles {
                     continue;
                 }
                 let (state_entries, mut state_guard) = state.tracked.into_parts();
-                let mut encoder = DeletionVectorEncoder::new(&data_url, puffin_target);
+                let mut encoder = DeletionVectorEncoder::new(data_url.as_str(), puffin_target);
                 let mut encoder_guard = MemoryGuard::new(Arc::clone(&memory_tracker));
                 for (file_path, (positions, entry_bytes)) in state_entries {
                     if positions.is_empty() {
@@ -4179,7 +4179,7 @@ mod tests {
         let mut map = TrackedPositionMap::new(Arc::clone(&tracker));
         map.union_bitmap(path, bitmap).expect("union");
         let (entries, mut state_guard) = map.into_parts();
-        let mut encoder = DeletionVectorEncoder::new(&data_url, 64 * 1024 * 1024);
+        let mut encoder = DeletionVectorEncoder::new(data_url.as_str(), 64 * 1024 * 1024);
         let mut encoder_guard = MemoryGuard::new(Arc::clone(&tracker));
         for (file_path, (positions, bytes)) in entries {
             assert!(

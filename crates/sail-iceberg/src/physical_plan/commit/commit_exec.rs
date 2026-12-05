@@ -860,10 +860,16 @@ impl ExecutionPlan for IcebergCommitExec {
                 partition_spec: commit_meta.partition_spec,
             };
             if let Some(replacement) = table_replacement {
+                let replacement_table_uri = crate::utils::raw_table_directory_uri(
+                    &table_url,
+                    &replacement.metadata.location,
+                );
+                let replacement_store_ctx =
+                    StoreContext::from_raw_location(object_store.clone(), &replacement_table_uri)?;
                 crate::operations::replacement::commit_replacement(
                     &context,
                     &table_url,
-                    &store_ctx,
+                    &replacement_store_ctx,
                     replacement,
                     &commit_info,
                 )
@@ -1089,7 +1095,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     })?;
                     if let Some(starting_snapshot_id) = expected_snapshot_id {
                         validate_dynamic_partition_overwrite(
-                            &store_ctx,
+                            &commit_store_ctx,
                             &table_meta,
                             &commit_target,
                             starting_snapshot_id,
@@ -1099,9 +1105,12 @@ impl ExecutionPlan for IcebergCommitExec {
                         )
                         .await?;
                     }
-                    let live_data_files =
-                        Self::current_live_data_files(&store_ctx, &table_meta, &commit_target)
-                            .await?;
+                    let live_data_files = Self::current_live_data_files(
+                        &commit_store_ctx,
+                        &table_meta,
+                        &commit_target,
+                    )
+                    .await?;
                     removed_data_file_paths = Self::dynamic_partition_overwrite_paths(
                         &commit_info.data_files,
                         &live_data_files,
@@ -1122,7 +1131,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         )
                     })?;
                     validate_predicate_overwrite(
-                        &store_ctx,
+                        &commit_store_ctx,
                         &table_meta,
                         &commit_target,
                         starting_snapshot_id,
@@ -1227,7 +1236,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 // prepare the first snapshot; otherwise build on top of the current snapshot.
                 let mut prepared_snapshot = if let Some(snapshot) = maybe_snapshot {
                     let tx = Transaction::new(
-                        commit_table_uri,
+                        commit_table_uri.clone(),
                         snapshot,
                         table_meta.last_sequence_number,
                     );
@@ -1410,7 +1419,12 @@ impl ExecutionPlan for IcebergCommitExec {
                     ),
                 )
                 .and_then(|()| {
-                    MetadataFileCommit::prepare(&table_url, &table_meta, next_version, style)
+                    MetadataFileCommit::prepare_at_uri(
+                        &commit_table_uri,
+                        &table_meta,
+                        next_version,
+                        style,
+                    )
                 });
                 let prepared_metadata = match prepared_metadata {
                     Ok(metadata) => metadata,

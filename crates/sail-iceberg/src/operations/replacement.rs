@@ -399,6 +399,16 @@ async fn validate_base(
     Ok(())
 }
 
+fn replacement_store_context(
+    base_store: Arc<dyn object_store::ObjectStore>,
+    table_url: &Url,
+    metadata: &TableMetadata,
+) -> Result<(String, StoreContext)> {
+    let raw_table_uri = crate::utils::raw_table_directory_uri(table_url, &metadata.location);
+    let store = StoreContext::from_raw_location(base_store, &raw_table_uri)?;
+    Ok((raw_table_uri, store))
+}
+
 pub(crate) async fn commit_replacement(
     context: &Arc<TaskContext>,
     table_url: &Url,
@@ -406,22 +416,25 @@ pub(crate) async fn commit_replacement(
     replacement: IcebergTableReplacement,
     commit: &IcebergCommitInfo,
 ) -> Result<()> {
+    let (raw_table_uri, store) =
+        replacement_store_context(store.base.clone(), table_url, &replacement.metadata)?;
     if replacement.catalog.authority.rest_metadata().is_some() {
-        return commit_rest_replacement(context, table_url, store, replacement, commit).await;
+        return commit_rest_replacement(context, table_url, &store, replacement, commit).await;
     }
     if replacement.catalog.authority.is_metadata_location_cas() {
         return commit_metadata_location_cas_replacement(
             context,
             table_url,
-            store,
+            &raw_table_uri,
+            &store,
             replacement,
             commit,
         )
         .await;
     }
-    validate_base(store, table_url, replacement.base_metadata_file.as_deref()).await?;
+    validate_base(&store, table_url, replacement.base_metadata_file.as_deref()).await?;
     let mut metadata = replacement.metadata;
-    let mut snapshot = prepare_bootstrap_snapshot(table_url, store, commit, &metadata).await?;
+    let mut snapshot = prepare_bootstrap_snapshot(table_url, &store, commit, &metadata).await?;
     let previous = replacement
         .base_metadata_file
         .as_ref()
@@ -467,8 +480,8 @@ pub(crate) async fn commit_replacement(
         .as_deref()
         .and_then(metadata_file_version_from_path)
         .map_or(1, |version| version + 1);
-    let publication = MetadataFileCommit::prepare(
-        table_url,
+    let publication = MetadataFileCommit::prepare_at_uri(
+        &raw_table_uri,
         &metadata,
         version,
         MetadataFileStyle::Versioned(replacement.base_codec),
@@ -484,7 +497,6 @@ pub(crate) async fn commit_replacement(
         .push(("metadata_location".into(), publication.location().into()));
     let manager = context.extension::<CatalogManager>()?;
     let table_url = table_url.clone();
-    let store = store.clone();
     let base = replacement.base_metadata_file;
     manager
         .publish_table_replacement(
@@ -529,6 +541,7 @@ pub(crate) async fn commit_replacement(
 async fn commit_metadata_location_cas_replacement(
     context: &Arc<TaskContext>,
     table_url: &Url,
+    raw_table_uri: &str,
     store: &StoreContext,
     replacement: IcebergTableReplacement,
     commit: &IcebergCommitInfo,
@@ -584,8 +597,12 @@ async fn commit_metadata_location_cas_replacement(
         .as_deref()
         .map(|location| metadata_file_version_from_path(location).map_or(1, |v| v + 1))
         .unwrap_or(0);
-    let publication =
-        MetadataFileCommit::prepare(table_url, &metadata, version, MetadataFileStyle::Unique)?;
+    let publication = MetadataFileCommit::prepare_at_uri(
+        raw_table_uri,
+        &metadata,
+        version,
+        MetadataFileStyle::Unique,
+    )?;
     match publication.write(store).await {
         Ok(MetadataWriteOutcome::Written) => {}
         Ok(MetadataWriteOutcome::Conflict) => {
@@ -1253,7 +1270,8 @@ pub(crate) async fn commit_empty_replacement(
                     .runtime_env()
                     .object_store_registry
                     .get_store(&table_url)?;
-                let store = StoreContext::new(object_store, &table_url)?;
+                let (_, store) =
+                    replacement_store_context(object_store, &table_url, &replacement.metadata)?;
                 return publish_rest_replacement_snapshot(
                     context,
                     &table_url,
@@ -1327,18 +1345,19 @@ pub(crate) async fn commit_empty_replacement(
                 .as_deref()
                 .map(|location| metadata_file_version_from_path(location).map_or(1, |v| v + 1))
                 .unwrap_or(0);
-            let publication = MetadataFileCommit::prepare(
-                &table_url,
-                &metadata,
-                version,
-                MetadataFileStyle::Unique,
-            )?;
             let object_store = context
                 .runtime_env()
                 .object_store_registry
                 .get_store(&table_url)
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
-            let store = StoreContext::new(object_store, &table_url)?;
+            let (raw_table_uri, store) =
+                replacement_store_context(object_store, &table_url, &metadata)?;
+            let publication = MetadataFileCommit::prepare_at_uri(
+                &raw_table_uri,
+                &metadata,
+                version,
+                MetadataFileStyle::Unique,
+            )?;
             match publication.write(&store).await {
                 Ok(MetadataWriteOutcome::Written) => {}
                 Ok(MetadataWriteOutcome::Conflict) => {
