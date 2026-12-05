@@ -197,10 +197,11 @@ impl ProtocolChecker {
         Ok(())
     }
 
-    fn unsupported_reader_features_for_valid_protocol(
+    pub(crate) fn unsupported_reader_features(
         &self,
         protocol: &Protocol,
     ) -> Result<Vec<TableFeature>, TransactionError> {
+        self.validate_feature_lists(protocol)?;
         let Some(features) = self.required_reader_features(protocol)? else {
             return Ok(vec![]);
         };
@@ -210,10 +211,11 @@ impl ProtocolChecker {
             .collect::<Vec<_>>())
     }
 
-    fn unsupported_writer_features_for_valid_protocol(
+    pub(crate) fn unsupported_writer_features(
         &self,
         protocol: &Protocol,
     ) -> Result<Vec<TableFeature>, TransactionError> {
+        self.validate_feature_lists(protocol)?;
         let Some(features) = self.required_writer_features(protocol)? else {
             return Ok(vec![]);
         };
@@ -227,20 +229,31 @@ impl ProtocolChecker {
         if self.validate_feature_lists(protocol).is_err() {
             return true;
         }
-        let reader_unsupported = self
-            .unsupported_reader_features_for_valid_protocol(protocol)
-            .map(|features| !features.is_empty())
-            .unwrap_or(true);
-        let writer_unsupported = self
-            .unsupported_writer_features_for_valid_protocol(protocol)
-            .map(|features| !features.is_empty())
-            .unwrap_or(true);
-        reader_unsupported || writer_unsupported
+        let reader_unsupported = match protocol.min_reader_version() {
+            1..=2 => false,
+            3 => protocol
+                .reader_features()
+                .unwrap_or(&[])
+                .iter()
+                .any(|feature| !self.reader_features.contains(feature)),
+            _ => true,
+        };
+        if reader_unsupported {
+            return true;
+        }
+        match protocol.min_writer_version() {
+            1..=6 => false,
+            7 => protocol
+                .writer_features()
+                .unwrap_or(&[])
+                .iter()
+                .any(|feature| !self.writer_features.contains(feature)),
+            _ => true,
+        }
     }
 
     pub fn can_read_from_protocol(&self, protocol: &Protocol) -> Result<(), TransactionError> {
-        self.validate_feature_lists(protocol)?;
-        let diff = self.unsupported_reader_features_for_valid_protocol(protocol)?;
+        let diff = self.unsupported_reader_features(protocol)?;
         if !diff.is_empty() {
             return Err(TransactionError::UnsupportedTableFeatures(diff));
         }
@@ -314,9 +327,8 @@ impl ProtocolChecker {
     }
 
     pub fn can_write_to_protocol(&self, protocol: &Protocol) -> Result<(), TransactionError> {
-        self.validate_feature_lists(protocol)?;
         // NOTE: writers must always support all required reader features
-        let mut reader_diff = self.unsupported_reader_features_for_valid_protocol(protocol)?;
+        let mut reader_diff = self.unsupported_reader_features(protocol)?;
         // catalogManaged is unsafe for data reads until catalog-ratified commits are replayed,
         // but writes can proceed through the catalog-managed commit path when the protocol also
         // declares the matching writer feature.
@@ -328,7 +340,7 @@ impl ProtocolChecker {
         if !reader_diff.is_empty() {
             return Err(TransactionError::UnsupportedTableFeatures(reader_diff));
         }
-        let diff = self.unsupported_writer_features_for_valid_protocol(protocol)?;
+        let diff = self.unsupported_writer_features(protocol)?;
         if !diff.is_empty() {
             return Err(TransactionError::UnsupportedTableFeatures(diff));
         }
