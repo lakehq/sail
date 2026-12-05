@@ -445,7 +445,7 @@ impl<'s> BaseStatsSelector<'_, 's> {
                     let included = included_by_config
                         || (track_physical
                             && self.required_physical_columns.iter().any(|req| {
-                                physical_path_starts_with(
+                                column_path_starts_with(
                                     self.physical_path.as_slice(),
                                     req.path(),
                                     required_case_insensitive,
@@ -547,10 +547,10 @@ fn min_max_stats_schema(schema: &StructType) -> Option<StructType> {
 fn should_include_column(column_path: &[&str], column_names: &[ColumnName]) -> bool {
     column_names
         .iter()
-        .any(|name| physical_path_starts_with(column_path, name.path(), true))
+        .any(|name| column_path_starts_with(column_path, name.path(), true))
 }
 
-pub(crate) fn physical_path_starts_with<A: AsRef<str>>(
+pub(crate) fn column_path_starts_with<A: AsRef<str>>(
     column_path: &[A],
     prefix: &[String],
     case_insensitive: bool,
