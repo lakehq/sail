@@ -6154,6 +6154,7 @@ impl RemoteExecutionCodec {
                 .map_err(|_| {
                     plan_datafusion_err!("identity writer partition count is too large")
                 })?,
+            reads_target_table: context.reads_target_table,
         })
     }
 
@@ -6177,6 +6178,7 @@ impl RemoteExecutionCodec {
             identity_writer_partitions: context
                 .identity_writer_partitions
                 .map(|count| count as u64),
+            reads_target_table: context.reads_target_table,
         })
     }
 
@@ -7423,18 +7425,23 @@ mod tests {
                     .is_err()
             );
         }
-        let commit = DeltaCommitContext {
-            identity_columns_to_track: vec!["positive".into()],
-            identity_writer_partitions: Some(19),
-            ..Default::default()
-        };
-        let decoded = codec
-            .try_decode_delta_commit_context(&codec.try_encode_delta_commit_context(&commit)?)?;
-        assert_eq!(
-            decoded.identity_columns_to_track,
-            commit.identity_columns_to_track
-        );
-        assert_eq!(decoded.identity_writer_partitions, Some(19));
+        for reads_target_table in [false, true] {
+            let commit = DeltaCommitContext {
+                identity_columns_to_track: vec!["positive".into()],
+                identity_writer_partitions: Some(19),
+                reads_target_table,
+                ..Default::default()
+            };
+            let decoded = codec.try_decode_delta_commit_context(
+                &codec.try_encode_delta_commit_context(&commit)?,
+            )?;
+            assert_eq!(
+                decoded.identity_columns_to_track,
+                commit.identity_columns_to_track
+            );
+            assert_eq!(decoded.identity_writer_partitions, Some(19));
+            assert_eq!(decoded.reads_target_table, reads_target_table);
+        }
         Ok(())
     }
 
@@ -8726,7 +8733,10 @@ mod tests {
                     input.schema(),
                     PhysicalSinkMode::Append,
                     None,
-                    DeltaCommitContext::default(),
+                    DeltaCommitContext {
+                        reads_target_table: matches!(output, CommandOutput::Empty),
+                        ..Default::default()
+                    },
                     None,
                 )
                 .with_output(output),
@@ -8738,12 +8748,13 @@ mod tests {
             let bytes = try_encode_physical_plan(&codec, rebuilt)?;
             let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
             assert_eq!(decoded.schema(), output.schema());
+            let decoded_commit = decoded
+                .downcast_ref::<DeltaCommitExec>()
+                .ok_or_else(|| plan_datafusion_err!("expected Delta commit"))?;
+            assert_eq!(decoded_commit.output(), output);
             assert_eq!(
-                decoded
-                    .downcast_ref::<DeltaCommitExec>()
-                    .ok_or_else(|| plan_datafusion_err!("expected Delta commit"))?
-                    .output(),
-                output
+                decoded_commit.commit_context().reads_target_table,
+                matches!(output, CommandOutput::Empty)
             );
         }
         for output in [CommandOutput::Empty, CommandOutput::Count] {

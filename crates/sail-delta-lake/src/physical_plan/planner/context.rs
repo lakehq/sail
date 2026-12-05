@@ -62,6 +62,8 @@ pub struct DeltaPlannerConfig {
     pub replace_table: bool,
     /// The protocol and the metadata of a table that the first commit of the write creates.
     pub create_actions: Option<(Protocol, Metadata)>,
+    /// Whether the statement read its own target table at the current snapshot.
+    pub reads_target_table: bool,
 }
 
 impl DeltaPlannerConfig {
@@ -92,6 +94,7 @@ impl DeltaPlannerConfig {
             replacement: None,
             replace_table: false,
             create_actions: None,
+            reads_target_table: false,
         }
     }
 
@@ -164,6 +167,11 @@ impl DeltaPlannerConfig {
         lakehouse_table: Option<LakehouseExecutionContext>,
     ) -> Self {
         self.lakehouse_table = lakehouse_table;
+        self
+    }
+
+    pub fn with_reads_target_table(mut self, reads_target_table: bool) -> Self {
+        self.reads_target_table = reads_target_table;
         self
     }
 }
@@ -263,11 +271,13 @@ impl<'a> PlannerContext<'a> {
             .map(|snapshot| DeltaCommitContext::from_snapshot(snapshot.as_ref()))
             .unwrap_or_default();
         context.identity_columns_to_track = self.config.identity_columns_to_track.clone();
+        context.reads_target_table = self.config.reads_target_table;
         context
     }
 
     pub fn configure_write_commit(&self, context: &mut DeltaCommitContext) {
         context.identity_columns_to_track = self.config.identity_columns_to_track.clone();
+        context.reads_target_table = self.config.reads_target_table;
         context.transaction = self
             .options()
             .txn_app_id

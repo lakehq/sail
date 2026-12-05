@@ -1653,6 +1653,162 @@ async fn write_that_is_not_a_blind_append_fails_when_the_table_changed_since_it_
     assert_eq!(commit.latest_table_version(), 1);
 }
 
+#[tokio::test]
+async fn self_reading_append_sets_is_blind_append_false_and_conflicts_on_concurrent_delete() {
+    use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
+    use crate::delta_log::{StorageConfig, default_logstore};
+    use crate::snapshot::DeltaSnapshotConfig;
+    use crate::spec::{Add, CommitAction, DeltaOperation, SaveMode};
+    use crate::table::DeltaSnapshot;
+    use crate::transaction::CommitProperties;
+
+    const REMOVE_ACTION: &str =
+        r#"{"remove":{"path":"a.parquet","deletionTimestamp":10,"dataChange":true}}"#;
+
+    async fn run_self_reading_append(
+        steps: Vec<CommitStep>,
+        reads_target_table: bool,
+        resolved: Resolved,
+    ) -> ScriptedCommit {
+        let store = Arc::new(InMemory::new());
+        let configuration = r#","delta.enableInCommitTimestamps":"true""#;
+        let version_0 = format!(
+            "{EMPTY_COMMIT}{}",
+            version_0_actions(CATALOG_MANAGED_PROTOCOL, configuration)
+        );
+        store
+            .put(
+                &Path::from(format!("_delta_log/{}", published_commit(0))),
+                version_0.into(),
+            )
+            .await
+            .unwrap();
+        let latest = ratified(0, &[]);
+        let catalog = Arc::new(UnityManagedCatalog {
+            location: "memory:///",
+            script: Some(CommitScript {
+                store: store.clone(),
+                steps: Mutex::new(steps.into()),
+                ratified: Mutex::new(latest.clone()),
+                requests: Mutex::new(vec![]),
+            }),
+            ..UnityManagedCatalog::new(
+                told(Yes, (resolved != Resolved::NotReturned).then_some(latest)),
+                None,
+            )
+        });
+        let (session, context) = resolve_table(&catalog, LakehouseOperation::Write).await;
+        let table_url = Url::parse(catalog.location).unwrap();
+        let object_store = store.clone() as Arc<dyn ObjectStore>;
+        let log_store = default_logstore(
+            object_store.clone(),
+            object_store,
+            &table_url,
+            &StorageConfig,
+        );
+        let table = DeltaCatalogManagedTable::from_context(&context).unwrap();
+        let snapshot = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig {
+                    require_files: false,
+                    ..Default::default()
+                },
+                Some(0),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        if let Resolved::Stale(actions) = resolved {
+            catalog
+                .script
+                .as_ref()
+                .unwrap()
+                .ratify_winner(actions)
+                .await;
+        }
+        let operation = DeltaOperation::Write {
+            mode: SaveMode::Append,
+            partition_by: None,
+            predicate: None,
+        };
+        let add = Add {
+            path: "self-read.parquet".to_string(),
+            size: 5,
+            data_change: true,
+            ..Default::default()
+        };
+        let state = session.state();
+        let result = DeltaCatalogCommitCoordinator::new(&state, &context)
+            .commit_actions(
+                &table,
+                &log_store,
+                Some(snapshot),
+                &[CommitAction::Add(add)],
+                &operation,
+                CommitProperties::default().with_reads_target_table(reads_target_table),
+            )
+            .await;
+        ScriptedCommit {
+            catalog,
+            store,
+            result,
+            checkpoints: vec![],
+        }
+    }
+
+    // 1. Self-reading append with no conflict writes commitInfo.isBlindAppend = false.
+    let ok_self_read = run_self_reading_append(vec![], true, Resolved::Current).await;
+    let staged = ok_self_read.result.as_ref().unwrap();
+    assert_eq!(staged.version, 1);
+    let log_str = std::str::from_utf8(&staged.log_bytes).unwrap();
+    let commit_info = log_str
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find_map(|value| value.get("commitInfo").cloned())
+        .unwrap();
+    assert_eq!(commit_info["isBlindAppend"], serde_json::json!(false));
+
+    // 2. Self-reading append against concurrent DELETE (409) must NOT rebase and must clean staged file.
+    for resolved in [Resolved::Current, Resolved::NotReturned] {
+        let conflict =
+            run_self_reading_append(vec![CommitStep::Lose(REMOVE_ACTION)], true, resolved).await;
+        let error = conflict.result.as_ref().err().unwrap().to_string();
+        assert!(error.contains("Delta catalog commit conflict"), "{error}");
+        assert_eq!(conflict.requests().len(), 1);
+        assert_eq!(conflict.latest_table_version(), 1);
+        assert_eq!(
+            conflict.staged_commits().await,
+            vec![format!("{:020}.winner.json", 1)]
+        );
+    }
+
+    // 3. Self-reading append against a stale resolved snapshot fails cleanly without rebasing.
+    let stale = run_self_reading_append(vec![], true, Resolved::Stale(REMOVE_ACTION)).await;
+    let error = stale.result.as_ref().err().unwrap().to_string();
+    assert!(error.contains("Delta catalog commit conflict"), "{error}");
+    assert_eq!(stale.requests().len(), 1);
+    assert_eq!(stale.latest_table_version(), 1);
+
+    // 4. Plain blind append (reads_target_table = false) keeps isBlindAppend = true and rebases on 409.
+    let ok_blind = run_self_reading_append(
+        vec![CommitStep::Lose(REMOVE_ACTION)],
+        false,
+        Resolved::Current,
+    )
+    .await;
+    let staged = ok_blind.result.as_ref().unwrap();
+    assert_eq!((staged.version, staged.metrics.num_retries), (2, 1));
+    let log_str = std::str::from_utf8(&staged.log_bytes).unwrap();
+    let commit_info = log_str
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find_map(|value| value.get("commitInfo").cloned())
+        .unwrap();
+    assert_eq!(commit_info["isBlindAppend"], serde_json::json!(true));
+}
+
 fn backfilled_versions(commit: &ScriptedCommit) -> Vec<serde_json::Value> {
     let requests = commit.script().requests.lock().unwrap();
     requests

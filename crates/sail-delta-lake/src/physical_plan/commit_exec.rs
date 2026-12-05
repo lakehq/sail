@@ -1078,7 +1078,8 @@ impl ExecutionPlan for DeltaCommitExec {
                                 &operation,
                                 CommitProperties::default()
                                     .with_operation_metrics(operation_metrics)
-                                    .with_user_metadata(user_metadata),
+                                    .with_user_metadata(user_metadata)
+                                    .with_reads_target_table(commit_context.reads_target_table),
                             )
                             .await?;
                     FinalizedCommit {
@@ -1092,7 +1093,8 @@ impl ExecutionPlan for DeltaCommitExec {
                 let pre_commit = CommitBuilder::from(
                     CommitProperties::default()
                         .with_operation_metrics(operation_metrics)
-                        .with_user_metadata(user_metadata),
+                        .with_user_metadata(user_metadata)
+                        .with_reads_target_table(commit_context.reads_target_table),
                 )
                 .with_actions(final_actions)
                 .build(reference.clone(), log_store.clone(), operation);

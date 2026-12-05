@@ -81,6 +81,9 @@ pub struct DeltaCommitContext {
     pub identity_columns_to_track: Vec<String>,
     #[serde(default)]
     pub identity_writer_partitions: Option<usize>,
+    /// Whether the statement read its own target table at the current snapshot.
+    #[serde(default)]
+    pub reads_target_table: bool,
 }
 
 impl DeltaCommitContext {
@@ -90,6 +93,7 @@ impl DeltaCommitContext {
             identity_columns_to_track: Vec::new(),
             identity_writer_partitions: None,
             transaction: None,
+            reads_target_table: false,
         }
     }
 

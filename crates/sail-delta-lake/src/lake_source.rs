@@ -880,7 +880,7 @@ async fn plan_delta_write_inner(
             | PhysicalSinkMode::OverwritePartitions
     );
     let pinned = if commits_existing_table {
-        match snapshot_pins {
+        match snapshot_pins.as_deref() {
             Some(pins) => {
                 let pin_key = DeltaPinKey {
                     table_url: table_url.clone(),
@@ -893,6 +893,21 @@ async fn plan_delta_write_inner(
     } else {
         None
     };
+    // A committing write that reads its own target table at the current snapshot (whether
+    // through the same catalog-managed mode or by path) is not a blind append. Time-travel
+    // and change-feed reads do not record snapshot pins, matching Delta Spark's
+    // `PrepareDeltaScan` behavior.
+    let reads_target_table = pinned.is_some()
+        || (commits_existing_table
+            && match snapshot_pins.as_deref() {
+                Some(pins) => pins
+                    .get::<DeltaPinKey, DeltaSnapshot>(&DeltaPinKey {
+                        table_url: table_url.clone(),
+                        catalog_managed: !initial_catalog_managed,
+                    })?
+                    .is_some(),
+                None => false,
+            });
 
     // Only refresh catalog commits when the statement did NOT read its own target table
     // (`pinned.is_none()`). Refreshing when `pinned.is_some()` would advance the write
@@ -1193,7 +1208,8 @@ async fn plan_delta_write_inner(
     .with_replace_table(
         is_replace_table && table_exists && matches!(mode, PhysicalSinkMode::Overwrite),
     )
-    .with_create_actions(create_actions);
+    .with_create_actions(create_actions)
+    .with_reads_target_table(reads_target_table);
     let planner_ctx = PlannerContext::new(ctx, table_config);
     let planner = DeltaPhysicalPlanner::new(planner_ctx);
     planner
@@ -7940,6 +7956,176 @@ mod tests {
                 },
             )
             .await?;
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_delta_write_sets_reads_target_table_from_snapshot_pins() -> Result<()> {
+        use datafusion::common::ToDFSchema;
+        use datafusion::logical_expr::EmptyRelation;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::prelude::SessionContext;
+        use sail_common_datafusion::catalog::delta::{DeltaCatalogState, DeltaRatifiedCommits};
+        use sail_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, CommitAuthority, LakehouseAuthority,
+            LakehouseFormat, LakehouseOperation, MetadataPointerAuthority, ScanAuthority,
+            TableLifecycle,
+        };
+
+        use crate::physical_plan::DeltaCommitExec;
+
+        let ctx = SessionContext::new();
+        let target_url = Url::parse("memory:///self_read_pin_target/")
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let other_url = Url::parse("memory:///self_read_pin_other/")
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        ctx.runtime_env()
+            .register_object_store(&target_url, Arc::clone(&store));
+        ctx.runtime_env()
+            .register_object_store(&other_url, Arc::clone(&store));
+
+        let delta_schema = StructType::try_new([StructField::nullable("id", DeltaDataType::LONG)])
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            delta_schema,
+            vec![],
+            0,
+            HashMap::from([(
+                "delta.enableInCommitTimestamps".to_string(),
+                "true".to_string(),
+            )]),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let protocol = Protocol::new(
+            3,
+            7,
+            Some(vec![TableFeature::CatalogManaged]),
+            Some(vec![
+                TableFeature::CatalogManaged,
+                TableFeature::InCommitTimestamp,
+            ]),
+        );
+        let log_store = create_logstore_with_object_store(
+            Arc::clone(&store),
+            target_url.clone(),
+            StorageConfig,
+        )?;
+        let created = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store,
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: target_url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let snapshot = created
+            .snapshot
+            .ok_or_else(|| DataFusionError::Internal("expected created snapshot".to_string()))?;
+
+        let mut lakehouse = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("unity".to_string()),
+            vec!["unity".to_string(), "db".to_string(), "t".to_string()],
+            CatalogTableIdentity {
+                table_id: Some("table-id".to_string()),
+                table_uri: Some(target_url.to_string()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Delta,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::DeltaRatifiedCommits,
+                commit: CommitAuthority::DeltaRatifiedCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        lakehouse.delta = Some(DeltaCatalogState {
+            catalog_managed: DeltaCatalogManaged::Yes,
+            commits: Some(DeltaRatifiedCommits {
+                commits: vec![],
+                latest_table_version: 0,
+            }),
+            registered_before_log: false,
+        });
+
+        let arrow_schema: SchemaRef = Arc::new(Schema::new(vec![Field::new(
+            "id",
+            ArrowDataType::Int64,
+            true,
+        )]));
+        let logical_input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(arrow_schema.clone().to_dfschema()?),
+        });
+
+        let cases = [
+            ("no_pin", None, false),
+            ("same_mode_pin", Some((target_url.clone(), true)), true),
+            (
+                "path_read_pin_for_cm_write",
+                Some((target_url.clone(), false)),
+                true,
+            ),
+            ("other_table_pin", Some((other_url.clone(), true)), false),
+        ];
+
+        for (label, pin, expected) in cases {
+            let pins = match pin {
+                Some((url, catalog_managed)) => {
+                    let pins = Arc::new(LakeSnapshotPins::default());
+                    pins.insert(
+                        DeltaPinKey {
+                            table_url: url,
+                            catalog_managed,
+                        },
+                        Arc::clone(&snapshot),
+                    )?;
+                    Some(pins)
+                }
+                None => None,
+            };
+            let node = DeltaWriteNode::new(
+                Arc::new(logical_input.clone()),
+                DeltaWriteNodeOptions {
+                    identity_columns_to_track: vec![],
+                    output: CommandOutput::Empty,
+                    path: target_url.to_string(),
+                    mode: SinkMode::Append,
+                    replace_table: false,
+                    partition_by: vec![],
+                    bucket_by: None,
+                    sort_order: vec![],
+                    options: vec![],
+                    lakehouse_table: Some(lakehouse.clone()),
+                    snapshot_pins: pins,
+                },
+            );
+            let physical_input: Arc<dyn ExecutionPlan> =
+                Arc::new(EmptyExec::new(Arc::clone(&arrow_schema)));
+            let state = ctx.state();
+            let plan = plan_delta_write(&state, &logical_input, physical_input, &node).await?;
+            let commit_exec = plan
+                .downcast_ref::<DeltaCommitExec>()
+                .ok_or_else(|| DataFusionError::Internal("expected DeltaCommitExec".to_string()))?;
+            assert_eq!(
+                commit_exec.commit_context().reads_target_table,
+                expected,
+                "case `{label}`"
+            );
         }
 
         Ok(())

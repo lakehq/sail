@@ -290,7 +290,8 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         operation: &DeltaOperation,
         properties: CommitProperties,
     ) -> Result<CatalogManagedStagedCommit> {
-        let blind_append = CommitData::is_blind_append(actions, operation);
+        let blind_append =
+            CommitData::is_blind_append(actions, operation, properties.reads_target_table);
         let mut resolved = self
             .lakehouse_table
             .delta

@@ -594,8 +594,9 @@ impl CommitData {
         operation_metrics: OperationMetrics,
         app_transactions: Vec<Transaction>,
         user_metadata: Option<String>,
+        reads_target_table: bool,
     ) -> Self {
-        let is_blind_append = Self::is_blind_append(&actions, &operation);
+        let is_blind_append = Self::is_blind_append(&actions, &operation, reads_target_table);
         let mut commit_info = actions
             .iter()
             .find_map(|action| match action {
@@ -676,7 +677,14 @@ impl CommitData {
         self.commit_info().and_then(|info| info.in_commit_timestamp)
     }
 
-    pub(crate) fn is_blind_append(actions: &[CommitAction], operation: &DeltaOperation) -> bool {
+    pub(crate) fn is_blind_append(
+        actions: &[CommitAction],
+        operation: &DeltaOperation,
+        reads_target_table: bool,
+    ) -> bool {
+        if reads_target_table {
+            return false;
+        }
         match operation {
             DeltaOperation::Write {
                 mode: SaveMode::Append,
@@ -1129,6 +1137,7 @@ pub struct CommitProperties {
     pub(crate) operation_metrics: OperationMetrics,
     pub(crate) app_transaction: Vec<Transaction>,
     pub(crate) user_metadata: Option<String>,
+    pub(crate) reads_target_table: bool,
     max_retries: usize,
     create_checkpoint: bool,
     cleanup_expired_logs: Option<bool>,
@@ -1141,6 +1150,7 @@ impl Default for CommitProperties {
             operation_metrics: Default::default(),
             app_transaction: Vec::new(),
             user_metadata: None,
+            reads_target_table: false,
             max_retries: DEFAULT_RETRIES,
             create_checkpoint: true,
             cleanup_expired_logs: None,
@@ -1167,6 +1177,12 @@ impl CommitProperties {
     /// Set the user-defined commit metadata string written to `commitInfo.userMetadata`.
     pub(crate) fn with_user_metadata(mut self, user_metadata: Option<String>) -> Self {
         self.user_metadata = user_metadata;
+        self
+    }
+
+    /// Record whether the committing statement read its own target table at the current snapshot.
+    pub(crate) fn with_reads_target_table(mut self, reads_target_table: bool) -> Self {
+        self.reads_target_table = reads_target_table;
         self
     }
 }
@@ -1224,6 +1240,7 @@ impl From<CommitProperties> for CommitBuilder {
             }),
             app_transaction: value.app_transaction,
             user_metadata: value.user_metadata,
+            reads_target_table: value.reads_target_table,
             ..Default::default()
         }
     }
@@ -1236,6 +1253,7 @@ pub struct CommitBuilder {
     operation_metrics: OperationMetrics,
     app_transaction: Vec<Transaction>,
     user_metadata: Option<String>,
+    reads_target_table: bool,
     max_retries: usize,
     post_commit_hook: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
@@ -1250,6 +1268,7 @@ impl Default for CommitBuilder {
             operation_metrics: OperationMetrics::default(),
             app_transaction: Vec::new(),
             user_metadata: None,
+            reads_target_table: false,
             max_retries: DEFAULT_RETRIES,
             post_commit_hook: None,
             post_commit_hook_handler: None,
@@ -1315,6 +1334,7 @@ impl CommitBuilder {
             self.operation_metrics,
             self.app_transaction,
             self.user_metadata,
+            self.reads_target_table,
         );
         PreCommit {
             log_store,
@@ -3321,6 +3341,7 @@ mod tests {
                 OperationMetrics::default(),
                 vec![],
                 Some("competing writer".to_string()),
+                false,
             );
             let winner_bytes = actions_to_log_bytes(&winner.actions).unwrap();
             store.arm(CommitPutFault::Collision(winner_bytes.clone()), None);
@@ -3978,6 +3999,7 @@ mod tests {
             OperationMetrics::default(),
             vec![],
             None,
+            false,
         )
         .actions;
 
@@ -6131,5 +6153,44 @@ mod tests {
             "must omit domainMetadata rather than synthesizing a partial list when baseline is unknown"
         );
         Ok(())
+    }
+
+    #[test]
+    fn self_reading_append_is_not_classified_as_blind_append() {
+        let actions = vec![CommitAction::Add(commit_test_add("part-0.parquet"))];
+        let op = append_operation();
+
+        assert!(CommitData::is_blind_append(&actions, &op, false));
+        assert!(!CommitData::is_blind_append(&actions, &op, true));
+
+        let blind = CommitData::new(
+            actions.clone(),
+            op.clone(),
+            HashMap::new(),
+            OperationMetrics::default(),
+            vec![],
+            None,
+            false,
+        );
+        assert_eq!(
+            blind.commit_info().and_then(|info| info.is_blind_append),
+            Some(true)
+        );
+
+        let self_reading = CommitData::new(
+            actions,
+            op,
+            HashMap::new(),
+            OperationMetrics::default(),
+            vec![],
+            None,
+            true,
+        );
+        assert_eq!(
+            self_reading
+                .commit_info()
+                .and_then(|info| info.is_blind_append),
+            Some(false)
+        );
     }
 }
