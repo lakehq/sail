@@ -248,6 +248,7 @@ mod tests {
             input: input.clone(),
             identity_columns_to_track: vec![],
             sql_insert: false,
+            replace_table: false,
             mode: SinkMode::OverwriteIf {
                 condition: Box::new(ExprWithSource::new(col("p").eq(lit(1)), None)),
             },

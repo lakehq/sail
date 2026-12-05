@@ -53,6 +53,9 @@ pub struct DeltaPlannerConfig {
     pub identity_columns_to_track: Vec<String>,
     pub table_snapshot: Option<Arc<DeltaSnapshot>>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    /// Whether the write replaces an existing table (`REPLACE TABLE ... AS SELECT`,
+    /// `CREATE OR REPLACE TABLE ... AS SELECT`, or DataFrameWriterV2 replace).
+    pub replace_table: bool,
 }
 
 impl DeltaPlannerConfig {
@@ -80,6 +83,7 @@ impl DeltaPlannerConfig {
             identity_columns_to_track: Vec::new(),
             table_snapshot: None,
             lakehouse_table: None,
+            replace_table: false,
         }
     }
 
@@ -137,6 +141,11 @@ impl DeltaPlannerConfig {
         lakehouse_table: Option<LakehouseExecutionContext>,
     ) -> Self {
         self.lakehouse_table = lakehouse_table;
+        self
+    }
+
+    pub fn with_replace_table(mut self, replace_table: bool) -> Self {
+        self.replace_table = replace_table;
         self
     }
 }
@@ -277,6 +286,34 @@ impl<'a> PlannerContext<'a> {
             operation_override,
         )?;
         self.configure_write_commit(&mut context.commit_context);
+        if self.config.replace_table
+            && let Some(snapshot) = self.table_snapshot()
+        {
+            let protocol = context
+                .schema_actions
+                .iter()
+                .rev()
+                .find_map(|action| match action {
+                    crate::spec::Action::Protocol(protocol) => Some(protocol.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| snapshot.protocol().clone());
+            let metadata = context
+                .schema_actions
+                .iter()
+                .rev()
+                .find_map(|action| match action {
+                    crate::spec::Action::Metadata(metadata) => Some(metadata.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| snapshot.metadata().clone());
+            context.operation = Some(crate::spec::DeltaOperation::Create {
+                mode: crate::spec::SaveMode::Overwrite,
+                location: self.table_url().to_string(),
+                protocol: Box::new(protocol),
+                metadata: Box::new(metadata),
+            });
+        }
         Ok(context)
     }
 
