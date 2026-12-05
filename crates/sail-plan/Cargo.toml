@@ -59,7 +59,6 @@ url = { workspace = true }
 parquet-variant-compute = { workspace = true }
 
 [dev-dependencies]
-sail-catalog = { path = "../sail-catalog", features = ["test-util"] }
 sail-catalog-memory = { path = "../sail-catalog-memory" }
 
 [build-dependencies]

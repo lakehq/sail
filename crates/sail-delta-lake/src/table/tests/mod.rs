@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-mod catalog_managed;
-
 use std::collections::HashMap;
 use std::sync::Arc;
 

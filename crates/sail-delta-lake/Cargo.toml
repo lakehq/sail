@@ -59,8 +59,6 @@ crc32fast = { workspace = true }
 educe = { workspace = true }
 
 [dev-dependencies]
-sail-catalog = { path = "../sail-catalog", features = ["test-util"] }
-sail-object-store = { path = "../sail-object-store" }
 parquet-variant-json = { workspace = true }
 
 [build-dependencies]

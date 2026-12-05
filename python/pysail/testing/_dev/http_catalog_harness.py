@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Docker-free stdlib HTTP catalog harness for Iceberg REST (and future UC/Delta REST).
+"""Docker-free stdlib HTTP catalog harness for Iceberg REST and Unity Catalog + Delta REST.
 
 Provides ``BaseHttpCatalogServer`` (reusable request recording, fault injection, and raw
-connection-drop hooks) and ``IcebergRestHttpHarness`` (full in-memory Iceberg REST catalog
-server backed by ``CloudHttpHarness`` for real metadata/manifest/Parquet storage I/O).
+connection-drop hooks), ``IcebergRestHttpHarness`` (in-memory Iceberg REST catalog server),
+and ``UnityCatalogHttpHarness`` (in-memory Unity Catalog + OIDC + Delta REST ``/delta/v1``
+and legacy ``/delta/preview/commits`` catalog server).
 """
 
 from __future__ import annotations
@@ -84,6 +85,11 @@ class CatalogFaultRule:
     headers: dict[str, str] = field(default_factory=dict)
     remaining: int | None = 1
     close_connection: bool = False
+    partial_body: bytes | None = None
+    declared_content_length: int | None = None
+    delay_seconds: float = 0.0
+    continue_normal: bool = False
+    route_then_fault: bool = False
     on_match: Callable[[BaseHttpCatalogServer, _CatalogRequest], None] | None = None
 
 
@@ -233,9 +239,16 @@ class BaseHttpCatalogServer:
 
         fault = self._match_fault(req)
         if fault is not None:
+            if fault.delay_seconds > 0:
+                time.sleep(fault.delay_seconds)
             if fault.on_match is not None:
                 fault.on_match(self, req)
-            if fault.close_connection:
+            if fault.route_then_fault:
+                # Apply normal state mutation first (e.g. ratify commit), then return fault!
+                self._route(req)
+            if fault.continue_normal:
+                status, payload, resp_headers = self._route(req)
+            elif fault.close_connection:
                 with self._lock:
                     self._requests.append(
                         RecordedCatalogRequest(
@@ -250,9 +263,39 @@ class BaseHttpCatalogServer:
                     )
                 handler.close_connection = True
                 return
-            status = fault.status
-            payload = fault.body
-            resp_headers = {"Content-Type": fault.content_type, **fault.headers}
+            elif fault.partial_body is not None:
+                declared_len = (
+                    fault.declared_content_length
+                    if fault.declared_content_length is not None
+                    else len(fault.partial_body) + 128
+                )
+                with self._lock:
+                    self._requests.append(
+                        RecordedCatalogRequest(
+                            method=req.method,
+                            path=req.path,
+                            query=req.query,
+                            headers=req.headers,
+                            json_body=req.json_body,
+                            raw_body=req.raw_body,
+                            status=fault.status,
+                        )
+                    )
+                handler.send_response(fault.status)
+                handler.send_header("Content-Type", fault.content_type)
+                for k, v in fault.headers.items():
+                    handler.send_header(k, v)
+                handler.send_header("Content-Length", str(declared_len))
+                handler.end_headers()
+                if req.method != "HEAD" and fault.partial_body:
+                    handler.wfile.write(fault.partial_body)
+                    handler.wfile.flush()
+                handler.close_connection = True
+                return
+            else:
+                status = fault.status
+                payload = fault.body
+                resp_headers = {"Content-Type": fault.content_type, **fault.headers}
         else:
             status, payload, resp_headers = self._route(req)
 
@@ -1089,3 +1132,1096 @@ def _apply_updates(metadata: dict[str, Any], updates: list[dict[str, Any]]) -> N
             metadata["partition-statistics"] = [
                 s for s in (metadata.get("partition-statistics") or []) if s.get("snapshot-id") != update["snapshot-id"]
             ]
+
+
+# ---------------------------------------------------------------------------
+# Unity Catalog + OIDC + Delta REST (`/delta/v1` + legacy `/delta/preview`)
+# ---------------------------------------------------------------------------
+
+UC_API_PREFIX = "/api/2.1/unity-catalog"
+
+DEFAULT_UC_DELTA_CONFIG: dict[str, Any] = {
+    "protocol-version": "1.0",
+    "endpoints": [
+        "GET /delta/v1/config",
+        "POST /delta/v1/catalogs/{catalog}/schemas/{schema}/staging-tables",
+        "POST /delta/v1/catalogs/{catalog}/schemas/{schema}/tables",
+        "GET /delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}",
+        "POST /delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}",
+        "GET /delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/credentials",
+        "GET /delta/v1/staging-tables/{table_id}/credentials",
+    ],
+}
+
+DEFAULT_UC_REQUIRED_PROTOCOL: dict[str, Any] = {
+    "min-reader-version": 3,
+    "min-writer-version": 7,
+    "reader-features": ["catalogManaged", "vacuumProtocolCheck"],
+    "writer-features": [
+        "appendOnly",
+        "invariants",
+        "catalogManaged",
+        "inCommitTimestamp",
+        "vacuumProtocolCheck",
+    ],
+}
+
+DEFAULT_UC_REQUIRED_PROPERTIES: dict[str, str | None] = {
+    "delta.feature.catalogManaged": "supported",
+    "delta.enableInCommitTimestamps": "true",
+}
+
+
+def uc_s3_credential(
+    prefix: str,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    *,
+    session_token: str | None = None,
+    endpoint: str | None = None,
+    region: str | None = "us-east-1",
+    operation: str | None = "READ_WRITE",
+    expiration_time_ms: int | None = None,
+) -> dict[str, Any]:
+    """Build a ``DeltaStorageCredential`` JSON object for S3 or S3-compatible storage."""
+    cfg: dict[str, str] = {}
+    if access_key_id is not None:
+        cfg["s3.access-key-id"] = access_key_id
+    if secret_access_key is not None:
+        cfg["s3.secret-access-key"] = secret_access_key
+    if session_token is not None:
+        cfg["s3.session-token"] = session_token
+    if endpoint is not None:
+        cfg["s3.endpoint"] = endpoint
+    if region is not None:
+        cfg["client.region"] = region
+    entry: dict[str, Any] = {"prefix": prefix, "config": cfg}
+    if operation is not None:
+        entry["operation"] = operation
+    if expiration_time_ms is not None:
+        entry["expiration-time-ms"] = expiration_time_ms
+    return entry
+
+
+def uc_gcs_credential(
+    prefix: str,
+    oauth_token: str,
+    *,
+    operation: str | None = "READ_WRITE",
+    expiration_time_ms: int | None = None,
+) -> dict[str, Any]:
+    """Build a ``DeltaStorageCredential`` JSON object for GCS OAuth storage."""
+    entry: dict[str, Any] = {"prefix": prefix, "config": {"gcs.oauth-token": oauth_token}}
+    if operation is not None:
+        entry["operation"] = operation
+    if expiration_time_ms is not None:
+        entry["expiration-time-ms"] = expiration_time_ms
+    return entry
+
+
+def uc_azure_credential(
+    prefix: str,
+    sas_token: str,
+    *,
+    operation: str | None = "READ_WRITE",
+    expiration_time_ms: int | None = None,
+) -> dict[str, Any]:
+    """Build a ``DeltaStorageCredential`` JSON object for Azure ADLS/Blob SAS storage."""
+    entry: dict[str, Any] = {"prefix": prefix, "config": {"azure.sas-token": sas_token}}
+    if operation is not None:
+        entry["operation"] = operation
+    if expiration_time_ms is not None:
+        entry["expiration-time-ms"] = expiration_time_ms
+    return entry
+
+
+def _uc_error(status: int, error_code: str, message: str) -> tuple[int, dict[str, Any], dict[str, str]]:
+    return status, {"error_code": error_code, "message": message}, {}
+
+
+def _delta_error(status: int, err_type: str, message: str) -> tuple[int, dict[str, Any], dict[str, str]]:
+    return status, {"error": {"type": err_type, "message": message, "code": status}}, {}
+
+
+def _wire_type_to_uc_column(idx: int, field_obj: dict[str, Any], partition_columns: list[str]) -> dict[str, Any]:
+    """Convert a Delta wire ``StructField`` into a Unity Catalog ``ColumnInfo``."""
+    name = str(field_obj["name"])
+    nullable = bool(field_obj.get("nullable", True))
+    raw_type = field_obj.get("type", "string")
+    metadata = dict(field_obj.get("metadata") or {})
+    comment = metadata.get("comment") if isinstance(metadata.get("comment"), str) else None
+    part_idx = next((i for i, col in enumerate(partition_columns) if col.lower() == name.lower()), None)
+
+    def _wire_to_spark_type(t: Any) -> Any:
+        if isinstance(t, str):
+            return t
+        if isinstance(t, dict):
+            kind = t.get("type")
+            if kind == "struct":
+                return {
+                    "type": "struct",
+                    "fields": [
+                        {
+                            "name": f["name"],
+                            "type": _wire_to_spark_type(f["type"]),
+                            "nullable": f.get("nullable", True),
+                            "metadata": f.get("metadata", {}),
+                        }
+                        for f in (t.get("fields") or [])
+                    ],
+                }
+            if kind == "array":
+                return {
+                    "type": "array",
+                    "elementType": _wire_to_spark_type(t.get("element-type", t.get("elementType", "string"))),
+                    "containsNull": t.get("contains-null", t.get("containsNull", True)),
+                }
+            if kind == "map":
+                return {
+                    "type": "map",
+                    "keyType": _wire_to_spark_type(t.get("key-type", t.get("keyType", "string"))),
+                    "valueType": _wire_to_spark_type(t.get("value-type", t.get("valueType", "string"))),
+                    "valueContainsNull": t.get("value-contains-null", t.get("valueContainsNull", True)),
+                }
+        return t
+
+    spark_type = _wire_to_spark_type(raw_type)
+    type_json = json.dumps({"name": name, "type": spark_type, "nullable": nullable, "metadata": metadata})
+    if isinstance(spark_type, str):
+        low = spark_type.lower()
+        type_text = spark_type
+        if low.startswith("decimal"):
+            type_name = "DECIMAL"
+        elif low == "integer":
+            type_name = "INT"
+        elif low == "timestamp_ntz":
+            type_name = "TIMESTAMP_NTZ"
+        elif low.startswith("interval"):
+            type_name = "INTERVAL"
+        elif low == "void":
+            type_name = "NULL"
+        else:
+            type_name = low.upper()
+    elif isinstance(spark_type, dict):
+        kind = str(spark_type.get("type", "struct")).upper()
+        type_name = kind if kind in ("STRUCT", "ARRAY", "MAP") else "STRING"
+        type_text = kind.lower()
+    else:
+        type_name = "STRING"
+        type_text = "string"
+
+    col_info: dict[str, Any] = {
+        "name": name,
+        "type_text": type_text,
+        "type_json": type_json,
+        "type_name": type_name,
+        "position": idx,
+        "nullable": nullable,
+    }
+    if comment is not None:
+        col_info["comment"] = comment
+    if part_idx is not None:
+        col_info["partition_index"] = part_idx
+    return col_info
+
+
+@dataclass
+class _UcSchema:
+    catalog_name: str
+    name: str
+    comment: str | None = None
+    properties: dict[str, str] = field(default_factory=dict)
+    created_at: int = field(default_factory=lambda: int(time.time() * 1000))
+
+
+@dataclass
+class _UcTable:
+    catalog_name: str
+    schema_name: str
+    name: str
+    table_id: str
+    table_type: str = "MANAGED"
+    data_source_format: str | None = "DELTA"
+    storage_location: str | None = None
+    columns: list[dict[str, Any]] | None = field(default_factory=list)
+    partition_columns: list[str] = field(default_factory=list)
+    properties: dict[str, str] = field(default_factory=dict)
+    comment: str | None = None
+    created_at: int = field(default_factory=lambda: int(time.time() * 1000))
+    updated_at: int = field(default_factory=lambda: int(time.time() * 1000))
+    etag: str = "etag-0"
+    commits: list[dict[str, Any]] = field(default_factory=list)
+    latest_table_version: int | None = 0
+    omit_latest_table_version: bool = False
+    delta_table_uuid_override: str | None = None
+    delta_properties_override: dict[str, Any] | None = None
+    max_unbackfilled_commits: int | None = None
+    preview_commits_page_size: int | None = None
+
+
+@dataclass
+class _UcStagedTable:
+    table_id: str
+    catalog_name: str
+    schema_name: str
+    name: str
+    location: str
+
+
+class UnityCatalogHttpHarness(BaseHttpCatalogServer):
+    """In-memory Unity Catalog + OIDC + Delta REST (``/delta/v1`` & ``/delta/preview``) server."""
+
+    def __init__(
+        self,
+        *,
+        warehouse: str = "s3://uc-bucket/warehouse",
+        default_catalog: str = "main",
+        legacy_mode: bool = False,
+        required_protocol: dict[str, Any] | None = None,
+        required_properties: dict[str, str | None] | None = None,
+        credential_resolver: Callable[[str, str, str, str, str, str | None], list[dict[str, Any]]] | None = None,
+    ) -> None:
+        super().__init__()
+        self.warehouse = warehouse.rstrip("/")
+        self.default_catalog = default_catalog
+        self.legacy_mode = legacy_mode
+        self.required_protocol: dict[str, Any] = copy.deepcopy(
+            DEFAULT_UC_REQUIRED_PROTOCOL if required_protocol is None else required_protocol
+        )
+        self.required_properties: dict[str, str | None] = copy.deepcopy(
+            DEFAULT_UC_REQUIRED_PROPERTIES if required_properties is None else required_properties
+        )
+        self.credential_resolver = credential_resolver
+        self._table_cred_resolvers: dict[
+            tuple[str, str, str], Callable[[str, str, str, str, str, str | None], list[dict[str, Any]]]
+        ] = {}
+        self._location_resolver: Callable[[str, str, str], str] | None = None
+        self._catalogs: set[str] = {default_catalog.lower()}
+        self._schemas: dict[tuple[str, str], _UcSchema] = {}
+        self._tables: dict[tuple[str, str, str], _UcTable] = {}
+        self._staged: dict[str, _UcStagedTable] = {}
+        self._schema_pages: dict[str, list[tuple[list[dict[str, Any]], str | None]]] = {}
+        self._table_pages: dict[tuple[str, str], list[tuple[list[dict[str, Any]], str | None]]] = {}
+        self._config_body: dict[str, Any] = copy.deepcopy(DEFAULT_UC_DELTA_CONFIG)
+        self._oauth_tokens: list[tuple[str, int]] = []
+        self._oauth_default_expires_in: int = 3600
+        self._oauth_counter: int = 0
+        self._oauth_requests: list[dict[str, Any]] = []
+        self._delta_create_requests: list[dict[str, Any]] = []
+        self._delta_update_requests: list[dict[str, Any]] = []
+        self._legacy_commit_requests: list[dict[str, Any]] = []
+        self._legacy_create_requests: list[dict[str, Any]] = []
+
+    @property
+    def api_uri(self) -> str:
+        return f"{self.uri}{UC_API_PREFIX}"
+
+    # -- Configuration & state helpers --------------------------------------
+
+    def reset_state(self, *, keep_mode: bool = True) -> None:
+        with self._lock:
+            self._catalogs = {self.default_catalog.lower()}
+            self._schemas.clear()
+            self._tables.clear()
+            self._staged.clear()
+            self._table_cred_resolvers.clear()
+            self._location_resolver = None
+            self._schema_pages.clear()
+            self._table_pages.clear()
+            self._config_body = copy.deepcopy(DEFAULT_UC_DELTA_CONFIG)
+            self._oauth_tokens.clear()
+            self._oauth_default_expires_in = 3600
+            self._oauth_counter = 0
+            self._oauth_requests.clear()
+            self._delta_create_requests.clear()
+            self._delta_update_requests.clear()
+            self._legacy_commit_requests.clear()
+            self._legacy_create_requests.clear()
+            self.required_protocol = copy.deepcopy(DEFAULT_UC_REQUIRED_PROTOCOL)
+            self.required_properties = copy.deepcopy(DEFAULT_UC_REQUIRED_PROPERTIES)
+            self._faults.clear()
+            self._requests.clear()
+            self._before_response = None
+            if not keep_mode:
+                self.legacy_mode = False
+
+    def add_catalog(self, name: str) -> None:
+        with self._lock:
+            self._catalogs.add(name.lower())
+
+    def remove_catalog(self, name: str) -> None:
+        with self._lock:
+            self._catalogs.discard(name.lower())
+
+    def clear_page_overrides(self) -> None:
+        with self._lock:
+            self._schema_pages.clear()
+            self._table_pages.clear()
+
+    def set_config_body(self, body: dict[str, Any]) -> None:
+        with self._lock:
+            self._config_body = copy.deepcopy(body)
+
+    def set_location_resolver(self, resolver: Callable[[str, str, str], str] | None) -> None:
+        with self._lock:
+            self._location_resolver = resolver
+
+    def set_table_credential_resolver(
+        self,
+        catalog: str,
+        schema: str,
+        table: str,
+        resolver: Callable[[str, str, str, str, str, str | None], list[dict[str, Any]]] | None,
+    ) -> None:
+        key = (catalog.lower(), schema.lower(), table.lower())
+        with self._lock:
+            if resolver is None:
+                self._table_cred_resolvers.pop(key, None)
+            else:
+                self._table_cred_resolvers[key] = resolver
+
+    def set_schema_pages(self, catalog: str, pages: list[tuple[list[dict[str, Any]], str | None]]) -> None:
+        with self._lock:
+            self._schema_pages[catalog.lower()] = pages
+
+    def set_table_pages(self, catalog: str, schema: str, pages: list[tuple[list[dict[str, Any]], str | None]]) -> None:
+        with self._lock:
+            self._table_pages[(catalog.lower(), schema.lower())] = pages
+
+    def enqueue_oauth_tokens(self, tokens: list[tuple[str, int]]) -> None:
+        with self._lock:
+            self._oauth_tokens.extend(tokens)
+
+    def oauth_requests(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._oauth_requests)
+
+    def delta_create_requests(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._delta_create_requests)
+
+    def delta_update_requests(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._delta_update_requests)
+
+    def legacy_commit_requests(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._legacy_commit_requests)
+
+    def legacy_create_requests(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._legacy_create_requests)
+
+    def put_schema(
+        self,
+        schema: str,
+        *,
+        catalog: str | None = None,
+        comment: str | None = None,
+        properties: dict[str, str] | None = None,
+    ) -> None:
+        cat = catalog or self.default_catalog
+        with self._lock:
+            self._catalogs.add(cat.lower())
+            self._schemas[(cat.lower(), schema.lower())] = _UcSchema(
+                catalog_name=cat,
+                name=schema,
+                comment=comment,
+                properties=dict(properties or {}),
+            )
+
+    def put_table(
+        self,
+        schema: str,
+        table: str,
+        *,
+        catalog: str | None = None,
+        table_id: str | None = None,
+        table_type: str = "MANAGED",
+        data_source_format: str | None = "DELTA",
+        storage_location: str | None = None,
+        columns: list[dict[str, Any]] | None = None,
+        partition_columns: list[str] | None = None,
+        properties: dict[str, str] | None = None,
+        comment: str | None = None,
+        commits: list[dict[str, Any]] | None = None,
+        latest_table_version: int | None = 0,
+        omit_latest_table_version: bool = False,
+        delta_table_uuid_override: str | None = None,
+        delta_properties_override: dict[str, Any] | None = None,
+        max_unbackfilled_commits: int | None = None,
+        preview_commits_page_size: int | None = None,
+    ) -> _UcTable:
+        cat = catalog or self.default_catalog
+        tid = table_id or str(uuid.uuid4())
+        props = dict(properties or {})
+        props.setdefault("io.unitycatalog.tableId", tid)
+        entry = _UcTable(
+            catalog_name=cat,
+            schema_name=schema,
+            name=table,
+            table_id=tid,
+            table_type=table_type,
+            data_source_format=data_source_format,
+            storage_location=storage_location,
+            columns=copy.deepcopy(columns) if columns is not None else [],
+            partition_columns=list(partition_columns or []),
+            properties=props,
+            comment=comment,
+            commits=copy.deepcopy(commits or []),
+            latest_table_version=latest_table_version,
+            omit_latest_table_version=omit_latest_table_version,
+            delta_table_uuid_override=delta_table_uuid_override,
+            delta_properties_override=(
+                copy.deepcopy(delta_properties_override) if delta_properties_override is not None else None
+            ),
+            max_unbackfilled_commits=max_unbackfilled_commits,
+            preview_commits_page_size=preview_commits_page_size,
+        )
+        with self._lock:
+            self._catalogs.add(cat.lower())
+            self._schemas.setdefault((cat.lower(), schema.lower()), _UcSchema(catalog_name=cat, name=schema))
+            self._tables[(cat.lower(), schema.lower(), table.lower())] = entry
+        return entry
+
+    def get_table_entry(self, schema: str, table: str, *, catalog: str | None = None) -> _UcTable | None:
+        cat = catalog or self.default_catalog
+        with self._lock:
+            return self._tables.get((cat.lower(), schema.lower(), table.lower()))
+
+    def add_ratified_commit(
+        self,
+        schema: str,
+        table: str,
+        *,
+        version: int,
+        file_name: str,
+        file_size: int,
+        timestamp: int,
+        file_modification_timestamp: int | None = None,
+        catalog: str | None = None,
+        update_latest_version: bool = True,
+    ) -> None:
+        cat = catalog or self.default_catalog
+        with self._lock:
+            entry = self._tables[(cat.lower(), schema.lower(), table.lower())]
+            entry.commits = [c for c in entry.commits if c["version"] != version]
+            entry.commits.append(
+                {
+                    "version": version,
+                    "timestamp": timestamp,
+                    "file-name": file_name,
+                    "file-size": file_size,
+                    "file-modification-timestamp": (
+                        timestamp if file_modification_timestamp is None else file_modification_timestamp
+                    ),
+                }
+            )
+            if update_latest_version:
+                entry.latest_table_version = max(
+                    entry.latest_table_version if entry.latest_table_version is not None else -1,
+                    version,
+                )
+
+    # -- Internal serialization helpers -------------------------------------
+
+    def _schema_json(self, schema: _UcSchema) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "name": schema.name,
+            "catalog_name": schema.catalog_name,
+            "full_name": f"{schema.catalog_name}.{schema.name}",
+            "created_at": schema.created_at,
+        }
+        if schema.comment is not None:
+            out["comment"] = schema.comment
+        if schema.properties:
+            out["properties"] = dict(schema.properties)
+        return out
+
+    def _table_info_json(self, tbl: _UcTable) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "name": tbl.name,
+            "catalog_name": tbl.catalog_name,
+            "schema_name": tbl.schema_name,
+            "table_type": tbl.table_type,
+            "table_id": tbl.table_id,
+            "created_at": tbl.created_at,
+            "updated_at": tbl.updated_at,
+            "properties": dict(tbl.properties),
+        }
+        if tbl.data_source_format is not None:
+            out["data_source_format"] = tbl.data_source_format
+        if tbl.storage_location is not None:
+            out["storage_location"] = tbl.storage_location
+        if tbl.columns is not None:
+            out["columns"] = copy.deepcopy(tbl.columns)
+        if tbl.comment is not None:
+            out["comment"] = tbl.comment
+        return out
+
+    def _delta_load_metadata(self, tbl: _UcTable) -> dict[str, Any]:
+        props = (
+            copy.deepcopy(tbl.delta_properties_override)
+            if tbl.delta_properties_override is not None
+            else dict(tbl.properties)
+        )
+        meta: dict[str, Any] = {
+            "etag": tbl.etag,
+            "table-type": tbl.table_type,
+            "table-uuid": tbl.delta_table_uuid_override or tbl.table_id,
+            "location": tbl.storage_location or "",
+            "created-time": tbl.created_at,
+            "updated-time": tbl.updated_at,
+            "columns": {"type": "struct", "fields": []},
+            "properties": props,
+        }
+        if tbl.partition_columns:
+            meta["partition-columns"] = list(tbl.partition_columns)
+        if tbl.comment is not None:
+            meta["comment"] = tbl.comment
+        return meta
+
+    def _resolve_credentials(
+        self,
+        catalog: str,
+        schema: str,
+        table: str,
+        location: str,
+        operation: str,
+        staging_table_id: str | None,
+    ) -> list[dict[str, Any]]:
+        key = (catalog.lower(), schema.lower(), table.lower())
+        with self._lock:
+            resolver = self._table_cred_resolvers.get(key) or self.credential_resolver
+        if resolver is None:
+            return []
+        return copy.deepcopy(resolver(catalog, schema, table, location, operation, staging_table_id))
+
+    # -- Main HTTP router ---------------------------------------------------
+
+    def _strip_uc_prefix(self, path: str) -> str:
+        if path == UC_API_PREFIX:
+            return "/"
+        if path.startswith(UC_API_PREFIX + "/"):
+            return path[len(UC_API_PREFIX) :]
+        return path
+
+    def _route(self, req: _CatalogRequest) -> tuple[int, bytes | dict[str, Any], dict[str, str]]:
+        # OAuth workspace token endpoint lives at host root (`/oidc/v1/token`).
+        if req.path == "/oidc/v1/token" and req.method == "POST":
+            return self._handle_oidc_token(req)
+
+        rel = self._strip_uc_prefix(req.path)
+
+        # Delta REST API (`/delta/v1/...`)
+        if rel.startswith("/delta/v1"):
+            return self._route_delta_v1(rel, req)
+
+        # Legacy Delta commit API (`/delta/preview/commits`)
+        if rel == "/delta/preview/commits":
+            if req.method == "GET":
+                return self._handle_legacy_get_commits(req)
+            if req.method == "POST":
+                return self._handle_legacy_commit(req)
+
+        # Standard Unity Catalog REST endpoints
+        if rel == "/schemas":
+            if req.method == "GET":
+                return self._handle_list_schemas(req)
+            if req.method == "POST":
+                return self._handle_create_schema(req)
+
+        if rel.startswith("/schemas/"):
+            full_name = rel[len("/schemas/") :]
+            if req.method == "GET":
+                return self._handle_get_schema(full_name)
+            if req.method == "DELETE":
+                return self._handle_delete_schema(full_name, req)
+
+        if rel == "/staging-tables" and req.method == "POST":
+            return self._handle_legacy_staging_table(req)
+
+        if rel == "/tables":
+            if req.method == "GET":
+                return self._handle_list_tables(req)
+            if req.method == "POST":
+                return self._handle_legacy_create_table(req)
+
+        if rel.startswith("/tables/"):
+            full_name = rel[len("/tables/") :]
+            if req.method == "GET":
+                return self._handle_get_table(full_name)
+            if req.method == "DELETE":
+                return self._handle_delete_table(full_name)
+
+        return _uc_error(404, "ENDPOINT_NOT_FOUND", f"Unsupported route: {req.method} {req.path}")
+
+    # -- OIDC handler -------------------------------------------------------
+
+    def _handle_oidc_token(self, req: _CatalogRequest) -> tuple[int, dict[str, Any], dict[str, str]]:
+        form = {k: v[0] if len(v) == 1 else v for k, v in urllib.parse.parse_qs(req.raw_body.decode("utf-8")).items()}
+        with self._lock:
+            self._oauth_requests.append({"headers": dict(req.headers), "form": form})
+            if self._oauth_tokens:
+                token, expires_in = self._oauth_tokens.pop(0)
+            else:
+                self._oauth_counter += 1
+                token = f"uc-oauth-token-{self._oauth_counter}"
+                expires_in = self._oauth_default_expires_in
+        return 200, {"access_token": token, "token_type": "Bearer", "expires_in": expires_in}, {}
+
+    # -- Unity Catalog REST handlers ----------------------------------------
+
+    def _handle_list_schemas(self, req: _CatalogRequest) -> tuple[int, dict[str, Any], dict[str, str]]:
+        catalog = req.query_params.get("catalog_name", [self.default_catalog])[0]
+        page_token = req.query_params.get("page_token", [None])[0]
+        with self._lock:
+            custom = self._schema_pages.get(catalog.lower())
+            if custom is not None:
+                idx = int(page_token.removeprefix("p")) if page_token and page_token.startswith("p") else 0
+                if idx < len(custom):
+                    schemas_page, next_tok = custom[idx]
+                    resp: dict[str, Any] = {"schemas": copy.deepcopy(schemas_page)}
+                    if next_tok is not None:
+                        resp["next_page_token"] = next_tok
+                    return 200, resp, {}
+                return 200, {"schemas": []}, {}
+            items = [self._schema_json(s) for (c, _), s in sorted(self._schemas.items()) if c == catalog.lower()]
+        return 200, {"schemas": items}, {}
+
+    def _handle_create_schema(self, req: _CatalogRequest) -> tuple[int, dict[str, Any], dict[str, str]]:
+        body = req.json_body or {}
+        cat = str(body["catalog_name"])
+        name = str(body["name"])
+        key = (cat.lower(), name.lower())
+        with self._lock:
+            if key in self._schemas:
+                return _uc_error(400, "SCHEMA_ALREADY_EXISTS", f"Schema {cat}.{name} already exists")
+            self._catalogs.add(cat.lower())
+            entry = _UcSchema(
+                catalog_name=cat,
+                name=name,
+                comment=body.get("comment"),
+                properties=dict(body.get("properties") or {}),
+            )
+            self._schemas[key] = entry
+        return 200, self._schema_json(entry), {}
+
+    def _handle_get_schema(self, full_name: str) -> tuple[int, dict[str, Any], dict[str, str]]:
+        parts = full_name.split(".", 1)
+        expected_parts = 2
+        if len(parts) != expected_parts:
+            return _uc_error(404, "SCHEMA_DOES_NOT_EXIST", f"Schema not found: {full_name}")
+        key = (parts[0].lower(), parts[1].lower())
+        with self._lock:
+            entry = self._schemas.get(key)
+        if entry is None:
+            return _uc_error(404, "SCHEMA_DOES_NOT_EXIST", f"Schema not found: {full_name}")
+        return 200, self._schema_json(entry), {}
+
+    def _handle_delete_schema(
+        self, full_name: str, req: _CatalogRequest
+    ) -> tuple[int, bytes | dict[str, Any], dict[str, str]]:
+        parts = full_name.split(".", 1)
+        expected_parts = 2
+        if len(parts) != expected_parts:
+            return _uc_error(404, "SCHEMA_DOES_NOT_EXIST", f"Schema not found: {full_name}")
+        key = (parts[0].lower(), parts[1].lower())
+        force = req.query_params.get("force", ["false"])[0].lower() == "true"
+        with self._lock:
+            if key not in self._schemas:
+                return _uc_error(404, "SCHEMA_DOES_NOT_EXIST", f"Schema not found: {full_name}")
+            child_keys = [k for k in self._tables if k[0] == key[0] and k[1] == key[1]]
+            if child_keys and not force:
+                return _uc_error(400, "SCHEMA_NOT_EMPTY", f"Schema {full_name} is not empty")
+            for ck in child_keys:
+                self._tables.pop(ck, None)
+            self._schemas.pop(key, None)
+        return 200, {}, {}
+
+    def _handle_list_tables(self, req: _CatalogRequest) -> tuple[int, dict[str, Any], dict[str, str]]:
+        catalog = req.query_params.get("catalog_name", [self.default_catalog])[0]
+        schema = req.query_params.get("schema_name", [""])[0]
+        page_token = req.query_params.get("page_token", [None])[0]
+        with self._lock:
+            custom = self._table_pages.get((catalog.lower(), schema.lower()))
+            if custom is not None:
+                idx = int(page_token.removeprefix("p")) if page_token and page_token.startswith("p") else 0
+                if idx < len(custom):
+                    tables_page, next_tok = custom[idx]
+                    resp: dict[str, Any] = {"tables": copy.deepcopy(tables_page)}
+                    if next_tok is not None:
+                        resp["next_page_token"] = next_tok
+                    return 200, resp, {}
+                return 200, {"tables": []}, {}
+            items = [
+                self._table_info_json(t)
+                for (c, s, _), t in sorted(self._tables.items())
+                if c == catalog.lower() and s == schema.lower()
+            ]
+        return 200, {"tables": items}, {}
+
+    def _handle_get_table(self, full_name: str) -> tuple[int, dict[str, Any], dict[str, str]]:
+        parts = full_name.split(".", 2)
+        expected_parts = 3
+        if len(parts) != expected_parts:
+            return _uc_error(404, "TABLE_DOES_NOT_EXIST", f"Table not found: {full_name}")
+        key = (parts[0].lower(), parts[1].lower(), parts[2].lower())
+        with self._lock:
+            entry = self._tables.get(key)
+        if entry is None:
+            return _uc_error(404, "TABLE_DOES_NOT_EXIST", f"Table not found: {full_name}")
+        return 200, self._table_info_json(entry), {}
+
+    def _handle_delete_table(self, full_name: str) -> tuple[int, dict[str, Any], dict[str, str]]:
+        parts = full_name.split(".", 2)
+        expected_parts = 3
+        if len(parts) != expected_parts:
+            return _uc_error(404, "TABLE_DOES_NOT_EXIST", f"Table not found: {full_name}")
+        key = (parts[0].lower(), parts[1].lower(), parts[2].lower())
+        with self._lock:
+            removed = self._tables.pop(key, None)
+        if removed is None:
+            return _uc_error(404, "TABLE_DOES_NOT_EXIST", f"Table not found: {full_name}")
+        return 200, {}, {}
+
+    def _handle_legacy_staging_table(self, req: _CatalogRequest) -> tuple[int, dict[str, Any], dict[str, str]]:
+        body = req.json_body or {}
+        cat = str(body["catalog_name"])
+        schema = str(body["schema_name"])
+        name = str(body["name"])
+        key = (cat.lower(), schema.lower(), name.lower())
+        with self._lock:
+            if (cat.lower(), schema.lower()) not in self._schemas:
+                return _uc_error(404, "SCHEMA_DOES_NOT_EXIST", f"Schema not found: {cat}.{schema}")
+            if key in self._tables:
+                return _uc_error(409, "TABLE_ALREADY_EXISTS", f"Table already exists: {cat}.{schema}.{name}")
+            tid = str(uuid.uuid4())
+            loc = (
+                self._location_resolver(cat, schema, name)
+                if self._location_resolver is not None
+                else f"{self.warehouse}/{cat}/{schema}/{name}-{tid[:8]}"
+            )
+            self._staged[tid] = _UcStagedTable(tid, cat, schema, name, loc)
+        return 200, {"id": tid, "name": name, "catalog_name": cat, "schema_name": schema, "staging_location": loc}, {}
+
+    def _handle_legacy_create_table(self, req: _CatalogRequest) -> tuple[int, dict[str, Any], dict[str, str]]:
+        body = req.json_body or {}
+        cat = str(body["catalog_name"])
+        schema = str(body["schema_name"])
+        name = str(body["name"])
+        key = (cat.lower(), schema.lower(), name.lower())
+        with self._lock:
+            self._legacy_create_requests.append(copy.deepcopy(body))
+            if (cat.lower(), schema.lower()) not in self._schemas:
+                return _uc_error(404, "SCHEMA_DOES_NOT_EXIST", f"Schema not found: {cat}.{schema}")
+            if key in self._tables:
+                return _uc_error(409, "TABLE_ALREADY_EXISTS", f"Table already exists: {cat}.{schema}.{name}")
+            props = dict(body.get("properties") or {})
+            tid = props.get("io.unitycatalog.tableId") or str(uuid.uuid4())
+            props["io.unitycatalog.tableId"] = tid
+            if body.get("table_type") == "MANAGED" and body.get("data_source_format") == "DELTA":
+                props.setdefault("delta.feature.catalogManaged", "supported")
+                props.setdefault("delta.enableInCommitTimestamps", "true")
+            cols = copy.deepcopy(body.get("columns") or [])
+            part_cols = [c["name"] for c in cols if c.get("partition_index") is not None]
+            entry = _UcTable(
+                catalog_name=cat,
+                schema_name=schema,
+                name=name,
+                table_id=tid,
+                table_type=str(body.get("table_type", "MANAGED")),
+                data_source_format=body.get("data_source_format"),
+                storage_location=body.get("storage_location"),
+                columns=cols,
+                partition_columns=part_cols,
+                properties=props,
+                comment=body.get("comment"),
+                latest_table_version=-1,
+            )
+            self._tables[key] = entry
+        return 200, self._table_info_json(entry), {}
+
+    # -- Legacy Delta commit API (`/delta/preview/commits`) ------------------
+
+    def _find_table_by_id(self, table_id: str) -> _UcTable | None:
+        tid_low = table_id.lower()
+        for tbl in self._tables.values():
+            if tbl.table_id.lower() == tid_low:
+                return tbl
+        return None
+
+    def _handle_legacy_get_commits(self, req: _CatalogRequest) -> tuple[int, dict[str, Any], dict[str, str]]:
+        body = req.json_body or {}
+        table_id = str(body.get("table_id", ""))
+        start_version = int(body.get("start_version", 0))
+        end_version = body.get("end_version")
+        with self._lock:
+            tbl = self._find_table_by_id(table_id)
+            if tbl is None:
+                return _uc_error(404, "TABLE_DOES_NOT_EXIST", f"Table not found: {table_id}")
+            matching = [
+                c
+                for c in sorted(tbl.commits, key=lambda x: x["version"])
+                if c["version"] >= start_version and (end_version is None or c["version"] <= int(end_version))
+            ]
+            if tbl.preview_commits_page_size is not None:
+                matching = matching[: tbl.preview_commits_page_size]
+            wire_commits = [
+                {
+                    "version": c["version"],
+                    "timestamp": c["timestamp"],
+                    "file_name": c["file-name"],
+                    "file_size": c["file-size"],
+                    "file_modification_timestamp": c["file-modification-timestamp"],
+                }
+                for c in matching
+            ]
+            latest = tbl.latest_table_version if tbl.latest_table_version is not None else -1
+        return 200, {"commits": wire_commits, "latest_table_version": latest}, {}
+
+    def _handle_legacy_commit(self, req: _CatalogRequest) -> tuple[int, dict[str, Any], dict[str, str]]:
+        body = req.json_body or {}
+        table_id = str(body.get("table_id", ""))
+        commit_info = body.get("commit_info") or {}
+        backfilled = body.get("latest_backfilled_version")
+        with self._lock:
+            self._legacy_commit_requests.append(copy.deepcopy(body))
+            tbl = self._find_table_by_id(table_id)
+            if tbl is None:
+                return _uc_error(404, "TABLE_DOES_NOT_EXIST", f"Table not found: {table_id}")
+            if backfilled is not None:
+                bf = int(backfilled)
+                tbl.commits = [c for c in tbl.commits if c["version"] > bf]
+                tbl.latest_table_version = max(tbl.latest_table_version or -1, bf)
+            if commit_info:
+                ver = int(commit_info["version"])
+                if tbl.max_unbackfilled_commits is not None and len(tbl.commits) >= tbl.max_unbackfilled_commits:
+                    return _uc_error(429, "RESOURCE_EXHAUSTED", "Max unbackfilled commits reached")
+                if tbl.latest_table_version is not None and ver <= tbl.latest_table_version:
+                    return _uc_error(409, "COMMIT_CONFLICT", f"Commit version {ver} already exists")
+                tbl.commits.append(
+                    {
+                        "version": ver,
+                        "timestamp": int(commit_info["timestamp"]),
+                        "file-name": commit_info["file_name"],
+                        "file-size": int(commit_info["file_size"]),
+                        "file-modification-timestamp": int(commit_info["file_modification_timestamp"]),
+                    }
+                )
+                tbl.latest_table_version = max(tbl.latest_table_version or -1, ver)
+        return 200, {}, {}
+
+    # -- Delta REST API (`/delta/v1/...`) -----------------------------------
+
+    def _route_delta_v1(self, rel: str, req: _CatalogRequest) -> tuple[int, bytes | dict[str, Any], dict[str, str]]:
+        if self.legacy_mode:
+            return _uc_error(404, "ENDPOINT_NOT_FOUND", f"Delta REST API disabled: {rel}")
+
+        if rel == "/delta/v1/config" and req.method == "GET":
+            catalog = req.query_params.get("catalog", [""])[0]
+            with self._lock:
+                if catalog and catalog.lower() not in self._catalogs:
+                    return _delta_error(404, "NoSuchCatalogException", f"Catalog not found: {catalog}")
+                body = copy.deepcopy(self._config_body)
+            return 200, body, {}
+
+        parts = [urllib.parse.unquote(p) for p in rel.strip("/").split("/") if p]
+        match parts:
+            case ["delta", "v1", "staging-tables", table_id, "credentials"] if req.method == "GET":
+                return self._handle_delta_staging_credentials(table_id)
+            case ["delta", "v1", "catalogs", cat, "schemas", schema, "staging-tables"] if req.method == "POST":
+                return self._handle_delta_create_staging_table(cat, schema, req)
+            case ["delta", "v1", "catalogs", cat, "schemas", schema, "tables"] if req.method == "POST":
+                return self._handle_delta_create_table(cat, schema, req)
+            case ["delta", "v1", "catalogs", cat, "schemas", schema, "tables", table]:
+                if req.method == "GET":
+                    return self._handle_delta_load_table(cat, schema, table)
+                if req.method == "POST":
+                    return self._handle_delta_update_table(cat, schema, table, req)
+                if req.method == "DELETE":
+                    return self._handle_delete_table(f"{cat}.{schema}.{table}")
+            case ["delta", "v1", "catalogs", cat, "schemas", schema, "tables", table, "credentials"] if (
+                req.method == "GET"
+            ):
+                return self._handle_delta_table_credentials(cat, schema, table, req)
+
+        return _delta_error(404, "NoSuchResourceException", f"Unsupported Delta REST route: {req.method} {rel}")
+
+    def _handle_delta_create_staging_table(
+        self, cat: str, schema: str, req: _CatalogRequest
+    ) -> tuple[int, dict[str, Any], dict[str, str]]:
+        body = req.json_body or {}
+        name = str(body["name"])
+        key = (cat.lower(), schema.lower(), name.lower())
+        with self._lock:
+            if (cat.lower(), schema.lower()) not in self._schemas:
+                return _delta_error(404, "NoSuchSchemaException", f"Schema not found: {cat}.{schema}")
+            if key in self._tables:
+                return _delta_error(409, "AlreadyExistsException", f"Table already exists: {cat}.{schema}.{name}")
+            tid = str(uuid.uuid4())
+            loc = (
+                self._location_resolver(cat, schema, name)
+                if self._location_resolver is not None
+                else f"{self.warehouse}/{cat}/{schema}/{name}-{tid[:8]}"
+            )
+            self._staged[tid] = _UcStagedTable(tid, cat, schema, name, loc)
+            req_proto = copy.deepcopy(self.required_protocol)
+            req_props = copy.deepcopy(self.required_properties)
+        creds = self._resolve_credentials(cat, schema, name, loc, "READ_WRITE", tid)
+        return (
+            200,
+            {
+                "table-id": tid,
+                "table-type": "MANAGED",
+                "location": loc,
+                "storage-credentials": creds,
+                "required-protocol": req_proto,
+                "required-properties": req_props,
+            },
+            {},
+        )
+
+    def _handle_delta_create_table(
+        self, cat: str, schema: str, req: _CatalogRequest
+    ) -> tuple[int, dict[str, Any], dict[str, str]]:
+        body = req.json_body or {}
+        name = str(body["name"])
+        location = str(body["location"])
+        props = dict(body.get("properties") or {})
+        protocol = body.get("protocol") or {}
+        for feat in (*(protocol.get("reader-features") or []), *(protocol.get("writer-features") or [])):
+            props[f"delta.feature.{feat}"] = "supported"
+        part_cols = list(body.get("partition-columns") or [])
+        columns_wire = (body.get("columns") or {}).get("fields") or []
+        uc_cols = [_wire_type_to_uc_column(idx, f, part_cols) for idx, f in enumerate(columns_wire)]
+        key = (cat.lower(), schema.lower(), name.lower())
+        with self._lock:
+            self._delta_create_requests.append(copy.deepcopy(body))
+            if (cat.lower(), schema.lower()) not in self._schemas:
+                return _delta_error(404, "NoSuchSchemaException", f"Schema not found: {cat}.{schema}")
+            if key in self._tables:
+                return _delta_error(409, "AlreadyExistsException", f"Table already exists: {cat}.{schema}.{name}")
+            tid = props.get("io.unitycatalog.tableId")
+            if tid is None:
+                staged_match = next((s for s in self._staged.values() if s.location == location), None)
+                tid = staged_match.table_id if staged_match is not None else str(uuid.uuid4())
+            props["io.unitycatalog.tableId"] = tid
+            entry = _UcTable(
+                catalog_name=cat,
+                schema_name=schema,
+                name=name,
+                table_id=tid,
+                table_type=str(body.get("table-type", "MANAGED")),
+                data_source_format="DELTA",
+                storage_location=location,
+                columns=uc_cols,
+                partition_columns=part_cols,
+                properties=props,
+                comment=body.get("comment"),
+                latest_table_version=0,
+            )
+            self._tables[key] = entry
+        return 200, {"metadata": self._delta_load_metadata(entry), "commits": [], "latest-table-version": 0}, {}
+
+    def _handle_delta_load_table(self, cat: str, schema: str, table: str) -> tuple[int, dict[str, Any], dict[str, str]]:
+        key = (cat.lower(), schema.lower(), table.lower())
+        with self._lock:
+            entry = self._tables.get(key)
+            if entry is None:
+                return _delta_error(404, "NoSuchTableException", f"Table not found: {cat}.{schema}.{table}")
+            resp: dict[str, Any] = {
+                "metadata": self._delta_load_metadata(entry),
+                "commits": [copy.deepcopy(c) for c in sorted(entry.commits, key=lambda x: x["version"], reverse=True)],
+            }
+            if not entry.omit_latest_table_version and entry.latest_table_version is not None:
+                resp["latest-table-version"] = entry.latest_table_version
+        return 200, resp, {}
+
+    def _handle_delta_update_table(
+        self, cat: str, schema: str, table: str, req: _CatalogRequest
+    ) -> tuple[int, dict[str, Any], dict[str, str]]:
+        body = req.json_body or {}
+        requirements = body.get("requirements") or []
+        updates = body.get("updates") or []
+        key = (cat.lower(), schema.lower(), table.lower())
+        with self._lock:
+            self._delta_update_requests.append(copy.deepcopy(body))
+            entry = self._tables.get(key)
+            if entry is None:
+                return _delta_error(404, "NoSuchTableException", f"Table not found: {cat}.{schema}.{table}")
+            for req_item in requirements:
+                if (
+                    req_item.get("type") == "assert-table-uuid"
+                    and str(req_item.get("uuid", "")).lower() != entry.table_id.lower()
+                ):
+                    return _delta_error(409, "ConflictException", "Table UUID mismatch")
+            # Process backfill update before limit check if both are in the same request.
+            for upd in updates:
+                if upd.get("action") == "set-latest-backfilled-version":
+                    bf = int(upd["latest-published-version"])
+                    entry.commits = [c for c in entry.commits if c["version"] > bf]
+                    entry.latest_table_version = max(entry.latest_table_version or -1, bf)
+            for upd in updates:
+                action = upd.get("action")
+                if action == "add-commit":
+                    commit = copy.deepcopy(upd["commit"])
+                    ver = int(commit["version"])
+                    if (
+                        entry.max_unbackfilled_commits is not None
+                        and len(entry.commits) >= entry.max_unbackfilled_commits
+                    ):
+                        return _delta_error(429, "ResourceExhaustedException", "Max unbackfilled commits reached")
+                    if entry.latest_table_version is not None and ver <= entry.latest_table_version:
+                        return _delta_error(409, "CommitConflictException", f"Version {ver} already exists")
+                    entry.commits.append(commit)
+                    entry.latest_table_version = max(entry.latest_table_version or -1, ver)
+                elif action == "set-properties":
+                    for k, v in (upd.get("updates") or {}).items():
+                        entry.properties[str(k)] = str(v)
+                elif action == "remove-properties":
+                    for k in upd.get("removals") or []:
+                        entry.properties.pop(str(k), None)
+                elif action == "set-table-comment":
+                    entry.comment = upd.get("comment")
+                elif action == "set-partition-columns":
+                    entry.partition_columns = list(upd.get("partition-columns") or [])
+                elif action == "set-columns":
+                    fields = (upd.get("columns") or {}).get("fields") or []
+                    entry.columns = [
+                        _wire_type_to_uc_column(idx, f, entry.partition_columns) for idx, f in enumerate(fields)
+                    ]
+                elif action == "set-protocol":
+                    proto = upd.get("protocol") or {}
+                    for feat in (*(proto.get("reader-features") or []), *(proto.get("writer-features") or [])):
+                        entry.properties[f"delta.feature.{feat}"] = "supported"
+            entry.updated_at = int(time.time() * 1000)
+            resp: dict[str, Any] = {
+                "metadata": self._delta_load_metadata(entry),
+                "commits": [copy.deepcopy(c) for c in sorted(entry.commits, key=lambda x: x["version"], reverse=True)],
+            }
+            if entry.latest_table_version is not None:
+                resp["latest-table-version"] = entry.latest_table_version
+        return 200, resp, {}
+
+    def _handle_delta_table_credentials(
+        self, cat: str, schema: str, table: str, req: _CatalogRequest
+    ) -> tuple[int, dict[str, Any], dict[str, str]]:
+        operation = req.query_params.get("operation", ["READ"])[0]
+        key = (cat.lower(), schema.lower(), table.lower())
+        with self._lock:
+            entry = self._tables.get(key)
+        if entry is None:
+            return _delta_error(404, "NoSuchTableException", f"Table not found: {cat}.{schema}.{table}")
+        creds = self._resolve_credentials(cat, schema, table, entry.storage_location or "", operation, None)
+        return 200, {"storage-credentials": creds}, {}
+
+    def _handle_delta_staging_credentials(self, table_id: str) -> tuple[int, dict[str, Any], dict[str, str]]:
+        with self._lock:
+            staged = self._staged.get(table_id)
+        if staged is None:
+            return _delta_error(404, "NoSuchTableException", f"Staging table not found: {table_id}")
+        creds = self._resolve_credentials(
+            staged.catalog_name, staged.schema_name, staged.name, staged.location, "READ_WRITE", table_id
+        )
+        return 200, {"storage-credentials": creds}, {}

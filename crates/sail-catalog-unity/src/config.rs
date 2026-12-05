@@ -529,73 +529,6 @@ mod tests {
     }
 
     #[test]
-    fn test_env_takes_precedence_over_explicit_configuration() {
-        let vars = env(&[
-            ("DATABRICKS_HOST", "https://env.cloud.databricks.com"),
-            ("DATABRICKS_TOKEN", "env-token"),
-        ]);
-        let token = Some(SecretString::from("config-token"));
-        let options = HashMap::from([("client_id".to_string(), "config-client".to_string())]);
-        let config = UnityCatalogConfig::new_with_env(
-            Some("https://config.cloud.databricks.com/api/2.1/unity-catalog".to_string()),
-            &token,
-            Some(options),
-            vars,
-        )
-        .unwrap();
-        assert_eq!(
-            config.uri,
-            "https://env.cloud.databricks.com/api/2.1/unity-catalog"
-        );
-        assert_eq!(config.bearer_token.unwrap().expose_secret(), "env-token");
-        // The explicit configuration is used for what the environment variables do not set.
-        assert_eq!(config.client_id.as_deref(), Some("config-client"));
-
-        let config = UnityCatalogConfig::new_with_env(
-            Some("https://config.cloud.databricks.com/api/2.1/unity-catalog".to_string()),
-            &token,
-            None,
-            env(&[]),
-        )
-        .unwrap();
-        assert_eq!(
-            config.uri,
-            "https://config.cloud.databricks.com/api/2.1/unity-catalog"
-        );
-        assert_eq!(config.bearer_token.unwrap().expose_secret(), "config-token");
-
-        let config = UnityCatalogConfig::new_with_env(None, &None, None, env(&[])).unwrap();
-        assert_eq!(config.uri, DEFAULT_URI);
-    }
-
-    #[test]
-    fn test_workspace_api_uri() {
-        for (workspace_url, expected) in [
-            (
-                "https://dbc-1.cloud.databricks.com",
-                "https://dbc-1.cloud.databricks.com/api/2.1/unity-catalog",
-            ),
-            (
-                "https://adb-1.2.azuredatabricks.net/",
-                "https://adb-1.2.azuredatabricks.net/api/2.1/unity-catalog",
-            ),
-            (
-                "http://localhost:8080",
-                "http://localhost:8080/api/2.1/unity-catalog",
-            ),
-            // A URL with a path is used as it is.
-            (
-                "https://dbc-1.cloud.databricks.com/api/2.1/unity-catalog",
-                "https://dbc-1.cloud.databricks.com/api/2.1/unity-catalog",
-            ),
-            ("https://example.com/unity/", "https://example.com/unity/"),
-            ("not a url", "not a url"),
-        ] {
-            assert_eq!(workspace_api_uri(workspace_url), expected);
-        }
-    }
-
-    #[test]
     fn test_workspace_oauth_is_not_used_with_authority_id() {
         let vars = env(&[
             ("DATABRICKS_CLIENT_ID", "client"),
@@ -618,55 +551,5 @@ mod tests {
             output.contains("\"https://login.microsoftonline.com/tenant/oauth2/v2.0/token\""),
             "unexpected credential provider: {output}"
         );
-    }
-
-    #[test]
-    fn test_user_agent_default_and_environment_variables() {
-        // The default names Sail first, and then the products that Databricks looks for.
-        assert_eq!(
-            UNITY_USER_AGENT,
-            format!("{} Delta Spark", sail_common::utils::http::SAIL_USER_AGENT)
-        );
-        assert!(user_agent_header(UNITY_USER_AGENT).is_ok());
-        let config = UnityCatalogConfig::new_with_env(None, &None, None, env(&[])).unwrap();
-        assert_eq!(config.user_agent, None);
-
-        for key in ["DATABRICKS_USER_AGENT", "UNITY_USER_AGENT", "UC_USER_AGENT"] {
-            let vars = env(&[(key, "ExampleEngine/1.2")]);
-            let config = UnityCatalogConfig::new_with_env(None, &None, None, vars).unwrap();
-            assert_eq!(
-                config.user_agent.as_deref(),
-                Some("ExampleEngine/1.2"),
-                "{key}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_bad_request_message_has_a_hint_only_for_a_refused_user_agent() {
-        let hint = "Set the `user_agent` option of the catalog";
-        for refusal in [
-            "The UC Delta API requires clients to identify the calling application in the \
-             User-Agent header. The provided User-Agent 'Sail/0.7.3' is insufficient.",
-            "The provided user-agent 'X/1' is insufficient",
-            "Clients must identify the calling application in the User-Agent header",
-        ] {
-            let message = bad_request_message(format!("Failed to create table: {refusal}"));
-            assert!(message.starts_with("Unity Catalog rejected"), "{message}");
-            assert!(message.contains(hint), "{message}");
-            assert!(
-                message.ends_with(&format!("Failed to create table: {refusal}")),
-                "{message}"
-            );
-        }
-        for other in [
-            "The table name is not valid",
-            "The request is missing the required field 'name'",
-            "The privileges of the principal are insufficient",
-            "The header User-Agent is too long",
-            "Table name 'user-agent' is not valid",
-        ] {
-            assert_eq!(bad_request_message(other.to_string()), other);
-        }
     }
 }

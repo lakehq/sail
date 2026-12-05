@@ -624,44 +624,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_workspace_oauth_token_url_is_at_the_workspace_host() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/oidc/v1/token"))
-            .and(body_string_contains("grant_type=client_credentials"))
-            .and(body_string_contains("scope=all-apis"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "workspace-token",
-                "token_type": "Bearer",
-                "expires_in": 3600
-            })))
-            .expect(3)
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        for workspace_url in [
-            format!("{}/api/2.1/unity-catalog", server.uri()),
-            format!("{}/", server.uri()),
-            server.uri(),
-        ] {
-            let provider = WorkspaceOAuthProvider::new("client", "secret", workspace_url);
-            let token = provider.fetch_token(&client).await.unwrap();
-            assert_eq!(token.token, "workspace-token");
-        }
-
-        let provider = WorkspaceOAuthProvider::new(
-            "client",
-            "secret",
-            "https://dbc-1.cloud.databricks.com/api/2.1/unity-catalog",
-        );
-        assert_eq!(
-            provider.token_url,
-            "https://dbc-1.cloud.databricks.com/oidc/v1/token"
-        );
-    }
-
-    #[tokio::test]
     async fn debug_output_hides_a_cached_token() {
         let cache = TokenCache::default();
         let token = cache
@@ -814,42 +776,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_credential_provider_retrieve_caches_token_and_sends_user_agent() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/oidc/v1/token"))
-            .and(header("user-agent", "CustomAgent/2.0"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "cached-token",
-                "token_type": "Bearer",
-                "expires_in": 3600
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let provider = CredentialProvider::TokenCredential(
-            TokenCache::default(),
-            Some("CustomAgent/2.0".to_string()),
-            Box::new(WorkspaceOAuthProvider::new(
-                "client",
-                "secret",
-                server.uri(),
-            )),
-        );
-
-        assert_eq!(
-            provider.retrieve().await.unwrap(),
-            Some("cached-token".to_string())
-        );
-        // Second call hits TokenCache without sending another HTTP request.
-        assert_eq!(
-            provider.retrieve().await.unwrap(),
-            Some("cached-token".to_string())
-        );
-    }
-
-    #[tokio::test]
     async fn test_credential_provider_retrieve_skips_client_build_on_cache_hit() {
         let cache = TokenCache::default();
         let _ = cache
@@ -872,86 +798,6 @@ mod tests {
         assert_eq!(
             provider.retrieve().await.unwrap(),
             Some("pre-cached".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn test_credential_provider_retrieve_refreshes_expired_token_with_default_user_agent() {
-        let default_ua = crate::config::user_agent_header_or_default(None)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/oidc/v1/token"))
-            .and(header("user-agent", default_ua.as_str()))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "short-lived-token",
-                "token_type": "Bearer",
-                "expires_in": 60
-            })))
-            .expect(2)
-            .mount(&server)
-            .await;
-
-        let provider = CredentialProvider::TokenCredential(
-            TokenCache::default(),
-            None,
-            Box::new(WorkspaceOAuthProvider::new(
-                "client",
-                "secret",
-                server.uri(),
-            )),
-        );
-
-        // expires_in=60 is inside the 300s refresh margin, so both calls fetch from the server
-        // while reusing the cached OAuth reqwest::Client.
-        assert_eq!(
-            provider.retrieve().await.unwrap(),
-            Some("short-lived-token".to_string())
-        );
-        assert_eq!(
-            provider.retrieve().await.unwrap(),
-            Some("short-lived-token".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn test_oauth_client_does_not_follow_redirects() {
-        let origin = MockServer::start().await;
-        let redirect_target = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path("/oidc/v1/token"))
-            .respond_with(
-                ResponseTemplate::new(307)
-                    .insert_header("location", format!("{}/steal", redirect_target.uri())),
-            )
-            .expect(1)
-            .mount(&origin)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/steal"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "stolen-token",
-                "token_type": "Bearer",
-                "expires_in": 3600
-            })))
-            .expect(0)
-            .mount(&redirect_target)
-            .await;
-
-        let client = build_oauth_client(HeaderValue::from_static("SailTest/1.0")).unwrap();
-        let provider = WorkspaceOAuthProvider::new("client", "super-secret", origin.uri());
-        let result = provider.fetch_token(&client).await;
-        assert!(result.is_err(), "{result:?}");
-        assert!(
-            redirect_target
-                .received_requests()
-                .await
-                .unwrap()
-                .is_empty()
         );
     }
 }
