@@ -406,7 +406,6 @@ impl<'s> BaseStatsSelector<'_, 's> {
         let mut result = Vec::new();
         let track_logical = self.column_names.is_some();
         let track_physical = !self.required_physical_columns.is_empty();
-        let required_case_insensitive = self.column_mapping_mode == ColumnMappingMode::None;
         for field in schema.fields() {
             if self.limit_reached() && !track_physical {
                 break;
@@ -448,7 +447,7 @@ impl<'s> BaseStatsSelector<'_, 's> {
                                 column_path_starts_with(
                                     self.physical_path.as_slice(),
                                     req.path(),
-                                    required_case_insensitive,
+                                    true,
                                 )
                             }));
                     included.then(|| StructField {
