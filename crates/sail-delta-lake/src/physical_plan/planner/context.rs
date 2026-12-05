@@ -16,12 +16,14 @@ use super::log_segment::LogSegmentFiles;
 use crate::delta_log::{LogStoreRef, StorageConfig, default_logstore};
 use crate::options::r#gen::DeltaWriteOptions;
 use crate::physical_plan::{
-    DeltaCommitContext, DeltaWriteContext, DeltaWriterExecOptions, prepare_delta_write_context,
+    DeltaCommitContext, DeltaTableReplacement, DeltaWriteContext, DeltaWriterExecOptions,
+    prepare_delta_write_context,
 };
 use crate::snapshot::DeltaSnapshotConfig;
+use crate::spec::{Metadata, Protocol};
 use crate::table::{
-    DeltaSnapshot, DeltaTable, catalog_managed_commit_context,
-    create_delta_table_with_object_store, load_catalog_managed_commits_for_snapshot,
+    DeltaSnapshot, DeltaTable, create_delta_table_with_object_store, open_catalog_table,
+    open_table_error,
 };
 
 /// Configuration shared by all Delta planners.
@@ -53,9 +55,15 @@ pub struct DeltaPlannerConfig {
     pub identity_columns_to_track: Vec<String>,
     pub table_snapshot: Option<Arc<DeltaSnapshot>>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    /// The table definition that an overwrite gives the existing table that it replaces.
+    pub replacement: Option<DeltaTableReplacement>,
     /// Whether the write replaces an existing table (`REPLACE TABLE ... AS SELECT`,
     /// `CREATE OR REPLACE TABLE ... AS SELECT`, or DataFrameWriterV2 replace).
     pub replace_table: bool,
+    /// The protocol and the metadata of a table that the first commit of the write creates.
+    pub create_actions: Option<(Protocol, Metadata)>,
+    /// Whether the statement read its own target table at the current snapshot.
+    pub reads_target_table: bool,
 }
 
 impl DeltaPlannerConfig {
@@ -83,7 +91,10 @@ impl DeltaPlannerConfig {
             identity_columns_to_track: Vec::new(),
             table_snapshot: None,
             lakehouse_table: None,
+            replacement: None,
             replace_table: false,
+            create_actions: None,
+            reads_target_table: false,
         }
     }
 
@@ -118,6 +129,21 @@ impl DeltaPlannerConfig {
         self
     }
 
+    pub fn with_replacement(mut self, replacement: Option<DeltaTableReplacement>) -> Self {
+        self.replacement = replacement;
+        self
+    }
+
+    pub fn with_replace_table(mut self, replace_table: bool) -> Self {
+        self.replace_table = replace_table;
+        self
+    }
+
+    pub fn with_create_actions(mut self, create_actions: Option<(Protocol, Metadata)>) -> Self {
+        self.create_actions = create_actions;
+        self
+    }
+
     pub fn with_identity_columns(
         mut self,
         identity_columns: HashMap<String, CatalogTableColumnIdentity>,
@@ -144,8 +170,8 @@ impl DeltaPlannerConfig {
         self
     }
 
-    pub fn with_replace_table(mut self, replace_table: bool) -> Self {
-        self.replace_table = replace_table;
+    pub fn with_reads_target_table(mut self, reads_target_table: bool) -> Self {
+        self.reads_target_table = reads_target_table;
         self
     }
 }
@@ -245,11 +271,13 @@ impl<'a> PlannerContext<'a> {
             .map(|snapshot| DeltaCommitContext::from_snapshot(snapshot.as_ref()))
             .unwrap_or_default();
         context.identity_columns_to_track = self.config.identity_columns_to_track.clone();
+        context.reads_target_table = self.config.reads_target_table;
         context
     }
 
     pub fn configure_write_commit(&self, context: &mut DeltaCommitContext) {
         context.identity_columns_to_track = self.config.identity_columns_to_track.clone();
+        context.reads_target_table = self.config.reads_target_table;
         context.transaction = self
             .options()
             .txn_app_id
@@ -283,10 +311,15 @@ impl<'a> PlannerContext<'a> {
             sink_mode,
             self.table_exists(),
             input_schema,
+            self.config.create_actions.as_ref(),
             operation_override,
         )?;
         self.configure_write_commit(&mut context.commit_context);
-        if self.config.replace_table
+        if let (Some(replacement), Some(snapshot)) =
+            (self.config.replacement.as_ref(), self.table_snapshot())
+        {
+            replacement.apply(&mut context, snapshot, self.table_url())?;
+        } else if self.config.replace_table
             && let Some(snapshot) = self.table_snapshot()
         {
             let mut protocol = None;
@@ -403,26 +436,15 @@ impl<'a> PlannerContext<'a> {
             table.state = Some(Arc::clone(snapshot));
             Ok(table)
         } else {
-            let log_store = self.log_store()?;
-            let mut table_config = table_config;
-            if let Some(lakehouse_table) =
-                catalog_managed_commit_context(self.config.lakehouse_table.as_ref())
-            {
-                table_config.catalog_managed_commits = load_catalog_managed_commits_for_snapshot(
-                    &self.session,
-                    lakehouse_table,
-                    &self.config.table_url,
-                    log_store.clone(),
-                    None,
-                )
-                .await?;
-            }
-            let mut table = DeltaTable::new(log_store, table_config);
-            table
-                .load()
-                .await
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            Ok(table)
+            open_catalog_table(
+                &self.session,
+                self.config.lakehouse_table.as_ref(),
+                self.log_store()?,
+                table_config,
+                None,
+            )
+            .await
+            .map_err(open_table_error)
         }
     }
 }

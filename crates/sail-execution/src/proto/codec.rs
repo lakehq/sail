@@ -1286,7 +1286,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 pushdown_filter,
                 version,
                 statistics,
-                lakehouse_table_json,
                 catalog_managed_commits_json,
                 input_file_projection,
                 preserve_file_groups,
@@ -1341,7 +1340,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .as_ref()
                     .map(|bytes| self.try_decode_statistics(bytes))
                     .transpose()?;
-                let lakehouse_table = self.try_decode_lakehouse_table(&lakehouse_table_json)?;
                 let catalog_managed_commits = if catalog_managed_commits_json.is_empty() {
                     None
                 } else {
@@ -1360,7 +1358,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     projection,
                     limit,
                     pushdown_filter,
-                    lakehouse_table,
                     catalog_managed_commits,
                 )
                 .with_input_file_projection(input_file_projection)?
@@ -3284,8 +3281,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 version: delta_scan_by_adds_exec.version(),
                 preserve_file_groups: delta_scan_by_adds_exec.preserves_file_groups(),
                 statistics,
-                lakehouse_table_json: self
-                    .try_encode_lakehouse_table(delta_scan_by_adds_exec.lakehouse_table())?,
                 catalog_managed_commits_json,
                 input_file_projection,
             })
@@ -6159,6 +6154,7 @@ impl RemoteExecutionCodec {
                 .map_err(|_| {
                     plan_datafusion_err!("identity writer partition count is too large")
                 })?,
+            reads_target_table: context.reads_target_table,
         })
     }
 
@@ -6182,6 +6178,7 @@ impl RemoteExecutionCodec {
             identity_writer_partitions: context
                 .identity_writer_partitions
                 .map(|count| count as u64),
+            reads_target_table: context.reads_target_table,
         })
     }
 
@@ -7428,18 +7425,23 @@ mod tests {
                     .is_err()
             );
         }
-        let commit = DeltaCommitContext {
-            identity_columns_to_track: vec!["positive".into()],
-            identity_writer_partitions: Some(19),
-            ..Default::default()
-        };
-        let decoded = codec
-            .try_decode_delta_commit_context(&codec.try_encode_delta_commit_context(&commit)?)?;
-        assert_eq!(
-            decoded.identity_columns_to_track,
-            commit.identity_columns_to_track
-        );
-        assert_eq!(decoded.identity_writer_partitions, Some(19));
+        for reads_target_table in [false, true] {
+            let commit = DeltaCommitContext {
+                identity_columns_to_track: vec!["positive".into()],
+                identity_writer_partitions: Some(19),
+                reads_target_table,
+                ..Default::default()
+            };
+            let decoded = codec.try_decode_delta_commit_context(
+                &codec.try_encode_delta_commit_context(&commit)?,
+            )?;
+            assert_eq!(
+                decoded.identity_columns_to_track,
+                commit.identity_columns_to_track
+            );
+            assert_eq!(decoded.identity_writer_partitions, Some(19));
+            assert_eq!(decoded.reads_target_table, reads_target_table);
+        }
         Ok(())
     }
 
@@ -7905,7 +7907,6 @@ mod tests {
                 schema.clone(),
                 schema,
                 Default::default(),
-                None,
                 None,
                 None,
                 None,
@@ -8551,6 +8552,78 @@ mod tests {
     }
 
     #[test]
+    fn delta_in_place_replace_authority_round_trips_json() -> Result<()> {
+        use sail_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, CommitAuthority, ExistingCatalogSchema,
+            LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
+            MetadataPointerAuthority, ReplacementAuthority, ScanAuthority, TableLifecycle,
+            TableReplacement,
+        };
+
+        let execution = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("unity".into()),
+            vec!["catalog".into(), "schema".into(), "table".into()],
+            CatalogTableIdentity {
+                table_id: Some("12345678-1234-1234-1234-123456789abc".into()),
+                table_uri: Some("s3://bucket/warehouse/table".into()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Delta,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::DeltaRatifiedCommits,
+                commit: CommitAuthority::DeltaRatifiedCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        let fallback_schema = ExistingCatalogSchema {
+            columns: vec![(
+                "id".into(),
+                DataType::Int64,
+                false,
+                std::collections::BTreeMap::new(),
+            )],
+            partition_by: vec!["day".into()],
+        };
+        for (replace_metadata, existing_catalog_schema) in
+            [(true, None), (false, Some(fallback_schema))]
+        {
+            let replacement = TableReplacement {
+                migration_backup: None,
+                catalog_table: vec!["catalog".into(), "schema".into(), "table".into()],
+                authority: ReplacementAuthority::DeltaInPlaceReplace {
+                    replace_metadata,
+                    execution: execution.clone(),
+                    existing_catalog_schema,
+                },
+                require_existing: replace_metadata,
+                existing: true,
+                columns: vec![(
+                    "id".into(),
+                    DataType::Int64,
+                    false,
+                    std::collections::BTreeMap::new(),
+                )],
+                location: "s3://bucket/warehouse/table".into(),
+                format: "delta".into(),
+                partition_by: vec![],
+                sort_by: vec![],
+                properties: vec![],
+                property_updates: vec![("delta.enableRowTracking".into(), "true".into())],
+                is_external: false,
+                initial_credentials: None,
+            };
+            let json = serde_json::to_string(&replacement)
+                .map_err(|e| plan_datafusion_err!("failed to encode TableReplacement: {e}"))?;
+            let decoded: TableReplacement = serde_json::from_str(&json)
+                .map_err(|e| plan_datafusion_err!("failed to decode TableReplacement: {e}"))?;
+            assert_eq!(decoded, replacement);
+            assert_eq!(decoded.authority.execution(), Some(&execution));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_round_trip_iceberg_commit_preserves_rewrite_intent() -> Result<()> {
         use datafusion::physical_plan::empty::EmptyExec;
 
@@ -8660,7 +8733,10 @@ mod tests {
                     input.schema(),
                     PhysicalSinkMode::Append,
                     None,
-                    DeltaCommitContext::default(),
+                    DeltaCommitContext {
+                        reads_target_table: matches!(output, CommandOutput::Empty),
+                        ..Default::default()
+                    },
                     None,
                 )
                 .with_output(output),
@@ -8672,12 +8748,13 @@ mod tests {
             let bytes = try_encode_physical_plan(&codec, rebuilt)?;
             let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
             assert_eq!(decoded.schema(), output.schema());
+            let decoded_commit = decoded
+                .downcast_ref::<DeltaCommitExec>()
+                .ok_or_else(|| plan_datafusion_err!("expected Delta commit"))?;
+            assert_eq!(decoded_commit.output(), output);
             assert_eq!(
-                decoded
-                    .downcast_ref::<DeltaCommitExec>()
-                    .ok_or_else(|| plan_datafusion_err!("expected Delta commit"))?
-                    .output(),
-                output
+                decoded_commit.commit_context().reads_target_table,
+                matches!(output, CommandOutput::Empty)
             );
         }
         for output in [CommandOutput::Empty, CommandOutput::Count] {

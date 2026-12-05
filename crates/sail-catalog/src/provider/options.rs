@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion_expr::LogicalPlan;
 pub use sail_common::spec::{ColumnChange, CreateTableMode};
+use sail_common_datafusion::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
 pub use sail_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
-    TemporaryViewSource,
+    TableStorageCredentials, TemporaryViewSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,10 +48,103 @@ pub struct CreateTableOptions {
     pub is_external: bool,
     #[serde(default)]
     pub is_write_precondition: bool,
+    /// The state of the table when the catalog stages it before it is created.
+    #[serde(default)]
+    pub staged: Option<Box<StagedTableCreate>>,
+}
+
+/// The state of a table that the catalog stages before the table is created.
+/// The catalog plans it, and the storage metadata created for the table is added to it
+/// before the table is created in the catalog.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct StagedTableCreate {
+    /// The ID of the staging table allocated by the catalog, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_table_id: Option<String>,
+    /// The table properties for the storage metadata and the table in the catalog.
+    #[serde(default)]
+    pub properties: Vec<(String, String)>,
+    /// The Delta table properties that the catalog requires for the staged table,
+    /// enforced after Delta property canonicalization and option/table-property merging.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub required_properties: BTreeMap<String, String>,
+    /// The Delta protocol that the catalog requires for the storage metadata.
+    pub required_protocol: Option<DeltaProtocolInfo>,
+    /// The first version of the Delta log created for the table.
+    pub created_metadata: Option<DeltaCreatedVersion>,
+    /// Initial temporary storage credentials returned by the catalog when staging the
+    /// table. Never serialized into plans and always redacted in `Debug`.
+    #[serde(skip)]
+    pub initial_credentials: Option<TableStorageCredentials>,
+}
+
+impl fmt::Debug for StagedTableCreate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StagedTableCreate")
+            .field("staging_table_id", &self.staging_table_id)
+            .field("properties", &self.properties)
+            .field("required_properties", &self.required_properties)
+            .field("required_protocol", &self.required_protocol)
+            .field("created_metadata", &self.created_metadata)
+            .field(
+                "initial_credentials",
+                &self.initial_credentials.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for StagedTableCreate {
+    fn eq(&self, other: &Self) -> bool {
+        self.staging_table_id == other.staging_table_id
+            && self.properties == other.properties
+            && self.required_properties == other.required_properties
+            && self.required_protocol == other.required_protocol
+            && self.created_metadata == other.created_metadata
+    }
+}
+
+impl Eq for StagedTableCreate {}
+
+impl Hash for StagedTableCreate {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.staging_table_id.hash(state);
+        self.properties.hash(state);
+        self.required_properties.hash(state);
+        self.required_protocol.hash(state);
+        self.created_metadata.hash(state);
+    }
+}
+
+impl PartialOrd for StagedTableCreate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (
+            &self.staging_table_id,
+            &self.properties,
+            &self.required_properties,
+            &self.required_protocol,
+            &self.created_metadata,
+        )
+            .partial_cmp(&(
+                &other.staging_table_id,
+                &other.properties,
+                &other.required_properties,
+                &other.required_protocol,
+                &other.created_metadata,
+            ))
+    }
 }
 
 pub enum StageTableOptions {
     Definition(CreateTableOptions),
+    /// Replacing an existing table that the statement already resolved, avoiding a duplicate
+    /// catalog lookup and preserving the statement's resolved lakehouse context.
+    ResolvedReplace {
+        definition: CreateTableOptions,
+        existing: Box<sail_common_datafusion::catalog::TableStatus>,
+        resolved: Box<crate::lakehouse::LakehouseResolvedTable>,
+        replace_metadata: bool,
+    },
     IcebergMigration {
         definition: CreateTableOptions,
         source: Box<sail_common_datafusion::catalog::TableKind>,

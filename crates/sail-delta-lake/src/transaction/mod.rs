@@ -26,10 +26,10 @@ use crate::checkpoint::{
 use crate::delta_log::cleanup::cleanup_expired_delta_log_files;
 use crate::delta_log::{CommitOrBytes, LogStoreRef, ObjectStoreRef, resolve_version_timestamp};
 use crate::options::session_user_metadata;
-use crate::snapshot::DeltaSnapshotConfig;
+use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig};
 use crate::spec::{
     Action, CommitAction, DeltaError, DeltaOperation, DeltaResult, Metadata, Protocol, SaveMode,
-    TableFeature, Transaction, VersionChecksum, checksum_path, logical_file_key,
+    TableFeature, Transaction, VersionChecksum, checksum_path, commit_path, logical_file_key,
     staged_commit_path, temp_commit_path,
 };
 pub use crate::spec::{CommitConflictError, TransactionError};
@@ -594,8 +594,9 @@ impl CommitData {
         operation_metrics: OperationMetrics,
         app_transactions: Vec<Transaction>,
         user_metadata: Option<String>,
+        reads_target_table: bool,
     ) -> Self {
-        let is_blind_append = Self::is_blind_append(&actions, &operation);
+        let is_blind_append = Self::is_blind_append(&actions, &operation, reads_target_table);
         let mut commit_info = actions
             .iter()
             .find_map(|action| match action {
@@ -676,7 +677,14 @@ impl CommitData {
         self.commit_info().and_then(|info| info.in_commit_timestamp)
     }
 
-    pub(crate) fn is_blind_append(actions: &[CommitAction], operation: &DeltaOperation) -> bool {
+    pub(crate) fn is_blind_append(
+        actions: &[CommitAction],
+        operation: &DeltaOperation,
+        reads_target_table: bool,
+    ) -> bool {
+        if reads_target_table {
+            return false;
+        }
         match operation {
             DeltaOperation::Write {
                 mode: SaveMode::Append,
@@ -697,8 +705,7 @@ impl CommitData {
             let CommitAction::Protocol(protocol) = action else {
                 return false;
             };
-            protocol.has_reader_feature(&TableFeature::CatalogManaged)
-                && protocol.has_writer_feature(&TableFeature::CatalogManaged)
+            protocol.is_catalog_managed()
         })
     }
 }
@@ -736,6 +743,7 @@ async fn previous_effective_commit_timestamp(
         snapshot.version_timestamp(snapshot.version()),
         snapshot.protocol(),
         snapshot.metadata(),
+        snapshot.load_config().catalog_managed_commits.as_ref(),
     )
     .await
     .map(Some)
@@ -1165,6 +1173,7 @@ pub struct CommitProperties {
     pub(crate) operation_metrics: OperationMetrics,
     pub(crate) app_transaction: Vec<Transaction>,
     pub(crate) user_metadata: Option<String>,
+    pub(crate) reads_target_table: bool,
     max_retries: usize,
     create_checkpoint: bool,
     cleanup_expired_logs: Option<bool>,
@@ -1177,6 +1186,7 @@ impl Default for CommitProperties {
             operation_metrics: Default::default(),
             app_transaction: Vec::new(),
             user_metadata: None,
+            reads_target_table: false,
             max_retries: DEFAULT_RETRIES,
             create_checkpoint: true,
             cleanup_expired_logs: None,
@@ -1203,6 +1213,12 @@ impl CommitProperties {
     /// Set the user-defined commit metadata string written to `commitInfo.userMetadata`.
     pub(crate) fn with_user_metadata(mut self, user_metadata: Option<String>) -> Self {
         self.user_metadata = user_metadata;
+        self
+    }
+
+    /// Record whether the committing statement read its own target table at the current snapshot.
+    pub(crate) fn with_reads_target_table(mut self, reads_target_table: bool) -> Self {
+        self.reads_target_table = reads_target_table;
         self
     }
 }
@@ -1260,6 +1276,7 @@ impl From<CommitProperties> for CommitBuilder {
             }),
             app_transaction: value.app_transaction,
             user_metadata: value.user_metadata,
+            reads_target_table: value.reads_target_table,
             ..Default::default()
         }
     }
@@ -1272,6 +1289,7 @@ pub struct CommitBuilder {
     operation_metrics: OperationMetrics,
     app_transaction: Vec<Transaction>,
     user_metadata: Option<String>,
+    reads_target_table: bool,
     max_retries: usize,
     post_commit_hook: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
@@ -1286,6 +1304,7 @@ impl Default for CommitBuilder {
             operation_metrics: OperationMetrics::default(),
             app_transaction: Vec::new(),
             user_metadata: None,
+            reads_target_table: false,
             max_retries: DEFAULT_RETRIES,
             post_commit_hook: None,
             post_commit_hook_handler: None,
@@ -1351,6 +1370,7 @@ impl CommitBuilder {
             self.operation_metrics,
             self.app_transaction,
             self.user_metadata,
+            self.reads_target_table,
         );
         PreCommit {
             log_store,
@@ -1541,16 +1561,8 @@ impl std::future::IntoFuture for PreparedCommit {
 
                             let metadata_compatible =
                                 creation_metadata.as_ref().is_none_or(|txn| {
-                                    txn.parse_schema()
-                                        .ok()
-                                        .zip(snapshot.metadata().parse_schema().ok())
-                                        .is_some_and(|(left, right)| left == right)
-                                        && txn.partition_columns()
-                                            == snapshot.metadata().partition_columns()
-                                        && row_tracking::same_configuration_for_create(
-                                            txn.configuration(),
-                                            snapshot.metadata().configuration(),
-                                        )
+                                    create_metadata_matches(txn, snapshot.metadata(), false)
+                                        .unwrap_or(false)
                                 });
                             if !metadata_compatible {
                                 return Err(TransactionError::CommitConflict(
@@ -1598,6 +1610,11 @@ impl std::future::IntoFuture for PreparedCommit {
                                 this.log_store.name()
                             );
                             // Need to check for conflicts with each version between the read_snapshot and the latest
+                            let transaction_info = TransactionInfo::try_new(
+                                snapshot,
+                                &local_actions,
+                                this.data.operation.read_whole_table(),
+                            )?;
                             for v in (snapshot.version() + 1)..=latest_version {
                                 let summary = WinningCommitSummary::try_new(
                                     this.log_store.as_ref(),
@@ -1605,36 +1622,13 @@ impl std::future::IntoFuture for PreparedCommit {
                                     v,
                                 )
                                 .await?;
-                                row_tracking::check_files_added_concurrently(
+                                check_winning_commit_conflicts(
                                     snapshot,
-                                    &local_actions,
-                                    &summary,
-                                )
-                                .map_err(TransactionError::CommitConflict)?;
-                                clustering::check_concurrent_clustering_conflict(
-                                    snapshot,
+                                    &transaction_info,
                                     &local_actions,
                                     &this.data.operation,
-                                    &summary,
-                                )
-                                .map_err(TransactionError::CommitConflict)?;
-                                let transaction_info = TransactionInfo::try_new(
-                                    snapshot,
-                                    &local_actions,
-                                    this.data.operation.read_whole_table(),
-                                )?;
-                                let conflict_checker = ConflictChecker::new(
-                                    transaction_info,
                                     summary,
-                                    Some(&this.data.operation),
-                                );
-
-                                match conflict_checker.check_conflicts() {
-                                    Ok(_) => {}
-                                    Err(err) => {
-                                        return Err(TransactionError::CommitConflict(err).into());
-                                    }
-                                }
+                                )?;
                             }
                             // Update snapshot to latest version after successful conflict check
                             if let Some(snapshot) = &mut read_snapshot {
@@ -1646,6 +1640,20 @@ impl std::future::IntoFuture for PreparedCommit {
                     }
                 }
                 let version: i64 = latest_version.map(|v| v + 1).unwrap_or(0);
+                // The commits of a table with the catalog-managed protocol are ratified by the
+                // catalog, and only version 0 of such a table is written to the file system.
+                // A later version written to the file system cannot add the protocol either,
+                // since only the catalog can manage the table.
+                if version > 0
+                    && (read_snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.protocol().is_catalog_managed())
+                        || CommitData::actions_enable_catalog_managed(&local_actions))
+                {
+                    return Err(DeltaError::generic(format!(
+                        "version {version} of a catalog-managed Delta table must be committed to the catalog"
+                    )));
+                }
                 let finalized_actions = finalize_attempt(
                     &this.log_store,
                     &local_actions,
@@ -1783,11 +1791,18 @@ impl PreparedCommit {
                 .unwrap_or(staged_path.as_ref())
                 .to_string();
             let log_bytes = actions_to_log_bytes(&finalized_actions)?;
+            let domain_metadata = finalized_actions
+                .into_iter()
+                .filter_map(|action| match action {
+                    CommitAction::DomainMetadata(domain) => Some(domain),
+                    _ => None,
+                })
+                .collect();
             let object_store = this.log_store.object_store(Some(this.operation_id));
             object_store
                 .put_opts(
                     &staged_path,
-                    log_bytes.into(),
+                    log_bytes.clone().into(),
                     PutOptions {
                         mode: PutMode::Create,
                         ..Default::default()
@@ -1803,10 +1818,95 @@ impl PreparedCommit {
                 file_modification_timestamp: meta.last_modified.timestamp_millis(),
                 in_commit_timestamp,
                 staged_path,
-                metrics: CommitMetrics { num_retries: 0 },
+                log_bytes,
+                domain_metadata,
+                metrics: Metrics::default(),
             })
         })
     }
+}
+
+/// Checks whether a concurrent table creation's metadata matches an existing table's metadata.
+///
+/// For catalog-managed tables, the catalog creates the table from the column names and types,
+/// so field metadata is excluded from the comparison except for the column mapping annotations
+/// used to write the data files.
+pub(crate) fn create_metadata_matches(
+    create_metadata: &Metadata,
+    existing_metadata: &Metadata,
+    catalog_managed: bool,
+) -> DeltaResult<bool> {
+    let create_schema = create_metadata.parse_schema()?;
+    let existing_schema = existing_metadata.parse_schema()?;
+    let schema_matches = if catalog_managed {
+        // The JSON form is compared, as the order of the fields is part of it.
+        let fields = |schema| {
+            serde_json::to_value(crate::schema::column_mapping_metadata_only(schema))
+                .map_err(|e| DeltaError::generic(e.to_string()))
+        };
+        fields(&create_schema)? == fields(&existing_schema)?
+            && crate::schema::column_mapping_mode(create_metadata.configuration())
+                == crate::schema::column_mapping_mode(existing_metadata.configuration())
+    } else {
+        create_schema == existing_schema
+    };
+    Ok(schema_matches
+        && create_metadata.partition_columns() == existing_metadata.partition_columns()
+        && (catalog_managed
+            || row_tracking::same_configuration_for_create(
+                create_metadata.configuration(),
+                existing_metadata.configuration(),
+            )))
+}
+
+fn check_winning_commit_conflicts(
+    read_snapshot: &DeltaSnapshot,
+    transaction_info: &TransactionInfo<'_>,
+    actions: &[CommitAction],
+    operation: &DeltaOperation,
+    summary: WinningCommitSummary,
+) -> Result<(), TransactionError> {
+    row_tracking::check_files_added_concurrently(read_snapshot, actions, &summary)
+        .map_err(TransactionError::CommitConflict)?;
+    clustering::check_concurrent_clustering_conflict(read_snapshot, actions, operation, &summary)
+        .map_err(TransactionError::CommitConflict)?;
+    ConflictChecker::new(transaction_info, summary, Some(operation))
+        .check_conflicts()
+        .map_err(TransactionError::CommitConflict)
+}
+
+/// Checks the transaction against the commits that the catalog ratified after the read
+/// snapshot of the transaction, up to `latest_version`. A commit that is not published yet
+/// is read from its staged commit file in `commits`.
+pub(crate) async fn check_catalog_managed_commit_conflicts(
+    log_store: &LogStoreRef,
+    read_snapshot: &DeltaSnapshot,
+    commits: Option<&CatalogManagedCommitSet>,
+    latest_version: i64,
+    actions: &[CommitAction],
+    operation: &DeltaOperation,
+) -> DeltaResult<()> {
+    let store = log_store.object_store(None);
+    let transaction_info =
+        TransactionInfo::try_new(read_snapshot, actions, operation.read_whole_table())?;
+    let Some(start_version) = read_snapshot.version().checked_add(1) else {
+        return Ok(());
+    };
+    for version in start_version..=latest_version {
+        let path = commits
+            .and_then(|commits| commits.commit_path(version))
+            .unwrap_or_else(|| commit_path(version));
+        let bytes = store.get(&path).await?.bytes().await?;
+        let summary = WinningCommitSummary::try_from_bytes(version, &bytes)?;
+        check_winning_commit_conflicts(
+            read_snapshot,
+            &transaction_info,
+            actions,
+            operation,
+            summary,
+        )?;
+    }
+    Ok(())
 }
 
 /// Represents items for the post commit hook
@@ -2246,7 +2346,7 @@ impl PostCommit {
     }
 }
 
-fn should_create_checkpoint(version: i64, checkpoint_interval: i64) -> bool {
+pub(crate) fn should_create_checkpoint(version: i64, checkpoint_interval: i64) -> bool {
     version != 0 && version % checkpoint_interval == 0
 }
 
@@ -2272,7 +2372,12 @@ pub struct CatalogManagedStagedCommit {
     pub file_modification_timestamp: i64,
     pub in_commit_timestamp: i64,
     pub staged_path: object_store::path::Path,
-    pub metrics: CommitMetrics,
+    /// The exact serialized Delta log bytes written to `staged_path`, retained so
+    /// post-ratification publishing does not need to re-read them from storage.
+    pub log_bytes: Bytes,
+    /// The domain metadata actions of the commit, which the catalog tracks as well.
+    pub domain_metadata: Vec<crate::spec::DomainMetadata>,
+    pub metrics: Metrics,
 }
 impl std::future::IntoFuture for PostCommit {
     type Output = DeltaResult<FinalizedCommit>;
@@ -3225,6 +3330,7 @@ mod tests {
                 OperationMetrics::default(),
                 vec![],
                 Some("competing writer".to_string()),
+                false,
             );
             let winner_bytes = actions_to_log_bytes(&winner.actions).unwrap();
             store.arm(CommitPutFault::Collision(winner_bytes.clone()), None);
@@ -3882,6 +3988,7 @@ mod tests {
             OperationMetrics::default(),
             vec![],
             None,
+            false,
         )
         .actions;
 
@@ -4531,25 +4638,38 @@ mod tests {
                 ])
                 .collect::<Vec<_>>()
         };
+        let is_concurrent_append = |result: &DeltaResult<()>| {
+            matches!(
+                result,
+                Err(DeltaError::Transaction(TransactionError::CommitConflict(
+                    CommitConflictError::ConcurrentAppend
+                )))
+            )
+        };
 
-        let winning_summary = WinningCommitSummary::try_new(log_store.as_ref(), 0, 1).await?;
-        let result = row_tracking::check_files_added_concurrently(
+        // The catalog rebase checks the commits that the catalog ratified after the read
+        // snapshot.
+        let result = check_catalog_managed_commit_conflicts(
+            &log_store,
             snapshot,
+            None,
+            1,
             &overwrite_actions(Some(metadata.clone())),
-            &winning_summary,
-        );
-        assert!(
-            matches!(result, Err(CommitConflictError::ConcurrentAppend)),
-            "{result:?}"
-        );
+            &overwrite,
+        )
+        .await;
+        assert!(is_concurrent_append(&result), "{result:?}");
 
         // An overwrite that does not enable row tracking keeps its isolation.
-        row_tracking::check_files_added_concurrently(
+        check_catalog_managed_commit_conflicts(
+            &log_store,
             snapshot,
+            None,
+            1,
             &overwrite_actions(None),
-            &winning_summary,
+            &overwrite,
         )
-        .map_err(TransactionError::CommitConflict)?;
+        .await?;
 
         // A commit to the file system that is not a blind append is not retried after
         // another commit wins, so it cannot keep the concurrently added file either.
@@ -4748,7 +4868,8 @@ mod tests {
             .await?;
 
         // REPLACE TABLE from v0 enabling row tracking emits only Metadata (no Protocol because
-        // rowTracking is already in v0's protocol) and must reject the concurrent append.
+        // rowTracking is already in v0's protocol) and must fail with ConcurrentAppend on
+        // catalog-managed conflict checking.
         let mut enabled_config =
             HashMap::from([("delta.enableRowTracking".to_string(), "true".to_string())]);
         row_tracking::add_materialized_column_names(&mut enabled_config);
@@ -4760,14 +4881,25 @@ mod tests {
             protocol: Box::new(rt_protocol),
             metadata: Box::new(enabled_metadata),
         };
-        let summary = WinningCommitSummary::try_new(log_store.as_ref(), 0, 1).await?;
-        let conflict_err =
-            row_tracking::check_files_added_concurrently(&v0_snapshot, &replace_actions, &summary)
-                .err()
-                .ok_or_else(|| DeltaError::generic("expected ConcurrentAppend error"))?;
+        let err = check_catalog_managed_commit_conflicts(
+            &log_store,
+            &v0_snapshot,
+            None,
+            1,
+            &replace_actions,
+            &replace_op,
+        )
+        .await
+        .err()
+        .ok_or_else(|| DeltaError::generic("expected ConcurrentAppend error"))?;
         assert!(
-            matches!(conflict_err, CommitConflictError::ConcurrentAppend),
-            "{conflict_err:?}"
+            matches!(
+                err,
+                DeltaError::Transaction(TransactionError::CommitConflict(
+                    CommitConflictError::ConcurrentAppend
+                ))
+            ),
+            "{err:?}"
         );
 
         // On filesystem commits, non-blind-append REPLACE TABLE is not retried after v1 wins,

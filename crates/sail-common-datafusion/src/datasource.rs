@@ -192,11 +192,21 @@ pub trait MergeCapableSource: Send + Sync {
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
 pub enum SinkMode {
     ReplaceTable(Box<crate::catalog::TableReplacement>),
+    /// Creates a catalog-staged table with the first commit of the write and registers
+    /// it in the catalog after the commit succeeds.
+    CreateStagedTable {
+        info: Box<crate::lakesource::LakeSourceCreateTableInfo>,
+        /// When true (e.g. `SaveMode::Ignore`), concurrent table creation before
+        /// registration is ignored rather than failing with `AlreadyExists`.
+        ignore_if_exists: bool,
+    },
     ErrorIfExists,
     IgnoreIfExists,
     Append,
     Overwrite,
-    OverwriteIf { condition: Box<ExprWithSource> },
+    OverwriteIf {
+        condition: Box<ExprWithSource>,
+    },
     OverwritePartitions,
 }
 
@@ -528,7 +538,7 @@ pub fn find_path_in_options(options: &[OptionLayer]) -> Option<String> {
 }
 
 /// Runs any deferred table access cleanups attached to a write node's execution context
-/// or replacement mode.
+/// or staged create / replacement mode.
 pub fn run_write_access_cleanups(
     lakehouse_table: Option<&LakehouseExecutionContext>,
     mode: &SinkMode,
@@ -536,13 +546,26 @@ pub fn run_write_access_cleanups(
     if let Some(cleanup) = lakehouse_table.and_then(|execution| execution.access_cleanup.as_ref()) {
         cleanup.run_now();
     }
-    if let SinkMode::ReplaceTable(replacement) = mode
-        && let Some(cleanup) = replacement
-            .authority
-            .execution()
-            .and_then(|execution| execution.access_cleanup.as_ref())
-    {
-        cleanup.run_now();
+    match mode {
+        SinkMode::ReplaceTable(replacement) => {
+            if let Some(cleanup) = replacement
+                .authority
+                .execution()
+                .and_then(|execution| execution.access_cleanup.as_ref())
+            {
+                cleanup.run_now();
+            }
+        }
+        SinkMode::CreateStagedTable { info, .. } => {
+            if let Some(cleanup) = info
+                .lakehouse_table
+                .as_ref()
+                .and_then(|execution| execution.access_cleanup.as_ref())
+            {
+                cleanup.run_now();
+            }
+        }
+        _ => {}
     }
 }
 

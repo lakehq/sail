@@ -16,11 +16,12 @@ use crate::conversion::DeltaTypeConverter;
 use crate::delta_log::LogStore;
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::schema::{
-    add_type_widening_metadata, annotate_for_column_mapping, collect_type_changes,
-    compute_max_column_id, evolve_schema, format_type_change_path, get_physical_schema,
+    ColumnMappingBase, add_type_widening_metadata, assign_column_mapping, collect_type_changes,
+    column_mapping_mode, evolve_schema, format_type_change_path, get_physical_schema,
     inject_default_expressions, inject_generation_expressions, inject_identity_columns,
     is_supported_type_change_for_schema_evolution, metadata_for_create_with_struct_type,
     normalize_delta_schema, protocol_can_write_type_widening, protocol_for_metadata,
+    protocol_for_metadata_with_base, resolve_physical_partition_columns,
     schema_contains_type_widening_metadata, strip_column_mapping_metadata,
 };
 use crate::snapshot::DeltaSnapshotConfig;
@@ -81,6 +82,9 @@ pub struct DeltaCommitContext {
     pub identity_columns_to_track: Vec<String>,
     #[serde(default)]
     pub identity_writer_partitions: Option<usize>,
+    /// Whether the statement read its own target table at the current snapshot.
+    #[serde(default)]
+    pub reads_target_table: bool,
 }
 
 impl DeltaCommitContext {
@@ -90,6 +94,7 @@ impl DeltaCommitContext {
             identity_columns_to_track: Vec::new(),
             identity_writer_partitions: None,
             transaction: None,
+            reads_target_table: false,
         }
     }
 
@@ -172,6 +177,138 @@ impl DeltaWriteContext {
     }
 }
 
+/// The table definition that an overwrite gives an existing table when it replaces the
+/// table, in the commit that overwrites the data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaTableReplacement {
+    pub configuration: HashMap<String, String>,
+    pub description: Option<String>,
+}
+
+impl DeltaTableReplacement {
+    /// Replaces the configuration and the description of the metadata that the write
+    /// commits, and upgrades the protocol for the new configuration. The schema and the
+    /// partitioning are the ones of the write, which overwrites the schema of the table.
+    ///
+    /// The column mapping mode in the configuration is applied to the data that the write
+    /// produces, as Delta Spark allows any change of the mode on REPLACE. As in Delta
+    /// Spark, the columns get new physical names and IDs even if the mode stays the same.
+    pub fn apply(
+        &self,
+        context: &mut DeltaWriteContext,
+        snapshot: &DeltaSnapshot,
+        table_url: &Url,
+    ) -> Result<()> {
+        let (mut metadata, schema_overwritten) =
+            match context
+                .schema_actions
+                .iter()
+                .rev()
+                .find_map(|action| match action {
+                    Action::Metadata(metadata) => Some(metadata.clone()),
+                    _ => None,
+                }) {
+                Some(metadata) => (metadata, true),
+                None => (snapshot.metadata().clone(), false),
+            };
+        let mut configuration = self.configuration.clone();
+        let mode = column_mapping_mode(&configuration);
+        if mode == ColumnMappingMode::None
+            && context.effective_column_mapping_mode == ColumnMappingMode::None
+        {
+            // The data is written without column mapping, as the table has none.
+            for key in [
+                "delta.columnMapping.mode",
+                "delta.columnMapping.maxColumnId",
+            ] {
+                match metadata.configuration().get(key) {
+                    Some(value) => configuration.insert(key.to_string(), value.clone()),
+                    None => configuration.remove(key),
+                };
+            }
+        } else {
+            metadata = self.apply_column_mapping_mode(
+                mode,
+                metadata,
+                schema_overwritten,
+                &mut configuration,
+                context,
+                snapshot,
+            )?;
+        }
+        let metadata = metadata
+            .with_configuration(configuration)
+            .with_description(self.description.clone());
+        let desired = protocol_for_metadata_with_base(&metadata, Some(snapshot.protocol()))
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let desired =
+            crate::lake_source::avoid_stable_type_widening_auto_upgrade_for_preview_tables(
+                snapshot.protocol(),
+                &desired,
+                metadata.configuration(),
+            );
+        let metadata = crate::lake_source::strip_protocol_properties(metadata);
+        let protocol = snapshot.protocol().merge_upgrade_requirements(&desired);
+        context.operation = Some(DeltaOperation::Create {
+            mode: SaveMode::Overwrite,
+            location: table_url.to_string(),
+            protocol: Box::new(protocol.clone()),
+            metadata: Box::new(metadata.clone()),
+        });
+        context.schema_actions = (protocol != *snapshot.protocol())
+            .then_some(Action::Protocol(protocol))
+            .into_iter()
+            .chain([Action::Metadata(metadata)])
+            .collect();
+        Ok(())
+    }
+}
+
+impl DeltaTableReplacement {
+    /// Gives the replaced table the column mapping mode of the statement, and writes the
+    /// data with it. As in REPLACE without a query, the columns get new physical names, and
+    /// column IDs after the IDs that the table has used.
+    fn apply_column_mapping_mode(
+        &self,
+        mode: ColumnMappingMode,
+        metadata: Metadata,
+        schema_overwritten: bool,
+        configuration: &mut HashMap<String, String>,
+        context: &mut DeltaWriteContext,
+        snapshot: &DeltaSnapshot,
+    ) -> Result<Metadata> {
+        let schema = if schema_overwritten {
+            crate::schema::without_column_mapping_metadata(&context.final_schema)
+        } else {
+            crate::schema::without_column_mapping_metadata(
+                &metadata
+                    .parse_schema()
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            )
+        };
+        let schema = if matches!(mode, ColumnMappingMode::None) {
+            configuration.remove("delta.columnMapping.maxColumnId");
+            schema
+        } else {
+            let base = ColumnMappingBase::replacing(snapshot)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .unwrap_or(ColumnMappingBase::After(0));
+            assign_column_mapping(&schema, mode, base, configuration)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+        };
+        context.physical_partition_columns =
+            resolve_physical_partition_columns(&schema, metadata.partition_columns(), mode)?;
+        context.final_schema =
+            crate::schema::without_column_mapping_metadata(&context.final_schema);
+        context.effective_column_mapping_mode = mode;
+        context.logical_kernel_for_mapping =
+            (!matches!(mode, ColumnMappingMode::None)).then(|| schema.clone());
+        metadata
+            .with_schema(&schema)
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+    }
+}
+
 /// Schema handling mode for Delta Lake writes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SchemaMode {
@@ -189,6 +326,7 @@ pub fn prepare_delta_write_context(
     sink_mode: &PhysicalSinkMode,
     table_exists: bool,
     input_schema: &SchemaRef,
+    create_actions: Option<&(Protocol, Metadata)>,
     operation_override: Option<DeltaOperation>,
 ) -> Result<DeltaWriteContext> {
     let input_schema =
@@ -236,54 +374,64 @@ pub fn prepare_delta_write_context(
     let effective_mode = if let Some(snapshot) = table_snapshot {
         snapshot.effective_column_mapping_mode()
     } else {
-        metadata_configuration
-            .get("delta.columnMapping.mode")
-            .and_then(|v| ColumnMappingMode::try_from(v.as_str()).ok())
-            .unwrap_or_default()
+        column_mapping_mode(metadata_configuration)
     };
 
     let mut operation = planned_operation;
     let mut annotated_schema_opt: Option<StructType> = None;
     if !table_exists {
-        let mut kernel_schema = StructType::try_from(final_schema.as_ref())
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        if !options.generation_expressions.is_empty() {
-            kernel_schema =
-                inject_generation_expressions(kernel_schema, &options.generation_expressions);
-        }
-        if !options.default_expressions.is_empty() {
-            kernel_schema = inject_default_expressions(kernel_schema, &options.default_expressions);
-        }
-        if !options.identity_columns.is_empty() {
-            kernel_schema = inject_identity_columns(kernel_schema, &options.identity_columns);
-        }
-
-        let mut configuration = metadata_configuration.clone();
-        let metadata_schema = if !matches!(effective_mode, ColumnMappingMode::None) {
-            let annotated_schema = annotate_for_column_mapping(&kernel_schema);
-            configuration.insert(
-                "delta.columnMapping.mode".to_string(),
-                effective_mode.as_ref().to_string(),
-            );
-            configuration.insert(
-                "delta.columnMapping.maxColumnId".to_string(),
-                compute_max_column_id(&annotated_schema).to_string(),
-            );
-            annotated_schema_opt = Some(annotated_schema.clone());
-            annotated_schema
+        let (protocol, metadata) = if let Some((protocol, metadata)) = create_actions {
+            // The data is written with the column mapping of the table that is created.
+            if !matches!(effective_mode, ColumnMappingMode::None) {
+                annotated_schema_opt = Some(
+                    metadata
+                        .parse_schema()
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                );
+            }
+            (protocol.clone(), metadata.clone())
         } else {
-            kernel_schema
-        };
+            let mut kernel_schema = StructType::try_from(final_schema.as_ref())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if !options.generation_expressions.is_empty() {
+                kernel_schema =
+                    inject_generation_expressions(kernel_schema, &options.generation_expressions);
+            }
+            if !options.default_expressions.is_empty() {
+                kernel_schema =
+                    inject_default_expressions(kernel_schema, &options.default_expressions);
+            }
+            if !options.identity_columns.is_empty() {
+                kernel_schema = inject_identity_columns(kernel_schema, &options.identity_columns);
+            }
 
-        let metadata = metadata_for_create_with_struct_type(
-            metadata_schema,
-            partition_columns.to_vec(),
-            chrono::Utc::now().timestamp_millis(),
-            configuration,
-        )
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let protocol =
-            protocol_for_metadata(&metadata).map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let mut configuration = metadata_configuration.clone();
+            let metadata_schema = if !matches!(effective_mode, ColumnMappingMode::None) {
+                let annotated_schema = assign_column_mapping(
+                    &kernel_schema,
+                    effective_mode,
+                    ColumnMappingBase::After(0),
+                    &mut configuration,
+                )
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                annotated_schema_opt = Some(annotated_schema.clone());
+                annotated_schema
+            } else {
+                kernel_schema
+            };
+
+            let metadata = metadata_for_create_with_struct_type(
+                metadata_schema,
+                partition_columns.to_vec(),
+                chrono::Utc::now().timestamp_millis(),
+                configuration,
+            )
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let protocol = protocol_for_metadata(&metadata)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let metadata = crate::lake_source::strip_protocol_properties(metadata);
+            (protocol, metadata)
+        };
 
         initial_actions.push(Action::Protocol(protocol.clone()));
         initial_actions.push(Action::Metadata(metadata.clone()));
@@ -323,18 +471,11 @@ pub fn prepare_delta_write_context(
                 })?
             };
 
-            let resolved_partitions = partition_columns
-                .iter()
-                .map(|logical_name| {
-                    let field = logical_kernel.field(logical_name).ok_or_else(|| {
-                        DataFusionError::Plan(format!(
-                            "Partition column '{}' not found in logical schema",
-                            logical_name
-                        ))
-                    })?;
-                    Ok(field.physical_name(effective_mode).to_string())
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let resolved_partitions = resolve_physical_partition_columns(
+                &logical_kernel,
+                partition_columns,
+                effective_mode,
+            )?;
             (resolved_partitions, Some(logical_kernel))
         } else {
             (partition_columns.to_vec(), None)

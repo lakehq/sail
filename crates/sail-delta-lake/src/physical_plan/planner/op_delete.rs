@@ -127,7 +127,6 @@ pub async fn build_delete_plan(
         None,
         None,
         None,
-        ctx.lakehouse_table().cloned(),
         snapshot_state.load_config().catalog_managed_commits.clone(),
     ));
 
@@ -211,6 +210,7 @@ pub async fn build_delete_plan(
         &sail_common_datafusion::datasource::PhysicalSinkMode::Append,
         ctx.table_exists(),
         &writer_input.schema(),
+        None,
         operation,
     )?;
 
@@ -370,7 +370,6 @@ pub async fn build_delete_plan_mor(
         Some(projection),
         None,
         pushdown_filter,
-        ctx.lakehouse_table().cloned(),
         snapshot_state.load_config().catalog_managed_commits.clone(),
     ));
     let physical_condition = SchemaEvolutionPhysicalExprAdapterFactory {}
@@ -390,6 +389,7 @@ pub async fn build_delete_plan_mor(
             &sail_common_datafusion::datasource::PhysicalSinkMode::Append,
             true,
             &table_schema,
+            None,
             None,
         )?;
         Some(super::change_data::build_change_data_writer(

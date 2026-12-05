@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::conflict_checker::WinningCommitSummary;
 use super::effective_protocol_and_metadata_for_commit;
-use crate::schema::effective_column_mapping_mode;
+use crate::schema::{column_mapping_mode, effective_column_mapping_mode};
 use crate::spec::{
     Action, ColumnMappingMode, ColumnName, CommitAction, CommitConflictError, DataType, DeltaError,
     DeltaOperation, DeltaResult, DomainMetadata, Metadata, Protocol, StructType, TableFeature,
@@ -28,13 +28,6 @@ use crate::spec::{
 use crate::table::DeltaSnapshot;
 
 pub(crate) const CLUSTERING_DOMAIN: &str = "delta.clustering";
-
-fn column_mapping_mode(configuration: &HashMap<String, String>) -> ColumnMappingMode {
-    configuration
-        .get("delta.columnMapping.mode")
-        .and_then(|mode| ColumnMappingMode::try_from(mode.as_str()).ok())
-        .unwrap_or_default()
-}
 
 /// The configuration of the `delta.clustering` metadata domain.
 #[derive(Serialize, Deserialize)]
@@ -226,20 +219,27 @@ pub(super) fn finalize_clustering(
     Ok(())
 }
 
-fn winning_clustering_columns(winning_commit: &WinningCommitSummary) -> Option<Vec<ColumnName>> {
-    let domain = winning_commit
-        .actions
-        .iter()
-        .rev()
-        .find_map(|action| match action {
-            Action::DomainMetadata(domain) if domain.domain == CLUSTERING_DOMAIN => Some(domain),
-            _ => None,
-        })?;
+/// Returns the clustering columns set by the last `delta.clustering` domain metadata action
+/// in `actions`, `Some(vec![])` if removed, or `None` if absent.
+pub(crate) fn clustering_columns_from_actions(
+    actions: &[Action],
+) -> DeltaResult<Option<Vec<Vec<String>>>> {
+    let Some(domain) = actions.iter().rev().find_map(|action| match action {
+        Action::DomainMetadata(domain) if domain.domain == CLUSTERING_DOMAIN => Some(domain),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
     if domain.removed {
-        return Some(vec![]);
+        return Ok(Some(vec![]));
     }
-    parse_clustering_columns(&domain.configuration)
+    Ok(Some(parse_clustering_columns(&domain.configuration)?))
+}
+
+fn winning_clustering_columns(winning_commit: &WinningCommitSummary) -> Option<Vec<ColumnName>> {
+    clustering_columns_from_actions(&winning_commit.actions)
         .ok()
+        .flatten()
         .map(|columns| columns.into_iter().map(ColumnName::new).collect())
 }
 

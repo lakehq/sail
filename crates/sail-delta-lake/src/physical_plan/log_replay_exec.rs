@@ -25,9 +25,111 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr
 use futures::{TryStreamExt, stream};
 use url::Url;
 
-use crate::physical_plan::{COL_LOG_IS_REMOVE, COL_LOG_VERSION, COL_REPLAY_PATH};
+use crate::checkpoint::coalesce_stats_json_from_stats_parsed;
+use crate::physical_plan::{
+    COL_LOG_IS_REMOVE, COL_LOG_STATS_PARSED, COL_LOG_VERSION, COL_REPLAY_PATH,
+};
 
+const COL_STATS_JSON: &str = "stats_json";
 const OUTPUT_BATCH_ROWS: usize = 8192;
+
+fn is_internal_replay_column(name: &str) -> bool {
+    matches!(
+        name,
+        COL_REPLAY_PATH | COL_LOG_IS_REMOVE | COL_LOG_VERSION | COL_LOG_STATS_PARSED
+    )
+}
+
+struct ReplayPayloadLayout {
+    payload_col_indices: Vec<usize>,
+    stats_json_fallback_idx: Option<usize>,
+}
+
+impl ReplayPayloadLayout {
+    fn from_schemas(input_schema: &Schema, output_schema: &Schema) -> Self {
+        let mut payload_col_indices = Vec::with_capacity(input_schema.fields().len());
+        for (i, f) in input_schema.fields().iter().enumerate() {
+            if is_internal_replay_column(f.name()) {
+                continue;
+            }
+            payload_col_indices.push(i);
+        }
+        let stats_json_fallback_idx = match (
+            output_schema.index_of(COL_STATS_JSON),
+            input_schema.index_of(COL_LOG_STATS_PARSED),
+        ) {
+            (Ok(stats_json_idx), Ok(stats_parsed_idx)) => {
+                payload_col_indices.push(stats_parsed_idx);
+                Some(stats_json_idx)
+            }
+            _ => None,
+        };
+        Self {
+            payload_col_indices,
+            stats_json_fallback_idx,
+        }
+    }
+}
+
+fn take_replay_output_batch(
+    output_schema: &SchemaRef,
+    out_col_slices: &mut [Vec<ArrayRef>],
+    out_rows: &mut usize,
+    stats_json_fallback_idx: Option<usize>,
+) -> Result<RecordBatch> {
+    if *out_rows == 0 {
+        return internal_err!("DeltaLogReplayExec produced an empty output batch");
+    }
+    let (output_slices, stats_parsed_slices) = if stats_json_fallback_idx.is_some() {
+        let (last, rest) = out_col_slices.split_last_mut().ok_or_else(|| {
+            DataFusionError::Internal(
+                "DeltaLogReplayExec missing internal stats_parsed column".to_string(),
+            )
+        })?;
+        (rest, Some(last))
+    } else {
+        (out_col_slices, None)
+    };
+    let mut cols = Vec::with_capacity(output_slices.len());
+    for slices in output_slices.iter_mut() {
+        if slices.is_empty() {
+            return internal_err!(
+                "DeltaLogReplayExec produced an incomplete output batch (missing column slices)"
+            );
+        }
+        let parts: Vec<&dyn Array> = slices.iter().map(|a| a.as_ref()).collect();
+        let col = concat(&parts).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+        slices.clear();
+        cols.push(col);
+    }
+    *out_rows = 0;
+
+    if let (Some(stats_json_idx), Some(stats_parsed_slices)) =
+        (stats_json_fallback_idx, stats_parsed_slices)
+    {
+        if stats_parsed_slices.is_empty() {
+            return internal_err!(
+                "DeltaLogReplayExec produced an incomplete output batch (missing column slices)"
+            );
+        }
+        let needs_fallback = cols
+            .get(stats_json_idx)
+            .is_some_and(|stats_json| stats_json.null_count() > 0);
+        if needs_fallback {
+            let parts: Vec<&dyn Array> = stats_parsed_slices.iter().map(|a| a.as_ref()).collect();
+            let stats_parsed =
+                concat(&parts).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+            if let Some(stats_json) = cols.get_mut(stats_json_idx) {
+                *stats_json = coalesce_stats_json_from_stats_parsed(stats_json, &stats_parsed)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            }
+        }
+        stats_parsed_slices.clear();
+    }
+
+    RecordBatch::try_new(Arc::clone(output_schema), cols)
+        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaLogReplayMode {
@@ -201,10 +303,7 @@ impl DeltaLogReplayExec {
     fn output_schema(input_schema: &SchemaRef) -> SchemaRef {
         let mut fields = Vec::with_capacity(input_schema.fields().len());
         for f in input_schema.fields() {
-            if f.name() == COL_REPLAY_PATH
-                || f.name() == COL_LOG_IS_REMOVE
-                || f.name() == COL_LOG_VERSION
-            {
+            if is_internal_replay_column(f.name()) {
                 continue;
             }
             fields.push(f.as_ref().clone());
@@ -274,7 +373,8 @@ fn required_replay_columns(
 struct ReplayState {
     input: SendableRecordBatchStream,
     output_schema: SchemaRef,
-    output_col_indices: Vec<usize>,
+    payload_col_indices: Vec<usize>,
+    stats_json_fallback_idx: Option<usize>,
 
     // current group state (per replay_path)
     current_path: Option<String>,
@@ -290,23 +390,16 @@ struct ReplayState {
 impl ReplayState {
     fn new(input: SendableRecordBatchStream, output_schema: SchemaRef) -> Self {
         let input_schema = input.schema();
-        let mut output_col_indices = Vec::with_capacity(input_schema.fields().len());
-        for (i, f) in input_schema.fields().iter().enumerate() {
-            if f.name() == COL_REPLAY_PATH
-                || f.name() == COL_LOG_IS_REMOVE
-                || f.name() == COL_LOG_VERSION
-            {
-                continue;
-            }
-            output_col_indices.push(i);
-        }
-        let out_cols = output_schema.fields().len();
+        let layout =
+            ReplayPayloadLayout::from_schemas(input_schema.as_ref(), output_schema.as_ref());
+        let num_payload_cols = layout.payload_col_indices.len();
         Self {
             input,
-            out_col_slices: vec![Vec::new(); out_cols],
+            out_col_slices: vec![Vec::new(); num_payload_cols],
             output_schema,
             out_rows: 0,
-            output_col_indices,
+            payload_col_indices: layout.payload_col_indices,
+            stats_json_fallback_idx: layout.stats_json_fallback_idx,
             current_path: None,
             current_removed: false,
             current_row: None,
@@ -328,24 +421,12 @@ impl ReplayState {
     }
 
     fn take_output_batch(&mut self) -> Result<RecordBatch> {
-        if self.out_rows == 0 {
-            return internal_err!("DeltaLogReplayExec produced an empty output batch");
-        }
-        let mut cols = Vec::with_capacity(self.out_col_slices.len());
-        for slices in &mut self.out_col_slices {
-            if slices.is_empty() {
-                return internal_err!(
-                    "DeltaLogReplayExec produced an incomplete output batch (missing column slices)"
-                );
-            }
-            let parts: Vec<&dyn Array> = slices.iter().map(|a| a.as_ref()).collect();
-            let col = concat(&parts).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-            slices.clear();
-            cols.push(col);
-        }
-        self.out_rows = 0;
-        RecordBatch::try_new(Arc::clone(&self.output_schema), cols)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+        take_replay_output_batch(
+            &self.output_schema,
+            &mut self.out_col_slices,
+            &mut self.out_rows,
+            self.stats_json_fallback_idx,
+        )
     }
 
     fn process_batch(&mut self, batch: &RecordBatch) -> Result<()> {
@@ -387,8 +468,8 @@ impl ReplayState {
             }
 
             // Capture the first non-remove row's payload (newest add wins).
-            let mut out = Vec::with_capacity(self.output_col_indices.len());
-            for idx in &self.output_col_indices {
+            let mut out = Vec::with_capacity(self.payload_col_indices.len());
+            for idx in &self.payload_col_indices {
                 out.push(batch.column(*idx).slice(row, 1));
             }
             self.current_row = Some(out);
@@ -439,7 +520,8 @@ struct HashReplayState {
     commits: SendableRecordBatchStream,
     checkpoint: SendableRecordBatchStream,
     output_schema: SchemaRef,
-    output_col_indices: Vec<usize>,
+    payload_col_indices: Vec<usize>,
+    stats_json_fallback_idx: Option<usize>,
 
     map: HashMap<String, ReplayEntry>,
     reservation: MemoryReservation,
@@ -460,23 +542,16 @@ impl HashReplayState {
         reservation: MemoryReservation,
     ) -> Self {
         let input_schema = checkpoint.schema();
-        let mut output_col_indices = Vec::with_capacity(input_schema.fields().len());
-        for (i, f) in input_schema.fields().iter().enumerate() {
-            if f.name() == COL_REPLAY_PATH
-                || f.name() == COL_LOG_IS_REMOVE
-                || f.name() == COL_LOG_VERSION
-            {
-                continue;
-            }
-            output_col_indices.push(i);
-        }
-        let out_cols = output_schema.fields().len();
+        let layout =
+            ReplayPayloadLayout::from_schemas(input_schema.as_ref(), output_schema.as_ref());
+        let num_payload_cols = layout.payload_col_indices.len();
         Self {
             commits,
             checkpoint,
-            out_col_slices: vec![Vec::new(); out_cols],
+            out_col_slices: vec![Vec::new(); num_payload_cols],
             output_schema,
-            output_col_indices,
+            payload_col_indices: layout.payload_col_indices,
+            stats_json_fallback_idx: layout.stats_json_fallback_idx,
             map: HashMap::new(),
             reservation,
             out_rows: 0,
@@ -486,24 +561,12 @@ impl HashReplayState {
     }
 
     fn take_output_batch(&mut self) -> Result<RecordBatch> {
-        if self.out_rows == 0 {
-            return internal_err!("DeltaLogReplayExec produced an empty output batch");
-        }
-        let mut cols = Vec::with_capacity(self.out_col_slices.len());
-        for slices in &mut self.out_col_slices {
-            if slices.is_empty() {
-                return internal_err!(
-                    "DeltaLogReplayExec produced an incomplete output batch (missing column slices)"
-                );
-            }
-            let parts: Vec<&dyn Array> = slices.iter().map(|a| a.as_ref()).collect();
-            let col = concat(&parts).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-            slices.clear();
-            cols.push(col);
-        }
-        self.out_rows = 0;
-        RecordBatch::try_new(Arc::clone(&self.output_schema), cols)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+        take_replay_output_batch(
+            &self.output_schema,
+            &mut self.out_col_slices,
+            &mut self.out_rows,
+            self.stats_json_fallback_idx,
+        )
     }
 
     fn push_payload_row(&mut self, row: Vec<ArrayRef>) {
@@ -517,7 +580,7 @@ impl HashReplayState {
     }
 
     fn retain_payload_batch(&self, batch: &RecordBatch) -> Result<Arc<RetainedPayloadBatch>> {
-        let payload_batch = batch.project(&self.output_col_indices)?;
+        let payload_batch = batch.project(&self.payload_col_indices)?;
         let retained_bytes = payload_batch.get_array_memory_size();
         self.reservation.try_grow(retained_bytes)?;
         Ok(Arc::new(RetainedPayloadBatch {
@@ -614,8 +677,8 @@ impl HashReplayState {
                 continue;
             }
 
-            let mut out = Vec::with_capacity(self.output_col_indices.len());
-            for idx in &self.output_col_indices {
+            let mut out = Vec::with_capacity(self.payload_col_indices.len());
+            for idx in &self.payload_col_indices {
                 out.push(batch.column(*idx).slice(row, 1));
             }
             self.push_payload_row(out);

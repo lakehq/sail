@@ -1455,6 +1455,7 @@ mod tests {
                         ("table_type".to_string(), "ICEBERG".to_string()),
                         ("metadata_location".to_string(), initial_location.clone()),
                     ],
+                    staged: None,
                 },
             )
             .await

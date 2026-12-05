@@ -215,6 +215,7 @@ pub(crate) async fn execute(
         properties,
         is_external: !migrate || *is_external,
         is_write_precondition: false,
+        staged: None,
     };
     let backup = if migrate {
         let backup = optional_string(invocation, "backup_table_name")?

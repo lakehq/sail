@@ -2050,6 +2050,7 @@ mod tests {
             properties: vec![],
             is_external: true,
             is_write_precondition: true,
+            staged: None,
         };
         assert!(matches!(
             super::validate_create_table_options(&options, false),

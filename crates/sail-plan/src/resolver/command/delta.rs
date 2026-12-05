@@ -14,7 +14,8 @@ use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
 use sail_common::spec;
-use sail_common_datafusion::catalog::{TableColumnStatus, TableKind};
+use sail_common_datafusion::catalog::delta::DeltaCatalogManaged;
+use sail_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, SinkInfo, SourceInfo, find_path_in_options,
@@ -312,30 +313,29 @@ impl PlanResolver<'_> {
             }
             Err(e) => return Err(e.into()),
         };
-
         let TableKind::Table {
             columns: _,
             location,
             format,
             properties,
             ..
-        } = status.kind
+        } = &status.kind
         else {
             return Err(PlanError::invalid(
                 "ALTER TABLE ADD CONSTRAINT is only supported for tables",
             ));
         };
-        if !is_delta_format(&format) {
+        if !is_delta_format(format) {
             return Err(PlanError::unsupported(
                 "ALTER TABLE ADD CONSTRAINT is only supported for Delta Lake tables",
             ));
         }
-        let location = location.ok_or_else(|| {
-            PlanError::invalid(format!(
+        if location.is_none() {
+            return Err(PlanError::invalid(format!(
                 "Delta table `{table:?}` does not have a storage location"
-            ))
-        })?;
-        if delta_check_constraints_from_properties(&properties)
+            )));
+        }
+        if delta_check_constraints_from_properties(properties)
             .iter()
             .any(|constraint| delta_constraint_names_equal(&constraint.name, &name))
         {
@@ -343,6 +343,35 @@ impl PlanResolver<'_> {
                 "Delta constraint `{name}` already exists"
             )));
         }
+
+        // Refuse catalog-managed Delta tables before the validation reads storage;
+        // non-catalog-managed Unity Catalog managed Delta tables remain supported.
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let resolved = manager
+            .resolve_lakehouse_table_status(table.parts(), &status, LakehouseOperation::Alter)
+            .await?;
+        if resolved
+            .execution
+            .delta
+            .as_ref()
+            .is_some_and(|delta| delta.catalog_managed == DeltaCatalogManaged::Yes)
+        {
+            return Err(PlanError::unsupported(
+                "ALTER TABLE ADD CONSTRAINT is not yet supported for catalog-managed Delta tables",
+            ));
+        }
+        let table_parts: Vec<String> = table.clone().into();
+        sail_catalog::storage_credentials::install_table_storage_credentials(
+            self.ctx,
+            &table_parts,
+            &resolved,
+            None,
+            sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
+                resolved.initial_credentials.clone(),
+                true,
+            ),
+        )
+        .await?;
 
         let spec::ExprWithSource {
             expr,
@@ -354,16 +383,17 @@ impl PlanResolver<'_> {
             ))
         })?;
 
+        let qualified_table =
+            spec::ObjectName::from(manager.resolve_fully_qualified_object_name(table.parts())?);
         let scan = self
             .resolve_query_plan(
                 spec::QueryPlan {
                     node: spec::QueryNode::Read {
-                        read_type: spec::ReadType::DataSource(Box::new(spec::ReadDataSource {
-                            format: Some(DELTA_FORMAT.to_string()),
-                            schema: None,
+                        read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
+                            name: qualified_table,
+                            temporal: None,
+                            sample: None,
                             options: vec![],
-                            paths: vec![location.clone()],
-                            predicates: vec![],
                         })),
                         is_streaming: false,
                     },

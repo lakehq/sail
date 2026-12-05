@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
+use super::delta::DeltaCatalogState;
 use super::storage_credential::TableAccessCleanup;
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -246,6 +247,11 @@ pub struct LakehouseExecutionContext {
     pub cross_format: Option<CrossFormatMetadata>,
     pub governance: Option<GovernanceContext>,
     pub capability_fingerprint: CapabilityFingerprint,
+    /// What the catalog told about a Delta table whose commits it may ratify. It is not
+    /// part of the stable table binding, since it is the state of the table when the
+    /// table was resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<DeltaCatalogState>,
     /// Runtime RAII cleanup handle (for example, evicting staged storage credentials
     /// when a staged write finishes or its plan is dropped without executing).
     /// Never serialized into plans and excluded from structural equality, hashing,
@@ -271,6 +277,7 @@ struct LakehouseExecutionStructuralFields<'a> {
     cross_format: &'a Option<CrossFormatMetadata>,
     governance: &'a Option<GovernanceContext>,
     capability_fingerprint: &'a CapabilityFingerprint,
+    delta: &'a Option<DeltaCatalogState>,
 }
 
 impl LakehouseExecutionContext {
@@ -292,6 +299,7 @@ impl LakehouseExecutionContext {
             cross_format,
             governance,
             capability_fingerprint,
+            delta,
             access_cleanup: _,
         } = self;
         LakehouseExecutionStructuralFields {
@@ -310,6 +318,7 @@ impl LakehouseExecutionContext {
             cross_format,
             governance,
             capability_fingerprint,
+            delta,
         }
     }
 }
@@ -335,6 +344,8 @@ impl PartialOrd for LakehouseExecutionContext {
     }
 }
 
+// The context is shown in query plans, where the state of a Delta table in its catalog is
+// shown only for a table that has one.
 impl std::fmt::Debug for LakehouseExecutionContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
@@ -353,10 +364,11 @@ impl std::fmt::Debug for LakehouseExecutionContext {
             cross_format,
             governance,
             capability_fingerprint,
+            delta,
             access_cleanup: _,
         } = self;
-        f.debug_struct("LakehouseExecutionContext")
-            .field("catalog_provider_id", catalog_provider_id)
+        let mut out = f.debug_struct("LakehouseExecutionContext");
+        out.field("catalog_provider_id", catalog_provider_id)
             .field("catalog_table", catalog_table)
             .field("table_identity", table_identity)
             .field("operation", operation)
@@ -370,8 +382,11 @@ impl std::fmt::Debug for LakehouseExecutionContext {
             .field("versioned_catalog", versioned_catalog)
             .field("cross_format", cross_format)
             .field("governance", governance)
-            .field("capability_fingerprint", capability_fingerprint)
-            .finish()
+            .field("capability_fingerprint", capability_fingerprint);
+        if let Some(delta) = delta {
+            out.field("delta", delta);
+        }
+        out.finish()
     }
 }
 
@@ -479,6 +494,7 @@ impl LakehouseExecutionContext {
             cross_format: None,
             governance: None,
             capability_fingerprint: CapabilityFingerprint(fingerprint),
+            delta: None,
             access_cleanup: None,
         }
     }
@@ -496,6 +512,22 @@ impl LakehouseExecutionContext {
         let mut context = self.clone();
         context.operation = operation;
         context
+    }
+
+    /// Returns the context with what the catalog told about the Delta table when it
+    /// resolved the table as the `resolved` context, when the context is of the same
+    /// table of the catalog and does not have it.
+    pub fn with_catalog_state_of(mut self, resolved: Option<&Self>) -> Self {
+        if let Some(resolved) = resolved
+            && self.delta.is_none()
+            && self.table_identity.table_id.is_some()
+            && self.table_identity == resolved.table_identity
+            && self.catalog_provider_id == resolved.catalog_provider_id
+            && self.catalog_table == resolved.catalog_table
+        {
+            self.delta = resolved.delta.clone();
+        }
+        self
     }
 }
 

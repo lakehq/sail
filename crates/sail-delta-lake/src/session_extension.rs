@@ -5,42 +5,74 @@ use std::sync::Arc;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result};
 use moka::future::Cache as FutureCache;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use object_store::{Error as ObjectStoreError, ObjectMeta, ObjectStoreExt};
 use url::Url;
 
 use crate::delta_log::{LogStoreRef, StorageConfig};
-use crate::snapshot::DeltaSnapshotConfig;
-use crate::table::{
-    DeltaSnapshot, DeltaTable, catalog_managed_commit_context, create_logstore_with_object_store,
-    load_catalog_managed_commits_for_snapshot,
-};
+use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig};
+use crate::spec::commit_path;
+use crate::table::{DeltaSnapshot, DeltaTable, create_logstore_with_object_store};
 
 const DEFAULT_MAX_ENTRIES: u64 = 1024;
 
+/// The storage identity of a published commit file, used to prevent serving a stale cached
+/// snapshot if a table is dropped and recreated at the same URL and version (for example v0).
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct CommitObjectIdentity {
+    e_tag: Option<String>,
+    version: Option<String>,
+    last_modified_nanos: Option<i64>,
+    size: u64,
+}
+
+impl CommitObjectIdentity {
+    fn from_meta(meta: &ObjectMeta) -> Self {
+        Self {
+            e_tag: meta.e_tag.clone(),
+            version: meta.version.clone(),
+            last_modified_nanos: meta.last_modified.timestamp_nanos_opt(),
+            size: meta.size,
+        }
+    }
+}
+
+/// The key of a table that is loaded at a version. A version of a catalog-managed table is
+/// loaded with catalog commits, which are identified by their versions and their files.
+/// What a catalog tells about the latest version of the table is not part of the key, since
+/// it changes with every commit to the table while the version stays the same.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct TableCacheKey {
     pub(crate) table_url: String,
     pub(crate) version: i64,
-    pub(crate) lakehouse_table: Option<LakehouseExecutionContext>,
+    pub(crate) catalog_managed_commits: Option<Vec<(i64, String)>>,
+    pub(crate) commit_identity: Option<CommitObjectIdentity>,
 }
 
 impl TableCacheKey {
     fn new(
         table_url: &Url,
         version: i64,
-        lakehouse_table: Option<&LakehouseExecutionContext>,
+        catalog_managed_commits: Option<&CatalogManagedCommitSet>,
+        commit_identity: Option<CommitObjectIdentity>,
     ) -> Self {
         Self {
             table_url: table_url.to_string(),
             version,
-            lakehouse_table: lakehouse_table.cloned(),
+            catalog_managed_commits: catalog_managed_commits.map(|commits| {
+                commits
+                    .commits
+                    .iter()
+                    .map(|commit| (commit.version, commit.file_name.clone()))
+                    .collect()
+            }),
+            commit_identity,
         }
     }
 }
 
 pub(crate) struct CachedTable {
     pub(crate) snapshot: Arc<DeltaSnapshot>,
-    pub(crate) log_store: crate::delta_log::LogStoreRef,
+    pub(crate) log_store: LogStoreRef,
 }
 
 pub struct DeltaTableCache {
@@ -53,20 +85,48 @@ impl DeltaTableCache {
         Self { cache }
     }
 
+    /// Returns the table at the version, which is loaded with the catalog commits for a
+    /// catalog-managed table. The catalog is not asked.
     pub(crate) async fn get(
         &self,
         context: &TaskContext,
         table_url: &Url,
         version: i64,
-        lakehouse_table: Option<&LakehouseExecutionContext>,
+        catalog_managed_commits: Option<&CatalogManagedCommitSet>,
     ) -> Result<Arc<CachedTable>> {
-        let lakehouse_table = catalog_managed_commit_context(lakehouse_table);
-        let key = TableCacheKey::new(table_url, version, lakehouse_table);
-        let table_url = table_url.clone();
-        let lakehouse_table = lakehouse_table.cloned();
+        let log_store = create_task_log_store(context, table_url)?;
+        // Unpublished catalog-managed commits already carry a unique per-commit UUID filename in
+        // `catalog_managed_commits`. For published commits (including v0), verify the commit
+        // object identity via HEAD so dropping and recreating a table at the same URL and
+        // version never returns a stale cached snapshot.
+        let is_unpublished_catalog_commit = catalog_managed_commits.is_some_and(|commits| {
+            commits
+                .commits
+                .iter()
+                .any(|commit| commit.version == version)
+        });
+        let commit_identity = if is_unpublished_catalog_commit {
+            None
+        } else {
+            let path = commit_path(version);
+            match log_store.object_store(None).head(&path).await {
+                Ok(meta) => Some(CommitObjectIdentity::from_meta(&meta)),
+                Err(ObjectStoreError::NotFound { .. }) => None,
+                Err(_) => {
+                    return load_table_with_log_store(
+                        log_store,
+                        version,
+                        catalog_managed_commits.cloned(),
+                    )
+                    .await;
+                }
+            }
+        };
+        let key = TableCacheKey::new(table_url, version, catalog_managed_commits, commit_identity);
+        let catalog_managed_commits = catalog_managed_commits.cloned();
         self.cache
             .try_get_with(key, async move {
-                load_table_uncached(context, &table_url, version, lakehouse_table.as_ref()).await
+                load_table_with_log_store(log_store, version, catalog_managed_commits).await
             })
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))
@@ -85,70 +145,51 @@ impl sail_common_datafusion::extension::SessionExtension for DeltaTableCache {
     }
 }
 
-pub(crate) async fn load_table_uncached(
-    context: &TaskContext,
-    table_url: &Url,
-    version: i64,
-    lakehouse_table: Option<&LakehouseExecutionContext>,
-) -> Result<Arc<CachedTable>> {
+fn create_task_log_store(context: &TaskContext, table_url: &Url) -> Result<LogStoreRef> {
     let object_store = context
         .runtime_env()
         .object_store_registry
         .get_store(table_url)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let log_store =
-        create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let mut table_config = DeltaSnapshotConfig {
+    create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+}
+
+async fn load_table_with_log_store(
+    log_store: LogStoreRef,
+    version: i64,
+    catalog_managed_commits: Option<CatalogManagedCommitSet>,
+) -> Result<Arc<CachedTable>> {
+    let table_config = DeltaSnapshotConfig {
         require_files: false,
+        catalog_managed_commits,
         ..Default::default()
     };
-    if let Some(lakehouse_table) = catalog_managed_commit_context(lakehouse_table) {
-        table_config.catalog_managed_commits = load_catalog_managed_commits_for_snapshot(
-            context,
-            lakehouse_table,
-            table_url,
-            log_store.clone(),
-            Some(version),
-        )
-        .await?;
-    }
-    load_table_from_log_store(version, log_store, table_config).await
-}
-
-pub(crate) async fn load_table_with_config(
-    context: &TaskContext,
-    table_url: &Url,
-    version: i64,
-    table_config: DeltaSnapshotConfig,
-) -> Result<Arc<CachedTable>> {
-    let object_store = context
-        .runtime_env()
-        .object_store_registry
-        .get_store(table_url)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let log_store =
-        create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    load_table_from_log_store(version, log_store, table_config).await
-}
-
-async fn load_table_from_log_store(
-    version: i64,
-    log_store: LogStoreRef,
-    table_config: DeltaSnapshotConfig,
-) -> Result<Arc<CachedTable>> {
-    let mut table = DeltaTable::new(log_store.clone(), table_config);
+    let mut table = DeltaTable::new(log_store, table_config);
     table
         .load_version(version)
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let snapshot_state = table
+    cached_table(table)
+}
+
+pub(crate) async fn load_table_uncached(
+    context: &TaskContext,
+    table_url: &Url,
+    version: i64,
+    catalog_managed_commits: Option<CatalogManagedCommitSet>,
+) -> Result<Arc<CachedTable>> {
+    let log_store = create_task_log_store(context, table_url)?;
+    load_table_with_log_store(log_store, version, catalog_managed_commits).await
+}
+
+fn cached_table(table: DeltaTable) -> Result<Arc<CachedTable>> {
+    let snapshot = table
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .clone();
     Ok(Arc::new(CachedTable {
-        snapshot: snapshot_state,
+        snapshot,
         log_store: table.log_store(),
     }))
 }
@@ -156,62 +197,19 @@ async fn load_table_from_log_store(
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use sail_common_datafusion::catalog::{
-        CapabilityFingerprint, CatalogProviderId, CatalogTableIdentity, CommitAuthority,
-        LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
-        MetadataPointerAuthority, ScanAuthority, TableAccessSessionRef, TableLifecycle,
-    };
-
     use super::*;
 
-    fn lakehouse_context(session_fingerprint: &str) -> LakehouseExecutionContext {
-        let mut context = LakehouseExecutionContext::catalog_table_context(
-            CatalogProviderId("unity".to_string()),
-            vec![
-                "unity".to_string(),
-                "schema".to_string(),
-                "table".to_string(),
-            ],
-            CatalogTableIdentity {
-                table_id: Some("table-id".to_string()),
-                table_uri: Some("file:///tmp/table".to_string()),
-            },
-            LakehouseOperation::Read,
-            LakehouseFormat::Delta,
-            LakehouseAuthority::CatalogAuthoritative {
-                lifecycle: TableLifecycle::Managed,
-                pointer: MetadataPointerAuthority::DeltaRatifiedCommits,
-                commit: CommitAuthority::DeltaRatifiedCommit,
-            },
-            ScanAuthority::ClientLakeSource,
-        );
-        context.access_session = Some(TableAccessSessionRef {
-            fingerprint: session_fingerprint.to_string(),
-        });
-        context.capability_fingerprint =
-            CapabilityFingerprint(format!("unity:schema.table:{session_fingerprint}"));
-        context
-    }
-
     #[test]
-    fn table_cache_key_is_stable_without_lakehouse_context() {
+    fn table_cache_key_is_stable_without_catalog_commits() {
         let url = Url::parse("file:///tmp/table").unwrap();
 
         assert_eq!(
-            TableCacheKey::new(&url, 7, None),
-            TableCacheKey::new(&url, 7, None)
+            TableCacheKey::new(&url, 7, None, None),
+            TableCacheKey::new(&url, 7, None, None)
         );
-    }
-
-    #[test]
-    fn table_cache_key_separates_access_sessions() {
-        let url = Url::parse("file:///tmp/table").unwrap();
-        let session_a = lakehouse_context("session-a");
-        let session_b = lakehouse_context("session-b");
-
         assert_ne!(
-            TableCacheKey::new(&url, 7, Some(&session_a)),
-            TableCacheKey::new(&url, 7, Some(&session_b))
+            TableCacheKey::new(&url, 7, None, None),
+            TableCacheKey::new(&url, 8, None, None)
         );
     }
 }

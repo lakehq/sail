@@ -35,25 +35,32 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::stream::{StreamExt, once};
-use object_store::ObjectStoreExt;
+use object_store::{ObjectStore, ObjectStoreExt};
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
 use sail_common_datafusion::array::record_batch::cast_array_recursively;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::catalog::{LakehouseExecutionContext, LakehouseOperation};
 use sail_common_datafusion::datasource::{
     MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode, RowLevelOperationType,
 };
 use url::Url;
 
 use crate::conversion::DeltaTypeConverter;
-use crate::delta_log::get_object_store_from_context;
+use crate::delta_log::{StorageConfig, get_object_store_from_context};
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::physical_plan::{
     DeltaWriteContext, ExecCommitMeta, delta_action_schema, encode_actions,
 };
-use crate::schema::adapt_array_to_physical_field;
+use crate::schema::{
+    adapt_array_to_physical_field, column_mapping_metadata_only, column_mapping_mode,
+    resolve_physical_partition_columns, without_column_mapping_metadata,
+};
+use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
-    Action, ColumnMappingMode, DataSkippingNumIndexedCols, DeltaOperation, Protocol, TableFeature,
-    TableProperties, physical_data_skipping_columns,
+    Action, ColumnMappingMode, DataSkippingNumIndexedCols, DeltaError, DeltaOperation, Metadata,
+    Protocol, StructType, TableFeature, TableProperties, physical_data_skipping_columns,
+};
+use crate::table::{
+    DeltaSnapshot, catalog_managed_commit_context, create_logstore_with_object_store,
 };
 use crate::transaction::OperationMetrics;
 use crate::writer::variant_shredding::{VariantShreddingConfig, variant_top_level_columns};
@@ -507,6 +514,108 @@ impl DeltaWriterExec {
             ..Default::default()
         })
     }
+
+    /// When a non-staged catalog create precondition (`AfterCatalogLakeSource`, e.g. legacy
+    /// Unity Catalog) writes version 0 of a column-mapped table between planning and execution,
+    /// its randomly assigned physical column names and IDs differ from those planned in
+    /// `write_context`. Adopt the existing version 0 column mapping before writing Parquet files
+    /// so written data files and commit bootstrap metadata match version 0 exactly.
+    async fn adopt_existing_create_bootstrap_column_mapping(
+        table_url: &Url,
+        object_store: Arc<dyn ObjectStore>,
+        partition_columns: &[String],
+        write_context: &mut DeltaWriteContext,
+    ) -> Result<()> {
+        let log_store =
+            create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let latest_version = match log_store.get_latest_version(-1).await {
+            Ok(version) => version,
+            Err(DeltaError::MissingVersion) => return Ok(()),
+            Err(err) => return Err(DataFusionError::External(Box::new(err))),
+        };
+        if latest_version != 0 {
+            return Ok(());
+        }
+        let snapshot = DeltaSnapshot::try_new(
+            log_store.as_ref(),
+            DeltaSnapshotConfig {
+                require_files: false,
+                ..Default::default()
+            },
+            Some(0),
+            None,
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let existing_metadata = snapshot.metadata();
+        let existing_mode = column_mapping_mode(existing_metadata.configuration());
+        if existing_mode != write_context.effective_column_mapping_mode
+            || existing_metadata.partition_columns().as_slice() != partition_columns
+        {
+            return Ok(());
+        }
+        let Some(planned_metadata) =
+            write_context
+                .initial_actions
+                .iter()
+                .find_map(|action| match action {
+                    Action::Metadata(metadata) => Some(metadata),
+                    _ => None,
+                })
+        else {
+            return Ok(());
+        };
+        let existing_schema = existing_metadata
+            .parse_schema()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let planned_schema = planned_metadata
+            .parse_schema()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let logical_structure = |schema: &StructType| -> Result<serde_json::Value> {
+            serde_json::to_value(without_column_mapping_metadata(
+                &column_mapping_metadata_only(schema),
+            ))
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+        };
+        if logical_structure(&existing_schema)? != logical_structure(&planned_schema)? {
+            return Ok(());
+        }
+
+        let resolved_partitions =
+            resolve_physical_partition_columns(&existing_schema, partition_columns, existing_mode)?;
+        let existing_id = existing_metadata.id().to_string();
+        let max_column_id = existing_metadata
+            .configuration()
+            .get("delta.columnMapping.maxColumnId")
+            .cloned();
+        let update_metadata = |metadata: Metadata| -> Result<Metadata> {
+            let mut updated = metadata
+                .with_table_id(existing_id.clone())
+                .with_schema(&existing_schema)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if let Some(max_id) = &max_column_id {
+                updated = updated.add_config_key(
+                    "delta.columnMapping.maxColumnId".to_string(),
+                    max_id.clone(),
+                );
+            }
+            Ok(updated)
+        };
+
+        for action in &mut write_context.initial_actions {
+            if let Action::Metadata(metadata) = action {
+                *metadata = update_metadata(metadata.clone())?;
+            }
+        }
+        if let Some(DeltaOperation::Create { metadata, .. }) = &mut write_context.operation {
+            **metadata = update_metadata((**metadata).clone())?;
+        }
+        write_context.logical_kernel_for_mapping = Some(existing_schema);
+        write_context.physical_partition_columns = resolved_partitions;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -663,7 +772,8 @@ impl DeltaWriterExec {
         let partition_columns = self.partition_columns.clone();
         let sink_mode = self.sink_mode.clone();
         let table_exists = self.table_exists;
-        let write_context = self.write_context.clone();
+        let lakehouse_table = self.lakehouse_table.clone();
+        let mut write_context = self.write_context.clone();
         let session_timezone = context
             .session_config()
             .options()
@@ -704,6 +814,24 @@ impl DeltaWriterExec {
                         return encode_actions(vec![], Some(ExecCommitMeta::default()));
                     }
                 }
+            }
+
+            if !table_exists
+                && write_context.effective_column_mapping_mode != ColumnMappingMode::None
+                && catalog_managed_commit_context(lakehouse_table.as_ref()).is_some_and(|context| {
+                    !matches!(
+                        context.operation,
+                        LakehouseOperation::Create | LakehouseOperation::Register
+                    )
+                })
+            {
+                Self::adopt_existing_create_bootstrap_column_mapping(
+                    &table_url,
+                    object_store.clone(),
+                    &partition_columns,
+                    &mut write_context,
+                )
+                .await?;
             }
 
             let schema_actions = write_context.schema_actions.clone();

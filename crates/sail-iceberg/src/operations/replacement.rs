@@ -1379,7 +1379,7 @@ pub(crate) async fn commit_empty_replacement(
                 }
             }
         }
-        ReplacementAuthority::Path { .. } => {
+        ReplacementAuthority::Path { .. } | ReplacementAuthority::DeltaInPlaceReplace { .. } => {
             plan_err!("empty Iceberg table replacement requires catalog authority")
         }
     }
@@ -2102,6 +2102,7 @@ mod tests {
                     properties: vec![],
                     is_external: true,
                     is_write_precondition: true,
+                    staged: None,
                 };
                 let input =
                     ArrowSchema::new(vec![Field::new("replacement", DataType::Int64, false)]);
@@ -2412,6 +2413,7 @@ mod tests {
                 properties: vec![],
                 is_external: true,
                 is_write_precondition: true,
+                staged: None,
             };
             provider
                 .create_table(&namespace, "t", options.clone())

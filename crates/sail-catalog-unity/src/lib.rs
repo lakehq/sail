@@ -3,6 +3,8 @@
 mod config;
 mod credential;
 mod data_type;
+mod delta_wire;
+mod legacy_commit;
 mod provider;
 mod token;
 
@@ -49,6 +51,8 @@ pub mod r#gen {
         Struct,
         #[serde(rename = "MAP", alias = "map")]
         Map,
+        #[serde(rename = "VARIANT", alias = "variant")]
+        Variant,
         #[serde(rename = "CHAR", alias = "char")]
         Char,
         #[serde(rename = "NULL", alias = "null")]
@@ -57,6 +61,9 @@ pub mod r#gen {
         UserDefinedType,
         #[serde(rename = "TABLE_TYPE", alias = "table_type")]
         TableType,
+        /// A type name that is not known to the client (e.g. `GEOGRAPHY`), as it is on the wire.
+        #[serde(untagged)]
+        Unknown(String),
     }
 
     impl std::fmt::Display for ColumnTypeName {
@@ -79,14 +86,26 @@ pub mod r#gen {
                 Self::Array => "ARRAY",
                 Self::Struct => "STRUCT",
                 Self::Map => "MAP",
+                Self::Variant => "VARIANT",
                 Self::Char => "CHAR",
                 Self::Null => "NULL",
                 Self::UserDefinedType => "USER_DEFINED_TYPE",
                 Self::TableType => "TABLE_TYPE",
+                Self::Unknown(name) => name,
             };
             f.write_str(value)
         }
     }
+}
+
+/// The client for the Unity Catalog Delta REST API (`delta/v1`).
+#[expect(unused_imports)]
+#[expect(clippy::enum_variant_names)]
+#[expect(clippy::vec_init_then_push)]
+pub mod delta_gen {
+    include!(concat!(env!("OUT_DIR"), "/unity_catalog_delta_gen.rs"));
+
+    pub use crate::delta_wire::*;
 }
 
 pub use config::UnityCatalogConfig;

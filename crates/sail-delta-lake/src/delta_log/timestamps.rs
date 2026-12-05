@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStoreExt};
 
 use crate::delta_log::{LogStore, get_actions};
+use crate::snapshot::CatalogManagedCommitSet;
 use crate::spec::{
     Action, DeltaError, DeltaResult, Metadata, Protocol, TableProperties, VersionChecksum,
     checksum_path, commit_path,
@@ -95,6 +97,28 @@ async fn read_in_commit_timestamp_from_checksum(
     Ok(checksum.in_commit_timestamp_opt)
 }
 
+enum CommitJsonLookup {
+    Found(Option<i64>),
+    NotFound,
+}
+
+async fn read_in_commit_timestamp_from_path(
+    log_store: &dyn LogStore,
+    version: i64,
+    path: &Path,
+) -> DeltaResult<CommitJsonLookup> {
+    let store = log_store.object_store(None);
+    let bytes = match store.get(path).await {
+        Ok(result) => result.bytes().await?,
+        Err(object_store::Error::NotFound { .. }) => return Ok(CommitJsonLookup::NotFound),
+        Err(err) => return Err(err.into()),
+    };
+    let actions = get_actions(version, &bytes)?;
+    Ok(CommitJsonLookup::Found(in_commit_timestamp_from_actions(
+        &actions,
+    )))
+}
+
 async fn read_in_commit_timestamp_from_commit_json(
     log_store: &dyn LogStore,
     version: i64,
@@ -112,18 +136,42 @@ pub(crate) async fn resolve_version_timestamp(
     cached_timestamp: Option<i64>,
     protocol: &Protocol,
     metadata: &Metadata,
+    catalog_managed_commits: Option<&CatalogManagedCommitSet>,
 ) -> DeltaResult<i64> {
+    let staged_commit_path = catalog_managed_commits
+        .and_then(|commits| commits.commit_path(version))
+        .filter(|path| *path != commit_path(version));
+
     if !version_uses_in_commit_timestamps(version, protocol, metadata) {
         if let Some(timestamp) = cached_timestamp {
             return Ok(timestamp);
         }
+        let store = log_store.object_store(None);
+        if let Some(staged_path) = staged_commit_path {
+            match store.head(&staged_path).await {
+                Ok(meta) => return Ok(meta.last_modified.timestamp_millis()),
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
         let commit_uri = commit_path(version);
-        let meta = log_store.object_store(None).head(&commit_uri).await?;
+        let meta = store.head(&commit_uri).await?;
         return Ok(meta.last_modified.timestamp_millis());
     }
 
     if let Some(timestamp) = cached_timestamp {
         return Ok(timestamp);
+    }
+    if let Some(staged_path) = staged_commit_path {
+        match read_in_commit_timestamp_from_path(log_store, version, &staged_path).await? {
+            CommitJsonLookup::Found(Some(timestamp)) => return Ok(timestamp),
+            CommitJsonLookup::Found(None) => {
+                return Err(DeltaError::generic(format!(
+                    "commit {version} requires inCommitTimestamp, but neither the checksum nor the commit JSON provided one"
+                )));
+            }
+            CommitJsonLookup::NotFound => {}
+        }
     }
     if let Some(timestamp) = read_in_commit_timestamp_from_checksum(log_store, version).await? {
         return Ok(timestamp);
@@ -298,6 +346,7 @@ mod tests {
             None,
             &enabled_protocol,
             &enabled_metadata,
+            None,
         )
         .await?;
 
@@ -314,7 +363,8 @@ mod tests {
         put_checksum(&store, 1, &protocol, &metadata, Some(123)).await?;
 
         let timestamp =
-            resolve_version_timestamp(log_store.as_ref(), 1, None, &protocol, &metadata).await?;
+            resolve_version_timestamp(log_store.as_ref(), 1, None, &protocol, &metadata, None)
+                .await?;
         assert_eq!(timestamp, 123);
         Ok(())
     }
@@ -344,7 +394,7 @@ mod tests {
             }
 
             let timestamp =
-                resolve_version_timestamp(log_store.as_ref(), 1, None, &protocol, &metadata)
+                resolve_version_timestamp(log_store.as_ref(), 1, None, &protocol, &metadata, None)
                     .await?;
             assert_eq!(timestamp, 123);
         }
@@ -365,6 +415,7 @@ mod tests {
                 None,
                 &legacy_protocol,
                 &legacy_metadata,
+                None,
             )
             .await,
             Err(DeltaError::ObjectStore(
@@ -381,7 +432,7 @@ mod tests {
                 put_checksum(&store, 1, &protocol, &metadata, None).await?;
             }
             let error =
-                resolve_version_timestamp(log_store.as_ref(), 1, None, &protocol, &metadata)
+                resolve_version_timestamp(log_store.as_ref(), 1, None, &protocol, &metadata, None)
                     .await
                     .unwrap_err();
             assert!(matches!(error, DeltaError::Generic(message) if message ==

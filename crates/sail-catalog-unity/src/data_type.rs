@@ -4,15 +4,47 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{
-    DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType, Field, Fields, IntervalUnit, TimeUnit,
+    DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType, Field, Fields, IntervalUnit,
+    Metadata, TimeUnit,
 };
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_common::spec::{
     self, SAIL_LIST_FIELD_NAME, SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME,
     SAIL_MAP_VALUE_FIELD_NAME, SAIL_SPARK_UDT_METADATA_KEY, SPARK_METADATA_JSON_KEY,
 };
+use sail_common_datafusion::variant::{
+    is_marked_variant_storage_type, is_variant_storage_type,
+    with_variant_extension_if_marked_storage,
+};
 
 use crate::r#gen;
+
+const ARROW_EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
+const ARROW_EXTENSION_METADATA_KEY: &str = "ARROW:extension:metadata";
+const ARROW_PARQUET_VARIANT_EXTENSION_NAME: &str = "arrow.parquet.variant";
+const PARQUET_VARIANT_EXTENSION_NAME: &str = "parquet.variant";
+
+/// Whether an Arrow field/type represents a Variant, either via Sail's internal storage
+/// marker or standard Arrow extension metadata (`ARROW:extension:name = arrow.parquet.variant`
+/// or `parquet.variant`).
+pub(crate) fn is_variant_type_with_metadata<'a>(
+    data_type: &DataType,
+    mut metadata: impl Iterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    is_marked_variant_storage_type(data_type)
+        || (is_variant_storage_type(data_type)
+            && metadata.any(|(key, value)| {
+                key == ARROW_EXTENSION_NAME_KEY
+                    && matches!(
+                        value,
+                        ARROW_PARQUET_VARIANT_EXTENSION_NAME | PARQUET_VARIANT_EXTENSION_NAME
+                    )
+            }))
+}
+
+fn is_arrow_extension_metadata_key(key: &str) -> bool {
+    key == ARROW_EXTENSION_NAME_KEY || key == ARROW_EXTENSION_METADATA_KEY
+}
 
 // There is no clarity on the expected format for `type_json` and `type_text`.
 // Open source code and docs have various inconsistencies and contradictions.
@@ -28,66 +60,138 @@ pub(crate) fn unity_struct_field_type_json(
     name: &str,
     data_type: &DataType,
     nullable: bool,
-    metadata: &arrow::datatypes::Metadata,
+    metadata: &Metadata,
+    variant_type: bool,
 ) -> CatalogResult<serde_json::Value> {
-    let data_type_json = spark_data_type_json(data_type)?;
+    let is_variant = variant_type
+        && is_variant_type_with_metadata(
+            data_type,
+            metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+    let data_type_json = if is_variant {
+        serde_json::Value::String("variant".to_string())
+    } else {
+        spark_data_type_json(data_type, variant_type)?
+    };
     Ok(serde_json::json!({
         "name": name,
         "type": data_type_json,
         "nullable": nullable,
-        "metadata": spark_field_metadata_json(metadata)?,
+        "metadata": spark_field_metadata_json(metadata, is_variant)?,
     }))
 }
 
-fn spark_struct_field_json(field: &Field) -> CatalogResult<serde_json::Value> {
+fn spark_struct_field_json(field: &Field, variant_type: bool) -> CatalogResult<serde_json::Value> {
     unity_struct_field_type_json(
         field.name(),
         field.data_type(),
         field.is_nullable(),
         field.metadata(),
+        variant_type,
     )
 }
 
 fn spark_field_metadata_json(
-    metadata: &arrow::datatypes::Metadata,
+    metadata: &Metadata,
+    strip_arrow_extension: bool,
 ) -> CatalogResult<serde_json::Value> {
-    let mut out = if let Some(raw) = metadata.get(SPARK_METADATA_JSON_KEY) {
-        match serde_json::from_str::<serde_json::Value>(raw) {
-            Ok(serde_json::Value::Object(object)) => object,
-            Ok(other) => {
-                return Err(CatalogError::InvalidArgument(format!(
-                    "{SPARK_METADATA_JSON_KEY} must contain a JSON object, got {other:?}",
-                )));
-            }
-            Err(e) => {
-                return Err(CatalogError::InvalidArgument(format!(
-                    "{SPARK_METADATA_JSON_KEY} contains invalid JSON: {e}",
-                )));
-            }
-        }
-    } else {
-        serde_json::Map::new()
-    };
+    let metadata = metadata
+        .iter()
+        .filter(|(key, _)| !strip_arrow_extension || !is_arrow_extension_metadata_key(key))
+        .map(|(key, value)| (key.clone(), serde_json::Value::String(value.clone())))
+        .collect();
+    flatten_spark_field_metadata(&metadata)
+        .map(serde_json::Value::Object)
+        .map_err(CatalogError::InvalidArgument)
+}
 
+/// Returns the metadata of a field in the catalog, where the entries of the Spark field
+/// metadata are entries of the field metadata rather than the JSON object under a single
+/// key. The keys that only Sail uses are not part of it.
+pub(crate) fn flatten_spark_field_metadata(
+    metadata: &serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut out = match metadata.get(SPARK_METADATA_JSON_KEY) {
+        Some(serde_json::Value::String(value)) => serde_json::from_str(value)
+            .map_err(|e| format!("{SPARK_METADATA_JSON_KEY} contains invalid JSON: {e}"))?,
+        Some(value) => value.clone(),
+        None => serde_json::Value::Object(serde_json::Map::new()),
+    };
+    let serde_json::Value::Object(out) = &mut out else {
+        return Err(format!(
+            "{SPARK_METADATA_JSON_KEY} must contain a JSON object, got {out:?}",
+        ));
+    };
     for (key, value) in metadata {
         if key == SPARK_METADATA_JSON_KEY || key == SAIL_SPARK_UDT_METADATA_KEY {
             continue;
         }
-        out.entry(key.clone())
-            .or_insert_with(|| serde_json::Value::String(value.clone()));
+        out.entry(key.clone()).or_insert_with(|| value.clone());
     }
-
-    Ok(serde_json::Value::Object(out))
+    Ok(std::mem::take(out))
 }
 
-fn spark_data_type_json(data_type: &DataType) -> CatalogResult<serde_json::Value> {
+fn validate_decimal(precision: u8, scale: i8) -> CatalogResult<()> {
+    if !(1..=DECIMAL128_MAX_PRECISION).contains(&precision)
+        || !(0..=DECIMAL128_MAX_SCALE).contains(&scale)
+        || i16::from(scale) > i16::from(precision)
+    {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Decimal({precision},{scale}) is not supported in Unity Catalog"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_decimal_precision_scale(precision: i64, scale: i64) -> CatalogResult<(u8, i8)> {
+    let precision = u8::try_from(precision).map_err(|_| {
+        CatalogError::InvalidArgument(format!(
+            "Decimal({precision},{scale}) is not supported in Unity Catalog"
+        ))
+    })?;
+    let scale = i8::try_from(scale).map_err(|_| {
+        CatalogError::InvalidArgument(format!(
+            "Decimal({precision},{scale}) is not supported in Unity Catalog"
+        ))
+    })?;
+    validate_decimal(precision, scale)?;
+    Ok((precision, scale))
+}
+
+fn spark_field_data_type_json(
+    field: &Field,
+    variant_type: bool,
+) -> CatalogResult<serde_json::Value> {
+    if variant_type
+        && is_variant_type_with_metadata(
+            field.data_type(),
+            field
+                .metadata()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+    {
+        return Ok(serde_json::Value::String("variant".to_string()));
+    }
+    spark_data_type_json(field.data_type(), variant_type)
+}
+
+fn spark_data_type_json(
+    data_type: &DataType,
+    variant_type: bool,
+) -> CatalogResult<serde_json::Value> {
+    if variant_type && is_marked_variant_storage_type(data_type) {
+        return Ok(serde_json::Value::String("variant".to_string()));
+    }
     match data_type {
         DataType::Null => Ok(serde_json::Value::String("void".to_string())),
         DataType::Boolean => Ok(serde_json::Value::String("boolean".to_string())),
-        DataType::Int8 => Ok(serde_json::Value::String("byte".to_string())),
-        DataType::Int16 | DataType::UInt8 => Ok(serde_json::Value::String("short".to_string())),
-        DataType::Int32 | DataType::UInt16 => Ok(serde_json::Value::String("integer".to_string())),
-        DataType::Int64 | DataType::UInt32 => Ok(serde_json::Value::String("long".to_string())),
+        // Align unsigned integer mapping with Delta Lake (`arrow_conversions.rs`) and HMS so
+        // legacy Unity Catalog, Delta REST API, and `_delta_log` agree on column types.
+        DataType::Int8 | DataType::UInt8 => Ok(serde_json::Value::String("byte".to_string())),
+        DataType::Int16 | DataType::UInt16 => Ok(serde_json::Value::String("short".to_string())),
+        DataType::Int32 | DataType::UInt32 => Ok(serde_json::Value::String("integer".to_string())),
+        DataType::Int64 | DataType::UInt64 => Ok(serde_json::Value::String("long".to_string())),
         DataType::Float32 => Ok(serde_json::Value::String("float".to_string())),
         DataType::Float64 => Ok(serde_json::Value::String("double".to_string())),
         DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => {
@@ -96,7 +200,7 @@ fn spark_data_type_json(data_type: &DataType) -> CatalogResult<serde_json::Value
         DataType::Timestamp(TimeUnit::Microsecond, None) => {
             Ok(serde_json::Value::String("timestamp_ntz".to_string()))
         }
-        DataType::Date32 => Ok(serde_json::Value::String("date".to_string())),
+        DataType::Date32 | DataType::Date64 => Ok(serde_json::Value::String("date".to_string())),
         DataType::Binary
         | DataType::FixedSizeBinary(_)
         | DataType::LargeBinary
@@ -117,26 +221,20 @@ fn spark_data_type_json(data_type: &DataType) -> CatalogResult<serde_json::Value
         )),
         DataType::Decimal32(precision, scale)
         | DataType::Decimal64(precision, scale)
-        | DataType::Decimal128(precision, scale) => Ok(serde_json::Value::String(format!(
-            "decimal({precision},{scale})"
-        ))),
-        DataType::Decimal256(precision, scale) => {
-            if *precision <= DECIMAL128_MAX_PRECISION && *scale <= DECIMAL128_MAX_SCALE {
-                Ok(serde_json::Value::String(format!(
-                    "decimal({precision},{scale})"
-                )))
-            } else {
-                Err(CatalogError::InvalidArgument(format!(
-                    "Decimal with precision > {DECIMAL128_MAX_PRECISION} and scale > {DECIMAL128_MAX_SCALE} is not supported in Unity Catalog"
-                )))
-            }
+        | DataType::Decimal128(precision, scale)
+        | DataType::Decimal256(precision, scale) => {
+            validate_decimal(*precision, *scale)?;
+            Ok(serde_json::Value::String(format!(
+                "decimal({precision},{scale})"
+            )))
         }
         DataType::List(field)
         | DataType::ListView(field)
         | DataType::LargeList(field)
-        | DataType::LargeListView(field) => Ok(serde_json::json!({
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _) => Ok(serde_json::json!({
             "type": "array",
-            "elementType": spark_data_type_json(field.data_type())?,
+            "elementType": spark_field_data_type_json(field.as_ref(), variant_type)?,
             "containsNull": field.is_nullable(),
         })),
         DataType::Map(field, _) => {
@@ -145,48 +243,97 @@ fn spark_data_type_json(data_type: &DataType) -> CatalogResult<serde_json::Value
                     "Map type must be a struct with key and value fields, found {field:?}"
                 )));
             };
-            if fields.len() != 2 {
+            let [key_field, value_field] = fields.as_ref() else {
                 return Err(CatalogError::InvalidArgument(format!(
                     "Map type struct must have exactly two fields, found {fields:?}"
                 )));
-            }
+            };
             Ok(serde_json::json!({
                 "type": "map",
-                "keyType": spark_data_type_json(fields[0].data_type())?,
-                "valueType": spark_data_type_json(fields[1].data_type())?,
-                "valueContainsNull": fields[1].is_nullable(),
+                "keyType": spark_field_data_type_json(key_field.as_ref(), variant_type)?,
+                "valueType": spark_field_data_type_json(value_field.as_ref(), variant_type)?,
+                "valueContainsNull": value_field.is_nullable(),
             }))
         }
         DataType::Struct(fields) => {
             let fields = fields
                 .iter()
-                .map(|field| spark_struct_field_json(field.as_ref()))
+                .map(|field| spark_struct_field_json(field.as_ref(), variant_type))
                 .collect::<CatalogResult<Vec<_>>>()?;
             Ok(serde_json::json!({
                 "type": "struct",
                 "fields": fields,
             }))
         }
-        DataType::UInt64
-        | DataType::Float16
+        DataType::Dictionary(_, value_type) => spark_data_type_json(value_type, variant_type),
+        DataType::Float16
         | DataType::Timestamp(TimeUnit::Second, _)
         | DataType::Timestamp(TimeUnit::Millisecond, _)
         | DataType::Timestamp(TimeUnit::Nanosecond, _)
-        | DataType::Date64
         | DataType::Time32(_)
         | DataType::Time64(_)
         | DataType::Duration(TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Nanosecond)
-        | DataType::FixedSizeList(_, _)
         | DataType::Union(_, _)
-        | DataType::Dictionary(_, _)
         | DataType::RunEndEncoded(_, _) => Err(CatalogError::NotSupported(format!(
             "{data_type:?} type is not supported in Unity Catalog",
         ))),
     }
 }
 
-pub(crate) fn data_type_to_unity_type(data_type: &DataType) -> CatalogResult<UnityColumnType> {
+/// Converts the data type to the type of a column in Unity Catalog.
+/// The variant type is the struct of its storage fields unless the server is known
+/// to have the variant type.
+pub(crate) fn data_type_to_unity_type(
+    data_type: &DataType,
+    variant_type: bool,
+) -> CatalogResult<UnityColumnType> {
+    data_type_to_unity_type_inner(
+        data_type,
+        variant_type && is_marked_variant_storage_type(data_type),
+        variant_type,
+    )
+}
+
+/// Converts the data type and optional Arrow field metadata to the type of a column in
+/// Unity Catalog.
+pub(crate) fn data_type_to_unity_type_with_metadata<'a>(
+    data_type: &DataType,
+    metadata: impl Iterator<Item = (&'a str, &'a str)>,
+    variant_type: bool,
+) -> CatalogResult<UnityColumnType> {
+    let is_variant = variant_type && is_variant_type_with_metadata(data_type, metadata);
+    data_type_to_unity_type_inner(data_type, is_variant, variant_type)
+}
+
+fn data_type_to_unity_type_for_field(
+    field: &Field,
+    variant_type: bool,
+) -> CatalogResult<UnityColumnType> {
+    let is_variant = variant_type
+        && is_variant_type_with_metadata(
+            field.data_type(),
+            field
+                .metadata()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+    data_type_to_unity_type_inner(field.data_type(), is_variant, variant_type)
+}
+
+fn data_type_to_unity_type_inner(
+    data_type: &DataType,
+    is_variant: bool,
+    variant_type: bool,
+) -> CatalogResult<UnityColumnType> {
     // TODO: UserDefinedType
+    if is_variant {
+        let type_text = r#gen::ColumnTypeName::Variant.to_string().to_lowercase();
+        return Ok(UnityColumnType {
+            type_json: serde_json::Value::String(type_text.clone()),
+            type_text,
+            type_name: r#gen::ColumnTypeName::Variant,
+        });
+    }
     match data_type {
         DataType::Null => Ok(UnityColumnType {
             type_text: r#gen::ColumnTypeName::Null.to_string().to_lowercase(),
@@ -202,28 +349,28 @@ pub(crate) fn data_type_to_unity_type(data_type: &DataType) -> CatalogResult<Uni
             ),
             type_name: r#gen::ColumnTypeName::Boolean,
         }),
-        DataType::Int8 => Ok(UnityColumnType {
+        DataType::Int8 | DataType::UInt8 => Ok(UnityColumnType {
             type_text: r#gen::ColumnTypeName::Byte.to_string().to_lowercase(),
             type_json: serde_json::Value::String(
                 r#gen::ColumnTypeName::Byte.to_string().to_lowercase(),
             ),
             type_name: r#gen::ColumnTypeName::Byte,
         }),
-        DataType::Int16 | DataType::UInt8 => Ok(UnityColumnType {
+        DataType::Int16 | DataType::UInt16 => Ok(UnityColumnType {
             type_text: r#gen::ColumnTypeName::Short.to_string().to_lowercase(),
             type_json: serde_json::Value::String(
                 r#gen::ColumnTypeName::Short.to_string().to_lowercase(),
             ),
             type_name: r#gen::ColumnTypeName::Short,
         }),
-        DataType::Int32 | DataType::UInt16 => Ok(UnityColumnType {
+        DataType::Int32 | DataType::UInt32 => Ok(UnityColumnType {
             type_text: r#gen::ColumnTypeName::Int.to_string().to_lowercase(),
             type_json: serde_json::Value::String(
                 r#gen::ColumnTypeName::Int.to_string().to_lowercase(),
             ),
             type_name: r#gen::ColumnTypeName::Int,
         }),
-        DataType::Int64 | DataType::UInt32 => Ok(UnityColumnType {
+        DataType::Int64 | DataType::UInt64 => Ok(UnityColumnType {
             type_text: r#gen::ColumnTypeName::Long.to_string().to_lowercase(),
             type_json: serde_json::Value::String(
                 r#gen::ColumnTypeName::Long.to_string().to_lowercase(),
@@ -262,7 +409,7 @@ pub(crate) fn data_type_to_unity_type(data_type: &DataType) -> CatalogResult<Uni
             ),
             type_name: r#gen::ColumnTypeName::TimestampNtz,
         }),
-        DataType::Date32 => Ok(UnityColumnType {
+        DataType::Date32 | DataType::Date64 => Ok(UnityColumnType {
             type_text: r#gen::ColumnTypeName::Date.to_string().to_lowercase(),
             type_json: serde_json::Value::String(
                 r#gen::ColumnTypeName::Date.to_string().to_lowercase(),
@@ -325,7 +472,9 @@ pub(crate) fn data_type_to_unity_type(data_type: &DataType) -> CatalogResult<Uni
         }
         DataType::Decimal32(precision, scale)
         | DataType::Decimal64(precision, scale)
-        | DataType::Decimal128(precision, scale) => {
+        | DataType::Decimal128(precision, scale)
+        | DataType::Decimal256(precision, scale) => {
+            validate_decimal(*precision, *scale)?;
             let type_text = format!("decimal({precision},{scale})");
             let type_json = serde_json::json!({
                 "type": serde_json::json!({
@@ -340,35 +489,19 @@ pub(crate) fn data_type_to_unity_type(data_type: &DataType) -> CatalogResult<Uni
                 type_name: r#gen::ColumnTypeName::Decimal,
             })
         }
-        DataType::Decimal256(precision, scale) => {
-            if *precision <= DECIMAL128_MAX_PRECISION && *scale <= DECIMAL128_MAX_SCALE {
-                let type_text = format!("decimal({precision},{scale})");
-                let type_json = serde_json::json!({
-                    "type": serde_json::json!({
-                        "type": "decimal",
-                        "precision": precision,
-                        "scale": scale,
-                    })
-                });
-                Ok(UnityColumnType {
-                    type_text,
-                    type_json,
-                    type_name: r#gen::ColumnTypeName::Decimal,
-                })
-            } else {
-                Err(CatalogError::InvalidArgument(format!(
-                    "Decimal with precision > {DECIMAL128_MAX_PRECISION} and scale > {DECIMAL128_MAX_SCALE} is not supported in Unity Catalog"
-                )))
-            }
-        }
         DataType::List(field)
         | DataType::ListView(field)
         | DataType::LargeList(field)
-        | DataType::LargeListView(field) => {
-            let field_type = data_type_to_unity_type(field.data_type())?;
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _) => {
+            let field_type = data_type_to_unity_type_for_field(field.as_ref(), variant_type)?;
+            let is_variant_element = matches!(field_type.type_name, r#gen::ColumnTypeName::Variant);
             let type_text = format!("array<{}>", field_type.type_text);
             let mut metadata_map = serde_json::Map::new();
-            for (k, v) in field.metadata() {
+            for (k, v) in field.metadata().iter() {
+                if is_variant_element && is_arrow_extension_metadata_key(k) {
+                    continue;
+                }
                 metadata_map.insert(k.clone(), serde_json::Value::String(v.clone()));
             }
             let type_json = serde_json::json!({
@@ -387,12 +520,14 @@ pub(crate) fn data_type_to_unity_type(data_type: &DataType) -> CatalogResult<Uni
         }
         DataType::Map(field, _) => {
             if let DataType::Struct(fields) = field.data_type() {
-                if fields.len() == 2 {
-                    let key_type = data_type_to_unity_type(fields[0].data_type())?;
-                    let value_type = data_type_to_unity_type(fields[1].data_type())?;
+                if let [key_field, value_field] = fields.as_ref() {
+                    let key_type =
+                        data_type_to_unity_type_for_field(key_field.as_ref(), variant_type)?;
+                    let value_type =
+                        data_type_to_unity_type_for_field(value_field.as_ref(), variant_type)?;
                     let type_text = format!("map<{},{}>", key_type.type_text, value_type.type_text);
                     let mut metadata_map = serde_json::Map::new();
-                    for (k, v) in field.metadata() {
+                    for (k, v) in field.metadata().iter() {
                         metadata_map.insert(k.clone(), serde_json::Value::String(v.clone()));
                     }
                     let type_json = serde_json::json!({
@@ -400,7 +535,7 @@ pub(crate) fn data_type_to_unity_type(data_type: &DataType) -> CatalogResult<Uni
                             "type": "map",
                             "keyType": key_type.type_json,
                             "valueType": value_type.type_json,
-                            "valueContainsNull": fields[1].is_nullable()
+                            "valueContainsNull": value_field.is_nullable()
                         }),
                         "metadata": metadata_map
                     });
@@ -424,10 +559,15 @@ pub(crate) fn data_type_to_unity_type(data_type: &DataType) -> CatalogResult<Uni
             let mut type_text_parts = Vec::new();
             let mut json_fields = Vec::new();
             for field in fields.iter() {
-                let field_type = data_type_to_unity_type(field.data_type())?;
+                let field_type = data_type_to_unity_type_for_field(field.as_ref(), variant_type)?;
+                let is_variant_field =
+                    matches!(field_type.type_name, r#gen::ColumnTypeName::Variant);
                 type_text_parts.push(format!("{}:{}", field.name(), field_type.type_text));
                 let mut metadata_map = serde_json::Map::new();
-                for (k, v) in field.metadata() {
+                for (k, v) in field.metadata().iter() {
+                    if is_variant_field && is_arrow_extension_metadata_key(k) {
+                        continue;
+                    }
                     metadata_map.insert(k.clone(), serde_json::Value::String(v.clone()));
                 }
                 json_fields.push(serde_json::json!({
@@ -450,18 +590,15 @@ pub(crate) fn data_type_to_unity_type(data_type: &DataType) -> CatalogResult<Uni
                 type_name: r#gen::ColumnTypeName::Struct,
             })
         }
-        DataType::UInt64
-        | DataType::Float16
+        DataType::Dictionary(_, value_type) => data_type_to_unity_type(value_type, variant_type),
+        DataType::Float16
         | DataType::Timestamp(TimeUnit::Second, _)
         | DataType::Timestamp(TimeUnit::Millisecond, _)
         | DataType::Timestamp(TimeUnit::Nanosecond, _)
-        | DataType::Date64
         | DataType::Time32(_)
         | DataType::Time64(_)
         | DataType::Duration(TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Nanosecond)
-        | DataType::FixedSizeList(_, _)
         | DataType::Union(_, _)
-        | DataType::Dictionary(_, _)
         | DataType::RunEndEncoded(_, _) => Err(CatalogError::NotSupported(format!(
             "{data_type:?} type is not supported in Unity Catalog",
         ))),
@@ -499,10 +636,13 @@ pub(crate) fn unity_type_to_data_type(
             }
             r#gen::ColumnTypeName::String | r#gen::ColumnTypeName::Char => Ok(DataType::Utf8),
             r#gen::ColumnTypeName::Binary => Ok(DataType::Binary),
+            r#gen::ColumnTypeName::Variant => parse_simple_type_from_string("variant"),
             r#gen::ColumnTypeName::Null => Ok(DataType::Null),
             r#gen::ColumnTypeName::Decimal => {
                 if let (Some(precision), Some(scale)) = (type_precision, type_scale) {
-                    Ok(DataType::Decimal128(precision as u8, scale as i8))
+                    let (precision, scale) =
+                        parse_decimal_precision_scale(i64::from(precision), i64::from(scale))?;
+                    Ok(DataType::Decimal128(precision, scale))
                 } else if let Some(type_json) = type_json {
                     parse_unity_type_json(&type_json)
                 } else {
@@ -550,6 +690,9 @@ pub(crate) fn unity_type_to_data_type(
             r#gen::ColumnTypeName::UserDefinedType | r#gen::ColumnTypeName::TableType => Err(
                 CatalogError::InvalidArgument(format!("{type_name:?} type is not supported yet",)),
             ),
+            r#gen::ColumnTypeName::Unknown(name) => Err(CatalogError::NotSupported(format!(
+                "Unity Catalog column type: {name}"
+            ))),
         }
     } else {
         parse_from_text_or_json(type_text, type_json)
@@ -630,7 +773,14 @@ pub(crate) fn parse_complex_type_from_json_object(
     let type_field = serde_object.get("type").ok_or_else(|| {
         CatalogError::InvalidArgument("Complex type_json missing 'type' field".to_string())
     })?;
-    let metadata = get_field_metadata(serde_object);
+    // The metadata of a named field describes the field itself, such as a column with
+    // its column mapping, and not the element of an array or the entries of a map
+    // that the field has as its type.
+    let metadata = if serde_object.contains_key("name") {
+        HashMap::new()
+    } else {
+        get_field_metadata(serde_object)
+    };
 
     let (type_info, type_field, metadata) = match type_field {
         serde_json::Value::String(s) => Ok((serde_object, s.trim().to_lowercase(), metadata)),
@@ -697,21 +847,16 @@ pub(crate) fn parse_complex_type_from_json_object(
                 .and_then(|v| v.as_i64())
                 .ok_or_else(|| {
                     CatalogError::NotSupported("Decimal type missing 'precision' field".to_string())
-                })? as u8;
+                })?;
             let scale = type_info
                 .get("scale")
                 .and_then(|v| v.as_i64())
                 .ok_or_else(|| {
                     CatalogError::NotSupported("Decimal type missing 'scale' field".to_string())
-                })? as i8;
+                })?;
 
-            if precision <= DECIMAL128_MAX_PRECISION && scale <= DECIMAL128_MAX_SCALE {
-                Ok(DataType::Decimal128(precision, scale))
-            } else {
-                Err(CatalogError::InvalidArgument(format!(
-                    "Decimal with precision > {DECIMAL128_MAX_PRECISION} and scale > {DECIMAL128_MAX_SCALE} is not supported in Unity Catalog"
-                )))
-            }
+            let (precision, scale) = parse_decimal_precision_scale(precision, scale)?;
+            Ok(DataType::Decimal128(precision, scale))
         }
         "array" => {
             let element_type_json = type_info
@@ -743,8 +888,10 @@ pub(crate) fn parse_complex_type_from_json_object(
                 }
             };
             Ok(DataType::List(Arc::new(
-                Field::new(SAIL_LIST_FIELD_NAME, element_type, contains_null)
-                    .with_metadata(metadata),
+                with_variant_extension_if_marked_storage(
+                    Field::new(SAIL_LIST_FIELD_NAME, element_type, contains_null)
+                        .with_metadata(metadata),
+                ),
             )))
         }
         "map" => {
@@ -798,8 +945,16 @@ pub(crate) fn parse_complex_type_from_json_object(
                     Field::new(
                         SAIL_MAP_FIELD_NAME,
                         DataType::Struct(Fields::from(vec![
-                            Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
-                            Field::new(SAIL_MAP_VALUE_FIELD_NAME, value_type, value_contains_null),
+                            with_variant_extension_if_marked_storage(Field::new(
+                                SAIL_MAP_KEY_FIELD_NAME,
+                                key_type,
+                                false,
+                            )),
+                            with_variant_extension_if_marked_storage(Field::new(
+                                SAIL_MAP_VALUE_FIELD_NAME,
+                                value_type,
+                                value_contains_null,
+                            )),
                         ])),
                         false,
                     )
@@ -851,16 +1006,17 @@ pub(crate) fn parse_complex_type_from_json_object(
                     }
                 };
 
-                fields.push(
+                fields.push(with_variant_extension_if_marked_storage(
                     Field::new(field_name, field_type, nullable).with_metadata(field_metadata),
-                );
+                ));
             }
 
             Ok(DataType::Struct(Fields::from(fields)))
         }
-        _ => Err(CatalogError::InvalidArgument(format!(
-            "Unsupported complex type: {type_field}"
-        ))),
+        // The type of a field can be a primitive type, such as `decimal(10,2)`.
+        _ => parse_simple_type_from_string(&type_field).map_err(|_| {
+            CatalogError::InvalidArgument(format!("Unsupported complex type: {type_field}"))
+        }),
     }
 }
 

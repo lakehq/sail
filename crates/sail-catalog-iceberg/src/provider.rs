@@ -640,30 +640,35 @@ impl IcebergRestCatalogProvider {
         }
     }
 
-    fn is_stage_create_unsupported(error: &ApiError<crate::r#gen::CreateTableError>) -> bool {
+    fn is_stage_create_unsupported<E>(error: &ApiError<E>) -> bool {
         match error.status() {
             Some(
                 reqwest::StatusCode::NOT_IMPLEMENTED | reqwest::StatusCode::METHOD_NOT_ALLOWED,
             ) => true,
             Some(reqwest::StatusCode::BAD_REQUEST) => {
-                let ApiError::Response(response) = error else {
-                    return false;
+                let body = match error {
+                    ApiError::Response(response) => response.body.as_str(),
+                    ApiError::Unknown(response) => response.body.as_str(),
+                    ApiError::Sign(_) | ApiError::Request(_) => return false,
                 };
-                let crate::r#gen::CreateTableError::BadRequest(parsed) = &response.inner else {
-                    return false;
-                };
-                if parsed
-                    .error
-                    .r#type
-                    .eq_ignore_ascii_case("UnsupportedOperationException")
-                    || parsed
+                let lower = if let Ok(parsed) =
+                    serde_json::from_str::<crate::r#gen::IcebergErrorResponse>(body)
+                {
+                    if parsed
                         .error
                         .r#type
-                        .eq_ignore_ascii_case("NotImplementedException")
-                {
-                    return true;
-                }
-                let lower = parsed.error.message.to_ascii_lowercase();
+                        .eq_ignore_ascii_case("UnsupportedOperationException")
+                        || parsed
+                            .error
+                            .r#type
+                            .eq_ignore_ascii_case("NotImplementedException")
+                    {
+                        return true;
+                    }
+                    parsed.error.message.to_ascii_lowercase()
+                } else {
+                    body.to_ascii_lowercase()
+                };
                 (lower.contains("stage-create")
                     || lower.contains("stage_create")
                     || lower.contains("staged"))
@@ -678,18 +683,24 @@ impl IcebergRestCatalogProvider {
     /// Formats an API error from a credential-returning endpoint without leaking raw response
     /// bodies or `serde_json` parse values that may contain vended secrets.
     fn sanitized_api_error<E>(error: &ApiError<E>) -> String {
-        let format_status = |status: reqwest::StatusCode| {
+        let format_response = |status: reqwest::StatusCode, body: &str| {
             if status.is_success() {
-                format!("HTTP {status}: invalid response body")
-            } else {
-                format!("HTTP {status}")
+                return format!("HTTP {status}: invalid response body");
+            }
+            let detail = serde_json::from_str::<crate::r#gen::IcebergErrorResponse>(body)
+                .ok()
+                .map(|err| err.error.message)
+                .filter(|msg| !msg.trim().is_empty());
+            match detail {
+                Some(message) => format!("HTTP {status}: {message}"),
+                None => format!("HTTP {status}"),
             }
         };
         match error {
             ApiError::Sign(error) => format!("request signing error: {error}"),
             ApiError::Request(error) => format!("request error: {error}"),
-            ApiError::Response(response) => format_status(response.status),
-            ApiError::Unknown(response) => format_status(response.status),
+            ApiError::Response(response) => format_response(response.status, &response.body),
+            ApiError::Unknown(response) => format_response(response.status, &response.body),
         }
     }
 
@@ -1864,6 +1875,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             properties,
             is_external: _,
             is_write_precondition,
+            staged: _,
         } = options;
 
         if !format.eq_ignore_ascii_case("iceberg") {
@@ -3753,6 +3765,7 @@ mod tests {
             properties: vec![],
             is_external: false,
             is_write_precondition: true,
+            staged: None,
         }
     }
 
@@ -6940,10 +6953,11 @@ mod tests {
     }
 
     fn error_with_status(status: reqwest::StatusCode) -> ApiError<()> {
-        ApiError::Unknown(Box::new(crate::r#gen::Response {
+        ApiError::Unknown(Box::new(crate::r#gen::ErrorResponse {
             inner: (),
             status,
             headers: reqwest::header::HeaderMap::new(),
+            body: String::new(),
         }))
     }
 

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use datafusion::common::{
     Column as LogicalColumn, DataFusionError, Result, ScalarValue, ToDFSchema,
 };
@@ -25,20 +25,25 @@ use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use url::Url;
 
 use super::context::PlannerContext;
-use super::log_scan::{LogScanOptions, build_delta_log_datasource_scans_with_options};
+use super::log_scan::{
+    DeltaLogDatasourceScans, LogScanOptions, build_delta_log_datasource_scans_with_options,
+};
 use super::log_segment::{LogSegmentFiles, LogSegmentResolveOptions, resolve_log_segment_files};
+use crate::checkpoint::LEGACY_INT96_CUTOFF_MICROS;
 use crate::datasource::{
     COMMIT_TIMESTAMP_COLUMN, COMMIT_VERSION_COLUMN, PATH_COLUMN, simplify_expr,
 };
 use crate::options::DeltaLogReplayStrategy;
 use crate::physical_plan::{
-    COL_LOG_IS_REMOVE, COL_LOG_VERSION, COL_REPLAY_PATH, DeltaCommitExec, DeltaLogReplayExec,
-    DeltaPathKey, DeltaWriterExec, DeltaWriterExecOptions, create_projection, create_sort,
+    COL_LOG_IS_REMOVE, COL_LOG_STATS_PARSED, COL_LOG_VERSION, COL_REPLAY_PATH, DeltaCommitExec,
+    DeltaLogReplayExec, DeltaPathKey, DeltaWriterExec, DeltaWriterExecOptions, create_projection,
+    create_sort,
 };
 use crate::schema::PhysicalPartitionColumn;
 use crate::spec::fields::{
     DV_FIELD_OFFSET, DV_FIELD_PATH_OR_INLINE_DV, DV_FIELD_STORAGE_TYPE, FIELD_NAME_DELETION_VECTOR,
     FIELD_NAME_MODIFICATION_TIME, FIELD_NAME_PATH, FIELD_NAME_SIZE, FIELD_NAME_STATS,
+    FIELD_NAME_STATS_PARSED,
 };
 use crate::table::DeltaSnapshot;
 
@@ -81,6 +86,78 @@ fn concat_utf8(args: Vec<Expr>) -> Expr {
     Expr::ScalarFunction(ScalarFunction::new_udf(
         datafusion::functions::string::concat(),
         args,
+    ))
+}
+
+fn legacy_int96_cutoff_literal(data_type: &DataType) -> Option<Expr> {
+    let scalar = match data_type {
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            ScalarValue::TimestampMicrosecond(Some(LEGACY_INT96_CUTOFF_MICROS), tz.clone())
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            ScalarValue::TimestampMillisecond(Some(LEGACY_INT96_CUTOFF_MICROS / 1_000), tz.clone())
+        }
+        DataType::Timestamp(TimeUnit::Second, tz) => {
+            ScalarValue::TimestampSecond(Some(LEGACY_INT96_CUTOFF_MICROS / 1_000_000), tz.clone())
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            let nanos = LEGACY_INT96_CUTOFF_MICROS.checked_mul(1_000)?;
+            ScalarValue::TimestampNanosecond(Some(nanos), tz.clone())
+        }
+        _ => return None,
+    };
+    Some(Expr::Literal(scalar, None))
+}
+
+/// Nulls out legacy-calendar Spark INT96 bounds before 1900-01-02T00:00:00Z in `stats_parsed`
+/// so metadata-as-data log replay matches `checkpoint::legacy_int96::null_legacy_int96_stats`.
+fn null_legacy_int96_stats_expr(expr: Expr, data_type: &DataType, paths: &[&[String]]) -> Expr {
+    if paths.is_empty() {
+        return expr;
+    }
+    if paths.iter().any(|path| path.is_empty()) {
+        let Some(cutoff) = legacy_int96_cutoff_literal(data_type) else {
+            return expr;
+        };
+        return Expr::Case(Case::new(
+            None,
+            vec![(Box::new(expr.clone().gt_eq(cutoff)), Box::new(expr))],
+            None,
+        ));
+    }
+    let DataType::Struct(fields) = data_type else {
+        return expr;
+    };
+    let has_matching_child = fields.iter().any(|field| {
+        paths
+            .iter()
+            .any(|path| path.first().map(String::as_str) == Some(field.name().as_str()))
+    });
+    if !has_matching_child || fields.iter().any(|field| field.name().is_empty()) {
+        return expr;
+    }
+    let mut args = Vec::with_capacity(fields.len().saturating_mul(2));
+    for field in fields {
+        let child_expr = struct_field_expr(expr.clone(), field.name());
+        let child_paths: Vec<&[String]> = paths
+            .iter()
+            .filter_map(|path| match path.split_first() {
+                Some((head, rest)) if head == field.name() => Some(rest),
+                _ => None,
+            })
+            .collect();
+        let rewritten = null_legacy_int96_stats_expr(child_expr, field.data_type(), &child_paths);
+        args.push(utf8_literal(field.name()));
+        args.push(rewritten);
+    }
+    let rebuilt = Expr::ScalarFunction(ScalarFunction::new_udf(
+        datafusion::functions::core::named_struct(),
+        args,
+    ));
+    Expr::Case(Case::new(
+        None,
+        vec![(Box::new(expr.is_not_null()), Box::new(rebuilt))],
+        None,
     ))
 }
 
@@ -454,15 +531,20 @@ async fn build_log_replay_pipeline_with_files(
         projection: Some(vec!["add".to_string(), "remove".to_string()]),
         parquet_predicate: options.parquet_predicate,
     };
-    let (checkpoint_scan_opt, commit_scan_opt, checkpoint_files, commit_files) =
-        build_delta_log_datasource_scans_with_options(
-            ctx,
-            log_segment_files.checkpoint_files,
-            log_segment_files.commit_files,
-            log_segment_files.sidecar_files,
-            log_scan_options,
-        )
-        .await?;
+    let DeltaLogDatasourceScans {
+        checkpoint_scan: checkpoint_scan_opt,
+        commit_scan: commit_scan_opt,
+        checkpoint_files,
+        commit_files,
+        legacy_int96_stats_paths,
+    } = build_delta_log_datasource_scans_with_options(
+        ctx,
+        log_segment_files.checkpoint_files,
+        log_segment_files.commit_files,
+        log_segment_files.sidecar_files,
+        log_scan_options,
+    )
+    .await?;
 
     // Projection#1: build a compact log scan schema for streaming replay.
     //
@@ -602,9 +684,11 @@ async fn build_log_replay_pipeline_with_files(
         "partition_values"
     };
     let stats_field = if has_add_field(FIELD_NAME_STATS) {
-        FIELD_NAME_STATS
+        Some(FIELD_NAME_STATS)
+    } else if has_add_field("stats_json") {
+        Some("stats_json")
     } else {
-        "stats_json"
+        None
     };
     let add_field_name = |names: &[&'static str]| -> Option<&'static str> {
         names.iter().copied().find(|name| has_add_field(name))
@@ -637,10 +721,40 @@ async fn build_log_replay_pipeline_with_files(
     )))?;
 
     let stats_expr = if options.include_stats_json {
+        let raw_stats = match stats_field {
+            Some(field) => guard_add(get_add_field(field)),
+            None => lit_utf8_null(),
+        };
         Some(simplify(Expr::Cast(Cast::new(
-            Box::new(guard_add(get_add_field(stats_field))),
+            Box::new(raw_stats),
             DataType::Utf8,
         )))?)
+    } else {
+        None
+    };
+    let stats_parsed_expr = if options.include_stats_json
+        && let Some(stats_parsed_field) = add_struct_fields
+            .iter()
+            .find(|field| field.name() == FIELD_NAME_STATS_PARSED)
+    {
+        let relative_legacy_paths: Vec<&[String]> = legacy_int96_stats_paths
+            .iter()
+            .filter_map(|path| match path.as_slice() {
+                [add, stats, rest @ ..]
+                    if add == "add" && stats == FIELD_NAME_STATS_PARSED && !rest.is_empty() =>
+                {
+                    Some(rest)
+                }
+                _ => None,
+            })
+            .collect();
+        let raw_stats_parsed = get_add_field(FIELD_NAME_STATS_PARSED);
+        let sanitized = null_legacy_int96_stats_expr(
+            raw_stats_parsed,
+            stats_parsed_field.data_type(),
+            &relative_legacy_paths,
+        );
+        Some(simplify(guard_add(sanitized))?)
     } else {
         None
     };
@@ -741,7 +855,10 @@ async fn build_log_replay_pipeline_with_files(
         final_proj.push((dv_expr, "deletionVector".to_string()));
     }
 
-    // Replay key columns (consumed by replay; stripped from replay output schema).
+    // Replay key and internal columns (consumed by replay; stripped from replay output schema).
+    if let Some(stats_parsed_expr) = stats_parsed_expr {
+        final_proj.push((stats_parsed_expr, COL_LOG_STATS_PARSED.to_string()));
+    }
     final_proj.push((Arc::clone(&replay_path), COL_REPLAY_PATH.to_string()));
     final_proj.push((is_remove, COL_LOG_IS_REMOVE.to_string()));
     final_proj.push((

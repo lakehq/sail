@@ -3,50 +3,17 @@
 use std::sync::Arc;
 
 use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::{
-    LakehouseResolvedTable, ResolveLakehouseTableRequest, TableAccessPurpose,
-};
-use sail_catalog::manager::CatalogManager;
+use sail_catalog::lakehouse::{LakehouseResolvedTable, TableAccessPurpose};
 use sail_catalog::provider::{CatalogProvider, Namespace};
 use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
 use sail_common_datafusion::catalog::{
-    LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, ScopedTableStorageCredentials,
+    LakehouseExecutionContext, LakehouseOperation, ScopedTableStorageCredentials,
 };
-use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
 
 impl PlanResolver<'_> {
-    pub(super) async fn resolve_lakehouse_table_context(
-        &self,
-        table: &[String],
-        operation: LakehouseOperation,
-        requested_format: Option<&str>,
-        options: Vec<(String, String)>,
-    ) -> PlanResult<LakehouseExecutionContext> {
-        let manager = self.ctx.extension::<CatalogManager>()?;
-        let resolved = manager
-            .resolve_lakehouse_table(
-                table,
-                ResolveLakehouseTableRequest {
-                    catalog_table: table.to_vec(),
-                    operation,
-                    requested_format: requested_format.map(LakehouseFormat::from_format_name),
-                    options,
-                },
-            )
-            .await?;
-        self.begin_lakehouse_table_access(
-            table,
-            None,
-            resolved.execution,
-            table_access_purpose(operation),
-            resolved.initial_credentials,
-        )
-        .await
-    }
-
     /// Begins access for `operation` to a table from a catalog table lookup of the query.
     pub(super) async fn begin_resolved_table_access(
         &self,

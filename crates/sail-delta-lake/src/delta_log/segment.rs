@@ -108,14 +108,22 @@ impl<'a> LogSegmentResolver<'a> {
             .iter()
             .filter(|commit| commit.version >= start_version && commit.version <= end_version)
         {
-            let path = catalog_managed_commit_path(&commit.file_name);
-            let mut meta = store.head(&path).await.map_err(|e| {
-                DeltaError::generic(format!(
-                    "Catalog-managed Delta commit file `{path}` for version {} is not readable: {e}",
-                    commit.version
-                ))
-            })?;
-            meta.location = path;
+            // The catalog returns the size and the modification time of the file, so the file
+            // is not looked up. A file that is missing fails the read of the commit.
+            let meta = match commit.object_meta() {
+                Some(meta) => meta,
+                None => {
+                    let path = catalog_managed_commit_path(&commit.file_name);
+                    let mut meta = store.head(&path).await.map_err(|e| {
+                        DeltaError::generic(format!(
+                            "Catalog-managed Delta commit file `{path}` for version {} is not readable: {e}",
+                            commit.version
+                        ))
+                    })?;
+                    meta.location = path;
+                    meta
+                }
+            };
             files.push((commit.version, meta));
         }
         files.sort_by_key(|(version, _)| *version);

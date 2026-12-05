@@ -14,15 +14,13 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion_common::{DataFusionError, Result};
-use futures::TryStreamExt;
 use object_store::ObjectStore;
-use object_store::path::Path;
+use sail_catalog::lakehouse::DeltaRatifiedCommitResponse;
 use sail_catalog::manager::CatalogManager;
-use sail_common_datafusion::catalog::delta::{
-    DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY,
-};
+use sail_common_datafusion::catalog::delta::{DeltaCatalogManaged, DeltaCatalogState};
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, TableColumnStatus, identity_partition_fields,
+    CommitAuthority, LakehouseExecutionContext, LakehouseOperation, TableColumnStatus,
+    identity_partition_fields,
 };
 use sail_common_datafusion::datasource::LakeSnapshotPins;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -31,8 +29,8 @@ use url::Url;
 
 use crate::catalog::coordinator::DeltaCatalogCommitCoordinator;
 use crate::catalog_managed::{
-    CatalogManagedDeltaTable, catalog_managed_delta_table, metadata_with_catalog_managed,
-    protocol_with_catalog_managed,
+    CatalogManagedDeltaTable, catalog_managed_delta_table, is_unity_catalog_response_property,
+    metadata_with_catalog_managed, protocol_with_catalog_managed,
 };
 use crate::datasource::{DeltaScanConfig, df_logical_schema};
 pub mod features;
@@ -52,12 +50,11 @@ use crate::schema::{
 pub use crate::snapshot::DeltaSnapshot;
 use crate::snapshot::{
     CatalogManagedCommitFile, CatalogManagedCommitSet, DeltaSnapshotConfig,
-    catalog_managed_commit_file_name,
+    catalog_managed_commit_version,
 };
 use crate::spec::{
     ColumnMappingMode, CommitAction, DeltaError, DeltaError as DeltaTableError, DeltaOperation,
-    DeltaResult, Protocol, SaveMode, StructType, TableFeature, contains_timestampntz_arrow,
-    contains_variant_arrow,
+    DeltaResult, SaveMode, StructType, contains_timestampntz_arrow, contains_variant_arrow,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 
@@ -114,6 +111,7 @@ impl DeltaTable {
             snapshot.version_timestamp(version),
             snapshot.protocol(),
             snapshot.metadata(),
+            snapshot.load_config().catalog_managed_commits.as_ref(),
         )
         .await
     }
@@ -422,11 +420,6 @@ fn delta_read_snapshot_config(
     }
 }
 
-fn protocol_is_catalog_managed(protocol: &Protocol) -> bool {
-    protocol.has_reader_feature(&TableFeature::CatalogManaged)
-        || protocol.has_writer_feature(&TableFeature::CatalogManaged)
-}
-
 fn effective_catalog_commit_end_version(
     latest_table_version: i64,
     requested_end_version: Option<i64>,
@@ -441,7 +434,8 @@ fn effective_catalog_commit_end_version(
     )
 }
 
-#[cfg(test)]
+/// Returns the start version of the next page of ratified commits, or `None` when the page
+/// reaches the end version or has no commits.
 fn next_catalog_commit_start_version(
     current_start_version: i64,
     effective_end_version: i64,
@@ -476,6 +470,29 @@ pub(crate) fn catalog_managed_commit_context(
     lakehouse_table.filter(|context| context.commit == CommitAuthority::DeltaRatifiedCommit)
 }
 
+pub(crate) fn existing_catalog_managed_commit_context(
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+) -> Option<&LakehouseExecutionContext> {
+    catalog_managed_commit_context(lakehouse_table).filter(|context| {
+        context.table_identity.table_id.is_some()
+            && !matches!(
+                context.operation,
+                LakehouseOperation::Create | LakehouseOperation::Register
+            )
+    })
+}
+
+/// Whether a commit of the actions to the snapshot uses the catalog-managed protocol:
+/// the last protocol action in the commit, or else the protocol of the snapshot.
+pub(crate) fn is_catalog_managed_commit(
+    snapshot: Option<&DeltaSnapshot>,
+    actions: &[crate::spec::CommitAction],
+) -> bool {
+    let protocol = crate::spec::CommitAction::last_protocol(actions)
+        .or_else(|| snapshot.map(|snapshot| snapshot.protocol()));
+    protocol.is_some_and(|protocol| protocol.is_catalog_managed())
+}
+
 async fn load_catalog_managed_delta_bootstrap_info<C>(
     ctx: &C,
     catalog_table: &[String],
@@ -489,21 +506,6 @@ where
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     Ok(catalog_managed_delta_table(status.kind))
-}
-
-fn is_unity_catalog_response_property(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "comment"
-            | "created_at"
-            | "created_by"
-            | "owner"
-            | "table_type"
-            | "updated_at"
-            | "updated_by"
-    ) || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY)
-        || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
 }
 
 fn delta_bootstrap_configuration(properties: Vec<(String, String)>) -> HashMap<String, String> {
@@ -585,34 +587,47 @@ fn catalog_managed_bootstrap_actions(
     ))
 }
 
+/// Writes version 0 of a table that the catalog registered before the table has a Delta log.
+/// Returns whether the table has version 0 now.
 async fn bootstrap_catalog_managed_delta_table<C>(
     ctx: &C,
-    catalog_table: &[String],
-    table_url: &Url,
+    lakehouse_table: &LakehouseExecutionContext,
     log_store: LogStoreRef,
 ) -> Result<bool>
 where
     C: SessionExtensionAccessor + ?Sized,
 {
+    let catalog_table = lakehouse_table.catalog_table();
     let Some(info) = load_catalog_managed_delta_bootstrap_info(ctx, catalog_table).await? else {
         return Ok(false);
     };
-    let (actions, operation) = catalog_managed_bootstrap_actions(info, table_url)?;
+    let (actions, operation) =
+        catalog_managed_bootstrap_actions(info, &log_store.config().location)?;
     let commit_properties = CommitProperties::from_session_config(&ctx.session_config())?;
-    CommitBuilder::from(commit_properties)
+    match CommitBuilder::from(commit_properties)
         .with_actions(actions)
-        .build(None, log_store, operation)
+        .build(None, log_store.clone(), operation)
         .await
-        .map(|_| true)
-        .map_err(|e| DataFusionError::External(Box::new(e)))
+    {
+        Ok(_) => Ok(true),
+        // Another reader or the creator of the table may write version 0 first, and the
+        // table is read from that version then.
+        Err(error) => match log_store.get_latest_version(-1).await {
+            Ok(_) => Ok(true),
+            Err(_) => Err(DataFusionError::External(Box::new(error))),
+        },
+    }
 }
 
-async fn load_catalog_managed_commits<C>(
+/// Returns the catalog commits that a snapshot of a catalog-managed table is loaded with, up
+/// to the version, or to the latest version of the table. The `response` has the ratified
+/// commits of the table from version 1 when the catalog returned them already, and they are
+/// requested from the catalog otherwise.
+pub(crate) async fn load_catalog_managed_commits<C>(
     ctx: &C,
     lakehouse_table: &LakehouseExecutionContext,
-    table_url: &Url,
-    log_store: LogStoreRef,
     version_as_of: Option<i64>,
+    response: Option<DeltaRatifiedCommitResponse>,
 ) -> Result<CatalogManagedCommitSet>
 where
     C: SessionExtensionAccessor + ?Sized,
@@ -624,11 +639,11 @@ where
         });
     }
 
-    let catalog_table = lakehouse_table.catalog_table();
-    let coordinator = DeltaCatalogCommitCoordinator::new(ctx, catalog_table);
-    let response = coordinator
-        .get_ratified_commits(lakehouse_table, table_url.to_string(), 1, version_as_of)
-        .await?;
+    let coordinator = DeltaCatalogCommitCoordinator::new(ctx, lakehouse_table);
+    let response = match response {
+        Some(response) => response,
+        None => coordinator.get_ratified_commits(1, version_as_of).await?,
+    };
 
     let latest_table_version = response.latest_table_version;
     if let Some(version) = version_as_of
@@ -651,8 +666,46 @@ where
         });
     };
 
-    let mut by_version = response
-        .commits
+    // The catalog returns the ratified commits after the latest version that is published and
+    // reported, up to the latest version of the table. A response whose commits end before the
+    // latest version is a page, such as a page of the legacy API, and the rest of the commits
+    // are requested.
+    let mut commits = response.commits;
+    let mut next_start_version = next_catalog_commit_start_version(
+        1,
+        effective_end_version,
+        commits.iter().map(|commit| commit.version),
+    )?;
+    while let Some(start_version) = next_start_version {
+        let page = coordinator
+            .get_ratified_commits(start_version, Some(effective_end_version))
+            .await?;
+        next_start_version = next_catalog_commit_start_version(
+            start_version,
+            effective_end_version,
+            page.commits.iter().map(|commit| commit.version),
+        )?;
+        commits.extend(page.commits);
+    }
+
+    // The version in the file name of a commit is the version that the commit was written
+    // for, so a commit that the catalog returns for another version is not read.
+    if let Some(commit) = commits
+        .iter()
+        .find(|commit| catalog_managed_commit_version(&commit.file_name) != Some(commit.version))
+    {
+        return Err(DataFusionError::External(Box::new(
+            DeltaTableError::generic(format!(
+                "The catalog returned the commit file `{}` for version {} of the Delta table, \
+                 which is not the name of a commit file of that version",
+                commit.file_name, commit.version
+            )),
+        )));
+    }
+
+    // The catalog returns the ratified commits that are not published yet, and the log replay
+    // reads every other version from the published log.
+    let by_version = commits
         .into_iter()
         .filter(|commit| commit.version >= 1 && commit.version <= effective_end_version)
         .map(|commit| {
@@ -661,47 +714,12 @@ where
                 CatalogManagedCommitFile {
                     version: commit.version,
                     file_name: commit.file_name,
+                    file_size: commit.file_size,
+                    file_modification_timestamp: commit.file_modification_timestamp,
                 },
             )
         })
         .collect::<BTreeMap<_, _>>();
-
-    for version in 1..=effective_end_version {
-        if by_version.contains_key(&version) {
-            continue;
-        }
-        let response = coordinator
-            .get_ratified_commits(
-                lakehouse_table,
-                table_url.to_string(),
-                version,
-                Some(version),
-            )
-            .await?;
-        if let Some(commit) = response
-            .commits
-            .into_iter()
-            .find(|commit| commit.version == version)
-        {
-            by_version.insert(
-                version,
-                CatalogManagedCommitFile {
-                    version: commit.version,
-                    file_name: commit.file_name,
-                },
-            );
-            continue;
-        }
-        if let Some(file_name) = staged_catalog_managed_commit_file(&log_store, version).await? {
-            by_version.insert(version, CatalogManagedCommitFile { version, file_name });
-        } else {
-            return Err(DataFusionError::External(Box::new(
-                DeltaTableError::generic(format!(
-                    "Catalog-managed Delta commit version {version} was not returned by the catalog"
-                )),
-            )));
-        }
-    }
 
     Ok(CatalogManagedCommitSet {
         latest_table_version,
@@ -709,124 +727,345 @@ where
     })
 }
 
-async fn staged_catalog_managed_commit_file(
-    log_store: &LogStoreRef,
-    version: i64,
-) -> Result<Option<String>> {
-    let prefix = Path::from("_delta_log/_staged_commits");
-    let store = log_store.object_store(None);
-    let staged = store
-        .list(Some(&prefix))
-        .try_filter_map(|meta| async move {
-            let path = meta.location.as_ref();
-            let file_name = path.rsplit('/').next().unwrap_or(path);
-            Ok(
-                (file_name.starts_with(&format!("{version:020}")) && file_name.ends_with(".json"))
-                    .then(|| catalog_managed_commit_file_name(path)),
-            )
-        })
-        .try_collect::<Vec<_>>()
-        .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    match staged.as_slice() {
-        [] => Ok(None),
-        [file_name] => Ok(Some(file_name.clone())),
-        _ => Err(DataFusionError::External(Box::new(
-            DeltaTableError::generic(format!(
-                "Multiple staged Delta commits found for catalog-managed version {version}"
-            )),
-        ))),
-    }
-}
-
-pub(crate) async fn load_catalog_managed_commits_for_snapshot<C>(
+/// Returns the context of a catalog-managed table with the ratified commits that the catalog
+/// has now, for a table that the catalog resolved with its ratified commits.
+///
+/// A write that is not a blind append fails when another writer commits after the snapshot
+/// that the write is planned from. Such a write is planned from the commits that the catalog
+/// has when the write is planned, which costs one request, and not from the ones that the
+/// catalog returned when the statement resolved the table.
+pub(crate) async fn refresh_catalog_managed_commits<C>(
     ctx: &C,
-    lakehouse_table: &LakehouseExecutionContext,
-    table_url: &Url,
-    log_store: LogStoreRef,
-    version_as_of: Option<i64>,
-) -> Result<Option<CatalogManagedCommitSet>>
+    mut lakehouse_table: LakehouseExecutionContext,
+) -> Result<LakehouseExecutionContext>
 where
     C: SessionExtensionAccessor + ?Sized,
 {
-    let catalog_table = lakehouse_table.catalog_table();
-    if load_catalog_managed_delta_bootstrap_info(ctx, catalog_table)
-        .await?
-        .is_some()
-    {
-        match log_store.get_latest_version(-1).await {
-            Ok(_) => {}
-            Err(DeltaError::MissingVersion) => {
-                bootstrap_catalog_managed_delta_table(
-                    ctx,
-                    catalog_table,
-                    table_url,
-                    log_store.clone(),
-                )
+    let carried = catalog_managed_commit_context(Some(&lakehouse_table))
+        .and_then(|context| context.delta.as_ref())
+        .is_some_and(|state| {
+            state.catalog_managed == DeltaCatalogManaged::Yes && state.commits.is_some()
+        });
+    if !carried {
+        return Ok(lakehouse_table);
+    }
+    let commits = DeltaCatalogCommitCoordinator::new(ctx, &lakehouse_table)
+        .get_ratified_commits(1, None)
+        .await?;
+    if let Some(state) = lakehouse_table.delta.as_mut() {
+        state.commits = Some(commits);
+    }
+    Ok(lakehouse_table)
+}
+
+/// Opens a table and loads its snapshot of the version, or its latest snapshot. This is the
+/// only way that a snapshot of a table of a catalog is loaded.
+///
+/// The catalog told whether the table is catalog-managed when it resolved the table. The
+/// snapshot of a catalog-managed table is loaded with the ratified commits of the catalog,
+/// which are the ones that the catalog returned then, so that every snapshot of a statement
+/// is of the same state of the table, and the catalog is not asked again.
+///
+/// When the catalog did not tell, the protocol of the published Delta log decides. This is
+/// the only fallback, and it is also followed when the catalog told that the table is not
+/// catalog-managed, since the Delta log is loaded then anyway. A published log that cannot
+/// be read does not decide, and the table is loaded only if the catalog has commits for it.
+pub(crate) async fn open_catalog_table<C>(
+    ctx: &C,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    log_store: LogStoreRef,
+    config: DeltaSnapshotConfig,
+    version: Option<i64>,
+) -> DeltaResult<DeltaTable>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    open_catalog_table_inner(ctx, lakehouse_table, log_store, config, version, false).await
+}
+
+/// Like [`open_catalog_table`], but loads the snapshot authoritatively from the Delta log
+/// (never via `.crc` checksum fast paths) so it can be safely inserted into `LakeSnapshotPins`.
+pub(crate) async fn open_catalog_table_authoritative<C>(
+    ctx: &C,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    log_store: LogStoreRef,
+    config: DeltaSnapshotConfig,
+    version: Option<i64>,
+) -> DeltaResult<DeltaTable>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    open_catalog_table_inner(ctx, lakehouse_table, log_store, config, version, true).await
+}
+
+async fn load_table_snapshot(
+    log_store: LogStoreRef,
+    config: DeltaSnapshotConfig,
+    version: Option<i64>,
+    authoritative: bool,
+) -> DeltaResult<DeltaTable> {
+    if authoritative {
+        let snapshot =
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), config.clone(), version)
                 .await?;
-            }
-            Err(err) => return Err(DataFusionError::from(err)),
-        }
-        return Ok(Some(
-            load_catalog_managed_commits(
-                ctx,
-                lakehouse_table,
-                table_url,
-                log_store.clone(),
-                version_as_of,
-            )
-            .await?,
-        ));
+        let mut table = DeltaTable::new(log_store, config);
+        table.state = Some(Arc::new(snapshot));
+        Ok(table)
+    } else {
+        let mut table = DeltaTable::new(log_store, config);
+        table.update_incremental(version).await?;
+        Ok(table)
+    }
+}
+
+async fn open_catalog_table_inner<C>(
+    ctx: &C,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    log_store: LogStoreRef,
+    config: DeltaSnapshotConfig,
+    version: Option<i64>,
+    authoritative: bool,
+) -> DeltaResult<DeltaTable>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    let config = DeltaSnapshotConfig {
+        catalog_managed_commits: None,
+        ..config
+    };
+    match catalog_managed_commit_context(lakehouse_table) {
+        Some(lakehouse_table) => open_resolved_table(
+            ctx,
+            lakehouse_table,
+            log_store,
+            config,
+            version,
+            authoritative,
+        )
+        .await
+        .map_err(DeltaTableError::from),
+        None => load_table_snapshot(log_store, config, version, authoritative).await,
+    }
+}
+
+/// Returns the error of opening a table as the error of a query.
+pub(crate) fn open_table_error(error: DeltaTableError) -> DataFusionError {
+    match error {
+        DeltaTableError::DataFusion(error) => error,
+        error => DataFusionError::External(Box::new(error)),
+    }
+}
+
+async fn open_resolved_table<C>(
+    ctx: &C,
+    lakehouse_table: &LakehouseExecutionContext,
+    log_store: LogStoreRef,
+    config: DeltaSnapshotConfig,
+    version: Option<i64>,
+    authoritative: bool,
+) -> Result<DeltaTable>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    let state = lakehouse_table.delta.clone().unwrap_or_default();
+    if state.catalog_managed == DeltaCatalogManaged::Yes {
+        return load_catalog_managed_table(
+            ctx,
+            lakehouse_table,
+            log_store,
+            config,
+            version,
+            state,
+            authoritative,
+        )
+        .await;
     }
 
-    let mut detector = DeltaTable::new(
-        log_store.clone(),
+    // The files of the table are loaded at once only when the table is expected not to be
+    // catalog-managed, since a catalog-managed table is loaded again with its catalog
+    // commits. The latest protocol decides, so only a table that the catalog told about
+    // is loaded at an earlier version at once.
+    let expected = state.catalog_managed == DeltaCatalogManaged::No;
+    let direct = expected || (version.is_none() && !config.require_files);
+    let detect_version = version.filter(|_| expected);
+    let detect_config = if direct {
+        config.clone()
+    } else {
         DeltaSnapshotConfig {
             require_files: false,
             ..Default::default()
-        },
-    );
-    match detector.load().await {
-        Ok(()) => {
-            if protocol_is_catalog_managed(detector.snapshot()?.protocol()) {
-                Ok(Some(
-                    load_catalog_managed_commits(
-                        ctx,
-                        lakehouse_table,
-                        table_url,
-                        log_store.clone(),
-                        version_as_of,
-                    )
-                    .await?,
-                ))
+        }
+    };
+    match load_table_snapshot(
+        log_store.clone(),
+        detect_config,
+        detect_version,
+        authoritative && direct,
+    )
+    .await
+    {
+        Ok(table) => {
+            let snapshot = table.snapshot()?.clone();
+            if snapshot.protocol().is_catalog_managed() {
+                let state = DeltaCatalogState {
+                    commits: None,
+                    ..state
+                };
+                load_catalog_managed_table(
+                    ctx,
+                    lakehouse_table,
+                    log_store,
+                    config,
+                    version,
+                    state,
+                    authoritative,
+                )
+                .await
+            } else if direct {
+                Ok(table)
             } else {
-                Ok(None)
+                // The log is replayed from the header that is loaded already (or authoritatively
+                // when the snapshot will be pinned).
+                let snapshot = if authoritative {
+                    DeltaSnapshot::try_new_authoritative(
+                        log_store.as_ref(),
+                        config.clone(),
+                        version,
+                    )
+                    .await?
+                } else {
+                    DeltaSnapshot::try_new(
+                        log_store.as_ref(),
+                        config.clone(),
+                        version,
+                        Some(&snapshot.replay_hint()),
+                    )
+                    .await?
+                };
+                let mut table = DeltaTable::new(log_store, config);
+                table.state = Some(Arc::new(snapshot));
+                Ok(table)
             }
         }
-        Err(err) if is_missing_delta_log_error(&err) => {
-            if bootstrap_catalog_managed_delta_table(
-                ctx,
-                catalog_table,
-                table_url,
-                log_store.clone(),
-            )
-            .await?
+        Err(error) if is_missing_delta_log_error(&error) => {
+            if !expected
+                && state.registered_before_log
+                && bootstrap_catalog_managed_delta_table(ctx, lakehouse_table, log_store.clone())
+                    .await?
             {
-                Ok(Some(
-                    load_catalog_managed_commits(
-                        ctx,
-                        lakehouse_table,
-                        table_url,
-                        log_store.clone(),
-                        version_as_of,
-                    )
-                    .await?,
-                ))
+                let state = DeltaCatalogState {
+                    registered_before_log: false,
+                    ..state
+                };
+                load_catalog_managed_table(
+                    ctx,
+                    lakehouse_table,
+                    log_store,
+                    config,
+                    version,
+                    state,
+                    authoritative,
+                )
+                .await
+            } else if state.registered_before_log {
+                Err(DataFusionError::from(error))
             } else {
-                Err(DataFusionError::from(err))
+                Err(missing_delta_log_error(&log_store, lakehouse_table, "table"))
             }
         }
-        Err(err) => Err(DataFusionError::from(err)),
+        // The ratified commits of a catalog-managed table replace its published commits,
+        // so a table whose published log cannot be read may still be read with them when
+        // the catalog did not tell whether the table is catalog-managed. The error of the
+        // published log is the one reported when the catalog has no commits for the table.
+        Err(error) if !expected && !is_missing_delta_log_error(&error) => {
+            match load_catalog_managed_table(
+                ctx,
+                lakehouse_table,
+                log_store,
+                config,
+                version,
+                state,
+                authoritative,
+            )
+            .await
+            {
+                Ok(table) => Ok(table),
+                Err(catalog_error) => Err(DataFusionError::from(error).context(format!(
+                    "Failed to load the published Delta log of {}, and the catalog commits are not available: {catalog_error}",
+                    lakehouse_table.catalog_table().join(".")
+                ))),
+            }
+        }
+        Err(error) => Err(DataFusionError::from(error)),
+    }
+}
+
+/// The error of a table without a Delta log in a catalog that registers a table after
+/// version 0 of the table is published, where nothing is written for such a table.
+fn missing_delta_log_error(
+    log_store: &LogStoreRef,
+    lakehouse_table: &LakehouseExecutionContext,
+    kind: &str,
+) -> DataFusionError {
+    DataFusionError::External(Box::new(DeltaTableError::generic(format!(
+        "Delta log not found at `{}` for the {kind} `{}`; \
+         check the table location and the storage credentials",
+        log_store.config().location,
+        lakehouse_table.catalog_table().join(".")
+    ))))
+}
+
+/// Loads the snapshot of a catalog-managed table with the ratified commits of the catalog.
+async fn load_catalog_managed_table<C>(
+    ctx: &C,
+    lakehouse_table: &LakehouseExecutionContext,
+    log_store: LogStoreRef,
+    config: DeltaSnapshotConfig,
+    version: Option<i64>,
+    state: DeltaCatalogState,
+    authoritative: bool,
+) -> Result<DeltaTable>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    let commits =
+        load_catalog_managed_commits(ctx, lakehouse_table, version, state.commits).await?;
+    let snapshot_config = DeltaSnapshotConfig {
+        catalog_managed_commits: Some(commits),
+        ..config
+    };
+    match load_table_snapshot(
+        log_store.clone(),
+        snapshot_config.clone(),
+        version,
+        authoritative,
+    )
+    .await
+    {
+        Ok(table) => Ok(table),
+        // The table is looked for only when it is not loaded, since the replay of a table
+        // without a Delta log fails in more than one way with catalog commits.
+        Err(_)
+            if matches!(
+                log_store.get_latest_version(-1).await,
+                Err(DeltaError::MissingVersion)
+            ) =>
+        {
+            if state.registered_before_log
+                && bootstrap_catalog_managed_delta_table(ctx, lakehouse_table, log_store.clone())
+                    .await?
+            {
+                return Ok(
+                    load_table_snapshot(log_store, snapshot_config, version, authoritative).await?,
+                );
+            }
+            Err(missing_delta_log_error(
+                &log_store,
+                lakehouse_table,
+                "catalog-managed table",
+            ))
+        }
+        Err(error) => Err(DataFusionError::from(error)),
     }
 }
 
@@ -928,8 +1167,7 @@ pub(crate) async fn load_delta_read_state(
     let log_store =
         create_logstore_with_object_store(object_store, table_url.clone(), storage_config)?;
 
-    let managed_commit_context = catalog_managed_commit_context(lakehouse_table.as_ref());
-    let catalog_managed = managed_commit_context.is_some();
+    let catalog_managed = catalog_managed_commit_context(lakehouse_table.as_ref()).is_some();
     let mut table_config = delta_read_snapshot_config(metadata_only, &options);
     let require_files = table_config.require_files;
 
@@ -951,61 +1189,60 @@ pub(crate) async fn load_delta_read_state(
     };
     let snapshot = match pinned {
         Some(pinned) if pinned.load_config().require_files || !require_files => pinned,
-        pinned => {
-            // The commits that the catalog ratified. A read with the files of a snapshot that
-            // an earlier read read without them loads the version with the commits of that
-            // snapshot, without asking the catalog again.
-            if let Some(context) = managed_commit_context {
-                table_config.catalog_managed_commits = match &pinned {
-                    Some(pinned) => pinned.load_config().catalog_managed_commits.clone(),
-                    None => {
-                        load_catalog_managed_commits_for_snapshot(
-                            &ctx,
-                            context,
-                            &table_url,
-                            log_store.clone(),
-                            options.version_as_of,
-                        )
-                        .await?
-                    }
-                };
-            }
-            let will_pin = pin_access.insert_on_miss() && pins.is_some();
-            let snapshot = match pinned {
-                // The read loads the files of the version that the statement read.
-                Some(pinned) => {
-                    match reload_pinned_snapshot(&log_store, table_config, &pinned).await {
-                        PinnedSnapshotReload::Matched(snapshot) => snapshot,
-                        PinnedSnapshotReload::Mismatched => {
-                            return Err(pinned_version_unavailable_error(
-                                &table_url,
-                                pinned.version(),
-                                None,
-                            ));
-                        }
-                        PinnedSnapshotReload::Unavailable(err) => {
-                            return Err(pinned_version_unavailable_error(
-                                &table_url,
-                                pinned.version(),
-                                Some(&err),
-                            ));
-                        }
-                    }
+        Some(pinned) => {
+            // The read loads the files of the version that the statement read, reusing the
+            // pinned snapshot's catalog-managed commits without asking the catalog again.
+            table_config.catalog_managed_commits =
+                pinned.load_config().catalog_managed_commits.clone();
+            let snapshot = match reload_pinned_snapshot(&log_store, table_config, &pinned).await {
+                PinnedSnapshotReload::Matched(snapshot) => snapshot,
+                PinnedSnapshotReload::Mismatched => {
+                    return Err(pinned_version_unavailable_error(
+                        &table_url,
+                        pinned.version(),
+                        None,
+                    ));
                 }
-                // Any snapshot inserted into `LakeSnapshotPins` must be loaded authoritatively
-                // from the Delta log (never via `.crc` checksum fast paths) so subsequent
-                // `reload_pinned_snapshot` calls always compare authoritative metadata/protocol.
-                None if will_pin => Arc::new(
-                    DeltaSnapshot::try_new_authoritative(log_store.as_ref(), table_config, None)
-                        .await?,
-                ),
-                // Load the table state according to the provided time travel options.
-                None => {
-                    let mut deltalake_table = DeltaTable::new(log_store.clone(), table_config);
-                    load_table_by_options(&mut deltalake_table, &options).await?;
-                    Arc::clone(deltalake_table.snapshot()?)
+                PinnedSnapshotReload::Unavailable(err) => {
+                    return Err(pinned_version_unavailable_error(
+                        &table_url,
+                        pinned.version(),
+                        Some(&err),
+                    ));
                 }
             };
+            if pin_access.insert_on_miss()
+                && let (Some(pins), Some(pin_key)) = (pins, pin_key)
+            {
+                pins.insert(pin_key, Arc::clone(&snapshot))?;
+            }
+            snapshot
+        }
+        None => {
+            // Any snapshot inserted into `LakeSnapshotPins` must be loaded authoritatively
+            // from the Delta log (never via `.crc` checksum fast paths) so subsequent
+            // `reload_pinned_snapshot` calls always compare authoritative metadata/protocol.
+            let will_pin = pin_access.insert_on_miss() && pins.is_some();
+            let mut deltalake_table = open_catalog_table_inner(
+                &ctx,
+                lakehouse_table.as_ref(),
+                log_store.clone(),
+                table_config,
+                options.version_as_of,
+                will_pin,
+            )
+            .await
+            .map_err(open_table_error)?;
+
+            // The table is loaded at the version of the timestamp of the read, which is found
+            // from the latest snapshot.
+            if options.version_as_of.is_none()
+                && let Some(timestamp) = &options.timestamp_as_of
+            {
+                load_table_as_of_timestamp(&mut deltalake_table, timestamp).await?;
+            }
+
+            let snapshot = deltalake_table.snapshot()?.clone();
             if will_pin && let (Some(pins), Some(pin_key)) = (pins, pin_key) {
                 pins.insert(pin_key, Arc::clone(&snapshot))?;
             }
@@ -1145,32 +1382,21 @@ fn refresh_catalog_delta_map_entries(catalog_entries: &Field, snapshot_entries: 
     }
 }
 
-/// Helper function to load a DeltaTable based on version or timestamp options.
-async fn load_table_by_options(table: &mut DeltaTable, options: &DeltaReadOptions) -> Result<()> {
-    // Precedence: version > timestamp > latest.
-    if let Some(version) = options.version_as_of {
-        table.load_version(version).await?;
-    } else if let Some(timestamp_str) = &options.timestamp_as_of {
-        let datetime = parse_timestamp_as_of(timestamp_str)?;
-
-        let target_version = find_version_for_timestamp(table, datetime)
-            .await
-            .map_err(|e| {
-                if matches!(e, DeltaTableError::MissingVersion) {
-                    DeltaTableError::generic(format!(
-                        "No version of the Delta table exists at or before timestamp {}",
-                        timestamp_str
-                    ))
-                } else {
-                    e
-                }
-            })?;
-
-        table.load_version(target_version).await?;
-    } else {
-        // Default behavior: load the latest version.
-        table.load().await?;
-    }
+/// Loads the latest version of the table that was committed at or before the timestamp.
+async fn load_table_as_of_timestamp(table: &mut DeltaTable, timestamp: &str) -> Result<()> {
+    let datetime = parse_timestamp_as_of(timestamp)?;
+    let target_version = find_version_for_timestamp(table, datetime)
+        .await
+        .map_err(|e| {
+            if matches!(e, DeltaTableError::MissingVersion) {
+                DeltaTableError::generic(format!(
+                    "No version of the Delta table exists at or before timestamp {timestamp}"
+                ))
+            } else {
+                e
+            }
+        })?;
+    table.load_version(target_version).await?;
     Ok(())
 }
 
@@ -1268,274 +1494,4 @@ pub(crate) fn parse_timestamp_as_of(timestamp: &str) -> DeltaResult<DateTime<Utc
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-
-    use super::{
-        effective_catalog_commit_end_version, next_catalog_commit_start_version,
-        refresh_catalog_delta_schema,
-    };
-    use crate::schema::attach_column_mapping_metadata;
-
-    #[test]
-    fn catalog_schema_refresh_appends_snapshot_fields_without_replacing_existing_types() {
-        let catalog_timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
-        let snapshot_timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-        let catalog_schema = Schema::new(vec![Field::new(
-            "event_time",
-            catalog_timestamp.clone(),
-            true,
-        )]);
-        let snapshot_schema = Schema::new(vec![
-            Field::new("event_time", snapshot_timestamp, true),
-            Field::new("extra", DataType::Int32, true),
-        ]);
-
-        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema);
-
-        assert_eq!(refreshed.fields().len(), 2);
-        assert_eq!(refreshed.field(0).data_type(), &catalog_timestamp);
-        assert_eq!(refreshed.field(1).name(), "extra");
-    }
-
-    #[test]
-    fn catalog_schema_refresh_uses_snapshot_nullability_recursively() {
-        let schema = |nullable, timestamp: DataType, source: &str| {
-            let metadata = HashMap::from([("source".to_string(), source.to_string())]);
-            let field = |name, data_type| {
-                Field::new(name, data_type, nullable).with_metadata(metadata.clone())
-            };
-            let element = Arc::new(field("element", timestamp));
-            let nested =
-                DataType::Struct(vec![field("items", DataType::List(element.clone()))].into());
-            Schema::new_with_metadata(
-                vec![
-                    field("scalar", DataType::Int32),
-                    field("payload", nested.clone()),
-                    field(
-                        "list",
-                        DataType::List(Arc::new(field("element", nested.clone()))),
-                    ),
-                    field("large_list", DataType::LargeList(element.clone())),
-                    field("fixed_list", DataType::FixedSizeList(element, 2)),
-                    field(
-                        "map",
-                        DataType::Map(
-                            Arc::new(Field::new(
-                                "entries",
-                                DataType::Struct(
-                                    vec![
-                                        field("key", DataType::Utf8).with_nullable(false),
-                                        field("value", nested),
-                                    ]
-                                    .into(),
-                                ),
-                                false,
-                            )),
-                            false,
-                        ),
-                    ),
-                ],
-                metadata,
-            )
-        };
-        let catalog_timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
-        let snapshot_timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-        for nullable in [false, true] {
-            let catalog = schema(!nullable, catalog_timestamp.clone(), "catalog");
-            let snapshot = schema(nullable, snapshot_timestamp.clone(), "snapshot");
-            let expected = schema(nullable, catalog_timestamp.clone(), "catalog");
-
-            assert_eq!(refresh_catalog_delta_schema(catalog, &snapshot), expected);
-        }
-    }
-
-    #[test]
-    fn catalog_schema_refresh_appends_nested_snapshot_fields() {
-        let catalog_timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
-        let snapshot_timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-        let catalog_schema = Schema::new(vec![Field::new(
-            "payload",
-            DataType::Struct(
-                vec![Field::new("event_time", catalog_timestamp.clone(), true)].into(),
-            ),
-            true,
-        )]);
-        let snapshot_schema = Schema::new(vec![Field::new(
-            "payload",
-            DataType::Struct(
-                vec![
-                    Field::new("event_time", snapshot_timestamp, true),
-                    Field::new("extra", DataType::Int32, true),
-                ]
-                .into(),
-            ),
-            true,
-        )]);
-
-        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema);
-        assert_eq!(
-            refreshed.field(0).data_type(),
-            &DataType::Struct(
-                vec![
-                    Field::new("event_time", catalog_timestamp, true),
-                    Field::new("extra", DataType::Int32, true),
-                ]
-                .into()
-            )
-        );
-    }
-
-    #[test]
-    fn catalog_schema_refresh_canonicalizes_mapped_fields() {
-        let mapped = |name: &str, physical: &str, id: u32, data_type: DataType| {
-            Field::new(name, data_type, true).with_metadata(HashMap::from([
-                ("delta.columnMapping.id".to_string(), id.to_string()),
-                (
-                    "delta.columnMapping.physicalName".to_string(),
-                    physical.to_string(),
-                ),
-            ]))
-        };
-        let snapshot_schema = Schema::new(vec![
-            mapped("EventID", "col-id", 1, DataType::Int32),
-            mapped(
-                "Payload",
-                "col-payload",
-                2,
-                DataType::Struct(vec![mapped("Amount", "col-amount", 3, DataType::Int32)].into()),
-            ),
-        ]);
-        let catalog_schema = Schema::new(vec![
-            Field::new("eventid", DataType::Int32, true),
-            Field::new(
-                "payload",
-                DataType::Struct(vec![Field::new("amount", DataType::Int32, true)].into()),
-                true,
-            ),
-        ]);
-
-        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema);
-        let refreshed = attach_column_mapping_metadata(&refreshed, &snapshot_schema);
-
-        assert_eq!(refreshed, snapshot_schema);
-    }
-
-    #[test]
-    fn catalog_schema_refresh_uses_snapshot_map_entry_names() {
-        let catalog_map = DataType::Map(
-            Arc::new(Field::new(
-                "entries",
-                DataType::Struct(
-                    vec![
-                        Field::new("keys", DataType::Utf8, false),
-                        Field::new("values", DataType::Utf8, true),
-                    ]
-                    .into(),
-                ),
-                false,
-            )),
-            false,
-        );
-        let snapshot_map = DataType::Map(
-            Arc::new(Field::new(
-                "key_value",
-                DataType::Struct(
-                    vec![
-                        Field::new("key", DataType::Utf8, false),
-                        Field::new("value", DataType::Utf8, true),
-                    ]
-                    .into(),
-                ),
-                false,
-            )),
-            false,
-        );
-        let catalog_schema = Schema::new(vec![Field::new("properties", catalog_map, true)]);
-        let snapshot_schema =
-            Schema::new(vec![Field::new("properties", snapshot_map.clone(), true)]);
-
-        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema);
-
-        assert_eq!(refreshed.fields().len(), 1);
-        assert_eq!(refreshed.field(0).data_type(), &snapshot_map);
-    }
-
-    #[test]
-    fn catalog_schema_refresh_keeps_catalog_map_value_types() {
-        let catalog_timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
-        let snapshot_timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-        let map_type = |entries: &str, key: &str, value: &str, value_type: DataType| {
-            DataType::Map(
-                Arc::new(Field::new(
-                    entries,
-                    DataType::Struct(
-                        vec![
-                            Field::new(key, DataType::Utf8, false),
-                            Field::new(value, value_type, true),
-                        ]
-                        .into(),
-                    ),
-                    false,
-                )),
-                false,
-            )
-        };
-        let catalog_schema = Schema::new(vec![Field::new(
-            "events",
-            map_type("entries", "keys", "values", catalog_timestamp.clone()),
-            true,
-        )]);
-        let snapshot_schema = Schema::new(vec![Field::new(
-            "events",
-            map_type("key_value", "key", "value", snapshot_timestamp),
-            true,
-        )]);
-
-        let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema);
-
-        assert_eq!(
-            refreshed.field(0).data_type(),
-            &map_type("key_value", "key", "value", catalog_timestamp)
-        );
-    }
-
-    #[test]
-    fn effective_catalog_commit_end_version_caps_requested_version() {
-        assert_eq!(effective_catalog_commit_end_version(10, None), Some(10));
-        assert_eq!(effective_catalog_commit_end_version(10, Some(7)), Some(7));
-        assert_eq!(effective_catalog_commit_end_version(3, Some(7)), Some(3));
-        assert_eq!(effective_catalog_commit_end_version(0, None), None);
-        assert_eq!(effective_catalog_commit_end_version(-1, None), None);
-    }
-
-    #[test]
-    fn next_catalog_commit_start_version_advances_from_page_max() {
-        assert!(matches!(
-            next_catalog_commit_start_version(1, 10, [5, 1, 3]),
-            Ok(Some(6))
-        ));
-        assert!(matches!(
-            next_catalog_commit_start_version(6, 10, [10, 8, 6]),
-            Ok(None)
-        ));
-        assert!(matches!(
-            next_catalog_commit_start_version(6, 10, []),
-            Ok(None)
-        ));
-    }
-
-    #[test]
-    fn next_catalog_commit_start_version_rejects_non_progressing_page() {
-        let result = next_catalog_commit_start_version(6, 10, [1, 5]);
-        assert!(result.is_err());
-        let error = result.err().map(|error| error.to_string());
-        assert!(matches!(
-            error.as_deref(),
-            Some(message) if message.contains("before requested start version 6")
-        ));
-    }
-}
+mod tests;

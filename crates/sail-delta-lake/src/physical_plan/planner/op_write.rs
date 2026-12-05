@@ -236,6 +236,7 @@ async fn build_overwrite_if_plan(
         },
         ctx.table_exists(),
         &union_plan.schema(),
+        None,
         operation_override,
     )?;
     ctx.configure_write_commit(&mut write_context.commit_context);
@@ -387,7 +388,6 @@ async fn build_old_data_plan(
         None,
         None,
         None,
-        ctx.lakehouse_table().cloned(),
         snapshot_state.load_config().catalog_managed_commits.clone(),
     ));
 

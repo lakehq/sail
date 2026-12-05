@@ -5,8 +5,10 @@
 // SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
+use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{ACCEPT, HeaderValue};
@@ -16,6 +18,7 @@ use sail_catalog::error::{CatalogError, CatalogResult};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::provider::{CONNECT_TIMEOUT, REQUEST_TIMEOUT};
 use crate::token::{TemporaryToken, TokenCache};
 
 // https://learn.microsoft.com/en-us/azure/databricks/dev-tools/api/latest/authentication
@@ -53,8 +56,10 @@ pub enum CredentialProvider {
     /// static bearer token
     BearerToken(String),
 
-    /// a credential to fetch expiring auth tokens
-    TokenCredential(TokenCache<String>, Box<dyn TokenCredential>),
+    /// a credential to fetch expiring auth tokens, and the configured value of the
+    /// `User-Agent` header of the requests for the tokens, or `None` for the default
+    /// of the requests to the catalog
+    TokenCredential(TokenCache<String>, Option<String>, Box<dyn TokenCredential>),
 }
 
 // The trait requires `Debug`, and a static token is usable exactly as it is printed, so it does
@@ -64,7 +69,7 @@ impl Debug for CredentialProvider {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BearerToken(_) => f.debug_tuple("BearerToken").field(&"[REDACTED]").finish(),
-            Self::TokenCredential(cache, credential) => f
+            Self::TokenCredential(cache, _, credential) => f
                 .debug_tuple("TokenCredential")
                 .field(cache)
                 .field(credential)
@@ -73,17 +78,64 @@ impl Debug for CredentialProvider {
     }
 }
 
+const MAX_CACHED_OAUTH_CLIENTS: usize = 16;
+
+static OAUTH_CLIENTS: LazyLock<Mutex<HashMap<HeaderValue, Client>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn build_oauth_client(user_agent: HeaderValue) -> CatalogResult<Client> {
+    Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(user_agent)
+        .build()
+        .map_err(|e| CatalogError::External(format!("Failed to build OAuth client: {e}")))
+}
+
+fn get_or_insert_oauth_client<F>(
+    cache: &Mutex<HashMap<HeaderValue, Client>>,
+    user_agent: Option<&str>,
+    build: F,
+) -> CatalogResult<Client>
+where
+    F: FnOnce(HeaderValue) -> CatalogResult<Client>,
+{
+    let user_agent = crate::config::user_agent_header_or_default(user_agent)?;
+    if let Some(client) = cache
+        .lock()
+        .ok()
+        .and_then(|clients| clients.get(&user_agent).cloned())
+    {
+        return Ok(client);
+    }
+    let client = build(user_agent.clone())?;
+    if let Ok(mut clients) = cache.lock() {
+        if let Some(existing) = clients.get(&user_agent) {
+            return Ok(existing.clone());
+        }
+        if clients.len() < MAX_CACHED_OAUTH_CLIENTS {
+            clients.insert(user_agent, client.clone());
+        }
+    }
+    Ok(client)
+}
+
+fn oauth_client(user_agent: Option<&str>) -> CatalogResult<Client> {
+    get_or_insert_oauth_client(&OAUTH_CLIENTS, user_agent, build_oauth_client)
+}
+
 #[async_trait::async_trait]
 impl CatalogCredentials for CredentialProvider {
     async fn retrieve(&self) -> CatalogResult<Option<String>> {
         match self {
             CredentialProvider::BearerToken(token) => Ok(Some(token.clone())),
-            CredentialProvider::TokenCredential(cache, cred) => {
-                let oauth_client = Client::builder().build().map_err(|e| {
-                    CatalogError::External(format!("Failed to build OAuth client: {e}"))
-                })?;
+            CredentialProvider::TokenCredential(cache, user_agent, cred) => {
                 let token = cache
-                    .get_or_insert_with(|| cred.fetch_token(&oauth_client))
+                    .get_or_insert_with(|| async {
+                        let oauth_client = oauth_client(user_agent.as_deref())?;
+                        cred.fetch_token(&oauth_client).await
+                    })
                     .await?;
                 Ok(Some(token))
             }
@@ -133,13 +185,22 @@ async fn non200_or_json<T: DeserializeOwned>(response: Response) -> CatalogResul
 }
 
 impl WorkspaceOAuthProvider {
+    /// Creates a provider for the workspace of the given URL.
+    ///
+    /// The token endpoint is at the root of the workspace host, so the path of the URL
+    /// (e.g. `/api/2.1/unity-catalog`) is ignored.
     pub fn new(
         client_id: impl Into<String>,
         client_secret: impl Into<String>,
-        workspace_host: impl Into<String>,
+        workspace_url: impl Into<String>,
     ) -> Self {
+        let workspace_url = workspace_url.into();
+        let workspace_host = match reqwest::Url::parse(&workspace_url) {
+            Ok(url) if url.has_host() => url.origin().ascii_serialization(),
+            _ => workspace_url.trim_end_matches('/').to_string(),
+        };
         Self {
-            token_url: format!("{}/oidc/v1/token", workspace_host.into()),
+            token_url: format!("{workspace_host}/oidc/v1/token"),
             client_id: client_id.into(),
             client_secret: client_secret.into(),
         }
@@ -529,8 +590,8 @@ impl TokenCredential for ImdsManagedIdentityOAuthProvider {
     }
 }
 
-#[expect(clippy::unwrap_used)]
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod tests {
     use reqwest::Client;
     use tempfile::NamedTempFile;
@@ -577,7 +638,7 @@ mod tests {
         assert_eq!(token, "s3cr3t-token");
 
         let credentials =
-            CredentialProvider::TokenCredential(cache, Box::new(AzureCliCredential::new()));
+            CredentialProvider::TokenCredential(cache, None, Box::new(AzureCliCredential::new()));
         let output = format!("{credentials:?}");
         assert!(
             !output.contains("s3cr3t-token"),
@@ -678,5 +739,65 @@ mod tests {
         let token = credential.fetch_token(&client).await.unwrap();
 
         assert_eq!(&token.token, "TOKEN");
+    }
+
+    #[test]
+    fn test_oauth_client_cache_reuses_client_and_respects_bound() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Mutex::new(HashMap::new());
+        let builds = AtomicUsize::new(0);
+        let build = |ua: HeaderValue| {
+            builds.fetch_add(1, Ordering::SeqCst);
+            build_oauth_client(ua)
+        };
+
+        // Repeated calls with the default user agent build the client once.
+        let _ = get_or_insert_oauth_client(&cache, None, build).unwrap();
+        let _ = get_or_insert_oauth_client(&cache, None, build).unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // A distinct user agent builds a separate client and reuses it on subsequent calls.
+        let _ = get_or_insert_oauth_client(&cache, Some("CustomAgent/1.0"), build).unwrap();
+        let _ = get_or_insert_oauth_client(&cache, Some("CustomAgent/1.0"), build).unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+        // An invalid user agent fails before building a client.
+        let err = get_or_insert_oauth_client(&cache, Some("bad\r\nagent"), build);
+        assert!(matches!(err, Err(CatalogError::InvalidArgument(_))));
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+        // Cache size never exceeds MAX_CACHED_OAUTH_CLIENTS.
+        for i in 0..(MAX_CACHED_OAUTH_CLIENTS + 4) {
+            let ua = format!("Agent/{i}");
+            let _ = get_or_insert_oauth_client(&cache, Some(&ua), build).unwrap();
+        }
+        assert_eq!(cache.lock().unwrap().len(), MAX_CACHED_OAUTH_CLIENTS);
+    }
+
+    #[tokio::test]
+    async fn test_credential_provider_retrieve_skips_client_build_on_cache_hit() {
+        let cache = TokenCache::default();
+        let _ = cache
+            .get_or_insert_with(|| async {
+                Ok::<_, CatalogError>(TemporaryToken {
+                    token: "pre-cached".to_string(),
+                    expiry: None,
+                })
+            })
+            .await
+            .unwrap();
+
+        // Even with an unparseable user_agent, a TokenCache hit returns immediately without
+        // parsing user_agent or building an OAuth reqwest::Client.
+        let provider = CredentialProvider::TokenCredential(
+            cache,
+            Some("invalid\r\nheader".to_string()),
+            Box::new(AzureCliCredential::new()),
+        );
+        assert_eq!(
+            provider.retrieve().await.unwrap(),
+            Some("pre-cached".to_string())
+        );
     }
 }

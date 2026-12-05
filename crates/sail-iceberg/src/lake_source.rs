@@ -513,6 +513,9 @@ impl LakeSource for IcebergLakeSource {
             properties,
             replace,
             lakehouse_table,
+            staging_table_id: _,
+            required_properties: _,
+            required_protocol: _,
         } = info;
         let catalog_table = lakehouse_table
             .as_ref()
@@ -542,6 +545,7 @@ impl LakeSource for IcebergLakeSource {
                             .to_string(),
                         metadata_location,
                     )],
+                    created_metadata: None,
                 });
             }
             Ok(metadata_file) => {
@@ -1020,6 +1024,9 @@ async fn plan_iceberg_write_inner(
     };
     let mut mode = match mode {
         SinkMode::ReplaceTable(_) => PhysicalSinkMode::Overwrite,
+        SinkMode::CreateStagedTable { .. } => {
+            return plan_err!("staged table creation is not supported for Iceberg");
+        }
         SinkMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
         SinkMode::IgnoreIfExists => PhysicalSinkMode::IgnoreIfExists,
         SinkMode::Append => PhysicalSinkMode::Append,

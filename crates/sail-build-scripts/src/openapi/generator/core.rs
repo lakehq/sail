@@ -77,16 +77,46 @@ impl<'a> OpenApiGenerator<'a> {
                 pub headers: reqwest::header::HeaderMap,
             }
 
+            #[derive(Debug)]
+            pub struct ErrorResponse<T> {
+                pub inner: T,
+                pub status: reqwest::StatusCode,
+                pub headers: reqwest::header::HeaderMap,
+                /// The response body text, or the reason the response body is invalid.
+                /// The text is cut at `MAX_ERROR_BODY_LENGTH` bytes of the response body.
+                /// This does not contain the response body text for signed requests.
+                pub body: String,
+            }
+
+            impl<T> ErrorResponse<T> {
+                /// Returns the response body text to show in the error message, which is
+                /// truncated to `MAX_ERROR_MESSAGE_BODY_LENGTH`.
+                fn body_suffix(&self) -> String {
+                    let text = self.body.as_str();
+                    if text.is_empty() {
+                        return String::new();
+                    }
+                    if text.len() <= MAX_ERROR_MESSAGE_BODY_LENGTH {
+                        return format!(": {text}");
+                    }
+                    let mut end = MAX_ERROR_MESSAGE_BODY_LENGTH;
+                    while end > 0 && !text.is_char_boundary(end) {
+                        end = end.saturating_sub(1);
+                    }
+                    format!(": {}...", text.get(..end).unwrap_or(text))
+                }
+            }
+
             #[derive(Debug, thiserror::Error)]
             pub enum ApiError<E> {
                 #[error("request signing error: {0}")]
                 Sign(#[source] Box<dyn std::error::Error + Send + Sync>),
                 #[error("request error: {0}")]
                 Request(#[from] reqwest::Error),
-                #[error("response error: status code {}", .0.status)]
-                Response(Box<Response<E>>),
-                #[error("unknown error: status code {}", .0.status)]
-                Unknown(Box<Response<()>>),
+                #[error("response error: status code {}{}", .0.status, .0.body_suffix())]
+                Response(Box<ErrorResponse<E>>),
+                #[error("unknown error: status code {}{}", .0.status, .0.body_suffix())]
+                Unknown(Box<ErrorResponse<()>>),
             }
 
             impl<E> ApiError<E> {
@@ -98,6 +128,62 @@ impl<'a> OpenApiGenerator<'a> {
                         Self::Unknown(response) => Some(response.status),
                     }
                 }
+
+                /// Returns the response body text of an error response.
+                pub fn body(&self) -> Option<&str> {
+                    match self {
+                        Self::Response(response) => Some(response.body.as_str()),
+                        Self::Unknown(response) => Some(response.body.as_str()),
+                        Self::Sign(_) | Self::Request(_) => None,
+                    }
+                }
+
+                /// Returns the response headers of an error response.
+                pub fn headers(&self) -> Option<&reqwest::header::HeaderMap> {
+                    match self {
+                        Self::Response(response) => Some(&response.headers),
+                        Self::Unknown(response) => Some(&response.headers),
+                        Self::Sign(_) | Self::Request(_) => None,
+                    }
+                }
+            }
+
+            /// The maximum length of an error response body that is read. The error is
+            /// parsed from the body, so the limit is well above the size of an error
+            /// that a server reports.
+            const MAX_ERROR_BODY_LENGTH: usize = 1024 * 1024;
+
+            /// The maximum length of the error response body text in an error message.
+            const MAX_ERROR_MESSAGE_BODY_LENGTH: usize = 4096;
+
+            /// Reads the error response body without buffering more than
+            /// `MAX_ERROR_BODY_LENGTH` bytes.
+            async fn read_error_body(mut response: reqwest::Response) -> Vec<u8> {
+                let mut body = Vec::new();
+                while body.len() < MAX_ERROR_BODY_LENGTH {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let length = chunk
+                                .len()
+                                .min(MAX_ERROR_BODY_LENGTH.saturating_sub(body.len()));
+                            if let Some(slice) = chunk.get(..length) {
+                                body.extend_from_slice(slice);
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                body
+            }
+
+            /// Returns the error response body text to keep with the error.
+            /// The body is not kept for signed requests since the server may echo
+            /// the signed request, including credentials, in the error response.
+            fn error_body_text(body: &[u8], signed: bool) -> String {
+                if signed {
+                    return String::new();
+                }
+                String::from_utf8_lossy(body).trim().to_string()
             }
 
             fn eager_percent_encode(value: impl AsRef<str>) -> String {
@@ -235,4 +321,95 @@ fn component_name<'a>(reference: &'a str, component: &str) -> BuildResult<&'a st
     reference
         .strip_prefix(&prefix)
         .ok_or_else(|| BuildError::InvalidInput(format!("unsupported reference: {reference}")))
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::openapi::spec::OpenApi;
+
+    fn generate_minimal_client() -> String {
+        let yaml = r#"
+openapi: 3.0.0
+info:
+  title: Test
+  version: "1.0"
+paths:
+  /v1/items:
+    get:
+      operationId: getItem
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Item'
+        '400':
+          description: bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorBody'
+components:
+  schemas:
+    Item:
+      type: object
+      properties:
+        id:
+          type: string
+    ApiErrorBody:
+      type: object
+      properties:
+        message:
+          type: string
+"#;
+        let openapi: OpenApi = serde_yaml::from_str(yaml).unwrap();
+        let tokens = OpenApiGenerator::new(&openapi, OpenApiConfig::default())
+            .generate_client()
+            .unwrap();
+        prettyplease::unparse(&syn::parse2(tokens).unwrap())
+    }
+
+    #[test]
+    fn generated_error_body_truncation_uses_checked_slicing() {
+        let generated = generate_minimal_client();
+        assert!(
+            generated.contains("text.get(..end).unwrap_or(text)"),
+            "expected checked string slicing in body_suffix:\n{generated}"
+        );
+        assert!(
+            generated.contains("if let Some(slice) = chunk.get(..length)"),
+            "expected checked byte slicing in read_error_body:\n{generated}"
+        );
+        assert!(
+            !generated.contains("&text[..end]") && !generated.contains("&chunk[..length]"),
+            "generated OpenAPI client must not contain unchecked slicing:\n{generated}"
+        );
+        assert!(generated.contains("const MAX_ERROR_BODY_LENGTH: usize = 1024 * 1024;"));
+        assert!(generated.contains("const MAX_ERROR_MESSAGE_BODY_LENGTH: usize = 4096;"));
+    }
+
+    #[test]
+    fn generated_client_redacts_error_and_parse_bodies_for_signed_requests() {
+        let generated = generate_minimal_client();
+        let compact: String = generated.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            compact.contains(
+                "fn error_body_text(body: &[u8], signed: bool) -> String { if signed { return String::new(); }"
+            ),
+            "expected signed-request redaction in error_body_text:\n{generated}"
+        );
+        assert!(
+            compact.contains(
+                "let body = if self.signer.is_some() { \"invalid response body\".to_string() } else { format!(\"invalid response body: {error}\") };"
+            ),
+            "expected signed-request redaction for serde_json parse errors:\n{generated}"
+        );
+        assert!(
+            compact.contains("error_body_text(&body, self.signer.is_some())"),
+            "expected error_body_text to pass signer presence:\n{generated}"
+        );
+    }
 }

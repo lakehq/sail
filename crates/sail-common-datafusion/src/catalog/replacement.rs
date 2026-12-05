@@ -152,6 +152,14 @@ impl PartialOrd for TableReplacement {
     }
 }
 
+/// Catalog-reported columns and partition columns of an existing table, used only as
+/// a fallback when no `_delta_log` snapshot exists at the table's storage location yet.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct ExistingCatalogSchema {
+    pub columns: Vec<(String, DataType, bool, BTreeMap<String, String>)>,
+    pub partition_by: Vec<String>,
+}
+
 /// Publication authority captured on the driver before any replacement data is written.
 /// REST metadata is format JSON only, never the load response's access configuration.
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -175,12 +183,27 @@ pub enum ReplacementAuthority {
         metadata_location: Option<String>,
         execution: LakehouseExecutionContext,
     },
+    /// An in-place Delta table replacement committed directly to the table's Delta log
+    /// (via the catalog's ratified commit API when catalog-managed, or to `_delta_log`
+    /// otherwise), keeping the existing catalog entry and location.
+    DeltaInPlaceReplace {
+        /// Whether the replacement overwrites the table's definition (schema, partitioning,
+        /// properties, comment, clustering) in addition to its data. `true` for `REPLACE TABLE`,
+        /// `CREATE OR REPLACE TABLE ... AS SELECT`, and DataFrameWriterV2 `replace` /
+        /// `createOrReplace`; `false` for V1 `saveAsTable(overwrite)`.
+        replace_metadata: bool,
+        execution: LakehouseExecutionContext,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        existing_catalog_schema: Option<ExistingCatalogSchema>,
+    },
 }
 
 impl ReplacementAuthority {
     pub fn rest_metadata(&self) -> Option<&str> {
         match self {
-            Self::Path { .. } | Self::IcebergMetadataLocationCas { .. } => None,
+            Self::Path { .. }
+            | Self::IcebergMetadataLocationCas { .. }
+            | Self::DeltaInPlaceReplace { .. } => None,
             Self::IcebergRestExisting { metadata_json, .. }
             | Self::IcebergRestStagedCreate { metadata_json, .. } => Some(metadata_json),
         }
@@ -192,7 +215,9 @@ impl ReplacementAuthority {
 
     pub fn metadata_location(&self) -> Option<&str> {
         match self {
-            Self::Path { .. } | Self::IcebergRestStagedCreate { .. } => None,
+            Self::Path { .. }
+            | Self::IcebergRestStagedCreate { .. }
+            | Self::DeltaInPlaceReplace { .. } => None,
             Self::IcebergRestExisting {
                 metadata_location, ..
             } => Some(metadata_location.as_str()),
@@ -207,7 +232,8 @@ impl ReplacementAuthority {
             Self::Path { .. } => None,
             Self::IcebergRestExisting { execution, .. }
             | Self::IcebergRestStagedCreate { execution, .. }
-            | Self::IcebergMetadataLocationCas { execution, .. } => Some(execution),
+            | Self::IcebergMetadataLocationCas { execution, .. }
+            | Self::DeltaInPlaceReplace { execution, .. } => Some(execution),
         }
     }
 
@@ -216,7 +242,8 @@ impl ReplacementAuthority {
             Self::Path { .. } => None,
             Self::IcebergRestExisting { execution, .. }
             | Self::IcebergRestStagedCreate { execution, .. }
-            | Self::IcebergMetadataLocationCas { execution, .. } => Some(execution),
+            | Self::IcebergMetadataLocationCas { execution, .. }
+            | Self::DeltaInPlaceReplace { execution, .. } => Some(execution),
         }
     }
 }

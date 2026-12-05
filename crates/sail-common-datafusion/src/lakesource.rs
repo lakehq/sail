@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -11,6 +12,7 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionConfig;
 use datafusion_common::{Result, not_impl_err};
 
+use crate::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
 use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
 use crate::datasource::{
     DataSource, DeleteInfo, MergeInfo, RowLevelTarget, SourceInfo, UpdateInfo,
@@ -49,7 +51,7 @@ pub struct LakeSourceClone {
 
 /// A column definition used when catalog DDL asks a lake source to create
 /// storage metadata before registering the catalog object.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
 pub struct LakeSourceCreateTableColumn {
     pub metadata: std::collections::BTreeMap<String, String>,
     pub name: String,
@@ -62,8 +64,8 @@ pub struct LakeSourceCreateTableColumn {
 }
 
 /// Information needed by a lake source to initialize storage metadata for a
-/// plain catalog `CREATE TABLE`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// plain catalog `CREATE TABLE` or staged table creation write.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
 pub struct LakeSourceCreateTableInfo {
     pub path: String,
     pub columns: Vec<LakeSourceCreateTableColumn>,
@@ -72,6 +74,14 @@ pub struct LakeSourceCreateTableInfo {
     pub properties: Vec<(String, String)>,
     pub replace: bool,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    /// The ID of the staging table allocated by the catalog, when creating a staged table.
+    pub staging_table_id: Option<String>,
+    /// The Delta table properties that the catalog requires for the storage metadata of a
+    /// table it staged.
+    pub required_properties: BTreeMap<String, String>,
+    /// The Delta protocol that the catalog requires for the storage metadata of a table
+    /// it staged.
+    pub required_protocol: Option<DeltaProtocolInfo>,
 }
 
 impl LakeSourceCreateTableInfo {
@@ -89,6 +99,8 @@ pub struct LakeSourceCreateTableResult {
     /// Authoritative schema and partitioning when registering an existing table.
     pub schema: Option<SchemaRef>,
     pub partition_by: Option<Vec<CatalogPartitionField>>,
+    /// The first version of the Delta log created for a table that the catalog staged.
+    pub created_metadata: Option<DeltaCreatedVersion>,
 }
 
 #[derive(Debug, Default)]

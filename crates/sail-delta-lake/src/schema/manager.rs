@@ -241,6 +241,16 @@ pub fn metadata_for_create_with_struct_type(
 
 /// Build Protocol for an existing metadata action by deriving required features from schema and configuration.
 pub fn protocol_for_metadata(metadata: &Metadata) -> DeltaResult<Protocol> {
+    protocol_for_metadata_with_base(metadata, None)
+}
+
+/// Build Protocol for a metadata action, validating and merging any explicit
+/// `delta.minReaderVersion` / `delta.minWriterVersion` properties against `existing_protocol`
+/// (or the derived protocol when creating a new table).
+pub fn protocol_for_metadata_with_base(
+    metadata: &Metadata,
+    existing_protocol: Option<&Protocol>,
+) -> DeltaResult<Protocol> {
     let configuration = metadata.configuration();
     let table_properties = TableProperties::from(configuration.iter());
     let schema = metadata.parse_schema()?;
@@ -248,7 +258,7 @@ pub fn protocol_for_metadata(metadata: &Metadata) -> DeltaResult<Protocol> {
         .column_mapping_mode
         .is_some_and(|mode| !matches!(mode, ColumnMappingMode::None));
 
-    protocol_for_create(
+    let derived = derive_protocol_for_features(
         enable_column_mapping,
         contains_timestampntz(schema.fields()),
         table_properties.enable_in_commit_timestamps(),
@@ -257,7 +267,8 @@ pub fn protocol_for_metadata(metadata: &Metadata) -> DeltaResult<Protocol> {
         schema_has_identity_columns(&schema),
         contains_variant(schema.fields()),
         configuration,
-    )
+    )?;
+    apply_protocol_version_properties(derived, existing_protocol, configuration)
 }
 
 fn enable_legacy_writer_features(writer_features: &mut IndexSet<TableFeature>) {
@@ -316,12 +327,22 @@ fn enable_variant_shredding_feature(
     writer_features.insert(feature);
 }
 
+const DELTA_FEATURE_PREFIX: &str = "delta.feature.";
+
+fn strip_delta_feature_prefix(key: &str) -> Option<&str> {
+    key.as_bytes()
+        .get(..DELTA_FEATURE_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(DELTA_FEATURE_PREFIX.as_bytes()))
+        .then(|| key.get(DELTA_FEATURE_PREFIX.len()..))
+        .flatten()
+}
+
 fn explicit_table_features(
     configuration: &HashMap<String, String>,
 ) -> DeltaResult<Vec<TableFeature>> {
     let mut features = Vec::new();
     for (key, value) in configuration {
-        if let Some(name) = key.strip_prefix("delta.feature.") {
+        if let Some(name) = strip_delta_feature_prefix(key) {
             let status = value.to_ascii_lowercase();
             if status != "supported" && status != "enabled" {
                 return Err(DeltaTableError::generic(format!(
@@ -341,12 +362,97 @@ fn explicit_table_features(
     Ok(features)
 }
 
+fn parse_protocol_version_property(
+    configuration: &HashMap<String, String>,
+    canonical_key: &str,
+    maximum: i32,
+) -> DeltaResult<Option<i32>> {
+    let value = configuration.get(canonical_key).or_else(|| {
+        configuration
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(canonical_key))
+            .map(|(_, value)| value)
+    });
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .parse::<i32>()
+        .ok()
+        .filter(|version| (1..=maximum).contains(version))
+        .map(Some)
+        .ok_or_else(|| {
+            DeltaTableError::generic(format!(
+                "invalid value for {canonical_key}: expected integer from 1 to {maximum}"
+            ))
+        })
+}
+
+fn apply_protocol_version_properties(
+    derived: Protocol,
+    existing_protocol: Option<&Protocol>,
+    configuration: &HashMap<String, String>,
+) -> DeltaResult<Protocol> {
+    let requested_reader =
+        parse_protocol_version_property(configuration, "delta.minReaderVersion", 3)?;
+    let requested_writer =
+        parse_protocol_version_property(configuration, "delta.minWriterVersion", 7)?;
+    if requested_reader.is_none() && requested_writer.is_none() {
+        return Ok(derived);
+    }
+    let base_reader = existing_protocol
+        .map(Protocol::min_reader_version)
+        .unwrap_or_else(|| derived.min_reader_version());
+    let base_writer = existing_protocol
+        .map(Protocol::min_writer_version)
+        .unwrap_or_else(|| derived.min_writer_version());
+    let reader_version = requested_reader.unwrap_or(base_reader);
+    let writer_version = requested_writer.unwrap_or(base_writer);
+    // Validate the requested pair before merging can hide an invalid reader/writer dependency.
+    if reader_version >= 3 && writer_version < 7 {
+        return Err(DeltaTableError::generic(
+            "minReaderVersion 3 requires minWriterVersion 7",
+        ));
+    }
+    let version_requirements = Protocol::new(
+        reader_version,
+        writer_version,
+        (reader_version >= 3).then(Vec::new),
+        (writer_version >= 7).then(Vec::new),
+    );
+    Ok(derived.merge_upgrade_requirements(&version_requirements))
+}
+
 /// Build Protocol for a create/write path based on required table features.
 ///
 /// In addition to the explicitly toggled features, this function scans the table
-/// `configuration` for `delta.feature.<name> = "supported"` entries and includes
-/// the corresponding [`TableFeature`] in the protocol.
+/// `configuration` for `delta.feature.<name> = "supported"` and
+/// `delta.minReaderVersion` / `delta.minWriterVersion` entries and includes
+/// the corresponding protocol requirements.
 pub fn protocol_for_create(
+    enable_column_mapping: bool,
+    enable_timestamp_ntz: bool,
+    enable_in_commit_timestamps: bool,
+    enable_generated_columns: bool,
+    enable_column_defaults: bool,
+    enable_identity_columns: bool,
+    enable_variant: bool,
+    configuration: &HashMap<String, String>,
+) -> DeltaResult<Protocol> {
+    let derived = derive_protocol_for_features(
+        enable_column_mapping,
+        enable_timestamp_ntz,
+        enable_in_commit_timestamps,
+        enable_generated_columns,
+        enable_column_defaults,
+        enable_identity_columns,
+        enable_variant,
+        configuration,
+    )?;
+    apply_protocol_version_properties(derived, None, configuration)
+}
+
+fn derive_protocol_for_features(
     enable_column_mapping: bool,
     enable_timestamp_ntz: bool,
     enable_in_commit_timestamps: bool,
