@@ -576,7 +576,7 @@ impl DeltaSnapshot {
         });
         let domain_metadata = crate::spec::checksum::format_checksum_domain_metadata(
             &self.protocol,
-            self.domain_metadata.values().cloned(),
+            self.domain_metadata.values(),
         );
 
         Ok(Some(VersionChecksum {
