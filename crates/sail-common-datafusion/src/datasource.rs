@@ -317,6 +317,10 @@ pub struct SinkInfo {
     pub identity_columns_to_track: Vec<String>,
     /// SQL INSERT has a format-selected result, unlike CTAS and internal writes.
     pub sql_insert: bool,
+    /// Whether the write replaces an existing table (`REPLACE TABLE ... AS SELECT`,
+    /// `CREATE OR REPLACE TABLE ... AS SELECT`, or DataFrameWriterV2 `replace` /
+    /// `createOrReplace`), as opposed to V1 `saveAsTable(overwrite)` or `INSERT OVERWRITE`.
+    pub replace_table: bool,
     pub mode: SinkMode,
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,

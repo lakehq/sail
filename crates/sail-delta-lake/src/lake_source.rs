@@ -155,6 +155,7 @@ impl DataSource for DeltaLakeSource {
             input,
             identity_columns_to_track,
             sql_insert,
+            replace_table,
             mode,
             partition_by,
             bucket_by,
@@ -195,6 +196,7 @@ impl DataSource for DeltaLakeSource {
                     },
                     path,
                     mode,
+                    replace_table,
                     partition_by,
                     bucket_by,
                     sort_order,
@@ -778,6 +780,7 @@ pub struct DeltaWriteNodeOptions {
     pub output: CommandOutput,
     pub path: String,
     pub mode: SinkMode,
+    pub replace_table: bool,
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
     pub sort_order: Vec<Sort>,
@@ -853,6 +856,7 @@ pub(crate) async fn plan_delta_write(
         output,
         path,
         mode,
+        replace_table,
         partition_by,
         bucket_by: _,
         sort_order,
@@ -895,7 +899,7 @@ pub(crate) async fn plan_delta_write(
         .as_str()
     {
         "static" => {}
-        "dynamic" if matches!(mode, PhysicalSinkMode::Overwrite) => {
+        "dynamic" if matches!(mode, PhysicalSinkMode::Overwrite) && !replace_table => {
             mode = PhysicalSinkMode::OverwritePartitions
         }
         "dynamic" => {}
@@ -1123,7 +1127,10 @@ pub(crate) async fn plan_delta_write(
     .with_identity_columns(extract_identity_columns(Some(logical_schema)))
     .with_identity_columns_to_track(identity_columns_to_track)
     .with_table_snapshot(table_snapshot)
-    .with_lakehouse_table(lakehouse_table);
+    .with_lakehouse_table(lakehouse_table)
+    .with_replace_table(
+        replace_table && table_exists && matches!(mode, PhysicalSinkMode::Overwrite),
+    );
     let planner_ctx = PlannerContext::new(ctx, table_config);
     let planner = DeltaPhysicalPlanner::new(planner_ctx);
     planner
@@ -2892,6 +2899,7 @@ mod tests {
                 output: CommandOutput::Empty,
                 path: table_url.to_string(),
                 mode: SinkMode::Append,
+                replace_table: false,
                 partition_by: vec![],
                 bucket_by: None,
                 sort_order: vec![],
@@ -3015,6 +3023,7 @@ mod tests {
                 output: CommandOutput::Empty,
                 path: table_url.to_string(),
                 mode: SinkMode::Append,
+                replace_table: false,
                 partition_by: vec![],
                 bucket_by: None,
                 sort_order: vec![],
@@ -3263,6 +3272,182 @@ mod tests {
                 ("delta.clustering", r#"{"clusteringColumns":[["c3"]]}"#),
                 ("delta.rowTracking", r#"{"rowIdHighWaterMark":11}"#),
             ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_unity_clustered_table_replace_resets_clustering_while_overwrite_preserves_it()
+    -> Result<()> {
+        use datafusion::arrow::array::{Int64Array, StringArray};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::common::ToDFSchema;
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::logical_expr::EmptyRelation;
+        use datafusion::physical_plan::collect;
+        use datafusion::physical_plan::repartition::RepartitionExec;
+        use datafusion::prelude::SessionContext;
+        use sail_physical_plan::repartition::ExplicitRepartitionExec;
+
+        use crate::spec::DomainMetadata;
+        use crate::transaction::clustering::{CLUSTERING_DOMAIN, parse_clustering_columns};
+
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let table_url = Url::parse("memory:///non_unity_clustered/")
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let log_store =
+            create_logstore_with_object_store(store.clone(), table_url.clone(), StorageConfig)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let schema = StructType::try_new(vec![
+            StructField::new("c1", DeltaDataType::LONG, true),
+            StructField::new("c2", DeltaDataType::STRING, true),
+        ])
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let metadata = metadata_for_create_with_struct_type(
+            schema,
+            vec![],
+            0,
+            HashMap::from([(
+                "delta.feature.clustering".to_string(),
+                "supported".to_string(),
+            )]),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let protocol =
+            protocol_for_metadata(&metadata).map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+                CommitAction::DomainMetadata(DomainMetadata {
+                    domain: CLUSTERING_DOMAIN.to_string(),
+                    configuration: r#"{"clusteringColumns":[["c1"]]}"#.to_string(),
+                    removed: false,
+                }),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: table_url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let arrow_schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("c1", ArrowDataType::Int64, true),
+            Field::new("c2", ArrowDataType::Utf8, true),
+        ]));
+        let run_overwrite = |replace_table: bool, val: i64| {
+            let store = store.clone();
+            let table_url = table_url.clone();
+            let arrow_schema = arrow_schema.clone();
+            async move {
+                let batch = RecordBatch::try_new(
+                    arrow_schema.clone(),
+                    vec![
+                        Arc::new(Int64Array::from(vec![val])),
+                        Arc::new(StringArray::from(vec!["v"])),
+                    ],
+                )?;
+                let ctx = SessionContext::new();
+                ctx.runtime_env()
+                    .register_object_store(&table_url, store.clone());
+                let logical_input = LogicalPlan::EmptyRelation(EmptyRelation {
+                    produce_one_row: false,
+                    schema: Arc::new(arrow_schema.clone().to_dfschema()?),
+                });
+                let physical_input: Arc<dyn ExecutionPlan> =
+                    MemorySourceConfig::try_new_exec(&[vec![batch]], arrow_schema, None)?;
+                let node = DeltaWriteNode::new(
+                    Arc::new(logical_input.clone()),
+                    DeltaWriteNodeOptions {
+                        identity_columns_to_track: vec![],
+                        output: CommandOutput::Empty,
+                        path: table_url.to_string(),
+                        mode: SinkMode::Overwrite,
+                        replace_table,
+                        partition_by: vec![],
+                        bucket_by: None,
+                        sort_order: vec![],
+                        options: vec![],
+                        lakehouse_table: None,
+                        snapshot_pins: None,
+                    },
+                );
+                let plan =
+                    plan_delta_write(&ctx.state(), &logical_input, physical_input, &node).await?;
+                let plan = plan
+                    .transform_up(|node| {
+                        if let Some(repartition) = node.downcast_ref::<ExplicitRepartitionExec>() {
+                            let partitioning =
+                                repartition.properties().output_partitioning().clone();
+                            let input = Arc::clone(repartition.input());
+                            return Ok(Transformed::yes(Arc::new(RepartitionExec::try_new(
+                                input,
+                                partitioning,
+                            )?)));
+                        }
+                        Ok(Transformed::no(node))
+                    })?
+                    .data;
+                collect(plan, ctx.task_ctx()).await?;
+                Ok::<(), DataFusionError>(())
+            }
+        };
+
+        // Plain overwrite (`INSERT OVERWRITE` / V1 `saveAsTable(overwrite)`) preserves clustering.
+        run_overwrite(false, 1).await?;
+        let table = open_table_with_object_store_and_table_config(
+            table_url.clone(),
+            store.clone(),
+            StorageConfig,
+            DeltaSnapshotConfig::default(),
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let snap1 = table
+            .snapshot()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let domain1 = snap1
+            .domain_metadata()
+            .get(CLUSTERING_DOMAIN)
+            .ok_or_else(|| DataFusionError::Internal("missing clustering domain".to_string()))?;
+        assert_eq!(
+            parse_clustering_columns(&domain1.configuration)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            vec![vec!["c1".to_string()]]
+        );
+
+        // Table replacement (`CREATE OR REPLACE` / `REPLACE TABLE` / V2 `replace` / `createOrReplace`)
+        // resets `clusteringColumns` to `[]`.
+        run_overwrite(true, 2).await?;
+        let table2 = open_table_with_object_store_and_table_config(
+            table_url.clone(),
+            store.clone(),
+            StorageConfig,
+            DeltaSnapshotConfig::default(),
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let snap2 = table2
+            .snapshot()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let domain2 = snap2
+            .domain_metadata()
+            .get(CLUSTERING_DOMAIN)
+            .ok_or_else(|| DataFusionError::Internal("missing clustering domain".to_string()))?;
+        assert_eq!(
+            parse_clustering_columns(&domain2.configuration)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            Vec::<Vec<String>>::new()
         );
         Ok(())
     }
