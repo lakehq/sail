@@ -22,14 +22,15 @@ use futures::TryStreamExt;
 use object_store::{ObjectMeta, ObjectStore};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::{
-    DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode, SourceInfo,
-    find_path_in_options, get_partition_columns_and_file_schema,
+    CatalogFileCommit, DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode,
+    SourceInfo, find_path_in_options, get_partition_columns_and_file_schema,
 };
 use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
 use url::Url;
 use uuid::Uuid;
 
+use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::partition::{
     boolean_option, read_option, resolve_base_path, schema_names_match, split_discovered_partitions,
 };
@@ -51,6 +52,14 @@ pub trait FormatFactory: Debug + Send + Sync + 'static {
 
     /// Creates the write format.
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write>;
+
+    /// Resolves table-level options used for catalog write compatibility validation.
+    fn catalog_table_options(
+        ctx: &dyn Session,
+        options: Vec<OptionLayer>,
+    ) -> Result<Vec<(String, String)>> {
+        Ok(Self::write(ctx, options)?.catalog_write_options())
+    }
 }
 
 /// A trait for format-specific logic for reading listing files.
@@ -152,9 +161,11 @@ pub struct ListingSinkInput {
     pub sort_order: Option<LexRequirement>,
     /// The identifier of the write, shared by all files that the write produces.
     pub write_id: Uuid,
-    /// Whether the write replaces the content of the table directory.
+    /// How the write replaces existing content in the table directory.
     /// This is for the formats that replace the content themselves.
-    pub overwrite: bool,
+    pub overwrite: FileWriteOverwriteMode,
+    /// External catalog table and partition commit configuration, if tracked.
+    pub catalog_commit: Option<CatalogFileCommit>,
 }
 
 /// A trait for format-specific logic for writing listing files.
@@ -173,6 +184,12 @@ pub trait WriteFormat: Debug + Send + Sync + 'static {
     /// values as strings beforehand and deletes existing files before the sink runs.
     fn writes_table_directory(&self) -> bool {
         false
+    }
+
+    /// Effective format write options used to check compatibility against existing
+    /// catalog partition storage descriptors before publishing files.
+    fn catalog_write_options(&self) -> Vec<(String, String)> {
+        vec![]
     }
 }
 
@@ -491,6 +508,8 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             sql_insert: _,
             identity_columns_to_track: _,
             snapshot_pins: _,
+            overwrite_static_partition,
+            catalog_commit,
         } = info;
         let catalog_managed = lakehouse_table.is_some();
         if bucket_by.is_some() {
@@ -507,19 +526,67 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 {
                     return plan_err!("listing table path already exists: {path}");
                 }
-                false
+                FileWriteOverwriteMode::None
             }
             SinkMode::IgnoreIfExists => {
                 if listing_target_exists(ctx, &url).await? {
                     return LogicalPlanBuilder::empty(false).build();
                 }
-                false
+                FileWriteOverwriteMode::None
             }
-            SinkMode::Append => false,
-            SinkMode::Overwrite => true,
+            SinkMode::Append => FileWriteOverwriteMode::None,
+            SinkMode::Overwrite => {
+                if overwrite_static_partition.is_empty() {
+                    FileWriteOverwriteMode::Full
+                } else {
+                    let prefix = overwrite_static_partition
+                        .into_iter()
+                        .fold(object_store::path::Path::default(), |acc, (col, val)| {
+                            acc.join(format!("{col}={val}"))
+                        });
+                    FileWriteOverwriteMode::Static { prefix }
+                }
+            }
+            SinkMode::OverwritePartitions => {
+                if partition_by.is_empty() {
+                    FileWriteOverwriteMode::Full
+                } else {
+                    FileWriteOverwriteMode::Dynamic
+                }
+            }
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         };
+        let table_only_options = catalog_commit
+            .as_ref()
+            .is_some_and(|commit| commit.is_existing_table)
+            .then(|| {
+                options
+                    .iter()
+                    .filter(|layer| matches!(layer, OptionLayer::TablePropertyList { .. }))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
         let write_format = T::write(ctx, options)?;
+        let mut catalog_commit = catalog_commit;
+        if let Some(commit) = catalog_commit.as_mut() {
+            let write_options = write_format.catalog_write_options();
+            if let Some(table_only_options) = table_only_options
+                && !write_options.is_empty()
+            {
+                let has_explicit_compression = table_only_options.iter().any(|layer| {
+                    matches!(layer, OptionLayer::TablePropertyList { items } if items.iter().any(|(k, _)| {
+                        k.eq_ignore_ascii_case("option.compression")
+                            || k.eq_ignore_ascii_case("option.codec")
+                    }))
+                });
+                let mut table_options = T::catalog_table_options(ctx, table_only_options)?;
+                if !has_explicit_compression {
+                    table_options.retain(|(k, _)| !k.eq_ignore_ascii_case("compression"));
+                }
+                commit.table_options = table_options;
+            }
+            commit.write_options = write_options;
+        }
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(FileWriteNode::new(
                 Arc::new(input),
@@ -527,6 +594,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     format: Arc::new(write_format),
                     url,
                     overwrite,
+                    catalog_commit,
                     partition_by,
                     sort_by: sort_order,
                 },

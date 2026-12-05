@@ -1472,7 +1472,7 @@ async fn test_partition_directory_names() -> Result<()> {
         Some("\u{0}\u{1}\t\n\u{1f}\u{7f}"),
         Some("a"),
     ]);
-    // The row without a value or with an empty string is in the default partition.
+    // A row without a value or with an empty string or binary value is in the default partition.
     let expected_strings = vec![
         "table/p=%00%01%09%0A%1F%7F",
         "table/p=%3Cy%3E%7C%60%7E%7D",
@@ -1491,19 +1491,12 @@ async fn test_partition_directory_names() -> Result<()> {
         DataType::LargeUtf8,
         DataType::Utf8View,
         DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
-    ] {
-        let directories = partition_directories(cast(&strings, &data_type)?).await?;
-        assert_eq!(directories, expected_strings, "{data_type}");
-    }
-    let mut expected_binary = vec!["table/p="];
-    expected_binary.extend(expected_strings);
-    for data_type in [
         DataType::Binary,
         DataType::LargeBinary,
         DataType::BinaryView,
     ] {
         let directories = partition_directories(cast(&strings, &data_type)?).await?;
-        assert_eq!(directories, expected_binary, "{data_type}");
+        assert_eq!(directories, expected_strings, "{data_type}");
     }
 
     let booleans = BooleanArray::from(vec![Some(true), None, Some(false)]);

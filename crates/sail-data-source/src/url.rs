@@ -970,6 +970,10 @@ fn fill_directory_root_path(mut path: String) -> Result<String> {
 }
 
 pub fn resolve_listing_writer_url(path: String) -> Result<Url> {
+    let path = match hadoop_local_uri_path(&path) {
+        Some(local) => format!("file://{local}"),
+        None => path,
+    };
     let path = fill_directory_root_path(path)?;
     let Ok(GlobUrl { mut base, glob }) = GlobUrl::parse(&path)?.one() else {
         return plan_err!("exactly one URL should be provided for writing: {path}");

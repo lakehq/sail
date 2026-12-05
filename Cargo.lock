@@ -7329,6 +7329,7 @@ dependencies = [
  "regex",
  "sail-build-scripts",
  "sail-cache",
+ "sail-catalog",
  "sail-common",
  "sail-common-datafusion",
  "sail-common-spark",

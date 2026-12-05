@@ -116,7 +116,7 @@ use sail_common_datafusion::catalog::{
     CatalogPartitionField, LakehouseExecutionContext, PartitionTransform,
 };
 use sail_common_datafusion::command::CommandOutput;
-use sail_common_datafusion::datasource::PhysicalSinkMode;
+use sail_common_datafusion::datasource::{CatalogFileCommit, PhysicalSinkMode};
 use sail_common_datafusion::input_file::{
     InputFileBlockLengthFunc, InputFileBlockStartFunc, InputFileMetadataSource,
 };
@@ -143,9 +143,10 @@ use sail_data_source::formats::rate::RateSourceExec;
 use sail_data_source::formats::socket::{SocketReadOptions, SocketSourceExec};
 use sail_data_source::formats::text::source::TextSource;
 use sail_data_source::formats::text::writer::{TextSink, TextWriterOptions};
-use sail_data_source::listing::commit::FileWriteCommitExec;
+use sail_data_source::listing::commit::{FileWriteCommitExec, FileWriteOverwriteMode};
 use sail_data_source::listing::delete::FileDeleteExec;
 use sail_data_source::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
+use sail_data_source::listing::staged_commit::{StagedFileWriteCommitExec, StagedFileWriteExec};
 use sail_data_source::options::r#gen::RateReadOptions;
 use sail_delta_lake::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
@@ -1715,6 +1716,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 write_id,
                 overwrite,
                 write_success_file,
+                overwrite_mode,
+                overwrite_static_prefix,
+                catalog_commit,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -1724,11 +1728,132 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .map_err(|e| plan_datafusion_err!("invalid file write commit path: {e}"))?;
                 let write_id = uuid::Uuid::try_parse(&write_id)
                     .map_err(|e| plan_datafusion_err!("invalid file write commit ID: {e}"))?;
+                let overwrite_mode = match r#gen::FileWriteOverwriteMode::try_from(overwrite_mode)
+                    .map_err(|_| {
+                    plan_datafusion_err!("invalid file write overwrite mode: {overwrite_mode}")
+                })? {
+                    r#gen::FileWriteOverwriteMode::None if overwrite => {
+                        FileWriteOverwriteMode::Full
+                    }
+                    r#gen::FileWriteOverwriteMode::None => FileWriteOverwriteMode::None,
+                    r#gen::FileWriteOverwriteMode::Full => FileWriteOverwriteMode::Full,
+                    r#gen::FileWriteOverwriteMode::Static => FileWriteOverwriteMode::Static {
+                        prefix: object_store::path::Path::parse(overwrite_static_prefix).map_err(
+                            |e| plan_datafusion_err!("invalid static overwrite prefix: {e}"),
+                        )?,
+                    },
+                    r#gen::FileWriteOverwriteMode::Dynamic => FileWriteOverwriteMode::Dynamic,
+                };
+                let catalog_commit = catalog_commit.map(|commit| CatalogFileCommit {
+                    catalog_table: commit.catalog_table,
+                    table_url: commit.table_url,
+                    write_format: commit.write_format,
+                    write_options: commit
+                        .write_options
+                        .into_iter()
+                        .map(|opt| (opt.key, opt.value))
+                        .collect(),
+                    table_options: commit
+                        .table_options
+                        .into_iter()
+                        .map(|opt| (opt.key, opt.value))
+                        .collect(),
+                    is_existing_table: commit.is_existing_table,
+                    partition_columns: commit.partition_columns,
+                    static_partition: commit
+                        .static_partition
+                        .into_iter()
+                        .map(|item| item.value)
+                        .collect(),
+                    replace_table_json: commit.replace_table_json,
+                });
                 Ok(Arc::new(
                     FileWriteCommitExec::new(input, object_store_url, table_path, write_id)
-                        .with_overwrite(overwrite)
-                        .with_success_file(write_success_file),
+                        .with_overwrite_mode(overwrite_mode)
+                        .with_success_file(write_success_file)
+                        .with_catalog_commit(catalog_commit),
                 ))
+            }
+            NodeKind::StagedFileWrite(r#gen::StagedFileWriteExecNode {
+                input,
+                object_store_url,
+                staging_path,
+            }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let object_store_url =
+                    datafusion::execution::object_store::ObjectStoreUrl::parse(object_store_url)?;
+                let staging_path = object_store::path::Path::parse(staging_path)
+                    .map_err(|e| plan_datafusion_err!("invalid staged file write path: {e}"))?;
+                Ok(Arc::new(StagedFileWriteExec::new(
+                    input,
+                    object_store_url,
+                    staging_path,
+                )))
+            }
+            NodeKind::StagedFileWriteCommit(r#gen::StagedFileWriteCommitExecNode {
+                input,
+                object_store_url,
+                table_path,
+                write_id,
+                overwrite_mode,
+                overwrite_static_prefix,
+                catalog_commit,
+            }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let object_store_url =
+                    datafusion::execution::object_store::ObjectStoreUrl::parse(object_store_url)?;
+                let table_path = object_store::path::Path::parse(table_path).map_err(|e| {
+                    plan_datafusion_err!("invalid staged file write commit path: {e}")
+                })?;
+                let write_id = uuid::Uuid::try_parse(&write_id).map_err(|e| {
+                    plan_datafusion_err!("invalid staged file write commit ID: {e}")
+                })?;
+                let overwrite_mode = match r#gen::FileWriteOverwriteMode::try_from(overwrite_mode)
+                    .map_err(|_| {
+                    plan_datafusion_err!("invalid file write overwrite mode: {overwrite_mode}")
+                })? {
+                    r#gen::FileWriteOverwriteMode::None => FileWriteOverwriteMode::None,
+                    r#gen::FileWriteOverwriteMode::Full => FileWriteOverwriteMode::Full,
+                    r#gen::FileWriteOverwriteMode::Static => FileWriteOverwriteMode::Static {
+                        prefix: object_store::path::Path::parse(overwrite_static_prefix).map_err(
+                            |e| plan_datafusion_err!("invalid static overwrite prefix: {e}"),
+                        )?,
+                    },
+                    r#gen::FileWriteOverwriteMode::Dynamic => FileWriteOverwriteMode::Dynamic,
+                };
+                let catalog_commit = catalog_commit.map(|commit| CatalogFileCommit {
+                    catalog_table: commit.catalog_table,
+                    table_url: commit.table_url,
+                    write_format: commit.write_format,
+                    write_options: commit
+                        .write_options
+                        .into_iter()
+                        .map(|opt| (opt.key, opt.value))
+                        .collect(),
+                    table_options: commit
+                        .table_options
+                        .into_iter()
+                        .map(|opt| (opt.key, opt.value))
+                        .collect(),
+                    is_existing_table: commit.is_existing_table,
+                    partition_columns: commit.partition_columns,
+                    static_partition: commit
+                        .static_partition
+                        .into_iter()
+                        .map(|item| item.value)
+                        .collect(),
+                    replace_table_json: commit.replace_table_json,
+                });
+                Ok(Arc::new(StagedFileWriteCommitExec::new(
+                    input,
+                    object_store_url,
+                    table_path,
+                    write_id,
+                    overwrite_mode,
+                    catalog_commit,
+                )))
             }
             NodeKind::HivePartitionWrite(r#gen::HivePartitionWriteExecNode { input }) => {
                 let input =
@@ -4213,6 +4338,52 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 max_records_per_file: write.max_records_per_file(),
             })
         } else if let Some(commit) = node.downcast_ref::<FileWriteCommitExec>() {
+            let (overwrite_mode, overwrite_static_prefix) = match commit.overwrite_mode() {
+                FileWriteOverwriteMode::None => {
+                    (r#gen::FileWriteOverwriteMode::None as i32, String::new())
+                }
+                FileWriteOverwriteMode::Full => {
+                    (r#gen::FileWriteOverwriteMode::Full as i32, String::new())
+                }
+                FileWriteOverwriteMode::Static { prefix } => (
+                    r#gen::FileWriteOverwriteMode::Static as i32,
+                    prefix.to_string(),
+                ),
+                FileWriteOverwriteMode::Dynamic => {
+                    (r#gen::FileWriteOverwriteMode::Dynamic as i32, String::new())
+                }
+            };
+            let catalog_commit = commit.catalog_commit().map(|c| r#gen::CatalogFileCommit {
+                catalog_table: c.catalog_table.clone(),
+                table_url: c.table_url.clone(),
+                write_format: c.write_format.clone(),
+                write_options: c
+                    .write_options
+                    .iter()
+                    .map(|(key, value)| r#gen::CatalogWriteOption {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+                table_options: c
+                    .table_options
+                    .iter()
+                    .map(|(key, value)| r#gen::CatalogWriteOption {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+                is_existing_table: c.is_existing_table,
+                partition_columns: c.partition_columns.clone(),
+                static_partition: c
+                    .static_partition
+                    .iter()
+                    .map(|value| r#gen::OptionalPartitionValue {
+                        value: value.clone(),
+                    })
+                    .collect(),
+                replace_table_json: c.replace_table_json.clone(),
+            });
             NodeKind::FileWriteCommit(r#gen::FileWriteCommitExecNode {
                 input: try_encode_physical_plan_with_converter(
                     self,
@@ -4224,6 +4395,79 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 write_id: commit.write_id().as_hyphenated().to_string(),
                 overwrite: commit.overwrite(),
                 write_success_file: commit.write_success_file(),
+                overwrite_mode,
+                overwrite_static_prefix,
+                catalog_commit,
+            })
+        } else if let Some(writer) = node.downcast_ref::<StagedFileWriteExec>() {
+            NodeKind::StagedFileWrite(r#gen::StagedFileWriteExecNode {
+                input: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    writer.input().clone(),
+                )?,
+                object_store_url: writer.object_store_url().as_str().to_string(),
+                staging_path: writer.staging_path().to_string(),
+            })
+        } else if let Some(commit) = node.downcast_ref::<StagedFileWriteCommitExec>() {
+            let (overwrite_mode, overwrite_static_prefix) = match commit.overwrite_mode() {
+                FileWriteOverwriteMode::None => {
+                    (r#gen::FileWriteOverwriteMode::None as i32, String::new())
+                }
+                FileWriteOverwriteMode::Full => {
+                    (r#gen::FileWriteOverwriteMode::Full as i32, String::new())
+                }
+                FileWriteOverwriteMode::Static { prefix } => (
+                    r#gen::FileWriteOverwriteMode::Static as i32,
+                    prefix.to_string(),
+                ),
+                FileWriteOverwriteMode::Dynamic => {
+                    (r#gen::FileWriteOverwriteMode::Dynamic as i32, String::new())
+                }
+            };
+            let catalog_commit = commit.catalog_commit().map(|c| r#gen::CatalogFileCommit {
+                catalog_table: c.catalog_table.clone(),
+                table_url: c.table_url.clone(),
+                write_format: c.write_format.clone(),
+                write_options: c
+                    .write_options
+                    .iter()
+                    .map(|(key, value)| r#gen::CatalogWriteOption {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+                table_options: c
+                    .table_options
+                    .iter()
+                    .map(|(key, value)| r#gen::CatalogWriteOption {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+                is_existing_table: c.is_existing_table,
+                partition_columns: c.partition_columns.clone(),
+                static_partition: c
+                    .static_partition
+                    .iter()
+                    .map(|value| r#gen::OptionalPartitionValue {
+                        value: value.clone(),
+                    })
+                    .collect(),
+                replace_table_json: c.replace_table_json.clone(),
+            });
+            NodeKind::StagedFileWriteCommit(r#gen::StagedFileWriteCommitExecNode {
+                input: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    commit.input().clone(),
+                )?,
+                object_store_url: commit.object_store_url().as_str().to_string(),
+                table_path: commit.table_path().to_string(),
+                write_id: commit.write_id().as_hyphenated().to_string(),
+                overwrite_mode,
+                overwrite_static_prefix,
+                catalog_commit,
             })
         } else if let Some(barrier_exec) = node.downcast_ref::<BarrierExec>() {
             let preconditions = barrier_exec
@@ -10735,6 +10979,86 @@ mod tests {
             assert_eq!(
                 decoded.properties().output_partitioning().partition_count(),
                 3
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_partition_commit_nodes() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let codec = RemoteExecutionCodec;
+        let ctx = TaskContext::default();
+        let write_id = uuid::Uuid::from_u128(99);
+        let store_url = datafusion::execution::object_store::ObjectStoreUrl::parse("s3://bucket")?;
+        let table_path = object_store::path::Path::from("warehouse/t");
+        let empty = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+
+        let catalog_config = CatalogFileCommit {
+            catalog_table: vec!["glue".into(), "db".into(), "t".into()],
+            table_url: "s3://bucket/warehouse/t/".into(),
+            write_format: "parquet".into(),
+            write_options: vec![("delimiter".into(), "|".into())],
+            table_options: vec![("delimiter".into(), ",".into())],
+            is_existing_table: true,
+            partition_columns: vec!["p1".into(), "p2".into()],
+            static_partition: vec![Some("1".into()), None],
+            replace_table_json: Some("{\"mode\":\"CreateOrReplace\"}".into()),
+        };
+
+        for mode in [
+            FileWriteOverwriteMode::None,
+            FileWriteOverwriteMode::Full,
+            FileWriteOverwriteMode::Static {
+                prefix: object_store::path::Path::from("p1=1/p2=a%2Fb"),
+            },
+            FileWriteOverwriteMode::Dynamic,
+        ] {
+            let file_commit = FileWriteCommitExec::new(
+                Arc::clone(&empty) as Arc<dyn ExecutionPlan>,
+                store_url.clone(),
+                table_path.clone(),
+                write_id,
+            )
+            .with_overwrite_mode(mode.clone())
+            .with_catalog_commit(Some(catalog_config.clone()));
+            let bytes = try_encode_physical_plan(&codec, Arc::new(file_commit))?;
+            let decoded = try_decode_physical_plan(&ctx, &codec, &bytes)?;
+            let decoded = decoded
+                .downcast_ref::<FileWriteCommitExec>()
+                .ok_or_else(|| plan_datafusion_err!("expected FileWriteCommitExec"))?;
+            assert_eq!(decoded.overwrite_mode(), &mode);
+            assert_eq!(decoded.catalog_commit(), Some(&catalog_config));
+
+            let staged_writer = Arc::new(StagedFileWriteExec::new(
+                Arc::clone(&empty) as Arc<dyn ExecutionPlan>,
+                store_url.clone(),
+                object_store::path::Path::from("warehouse/t/._sail_staging_test"),
+            ));
+            let staged_commit = StagedFileWriteCommitExec::new(
+                staged_writer,
+                store_url.clone(),
+                table_path.clone(),
+                write_id,
+                mode.clone(),
+                Some(catalog_config.clone()),
+            );
+            let bytes = try_encode_physical_plan(&codec, Arc::new(staged_commit))?;
+            let decoded = try_decode_physical_plan(&ctx, &codec, &bytes)?;
+            let decoded = decoded
+                .downcast_ref::<StagedFileWriteCommitExec>()
+                .ok_or_else(|| plan_datafusion_err!("expected StagedFileWriteCommitExec"))?;
+            assert_eq!(decoded.overwrite_mode(), &mode);
+            assert_eq!(decoded.catalog_commit(), Some(&catalog_config));
+            assert_eq!(decoded.table_path(), &table_path);
+            let decoded_writer = decoded
+                .input()
+                .downcast_ref::<StagedFileWriteExec>()
+                .ok_or_else(|| plan_datafusion_err!("expected StagedFileWriteExec"))?;
+            assert_eq!(
+                decoded_writer.staging_path(),
+                &object_store::path::Path::from("warehouse/t/._sail_staging_test")
             );
         }
         Ok(())

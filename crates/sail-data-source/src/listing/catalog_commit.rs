@@ -1,0 +1,1863 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::execution::TaskContext;
+use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion_common::parsers::CompressionTypeVariant;
+use datafusion_common::{
+    DataFusionError, GetExt, Result, exec_datafusion_err, exec_err, internal_err,
+};
+use futures::{StreamExt, TryStreamExt, stream};
+use object_store::buffered::BufWriter;
+use object_store::path::{Path, PathPart};
+use object_store::{ObjectStore, ObjectStoreExt};
+use percent_encoding::percent_decode_str;
+use sail_catalog::error::CatalogError;
+use sail_catalog::manager::CatalogManager;
+use sail_catalog::provider::{
+    CatalogFilePartition, CreateFilePartitionOptions, CreateTableOptions,
+};
+use sail_common_datafusion::datasource::CatalogFileCommit;
+use sail_common_datafusion::error::CommitStateUnknownError;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
+use tokio::io::AsyncWriteExt;
+use url::{Position, Url};
+use uuid::Uuid;
+
+use crate::listing::commit::FileWriteOverwriteMode;
+use crate::listing::staging::{is_staged_name, staged_file_path};
+
+/// Chunk size used when streaming an object between two different object stores.
+const CROSS_STORE_COPY_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum concurrent multipart uploads for a single cross-store object transfer.
+const CROSS_STORE_COPY_CONCURRENCY: usize = 2;
+
+/// Outcome of publishing a staged object to its destination location.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum PublishMoveOutcome {
+    /// The object was atomically renamed on the same store (source no longer exists).
+    Renamed,
+    /// The object was copied or streamed to the destination (source still exists).
+    Copied,
+}
+
+/// The resolved file destinations, pre-resolved object stores, cleanup targets,
+/// and catalog metadata mutations computed before publishing or deleting any objects.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedCatalogCommit {
+    /// Final `(store_url, object_path)` for each staged file, aligned 1-to-1 with input `rel_files`.
+    pub destinations: Vec<(ObjectStoreUrl, Path)>,
+    /// Pre-resolved object stores for every destination and cleanup target.
+    pub stores: BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+    /// Existing objects to delete after all new files are published and catalog updates succeed.
+    pub old_files: BTreeMap<ObjectStoreUrl, Vec<Path>>,
+    /// Whether `table_path/_SUCCESS` existed prior to a full overwrite.
+    pub has_success_file: bool,
+    /// Deferred Hive-style table replacement to run after publishing and before deleting old files.
+    pub replace_table: Option<(Vec<String>, CreateTableOptions)>,
+    /// New partitions to register in the catalog.
+    pub to_create: Vec<CreateFilePartitionOptions>,
+    /// Existing partitions to drop from the catalog.
+    pub to_drop: Vec<Vec<String>>,
+    pub catalog_table: Vec<String>,
+}
+
+pub(crate) fn canonical_compression_name(compression: CompressionTypeVariant) -> String {
+    match compression {
+        CompressionTypeVariant::UNCOMPRESSED => "UNCOMPRESSED".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub(crate) fn normalize_compression_option(value: &str) -> String {
+    let trimmed = value.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "none" | "uncompressed" => "UNCOMPRESSED".to_string(),
+        "gz" | "gzip" => "GZIP".to_string(),
+        "bz2" | "bzip2" => "BZIP2".to_string(),
+        "zst" | "zstd" => "ZSTD".to_string(),
+        "xz" => "XZ".to_string(),
+        _ => trimmed.to_ascii_uppercase(),
+    }
+}
+
+pub(crate) fn resolve_write_compression<E>(
+    parsed: std::result::Result<CompressionTypeVariant, E>,
+    raw: &str,
+) -> String {
+    parsed
+        .map(canonical_compression_name)
+        .unwrap_or_else(|_| normalize_compression_option(raw))
+}
+
+pub(crate) fn is_staged_object(location: &Path) -> bool {
+    location.filename().is_some_and(is_staged_name)
+        || location
+            .parts()
+            .any(|part| part.as_ref().starts_with("._sail_staging_"))
+}
+
+pub(crate) fn is_commit_state_unknown(error: &DataFusionError) -> bool {
+    match error {
+        DataFusionError::External(e) => e.is::<CommitStateUnknownError>(),
+        DataFusionError::Context(_, inner) => is_commit_state_unknown(inner),
+        DataFusionError::Shared(inner) => is_commit_state_unknown(inner),
+        _ => false,
+    }
+}
+
+fn ensure_store(
+    context: &TaskContext,
+    stores: &mut BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+    store_url: &ObjectStoreUrl,
+) -> Result<Arc<dyn ObjectStore>> {
+    if let Some(store) = stores.get(store_url) {
+        return Ok(Arc::clone(store));
+    }
+    let store = context.runtime_env().object_store(store_url)?;
+    stores.insert(store_url.clone(), Arc::clone(&store));
+    Ok(store)
+}
+
+/// Canonical `(scheme, authority)` identity for comparing whether two object store URLs
+/// target the same physical bucket/container (for example `s3://bucket` and `s3a://bucket`).
+pub(crate) fn canonical_store_identity(url: &ObjectStoreUrl) -> (String, String) {
+    let parsed: &Url = url.as_ref();
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let canonical_scheme = match scheme.as_str() {
+        "s3" | "s3a" | "s3n" => "s3".to_string(),
+        "gs" | "gcs" => "gs".to_string(),
+        "abfs" | "abfss" => "abfss".to_string(),
+        _ => scheme,
+    };
+    let authority = parsed.authority().to_ascii_lowercase();
+    (canonical_scheme, authority)
+}
+
+/// Returns whether two object store URLs refer to the same physical store/bucket.
+pub(crate) fn same_physical_store(a: &ObjectStoreUrl, b: &ObjectStoreUrl) -> bool {
+    a == b || canonical_store_identity(a) == canonical_store_identity(b)
+}
+
+/// Returns the effective `(store, store_url)` to use when publishing/probing `dest_store_url`,
+/// normalizing alias URLs (such as `s3a://` vs `s3://`) onto `table_store` when they target
+/// the same physical store.
+pub(crate) fn resolve_effective_store(
+    table_store: &Arc<dyn ObjectStore>,
+    table_store_url: &ObjectStoreUrl,
+    stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+    context: &TaskContext,
+    dest_store_url: ObjectStoreUrl,
+) -> Result<(Arc<dyn ObjectStore>, ObjectStoreUrl)> {
+    if same_physical_store(table_store_url, &dest_store_url) {
+        return Ok((Arc::clone(table_store), table_store_url.clone()));
+    }
+    let store = match stores.get(&dest_store_url) {
+        Some(store) => Arc::clone(store),
+        None => context.runtime_env().object_store(&dest_store_url)?,
+    };
+    Ok((store, dest_store_url))
+}
+
+/// Probes every destination whose publish outcome is uncertain, adding confirmed objects
+/// to `published` (skipping any already recorded) and returning the first probe error.
+pub(crate) async fn probe_uncertain_destinations(
+    uncertain_dests: Vec<(Arc<dyn ObjectStore>, ObjectStoreUrl, Path)>,
+    published: &mut BTreeMap<ObjectStoreUrl, Vec<Path>>,
+) -> Option<DataFusionError> {
+    let mut probe_error: Option<DataFusionError> = None;
+    for (dest_store, dest_store_url, dest_path) in uncertain_dests {
+        if published
+            .get(&dest_store_url)
+            .is_some_and(|paths| paths.contains(&dest_path))
+        {
+            continue;
+        }
+        match probe_destination_exists(&dest_store, &dest_path).await {
+            Ok(true) => {
+                published.entry(dest_store_url).or_default().push(dest_path);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if probe_error.is_none() {
+                    probe_error = Some(err);
+                }
+            }
+        }
+    }
+    probe_error
+}
+
+async fn list_table_root_old_files(
+    table_store: &Arc<dyn ObjectStore>,
+    table_store_url: &ObjectStoreUrl,
+    table_path: &Path,
+    overwrite: &FileWriteOverwriteMode,
+    own_paths: &HashSet<Path>,
+    success_file: Option<&Path>,
+) -> Result<(BTreeMap<ObjectStoreUrl, Vec<Path>>, bool)> {
+    let mut old_files = BTreeMap::new();
+    let mut has_success_file = false;
+    if overwrite.is_overwrite() {
+        let mut objects = table_store.list(Some(table_path));
+        let mut table_old = Vec::new();
+        while let Some(object) = objects.try_next().await? {
+            if success_file == Some(&object.location) {
+                has_success_file = true;
+            } else if !is_staged_object(&object.location) && !own_paths.contains(&object.location) {
+                table_old.push(object.location);
+            }
+        }
+        if !table_old.is_empty() {
+            old_files.insert(table_store_url.clone(), table_old);
+        }
+    }
+    Ok((old_files, has_success_file))
+}
+
+/// Resolves registered partition destinations, validates existing partition formats,
+/// options, locations, and ownership, resolves all target object stores, and computes
+/// overwrite cleanup targets before any files are published or deleted.
+pub(crate) async fn prepare_catalog_commit(
+    context: &TaskContext,
+    config: &CatalogFileCommit,
+    table_store_url: &ObjectStoreUrl,
+    table_path: &Path,
+    overwrite: &FileWriteOverwriteMode,
+    rel_files: &[String],
+    success_file_name: Option<&str>,
+    is_multipart_publisher: bool,
+) -> Result<PreparedCatalogCommit> {
+    let parsed_table_url = Url::parse(&config.table_url)
+        .map_err(|e| exec_datafusion_err!("invalid table URL {}: {e}", config.table_url))?;
+    let table_origin = &parsed_table_url[..Position::BeforePath];
+    let table_store_id = canonical_store_identity(table_store_url);
+    let success_file = success_file_name.map(|name| table_path.clone().join(name));
+    let mut stores: BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>> = BTreeMap::new();
+    let table_store = ensure_store(context, &mut stores, table_store_url)?;
+    let expected_partition_options = if config.write_format.eq_ignore_ascii_case("csv") {
+        config.write_options.clone()
+    } else {
+        vec![]
+    };
+
+    if let Some(replace_json) = &config.replace_table_json {
+        let create_options: CreateTableOptions = serde_json::from_str(replace_json)
+            .map_err(|e| exec_datafusion_err!("invalid table replacement options: {e}"))?;
+        let mut destinations = Vec::with_capacity(rel_files.len());
+        let mut own_paths: HashSet<Path> = HashSet::with_capacity(rel_files.len());
+        let mut written_partitions: BTreeMap<Vec<String>, String> = BTreeMap::new();
+        for rel_file in rel_files {
+            let dst = join_raw_path(table_path, rel_file)?;
+            own_paths.insert(dst.clone());
+            destinations.push((table_store_url.clone(), dst));
+            if !config.partition_columns.is_empty() {
+                let partition_path = rel_file.rsplit_once('/').map_or("", |(dir, _)| dir);
+                let values = parse_partition_values(partition_path, &config.partition_columns)?;
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    written_partitions.entry(values)
+                {
+                    let dir_path = join_raw_path(table_path, partition_path)?;
+                    entry.insert(format_hadoop_location(table_origin, &dir_path));
+                }
+            }
+        }
+        let (old_files, has_success_file) = list_table_root_old_files(
+            &table_store,
+            table_store_url,
+            table_path,
+            overwrite,
+            &own_paths,
+            success_file.as_ref(),
+        )
+        .await?;
+        let to_create = written_partitions
+            .into_iter()
+            .map(|(values, location)| CreateFilePartitionOptions {
+                values,
+                location: Some(location),
+                expected_options: expected_partition_options.clone(),
+            })
+            .collect();
+        return Ok(PreparedCatalogCommit {
+            destinations,
+            stores,
+            old_files,
+            has_success_file,
+            replace_table: Some((config.catalog_table.clone(), create_options)),
+            to_create,
+            to_drop: vec![],
+            catalog_table: config.catalog_table.clone(),
+        });
+    }
+
+    if config.partition_columns.is_empty() {
+        if !config.table_options.is_empty() {
+            validate_format_partition_options(
+                &config.write_format,
+                &[],
+                &config.table_options,
+                &config.write_options,
+            )?;
+        }
+        if !rel_files.is_empty()
+            && matches!(overwrite, FileWriteOverwriteMode::None)
+            && !pins_read_compression(&config.write_format, &config.table_options)
+            && let Some(writer_compression) =
+                find_compression_option(&config.write_format, &config.write_options)
+            && let Some(existing_compression) =
+                infer_partition_compression(&table_store, table_path, &config.write_format, &[])
+                    .await?
+        {
+            let expected = canonical_compression_name(existing_compression);
+            let actual = normalize_compression_option(writer_compression);
+            if expected != actual {
+                return exec_err!(
+                    "cannot write {} data into table with incompatible option 'compression' \
+                    (table expects '{expected}', writer uses '{actual}')",
+                    config.write_format
+                );
+            }
+        }
+        let mut destinations = Vec::with_capacity(rel_files.len());
+        let mut own_paths: HashSet<Path> = HashSet::with_capacity(rel_files.len());
+        for rel in rel_files {
+            let dst = join_raw_path(table_path, rel)?;
+            own_paths.insert(dst.clone());
+            destinations.push((table_store_url.clone(), dst));
+        }
+        let (old_files, has_success_file) = list_table_root_old_files(
+            &table_store,
+            table_store_url,
+            table_path,
+            overwrite,
+            &own_paths,
+            success_file.as_ref(),
+        )
+        .await?;
+        return Ok(PreparedCatalogCommit {
+            destinations,
+            stores,
+            old_files,
+            has_success_file,
+            replace_table: None,
+            to_create: vec![],
+            to_drop: vec![],
+            catalog_table: config.catalog_table.clone(),
+        });
+    }
+
+    let mut file_partition_values: Vec<(Vec<String>, &str)> = Vec::with_capacity(rel_files.len());
+    let mut written_partitions: BTreeMap<Vec<String>, (Path, String)> = BTreeMap::new();
+    for rel_file in rel_files {
+        let (partition_path, filename) = match rel_file.rsplit_once('/') {
+            Some((dir, file)) => (dir, file),
+            None => ("", rel_file.as_str()),
+        };
+        let values = parse_partition_values(partition_path, &config.partition_columns)?;
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            written_partitions.entry(values.clone())
+        {
+            let dir_path = join_raw_path(table_path, partition_path)?;
+            let hadoop_location = format_hadoop_location(table_origin, &dir_path);
+            entry.insert((dir_path, hadoop_location));
+        }
+        file_partition_values.push((values, filename));
+    }
+
+    // Preserve empty full-static writes (both Append and Overwrite) in catalog metadata,
+    // matching Spark InsertIntoHadoopFsRelationCommand behavior.
+    let is_full_static = config.static_partition.len() == config.partition_columns.len()
+        && config.static_partition.iter().all(Option::is_some);
+    if written_partitions.is_empty()
+        && is_full_static
+        && !matches!(overwrite, FileWriteOverwriteMode::Dynamic)
+    {
+        let values: Vec<String> = config
+            .static_partition
+            .iter()
+            .filter_map(|value| value.clone())
+            .collect();
+        let dir_path = config
+            .partition_columns
+            .iter()
+            .zip(&values)
+            .fold(table_path.clone(), |acc, (col, val)| {
+                acc.join(format!("{col}={val}"))
+            });
+        let hadoop_location = format_hadoop_location(table_origin, &dir_path);
+        written_partitions.insert(values, (dir_path, hadoop_location));
+    }
+
+    if written_partitions.is_empty()
+        && !matches!(
+            overwrite,
+            FileWriteOverwriteMode::Full | FileWriteOverwriteMode::Static { .. }
+        )
+    {
+        return Ok(PreparedCatalogCommit {
+            destinations: vec![],
+            stores,
+            old_files: BTreeMap::new(),
+            has_success_file: false,
+            replace_table: None,
+            to_create: vec![],
+            to_drop: vec![],
+            catalog_table: config.catalog_table.clone(),
+        });
+    }
+
+    let manager = context.extension::<CatalogManager>()?;
+    let all_filter = vec![None; config.partition_columns.len()];
+    let existing = manager
+        .list_file_partitions(&config.catalog_table, &all_filter)
+        .await
+        .map_err(|e| exec_datafusion_err!("{e}"))?
+        .unwrap_or_default();
+    let existing_by_values: HashMap<Vec<String>, CatalogFilePartition> = existing
+        .into_iter()
+        .map(|partition| (partition.values.clone(), partition))
+        .collect();
+
+    // Validate format, options, and locations before resolving stores or mutating storage.
+    let mut resolved_written_dirs: BTreeMap<Vec<String>, (ObjectStoreUrl, Path)> = BTreeMap::new();
+    let mut to_create = Vec::new();
+    for (values, (default_dir, default_hadoop_location)) in &written_partitions {
+        match existing_by_values.get(values) {
+            None => {
+                if !config.table_options.is_empty() {
+                    validate_format_partition_options(
+                        &config.write_format,
+                        values,
+                        &config.table_options,
+                        &config.write_options,
+                    )?;
+                }
+                resolved_written_dirs.insert(
+                    values.clone(),
+                    (table_store_url.clone(), default_dir.clone()),
+                );
+                to_create.push(CreateFilePartitionOptions {
+                    values: values.clone(),
+                    location: Some(default_hadoop_location.clone()),
+                    expected_options: expected_partition_options.clone(),
+                });
+            }
+            Some(existing_partition) => {
+                let existing_format = existing_partition.format.resolve(&config.write_format);
+                if !existing_format.eq_ignore_ascii_case(&config.write_format) {
+                    return exec_err!(
+                        "cannot write {} data into existing partition {:?} with incompatible format '{}'",
+                        config.write_format,
+                        values,
+                        existing_format
+                    );
+                }
+                let effective_options = if existing_format.eq_ignore_ascii_case("csv") {
+                    let opts = effective_csv_partition_options(
+                        &config.table_options,
+                        &existing_partition.read_options,
+                    );
+                    validate_format_partition_options(
+                        &config.write_format,
+                        values,
+                        &opts,
+                        &config.write_options,
+                    )?;
+                    opts
+                } else {
+                    if !config.table_options.is_empty() {
+                        validate_format_partition_options(
+                            &config.write_format,
+                            values,
+                            &config.table_options,
+                            &config.write_options,
+                        )?;
+                    }
+                    config.table_options.clone()
+                };
+                let Some(location) = &existing_partition.location else {
+                    return exec_err!(
+                        "cannot write into existing partition {:?} because its catalog storage location is missing",
+                        values
+                    );
+                };
+                let resolved_dir = parse_store_and_path(location)?;
+                let dest_store = ensure_store(context, &mut stores, &resolved_dir.0)?;
+                // On append, when table/partition metadata does not explicitly pin compression,
+                // validate against the compression of existing files in the partition directory
+                // so mixed compression types are never written into the same partition.
+                if !rel_files.is_empty()
+                    && matches!(overwrite, FileWriteOverwriteMode::None)
+                    && !pins_read_compression(&config.write_format, &effective_options)
+                    && let Some(writer_compression) =
+                        find_compression_option(&config.write_format, &config.write_options)
+                    && let Some(existing_compression) = infer_partition_compression(
+                        &dest_store,
+                        &resolved_dir.1,
+                        &config.write_format,
+                        values,
+                    )
+                    .await?
+                {
+                    let expected = canonical_compression_name(existing_compression);
+                    let actual = normalize_compression_option(writer_compression);
+                    if expected != actual {
+                        return exec_err!(
+                            "cannot write {} data into partition {:?} with incompatible option 'compression' \
+                            (partition expects '{}', writer uses '{}')",
+                            config.write_format,
+                            values,
+                            expected,
+                            actual
+                        );
+                    }
+                }
+                resolved_written_dirs.insert(values.clone(), resolved_dir);
+            }
+        }
+    }
+
+    let mut to_drop = Vec::new();
+    let mut to_drop_set: HashSet<Vec<String>> = HashSet::new();
+    if matches!(
+        overwrite,
+        FileWriteOverwriteMode::Full | FileWriteOverwriteMode::Static { .. }
+    ) {
+        for values in existing_by_values.keys() {
+            if written_partitions.contains_key(values) {
+                continue;
+            }
+            if matches_static_filter(values, &config.static_partition) {
+                to_drop.push(values.clone());
+                to_drop_set.insert(values.clone());
+            }
+        }
+    }
+
+    // When table metadata does not pin a compression codec, ensure writing files
+    // with `writer_compression` will not leave untouched partitions in the same
+    // scan group with a different codec, which would fail read-time compression
+    // inference with mixed compression types.
+    //
+    // NOTE (out of scope): Persisting per-partition compression codecs in catalog
+    // descriptors and grouping readers by per-partition codec (or supporting per-file
+    // compression in listing scans) requires substantial reader and catalog changes.
+    // Incompatible codec changes across shared scan groups are rejected here instead.
+    let is_csv = config.write_format.eq_ignore_ascii_case("csv");
+    let table_pins_compression = pins_read_compression(&config.write_format, &config.table_options);
+    if !rel_files.is_empty()
+        && (is_csv || !table_pins_compression)
+        && let Some(writer_compression) =
+            find_compression_option(&config.write_format, &config.write_options)
+    {
+        let actual = normalize_compression_option(writer_compression);
+        let mut has_unpinned_new_partition = false;
+        type WrittenPartitionGroup<'a> = ((String, String), &'a [(String, String)]);
+        let mut unpinned_existing_written: Vec<WrittenPartitionGroup<'_>> = Vec::new();
+        for values in written_partitions.keys() {
+            match existing_by_values.get(values) {
+                None => {
+                    if !table_pins_compression {
+                        has_unpinned_new_partition = true;
+                    }
+                }
+                Some(existing_partition) => {
+                    let effective_pins_compression = if is_csv {
+                        let effective = effective_csv_partition_options(
+                            &config.table_options,
+                            &existing_partition.read_options,
+                        );
+                        pins_read_compression(&config.write_format, &effective)
+                    } else {
+                        table_pins_compression
+                    };
+                    if !effective_pins_compression
+                        && let Some((dest_store_url, _)) = resolved_written_dirs.get(values)
+                    {
+                        unpinned_existing_written.push((
+                            canonical_store_identity(dest_store_url),
+                            existing_partition.read_options.as_slice(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if has_unpinned_new_partition || !unpinned_existing_written.is_empty() {
+            let mut untouched_checks: Vec<(Arc<dyn ObjectStore>, Path, Vec<String>)> = Vec::new();
+            for (values, existing_partition) in &existing_by_values {
+                if written_partitions.contains_key(values) || to_drop_set.contains(values) {
+                    continue;
+                }
+                let existing_format = existing_partition.format.resolve(&config.write_format);
+                if !existing_format.eq_ignore_ascii_case(&config.write_format) {
+                    continue;
+                }
+                let untouched_pins_compression = if is_csv {
+                    let effective = effective_csv_partition_options(
+                        &config.table_options,
+                        &existing_partition.read_options,
+                    );
+                    pins_read_compression(&config.write_format, &effective)
+                } else {
+                    table_pins_compression
+                };
+                if untouched_pins_compression {
+                    continue;
+                }
+                let Some(location) = &existing_partition.location else {
+                    continue;
+                };
+                let (store_url, dir_path) = parse_store_and_path(location)?;
+                let store_id = canonical_store_identity(&store_url);
+                // For newly created CSV partitions, we conservatively match untouched partitions
+                // whose writer-compatible non-compression options match the write, since read-only
+                // options (such as `multiLine` or `comment`) are not carried in `CatalogFileCommit`.
+                let shares_scan_group = if is_csv {
+                    unpinned_existing_written.iter().any(|(ws, w_opts)| {
+                        *ws == store_id && *w_opts == existing_partition.read_options.as_slice()
+                    }) || (has_unpinned_new_partition
+                        && store_id == table_store_id
+                        && csv_options_compatible_ignoring_compression(
+                            &config.table_options,
+                            &existing_partition.read_options,
+                            &config.write_options,
+                        ))
+                } else {
+                    (has_unpinned_new_partition && store_id == table_store_id)
+                        || unpinned_existing_written
+                            .iter()
+                            .any(|(ws, _)| *ws == store_id)
+                };
+                if !shares_scan_group {
+                    continue;
+                }
+                let store = ensure_store(context, &mut stores, &store_url)?;
+                untouched_checks.push((store, dir_path, values.clone()));
+            }
+
+            let format = config.write_format.clone();
+            let checks: Vec<_> = untouched_checks
+                .into_iter()
+                .map(|(store, dir_path, values)| {
+                    let format = format.clone();
+                    let actual = actual.clone();
+                    async move {
+                        validate_untouched_partition_compression(
+                            &store, &dir_path, &format, &values, &actual,
+                        )
+                        .await
+                    }
+                })
+                .collect();
+            stream::iter(checks)
+                .buffer_unordered(16)
+                .try_collect::<Vec<()>>()
+                .await?;
+        }
+    }
+
+    // Locations of existing partitions untouched by this write must not be overwritten,
+    // shared, or nested inside/outside a written partition location.
+    type StorePartitionDirs = HashMap<(String, String), Vec<(Path, Vec<String>)>>;
+    let mut protected_dirs: StorePartitionDirs = HashMap::new();
+    for (values, existing_partition) in &existing_by_values {
+        if written_partitions.contains_key(values) || to_drop_set.contains(values) {
+            continue;
+        }
+        let Some(location) = &existing_partition.location else {
+            continue;
+        };
+        let (store_url, dir_path) = parse_store_and_path(location)?;
+        let store_id = canonical_store_identity(&store_url);
+        protected_dirs
+            .entry(store_id)
+            .or_default()
+            .push((dir_path, values.clone()));
+    }
+
+    // Reject writes whose resolved destination directory equals or overlaps with an untouched
+    // partition location or another partition written in the same commit.
+    let mut claimed_destinations: StorePartitionDirs = HashMap::new();
+    for (values, (dest_store_url, dest_dir)) in &resolved_written_dirs {
+        let store_id = canonical_store_identity(dest_store_url);
+        if let Some(dirs) = protected_dirs.get(&store_id)
+            && let Some((_, owner)) = dirs.iter().find(|(protected_dir, _)| {
+                is_under_prefix(dest_dir, protected_dir) || is_under_prefix(protected_dir, dest_dir)
+            })
+        {
+            return exec_err!(
+                "cannot write partition {:?} to location '{}/{}' because it is already owned by partition {:?}",
+                values,
+                dest_store_url.as_str().trim_end_matches('/'),
+                dest_dir,
+                owner
+            );
+        }
+        let claimed = claimed_destinations.entry(store_id).or_default();
+        if let Some((_, other)) = claimed.iter().find(|(claimed_dir, _)| {
+            is_under_prefix(dest_dir, claimed_dir) || is_under_prefix(claimed_dir, dest_dir)
+        }) {
+            return exec_err!(
+                "cannot write partitions {:?} and {:?} to overlapping location '{}/{}'",
+                other,
+                values,
+                dest_store_url.as_str().trim_end_matches('/'),
+                dest_dir
+            );
+        }
+        claimed.push((dest_dir.clone(), values.clone()));
+    }
+
+    // On multipart object stores, relocating a partition to a custom location completes the
+    // upload at the default table path before copying and deleting it. Reject relocation if
+    // that temporary path falls inside a directory owned by another partition.
+    if is_multipart_publisher {
+        for (values, (default_dir, _)) in &written_partitions {
+            let Some((dest_store_url, dest_dir)) = resolved_written_dirs.get(values) else {
+                continue;
+            };
+            if same_physical_store(dest_store_url, table_store_url) && dest_dir == default_dir {
+                continue;
+            }
+            if let Some(dirs) = protected_dirs.get(&table_store_id)
+                && dirs
+                    .iter()
+                    .any(|(protected_dir, _)| is_under_prefix(default_dir, protected_dir))
+            {
+                return exec_err!(
+                    "cannot relocate multipart upload for partition {:?} because its default path \
+                    '{}/{}' falls inside another partition location",
+                    values,
+                    table_store_url.as_str().trim_end_matches('/'),
+                    default_dir
+                );
+            }
+            for (other_values, (other_store_url, other_dir)) in &resolved_written_dirs {
+                if other_values != values
+                    && same_physical_store(other_store_url, table_store_url)
+                    && is_under_prefix(default_dir, other_dir)
+                {
+                    return exec_err!(
+                        "cannot relocate multipart upload for partition {:?} because its default path \
+                        '{}/{}' falls inside partition {:?} location",
+                        values,
+                        table_store_url.as_str().trim_end_matches('/'),
+                        default_dir,
+                        other_values
+                    );
+                }
+            }
+        }
+    }
+
+    let mut destinations = Vec::with_capacity(file_partition_values.len());
+    let mut own_by_store: HashMap<(String, String), HashSet<Path>> = HashMap::new();
+    for (values, filename) in file_partition_values {
+        let Some((dest_store_url, dest_dir)) = resolved_written_dirs.get(&values) else {
+            return internal_err!("missing resolved destination for partition {:?}", values);
+        };
+        let dest_path = join_raw_path(dest_dir, filename)?;
+        own_by_store
+            .entry(canonical_store_identity(dest_store_url))
+            .or_default()
+            .insert(dest_path.clone());
+        destinations.push((dest_store_url.clone(), dest_path));
+    }
+
+    let mut old_files: BTreeMap<ObjectStoreUrl, Vec<Path>> = BTreeMap::new();
+    let mut has_success_file = false;
+    if overwrite.is_overwrite() {
+        let mut dirs_to_clear: BTreeMap<((String, String), Path), ObjectStoreUrl> = BTreeMap::new();
+        let mut insert_clear_dir = |store_url: ObjectStoreUrl, dir: Path| {
+            let key = (canonical_store_identity(&store_url), dir);
+            dirs_to_clear.entry(key).or_insert(store_url);
+        };
+        match overwrite {
+            FileWriteOverwriteMode::None => {}
+            FileWriteOverwriteMode::Dynamic => {
+                for (store_url, dir) in resolved_written_dirs.values() {
+                    insert_clear_dir(store_url.clone(), dir.clone());
+                }
+            }
+            FileWriteOverwriteMode::Static { prefix } => {
+                for (store_url, dir) in resolved_written_dirs.values() {
+                    insert_clear_dir(store_url.clone(), dir.clone());
+                }
+                for dropped in &to_drop {
+                    if let Some(existing_partition) = existing_by_values.get(dropped)
+                        && let Some(location) = &existing_partition.location
+                    {
+                        let (store_url, dir) = parse_store_and_path(location)?;
+                        insert_clear_dir(store_url, dir);
+                    }
+                }
+                if !is_full_static || written_partitions.is_empty() {
+                    let static_target = if prefix.as_ref().is_empty() {
+                        table_path.clone()
+                    } else {
+                        join_raw_path(table_path, prefix.as_ref())?
+                    };
+                    insert_clear_dir(table_store_url.clone(), static_target);
+                }
+            }
+            FileWriteOverwriteMode::Full => {
+                insert_clear_dir(table_store_url.clone(), table_path.clone());
+                for (store_url, dir) in resolved_written_dirs.values() {
+                    insert_clear_dir(store_url.clone(), dir.clone());
+                }
+                for dropped in &to_drop {
+                    if let Some(existing_partition) = existing_by_values.get(dropped)
+                        && let Some(location) = &existing_partition.location
+                    {
+                        let (store_url, dir) = parse_store_and_path(location)?;
+                        insert_clear_dir(store_url, dir);
+                    }
+                }
+            }
+        }
+
+        let mut seen_old: HashMap<(String, String), HashSet<Path>> = HashMap::new();
+        for ((store_id, dir), store_url) in dirs_to_clear {
+            let protected = protected_dirs.get(&store_id);
+            if protected.is_some_and(|dirs| {
+                dirs.iter()
+                    .any(|(protected_dir, _)| is_under_prefix(&dir, protected_dir))
+            }) {
+                continue;
+            }
+            let overlapping_protected: Vec<&Path> = protected
+                .map(|dirs| {
+                    dirs.iter()
+                        .filter_map(|(protected_dir, _)| {
+                            is_under_prefix(protected_dir, &dir).then_some(protected_dir)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let store = ensure_store(context, &mut stores, &store_url)?;
+            let own = own_by_store.get(&store_id);
+            let seen = seen_old.entry(store_id.clone()).or_default();
+            let is_table_root_full = matches!(overwrite, FileWriteOverwriteMode::Full)
+                && same_physical_store(&store_url, table_store_url)
+                && &dir == table_path;
+
+            let mut objects = store.list(Some(&dir));
+            while let Some(object) = objects.try_next().await? {
+                if is_table_root_full && success_file.as_ref() == Some(&object.location) {
+                    has_success_file = true;
+                    continue;
+                }
+                if is_staged_object(&object.location) {
+                    continue;
+                }
+                if own.is_some_and(|set| set.contains(&object.location)) {
+                    continue;
+                }
+                if overlapping_protected
+                    .iter()
+                    .any(|protected_dir| is_under_prefix(&object.location, protected_dir))
+                {
+                    continue;
+                }
+                if seen.insert(object.location.clone()) {
+                    old_files
+                        .entry(store_url.clone())
+                        .or_default()
+                        .push(object.location);
+                }
+            }
+        }
+    }
+
+    Ok(PreparedCatalogCommit {
+        destinations,
+        stores,
+        old_files,
+        has_success_file,
+        replace_table: None,
+        to_create,
+        to_drop,
+        catalog_table: config.catalog_table.clone(),
+    })
+}
+
+pub(crate) async fn execute_catalog_table_replace(
+    context: &TaskContext,
+    prepared: &PreparedCatalogCommit,
+) -> Result<()> {
+    if let Some((table, options)) = &prepared.replace_table {
+        let manager = context.extension::<CatalogManager>()?;
+        manager
+            .create_table(table, options.clone())
+            .await
+            .map_err(|e| match e {
+                CatalogError::CommitStateUnknown(err) => DataFusionError::External(Box::new(err)),
+                other => exec_datafusion_err!("{other}"),
+            })?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn finalize_catalog_partitions(
+    context: &TaskContext,
+    prepared: &PreparedCatalogCommit,
+) -> Result<()> {
+    if prepared.to_create.is_empty() && prepared.to_drop.is_empty() {
+        return Ok(());
+    }
+    let manager = context.extension::<CatalogManager>()?;
+    if !prepared.to_create.is_empty() {
+        manager
+            .create_file_partitions(&prepared.catalog_table, prepared.to_create.clone(), true)
+            .await
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
+    }
+    if !prepared.to_drop.is_empty() {
+        manager
+            .drop_file_partitions(&prepared.catalog_table, prepared.to_drop.clone(), true)
+            .await
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn has_io_error_kind(e: &object_store::Error, kind: std::io::ErrorKind) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = source {
+        if let Some(io) = err.downcast_ref::<std::io::Error>()
+            && io.kind() == kind
+        {
+            return true;
+        }
+        source = err.source();
+    }
+    false
+}
+
+pub(crate) fn is_not_found_or_not_dir_error(e: &object_store::Error) -> bool {
+    matches!(e, object_store::Error::NotFound { .. })
+        || has_io_error_kind(e, std::io::ErrorKind::NotADirectory)
+}
+
+pub(crate) async fn delete_objects_by_store(
+    stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+    context: &TaskContext,
+    objects: &BTreeMap<ObjectStoreUrl, Vec<Path>>,
+) -> Result<()> {
+    let mut first_error: Option<DataFusionError> = None;
+    for (store_url, paths) in objects {
+        if paths.is_empty() {
+            continue;
+        }
+        let store = match stores.get(store_url) {
+            Some(store) => Arc::clone(store),
+            None => match context.runtime_env().object_store(store_url) {
+                Ok(store) => store,
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    continue;
+                }
+            },
+        };
+        if let Err(err) = delete_store_paths(&store, paths.clone()).await
+            && first_error.is_none()
+        {
+            first_error = Some(err);
+        }
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+pub(crate) async fn delete_store_paths(
+    store: &Arc<dyn ObjectStore>,
+    paths: Vec<Path>,
+) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let delete_stream = stream::iter(paths.into_iter().map(Ok));
+    let mut results = store.delete_stream(Box::pin(delete_stream));
+    let mut first_error: Option<DataFusionError> = None;
+    while let Some(result) = results.next().await {
+        if let Err(err) = result
+            && !is_not_found_or_not_dir_error(&err)
+            && first_error.is_none()
+        {
+            first_error = Some(err.into());
+        }
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Moves aside any existing object in `old_files` on rename-based stores whose path
+/// is a parent directory of any destination path, replacing its entry in `old_files`
+/// with the hidden aside path so post-publish cleanup deletes the moved file rather
+/// than the new directory.
+pub(crate) async fn stage_aside_blockers_by_store(
+    stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+    context: &TaskContext,
+    table_store_url: &ObjectStoreUrl,
+    table_path: &Path,
+    write_id: &Uuid,
+    table_use_atomic_rename: bool,
+    destinations: &[(ObjectStoreUrl, Path)],
+    old_files: &mut BTreeMap<ObjectStoreUrl, Vec<Path>>,
+) -> std::result::Result<
+    BTreeMap<ObjectStoreUrl, Vec<(Path, Path)>>,
+    (DataFusionError, BTreeMap<ObjectStoreUrl, Vec<(Path, Path)>>),
+> {
+    if old_files.is_empty() || destinations.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut ancestors_by_store: HashMap<(String, String), HashSet<String>> = HashMap::new();
+    for (dest_store_url, dest_path) in destinations {
+        let store_id = canonical_store_identity(dest_store_url);
+        let entry = ancestors_by_store.entry(store_id).or_default();
+        let mut path = dest_path.as_ref();
+        while let Some((parent, _)) = path.rsplit_once('/') {
+            if parent.is_empty() || !entry.insert(parent.to_string()) {
+                break;
+            }
+            path = parent;
+        }
+    }
+    let mut moved_by_store: BTreeMap<ObjectStoreUrl, Vec<(Path, Path)>> = BTreeMap::new();
+    for (store_url, paths) in old_files.iter_mut() {
+        let is_table_store = same_physical_store(store_url, table_store_url);
+        let is_rename_store = if is_table_store {
+            table_use_atomic_rename
+        } else {
+            store_url.as_str() == "file:///"
+        };
+        if !is_rename_store || paths.is_empty() {
+            continue;
+        }
+        let store_id = canonical_store_identity(store_url);
+        let Some(ancestors) = ancestors_by_store.get(&store_id) else {
+            continue;
+        };
+        let store = match stores.get(store_url) {
+            Some(store) => Arc::clone(store),
+            None => match context.runtime_env().object_store(store_url) {
+                Ok(store) => store,
+                Err(err) => return Err((err, moved_by_store)),
+            },
+        };
+        for old in paths.iter_mut() {
+            if !ancestors.contains(old.as_ref()) {
+                continue;
+            }
+            let aside_parent = if is_table_store {
+                table_path.clone()
+            } else {
+                old.parent().unwrap_or_default()
+            };
+            let aside = staged_file_path(&aside_parent, write_id, &Uuid::new_v4());
+            if let Err(err) = store.rename(old, &aside).await {
+                return Err((err.into(), moved_by_store));
+            }
+            let original = std::mem::replace(old, aside.clone());
+            moved_by_store
+                .entry(store_url.clone())
+                .or_default()
+                .push((original, aside));
+        }
+    }
+    Ok(moved_by_store)
+}
+
+async fn remove_empty_local_dirs_for_paths(
+    destinations: &[(ObjectStoreUrl, Path)],
+    store_url: &ObjectStoreUrl,
+    root: &Path,
+) {
+    let local = object_store::local::LocalFileSystem::new();
+    let store_id = canonical_store_identity(store_url);
+    let prefix = format!("{}/", root.as_ref());
+    let mut dirs: Vec<&str> = vec![root.as_ref()];
+    for (dest_store_url, dest_path) in destinations {
+        if canonical_store_identity(dest_store_url) != store_id {
+            continue;
+        }
+        let mut path = dest_path.as_ref();
+        if !path.starts_with(&prefix) {
+            continue;
+        }
+        while let Some((parent, _)) = path.rsplit_once('/') {
+            if parent.len() <= root.as_ref().len() {
+                break;
+            }
+            dirs.push(parent);
+            path = parent;
+        }
+    }
+    dirs.sort_by_key(|d| (std::cmp::Reverse(d.len()), *d));
+    dirs.dedup();
+    for dir in dirs {
+        if let Ok(obj_path) = Path::parse(dir)
+            && let Ok(fs_path) = local.path_to_filesystem(&obj_path)
+        {
+            let _ = tokio::fs::remove_dir(fs_path).await;
+        }
+    }
+}
+
+/// Restores old files moved aside before publication across all affected stores.
+pub(crate) async fn restore_moved_aside_by_store(
+    stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
+    context: &TaskContext,
+    destinations: &[(ObjectStoreUrl, Path)],
+    moved_aside: BTreeMap<ObjectStoreUrl, Vec<(Path, Path)>>,
+) -> Result<()> {
+    let mut first_error: Option<DataFusionError> = None;
+    for (store_url, entries) in moved_aside {
+        if entries.is_empty() {
+            continue;
+        }
+        let store = match stores.get(&store_url) {
+            Some(store) => Arc::clone(store),
+            None => match context.runtime_env().object_store(&store_url) {
+                Ok(store) => store,
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    continue;
+                }
+            },
+        };
+        let is_local = store_url.as_str() == "file:///";
+        let mut unmended = Vec::new();
+        for (original, aside) in entries.into_iter().rev() {
+            let mut outcome = store.rename(&aside, &original).await;
+            if let Err(err) = &outcome
+                && is_local
+                && has_io_error_kind(err, std::io::ErrorKind::IsADirectory)
+            {
+                remove_empty_local_dirs_for_paths(destinations, &store_url, &original).await;
+                outcome = store.rename(&aside, &original).await;
+            }
+            if let Err(err) = outcome {
+                if first_error.is_none() {
+                    first_error = Some(err.into());
+                }
+                unmended.push(aside);
+            }
+        }
+        if !unmended.is_empty() {
+            let _ = delete_store_paths(&store, unmended).await;
+        }
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Publishes `src` to `dst` without deleting `src` on copy/stream paths so callers
+/// can record `dst` in their rollback set before removing `src`.
+///
+/// Only uses `ObjectStore::rename` when `use_atomic_rename` is true. On object stores
+/// like S3 where `rename` is implemented as copy-then-delete, uses `copy` directly so
+/// a delete failure cannot leave an untracked object at `dst`.
+pub(crate) async fn publish_object_to_store(
+    source_store: &Arc<dyn ObjectStore>,
+    source_store_url: &ObjectStoreUrl,
+    src: &Path,
+    dest_store: &Arc<dyn ObjectStore>,
+    dest_store_url: &ObjectStoreUrl,
+    dst: &Path,
+    use_atomic_rename: bool,
+) -> Result<PublishMoveOutcome> {
+    if same_physical_store(source_store_url, dest_store_url) {
+        if src == dst {
+            return Ok(PublishMoveOutcome::Renamed);
+        }
+        if use_atomic_rename {
+            match source_store.rename(src, dst).await {
+                Ok(()) => Ok(PublishMoveOutcome::Renamed),
+                Err(
+                    object_store::Error::NotSupported { .. }
+                    | object_store::Error::NotImplemented { .. },
+                ) => {
+                    source_store.copy(src, dst).await?;
+                    Ok(PublishMoveOutcome::Copied)
+                }
+                Err(e) => Err(e.into()),
+            }
+        } else {
+            source_store.copy(src, dst).await?;
+            Ok(PublishMoveOutcome::Copied)
+        }
+    } else {
+        stream_copy_across_stores(source_store, src, dest_store, dst).await?;
+        Ok(PublishMoveOutcome::Copied)
+    }
+}
+
+/// Checks whether a destination object exists after a failed move or copy so rollback can
+/// delete it if the server completed the write before returning an error.
+pub(crate) async fn probe_destination_exists(
+    dest_store: &Arc<dyn ObjectStore>,
+    dst: &Path,
+) -> Result<bool> {
+    match dest_store.head(dst).await {
+        Ok(_) => Ok(true),
+        Err(err) if is_not_found_or_not_dir_error(&err) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn stream_copy_across_stores(
+    source_store: &Arc<dyn ObjectStore>,
+    src: &Path,
+    dest_store: &Arc<dyn ObjectStore>,
+    dst: &Path,
+) -> Result<()> {
+    let mut input = source_store.get(src).await?.into_stream();
+    let mut writer = BufWriter::with_capacity(
+        Arc::clone(dest_store),
+        dst.clone(),
+        CROSS_STORE_COPY_CHUNK_BYTES,
+    )
+    .with_max_concurrency(CROSS_STORE_COPY_CONCURRENCY);
+    while let Some(chunk) = input.next().await {
+        let bytes = match chunk {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = writer.abort().await;
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = writer.put(bytes).await {
+            let _ = writer.abort().await;
+            return Err(err.into());
+        }
+    }
+    if let Err(err) = writer.shutdown().await {
+        let _ = writer.abort().await;
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn effective_csv_partition_options(
+    table_options: &[(String, String)],
+    partition_options: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut effective = table_options.to_vec();
+    for (key, value) in partition_options {
+        let canonical = canonical_writer_option_key("csv", key);
+        if let Some((_, existing)) = effective.iter_mut().find(|(k, _)| {
+            canonical.map_or_else(
+                || k.eq_ignore_ascii_case(key),
+                |c| canonical_writer_option_key("csv", k) == Some(c),
+            )
+        }) {
+            *existing = value.clone();
+        } else {
+            effective.push((canonical.unwrap_or(key).to_string(), value.clone()));
+        }
+    }
+    effective
+}
+
+async fn validate_untouched_partition_compression(
+    store: &Arc<dyn ObjectStore>,
+    dir_path: &Path,
+    format: &str,
+    values: &[String],
+    actual: &str,
+) -> Result<()> {
+    if let Some(existing_compression) =
+        infer_partition_compression(store, dir_path, format, values).await?
+    {
+        let expected = canonical_compression_name(existing_compression);
+        if expected != actual {
+            return exec_err!(
+                "cannot write {format} data with incompatible option 'compression' \
+                (untouched partition {:?} uses '{expected}', writer uses '{actual}')",
+                values
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn infer_partition_compression(
+    store: &Arc<dyn ObjectStore>,
+    dir: &Path,
+    format: &str,
+    values: &[String],
+) -> Result<Option<CompressionTypeVariant>> {
+    // Match `list_partition_files` by listing direct children and skipping directory
+    // marker objects (`location == dir`), staged objects, and hidden entries.
+    let listed = match store.list_with_delimiter(Some(dir)).await {
+        Ok(listed) => listed,
+        Err(err) if is_not_found_or_not_dir_error(&err) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let mut inferred: Option<CompressionTypeVariant> = None;
+    for object in listed.objects {
+        if &object.location == dir || is_staged_object(&object.location) {
+            continue;
+        }
+        let Some(filename) = object.location.filename() else {
+            continue;
+        };
+        if filename.starts_with('.') || filename.starts_with('_') {
+            continue;
+        }
+        let path_bytes = object.location.as_ref().as_bytes();
+        let compression = [
+            CompressionTypeVariant::GZIP,
+            CompressionTypeVariant::BZIP2,
+            CompressionTypeVariant::XZ,
+            CompressionTypeVariant::ZSTD,
+        ]
+        .into_iter()
+        .find(|variant| {
+            let ext = FileCompressionType::from(*variant).get_ext();
+            let ext_bytes = ext.as_bytes();
+            path_bytes.len() >= ext_bytes.len()
+                && path_bytes[path_bytes.len() - ext_bytes.len()..].eq_ignore_ascii_case(ext_bytes)
+        })
+        .unwrap_or(CompressionTypeVariant::UNCOMPRESSED);
+        match inferred {
+            None => inferred = Some(compression),
+            Some(existing) if existing == compression => {}
+            Some(_) => {
+                if values.is_empty() {
+                    return exec_err!(
+                        "cannot write {format} data into table because existing files have mixed compression types"
+                    );
+                }
+                return exec_err!(
+                    "cannot write {format} data into partition {:?} because existing files have mixed compression types",
+                    values
+                );
+            }
+        }
+    }
+    Ok(inferred)
+}
+
+fn canonical_writer_option_key(format: &str, key: &str) -> Option<&'static str> {
+    if format.eq_ignore_ascii_case("csv") {
+        match key.to_ascii_lowercase().as_str() {
+            "delimiter" | "sep" => Some("delimiter"),
+            "quote" => Some("quote"),
+            "escape" => Some("escape"),
+            "header" => Some("header"),
+            "nullvalue" | "null_value" => Some("nullValue"),
+            "linesep" | "line_sep" | "terminator" => Some("lineSep"),
+            "compression" | "codec" => Some("compression"),
+            _ => None,
+        }
+    } else if format.eq_ignore_ascii_case("text") {
+        match key.to_ascii_lowercase().as_str() {
+            "linesep" | "line_sep" | "terminator" => Some("lineSep"),
+            "compression" | "codec" => Some("compression"),
+            _ => None,
+        }
+    } else if format.eq_ignore_ascii_case("json") {
+        match key.to_ascii_lowercase().as_str() {
+            "compression" | "codec" => Some("compression"),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn find_compression_option<'a>(format: &str, options: &'a [(String, String)]) -> Option<&'a str> {
+    options
+        .iter()
+        .rev()
+        .find(|(k, _)| {
+            canonical_writer_option_key(format, k) == Some("compression")
+                || k.eq_ignore_ascii_case("compression")
+        })
+        .map(|(_, v)| v.as_str())
+}
+
+/// Returns whether read-time compression inference is bypassed by an explicit
+/// non-uncompressed codec option. `text` reads always infer compression from file
+/// extensions, and `csv`/`json` reads still infer from extensions when configured
+/// as `UNCOMPRESSED`.
+fn pins_read_compression(format: &str, options: &[(String, String)]) -> bool {
+    if format.eq_ignore_ascii_case("text") {
+        return false;
+    }
+    find_compression_option(format, options)
+        .is_some_and(|v| normalize_compression_option(v) != "UNCOMPRESSED")
+}
+
+fn is_writer_compatible_option(format: &str, key: &str) -> bool {
+    if format.eq_ignore_ascii_case("csv")
+        || format.eq_ignore_ascii_case("text")
+        || format.eq_ignore_ascii_case("json")
+    {
+        canonical_writer_option_key(format, key).is_some()
+    } else {
+        true
+    }
+}
+
+fn parse_bool_option(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn normalize_quote_option(value: &str) -> &str {
+    if value.is_empty() { "\"" } else { value }
+}
+
+fn normalize_csv_line_sep_option(value: &str) -> &str {
+    if value.is_empty() || value == "\n" {
+        "\n"
+    } else {
+        value
+    }
+}
+
+fn option_value_matches(
+    format: &str,
+    canonical_key: &str,
+    expected: &str,
+    actual: Option<&str>,
+) -> bool {
+    if canonical_key.eq_ignore_ascii_case("header") {
+        actual.is_some_and(
+            |v| match (parse_bool_option(v), parse_bool_option(expected)) {
+                (Some(a), Some(b)) => a == b,
+                _ => v.trim().eq_ignore_ascii_case(expected.trim()),
+            },
+        )
+    } else if canonical_key.eq_ignore_ascii_case("quote") {
+        actual.is_some_and(|v| normalize_quote_option(v) == normalize_quote_option(expected))
+    } else if format.eq_ignore_ascii_case("csv") && canonical_key.eq_ignore_ascii_case("lineSep") {
+        actual.is_some_and(|v| {
+            normalize_csv_line_sep_option(v) == normalize_csv_line_sep_option(expected)
+        })
+    } else if canonical_key.eq_ignore_ascii_case("compression") {
+        actual.is_some_and(|v| {
+            normalize_compression_option(v) == normalize_compression_option(expected)
+        })
+    } else {
+        actual == Some(expected)
+    }
+}
+
+fn csv_options_compatible_ignoring_compression(
+    table_options: &[(String, String)],
+    partition_options: &[(String, String)],
+    write_options: &[(String, String)],
+) -> bool {
+    let effective = effective_csv_partition_options(table_options, partition_options);
+    for (key, expected) in &effective {
+        let Some(canonical_key) = canonical_writer_option_key("csv", key) else {
+            continue;
+        };
+        if canonical_key == "compression" {
+            continue;
+        }
+        let actual = write_options
+            .iter()
+            .rev()
+            .find(|(k, _)| canonical_writer_option_key("csv", k) == Some(canonical_key))
+            .map(|(_, v)| v.as_str());
+        if !option_value_matches("csv", canonical_key, expected, actual) {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_format_partition_options(
+    format: &str,
+    values: &[String],
+    partition_options: &[(String, String)],
+    write_options: &[(String, String)],
+) -> Result<()> {
+    if partition_options.is_empty() {
+        return Ok(());
+    }
+    for (key, expected) in partition_options {
+        if !is_writer_compatible_option(format, key) {
+            continue;
+        }
+        let canonical = canonical_writer_option_key(format, key);
+        let lookup_key = canonical.unwrap_or(key.as_str());
+        let actual = write_options
+            .iter()
+            .rev()
+            .find(|(k, _)| {
+                canonical.map_or_else(
+                    || k.eq_ignore_ascii_case(key),
+                    |c| canonical_writer_option_key(format, k) == Some(c),
+                )
+            })
+            .map(|(_, v)| v.as_str());
+        let matches = option_value_matches(format, lookup_key, expected, actual);
+        if !matches {
+            if values.is_empty() {
+                return exec_err!(
+                    "cannot write {format} data into table with incompatible option '{lookup_key}' \
+                    (table expects '{expected}', writer uses '{}')",
+                    actual.unwrap_or("<unset>")
+                );
+            }
+            return exec_err!(
+                "cannot write {format} data into partition {:?} with incompatible option '{lookup_key}' \
+                (partition expects '{expected}', writer uses '{}')",
+                values,
+                actual.unwrap_or("<unset>")
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_partition_values(
+    partition_path: &str,
+    partition_columns: &[String],
+) -> Result<Vec<String>> {
+    let segments: Vec<&str> = partition_path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() != partition_columns.len() {
+        return internal_err!(
+            "written partition path '{partition_path}' has {} segments, expected {}",
+            segments.len(),
+            partition_columns.len()
+        );
+    }
+    segments
+        .into_iter()
+        .zip(partition_columns)
+        .map(|(segment, column)| {
+            let expected_prefix = PathPart::from(format!("{column}="));
+            let raw_value = if let Some(rest) = segment.strip_prefix(expected_prefix.as_ref()) {
+                rest
+            } else if let Some((_, rest)) = segment.split_once('=') {
+                rest
+            } else {
+                return internal_err!(
+                    "invalid Hive partition segment '{segment}' in '{partition_path}'"
+                );
+            };
+            let decoded = percent_decode_str(raw_value).decode_utf8().map_err(|e| {
+                exec_datafusion_err!("invalid UTF-8 in partition segment '{segment}': {e}")
+            })?;
+            Ok(decoded.into_owned())
+        })
+        .collect()
+}
+
+pub(crate) fn join_raw_path(prefix: &Path, relative: &str) -> Result<Path> {
+    let relative = relative.trim_matches('/');
+    let combined = if prefix.as_ref().is_empty() {
+        relative.to_string()
+    } else if relative.is_empty() {
+        prefix.as_ref().to_string()
+    } else {
+        format!("{}/{}", prefix.as_ref(), relative)
+    };
+    Path::parse(&combined)
+        .map_err(|e| exec_datafusion_err!("invalid object store path '{combined}': {e}"))
+}
+
+fn format_hadoop_location(origin: &str, dir_path: &Path) -> String {
+    // Hive/Glue storage descriptors store Hadoop Path strings where `%`, `#`, and `?` are
+    // literal in the path component. `sail_catalog::hive_format::file_source_location` escapes
+    // them back to RFC 3986 URLs when reading partition metadata.
+    if dir_path.as_ref().is_empty() {
+        format!("{origin}/")
+    } else {
+        format!("{origin}/{}", dir_path.as_ref())
+    }
+}
+
+pub(crate) fn parse_store_and_path(location: &str) -> Result<(ObjectStoreUrl, Path)> {
+    let url = crate::parse_absolute_directory_url(location)
+        .ok_or_else(|| exec_datafusion_err!("invalid partition location: {location}"))?;
+    let listing_url = ListingTableUrl::try_new(url, None)?;
+    Ok((listing_url.object_store(), listing_url.prefix().clone()))
+}
+
+fn matches_static_filter(values: &[String], filter: &[Option<String>]) -> bool {
+    values.len() == filter.len()
+        && filter
+            .iter()
+            .zip(values)
+            .all(|(expected, actual)| expected.as_ref().is_none_or(|v| v == actual))
+}
+
+fn is_under_prefix(path: &Path, prefix: &Path) -> bool {
+    path == prefix || path.prefix_match(prefix).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::unwrap_used)]
+
+    use std::sync::Arc;
+
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    use super::{
+        PublishMoveOutcome, effective_csv_partition_options, format_hadoop_location,
+        matches_static_filter, parse_partition_values, parse_store_and_path,
+        publish_object_to_store, same_physical_store, validate_format_partition_options,
+    };
+
+    #[test]
+    fn parse_partition_values_preserves_equals_and_special_chars_in_column_name() {
+        let cols = vec!["a=b".to_string(), "x/y=z".to_string()];
+        let parsed = parse_partition_values("a=b=west/x%2Fy=z=1%2F2=3", &cols).unwrap();
+        assert_eq!(parsed, vec!["west".to_string(), "1/2=3".to_string()]);
+    }
+
+    #[test]
+    fn validate_csv_partition_options_detects_mismatches() {
+        let table_opts = vec![
+            ("delimiter".into(), ",".into()),
+            ("quote".into(), "\"".into()),
+            ("escape".into(), "".into()),
+            ("header".into(), "false".into()),
+            ("nullValue".into(), "".into()),
+        ];
+        let write_opts = table_opts.clone();
+        let inherited = effective_csv_partition_options(&table_opts, &[]);
+        assert!(
+            validate_format_partition_options("csv", &["1".into()], &inherited, &write_opts)
+                .is_ok()
+        );
+
+        let pipe_write_opts = vec![
+            ("delimiter".into(), "|".into()),
+            ("quote".into(), "\"".into()),
+            ("escape".into(), "".into()),
+            ("header".into(), "false".into()),
+            ("nullValue".into(), "".into()),
+        ];
+        assert!(
+            validate_format_partition_options("csv", &["1".into()], &inherited, &pipe_write_opts)
+                .is_err()
+        );
+
+        let overridden =
+            effective_csv_partition_options(&table_opts, &[("delimiter".into(), "|".into())]);
+        assert!(
+            validate_format_partition_options("csv", &["1".into()], &overridden, &pipe_write_opts)
+                .is_ok()
+        );
+        assert!(
+            validate_format_partition_options("csv", &["1".into()], &overridden, &write_opts)
+                .is_err()
+        );
+
+        let with_escape =
+            effective_csv_partition_options(&table_opts, &[("escape".into(), "\\".into())]);
+        assert!(
+            validate_format_partition_options("csv", &["1".into()], &with_escape, &write_opts)
+                .is_err()
+        );
+
+        let uncompressed = vec![("compression".into(), "UNCOMPRESSED".into())];
+        let gzip = vec![("compression".into(), "GZIP".into())];
+        assert!(
+            validate_format_partition_options("csv", &["1".into()], &uncompressed, &gzip).is_err()
+        );
+        assert!(validate_format_partition_options("csv", &["1".into()], &gzip, &gzip).is_ok());
+    }
+
+    #[test]
+    fn format_hadoop_location_roundtrips_through_hive_file_source_location() {
+        let local = object_store::local::LocalFileSystem::new();
+        let table_base = Path::from_url_path("/tmp/table%231").unwrap();
+        for value in ["ok", "a/b", "50%", "a%2Fb", "é", "a#b", "a?b", "a#b?c"] {
+            let part_dir = table_base.clone().join(format!("s={value}"));
+            let hadoop_loc = format_hadoop_location("file://", &part_dir);
+            let url_loc = sail_catalog::hive_format::file_source_location(hadoop_loc);
+            let (_, parsed_part_dir) = parse_store_and_path(&url_loc).unwrap();
+            assert_eq!(parsed_part_dir, part_dir, "value={value}");
+            assert_eq!(
+                local.path_to_filesystem(&parsed_part_dir).unwrap(),
+                local.path_to_filesystem(&part_dir).unwrap(),
+                "value={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_physical_store_normalizes_s3_and_gcs_aliases() {
+        let s3 = ObjectStoreUrl::parse("s3://my-bucket").unwrap();
+        let s3a = ObjectStoreUrl::parse("s3a://my-bucket").unwrap();
+        let s3n = ObjectStoreUrl::parse("s3n://MY-BUCKET").unwrap();
+        let other = ObjectStoreUrl::parse("s3://other-bucket").unwrap();
+        assert!(same_physical_store(&s3, &s3a));
+        assert!(same_physical_store(&s3, &s3n));
+        assert!(!same_physical_store(&s3, &other));
+    }
+
+    #[test]
+    fn matches_static_filter_requires_equal_length() {
+        assert!(matches_static_filter(
+            &["1".into(), "a".into()],
+            &[Some("1".into()), None]
+        ));
+        assert!(!matches_static_filter(
+            &["1".into()],
+            &[Some("1".into()), None]
+        ));
+    }
+
+    #[tokio::test]
+    async fn publish_object_to_store_streams_across_different_stores() {
+        let src_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let dst_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let src_url = ObjectStoreUrl::parse("memory://src").unwrap();
+        let dst_url = ObjectStoreUrl::parse("memory://dst").unwrap();
+        let src_path = Path::from("staged/file.bin");
+        let dst_path = Path::from("custom/file.bin");
+        let payload = vec![b'x'; 128 * 1024];
+        src_store
+            .put(&src_path, payload.clone().into())
+            .await
+            .unwrap();
+
+        let outcome = publish_object_to_store(
+            &src_store, &src_url, &src_path, &dst_store, &dst_url, &dst_path, false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, PublishMoveOutcome::Copied);
+        let copied = dst_store
+            .get(&dst_path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(copied.as_ref(), payload.as_slice());
+    }
+
+    #[tokio::test]
+    async fn publish_object_to_store_non_atomic_uses_copy_and_preserves_same_key() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let s3_url = ObjectStoreUrl::parse("s3://bucket").unwrap();
+        let s3a_url = ObjectStoreUrl::parse("s3a://bucket").unwrap();
+        let src_path = Path::from("tbl/._sail_staging/part.csv");
+        let dst_path = Path::from("tbl/p=1/part.csv");
+        store
+            .put(&src_path, b"1,a\n".as_slice().into())
+            .await
+            .unwrap();
+
+        // Non-atomic store (`use_atomic_rename = false`) must copy and keep `src` until caller deletes it.
+        let outcome = publish_object_to_store(
+            &store, &s3_url, &src_path, &store, &s3a_url, &dst_path, false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, PublishMoveOutcome::Copied);
+        assert!(store.head(&src_path).await.is_ok());
+        assert!(store.head(&dst_path).await.is_ok());
+
+        // Same physical store and same key must be a no-op returning `Renamed` so caller never deletes `dst`.
+        let noop = publish_object_to_store(
+            &store, &s3_url, &dst_path, &store, &s3a_url, &dst_path, false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(noop, PublishMoveOutcome::Renamed);
+        assert!(store.head(&dst_path).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn infer_partition_compression_handles_non_ascii_and_markers() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let dir = Path::from("tbl/p=1");
+        let non_ascii = Path::from("tbl/p=1/data_é.c");
+        let cjk = Path::from("tbl/p=1/日本語");
+        store
+            .put(&non_ascii, b"a\n".as_slice().into())
+            .await
+            .unwrap();
+        store.put(&cjk, b"b\n".as_slice().into()).await.unwrap();
+
+        let inferred = super::infer_partition_compression(&store, &dir, "csv", &["1".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            inferred,
+            Some(datafusion_common::parsers::CompressionTypeVariant::UNCOMPRESSED)
+        );
+        assert_eq!(super::normalize_compression_option("gz"), "GZIP");
+        assert_eq!(super::normalize_compression_option("bz2"), "BZIP2");
+        assert_eq!(super::normalize_compression_option("zst"), "ZSTD");
+
+        // Directory marker object (`location == dir`) and hidden/nested subdirectories must be ignored.
+        let gz_dir = Path::from("tbl/p=2");
+        store.put(&gz_dir, b"".as_slice().into()).await.unwrap();
+        store
+            .put(
+                &Path::from("tbl/p=2/_temporary/0/part-0.csv"),
+                b"1\n".as_slice().into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &Path::from("tbl/p=2/part-0.csv.gz"),
+                b"gz".as_slice().into(),
+            )
+            .await
+            .unwrap();
+        let gz_inferred = super::infer_partition_compression(&store, &gz_dir, "csv", &["2".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            gz_inferred,
+            Some(datafusion_common::parsers::CompressionTypeVariant::GZIP)
+        );
+
+        // Numeric boolean header and empty quote options normalize cleanly.
+        assert!(
+            super::validate_format_partition_options(
+                "csv",
+                &["1".into()],
+                &[("header".into(), "1".into()), ("quote".into(), "".into())],
+                &[
+                    ("header".into(), "true".into()),
+                    ("quote".into(), "\"".into())
+                ],
+            )
+            .is_ok()
+        );
+    }
+}

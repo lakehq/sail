@@ -234,6 +234,11 @@ pub trait CatalogProvider: Send + Sync {
     /// Gets the status of a table in the catalog.
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus>;
 
+    /// Whether this catalog tracks registered file partitions for partitioned file tables.
+    fn tracks_file_partitions(&self) -> bool {
+        false
+    }
+
     /// Returns registered file locations, including a single root for an unpartitioned table,
     /// or `None` to discover files at the location in the table status. Values are in source
     /// partition column order; `None` means unrestricted. Callers check returned values.
@@ -244,6 +249,30 @@ pub trait CatalogProvider: Send + Sync {
         _partition_values: &[Option<String>],
     ) -> CatalogResult<Option<Vec<CatalogFilePartition>>> {
         Ok(None)
+    }
+
+    /// Registers file partitions in the catalog, inheriting table storage metadata.
+    /// Existing partitions are ignored when `if_not_exists` is true.
+    async fn create_file_partitions(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _partitions: Vec<CreateFilePartitionOptions>,
+        _if_not_exists: bool,
+    ) -> CatalogResult<()> {
+        Ok(())
+    }
+
+    /// Drops file partitions from the catalog without deleting storage files.
+    /// Missing partitions are ignored when `if_exists` is true.
+    async fn drop_file_partitions(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _partition_values: Vec<Vec<String>>,
+        _if_exists: bool,
+    ) -> CatalogResult<()> {
+        Ok(())
     }
 
     /// Lists all tables in a database in the catalog.

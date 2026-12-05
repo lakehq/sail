@@ -97,6 +97,8 @@ message ExtendedPhysicalPlanNode {
     FileWriteCommitExecNode file_write_commit = 80;
     ArrowSinkExecNode arrow_sink = 81;
     EmptyGroupingSetsExecNode empty_grouping_sets = 82;
+    StagedFileWriteCommitExecNode staged_file_write_commit = 83;
+    StagedFileWriteExecNode staged_file_write = 84;
   }
 }
 
@@ -1113,6 +1115,13 @@ message ParquetWriteExecNode {
   uint64 max_records_per_file = 12;
 }
 
+enum FileWriteOverwriteMode {
+  FILE_WRITE_OVERWRITE_MODE_NONE = 0;
+  FILE_WRITE_OVERWRITE_MODE_FULL = 1;
+  FILE_WRITE_OVERWRITE_MODE_STATIC = 2;
+  FILE_WRITE_OVERWRITE_MODE_DYNAMIC = 3;
+}
+
 message FileWriteCommitExecNode {
   bytes input = 1;
   string object_store_url = 2;
@@ -1120,6 +1129,46 @@ message FileWriteCommitExecNode {
   string write_id = 4;
   bool overwrite = 5;
   bool write_success_file = 6;
+  FileWriteOverwriteMode overwrite_mode = 7;
+  string overwrite_static_prefix = 8;
+  optional CatalogFileCommit catalog_commit = 9;
+}
+
+message StagedFileWriteExecNode {
+  bytes input = 1;
+  string object_store_url = 2;
+  string staging_path = 3;
+}
+
+message StagedFileWriteCommitExecNode {
+  bytes input = 1;
+  string object_store_url = 2;
+  string table_path = 3;
+  string write_id = 4;
+  FileWriteOverwriteMode overwrite_mode = 5;
+  string overwrite_static_prefix = 6;
+  optional CatalogFileCommit catalog_commit = 7;
+}
+
+message OptionalPartitionValue {
+  optional string value = 1;
+}
+
+message CatalogWriteOption {
+  string key = 1;
+  string value = 2;
+}
+
+message CatalogFileCommit {
+  repeated string catalog_table = 1;
+  string table_url = 2;
+  string write_format = 3;
+  repeated string partition_columns = 4;
+  repeated OptionalPartitionValue static_partition = 5;
+  optional string replace_table_json = 6;
+  repeated CatalogWriteOption write_options = 7;
+  repeated CatalogWriteOption table_options = 8;
+  bool is_existing_table = 9;
 }
 
 message StreamCollectorExecNode {

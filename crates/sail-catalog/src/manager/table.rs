@@ -176,6 +176,11 @@ impl CatalogManager {
         provider.create_table_metadata_requirement(options)
     }
 
+    pub fn tracks_file_partitions<T: AsRef<str>>(&self, table: &[T]) -> CatalogResult<bool> {
+        let (provider, _, _) = self.resolve_object(table)?;
+        Ok(provider.tracks_file_partitions())
+    }
+
     pub async fn list_file_partitions<T: AsRef<str>>(
         &self,
         table: &[T],
@@ -184,6 +189,30 @@ impl CatalogManager {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .list_file_partitions(&database, &table, partition_values)
+            .await
+    }
+
+    pub async fn create_file_partitions<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        partitions: Vec<crate::provider::CreateFilePartitionOptions>,
+        if_not_exists: bool,
+    ) -> CatalogResult<()> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .create_file_partitions(&database, &table, partitions, if_not_exists)
+            .await
+    }
+
+    pub async fn drop_file_partitions<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        partition_values: Vec<Vec<String>>,
+        if_exists: bool,
+    ) -> CatalogResult<()> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .drop_file_partitions(&database, &table, partition_values, if_exists)
             .await
     }
 

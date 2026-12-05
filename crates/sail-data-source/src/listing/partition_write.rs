@@ -16,7 +16,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use datafusion_common::config::HIVE_DEFAULT_PARTITION_NAME;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, internal_err, plan_err};
+use datafusion_common::{Result, ScalarValue, internal_err, plan_err};
 
 /// Returns whether `new_empty_array(data_type)` can construct an empty Arrow
 /// array without panicking on a malformed Arrow IPC schema.
@@ -61,10 +61,10 @@ pub(crate) fn has_valid_array_layout(data_type: &DataType) -> bool {
 ///
 /// A floating-point value is written as Rust displays it, the day of a date
 /// with milliseconds as the date, and a value of any other data type as
-/// its cast to a string. A row without a value or with an empty string value
-/// has the name of the default partition. `data_type` is the data type of the
-/// column, and `values` can be the values of a dictionary of that data type
-/// in place of the dictionary.
+/// its cast to a string. A row without a value or with an empty string or
+/// binary value has the name of the default partition. `data_type` is the data
+/// type of the column, and `values` can be the values of a dictionary of that
+/// data type in place of the dictionary.
 pub(crate) fn partition_directory_values(
     data_type: &DataType,
     values: &ArrayRef,
@@ -114,8 +114,16 @@ pub(crate) fn partition_directory_values(
 pub(crate) fn is_string_partition_key(data_type: &DataType) -> bool {
     match data_type {
         DataType::Dictionary(_, value) => is_string_partition_key(value),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => true,
         _ => data_type.is_string(),
     }
+}
+
+/// Formats a single scalar partition value using the same rules as listing partition writers.
+pub fn format_partition_scalar_value(data_type: &DataType, value: &ScalarValue) -> Result<String> {
+    let array = value.to_array_of_size(1)?;
+    let names = partition_directory_values(data_type, &array)?;
+    Ok(names.value(0).to_string())
 }
 
 /// Formats the values of a partition column as the strings that the file sink
