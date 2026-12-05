@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion::prelude::SessionContext;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::expr::{FieldMetadata, Sort};
@@ -79,35 +78,6 @@ fn apply_existing_table_to_sink(
         },
     );
     Ok(())
-}
-
-/// Removes newly installed staging storage credentials if write planning fails before
-/// returning a physical/logical write plan.
-struct StagedCredentialsCleanupGuard<'a> {
-    ctx: &'a SessionContext,
-    table: Option<Vec<String>>,
-}
-
-impl<'a> StagedCredentialsCleanupGuard<'a> {
-    fn new(ctx: &'a SessionContext) -> Self {
-        Self { ctx, table: None }
-    }
-
-    fn arm(&mut self, table: &[String]) {
-        self.table = Some(table.to_vec());
-    }
-
-    fn disarm(&mut self) {
-        self.table = None;
-    }
-}
-
-impl Drop for StagedCredentialsCleanupGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(table) = self.table.take() {
-            sail_catalog::storage_credentials::remove_table_storage_credentials(self.ctx, &table);
-        }
-    }
 }
 
 /// The write modes for all targets.
@@ -384,7 +354,6 @@ impl PlanResolver<'_> {
         let mut skip_preconditions_on_empty_exec = false;
         let mut table_replacement = None;
         let mut staged_create = None;
-        let mut staging_cleanup = StagedCredentialsCleanupGuard::new(self.ctx);
         match target {
             WriteTarget::DataSource => {
                 if !table_properties.is_empty() {
@@ -855,7 +824,11 @@ impl PlanResolver<'_> {
                         )
                         .await?;
                         if create_plan.staged.is_some() {
-                            staging_cleanup.arm(&catalog_table);
+                            create_plan.table.execution.access_cleanup =
+                                sail_catalog::storage_credentials::table_storage_credentials_cleanup(
+                                    self.ctx,
+                                    &catalog_table,
+                                );
                         }
                         // The catalog may stage the table and require properties for it.
                         if let Some(staged) = &create_plan.staged {
@@ -996,16 +969,22 @@ impl PlanResolver<'_> {
                             if let Some(mut replacement) = staged {
                                 let replacement_credentials =
                                     replacement.initial_credentials.take();
+                                let is_staged_create = matches!(
+                                    replacement.authority,
+                                    ReplacementAuthority::IcebergRestStagedCreate { .. }
+                                );
+                                let mut installed_staging = false;
                                 if let Some(execution) = replacement.authority.execution() {
                                     let initial =
                                         sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
                                             replacement_credentials,
                                             false,
                                         );
-                                    let installed_staging = matches!(
-                                        initial,
-                                        sail_catalog::storage_credentials::InitialStorageCredentials::Provided(_)
-                                    );
+                                    installed_staging = is_staged_create
+                                        && matches!(
+                                            initial,
+                                            sail_catalog::storage_credentials::InitialStorageCredentials::Provided(_)
+                                        );
                                     sail_catalog::storage_credentials::install_execution_storage_credentials(
                                         self.ctx,
                                         &catalog_table,
@@ -1016,9 +995,15 @@ impl PlanResolver<'_> {
                                         initial,
                                     )
                                     .await?;
-                                    if installed_staging {
-                                        staging_cleanup.arm(&catalog_table);
-                                    }
+                                }
+                                if installed_staging
+                                    && let Some(execution) = replacement.authority.execution_mut()
+                                {
+                                    execution.access_cleanup =
+                                        sail_catalog::storage_credentials::table_storage_credentials_cleanup(
+                                            self.ctx,
+                                            &catalog_table,
+                                        );
                                 }
                                 sink_info.options.push(OptionLayer::OptionList {
                                     items: vec![("path".to_string(), replacement.location.clone())],
@@ -1112,7 +1097,6 @@ impl PlanResolver<'_> {
             .get_data_source(&write_format)?
             .create_writer(&self.ctx.state(), sink_info)
             .await?;
-        staging_cleanup.disarm();
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(
                 BarrierNode::new(preconditions, Arc::new(plan))
@@ -2675,6 +2659,7 @@ impl TableInfo {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use datafusion::execution::context::SessionConfig;
+    use datafusion::prelude::SessionContext;
     use object_store::ObjectStore;
     use object_store::memory::InMemory;
     use sail_catalog::testing::{

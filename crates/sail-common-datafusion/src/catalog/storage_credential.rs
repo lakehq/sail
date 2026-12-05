@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 
 use url::Url;
 
@@ -160,11 +163,91 @@ pub struct ScopedTableStorageCredentials {
     pub credentials: TableStorageCredentials,
 }
 
+struct TableAccessCleanupInner {
+    cleanup: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
+}
+
+impl TableAccessCleanupInner {
+    fn run_now(&self) {
+        // Recover from lock poisoning rather than panicking inside cleanup or Drop.
+        let cleanup = match self.cleanup.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(cleanup) = cleanup {
+            cleanup();
+        }
+    }
+}
+
+impl Drop for TableAccessCleanupInner {
+    fn drop(&mut self) {
+        self.run_now();
+    }
+}
+
+/// Shared RAII handle that runs an idempotent cleanup callback at most once, either
+/// explicitly via [`Self::run_now`] or automatically when the last clone is dropped.
+///
+/// Cloning shares ownership of the same cleanup action, so temporary plan clones
+/// created during optimization or physical planning do not trigger cleanup while a
+/// live plan still holds a clone.
+#[derive(Clone)]
+pub struct TableAccessCleanup(Arc<TableAccessCleanupInner>);
+
+impl TableAccessCleanup {
+    pub fn new(cleanup: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(TableAccessCleanupInner {
+            cleanup: Mutex::new(Some(Box::new(cleanup))),
+        }))
+    }
+
+    /// Runs the cleanup callback synchronously if it has not already been executed.
+    pub fn run_now(&self) {
+        self.0.run_now();
+    }
+}
+
+impl fmt::Debug for TableAccessCleanup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TableAccessCleanup")
+    }
+}
+
+impl PartialEq for TableAccessCleanup {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for TableAccessCleanup {}
+
+impl Hash for TableAccessCleanup {
+    fn hash<H: Hasher>(&self, _state: &mut H) {}
+}
+
+impl PartialOrd for TableAccessCleanup {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TableAccessCleanup {
+    fn cmp(&self, _other: &Self) -> Ordering {
+        Ordering::Equal
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-    use super::{canonical_storage_key, canonical_storage_location, canonical_storage_scheme};
+    use super::{
+        TableAccessCleanup, canonical_storage_key, canonical_storage_location,
+        canonical_storage_scheme,
+    };
 
     #[test]
     fn canonical_storage_scheme_normalizes_aliases_and_case() {
@@ -270,5 +353,47 @@ mod tests {
             canonical_storage_key(&gs_lower)
         );
         Ok(())
+    }
+
+    #[test]
+    fn table_access_cleanup_runs_once_via_run_now_and_ignores_subsequent_drops() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_clone = Arc::clone(&count);
+        let cleanup = TableAccessCleanup::new(move || {
+            count_clone.fetch_add(1, AtomicOrdering::SeqCst);
+        });
+        let clone_a = cleanup.clone();
+        let clone_b = cleanup.clone();
+
+        drop(clone_a);
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 0);
+
+        cleanup.run_now();
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 1);
+
+        // Subsequent explicit calls and drops of remaining clones are no-ops.
+        cleanup.run_now();
+        clone_b.run_now();
+        drop(clone_b);
+        drop(cleanup);
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[test]
+    fn table_access_cleanup_runs_once_when_last_clone_drops() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_clone = Arc::clone(&count);
+        let cleanup = TableAccessCleanup::new(move || {
+            count_clone.fetch_add(1, AtomicOrdering::SeqCst);
+        });
+        let temp_clone = cleanup.clone();
+
+        // Dropping a temporary clone while a live handle remains must not evict prematurely.
+        drop(temp_clone);
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 0);
+
+        // Dropping the final handle evicts immediately.
+        drop(cleanup);
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 1);
     }
 }

@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
+
 use serde::{Deserialize, Serialize};
 
 use super::delta::DeltaCatalogState;
+use super::storage_credential::TableAccessCleanup;
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CatalogProviderId(pub String);
@@ -226,7 +230,7 @@ pub enum LocationPolicyDecision {
     Unknown,
 }
 
-#[derive(Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LakehouseExecutionContext {
     pub catalog_provider_id: CatalogProviderId,
     pub catalog_table: Vec<String>,
@@ -248,6 +252,105 @@ pub struct LakehouseExecutionContext {
     /// table was resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta: Option<DeltaCatalogState>,
+    /// Runtime RAII cleanup handle (for example, evicting staged storage credentials
+    /// when a staged write finishes or its plan is dropped without executing).
+    /// Never serialized into plans and excluded from structural equality, hashing,
+    /// ordering, and explain output.
+    #[serde(skip)]
+    pub access_cleanup: Option<TableAccessCleanup>,
+}
+
+impl PartialEq for LakehouseExecutionContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.catalog_provider_id == other.catalog_provider_id
+            && self.catalog_table == other.catalog_table
+            && self.table_identity == other.table_identity
+            && self.operation == other.operation
+            && self.format == other.format
+            && self.authority == other.authority
+            && self.pointer == other.pointer
+            && self.commit == other.commit
+            && self.scan == other.scan
+            && self.access_session == other.access_session
+            && self.rest_session == other.rest_session
+            && self.versioned_catalog == other.versioned_catalog
+            && self.cross_format == other.cross_format
+            && self.governance == other.governance
+            && self.capability_fingerprint == other.capability_fingerprint
+            && self.delta == other.delta
+    }
+}
+
+impl Eq for LakehouseExecutionContext {}
+
+impl Hash for LakehouseExecutionContext {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.catalog_provider_id.hash(state);
+        self.catalog_table.hash(state);
+        self.table_identity.hash(state);
+        self.operation.hash(state);
+        self.format.hash(state);
+        self.authority.hash(state);
+        self.pointer.hash(state);
+        self.commit.hash(state);
+        self.scan.hash(state);
+        self.access_session.hash(state);
+        self.rest_session.hash(state);
+        self.versioned_catalog.hash(state);
+        self.cross_format.hash(state);
+        self.governance.hash(state);
+        self.capability_fingerprint.hash(state);
+        self.delta.hash(state);
+    }
+}
+
+impl PartialOrd for LakehouseExecutionContext {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (
+            (
+                &self.catalog_provider_id,
+                &self.catalog_table,
+                &self.table_identity,
+                &self.operation,
+                &self.format,
+                &self.authority,
+                &self.pointer,
+                &self.commit,
+            ),
+            (
+                &self.scan,
+                &self.access_session,
+                &self.rest_session,
+                &self.versioned_catalog,
+                &self.cross_format,
+                &self.governance,
+                &self.capability_fingerprint,
+                &self.delta,
+            ),
+        )
+            .partial_cmp(&(
+                (
+                    &other.catalog_provider_id,
+                    &other.catalog_table,
+                    &other.table_identity,
+                    &other.operation,
+                    &other.format,
+                    &other.authority,
+                    &other.pointer,
+                    &other.commit,
+                ),
+                (
+                    &other.scan,
+                    &other.access_session,
+                    &other.rest_session,
+                    &other.versioned_catalog,
+                    &other.cross_format,
+                    &other.governance,
+                    &other.capability_fingerprint,
+                    &other.delta,
+                ),
+            ))
+    }
 }
 
 // The context is shown in query plans, where the state of a Delta table in its catalog is
@@ -271,6 +374,7 @@ impl std::fmt::Debug for LakehouseExecutionContext {
             governance,
             capability_fingerprint,
             delta,
+            access_cleanup: _,
         } = self;
         let mut out = f.debug_struct("LakehouseExecutionContext");
         out.field("catalog_provider_id", catalog_provider_id)
@@ -400,7 +504,13 @@ impl LakehouseExecutionContext {
             governance: None,
             capability_fingerprint: CapabilityFingerprint(fingerprint),
             delta: None,
+            access_cleanup: None,
         }
+    }
+
+    pub fn with_access_cleanup(mut self, cleanup: Option<TableAccessCleanup>) -> Self {
+        self.access_cleanup = cleanup;
+        self
     }
 
     pub fn catalog_table(&self) -> &[String] {
@@ -501,5 +611,46 @@ mod tests {
         assert_eq!(session.scan_planning_mode, None);
         assert_eq!(session.storage_credential_count, 0);
         assert!(!session.remote_signing_enabled);
+    }
+
+    #[test]
+    fn access_cleanup_is_transparent_to_equality_hash_debug_and_serde() {
+        use std::collections::hash_map::DefaultHasher;
+
+        let plain = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("catalog".to_string()),
+            vec!["catalog".to_string(), "ns".to_string(), "tbl".to_string()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some("s3://bucket/ns/tbl".to_string()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::IcebergRest,
+                commit: CommitAuthority::IcebergRestCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        let with_cleanup = plain
+            .clone()
+            .with_access_cleanup(Some(TableAccessCleanup::new(|| {})));
+
+        assert_eq!(plain, with_cleanup);
+        assert_eq!(plain.partial_cmp(&with_cleanup), Some(Ordering::Equal));
+        assert_eq!(format!("{plain:?}"), format!("{with_cleanup:?}"));
+
+        let hash_of = |value: &LakehouseExecutionContext| {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash_of(&plain), hash_of(&with_cleanup));
+
+        let json = serde_json::to_string(&with_cleanup).unwrap();
+        let decoded: LakehouseExecutionContext = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, plain);
+        assert!(decoded.access_cleanup.is_none());
     }
 }

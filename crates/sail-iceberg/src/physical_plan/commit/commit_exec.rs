@@ -770,34 +770,67 @@ impl ExecutionPlan for IcebergCommitExec {
         }
 
         struct StagedCreateCleanupGuard {
-            context: Arc<TaskContext>,
-            catalog_table: Option<Vec<String>>,
+            cleanup: Option<sail_common_datafusion::catalog::TableAccessCleanup>,
+            fallback: Option<(Arc<TaskContext>, Vec<String>)>,
         }
 
-        impl Drop for StagedCreateCleanupGuard {
-            fn drop(&mut self) {
-                if let Some(catalog_table) = self.catalog_table.take() {
+        impl StagedCreateCleanupGuard {
+            fn new(exec: &IcebergCommitExec, context: &Arc<TaskContext>) -> Self {
+                let cleanup = exec
+                    .table_replacement
+                    .as_ref()
+                    .and_then(|replacement| replacement.catalog.authority.execution())
+                    .and_then(|execution| execution.access_cleanup.clone())
+                    .or_else(|| {
+                        exec.lakehouse_table
+                            .as_ref()
+                            .and_then(|execution| execution.access_cleanup.clone())
+                    });
+                // When IcebergCommitExec crossed a protobuf codec boundary (e.g. driver
+                // stage execution in cluster mode), the non-serialized `access_cleanup`
+                // handle is absent on the decoded node; fall back to evicting by table
+                // owner directly from this TaskContext's session extensions.
+                let fallback = if cleanup.is_none() {
+                    exec.table_replacement
+                        .as_ref()
+                        .filter(|replacement| {
+                            matches!(
+                                replacement.catalog.authority,
+                                sail_common_datafusion::catalog::ReplacementAuthority::IcebergRestStagedCreate { .. }
+                            )
+                        })
+                        .map(|replacement| {
+                            (
+                                Arc::clone(context),
+                                replacement.catalog.catalog_table.clone(),
+                            )
+                        })
+                } else {
+                    None
+                };
+                Self { cleanup, fallback }
+            }
+
+            fn run_now(&mut self) {
+                if let Some(cleanup) = self.cleanup.take() {
+                    cleanup.run_now();
+                }
+                if let Some((context, catalog_table)) = self.fallback.take() {
                     sail_catalog::storage_credentials::remove_table_storage_credentials(
-                        self.context.as_ref(),
+                        context.as_ref(),
                         &catalog_table,
                     );
                 }
             }
         }
 
-        let staged_cleanup = StagedCreateCleanupGuard {
-            context: Arc::clone(&context),
-            catalog_table: self
-                .table_replacement
-                .as_ref()
-                .filter(|replacement| {
-                    matches!(
-                        replacement.catalog.authority,
-                        sail_common_datafusion::catalog::ReplacementAuthority::IcebergRestStagedCreate { .. }
-                    )
-                })
-                .map(|replacement| replacement.catalog.catalog_table.clone()),
-        };
+        impl Drop for StagedCreateCleanupGuard {
+            fn drop(&mut self) {
+                self.run_now();
+            }
+        }
+
+        let mut staged_cleanup = StagedCreateCleanupGuard::new(self, &context);
 
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
@@ -1497,8 +1530,9 @@ impl ExecutionPlan for IcebergCommitExec {
         };
 
         let future = async move {
-            let _staged_cleanup = staged_cleanup;
-            future.await
+            let result = future.await;
+            staged_cleanup.run_now();
+            result
         };
 
         let stream = once(future);

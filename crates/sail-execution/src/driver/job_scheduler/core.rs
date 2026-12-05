@@ -13,9 +13,12 @@ use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use indexmap::{IndexMap, IndexSet};
 use log::{debug, warn};
 use sail_common::actor::ActorContext;
+use sail_common_datafusion::catalog::TableAccessCleanup;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::listing::commit::{AbortedWriteCleanup, FileWriteCommitExec};
+use sail_delta_lake::physical_plan::DeltaCommitExec;
+use sail_iceberg::physical_plan::IcebergCommitExec;
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
 use sail_telemetry::events::SystemEventReporter;
@@ -73,11 +76,13 @@ impl JobScheduler {
         )?;
         debug!("job {job_id} job graph \n{graph}");
         let (context, abort_cleanups) = Self::register_abort_cleanups(&graph, &context)?;
+        let access_cleanups = Self::collect_access_cleanups(&graph)?;
 
         let (output, stream) =
             build_job_output(ctx, job_id, graph.schema().clone(), self.shutdown.clone());
         let mut descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
         descriptor.abort_cleanups = abort_cleanups;
+        descriptor.access_cleanups = access_cleanups;
         self.jobs.insert(job_id, descriptor);
 
         if let Some(job) = self.jobs.get(&job_id) {
@@ -165,6 +170,36 @@ impl JobScheduler {
             })
             .collect();
         Ok((context, abort_cleanups))
+    }
+
+    fn collect_access_cleanups(graph: &JobGraph) -> ExecutionResult<Vec<TableAccessCleanup>> {
+        let mut cleanups = Vec::new();
+        for stage in graph.stages() {
+            stage.plan.apply(|node| {
+                if let Some(commit) = node.downcast_ref::<IcebergCommitExec>() {
+                    if let Some(cleanup) = commit
+                        .table_replacement()
+                        .and_then(|replacement| replacement.catalog.authority.execution())
+                        .and_then(|execution| execution.access_cleanup.clone())
+                        .or_else(|| {
+                            commit
+                                .lakehouse_table()
+                                .and_then(|execution| execution.access_cleanup.clone())
+                        })
+                    {
+                        cleanups.push(cleanup);
+                    }
+                } else if let Some(commit) = node.downcast_ref::<DeltaCommitExec>()
+                    && let Some(cleanup) = commit
+                        .lakehouse_table()
+                        .and_then(|execution| execution.access_cleanup.clone())
+                {
+                    cleanups.push(cleanup);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        Ok(cleanups)
     }
 
     pub fn update_task(
@@ -259,6 +294,7 @@ impl JobScheduler {
             .iter()
             .any(|x| matches!(x.state, TaskRegionState::Failed))
         {
+            job.run_access_cleanups();
             let cause = Self::infer_job_failure_cause(job);
             if let JobState::Running { output, .. } = &job.state {
                 actions.push(JobAction::FailJobOutput {
@@ -288,6 +324,7 @@ impl JobScheduler {
             .iter()
             .all(|x| matches!(x.state, TaskRegionState::Succeeded))
         {
+            job.run_access_cleanups();
             // This drops `JobOutputManager` in the job state,
             // so that `JobOutputStream` turns to the draining state as well.
             job.state = JobState::Draining;
@@ -386,6 +423,7 @@ impl JobScheduler {
             }
         };
         let mut actions = vec![];
+        job.run_access_cleanups();
         if let JobState::Running { output, .. } = &job.state {
             actions.push(JobAction::FailJobOutput {
                 handle: output.handle(),
@@ -850,6 +888,7 @@ impl JobScheduler {
             warn!("job {job_id} not found");
             return vec![];
         };
+        job.run_access_cleanups();
         let abort_cleanups = if outcome != JobOutputOutcome::Completed {
             job.aborted = true;
             job.abort_cleanups
@@ -981,6 +1020,7 @@ impl JobScheduler {
         let event_reporter = self.event_reporter.clone();
         let session_id = self.options.session_id.clone();
         for (job_id, job) in self.jobs.iter_mut() {
+            job.run_access_cleanups();
             let job_id = u64::from(*job_id);
             if matches!(job.state, JobState::Running { .. } | JobState::Draining) {
                 if !job.aborted {

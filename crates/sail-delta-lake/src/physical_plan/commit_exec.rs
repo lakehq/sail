@@ -326,7 +326,11 @@ impl DeltaCommitExec {
             .map_err(|e| DataFusionError::External(Box::new(e)));
         // Staging routes are scoped to the staging table ID and must be removed once
         // registration finishes (whether it succeeded or failed).
-        remove_table_storage_credentials(context.as_ref(), staged_table.catalog_table());
+        if let Some(cleanup) = &staged_table.access_cleanup {
+            cleanup.run_now();
+        } else {
+            remove_table_storage_credentials(context.as_ref(), staged_table.catalog_table());
+        }
         result?;
         Ok(())
     }
@@ -584,6 +588,48 @@ impl ExecutionPlan for DeltaCommitExec {
             );
         }
 
+        struct StagedCreateCleanupGuard {
+            cleanup: Option<sail_common_datafusion::catalog::TableAccessCleanup>,
+            fallback: Option<(Arc<TaskContext>, Vec<String>)>,
+        }
+
+        impl StagedCreateCleanupGuard {
+            fn new(
+                staged_table: Option<&LakehouseExecutionContext>,
+                context: &Arc<TaskContext>,
+            ) -> Self {
+                let cleanup = staged_table.and_then(|table| table.access_cleanup.clone());
+                let fallback = if cleanup.is_none() {
+                    staged_table.map(|table| (Arc::clone(context), table.catalog_table().to_vec()))
+                } else {
+                    None
+                };
+                Self { cleanup, fallback }
+            }
+
+            fn run_now(&mut self) {
+                if let Some(cleanup) = self.cleanup.take() {
+                    cleanup.run_now();
+                }
+                if let Some((context, catalog_table)) = self.fallback.take() {
+                    remove_table_storage_credentials(context.as_ref(), &catalog_table);
+                }
+            }
+        }
+
+        impl Drop for StagedCreateCleanupGuard {
+            fn drop(&mut self) {
+                self.run_now();
+            }
+        }
+
+        // The write creates the table that the catalog staged, and the catalog registers
+        // the table after the commit.
+        let staged_table = self.lakehouse_table.clone().filter(|context| {
+            !self.table_exists && context.operation == LakehouseOperation::Create
+        });
+        let mut staged_cleanup = StagedCreateCleanupGuard::new(staged_table.as_ref(), &context);
+
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
         let output_rows = MetricBuilder::new(&self.metrics).output_rows(partition);
@@ -599,14 +645,6 @@ impl ExecutionPlan for DeltaCommitExec {
         let commit_context = self.commit_context.clone();
         let lakehouse_table = self.lakehouse_table.clone();
         let output = self.output;
-        // The write creates the table that the catalog staged, and the catalog registers
-        // the table after the commit.
-        let staged_table = lakehouse_table
-            .clone()
-            .filter(|context| !table_exists && context.operation == LakehouseOperation::Create);
-        let cleanup = staged_table
-            .clone()
-            .map(|staged| (staged, Arc::clone(&context)));
         let future = async move {
             let _elapsed_compute_timer = elapsed_compute.timer();
             let storage_config = StorageConfig;
@@ -1121,15 +1159,11 @@ impl ExecutionPlan for DeltaCommitExec {
             Ok(result)
         };
 
-        // A table that the catalog staged is not registered when the write fails, so the
-        // write stops using the storage credentials of the staged table.
+        // Evict staging credentials synchronously once the commit finishes (whether it
+        // succeeded, failed, or was cancelled) before yielding to the next statement.
         let future = async move {
             let result = future.await;
-            if result.is_err()
-                && let Some((staged_table, context)) = &cleanup
-            {
-                remove_table_storage_credentials(context.as_ref(), staged_table.catalog_table());
-            }
+            staged_cleanup.run_now();
             result
         };
         let stream = stream::once(future);

@@ -18,7 +18,7 @@ use sail_common_datafusion::catalog::iceberg::is_iceberg_table_marker;
 use sail_common_datafusion::catalog::managed::metadata_location_value;
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, CommitAuthority, LakehouseExecutionContext, MetadataPointerAuthority,
-    ReplacementAuthority, ScanAuthority,
+    ScanAuthority,
 };
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
@@ -77,45 +77,6 @@ use crate::utils::partition_transform::{
 };
 
 const MAX_ALTER_TABLE_PROPERTIES_COMMIT_RETRIES: usize = 5;
-
-/// Evicts staged REST table creation credentials if write planning fails before
-/// handing ownership off to execution (`IcebergCommitExec`).
-struct StagedCreatePlanCleanupGuard<'a> {
-    ctx: &'a dyn Session,
-    catalog_table: Option<Vec<String>>,
-}
-
-impl<'a> StagedCreatePlanCleanupGuard<'a> {
-    fn new(ctx: &'a dyn Session, mode: &SinkMode) -> Self {
-        let catalog_table = match mode {
-            SinkMode::ReplaceTable(replacement)
-                if matches!(
-                    replacement.authority,
-                    ReplacementAuthority::IcebergRestStagedCreate { .. }
-                ) =>
-            {
-                Some(replacement.catalog_table.clone())
-            }
-            _ => None,
-        };
-        Self { ctx, catalog_table }
-    }
-
-    fn disarm(&mut self) {
-        self.catalog_table = None;
-    }
-}
-
-impl Drop for StagedCreatePlanCleanupGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(catalog_table) = self.catalog_table.take() {
-            sail_catalog::storage_credentials::remove_table_storage_credentials(
-                &self.ctx,
-                &catalog_table,
-            );
-        }
-    }
-}
 
 /// Iceberg implementation of [`LakeSource`].
 #[derive(Debug, Default)]
@@ -177,7 +138,6 @@ impl DataSource for IcebergLakeSource {
     }
 
     async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
-        let mut staged_cleanup = StagedCreatePlanCleanupGuard::new(ctx, &info.mode);
         self.validate_write_options(
             ctx,
             &info.options,
@@ -226,7 +186,6 @@ impl DataSource for IcebergLakeSource {
                 },
             )?),
         });
-        staged_cleanup.disarm();
         Ok(plan)
     }
 }
@@ -1003,15 +962,57 @@ fn validate_scoped_overwrite_table(mode: &PhysicalSinkMode, table_exists: bool) 
     Ok(())
 }
 
+fn run_write_node_access_cleanups(options: &IcebergWriteNodeOptions) {
+    if let Some(cleanup) = options
+        .lakehouse_table
+        .as_ref()
+        .and_then(|execution| execution.access_cleanup.as_ref())
+    {
+        cleanup.run_now();
+    }
+    match &options.mode {
+        SinkMode::ReplaceTable(replacement) => {
+            if let Some(cleanup) = replacement
+                .authority
+                .execution()
+                .and_then(|execution| execution.access_cleanup.as_ref())
+            {
+                cleanup.run_now();
+            }
+        }
+        SinkMode::CreateStagedTable { info, .. } => {
+            if let Some(cleanup) = info
+                .lakehouse_table
+                .as_ref()
+                .and_then(|execution| execution.access_cleanup.as_ref())
+            {
+                cleanup.run_now();
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) async fn plan_iceberg_write(
     ctx: &dyn Session,
     logical_input: &LogicalPlan,
     physical_input: Arc<dyn ExecutionPlan>,
     node: &IcebergWriteNode,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    use datafusion::physical_plan::empty::EmptyExec;
+    let result = plan_iceberg_write_inner(ctx, logical_input, physical_input, node).await;
+    if result.is_err() {
+        run_write_node_access_cleanups(node.options());
+    }
+    result
+}
 
-    let mut staged_cleanup = StagedCreatePlanCleanupGuard::new(ctx, &node.options().mode);
+async fn plan_iceberg_write_inner(
+    ctx: &dyn Session,
+    logical_input: &LogicalPlan,
+    physical_input: Arc<dyn ExecutionPlan>,
+    node: &IcebergWriteNode,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_plan::empty::EmptyExec;
 
     let IcebergWriteNodeOptions {
         output,
@@ -1448,7 +1449,6 @@ pub(crate) async fn plan_iceberg_write(
     } else {
         builder.build().await?
     };
-    staged_cleanup.disarm();
     Ok(plan)
 }
 
@@ -2537,6 +2537,7 @@ mod tests {
 
         use datafusion::execution::context::SessionConfig;
         use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
         use datafusion::prelude::SessionContext;
         use datafusion_common::ToDFSchema;
         use datafusion_expr::EmptyRelation;
@@ -2546,11 +2547,12 @@ mod tests {
         use sail_catalog::provider::{CatalogProvider, Namespace};
         use sail_catalog::storage_credentials::{
             InitialStorageCredentials, install_execution_storage_credentials,
+            table_storage_credentials_cleanup,
         };
         use sail_catalog_memory::MemoryCatalogProvider;
         use sail_common_datafusion::catalog::{
-            ScopedTableStorageCredentials, StorageAccess, StorageCredential, TableReplacement,
-            TableStorageCredentials,
+            ReplacementAuthority, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
+            TableReplacement, TableStorageCredentials,
         };
         use sail_object_store::{VendedObjectStores, VendedStoreFactory};
 
@@ -2660,6 +2662,9 @@ mod tests {
             )
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let exec_with_cleanup = execution
+                .clone()
+                .with_access_cleanup(table_storage_credentials_cleanup(&ctx, &catalog_table));
 
             let store_before = ctx
                 .runtime_env()
@@ -2715,7 +2720,7 @@ mod tests {
                     catalog_table: catalog_table.clone(),
                     authority: ReplacementAuthority::IcebergRestStagedCreate {
                         metadata_json,
-                        execution: execution.clone(),
+                        execution: exec_with_cleanup.clone(),
                     },
                     require_existing: false,
                     existing: false,
@@ -2735,12 +2740,17 @@ mod tests {
                 options: vec![OptionLayer::OptionList {
                     items: vec![("path".to_string(), location.to_string())],
                 }],
-                lakehouse_table: Some(execution.clone()),
+                lakehouse_table: Some(exec_with_cleanup),
                 snapshot_pins: None,
             };
 
             let state = ctx.state();
             let logical_write = IcebergLakeSource.create_writer(&state, sink_info).await?;
+
+            // Cloning the logical plan (as optimizer rules do) and dropping the temporary
+            // clone must NOT evict credentials while the live plan remains.
+            let temporary_clone = logical_write.clone();
+            drop(temporary_clone);
 
             // Logical `create_writer` succeeded, so staging credentials remain active for physical planning.
             let store_after_logical = ctx
@@ -2753,21 +2763,24 @@ mod tests {
                 "staging credentials must remain active after logical create_writer succeeds"
             );
 
-            let LogicalPlan::Extension(ext) = &logical_write else {
-                return plan_err!("expected Extension logical plan from create_writer");
-            };
-            let Some(write_node) = ext.node.as_any().downcast_ref::<IcebergWriteNode>() else {
-                return plan_err!("expected IcebergWriteNode from create_writer");
-            };
+            {
+                let LogicalPlan::Extension(ext) = &logical_write else {
+                    return plan_err!("expected Extension logical plan from create_writer");
+                };
+                let Some(write_node) = ext.node.as_any().downcast_ref::<IcebergWriteNode>() else {
+                    return plan_err!("expected IcebergWriteNode from create_writer");
+                };
 
-            match plan_iceberg_write(&state, &logical_input, physical_input, write_node).await {
-                Err(err) => assert!(
-                    err.to_string().contains(expected_error),
-                    "expected `{expected_error}`, got `{err}`"
-                ),
-                Ok(_) => return plan_err!("expected staged create physical planning to fail"),
+                match plan_iceberg_write(&state, &logical_input, physical_input, write_node).await {
+                    Err(err) => assert!(
+                        err.to_string().contains(expected_error),
+                        "expected `{expected_error}`, got `{err}`"
+                    ),
+                    Ok(_) => return plan_err!("expected staged create physical planning to fail"),
+                }
             }
-
+            // Physical planning failure evicts staged credentials immediately, even before
+            // the caller drops the logical plan.
             let store_after_plan_fail = ctx
                 .runtime_env()
                 .object_store_registry
@@ -2777,7 +2790,199 @@ mod tests {
                 store_after_plan_fail.get(&probe_path).await.is_err(),
                 "staging credentials must be evicted when physical planning fails ({expected_error})"
             );
+            // Dropping the logical plan afterward is an idempotent no-op.
+            drop(logical_write);
+            let store_after_drop = ctx
+                .runtime_env()
+                .object_store_registry
+                .get_store(&table_url)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            assert!(
+                store_after_drop.get(&probe_path).await.is_err(),
+                "staging credentials must remain evicted after dropping failed logical plan ({expected_error})"
+            );
         }
+
+        // Verify dropping an unexecuted logical plan (e.g. logical optimization failure)
+        // and dropping an unexecuted physical plan (e.g. EXPLAIN or physical optimization
+        // failure) both evict staged credentials immediately, while preserving them across
+        // optimizer clones and `replace_children`.
+        let valid_schema = arrow_schema_to_iceberg(input_schema.as_ref())?;
+        let valid_metadata_json = serde_json::to_string(&TableMetadata {
+            format_version: FormatVersion::V2,
+            table_uuid: None,
+            location: location.to_string(),
+            last_sequence_number: 0,
+            last_updated_ms: 0,
+            last_column_id: 1,
+            current_schema_id: valid_schema.schema_id(),
+            schemas: vec![valid_schema],
+            partition_specs: vec![PartitionSpec::unpartitioned_spec()],
+            default_spec_id: 0,
+            last_partition_id: 0,
+            properties: HashMap::new(),
+            current_snapshot_id: None,
+            next_row_id: None,
+            encryption_keys: vec![],
+            snapshots: vec![],
+            snapshot_log: vec![],
+            metadata_log: vec![],
+            sort_orders: vec![SortOrder::unsorted_order()],
+            default_sort_order_id: Some(0),
+            refs: HashMap::new(),
+            statistics: vec![],
+            partition_statistics: vec![],
+        })
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        // Case A: logical plan dropped before physical planning (logical opt failure / EXPLAIN).
+        install_execution_storage_credentials(
+            &ctx,
+            &catalog_table,
+            Some(location),
+            &execution,
+            None,
+            None,
+            InitialStorageCredentials::Provided(vec![ScopedTableStorageCredentials {
+                location: location.to_string(),
+                credentials: staging_creds.clone(),
+            }]),
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let exec_with_cleanup = execution
+            .clone()
+            .with_access_cleanup(table_storage_credentials_cleanup(&ctx, &catalog_table));
+        let logical_input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(Arc::clone(&input_schema).to_dfschema()?),
+        });
+        let make_sink_info = |exec: LakehouseExecutionContext| SinkInfo {
+            input: logical_input.clone(),
+            identity_columns_to_track: vec![],
+            sql_insert: false,
+            mode: SinkMode::ReplaceTable(Box::new(TableReplacement {
+                migration_backup: None,
+                catalog_table: catalog_table.clone(),
+                authority: ReplacementAuthority::IcebergRestStagedCreate {
+                    metadata_json: valid_metadata_json.clone(),
+                    execution: exec.clone(),
+                },
+                require_existing: false,
+                existing: false,
+                columns: vec![],
+                location: location.to_string(),
+                format: "iceberg".to_string(),
+                partition_by: vec![],
+                sort_by: vec![],
+                properties: vec![],
+                property_updates: vec![],
+                is_external: false,
+                initial_credentials: None,
+            })),
+            partition_by: vec![],
+            bucket_by: None,
+            sort_order: vec![],
+            options: vec![OptionLayer::OptionList {
+                items: vec![("path".to_string(), location.to_string())],
+            }],
+            lakehouse_table: Some(exec),
+            snapshot_pins: None,
+        };
+        let state = ctx.state();
+        let logical_write = IcebergLakeSource
+            .create_writer(&state, make_sink_info(exec_with_cleanup))
+            .await?;
+        let store_live = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&table_url)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        assert!(store_live.get(&probe_path).await.is_ok());
+        drop(logical_write);
+        let store_after_logical_drop = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&table_url)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        assert!(
+            store_after_logical_drop.get(&probe_path).await.is_err(),
+            "dropping an unexecuted logical write plan must evict staged credentials"
+        );
+
+        // Case B: physical plan built (EXPLAIN / physical opt), rewritten via
+        // `replace_children`, then dropped without calling `execute()`.
+        install_execution_storage_credentials(
+            &ctx,
+            &catalog_table,
+            Some(location),
+            &execution,
+            None,
+            None,
+            InitialStorageCredentials::Provided(vec![ScopedTableStorageCredentials {
+                location: location.to_string(),
+                credentials: staging_creds,
+            }]),
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let exec_with_cleanup = execution
+            .clone()
+            .with_access_cleanup(table_storage_credentials_cleanup(&ctx, &catalog_table));
+        let logical_write = IcebergLakeSource
+            .create_writer(&state, make_sink_info(exec_with_cleanup))
+            .await?;
+        let physical_input: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(Arc::clone(&input_schema)));
+        let physical_plan = {
+            let LogicalPlan::Extension(ext) = &logical_write else {
+                return plan_err!("expected Extension logical plan from create_writer");
+            };
+            let Some(write_node) = ext.node.as_any().downcast_ref::<IcebergWriteNode>() else {
+                return plan_err!("expected IcebergWriteNode from create_writer");
+            };
+            plan_iceberg_write(&state, &logical_input, physical_input, write_node).await?
+        };
+        // Dropping the logical plan after physical planning must NOT evict while physical plan lives.
+        drop(logical_write);
+        let store_after_logical_drop = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&table_url)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        assert!(
+            store_after_logical_drop.get(&probe_path).await.is_ok(),
+            "staging credentials must remain active while physical plan is alive"
+        );
+        // Rewriting the physical plan via `replace_children` with a fresh child (which
+        // holds no cleanup clone of its own) and dropping the old plan must keep credentials
+        // alive until the rewritten plan itself is dropped.
+        let fresh_child: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(physical_plan.children()[0].schema()));
+        let rewritten_plan = Arc::clone(&physical_plan).replace_children(
+            vec![fresh_child],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        drop(physical_plan);
+        let store_after_rewrite = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&table_url)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        assert!(
+            store_after_rewrite.get(&probe_path).await.is_ok(),
+            "replace_children must preserve cleanup ownership"
+        );
+        drop(rewritten_plan);
+        let store_after_physical_drop = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&table_url)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        assert!(
+            store_after_physical_drop.get(&probe_path).await.is_err(),
+            "dropping an unexecuted physical write plan (EXPLAIN) must evict staged credentials"
+        );
 
         Ok(())
     }

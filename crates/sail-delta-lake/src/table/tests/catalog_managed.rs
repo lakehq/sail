@@ -2673,3 +2673,101 @@ async fn staged_table_that_the_catalog_fails_to_register_stops_using_its_storage
     let path = Path::from(format!("items/_delta_log/{}", published_commit(0)));
     assert!(store.head(&path).await.is_ok());
 }
+
+#[tokio::test]
+async fn unexecuted_staged_delta_write_plan_evicts_staging_credentials() {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::{
+        ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions,
+    };
+    use sail_catalog::storage_credentials::table_storage_credentials_cleanup;
+    use sail_common_datafusion::datasource::PhysicalSinkMode;
+    use sail_object_store::{VendedObjectStores, VendedStoreFactory};
+
+    use crate::physical_plan::{DeltaCommitContext, DeltaCommitExec};
+
+    let catalog = Arc::new(UnityManagedCatalog::new(None, None));
+    let manager = single_catalog_manager(catalog).unwrap();
+    let table = vec!["unity".to_string(), "default".into(), "items".into()];
+    let owner = format!(
+        "{:?}",
+        manager.resolve_fully_qualified_object_name(&table).unwrap()
+    );
+    let store = Arc::new(InMemory::new());
+    let factory: VendedStoreFactory = {
+        let store = store.clone();
+        Arc::new(move |_| Ok(store.clone() as Arc<dyn ObjectStore>))
+    };
+    let stores = Arc::new(VendedObjectStores::with_factory(factory));
+    let session = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_extension(Arc::new(manager))
+            .with_extension(stores.clone()),
+    );
+    let table_url = Url::parse("memory:///items/").unwrap();
+    session
+        .runtime_env()
+        .register_object_store(&table_url, Arc::new(InMemory::new()));
+    stores
+        .install(
+            session.runtime_env().object_store_registry.as_ref(),
+            &table_url,
+            &owner,
+            TableStorageCredentials {
+                credential: StorageCredential::GcsOauth {
+                    token: "token".to_string(),
+                },
+                expires_at_ms: None,
+                access: sail_common_datafusion::catalog::StorageAccess::ReadWrite,
+            },
+            Arc::new(|_| Box::pin(async { Err("not expected".to_string()) })),
+        )
+        .unwrap();
+    assert!(stores.contains(&table_url, &owner));
+
+    let mut context = LakehouseExecutionContext::catalog_table_context(
+        CatalogProviderId("unity".into()),
+        table.clone(),
+        CatalogTableIdentity {
+            table_id: Some("table-id".into()),
+            table_uri: Some(table_url.to_string()),
+        },
+        LakehouseOperation::Create,
+        LakehouseFormat::Delta,
+        LakehouseAuthority::PathManaged,
+        ScanAuthority::ClientLakeSource,
+    )
+    .with_access_cleanup(table_storage_credentials_cleanup(&session, &table));
+    context.commit = CommitAuthority::DeltaRatifiedCommit;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+    let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+    let exec: Arc<dyn ExecutionPlan> = Arc::new(DeltaCommitExec::new(
+        Arc::clone(&input),
+        table_url.clone(),
+        vec![],
+        false,
+        schema,
+        PhysicalSinkMode::ErrorIfExists,
+        None,
+        DeltaCommitContext::default(),
+        Some(context),
+    ));
+
+    // Rewriting via `replace_children` and dropping the previous plan must keep
+    // staging credentials active while the rewritten plan remains alive.
+    let rewritten = Arc::clone(&exec)
+        .replace_children(
+            vec![input],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .unwrap();
+    drop(exec);
+    assert!(stores.contains(&table_url, &owner));
+
+    // Dropping the final unexecuted plan (e.g. EXPLAIN or optimization failure)
+    // immediately evicts the staged credentials.
+    drop(rewritten);
+    assert!(!stores.contains(&table_url, &owner));
+}
