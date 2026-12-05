@@ -662,6 +662,57 @@ def test_row_tracking_parses_numeric_and_string_high_water_mark_and_rejects_malf
         assert list(_commits(bad_path)) == [0]
 
 
+def test_row_tracking_rejects_missing_materialized_column_names_on_corrupt_log(spark, tmp_path):
+    """A table whose v0 metadata enables row tracking while omitting either materialized
+    column name must fail commit-time validation on subsequent writes or property alters."""
+    single_row = spark.createDataFrame([(1,)], "id BIGINT").coalesce(1)
+    cases = [
+        ("missing_both", {"delta.enableRowTracking": "true"}, _ROW_ID_COLUMN),
+        (
+            "missing_row_id",
+            {"delta.enableRowTracking": "true", _ROW_COMMIT_VERSION_COLUMN: "_rcv"},
+            _ROW_ID_COLUMN,
+        ),
+        (
+            "missing_commit_version",
+            {"delta.enableRowTracking": "true", _ROW_ID_COLUMN: "_rid"},
+            _ROW_COMMIT_VERSION_COLUMN,
+        ),
+    ]
+    for label, configuration, expected_missing in cases:
+        corrupt_path = tmp_path / f"rt_corrupt_{label}"
+        log_dir = corrupt_path / "_delta_log"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        protocol = {
+            "protocol": {
+                "minReaderVersion": 1,
+                "minWriterVersion": 7,
+                "writerFeatures": ["appendOnly", "invariants", "rowTracking", "domainMetadata"],
+            }
+        }
+        schema = {
+            "type": "struct",
+            "fields": [{"name": "id", "type": "long", "nullable": True, "metadata": {}}],
+        }
+        metadata = {
+            "metaData": {
+                "id": str(uuid.uuid4()),
+                "format": {"provider": "parquet", "options": {}},
+                "schemaString": json.dumps(schema),
+                "partitionColumns": [],
+                "configuration": configuration,
+                "createdTime": 0,
+            }
+        }
+        (log_dir / "00000000000000000000.json").write_text(
+            json.dumps(protocol) + "\n" + json.dumps(metadata) + "\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(Exception, match=rf"{expected_missing}.*required"):
+            single_row.write.format("delta").mode("append").save(str(corrupt_path))
+        assert list(_commits(corrupt_path)) == [0]
+
+
 def test_domain_metadata_crc_fallback_and_empty_array(spark, tmp_path):
     # 1. Table with rowTracking + clustering + custom domain whose `.crc` omits optional `domainMetadata`
     # must fall back to log replay on append and preserve all live domains across full-replay UPDATE + append.

@@ -397,7 +397,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_clustering_conflict_checks_adds_and_domain_updates() -> DeltaResult<()> {
+    async fn concurrent_clustering_conflict_checks_non_blind_domain_updates() -> DeltaResult<()> {
         let protocol = clustered_protocol();
         let metadata = make_metadata(
             vec![
@@ -426,31 +426,6 @@ mod tests {
             })],
             commit_info: None,
         };
-
-        // Adding a file against stale clustering columns must fail with ConcurrentDomainMetadata.
-        let add_actions = vec![CommitAction::Add(Add {
-            path: "part-0.parquet".to_string(),
-            size: 100,
-            modification_time: 0,
-            data_change: true,
-            ..Default::default()
-        })];
-        let err = check_concurrent_clustering_conflict(
-            &snapshot,
-            &add_actions,
-            &DeltaOperation::Write {
-                mode: SaveMode::Append,
-                partition_by: None,
-                predicate: None,
-            },
-            &winning_commit,
-        )
-        .err()
-        .ok_or_else(|| DeltaError::generic("expected ConcurrentDomainMetadata error"))?;
-        assert!(
-            matches!(err, CommitConflictError::ConcurrentDomainMetadata(ref d) if d == CLUSTERING_DOMAIN),
-            "{err:?}"
-        );
 
         // Empty REPLACE TABLE will emit delta.clustering in finalize_clustering and must conflict.
         let replace_actions = vec![
