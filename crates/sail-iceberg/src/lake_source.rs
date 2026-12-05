@@ -23,7 +23,7 @@ use sail_common_datafusion::catalog::{
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     BucketBy, DataSource, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
-    create_sort_order, find_path_in_options,
+    create_sort_order, find_path_in_options, run_write_access_cleanups,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureProvider;
@@ -135,6 +135,20 @@ impl DataSource for IcebergLakeSource {
         writer_options.parquet_properties(&properties)?;
         writer_options.variant_shredding_config(&properties)?;
         Ok(())
+    }
+
+    fn supports_staged_ctas(&self, ctx: &dyn Session, options: &[OptionLayer]) -> Result<bool> {
+        let has_explicit_branch = options.iter().any(|layer| match layer {
+            OptionLayer::OptionList { items } => items
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("branch")),
+            _ => false,
+        });
+        if has_explicit_branch {
+            return Ok(false);
+        }
+        let wap = crate::wap::SessionWapConfig::from_session(ctx)?;
+        Ok(wap.wap_branch.is_none() && wap.wap_id.is_none())
     }
 
     async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
@@ -959,24 +973,6 @@ fn validate_scoped_overwrite_table(mode: &PhysicalSinkMode, table_exists: bool) 
     Ok(())
 }
 
-fn run_write_node_access_cleanups(options: &IcebergWriteNodeOptions) {
-    if let Some(cleanup) = options
-        .lakehouse_table
-        .as_ref()
-        .and_then(|execution| execution.access_cleanup.as_ref())
-    {
-        cleanup.run_now();
-    }
-    if let SinkMode::ReplaceTable(replacement) = &options.mode
-        && let Some(cleanup) = replacement
-            .authority
-            .execution()
-            .and_then(|execution| execution.access_cleanup.as_ref())
-    {
-        cleanup.run_now();
-    }
-}
-
 pub(crate) async fn plan_iceberg_write(
     ctx: &dyn Session,
     logical_input: &LogicalPlan,
@@ -985,7 +981,10 @@ pub(crate) async fn plan_iceberg_write(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let result = plan_iceberg_write_inner(ctx, logical_input, physical_input, node).await;
     if result.is_err() {
-        run_write_node_access_cleanups(node.options());
+        run_write_access_cleanups(
+            node.options().lakehouse_table.as_ref(),
+            &node.options().mode,
+        );
     }
     result
 }

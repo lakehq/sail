@@ -234,6 +234,17 @@ impl TaskRunnerActor {
             None
         };
         let mut action = ActorAction::Continue;
+        let failed_not_issued_routes = if matches!(status, TaskStatus::Failed)
+            && matches!(self.placement, TaskRunnerPlacement::Worker { .. })
+        {
+            self.storage_session
+                .as_ref()
+                .and_then(WorkerStorageState::session)
+                .map(WorkerStorageSession::failed_not_issued_routes)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         match &mut self.placement {
             TaskRunnerPlacement::Driver { driver } => {
                 let driver = driver.clone();
@@ -245,6 +256,7 @@ impl TaskRunnerActor {
                             status,
                             message,
                             cause,
+                            failed_not_issued_routes: Vec::new(),
                             sequence: None,
                         })
                         .await;
@@ -272,9 +284,17 @@ impl TaskRunnerActor {
                                     let key = key.clone();
                                     let message = message.clone();
                                     let cause = cause.clone();
+                                    let failed_not_issued_routes = failed_not_issued_routes.clone();
                                     async move {
                                         driver
-                                            .report_task_status(key, status, message, cause, seq)
+                                            .report_task_status(
+                                                key,
+                                                status,
+                                                message,
+                                                cause,
+                                                failed_not_issued_routes,
+                                                seq,
+                                            )
                                             .await
                                     }
                                 })

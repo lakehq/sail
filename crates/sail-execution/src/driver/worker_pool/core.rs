@@ -369,6 +369,7 @@ impl WorkerPool {
                         status: TaskStatus::Failed,
                         message: Some(format!("failed to dispatch task batch: {error}")),
                         cause: Some(CommonErrorCause::new::<PyErrExtractor>(&error)),
+                        failed_not_issued_routes: Vec::new(),
                         sequence: None,
                     });
                 }
@@ -397,6 +398,7 @@ impl WorkerPool {
                                 status: TaskStatus::Failed,
                                 message: Some(format!("failed to run task batch: {error}")),
                                 cause: Some(CommonErrorCause::new::<PyErrExtractor>(&error)),
+                                failed_not_issued_routes: Vec::new(),
                                 sequence: None,
                             })
                             .await;

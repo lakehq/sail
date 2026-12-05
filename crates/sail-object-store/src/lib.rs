@@ -12,7 +12,7 @@ pub use path::{
 };
 pub use registry::{DynamicObjectStoreRegistry, StoreWithMultipart};
 pub use vended::{
-    SessionStorageCredentialFetch, StorageCredentialFetch, StorageCredentialsError,
-    StorageCredentialsRequest, StorageRoute, StorageRoutes, VendedObjectStores, VendedStoreFactory,
-    VendedStoreRequest,
+    FailedNotIssuedRoute, SessionStorageCredentialFetch, StorageCredentialFetch,
+    StorageCredentialsError, StorageCredentialsRequest, StorageRoute, StorageRoutes,
+    VendedObjectStores, VendedStoreFactory, VendedStoreRequest,
 };

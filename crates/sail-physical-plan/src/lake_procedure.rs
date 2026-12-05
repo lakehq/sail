@@ -11,9 +11,7 @@ use datafusion::physical_plan::{
 };
 use datafusion_common::{DataFusionError, Result, internal_err};
 use sail_catalog::error::{CatalogError, CatalogObject};
-use sail_catalog::lakehouse::{
-    BeginTableAccessRequest, ResolveLakehouseTableRequest, TableAccessPurpose,
-};
+use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use sail_catalog::manager::CatalogManager;
 use sail_common_datafusion::catalog::{LakehouseFormat, LakehouseOperation, TableKind};
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
@@ -290,32 +288,18 @@ async fn prepare_table_target(
         LakeProcedureAccess::MetadataRead => TableAccessPurpose::MetadataRead,
         LakeProcedureAccess::MetadataCommit => TableAccessPurpose::Commit,
     };
-    let (lakehouse_table, session_credentials) = match manager
-        .begin_table_access(
+    let lakehouse_table =
+        sail_catalog::storage_credentials::begin_table_access_and_install_credentials(
+            context,
             table,
-            BeginTableAccessRequest {
-                context: resolved.execution.clone(),
-                purpose,
-            },
+            location.as_deref(),
+            None,
+            resolved.execution,
+            purpose,
+            resolved.initial_credentials,
         )
         .await
-    {
-        Ok(session) => (session.context, session.initial_credentials),
-        Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-            (resolved.execution.clone(), None)
-        }
-        Err(error) => return Err(catalog_error(error)),
-    };
-    let initial =
-        sail_catalog::storage_credentials::InitialStorageCredentials::from_resolved_and_session(
-            resolved.initial_credentials.clone(),
-            session_credentials,
-        );
-    sail_catalog::storage_credentials::install_table_storage_credentials(
-        context, table, &resolved, initial,
-    )
-    .await
-    .map_err(catalog_error)?;
+        .map_err(catalog_error)?;
 
     Ok(LakeProcedureExecutionTarget::Table(Box::new(SourceInfo {
         paths: location.into_iter().collect(),

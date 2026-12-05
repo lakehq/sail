@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use datafusion::execution::object_store::ObjectStoreRegistry;
 use object_store::memory::InMemory;
@@ -17,8 +18,9 @@ use super::{
 };
 use crate::vended::credentials::{FAILURE_BACKOFF, FETCH_TIMEOUT, REFRESH_INTERVAL};
 use crate::vended::{
-    SessionStorageCredentialFetch, StorageCredentialFetch, StorageCredentialsError,
-    StorageCredentialsRequest, StorageRoute, StorageRoutes, StorePairFactory, VendedObjectStores,
+    FailedNotIssuedRoute, SessionStorageCredentialFetch, StorageCredentialFetch,
+    StorageCredentialsError, StorageCredentialsRequest, StorageRoute, StorageRoutes,
+    StorePairFactory, VendedObjectStores,
 };
 
 #[tokio::test(start_paused = true)]
@@ -47,6 +49,7 @@ async fn workers_use_the_storage_credentials_of_their_session() {
             owner: "table".to_string(),
             version: 1,
             not_issued: None,
+            write_not_issued: None,
         }]
     );
     let debug = format!("{routes:?}");
@@ -229,7 +232,13 @@ async fn workers_follow_the_storage_routes_of_their_session() {
 
     let second = install(&moved);
     session
-        .install_not_issued(&session_registry, &refused, "refused", "no privilege")
+        .install_not_issued(
+            &session_registry,
+            &refused,
+            "refused",
+            StorageAccess::Read,
+            "no privilege",
+        )
         .unwrap();
     let third = session.routes().unwrap();
     assert_eq!((second.version, third.version), (2, 3));
@@ -344,7 +353,13 @@ async fn concurrent_multi_owner_routes_sharing_prefix_do_not_evict_each_other() 
 
     install("c", &other);
     session
-        .install_not_issued(&session_registry, &location, "b", "no privilege")
+        .install_not_issued(
+            &session_registry,
+            &location,
+            "b",
+            StorageAccess::Read,
+            "no privilege",
+        )
         .unwrap();
     let last = session.routes().unwrap();
     assert_eq!(owners(&last), ["a", "c", "b"]);
@@ -431,6 +446,7 @@ async fn workers_only_follow_the_storage_routes_of_their_session() {
             owner: "other".to_string(),
             version: 2,
             not_issued: None,
+            write_not_issued: None,
         }],
     };
     assert!(apply(&invalid).is_err());
@@ -490,12 +506,14 @@ async fn apply_routes_rejects_empty_token_and_is_atomic_on_partial_failure() {
                 owner: "ok".to_string(),
                 version: 1,
                 not_issued: None,
+                write_not_issued: None,
             },
             StorageRoute {
                 location: "unsupported-scheme://bucket/path".to_string(),
                 owner: "bad".to_string(),
                 version: 1,
                 not_issued: None,
+                write_not_issued: None,
             },
         ],
     };
@@ -526,12 +544,14 @@ async fn apply_routes_rejects_empty_token_and_is_atomic_on_partial_failure() {
                 owner: "new_owner".to_string(),
                 version: 2,
                 not_issued: None,
+                write_not_issued: None,
             },
             StorageRoute {
                 location: "unsupported-scheme://bucket/path".to_string(),
                 owner: "bad_owner".to_string(),
                 version: 2,
                 not_issued: None,
+                write_not_issued: None,
             },
         ],
     };
@@ -1128,28 +1148,109 @@ async fn worker_tracks_warm_read_to_read_write_upgrade_and_not_issued_fallback()
         "KEY_RW"
     );
 
-    // 3. Driver falls back to NotIssued (v3); worker switches to NotIssued and surfaces the
-    //    catalog refusal reason when ambient storage fails.
+    // 3. Driver overlays Write NotIssued (S1 -> S4, v3): wire carries `(None, Some(w))`.
+    //    Worker preserves vended Read, routes writes to NotIssued(default), and driver
+    //    rejects stale ReadWrite credential RPCs with `Unavailable` (0 catalog calls).
     session
-        .install_not_issued(&session_registry, &loc, "t_upgrade", "write declined 403")
+        .install_not_issued(
+            &session_registry,
+            &loc,
+            "t_upgrade",
+            StorageAccess::ReadWrite,
+            "write declined 403",
+        )
         .unwrap();
+    session.set_not_issued(
+        &loc,
+        "t_upgrade",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
     assert_eq!(session.routes_version(), 3);
     let routes_v3 = session.routes().unwrap();
+    assert_eq!(routes_v3.routes[0].not_issued, None);
     assert_eq!(
-        routes_v3.routes[0].not_issued.as_deref(),
+        routes_v3.routes[0].write_not_issued.as_deref(),
         Some("write declined 403")
     );
+    // Stale worker requesting `ReadWrite` in S4 gets `Unavailable` with 0 catalog calls.
+    let stale_err = session
+        .credentials(&StorageCredentialsRequest {
+            token: Arc::from(routes_v3.token.as_slice()),
+            owner: "t_upgrade".to_string(),
+            location: loc.to_string(),
+            access: StorageAccess::ReadWrite,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        stale_err,
+        StorageCredentialsError::Unavailable("write declined 403".to_string())
+    );
+    assert!(catalog_calls.lock().unwrap().is_empty());
+
     worker
         .apply_routes(&worker_registry, &routes_v3, &fetch)
         .unwrap();
-    assert!(!worker.contains(&loc, "t_upgrade"));
-    worker_store.put(&file_path, "data".into()).await.unwrap();
+    assert!(worker.contains(&loc, "t_upgrade"));
+    // Worker write goes through NotIssued(default); non-access error does not trip `failed`.
+    worker_store
+        .put(&file_path, "ambient".into())
+        .await
+        .unwrap();
     let err = worker_store
-        .get_range(&file_path, 100..200)
+        .copy(
+            &Path::from("warehouse/t_upgrade/missing.parquet"),
+            &file_path,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, object_store::Error::NotFound { .. }));
+    assert!(worker.failed_not_issued_routes().is_empty());
+
+    // Simulate a Read NotIssued (S2) failure on another owner to test structured
+    // worker -> driver invalidation round-trip alongside S4 warm Read preservation.
+    let loc_s2 = Url::parse("memory:///warehouse/t_s2").unwrap();
+    session
+        .install_not_issued(
+            &session_registry,
+            &loc_s2,
+            "t_s2",
+            StorageAccess::Read,
+            "read declined 403",
+        )
+        .unwrap();
+    session.set_not_issued(
+        &loc_s2,
+        "t_s2",
+        StorageAccess::Read,
+        Duration::from_secs(300),
+    );
+    let routes_v4 = session.routes().unwrap();
+    worker
+        .apply_routes(&worker_registry, &routes_v4, &fetch)
+        .unwrap();
+    let s2_file = Path::from("warehouse/t_s2/part-0.parquet");
+    worker_store.put(&s2_file, "data".into()).await.unwrap();
+    let err = worker_store
+        .get_range(&s2_file, 100..200)
         .await
         .unwrap_err();
     assert!(
-        err.to_string().contains("write declined 403"),
+        err.to_string().contains("read declined 403"),
         "expected catalog refusal reason on worker NotIssued route, got: {err}"
     );
+    let failed = worker.failed_not_issued_routes();
+    assert_eq!(
+        failed,
+        vec![FailedNotIssuedRoute {
+            owner: "t_s2".to_string(),
+            location: loc_s2.to_string(),
+            access: StorageAccess::Read,
+        }]
+    );
+    assert!(session.invalidate_not_issued_routes(&failed));
+    assert!(!session.is_not_issued(&loc_s2, "t_s2", StorageAccess::Read));
+    assert!(session.contains_access(&loc, "t_upgrade", StorageAccess::Read));
+    assert!(session.is_not_issued(&loc, "t_upgrade", StorageAccess::ReadWrite));
 }

@@ -7,7 +7,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -16,8 +16,12 @@ use datafusion_common::{Result as DataFusionResult, plan_datafusion_err};
 use futures::future::BoxFuture;
 use log::warn;
 use object_store::aws::{AwsCredential, AwsCredentialProvider};
-use object_store::azure::{AzureCredential, AzureCredentialProvider, MicrosoftAzureBuilder};
-use object_store::gcp::{GcpCredential, GcpCredentialProvider, GoogleCloudStorageBuilder};
+use object_store::azure::{
+    AzureConfigKey, AzureCredential, AzureCredentialProvider, MicrosoftAzureBuilder,
+};
+use object_store::gcp::{
+    GcpCredential, GcpCredentialProvider, GoogleCloudStorageBuilder, GoogleConfigKey,
+};
 use object_store::multipart::MultipartStore;
 use object_store::path::Path;
 use object_store::{ObjectStore, Result};
@@ -39,6 +43,7 @@ use crate::layers::lazy::LazyObjectStore;
 use crate::layers::logging::LoggingObjectStore;
 use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
+use crate::registry::{canonical_object_store_url, rewrite_url_scheme};
 use crate::s3::{BucketRegions, get_s3_object_store_with_credentials, validate_s3_endpoint_url};
 
 pub(super) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -63,9 +68,20 @@ pub struct StorageRoute {
     /// to access the location in this way. The workers replace the object stores of a
     /// location that the session accesses anew, e.g. for another storage.
     pub version: u64,
-    /// The reason why the catalog issued no storage credentials for the owner, in which
-    /// case the location is accessed with the storage credentials of the environment.
+    /// The reason why reads use the environment's object store (`None` when reads are vended).
     pub not_issued: Option<String>,
+    /// The reason why writes use the environment's object store (`None` when writes follow
+    /// vended credentials, or fall back to `not_issued` when `not_issued` is `Some`).
+    pub write_not_issued: Option<String>,
+}
+
+/// A `NotIssued` storage route on a worker that observed an access-related failure
+/// when falling back to environment credentials.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct FailedNotIssuedRoute {
+    pub owner: String,
+    pub location: String,
+    pub access: StorageAccess,
 }
 
 /// The storage locations that the workers of a session access in the same way as
@@ -121,27 +137,55 @@ pub enum StorageCredentialsError {
 type StoreKey = (String, String);
 type CanonicalPlace = (String, String, String);
 type SessionRouteKey = (String, CanonicalPlace);
-type NotIssuedKey = (String, StoreKey, String, StorageAccess);
+type NotIssuedKey = (SessionRouteKey, StorageAccess);
 
 #[derive(Clone)]
 struct SessionRoute {
     location: Url,
     /// The version of the routes of the session in which the route was added.
     version: u64,
-    not_issued: Option<String>,
+    /// Set when `StorageAccess::Read` was declined (or on workers, wire `route.not_issued`).
+    read_not_issued: Option<String>,
+    /// Set when `StorageAccess::ReadWrite` was declined (or on workers, wire `route.write_not_issued`).
+    write_not_issued: Option<String>,
     /// The storage credential kind this route's object stores were created for,
     /// used to refresh credentials in place without rebuilding object stores.
     kind: Option<StorageCredential>,
     /// The credentials issued for the owner, which a worker does not have.
     credentials: Option<Arc<SessionCredentials>>,
+    /// Preserved vended write `(ObjectStore, Option<MultipartStore>)` while `write_not_issued`
+    /// is overlaid on a vended `Read` route, allowing zero-rebuild restoration on `ReadWrite`
+    /// upgrade (`S4 -> S1`) or overlay-only generation cleanup.
+    vended_write: Option<StorePair>,
 }
 
 impl SessionRoute {
+    fn wire_not_issued(&self) -> Option<String> {
+        if self.credentials.is_some() {
+            None
+        } else {
+            self.read_not_issued
+                .clone()
+                .or_else(|| self.write_not_issued.clone())
+        }
+    }
+
     fn is(&self, route: &StorageRoute) -> bool {
         self.location.as_str() == route.location
             && self.version == route.version
-            && self.not_issued == route.not_issued
+            && self.read_not_issued == route.not_issued
+            && self.write_not_issued == route.write_not_issued
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct OwnerGeneration {
+    generation: u64,
+    /// `true` only when this generation was produced by overlaying `Write` `NotIssued`
+    /// onto an already-existing vended `Read` route (`S1 -> S4` or `S4 -> S4`).
+    /// `remove_if_generation` at this generation clears only the `Write` `NotIssued`
+    /// overlay (restoring `S1`) instead of wiping the pre-existing warm `Read` route.
+    write_not_issued_overlay_only: bool,
 }
 
 #[derive(Default)]
@@ -152,7 +196,7 @@ struct SessionRoutes {
     /// Monotonic counter used to assign a unique install generation per owner.
     next_generation: u64,
     /// The latest install generation recorded for each owner.
-    owner_generations: HashMap<String, u64>,
+    owner_generations: HashMap<String, OwnerGeneration>,
     /// The routes by `(owner, canonical_place)`. A single owner may have multiple
     /// prefix routes, and multiple owners may share the same canonical storage location.
     routes: HashMap<SessionRouteKey, SessionRoute>,
@@ -164,10 +208,16 @@ struct SessionRoutes {
 }
 
 impl SessionRoutes {
-    fn bump_owner_generation(&mut self, owner: &str) -> u64 {
+    fn bump_owner_generation(&mut self, owner: &str, write_not_issued_overlay_only: bool) -> u64 {
         let generation = self.next_generation.saturating_add(1);
         self.next_generation = generation;
-        self.owner_generations.insert(owner.to_string(), generation);
+        self.owner_generations.insert(
+            owner.to_string(),
+            OwnerGeneration {
+                generation,
+                write_not_issued_overlay_only,
+            },
+        );
         generation
     }
 }
@@ -182,16 +232,6 @@ fn same_token(a: &[u8], b: &[u8]) -> bool {
         .zip(b)
         .fold(0u8, |acc, (&x, &y)| acc | std::hint::black_box(x ^ y));
     std::hint::black_box(diff) == 0
-}
-
-fn canonical_url(location: &Url) -> Option<Url> {
-    let scheme = location.scheme();
-    let canonical = canonical_storage_scheme(scheme);
-    if scheme == canonical.as_ref() {
-        return None;
-    }
-    let rest = location.as_str().strip_prefix(scheme)?;
-    Url::parse(&format!("{canonical}{rest}")).ok()
 }
 
 /// The description of an object store that accesses a storage location
@@ -238,11 +278,76 @@ fn lazy_store_pair(store: impl ObjectStore + MultipartStore) -> StorePair {
     (store.clone(), Some(store))
 }
 
+fn vended_azure_builder_from_vars<I, K, V>(vars: I) -> MicrosoftAzureBuilder
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let mut builder = MicrosoftAzureBuilder::new();
+    for (key, value) in vars {
+        let key = key.as_ref();
+        if key.starts_with("AZURE_")
+            && let Ok(config_key) = key.to_ascii_lowercase().parse::<AzureConfigKey>()
+            && matches!(
+                config_key,
+                AzureConfigKey::Endpoint
+                    | AzureConfigKey::UseFabricEndpoint
+                    | AzureConfigKey::DisableTagging
+                    | AzureConfigKey::AccountName
+                    | AzureConfigKey::Client(_)
+            )
+        {
+            builder = builder.with_config(config_key, value.as_ref());
+        }
+    }
+    builder
+}
+
+fn vended_azure_builder_from_env() -> MicrosoftAzureBuilder {
+    vended_azure_builder_from_vars(
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+    )
+}
+
+fn vended_gcs_builder_from_vars<I, K, V>(vars: I) -> GoogleCloudStorageBuilder
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let mut builder = GoogleCloudStorageBuilder::new();
+    for (key, value) in vars {
+        let key = key.as_ref();
+        if key.starts_with("GOOGLE_")
+            && let Ok(config_key) = key.to_ascii_lowercase().parse::<GoogleConfigKey>()
+            && matches!(
+                config_key,
+                GoogleConfigKey::BaseUrl | GoogleConfigKey::Client(_)
+            )
+        {
+            builder = builder.with_config(config_key, value.as_ref());
+        }
+    }
+    builder
+}
+
+fn vended_gcs_builder_from_env() -> GoogleCloudStorageBuilder {
+    vended_gcs_builder_from_vars(
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+    )
+}
+
 fn apply_vended_azure_builder(
     builder: MicrosoftAzureBuilder,
-    url: String,
+    location: &Url,
     azure_provider: AzureCredentialProvider,
 ) -> MicrosoftAzureBuilder {
+    let url = canonical_object_store_url(location)
+        .unwrap_or_else(|| location.clone())
+        .to_string();
     builder
         .with_url(url)
         .with_credentials(azure_provider)
@@ -254,7 +359,7 @@ fn apply_vended_gcs_builder(
     location: &Url,
     gcp_provider: GcpCredentialProvider,
 ) -> GoogleCloudStorageBuilder {
-    let url = canonical_url(location)
+    let url = canonical_object_store_url(location)
         .unwrap_or_else(|| location.clone())
         .to_string();
     builder
@@ -314,14 +419,14 @@ fn create_vended_store(
                     let azure_provider: AzureCredentialProvider = Arc::new(
                         VendedCredentialAdapter::<AzureCredential>::new(provider, expected_kind),
                     );
-                    let url = location.to_string();
+                    let location = location.clone();
                     lazy_store_pair(LazyObjectStore::new(move || {
-                        let url = url.clone();
+                        let location = location.clone();
                         let azure_provider = Arc::clone(&azure_provider);
                         async move {
                             apply_vended_azure_builder(
-                                MicrosoftAzureBuilder::from_env(),
-                                url,
+                                vended_azure_builder_from_env(),
+                                &location,
                                 azure_provider,
                             )
                             .build()
@@ -340,7 +445,7 @@ fn create_vended_store(
                         let gcp_provider = Arc::clone(&gcp_provider);
                         async move {
                             apply_vended_gcs_builder(
-                                GoogleCloudStorageBuilder::from_env(),
+                                vended_gcs_builder_from_env(),
                                 &location,
                                 gcp_provider,
                             )
@@ -371,6 +476,8 @@ struct PreparedEntry {
 struct BuiltDriverRoute {
     location: Url,
     prefix: Path,
+    place: CanonicalPlace,
+    initial_access: StorageAccess,
     kind: StorageCredential,
     credentials: Arc<SessionCredentials>,
     read: Arc<dyn ObjectStore>,
@@ -379,7 +486,22 @@ struct BuiltDriverRoute {
 }
 
 enum WorkerRouteAction {
-    NotIssued(String),
+    /// Cold single-direction `NotIssued` (`S2`).
+    NotIssued {
+        access: StorageAccess,
+        reason: String,
+    },
+    /// Split `NotIssued` (`S3` or `S5`).
+    SplitNotIssued {
+        read_reason: String,
+        write_reason: String,
+    },
+    /// Vended `Read` + ambient `Write` `NotIssued` (`S4`).
+    VendedReadWriteNotIssued {
+        read: Arc<dyn ObjectStore>,
+        write_reason: String,
+    },
+    /// Vended `Read` and `Write` (`S1`).
     Vended {
         read: Arc<dyn ObjectStore>,
         write: Arc<dyn ObjectStore>,
@@ -393,7 +515,8 @@ struct BuiltWorkerRoute {
     prefix: Path,
     owner: String,
     version: u64,
-    not_issued: Option<String>,
+    read_not_issued: Option<String>,
+    write_not_issued: Option<String>,
     action: WorkerRouteAction,
 }
 
@@ -629,11 +752,10 @@ impl VendedObjectStores {
     }
 
     fn not_issued_key(location: &Url, owner: &str, access: StorageAccess) -> NotIssuedKey {
-        let (scheme, authority, path) = Self::canonical_place(location);
-        (owner.to_string(), (scheme, authority), path, access)
+        ((owner.to_string(), Self::canonical_place(location)), access)
     }
 
-    /// Whether the storage location is accessed with the credentials issued for the owner.
+    /// Whether the storage location is accessed with vended read credentials issued for `owner`.
     pub fn contains(&self, location: &Url, owner: &str) -> bool {
         let Ok(prefix) = Self::prefix(location) else {
             return false;
@@ -643,7 +765,7 @@ impl VendedObjectStores {
         }
         lock_unpoisoned(&self.stores)
             .get(&Self::key(location))
-            .is_some_and(|store| store.is_active_route(&prefix, owner))
+            .is_some_and(|store| store.is_active_read_route(&prefix, owner))
     }
 
     /// Whether the storage location is currently accessed with vended credentials
@@ -652,17 +774,22 @@ impl VendedObjectStores {
         let Ok(prefix) = Self::prefix(location) else {
             return false;
         };
+        // Canonical lock order: acquire `session` -> `stores` -> leaf locks.
+        let session = self.session();
+        let stores = lock_unpoisoned(&self.stores);
         if lock_unpoisoned(&self.storage_changed).contains(owner) {
             return false;
         }
-        // Canonical lock order: acquire `session` before `stores`.
-        let session = self.session();
         let place = Self::canonical_place(location);
         let has_access = session
             .routes
             .get(&(owner.to_string(), place))
             .is_some_and(|route| {
-                route.not_issued.is_none()
+                let side_is_vended = match access {
+                    StorageAccess::Read => route.read_not_issued.is_none(),
+                    StorageAccess::ReadWrite => route.write_not_issued.is_none(),
+                };
+                side_is_vended
                     && route
                         .credentials
                         .as_ref()
@@ -671,9 +798,12 @@ impl VendedObjectStores {
         if !has_access {
             return false;
         }
-        lock_unpoisoned(&self.stores)
+        stores
             .get(&Self::key(location))
-            .is_some_and(|store| store.is_active_route(&prefix, owner))
+            .is_some_and(|store| match access {
+                StorageAccess::Read => store.is_active_read_route(&prefix, owner),
+                StorageAccess::ReadWrite => store.is_active_write_route(&prefix, owner),
+            })
     }
 
     /// Remembers for the given time that no credentials are issued for the storage
@@ -700,6 +830,7 @@ impl VendedObjectStores {
     /// the environment fails in a way that missing access can cause, so that the catalog
     /// is asked again when the table is next used.
     pub fn is_not_issued(&self, location: &Url, owner: &str, access: StorageAccess) -> bool {
+        let stores = lock_unpoisoned(&self.stores);
         let remembered = lock_unpoisoned(&self.not_issued)
             .get(&Self::not_issued_key(location, owner, access))
             .is_some_and(|until| *until > tokio::time::Instant::now());
@@ -709,91 +840,251 @@ impl VendedObjectStores {
         let Ok(prefix) = Self::prefix(location) else {
             return true;
         };
-        !lock_unpoisoned(&self.stores)
+        !stores
             .get(&Self::key(location))
-            .is_some_and(|store| store.not_issued_failed(&prefix, owner))
+            .is_some_and(|store| store.not_issued_failed(&prefix, owner, access))
     }
 
-    /// Invalidates cached `not_issued` entries whose catalog refusal reason appears
-    /// in a failed task error message (formatted as `({reason})` by `NotIssued`).
+    /// Collects every `(owner, location, access)` on this instance whose `NotIssued`
+    /// ambient fallback observed an access-related failure.
     ///
-    /// In cluster mode, worker tasks execute against their own [`VendedObjectStores`]
-    /// instance and cannot directly flip the driver's local `not_issued_failed` flag.
-    /// Calling this on the driver when a task fails restores parity with local mode
-    /// so the next statement asks the catalog again immediately.
-    pub fn invalidate_not_issued_from_error(&self, error_message: &str) -> bool {
-        if self.routes_version.load(Ordering::Acquire) == 0 || error_message.is_empty() {
+    /// Called on workers when reporting a failed task so the driver can invalidate the
+    /// exact negative-cache entries without scraping error strings. Idempotent and
+    /// deduplicated in deterministic order.
+    pub fn failed_not_issued_routes(&self) -> Vec<FailedNotIssuedRoute> {
+        if self.routes_version.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let session = self.session();
+        let stores = lock_unpoisoned(&self.stores);
+        let mut failed = Vec::new();
+        for ((owner, _), route) in &session.routes {
+            if route.read_not_issued.is_none() && route.write_not_issued.is_none() {
+                continue;
+            }
+            let Some(store) = stores.get(&Self::key(&route.location)) else {
+                continue;
+            };
+            let Ok(prefix) = Self::prefix(&route.location) else {
+                continue;
+            };
+            if route.read_not_issued.is_some()
+                && store.not_issued_failed(&prefix, owner, StorageAccess::Read)
+            {
+                failed.push(FailedNotIssuedRoute {
+                    owner: owner.clone(),
+                    location: route.location.to_string(),
+                    access: StorageAccess::Read,
+                });
+            }
+            if route.write_not_issued.is_some()
+                && store.not_issued_failed(&prefix, owner, StorageAccess::ReadWrite)
+            {
+                failed.push(FailedNotIssuedRoute {
+                    owner: owner.clone(),
+                    location: route.location.to_string(),
+                    access: StorageAccess::ReadWrite,
+                });
+            }
+        }
+        failed.sort();
+        failed.dedup();
+        failed
+    }
+
+    /// Invalidates cached `not_issued` entries and marks the matching local `NotIssued`
+    /// route side(s) as failed based on structured worker failure reports.
+    ///
+    /// Leaves warm vended routes and the opposite access direction untouched.
+    pub fn invalidate_not_issued_routes(&self, routes: &[FailedNotIssuedRoute]) -> bool {
+        if routes.is_empty() || self.routes_version.load(Ordering::Acquire) == 0 {
             return false;
         }
-        if lock_unpoisoned(&self.not_issued).is_empty() {
-            return false;
+        // Canonical lock order: `session` -> `stores` -> single leaf lock at a time.
+        let session = self.session();
+        let stores = lock_unpoisoned(&self.stores);
+        let mut resolved = Vec::with_capacity(routes.len());
+        let mut invalidated = false;
+
+        for failed in routes {
+            let Ok(url) = Url::parse(&failed.location) else {
+                continue;
+            };
+            let Ok(req_prefix) = Self::prefix(&url) else {
+                continue;
+            };
+            let req_key = Self::key(&url);
+            let req_place = Self::canonical_place(&url);
+            let session_key = (failed.owner.clone(), req_place.clone());
+
+            // In cold single-direction states (S2/S3), workers may observe a failure on the
+            // opposite fallback direction; map it back to the driver's actual declined access.
+            let effective_access = match session.routes.get(&session_key) {
+                Some(route)
+                    if failed.access == StorageAccess::Read
+                        && route.credentials.is_none()
+                        && route.read_not_issued.is_none()
+                        && route.write_not_issued.is_some() =>
+                {
+                    StorageAccess::ReadWrite
+                }
+                Some(route)
+                    if failed.access == StorageAccess::ReadWrite
+                        && route.credentials.is_none()
+                        && route.write_not_issued.is_none()
+                        && route.read_not_issued.is_some() =>
+                {
+                    StorageAccess::Read
+                }
+                _ => failed.access,
+            };
+
+            let is_active_owner_route = session.routes.contains_key(&session_key);
+            if let Some(store) = stores.get(&req_key)
+                && store.mark_not_issued_failed(&req_prefix, &failed.owner, effective_access)
+            {
+                invalidated = true;
+            }
+            resolved.push((
+                failed.owner.as_str(),
+                req_key,
+                req_place,
+                req_prefix,
+                effective_access,
+                is_active_owner_route,
+            ));
         }
-        let matched: Vec<SessionRouteKey> = {
-            let session = self.session();
-            session
-                .routes
-                .iter()
-                .filter_map(|(key, route)| {
-                    route
-                        .not_issued
-                        .as_deref()
-                        .filter(|reason| error_contains_not_issued_reason(error_message, reason))
-                        .map(|_| key.clone())
-                })
-                .collect()
-        };
-        if matched.is_empty() {
-            return false;
+
+        if resolved.is_empty() {
+            return invalidated;
         }
+
         let mut not_issued = lock_unpoisoned(&self.not_issued);
         let before = not_issued.len();
-        not_issued.retain(|(owner, (scheme, authority), path, _), _| {
-            !matched.iter().any(|(m_owner, (m_scheme, m_auth, m_path))| {
-                m_owner == owner && m_scheme == scheme && m_auth == authority && m_path == path
-            })
-        });
-        not_issued.len() < before
+        not_issued.retain(
+            |((entry_owner, (e_scheme, e_auth, e_path)), entry_access), _| {
+                !resolved.iter().any(
+                    |(
+                        owner,
+                        req_key,
+                        req_place,
+                        req_prefix,
+                        effective_access,
+                        is_active_owner_route,
+                    )| {
+                        if entry_owner != *owner || entry_access != effective_access {
+                            return false;
+                        }
+                        if *effective_access == StorageAccess::ReadWrite && *is_active_owner_route {
+                            return true;
+                        }
+                        if *e_scheme != req_key.0 || *e_auth != req_key.1 {
+                            return false;
+                        }
+                        if *e_path == req_place.2 {
+                            return true;
+                        }
+                        // For multi-prefix Write overlays, failing on a sub-prefix also
+                        // invalidates the table root's `ReadWrite` negative-cache entry.
+                        *effective_access == StorageAccess::ReadWrite
+                            && Path::parse(e_path)
+                                .is_ok_and(|entry_prefix| req_prefix.prefix_matches(&entry_prefix))
+                    },
+                )
+            },
+        );
+        invalidated || not_issued.len() < before
     }
 
     fn clear_not_issued_state(&self, owner: &str) {
-        lock_unpoisoned(&self.not_issued).retain(|(x, _, _, _), _| x != owner);
+        lock_unpoisoned(&self.not_issued).retain(|((route_owner, _), _), _| route_owner != owner);
         lock_unpoisoned(&self.reported_refused).remove(owner);
+    }
+
+    fn clear_not_issued_state_for_access(&self, owner: &str, access: StorageAccess) {
+        let mut not_issued = lock_unpoisoned(&self.not_issued);
+        not_issued.retain(|((route_owner, _), entry_access), _| {
+            !(route_owner == owner && *entry_access == access)
+        });
+        let has_remaining = not_issued
+            .keys()
+            .any(|((route_owner, _), _)| route_owner == owner);
+        drop(not_issued);
+        if !has_remaining {
+            lock_unpoisoned(&self.reported_refused).remove(owner);
+        }
     }
 
     /// Returns the current install generation for `owner`, if any routes are installed.
     pub fn owner_generation(&self, owner: &str) -> Option<u64> {
-        self.session().owner_generations.get(owner).copied()
+        self.session()
+            .owner_generations
+            .get(owner)
+            .map(|entry| entry.generation)
     }
 
     /// Stops accessing storage locations with the credentials issued for the owner,
     /// and forgets what is remembered about the owner.
     pub fn remove(&self, owner: &str) {
-        {
-            let mut session = self.session();
-            let stores = lock_unpoisoned(&self.stores);
-            session.owner_generations.remove(owner);
-            remove_owner_routes(&stores, owner);
-            Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, Vec::new());
-        }
-        self.clear_not_issued_state(owner);
-        lock_unpoisoned(&self.storage_changed).remove(owner);
+        let _ = self.remove_inner(owner, None);
     }
 
     /// Stops accessing storage locations with the credentials issued for `owner` only if
-    /// `owner` is still at `expected_generation`. Returns `true` if the routes were removed,
-    /// or `false` if a newer install or reuse superseded `expected_generation` or the owner
-    /// was already removed.
+    /// `owner` is still at `expected_generation`. Returns `true` if the routes were removed
+    /// (or if an overlay-only `Write` `NotIssued` generation was reverted), or `false` if a
+    /// newer install or reuse superseded `expected_generation` or the owner was already removed.
     pub fn remove_if_generation(&self, owner: &str, expected_generation: u64) -> bool {
-        {
-            let mut session = self.session();
-            if session.owner_generations.get(owner).copied() != Some(expected_generation) {
+        self.remove_inner(owner, Some(expected_generation))
+    }
+
+    fn remove_inner(&self, owner: &str, expected_generation: Option<u64>) -> bool {
+        let mut session = self.session();
+        if let Some(expected) = expected_generation {
+            let Some(current) = session.owner_generations.get(owner).copied() else {
+                return false;
+            };
+            if current.generation != expected {
                 return false;
             }
-            session.owner_generations.remove(owner);
-            let stores = lock_unpoisoned(&self.stores);
-            remove_owner_routes(&stores, owner);
-            Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, Vec::new());
+            if current.write_not_issued_overlay_only {
+                let stores = lock_unpoisoned(&self.stores);
+                let version = session.version.saturating_add(1);
+                let mut reverted_any = false;
+                for ((route_owner, _), route) in &mut session.routes {
+                    if route_owner != owner || route.write_not_issued.is_none() {
+                        continue;
+                    }
+                    if let (Some((write, write_multipart)), Some(store), Ok(prefix)) = (
+                        route.vended_write.as_ref(),
+                        stores.get(&Self::key(&route.location)),
+                        Self::prefix(&route.location),
+                    ) && store.restore_vended_write(
+                        &prefix,
+                        owner,
+                        Arc::clone(write),
+                        write_multipart.clone(),
+                    ) {
+                        route.write_not_issued = None;
+                        route.version = version;
+                        reverted_any = true;
+                    }
+                }
+                if reverted_any {
+                    session.version = version;
+                    session.snapshot = None;
+                    self.routes_version.store(version, Ordering::Release);
+                    session.bump_owner_generation(owner, false);
+                    self.clear_not_issued_state_for_access(owner, StorageAccess::ReadWrite);
+                    return true;
+                }
+            }
         }
+        session.owner_generations.remove(owner);
+        let stores = lock_unpoisoned(&self.stores);
+        remove_owner_routes(&stores, owner);
+        Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, Vec::new());
+        // Clear leaf locks while still holding `session` so a concurrent install for the
+        // same owner cannot have its newer state wiped after `session` is dropped.
         self.clear_not_issued_state(owner);
         lock_unpoisoned(&self.storage_changed).remove(owner);
         true
@@ -869,11 +1160,54 @@ impl VendedObjectStores {
         Ok(prepared)
     }
 
+    fn wrap_storage_changed_fetch(
+        &self,
+        owner: &str,
+        kind: StorageCredential,
+        fetch: StorageCredentialFetch,
+    ) -> StorageCredentialFetch {
+        let owner = owner.to_string();
+        let changed = Arc::clone(&self.storage_changed);
+        Arc::new(move |access| {
+            let fetched = fetch(access);
+            let (kind, owner, changed) = (kind.clone(), owner.clone(), Arc::clone(&changed));
+            Box::pin(async move {
+                let credentials = fetched.await?;
+                if credentials.credential.is_for_storage_of(&kind) {
+                    return Ok(credentials);
+                }
+                lock_unpoisoned(&changed).insert(owner);
+                Err(
+                    "the catalog issued a storage credential for another storage than \
+                     before, which is used when the table is next used"
+                        .to_string(),
+                )
+            })
+        })
+    }
+
+    fn is_write_not_issued_active(
+        &self,
+        store: &PrefixRoutingObjectStore,
+        prefix: &Path,
+        owner: &str,
+        key: &SessionRouteKey,
+        now: tokio::time::Instant,
+    ) -> bool {
+        if store.not_issued_failed(prefix, owner, StorageAccess::ReadWrite) {
+            return false;
+        }
+        lock_unpoisoned(&self.not_issued)
+            .get(&(key.clone(), StorageAccess::ReadWrite))
+            .is_none_or(|until| *until > now)
+    }
+
     fn try_reuse_compatible_routes(&self, owner: &str, prepared: &[PreparedEntry]) -> bool {
+        let mut session = self.session();
+        let stores = lock_unpoisoned(&self.stores);
         if lock_unpoisoned(&self.storage_changed).contains(owner) {
             return false;
         }
-        let mut session = self.session();
         let existing_count = session
             .routes
             .keys()
@@ -883,39 +1217,86 @@ impl VendedObjectStores {
             return false;
         }
         let owner_key = owner.to_string();
-        let stores = lock_unpoisoned(&self.stores);
         let compatible = prepared.iter().all(|entry| {
-            session
-                .routes
-                .get(&(owner_key.clone(), entry.place.clone()))
-                .is_some_and(|route| {
-                    route.not_issued.is_none()
-                        && route.credentials.is_some()
-                        && route
-                            .kind
-                            .as_ref()
-                            .is_some_and(|k| k.is_for_storage_of(&entry.initial.credential))
-                })
-                && stores
-                    .get(&Self::key(&entry.location))
-                    .is_some_and(|store| store.is_active_route(&entry.prefix, owner))
+            let key = (owner_key.clone(), entry.place.clone());
+            let Some(route) = session.routes.get(&key) else {
+                return false;
+            };
+            if route.read_not_issued.is_some()
+                || route.credentials.is_none()
+                || !route
+                    .kind
+                    .as_ref()
+                    .is_some_and(|k| k.is_for_storage_of(&entry.initial.credential))
+            {
+                return false;
+            }
+            let Some(store) = stores.get(&Self::key(&entry.location)) else {
+                return false;
+            };
+            if !store.is_active_read_route(&entry.prefix, owner) {
+                return false;
+            }
+            if route.write_not_issued.is_some() {
+                route.vended_write.is_some()
+            } else {
+                store.is_active_write_route(&entry.prefix, owner)
+            }
         });
         if !compatible {
             return false;
         }
-        drop(stores);
+
+        let now = tokio::time::Instant::now();
         let mut changed_keys = Vec::new();
+        let mut any_write_not_issued_remaining = false;
+
         for entry in prepared {
             let key = (owner_key.clone(), entry.place.clone());
-            if let Some(credentials) = session
-                .routes
-                .get(&key)
-                .and_then(|route| route.credentials.as_ref())
-                && credentials.update_initial(entry.initial.clone())
-            {
+            let Some(store) = stores.get(&Self::key(&entry.location)) else {
+                continue;
+            };
+            let Some(route) = session.routes.get_mut(&key) else {
+                continue;
+            };
+            let Some(credentials) = route.credentials.as_ref() else {
+                continue;
+            };
+            let wrapped_fetch = self.wrap_storage_changed_fetch(
+                owner,
+                entry.initial.credential.clone(),
+                Arc::clone(&entry.fetch),
+            );
+            credentials.set_fetch(wrapped_fetch);
+            let cred_changed = credentials.update_initial(entry.initial.clone());
+
+            if route.write_not_issued.is_some() {
+                let should_restore_write = entry.initial.access == StorageAccess::ReadWrite
+                    || !self.is_write_not_issued_active(store, &entry.prefix, owner, &key, now);
+                if should_restore_write {
+                    if let Some((write, write_multipart)) = route.vended_write.as_ref() {
+                        store.restore_vended_write(
+                            &entry.prefix,
+                            owner,
+                            Arc::clone(write),
+                            write_multipart.clone(),
+                        );
+                    }
+                    route.write_not_issued = None;
+                    // Always bump `routes_version` when leaving S4 so workers drop `write_not_issued`,
+                    // even if the credential key material matches.
+                    changed_keys.push(key);
+                } else {
+                    any_write_not_issued_remaining = true;
+                    if cred_changed {
+                        changed_keys.push(key);
+                    }
+                }
+            } else if cred_changed {
                 changed_keys.push(key);
             }
         }
+
         if !changed_keys.is_empty() {
             let version = session.version.saturating_add(1);
             for key in changed_keys {
@@ -927,7 +1308,12 @@ impl VendedObjectStores {
             session.snapshot = None;
             self.routes_version.store(version, Ordering::Release);
         }
-        session.bump_owner_generation(owner);
+        session.bump_owner_generation(owner, false);
+        if any_write_not_issued_remaining {
+            self.clear_not_issued_state_for_access(owner, StorageAccess::Read);
+        } else {
+            self.clear_not_issued_state(owner);
+        }
         true
     }
 
@@ -939,34 +1325,16 @@ impl VendedObjectStores {
         let PreparedEntry {
             location,
             prefix,
-            place: _,
+            place,
             initial,
             fetch,
         } = entry;
+        let initial_access = initial.access;
         let kind = initial.credential.clone();
         // An object store keeps sending its requests to the storage that it is created
         // for, so a credential for another storage (e.g. after the endpoint of the
         // storage changed in the catalog) is not given to it.
-        let fetch: StorageCredentialFetch = {
-            let (kind, owner) = (kind.clone(), owner.to_string());
-            let changed = Arc::clone(&self.storage_changed);
-            Arc::new(move |access| {
-                let fetched = fetch(access);
-                let (kind, owner, changed) = (kind.clone(), owner.clone(), Arc::clone(&changed));
-                Box::pin(async move {
-                    let credentials = fetched.await?;
-                    if credentials.credential.is_for_storage_of(&kind) {
-                        return Ok(credentials);
-                    }
-                    lock_unpoisoned(&changed).insert(owner);
-                    Err(
-                        "the catalog issued a storage credential for another storage than \
-                         before, which is used when the table is next used"
-                            .to_string(),
-                    )
-                })
-            })
-        };
+        let fetch = self.wrap_storage_changed_fetch(owner, kind.clone(), fetch);
         // A credential that the catalog issued for writing is also the first credential
         // for writing, so that the catalog is not asked again before it expires.
         let initial_write = (initial.access == StorageAccess::ReadWrite).then(|| initial.clone());
@@ -1043,6 +1411,8 @@ impl VendedObjectStores {
         Ok(BuiltDriverRoute {
             location,
             prefix,
+            place,
+            initial_access,
             kind,
             credentials,
             read,
@@ -1063,7 +1433,6 @@ impl VendedObjectStores {
         }
         let prepared = Self::prepare_install_entries(entries)?;
         if reuse_if_compatible && self.try_reuse_compatible_routes(owner, &prepared) {
-            self.clear_not_issued_state(owner);
             return Ok(());
         }
         let built = prepared
@@ -1089,55 +1458,258 @@ impl VendedObjectStores {
 
         // All fallible work succeeded; commit mutations without failing.
         pending.commit(self, &mut stores, registry);
-        lock_unpoisoned(&self.storage_changed).remove(owner);
+        let had_storage_changed = lock_unpoisoned(&self.storage_changed).remove(owner);
+        let all_read_only = resolved
+            .iter()
+            .all(|(item, _)| item.initial_access == StorageAccess::Read);
+
+        // When upgrading S3/S5 -> S4 via `install(Read)`, preserve active `write_not_issued`
+        // (and its existing `AtomicBool` handle so a tripped flag is never reset), sharing
+        // that write overlay across all routes of `owner` (including out-of-root locations
+        // such as `write.data.path` on another bucket).
+        let now = tokio::time::Instant::now();
+        let preserved_write: Option<(String, Arc<AtomicBool>)> =
+            if !had_storage_changed && all_read_only {
+                resolved.iter().find_map(|(item, routing_store)| {
+                    let key = (owner.to_string(), item.place.clone());
+                    let matched = session
+                        .routes
+                        .get(&key)
+                        .and_then(|route| {
+                            route
+                                .write_not_issued
+                                .as_ref()
+                                .map(|reason| (key.clone(), item.prefix.clone(), reason.clone()))
+                        })
+                        .or_else(|| {
+                            session
+                                .routes
+                                .iter()
+                                .filter(|((route_owner, route_place), route)| {
+                                    route_owner == owner
+                                        && route_place.0 == item.place.0
+                                        && route_place.1 == item.place.1
+                                        && route.write_not_issued.is_some()
+                                })
+                                .find_map(|(route_key, route)| {
+                                    let route_prefix = Self::prefix(&route.location).ok()?;
+                                    if item.prefix.prefix_matches(&route_prefix) {
+                                        route.write_not_issued.as_ref().map(|reason| {
+                                            (route_key.clone(), route_prefix, reason.clone())
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                })
+                        });
+                    let (matched_key, matched_prefix, existing_reason) = matched?;
+                    if !self.is_write_not_issued_active(
+                        routing_store,
+                        &matched_prefix,
+                        owner,
+                        &matched_key,
+                        now,
+                    ) {
+                        return None;
+                    }
+                    let failed = routing_store
+                        .write_not_issued_failed_handle(&matched_prefix, owner)
+                        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                    Some((existing_reason, failed))
+                })
+            } else {
+                None
+            };
+
         remove_owner_routes(&stores, owner);
 
+        let preserved_any_write = preserved_write.is_some();
         let mut session_routes = Vec::with_capacity(resolved.len());
         for (item, routing_store) in resolved {
-            routing_store.set_route_with_multipart(
-                item.prefix,
-                owner,
-                item.read,
-                item.write,
-                item.write_multipart,
-            );
+            let vended_write = Some((Arc::clone(&item.write), item.write_multipart.clone()));
+            let write_not_issued = match &preserved_write {
+                Some((reason, failed)) => {
+                    routing_store.set_route_with_write_not_issued(
+                        item.prefix,
+                        owner,
+                        item.read,
+                        reason,
+                        Arc::clone(failed),
+                    );
+                    Some(reason.clone())
+                }
+                None => {
+                    routing_store.set_route_with_multipart(
+                        item.prefix,
+                        owner,
+                        item.read,
+                        item.write,
+                        item.write_multipart,
+                    );
+                    None
+                }
+            };
             session_routes.push(SessionRoute {
                 location: item.location,
                 version: 0,
-                not_issued: None,
+                read_not_issued: None,
+                write_not_issued,
                 kind: Some(item.kind),
                 credentials: Some(item.credentials),
+                vended_write,
             });
         }
         Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, session_routes);
-        session.bump_owner_generation(owner);
-        drop(stores);
-        drop(session);
-        self.clear_not_issued_state(owner);
+        session.bump_owner_generation(owner, false);
+        if preserved_any_write {
+            self.clear_not_issued_state_for_access(owner, StorageAccess::Read);
+        } else {
+            self.clear_not_issued_state(owner);
+        }
         Ok(())
     }
 
     /// Keeps accessing the storage location with the object store of the environment
-    /// after the catalog refused or failed to issue credentials for the owner, and adds
-    /// the reason to the errors of the storage that missing access can cause, so that
-    /// the reason of the catalog is not lost when the environment has no access either.
+    /// for `access` after the catalog refused or failed to issue credentials for `owner`,
+    /// preserving any active vended or `NotIssued` opposite-direction state.
     pub fn install_not_issued(
         &self,
         registry: &dyn ObjectStoreRegistry,
         location: &Url,
         owner: &str,
+        access: StorageAccess,
         reason: &str,
     ) -> DataFusionResult<()> {
         let prefix = Self::prefix(location)?;
+        let place = Self::canonical_place(location);
+        let session_key = (owner.to_string(), place.clone());
         let mut session = self.session();
         let mut stores = lock_unpoisoned(&self.stores);
+        let had_storage_changed = lock_unpoisoned(&self.storage_changed).contains(owner);
+
+        if !had_storage_changed {
+            match access {
+                StorageAccess::ReadWrite => {
+                    let matches_existing_vended =
+                        session
+                            .routes
+                            .iter()
+                            .any(|((route_owner, route_place), route)| {
+                                route_owner == owner
+                                    && route.credentials.is_some()
+                                    && (*route_place == place
+                                        || (route_place.0 == place.0
+                                            && route_place.1 == place.1
+                                            && Self::prefix(&route.location).is_ok_and(
+                                                |route_prefix| {
+                                                    route_prefix.prefix_matches(&prefix)
+                                                        || prefix.prefix_matches(&route_prefix)
+                                                },
+                                            )))
+                            });
+                    if matches_existing_vended {
+                        // S1 -> S4 or S4 -> S4: overlay Write `NotIssued` onto all vended
+                        // routes of `owner` sharing one `failed` atomic without touching
+                        // warm vended `Read` stores or `storage_changed`.
+                        let write_failed = Arc::new(AtomicBool::new(false));
+                        let version = session.version.saturating_add(1);
+                        let mut overlaid_any = false;
+                        for ((route_owner, _), route) in &mut session.routes {
+                            if route_owner != owner || route.credentials.is_none() {
+                                continue;
+                            }
+                            if let (Some(store), Ok(route_prefix)) = (
+                                stores.get(&Self::key(&route.location)),
+                                Self::prefix(&route.location),
+                            ) && store.overlay_write_not_issued(
+                                &route_prefix,
+                                owner,
+                                reason,
+                                Arc::clone(&write_failed),
+                            ) {
+                                route.write_not_issued = Some(reason.to_string());
+                                route.version = version;
+                                overlaid_any = true;
+                            }
+                        }
+                        if overlaid_any {
+                            session.version = version;
+                            session.snapshot = None;
+                            self.routes_version.store(version, Ordering::Release);
+                            session.bump_owner_generation(owner, true);
+                            return Ok(());
+                        }
+                    }
+
+                    // S2 -> S5 or S5 -> S5: preserve existing `Read` `NotIssued` on same place.
+                    let next_version = session.version.saturating_add(1);
+                    if let Some(route) = session.routes.get_mut(&session_key)
+                        && route.credentials.is_none()
+                        && route.read_not_issued.is_some()
+                        && let Some(store) = stores.get(&Self::key(&route.location))
+                        && store.overlay_write_not_issued(
+                            &prefix,
+                            owner,
+                            reason,
+                            Arc::new(AtomicBool::new(false)),
+                        )
+                    {
+                        route.write_not_issued = Some(reason.to_string());
+                        route.version = next_version;
+                        session.version = next_version;
+                        session.snapshot = None;
+                        self.routes_version.store(next_version, Ordering::Release);
+                        session.bump_owner_generation(owner, false);
+                        lock_unpoisoned(&self.storage_changed).remove(owner);
+                        return Ok(());
+                    }
+                }
+                StorageAccess::Read => {
+                    // S3 -> S5 or S5 -> S5: preserve active `Write` `NotIssued` on same place.
+                    let now = tokio::time::Instant::now();
+                    let next_version = session.version.saturating_add(1);
+                    if let Some(route) = session.routes.get_mut(&session_key)
+                        && route.credentials.is_none()
+                        && route.write_not_issued.is_some()
+                        && let Some(store) = stores.get(&Self::key(&route.location))
+                        && self.is_write_not_issued_active(store, &prefix, owner, &session_key, now)
+                        && store.overlay_read_not_issued(
+                            &prefix,
+                            owner,
+                            reason,
+                            Arc::new(AtomicBool::new(false)),
+                        )
+                    {
+                        route.read_not_issued = Some(reason.to_string());
+                        route.version = next_version;
+                        session.version = next_version;
+                        session.snapshot = None;
+                        self.routes_version.store(next_version, Ordering::Release);
+                        session.bump_owner_generation(owner, false);
+                        lock_unpoisoned(&self.storage_changed).remove(owner);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // Cold S0, stale S3, moved location, `storage_changed`, or S1/S4 + Read -> S2 or S3.
         let mut pending = PendingRoutingStores::new();
         let routing_store = pending.resolve(self, &stores, registry, location, false)?;
-
         pending.commit(self, &mut stores, registry);
         lock_unpoisoned(&self.storage_changed).remove(owner);
         remove_owner_routes(&stores, owner);
-        routing_store.set_not_issued_route(prefix, owner, reason);
+        routing_store.set_not_issued_route(
+            prefix,
+            owner,
+            access,
+            reason,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (read_not_issued, write_not_issued) = match access {
+            StorageAccess::Read => (Some(reason.to_string()), None),
+            StorageAccess::ReadWrite => (None, Some(reason.to_string())),
+        };
         Self::record_owner_routes_locked(
             &mut session,
             &self.routes_version,
@@ -1145,12 +1717,14 @@ impl VendedObjectStores {
             vec![SessionRoute {
                 location: location.clone(),
                 version: 0,
-                not_issued: Some(reason.to_string()),
+                read_not_issued,
+                write_not_issued,
                 kind: None,
                 credentials: None,
+                vended_write: None,
             }],
         );
-        session.bump_owner_generation(owner);
+        session.bump_owner_generation(owner, false);
         Ok(())
     }
 
@@ -1220,7 +1794,8 @@ impl VendedObjectStores {
                     location: route.location.to_string(),
                     owner: owner.clone(),
                     version: route.version,
-                    not_issued: route.not_issued.clone(),
+                    not_issued: route.wire_not_issued(),
+                    write_not_issued: route.write_not_issued.clone(),
                 })
                 .collect::<Vec<_>>();
             // Deterministic order: by version added, then owner name, then location.
@@ -1258,39 +1833,56 @@ impl VendedObjectStores {
         let parsed = Url::parse(&request.location).ok();
         let credentials = {
             let session = self.session();
-            let exact = parsed.as_ref().and_then(|url| {
-                session
-                    .routes
-                    .get(&(request.owner.clone(), Self::canonical_place(url)))
-                    .and_then(|route| route.credentials.clone())
-            });
-            exact.or_else(|| {
-                let req_url = parsed.as_ref()?;
-                let req_key = Self::key(req_url);
-                let req_path = Self::prefix(req_url).ok()?;
-                session
-                    .routes
-                    .iter()
-                    .filter(|((owner, _), route)| {
-                        owner == &request.owner && route.credentials.is_some()
-                    })
-                    .filter_map(|(_, route)| {
-                        if Self::key(&route.location) != req_key {
-                            return None;
+            let matched = parsed
+                .as_ref()
+                .and_then(|url| {
+                    session
+                        .routes
+                        .get(&(request.owner.clone(), Self::canonical_place(url)))
+                })
+                .or_else(|| {
+                    let req_url = parsed.as_ref()?;
+                    let req_key = Self::key(req_url);
+                    let req_path = Self::prefix(req_url).ok()?;
+                    session
+                        .routes
+                        .iter()
+                        .filter(|((owner, _), _)| owner == &request.owner)
+                        .filter_map(|(_, route)| {
+                            if Self::key(&route.location) != req_key {
+                                return None;
+                            }
+                            let route_prefix = Self::prefix(&route.location).ok()?;
+                            if !req_path.prefix_matches(&route_prefix) {
+                                return None;
+                            }
+                            let len = route_prefix.parts().count();
+                            Some((len, route.version, route))
+                        })
+                        .max_by_key(|(len, version, _)| (*len, *version))
+                        .map(|(_, _, route)| route)
+                });
+            match matched {
+                Some(route) => {
+                    // Defense-in-depth: reject requests for a direction whose route is
+                    // `NotIssued` (e.g. a stale worker requesting `ReadWrite` in S4)
+                    // without calling the catalog.
+                    match request.access {
+                        StorageAccess::Read => {
+                            if let Some(reason) = &route.read_not_issued {
+                                return Err(StorageCredentialsError::Unavailable(reason.clone()));
+                            }
                         }
-                        let route_prefix = Self::prefix(&route.location).ok()?;
-                        if !req_path.prefix_matches(&route_prefix) {
-                            return None;
+                        StorageAccess::ReadWrite => {
+                            if let Some(reason) = &route.write_not_issued {
+                                return Err(StorageCredentialsError::Unavailable(reason.clone()));
+                            }
                         }
-                        let len = route_prefix.parts().count();
-                        route
-                            .credentials
-                            .clone()
-                            .map(|creds| (len, route.version, creds))
-                    })
-                    .max_by_key(|(len, version, _)| (*len, *version))
-                    .map(|(_, _, creds)| creds)
-            })
+                    }
+                    route.credentials.clone()
+                }
+                None => None,
+            }
         }
         .ok_or_else(|| {
             StorageCredentialsError::Unavailable(format!(
@@ -1311,8 +1903,17 @@ impl VendedObjectStores {
         route: &StorageRoute,
         fetch: &SessionStorageCredentialFetch,
     ) -> DataFusionResult<WorkerRouteAction> {
-        if let Some(reason) = &route.not_issued {
-            return Ok(WorkerRouteAction::NotIssued(reason.clone()));
+        if let Some(read_reason) = &route.not_issued {
+            if let Some(write_reason) = &route.write_not_issued {
+                return Ok(WorkerRouteAction::SplitNotIssued {
+                    read_reason: read_reason.clone(),
+                    write_reason: write_reason.clone(),
+                });
+            }
+            return Ok(WorkerRouteAction::NotIssued {
+                access: StorageAccess::Read,
+                reason: read_reason.clone(),
+            });
         }
         let fetch: StorageCredentialFetch = {
             let fetch = Arc::clone(fetch);
@@ -1380,6 +1981,12 @@ impl VendedObjectStores {
             }))
         };
         let read_lazy = make_lazy(StorageAccess::Read);
+        if let Some(write_reason) = &route.write_not_issued {
+            return Ok(WorkerRouteAction::VendedReadWriteNotIssued {
+                read: read_lazy as Arc<dyn ObjectStore>,
+                write_reason: write_reason.clone(),
+            });
+        }
         let write_lazy = make_lazy(StorageAccess::ReadWrite);
         let write_multipart = self
             .factory
@@ -1464,7 +2071,9 @@ impl VendedObjectStores {
             if keep_keys.contains(&session_key) || !seen_new_keys.insert(session_key.clone()) {
                 continue;
             }
-            let needs_multipart = route.not_issued.is_none() && factory_supports_multipart;
+            let needs_multipart = route.not_issued.is_none()
+                && route.write_not_issued.is_none()
+                && factory_supports_multipart;
             let routing_store =
                 pending.resolve(self, &stores, registry, &location, needs_multipart)?;
             let action = self.build_worker_route_action(&location, &token, route, fetch)?;
@@ -1475,7 +2084,8 @@ impl VendedObjectStores {
                     prefix,
                     owner: route.owner.clone(),
                     version: route.version,
-                    not_issued: route.not_issued.clone(),
+                    read_not_issued: route.not_issued.clone(),
+                    write_not_issued: route.write_not_issued.clone(),
                     action,
                 },
                 routing_store,
@@ -1497,8 +2107,36 @@ impl VendedObjectStores {
         }
         for (item, routing_store) in to_install {
             match item.action {
-                WorkerRouteAction::NotIssued(reason) => {
-                    routing_store.set_not_issued_route(item.prefix, &item.owner, &reason);
+                WorkerRouteAction::NotIssued { access, reason } => {
+                    routing_store.set_not_issued_route(
+                        item.prefix,
+                        &item.owner,
+                        access,
+                        &reason,
+                        Arc::new(AtomicBool::new(false)),
+                    );
+                }
+                WorkerRouteAction::SplitNotIssued {
+                    read_reason,
+                    write_reason,
+                } => {
+                    routing_store.set_split_not_issued_route(
+                        item.prefix,
+                        &item.owner,
+                        &read_reason,
+                        Arc::new(AtomicBool::new(false)),
+                        &write_reason,
+                        Arc::new(AtomicBool::new(false)),
+                    );
+                }
+                WorkerRouteAction::VendedReadWriteNotIssued { read, write_reason } => {
+                    routing_store.set_route_with_write_not_issued(
+                        item.prefix,
+                        &item.owner,
+                        read,
+                        &write_reason,
+                        Arc::new(AtomicBool::new(false)),
+                    );
                 }
                 WorkerRouteAction::Vended {
                     read,
@@ -1519,9 +2157,11 @@ impl VendedObjectStores {
                 SessionRoute {
                     location: item.location,
                     version: item.version,
-                    not_issued: item.not_issued,
+                    read_not_issued: item.read_not_issued,
+                    write_not_issued: item.write_not_issued,
                     kind: None,
                     credentials: None,
+                    vended_write: None,
                 },
             );
         }
@@ -1542,8 +2182,16 @@ impl VendedObjectStores {
         let store = match registry.get_store(location) {
             Ok(store) => store,
             Err(err) => {
-                if let Some(canonical) = canonical_url(location) {
-                    registry.get_store(&canonical)?
+                let canonical =
+                    rewrite_url_scheme(location, &canonical_storage_scheme(location.scheme()));
+                if let Some(canonical) = canonical.as_ref()
+                    && let Ok(store) = registry.get_store(canonical)
+                {
+                    store
+                } else if let Some(object_store_url) = canonical_object_store_url(location)
+                    && canonical.as_ref() != Some(&object_store_url)
+                {
+                    registry.get_store(&object_store_url)?
                 } else {
                     return Err(err);
                 }
@@ -1568,8 +2216,14 @@ impl VendedObjectStores {
             return;
         }
         registry.register_store(location, Arc::clone(store) as Arc<dyn ObjectStore>);
-        if let Some(canonical) = canonical_url(location) {
-            registry.register_store(&canonical, Arc::clone(store) as Arc<dyn ObjectStore>);
+        let canonical = rewrite_url_scheme(location, &canonical_storage_scheme(location.scheme()));
+        if let Some(canonical) = canonical.as_ref() {
+            registry.register_store(canonical, Arc::clone(store) as Arc<dyn ObjectStore>);
+        }
+        if let Some(object_store_url) = canonical_object_store_url(location)
+            && canonical.as_ref() != Some(&object_store_url)
+        {
+            registry.register_store(&object_store_url, Arc::clone(store) as Arc<dyn ObjectStore>);
         }
     }
 }
@@ -1577,53 +2231,6 @@ impl VendedObjectStores {
 fn remove_owner_routes(stores: &HashMap<StoreKey, Arc<PrefixRoutingObjectStore>>, owner: &str) {
     for store in stores.values() {
         store.remove_routes(owner);
-    }
-}
-
-fn error_contains_not_issued_reason(error_message: &str, reason: &str) -> bool {
-    if reason.is_empty() {
-        return false;
-    }
-    let bytes = error_message.as_bytes();
-    let verbatim = error_message.match_indices(reason).any(|(idx, _)| {
-        idx.checked_sub(1).and_then(|i| bytes.get(i)) == Some(&b'(')
-            && idx.checked_add(reason.len()).and_then(|end| bytes.get(end)) == Some(&b')')
-    });
-    if verbatim {
-        return true;
-    }
-    // Task status messages are head+tail truncated with `[truncated]` when they exceed
-    // 4 KiB. Match a truncated `({reason})` when both its leading prefix and trailing
-    // suffix appear in order around a `[truncated]` marker.
-    const TRUNCATED_MARKER: &str = "[truncated]";
-    const TRUNCATED_REASON_MIN_BYTES: usize = 64;
-    const TRUNCATED_EDGE_BYTES: usize = 200;
-    if reason.len() < TRUNCATED_REASON_MIN_BYTES || !error_message.contains(TRUNCATED_MARKER) {
-        return false;
-    }
-    let edge_len = TRUNCATED_EDGE_BYTES.min(reason.len() / 2);
-    let prefix_end = reason.floor_char_boundary(edge_len);
-    let suffix_start = reason.ceil_char_boundary(reason.len().saturating_sub(edge_len));
-    let (Some(prefix), Some(suffix)) = (reason.get(..prefix_end), reason.get(suffix_start..))
-    else {
-        return false;
-    };
-    if prefix.is_empty() || suffix.is_empty() {
-        return false;
-    }
-    let prefix_end_pos = error_message.match_indices(prefix).find_map(|(idx, _)| {
-        (idx.checked_sub(1).and_then(|i| bytes.get(i)) == Some(&b'('))
-            .then(|| idx.checked_add(prefix.len()))
-            .flatten()
-    });
-    let suffix_start_pos = error_message.rmatch_indices(suffix).find_map(|(idx, _)| {
-        (idx.checked_add(suffix.len()).and_then(|end| bytes.get(end)) == Some(&b')')).then_some(idx)
-    });
-    match (prefix_end_pos, suffix_start_pos) {
-        (Some(start), Some(end)) if start <= end => error_message
-            .get(start..end)
-            .is_some_and(|mid| mid.contains(TRUNCATED_MARKER)),
-        _ => false,
     }
 }
 

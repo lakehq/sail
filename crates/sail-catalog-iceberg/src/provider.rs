@@ -35,6 +35,11 @@ use sail_iceberg::{
 };
 use tokio::sync::OnceCell;
 
+use crate::credentials::{
+    extract_table_storage_credentials_with_locations, is_secret_config_key,
+    remote_signing_enabled as credentials_remote_signing_enabled,
+    select_refreshed_storage_credential,
+};
 use crate::r#gen::{ApiClient, ApiError, PageToken};
 use crate::sigv4_state::{SigV4Options, SigV4State};
 
@@ -54,7 +59,6 @@ const REST_CATALOG_DEFAULT_NAMESPACE_SEPARATOR: &str = "\x1F";
 const REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION: &str = "header.X-Iceberg-Access-Delegation";
 const REST_ACCESS_DELEGATION_NONE: &str = "none";
 const REST_TABLE_SCAN_PLANNING_MODE_KEY: &str = "scan-planning-mode";
-const REST_REMOTE_SIGNING_ENABLED_KEY: &str = "s3.remote-signing-enabled";
 const LOAD_CREDENTIALS_ENDPOINT: &str =
     "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials";
 const LOAD_CREDENTIALS_ENDPOINT_NO_PREFIX: &str =
@@ -70,6 +74,34 @@ fn normalize_catalog_endpoint(raw: &str) -> Option<String> {
     Some(format!("{} {}", method.to_ascii_uppercase(), path))
 }
 
+/// Extracts the `access-delegation` value from a single config layer deterministically.
+///
+/// Within one layer, exact `access-delegation` takes precedence over
+/// `header.X-Iceberg-Access-Delegation` (matched ASCII case-insensitively, preferring the
+/// canonical casing and breaking ties lexicographically by key). Returns `Some(None)` if
+/// the layer explicitly disables delegation (`"none"` or empty string), `Some(Some(value))`
+/// if it enables a mode, or `None` if the layer does not configure access delegation.
+fn layer_access_delegation(properties: &HashMap<String, String>) -> Option<Option<String>> {
+    let raw = properties
+        .get(REST_CATALOG_PROP_ACCESS_DELEGATION)
+        .or_else(|| properties.get(REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION))
+        .or_else(|| {
+            properties
+                .iter()
+                .filter(|(key, _)| {
+                    key.eq_ignore_ascii_case(REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION)
+                })
+                .min_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, value)| value)
+        })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(REST_ACCESS_DELEGATION_NONE) {
+        Some(None)
+    } else {
+        Some(Some(trimmed.to_string()))
+    }
+}
+
 // TODO: Further properties and configurations may be needed from:
 //  - https://iceberg.apache.org/docs/nightly/configuration/#catalog-properties
 //  - https://iceberg.apache.org/docs/nightly/spark-configuration/
@@ -77,6 +109,18 @@ fn normalize_catalog_endpoint(raw: &str) -> Option<String> {
 pub struct CatalogConfig<'a> {
     properties: Cow<'a, HashMap<String, String>>,
     endpoints: Option<HashSet<String>>,
+    access_delegation: Option<String>,
+}
+
+impl<'a> CatalogConfig<'a> {
+    fn from_single_layer(properties: Cow<'a, HashMap<String, String>>) -> Self {
+        let access_delegation = layer_access_delegation(properties.as_ref()).flatten();
+        Self {
+            properties,
+            endpoints: None,
+            access_delegation,
+        }
+    }
 }
 
 impl CatalogConfig<'_> {
@@ -123,27 +167,7 @@ impl CatalogConfig<'_> {
     /// The value of the `X-Iceberg-Access-Delegation` header sent when loading, creating,
     /// or staging a table. `None` means the header is not sent.
     fn access_delegation(&self) -> Option<&str> {
-        let value = self
-            .properties
-            .get(REST_CATALOG_PROP_ACCESS_DELEGATION)
-            .or_else(|| {
-                self.properties
-                    .get(REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION)
-            })
-            .or_else(|| {
-                self.properties
-                    .iter()
-                    .find(|(key, _)| {
-                        key.eq_ignore_ascii_case(REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION)
-                    })
-                    .map(|(_, value)| value)
-            })
-            .map(|value| value.trim());
-        match value {
-            None | Some("") => None,
-            Some(value) if value.eq_ignore_ascii_case(REST_ACCESS_DELEGATION_NONE) => None,
-            Some(value) => Some(value),
-        }
+        self.access_delegation.as_deref()
     }
 
     /// Returns whether the catalog advertised `loadCredentials` in `/v1/config` `endpoints`.
@@ -277,10 +301,8 @@ impl IcebergRestCatalogProvider {
     }
 
     async fn bootstrap_client(&self) -> CatalogResult<ApiClient> {
-        let catalog_config = CatalogConfig {
-            properties: Cow::Borrowed(&self.options.properties),
-            endpoints: None,
-        };
+        let catalog_config =
+            CatalogConfig::from_single_layer(Cow::Borrowed(&self.options.properties));
         Self::configuration(
             &catalog_config,
             &self.options.credentials,
@@ -500,10 +522,8 @@ impl IcebergRestCatalogProvider {
     async fn resolved_catalog_config(&self) -> CatalogResult<&CatalogConfig<'static>> {
         self.resolved_catalog_config
             .get_or_try_init(|| async {
-                let catalog_config = CatalogConfig {
-                    properties: Cow::Borrowed(&self.options.properties),
-                    endpoints: None,
-                };
+                let catalog_config =
+                    CatalogConfig::from_single_layer(Cow::Borrowed(&self.options.properties));
                 let warehouse = catalog_config.warehouse();
                 let config = self
                     .with_bootstrap_auth_retry(|client| {
@@ -513,6 +533,11 @@ impl IcebergRestCatalogProvider {
                     .await?
                     .map(|response| response.inner)
                     .map_err(|e| CatalogError::External(format!("Failed to load config: {e}")))?;
+
+                let access_delegation = layer_access_delegation(&config.overrides)
+                    .or_else(|| layer_access_delegation(&self.options.properties))
+                    .or_else(|| layer_access_delegation(&config.defaults))
+                    .flatten();
 
                 let mut properties = config
                     .defaults
@@ -536,6 +561,7 @@ impl IcebergRestCatalogProvider {
                 Ok::<_, CatalogError>(CatalogConfig {
                     properties: Cow::Owned(properties),
                     endpoints,
+                    access_delegation,
                 })
             })
             .await
@@ -568,26 +594,10 @@ impl IcebergRestCatalogProvider {
         .map_err(|error| {
             if let ApiError::Response(response) = &error
                 && let crate::r#gen::LoadTableError::NotFound(body) = &response.inner
+                && let Some(not_found) =
+                    Self::map_not_found_error(database, table, body.error.r#type.as_str())
             {
-                match body.error.r#type.as_str() {
-                    "NoSuchTableException" => {
-                        return CatalogError::NotFound(
-                            CatalogObject::Table,
-                            format!(
-                                "{}.{}",
-                                quote_namespace_if_needed(database),
-                                quote_name_if_needed(table)
-                            ),
-                        );
-                    }
-                    "NoSuchNamespaceException" => {
-                        return CatalogError::NotFound(
-                            CatalogObject::Namespace,
-                            quote_namespace_if_needed(database),
-                        );
-                    }
-                    _ => {}
-                }
+                return not_found;
             }
             let message = format!(
                 "Failed to load table {}.{}: {}",
@@ -597,6 +607,28 @@ impl IcebergRestCatalogProvider {
             );
             Self::map_http_status_error(error.status(), message)
         })
+    }
+
+    fn map_not_found_error(
+        database: &Namespace,
+        table: &str,
+        error_type: &str,
+    ) -> Option<CatalogError> {
+        match error_type {
+            "NoSuchTableException" => Some(CatalogError::NotFound(
+                CatalogObject::Table,
+                format!(
+                    "{}.{}",
+                    quote_namespace_if_needed(database),
+                    quote_name_if_needed(table)
+                ),
+            )),
+            "NoSuchNamespaceException" => Some(CatalogError::NotFound(
+                CatalogObject::Namespace,
+                quote_namespace_if_needed(database),
+            )),
+            _ => None,
+        }
     }
 
     fn map_http_status_error(status: Option<reqwest::StatusCode>, message: String) -> CatalogError {
@@ -699,35 +731,7 @@ impl IcebergRestCatalogProvider {
         table_config: Option<&HashMap<String, String>>,
         catalog_config: &CatalogConfig<'_>,
     ) -> bool {
-        table_config
-            .and_then(|config| config.get(REST_REMOTE_SIGNING_ENABLED_KEY))
-            .or_else(|| {
-                catalog_config
-                    .properties
-                    .get(REST_REMOTE_SIGNING_ENABLED_KEY)
-            })
-            .map(|value| value.trim().eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-    }
-
-    fn is_secret_config_key(key: &str) -> bool {
-        let lower = key.to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            "s3.access-key-id"
-                | "s3.secret-access-key"
-                | "s3.session-token"
-                | "s3.session-token-expires-at-ms"
-                | "gcs.oauth2.token"
-                | "gcs.oauth2.token-expires-at"
-                | "token"
-                | "credential"
-        ) || lower.starts_with("adls.sas-token.")
-            || lower.starts_with("adls.sas-token-expires-at-ms.")
-            || lower.starts_with("urn:ietf:params:oauth:token-type:")
-            || lower.contains("secret")
-            || lower.contains("token")
-            || lower.contains("password")
+        credentials_remote_signing_enabled(None, table_config, catalog_config.properties.as_ref())
     }
 
     fn hash_non_secret_string_map<'a>(
@@ -738,7 +742,7 @@ impl IcebergRestCatalogProvider {
         entries.sort_by_key(|(key, _)| *key);
         for (key, value) in entries {
             key.hash(hasher);
-            if !Self::is_secret_config_key(key) {
+            if !is_secret_config_key(key) {
                 value.hash(hasher);
             }
         }
@@ -814,6 +818,46 @@ impl IcebergRestCatalogProvider {
         }
     }
 
+    fn parent_directory_location(location: &str) -> Option<String> {
+        let trimmed = location.trim().trim_end_matches('/');
+        let (scheme, rest) = trimmed.split_once("://")?;
+        let (authority, path) = rest.split_once('/')?;
+        let (parent_path, _) = path.rsplit_once('/')?;
+        if authority.is_empty() || parent_path.is_empty() {
+            return None;
+        }
+        Some(format!("{scheme}://{authority}/{parent_path}"))
+    }
+
+    fn collect_additional_table_locations(result: &crate::r#gen::LoadTableResult) -> Vec<String> {
+        let mut locations = Vec::new();
+        if let Some(properties) = result.metadata.properties.as_ref() {
+            for key in [
+                "write.data.path",
+                "write.folder-storage.path",
+                "write.metadata.path",
+            ] {
+                if let Some(value) = properties
+                    .get(key)
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+                {
+                    locations.push(value.to_string());
+                }
+            }
+        }
+        if let Some(metadata_location) = result
+            .metadata_location
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            && let Some(parent) = Self::parent_directory_location(metadata_location)
+        {
+            locations.push(parent);
+        }
+        locations
+    }
+
     fn extract_initial_credentials(
         catalog_config: &CatalogConfig<'_>,
         result: &crate::r#gen::LoadTableResult,
@@ -821,8 +865,10 @@ impl IcebergRestCatalogProvider {
         let Some(table_location) = result.metadata.location.as_deref() else {
             return Ok(None);
         };
-        let credentials = crate::credentials::extract_table_storage_credentials(
+        let additional_locations = Self::collect_additional_table_locations(result);
+        let credentials = extract_table_storage_credentials_with_locations(
             table_location,
+            &additional_locations,
             catalog_config.properties.as_ref(),
             result.config.as_ref(),
             result.storage_credentials.as_deref(),
@@ -2563,7 +2609,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 .await?;
             match response {
                 Ok(response) => {
-                    let selected = crate::credentials::select_refreshed_storage_credential(
+                    let selected = select_refreshed_storage_credential(
                         &request.location,
                         catalog_config.properties.as_ref(),
                         request.s3_defaults.as_ref(),
@@ -2593,26 +2639,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 Err(error) => {
                     if let ApiError::Response(response) = &error
                         && let crate::r#gen::LoadCredentialsError::NotFound(body) = &response.inner
+                        && let Some(not_found) =
+                            Self::map_not_found_error(database, table, body.error.r#type.as_str())
                     {
-                        match body.error.r#type.as_str() {
-                            "NoSuchTableException" => {
-                                return Err(CatalogError::NotFound(
-                                    CatalogObject::Table,
-                                    format!(
-                                        "{}.{}",
-                                        quote_namespace_if_needed(database),
-                                        quote_name_if_needed(table)
-                                    ),
-                                ));
-                            }
-                            "NoSuchNamespaceException" => {
-                                return Err(CatalogError::NotFound(
-                                    CatalogObject::Namespace,
-                                    quote_namespace_if_needed(database),
-                                ));
-                            }
-                            _ => {}
-                        }
+                        return Err(not_found);
                     }
                     let unsupported = matches!(
                         error.status(),
@@ -2654,7 +2684,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .as_deref()
             .filter(|entries| !entries.is_empty());
         if let Some(entries) = result_credentials
-            && let Some(credentials) = crate::credentials::select_refreshed_storage_credential(
+            && let Some(credentials) = select_refreshed_storage_credential(
                 &request.location,
                 catalog_config.properties.as_ref(),
                 request.s3_defaults.as_ref(),
@@ -2665,7 +2695,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             return Ok(Some(credentials));
         }
         if (result_credentials.is_none() || !load_credentials_entries.is_empty())
-            && let Some(credentials) = crate::credentials::select_refreshed_storage_credential(
+            && let Some(credentials) = select_refreshed_storage_credential(
                 &request.location,
                 catalog_config.properties.as_ref(),
                 request.s3_defaults.as_ref(),
@@ -8222,18 +8252,79 @@ mod tests {
 
         // Verify `remote_signing_enabled` trims whitespace.
         let empty_props = HashMap::new();
-        let catalog_config = CatalogConfig {
-            properties: Cow::Borrowed(&empty_props),
-            endpoints: None,
-        };
+        let catalog_config = CatalogConfig::from_single_layer(Cow::Borrowed(&empty_props));
         let padded_table_cfg = HashMap::from([(
-            REST_REMOTE_SIGNING_ENABLED_KEY.to_string(),
+            crate::credentials::S3_REMOTE_SIGNING_ENABLED_KEY.to_string(),
             "  TRUE \n".to_string(),
         )]);
         assert!(IcebergRestCatalogProvider::remote_signing_enabled(
             Some(&padded_table_cfg),
             &catalog_config
         ));
+    }
+
+    #[tokio::test]
+    async fn access_delegation_honors_overrides_client_defaults_across_casings_and_aliases() {
+        // 1. Client lowercase header beats server defaults canonical header.
+        let cfg = load_merged_test_config(
+            HashMap::from([(
+                "header.X-Iceberg-Access-Delegation".to_string(),
+                "none".to_string(),
+            )]),
+            HashMap::from([(
+                "header.x-iceberg-access-delegation".to_string(),
+                "vended-credentials".to_string(),
+            )]),
+            HashMap::new(),
+            None,
+        )
+        .await;
+        assert_eq!(cfg.access_delegation(), Some("vended-credentials"));
+
+        // 2. Server overrides lowercase header ("none") beats client canonical header.
+        let cfg = load_merged_test_config(
+            HashMap::new(),
+            HashMap::from([(
+                "header.X-Iceberg-Access-Delegation".to_string(),
+                "vended-credentials".to_string(),
+            )]),
+            HashMap::from([(
+                "header.x-iceberg-access-delegation".to_string(),
+                "none".to_string(),
+            )]),
+            None,
+        )
+        .await;
+        assert_eq!(cfg.access_delegation(), None);
+
+        // 3. Client header beats server defaults `access-delegation` alias.
+        let cfg = load_merged_test_config(
+            HashMap::from([("access-delegation".to_string(), "none".to_string())]),
+            HashMap::from([(
+                "header.X-Iceberg-Access-Delegation".to_string(),
+                "vended-credentials".to_string(),
+            )]),
+            HashMap::new(),
+            None,
+        )
+        .await;
+        assert_eq!(cfg.access_delegation(), Some("vended-credentials"));
+
+        // 4. Server overrides header beats client `access-delegation` alias.
+        let cfg = load_merged_test_config(
+            HashMap::new(),
+            HashMap::from([(
+                "access-delegation".to_string(),
+                "vended-credentials".to_string(),
+            )]),
+            HashMap::from([(
+                "header.X-ICEBERG-ACCESS-DELEGATION".to_string(),
+                "none".to_string(),
+            )]),
+            None,
+        )
+        .await;
+        assert_eq!(cfg.access_delegation(), None);
     }
 
     #[tokio::test]
@@ -8467,10 +8558,7 @@ mod tests {
             REST_CATALOG_PROP_URI.to_string(),
             "https://catalog.example.com".to_string(),
         )]);
-        let config = CatalogConfig {
-            properties: Cow::Borrowed(&props),
-            endpoints: None,
-        };
+        let config = CatalogConfig::from_single_layer(Cow::Borrowed(&props));
         let credentials: Arc<dyn CatalogCredentials> =
             Arc::new(BasicCatalogCredentials::new("user", "super-secret-pass"));
         let client = IcebergRestCatalogProvider::configuration(

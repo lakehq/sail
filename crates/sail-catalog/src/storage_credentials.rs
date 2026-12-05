@@ -5,15 +5,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, S3Endpoint,
-    ScopedTableStorageCredentials, StorageAccess, TableAccessCleanup, TableStorageCredentials,
+    CommitAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
+    ReplacementAuthority, S3Endpoint, ScopedTableStorageCredentials, StorageAccess,
+    TableAccessCleanup, TableReplacement, TableStorageCredentials,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_object_store::{StorageCredentialFetch, VendedObjectStores};
 use url::Url;
 
 use crate::error::{CatalogError, CatalogResult};
-use crate::lakehouse::{LakehouseResolvedTable, TableStorageCredentialsRequest};
+use crate::lakehouse::{
+    BeginTableAccessRequest, LakehouseResolvedTable, TableAccessPurpose,
+    TableStorageCredentialsRequest,
+};
 use crate::manager::CatalogManager;
 use crate::provider::{CatalogProvider, Namespace};
 
@@ -370,8 +374,6 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
             };
             if stores.contains_access(&url, &owner, requested_access)
                 || stores.is_not_issued(&url, &owner, requested_access)
-                || (requested_access == StorageAccess::Read
-                    && stores.is_not_issued(&url, &owner, StorageAccess::ReadWrite))
             {
                 return Ok(());
             }
@@ -394,6 +396,80 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                             message: None,
                             access: requested_access,
                             duration: NOT_ISSUED_TTL,
+                        },
+                    );
+                }
+                // Option B (Delta Spark `UCDeltaTokenBasedRestClient` parity): when a cold
+                // `ReadWrite` fetch fails with `403 Forbidden` (e.g. a SELECT-only principal
+                // running `EXPLAIN INSERT` or `INSERT` with CHECK constraints), attempt ONE
+                // `Read` fetch so cold and warm tables behave identically (`S4` on grant,
+                // `S5` on decline/error). Non-`Forbidden` declines stay single-RPC.
+                Err(CatalogError::Forbidden(write_message))
+                    if requested_access == StorageAccess::ReadWrite
+                        && !stores.contains_access(&url, &owner, StorageAccess::Read)
+                        && !stores.is_not_issued(&url, &owner, StorageAccess::Read) =>
+                {
+                    let read_request = TableStorageCredentialsRequest {
+                        location: location.to_string(),
+                        access: StorageAccess::Read,
+                        s3_defaults: None,
+                    };
+                    let (read_msg, read_ttl) =
+                        match source.get_table_storage_credentials(read_request).await {
+                            Ok(Some(read_initial)) => {
+                                let s3_defaults = read_initial.credential.s3_endpoint().cloned();
+                                let fetch = make_fetch(location.to_string(), s3_defaults);
+                                stores
+                                    .install_all(
+                                        ctx.runtime_env().object_store_registry.as_ref(),
+                                        &owner,
+                                        vec![(url.clone(), read_initial, fetch)],
+                                    )
+                                    .map_err(|e| CatalogError::External(e.to_string()))?;
+                                return not_issued(
+                                    ctx,
+                                    &stores,
+                                    NotIssuedInstall {
+                                        url: &url,
+                                        owner: &owner,
+                                        name: &name,
+                                        message: Some(&write_message),
+                                        access: StorageAccess::ReadWrite,
+                                        duration: NOT_ISSUED_TTL,
+                                    },
+                                );
+                            }
+                            Ok(None) => (None, NOT_ISSUED_TTL),
+                            Err(
+                                CatalogError::Unauthorized(m)
+                                | CatalogError::Forbidden(m)
+                                | CatalogError::CredentialUnavailable(m),
+                            ) => (Some(m), NOT_ISSUED_TTL),
+                            Err(CatalogError::External(m)) => (Some(m), FAILED_TTL),
+                            Err(err) => (Some(err.to_string()), FAILED_TTL),
+                        };
+                    not_issued(
+                        ctx,
+                        &stores,
+                        NotIssuedInstall {
+                            url: &url,
+                            owner: &owner,
+                            name: &name,
+                            message: Some(&write_message),
+                            access: StorageAccess::ReadWrite,
+                            duration: NOT_ISSUED_TTL,
+                        },
+                    )?;
+                    return not_issued(
+                        ctx,
+                        &stores,
+                        NotIssuedInstall {
+                            url: &url,
+                            owner: &owner,
+                            name: &name,
+                            message: read_msg.as_deref(),
+                            access: StorageAccess::Read,
+                            duration: read_ttl,
                         },
                     );
                 }
@@ -468,7 +544,6 @@ fn not_issued<C: SessionExtensionAccessor + ?Sized>(
     if let Some(message) = install.message {
         stores.report_refused(install.owner, install.name, message);
     }
-    stores.set_not_issued(install.url, install.owner, install.access, install.duration);
     let reason = match install.message {
         Some(message) => format!(
             "the catalog did not issue storage credentials for table {}, \
@@ -486,9 +561,103 @@ fn not_issued<C: SessionExtensionAccessor + ?Sized>(
             ctx.runtime_env().object_store_registry.as_ref(),
             install.url,
             install.owner,
+            install.access,
             &reason,
         )
-        .map_err(|e| CatalogError::External(e.to_string()))
+        .map_err(|e| CatalogError::External(e.to_string()))?;
+    stores.set_not_issued(install.url, install.owner, install.access, install.duration);
+    Ok(())
+}
+
+/// Begins catalog table access for `execution` and installs any vended storage credentials
+/// returned by either table resolution or the access session, always using the post-access
+/// [`LakehouseExecutionContext`].
+pub async fn begin_table_access_and_install_credentials<C: SessionExtensionAccessor + ?Sized>(
+    ctx: &C,
+    table: &[String],
+    location: Option<&str>,
+    session_catalog: Option<&Arc<dyn CatalogProvider>>,
+    execution: LakehouseExecutionContext,
+    purpose: TableAccessPurpose,
+    initial_credentials: Option<Vec<ScopedTableStorageCredentials>>,
+) -> CatalogResult<LakehouseExecutionContext> {
+    let request = BeginTableAccessRequest {
+        context: execution.clone(),
+        purpose,
+    };
+    let session = match session_catalog {
+        Some(provider) => {
+            let [_, db @ .., name] = table else {
+                return Err(CatalogError::Internal(format!(
+                    "expected fully qualified table name [catalog, database..., table], got: {table:?}"
+                )));
+            };
+            if db.is_empty() {
+                return Err(CatalogError::Internal(format!(
+                    "expected fully qualified table name [catalog, database..., table], got: {table:?}"
+                )));
+            }
+            let database = Namespace::try_from(db.to_vec())?;
+            provider.begin_table_access(&database, name, request).await
+        }
+        None => {
+            let manager = ctx
+                .extension::<CatalogManager>()
+                .map_err(|e| CatalogError::Internal(e.to_string()))?;
+            manager.begin_table_access(table, request).await
+        }
+    };
+    let (context, session_credentials) = match session {
+        Ok(session) => (session.context, session.initial_credentials),
+        Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
+            (execution, None)
+        }
+        Err(error) => return Err(error),
+    };
+    let initial = InitialStorageCredentials::from_resolved_and_session(
+        initial_credentials,
+        session_credentials,
+    );
+    install_execution_storage_credentials(ctx, table, location, &context, session_catalog, initial)
+        .await?;
+    Ok(context)
+}
+
+/// Installs initial storage credentials carried by a staged [`TableReplacement`],
+/// returning a generation-scoped [`TableAccessCleanup`] handle when temporary staged-create
+/// credentials were installed.
+///
+/// For `ReplacementAuthority::IcebergRestExisting`, credentials belong to the existing table
+/// and are not evicted by staged-create cleanup so concurrent queries on the existing table
+/// are not disrupted.
+pub async fn install_replacement_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
+    ctx: &C,
+    table: &[String],
+    replacement: &mut TableReplacement,
+) -> CatalogResult<Option<TableAccessCleanup>> {
+    let is_staged_create = matches!(
+        replacement.authority,
+        ReplacementAuthority::IcebergRestStagedCreate { .. }
+    );
+    let credentials = replacement.initial_credentials.take();
+    let Some(execution) = replacement.authority.execution() else {
+        return Ok(None);
+    };
+    let initial = InitialStorageCredentials::from_optional_scoped(credentials, false);
+    let installed_staging =
+        is_staged_create && matches!(initial, InitialStorageCredentials::Provided(_));
+    install_execution_storage_credentials(
+        ctx,
+        table,
+        Some(&replacement.location),
+        execution,
+        None,
+        initial,
+    )
+    .await?;
+    Ok(installed_staging
+        .then(|| table_storage_credentials_cleanup(ctx, table))
+        .flatten())
 }
 
 /// Stops accessing the storage location of the table with the storage credentials
@@ -2251,9 +2420,9 @@ pub(crate) mod tests {
             assert!(vended.head(&path).await.is_ok());
         }
 
-        // 2. Warm READ -> READ_WRITE declined (`Ok(None)`, `403`, `501`, `External`) falls
-        //    back to ambient store and bumps routes_version without ping-ponging on subsequent
-        //    READ or WRITE.
+        // 2. Warm READ -> READ_WRITE declined (`Ok(None)`, `403`, `501`, `External`) overlays
+        //    ambient Write `NotIssued` (S4) while PRESERVING warm vended `Read`, bumps
+        //    routes_version, and does not ping-pong on subsequent READ or WRITE.
         for behavior in [
             WriteBehavior::DeclineNone,
             WriteBehavior::DeclineForbidden,
@@ -2266,20 +2435,36 @@ pub(crate) mod tests {
 
             install_op(&ctx, LakehouseOperation::Write).await?;
             assert_eq!(stores.routes_version(), 2);
-            assert!(!stores.contains_access(&url, &owner, StorageAccess::Read));
+            assert!(stores.contains_access(&url, &owner, StorageAccess::Read));
+            assert!(!stores.contains_access(&url, &owner, StorageAccess::ReadWrite));
             assert!(stores.is_not_issued(&url, &owner, StorageAccess::ReadWrite));
+            assert!(!stores.is_not_issued(&url, &owner, StorageAccess::Read));
 
             let store = ctx
                 .runtime_env()
                 .object_store_registry
                 .get_store(&url)
                 .unwrap();
-            let path = Path::from("warehouse/items/ambient.txt");
-            store.put(&path, "ok".into()).await.unwrap();
-            assert!(ambient.head(&path).await.is_ok());
-            assert!(vended.head(&path).await.is_err());
+            let vended_read_path = Path::from("warehouse/items/vended_read.txt");
+            vended
+                .put(&vended_read_path, "from-vended".into())
+                .await
+                .unwrap();
+            let read_bytes = store
+                .get(&vended_read_path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_eq!(read_bytes.as_ref(), b"from-vended");
 
-            // Subsequent READ and WRITE stay on NotIssued with 0 extra catalog requests.
+            let write_path = Path::from("warehouse/items/ambient.txt");
+            store.put(&write_path, "ok".into()).await.unwrap();
+            assert!(ambient.head(&write_path).await.is_ok());
+            assert!(vended.head(&write_path).await.is_err());
+
+            // Subsequent READ and WRITE make 0 extra catalog requests.
             install_op(&ctx, LakehouseOperation::Read).await?;
             install_op(&ctx, LakehouseOperation::Write).await?;
             assert_eq!(
@@ -2288,39 +2473,105 @@ pub(crate) mod tests {
             );
         }
 
-        // 3. Write-before-Read ordering (`MERGE INTO t USING t`): Write declines -> NotIssued,
-        //    Read in same statement does NOT clobber NotIssued; after ambient error invalidates
-        //    NotIssued, subsequent Read re-fetches and restores vended Read.
+        // 3. Cold Write `403 Forbidden` (Option B): automatically falls back to ONE `Read`
+        //    fetch and enters hybrid S4 (`Vended(Read)` + `Write = NotIssued`), so cold and
+        //    warm `EXPLAIN INSERT` / CHECK-constraint reads behave identically.
         {
             let (ctx, provider, stores, vended, ambient, _) =
                 make_ctx(WriteBehavior::DeclineForbidden);
             install_op(&ctx, LakehouseOperation::Write).await?;
-            assert!(stores.is_not_issued(&url, &owner, StorageAccess::ReadWrite));
-
-            // Read in same statement must preserve NotIssued without calling catalog.
-            install_op(&ctx, LakehouseOperation::Read).await?;
             assert_eq!(
                 provider.requests.lock().unwrap().as_slice(),
-                &[StorageAccess::ReadWrite]
+                &[StorageAccess::ReadWrite, StorageAccess::Read]
             );
+            assert!(stores.contains_access(&url, &owner, StorageAccess::Read));
+            assert!(!stores.contains_access(&url, &owner, StorageAccess::ReadWrite));
+            assert!(stores.is_not_issued(&url, &owner, StorageAccess::ReadWrite));
+            assert!(!stores.is_not_issued(&url, &owner, StorageAccess::Read));
+
             let store = ctx
                 .runtime_env()
                 .object_store_registry
                 .get_store(&url)
                 .unwrap();
-            let path = Path::from("warehouse/items/merge.txt");
-            store.put(&path, "ok".into()).await.unwrap();
-            assert!(ambient.head(&path).await.is_ok());
-            assert!(vended.head(&path).await.is_err());
+            let read_path = Path::from("warehouse/items/cold_read.txt");
+            vended.put(&read_path, "ro-data".into()).await.unwrap();
+            assert_eq!(
+                store
+                    .get(&read_path)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"ro-data"
+            );
 
-            // Trigger an access-related ambient storage error (out-of-bounds range yields
-            // `Error::Generic` on `InMemory`) -> invalidates NotIssued -> next Read restores vended.
-            let err = store.get_range(&path, 100..200).await.unwrap_err();
-            assert!(err.to_string().contains("write forbidden"), "{err}");
-            assert!(!stores.is_not_issued(&url, &owner, StorageAccess::ReadWrite));
+            let write_path = Path::from("warehouse/items/cold_write.txt");
+            store.put(&write_path, "ok".into()).await.unwrap();
+            assert!(ambient.head(&write_path).await.is_ok());
+            assert!(vended.head(&write_path).await.is_err());
 
+            // Follow-up Read and Write reuse S4 with 0 extra catalog calls.
             install_op(&ctx, LakehouseOperation::Read).await?;
+            install_op(&ctx, LakehouseOperation::Write).await?;
+            assert_eq!(
+                provider.requests.lock().unwrap().as_slice(),
+                &[StorageAccess::ReadWrite, StorageAccess::Read]
+            );
+        }
+
+        // 4. Cold Write non-403 decline (`501`) followed by Read (`MERGE INTO t USING t`):
+        //    Write makes 1 RPC (S3), then Read fetches Read (S3 -> S4) while preserving
+        //    Write `NotIssued` negative cache.
+        {
+            let (ctx, provider, stores, vended, ambient, _) =
+                make_ctx(WriteBehavior::DeclineUnavailable);
+            install_op(&ctx, LakehouseOperation::Write).await?;
+            assert_eq!(
+                provider.requests.lock().unwrap().as_slice(),
+                &[StorageAccess::ReadWrite]
+            );
+            assert!(stores.is_not_issued(&url, &owner, StorageAccess::ReadWrite));
+            assert!(!stores.is_not_issued(&url, &owner, StorageAccess::Read));
+            assert!(!stores.contains_access(&url, &owner, StorageAccess::Read));
+
+            // Read in same statement fetches Read and transitions S3 -> S4 without clobbering
+            // Write `NotIssued`.
+            install_op(&ctx, LakehouseOperation::Read).await?;
+            assert_eq!(
+                provider.requests.lock().unwrap().as_slice(),
+                &[StorageAccess::ReadWrite, StorageAccess::Read]
+            );
             assert!(stores.contains_access(&url, &owner, StorageAccess::Read));
+            assert!(stores.is_not_issued(&url, &owner, StorageAccess::ReadWrite));
+
+            let store = ctx
+                .runtime_env()
+                .object_store_registry
+                .get_store(&url)
+                .unwrap();
+            let read_path = Path::from("warehouse/items/merge_read.txt");
+            vended.put(&read_path, "vended".into()).await.unwrap();
+            assert_eq!(
+                store
+                    .get(&read_path)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"vended"
+            );
+            let write_path = Path::from("warehouse/items/merge_write.txt");
+            store.put(&write_path, "ok".into()).await.unwrap();
+            assert!(ambient.head(&write_path).await.is_ok());
+            assert!(vended.head(&write_path).await.is_err());
+
+            // Follow-up Write stays negatively cached (0 extra catalog calls).
+            install_op(&ctx, LakehouseOperation::Write).await?;
             assert_eq!(
                 provider.requests.lock().unwrap().as_slice(),
                 &[StorageAccess::ReadWrite, StorageAccess::Read]

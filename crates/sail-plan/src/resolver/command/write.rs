@@ -22,7 +22,7 @@ use sail_catalog::provider::{
 use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableSort, LakehouseExecutionContext, LakehouseOperation,
-    ReplacementAuthority, TableColumnStatus, TableKind,
+    TableColumnStatus, TableKind,
 };
 use sail_common_datafusion::column_features::{
     ColumnFeatures, ColumnFeaturesBuilder, SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY,
@@ -34,7 +34,6 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
-use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::parse_absolute_directory_url;
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
@@ -737,11 +736,11 @@ impl PlanResolver<'_> {
                         is_external: table_is_external || write_options_had_location,
                         is_write_precondition: true,
                     };
-                    if let Some(data_source) = self
+                    let data_source = self
                         .ctx
                         .extension::<DataSourceRegistry>()?
-                        .get_data_source_if_registered(&write_format)?
-                    {
+                        .get_data_source_if_registered(&write_format)?;
+                    if let Some(data_source) = data_source.as_ref() {
                         data_source.validate_write_options(
                             &self.ctx.state(),
                             &sink_info.options,
@@ -797,16 +796,22 @@ impl PlanResolver<'_> {
                     // an explicit branch target is configured so `plan_iceberg_write`
                     // preserves `spark.wap.id`, `spark.wap.branch`, and branch validation.
                     let is_replace = matches!(mode, WriteMode::Replace { .. });
-                    let iceberg_wap_or_branch = !is_replace
-                        && is_iceberg_rest
-                        && is_iceberg
-                        && self.has_iceberg_wap_or_branch(&sink_info.options)?;
+                    let supports_staged_ctas = if !is_replace && is_iceberg_rest && is_iceberg {
+                        match data_source.as_ref() {
+                            Some(ds) => {
+                                ds.supports_staged_ctas(&self.ctx.state(), &sink_info.options)?
+                            }
+                            None => true,
+                        }
+                    } else {
+                        true
+                    };
                     let stage_iceberg_write = is_iceberg
                         && (is_replace
                             || (is_iceberg_rest
                                 && catalog_supports_credential_vending
                                 && create_options.bucket_by.is_none()
-                                && !iceberg_wap_or_branch
+                                && supports_staged_ctas
                                 && matches!(
                                     mode,
                                     WriteMode::ErrorIfExists
@@ -894,38 +899,15 @@ impl PlanResolver<'_> {
                             Err(e) => return Err(e.into()),
                         };
                         if let Some(mut replacement) = staged {
-                            let replacement_credentials = replacement.initial_credentials.take();
-                            let is_staged_create = matches!(
-                                replacement.authority,
-                                ReplacementAuthority::IcebergRestStagedCreate { .. }
-                            );
-                            if let Some(execution) = replacement.authority.execution_mut() {
-                                let initial =
-                                    sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
-                                        replacement_credentials,
-                                        false,
-                                    );
-                                let installed_staging = is_staged_create
-                                    && matches!(
-                                        initial,
-                                        sail_catalog::storage_credentials::InitialStorageCredentials::Provided(_)
-                                    );
-                                sail_catalog::storage_credentials::install_execution_storage_credentials(
+                            let cleanup =
+                                sail_catalog::storage_credentials::install_replacement_storage_credentials(
                                     self.ctx,
                                     &catalog_table,
-                                    Some(&replacement.location),
-                                    execution,
-                                    None,
-                                    initial,
+                                    &mut replacement,
                                 )
                                 .await?;
-                                if installed_staging {
-                                    execution.access_cleanup =
-                                        sail_catalog::storage_credentials::table_storage_credentials_cleanup(
-                                            self.ctx,
-                                            &catalog_table,
-                                        );
-                                }
+                            if let Some(execution) = replacement.authority.execution_mut() {
+                                execution.access_cleanup = cleanup;
                                 sink_info.lakehouse_table = Some(execution.clone());
                             }
                             sink_info.options.push(OptionLayer::OptionList {
@@ -1000,28 +982,6 @@ impl PlanResolver<'_> {
                     .with_skip_preconditions_on_empty_exec(skip_preconditions_on_empty_exec),
             ),
         }))
-    }
-
-    fn has_iceberg_wap_or_branch(&self, options: &[OptionLayer]) -> PlanResult<bool> {
-        let has_explicit_branch = options.iter().any(|layer| match layer {
-            OptionLayer::OptionList { items } => items
-                .iter()
-                .any(|(key, _)| key.eq_ignore_ascii_case("branch")),
-            _ => false,
-        });
-        if has_explicit_branch {
-            return Ok(true);
-        }
-        let Ok(service) = self.ctx.extension::<SessionConfigService>() else {
-            return Ok(false);
-        };
-        let values = service.get_options(&["spark.wap.branch", "spark.wap.id"])?;
-        let has_wap_branch = values
-            .first()
-            .and_then(Option::as_deref)
-            .is_some_and(|value| !value.is_empty());
-        let has_wap_id = values.get(1).and_then(Option::as_deref).is_some();
-        Ok(has_wap_branch || has_wap_id)
     }
 
     pub(super) fn resolve_write_cluster_by_columns(

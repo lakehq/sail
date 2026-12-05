@@ -25,8 +25,8 @@ use super::{
 };
 use crate::vended::routing::{DELETE_GROUP_SIZE, PrefixRoutingObjectStore, explain_not_issued};
 use crate::vended::{
-    StorageCredentialFetch, StorageCredentialsError, StorageCredentialsRequest, StorePairFactory,
-    VendedObjectStores, VendedStoreFactory,
+    FailedNotIssuedRoute, StorageCredentialFetch, StorageCredentialsError,
+    StorageCredentialsRequest, StorePairFactory, VendedObjectStores, VendedStoreFactory,
 };
 
 #[test]
@@ -172,16 +172,20 @@ async fn routing_store_routes_by_prefix_and_operation() {
     );
     assert!(store.has_route(&Path::from("data/items"), "a"));
     assert!(store.has_route(&Path::from("data/items"), "c"));
-    assert!(!store.is_active_route(&Path::from("data/items"), "a"));
-    assert!(store.is_active_route(&Path::from("data/items"), "c"));
+    assert!(!store.is_active_read_route(&Path::from("data/items"), "a"));
+    assert!(store.is_active_read_route(&Path::from("data/items"), "c"));
+    assert!(!store.is_active_write_route(&Path::from("data/items"), "a"));
+    assert!(store.is_active_write_route(&Path::from("data/items"), "c"));
     assert!(store.get(&path).await.is_err());
 
     // Removing owner "c" restores owner "a"'s route cleanly.
     store.remove_routes("c");
     assert!(store.has_route(&Path::from("data/items"), "a"));
-    assert!(store.is_active_route(&Path::from("data/items"), "a"));
+    assert!(store.is_active_read_route(&Path::from("data/items"), "a"));
+    assert!(store.is_active_write_route(&Path::from("data/items"), "a"));
     assert!(!store.has_route(&Path::from("data/items"), "c"));
-    assert!(!store.is_active_route(&Path::from("data/items"), "c"));
+    assert!(!store.is_active_read_route(&Path::from("data/items"), "c"));
+    assert!(!store.is_active_write_route(&Path::from("data/items"), "c"));
     assert_eq!(read_bytes(&store, &path).await, b"read");
 
     // Replacing the same owner's route replaces only that owner.
@@ -657,6 +661,7 @@ async fn multipart_store_preserved_for_vended_and_non_vended_paths_in_same_bucke
             session_registry.as_ref(),
             &refused_url,
             "refused",
+            StorageAccess::ReadWrite,
             "no privilege",
         )
         .unwrap();
@@ -1137,7 +1142,7 @@ async fn install_clears_stale_not_issued_and_reported_refused_state() {
     assert!(!stores.report_refused("t", "db.t", "403 Forbidden"));
     stores.set_not_issued(&loc, "t", StorageAccess::Read, Duration::from_secs(300));
     stores
-        .install_not_issued(&session, &loc, "t", "403 Forbidden")
+        .install_not_issued(&session, &loc, "t", StorageAccess::Read, "403 Forbidden")
         .unwrap();
     assert!(stores.is_not_issued(&loc, "t", StorageAccess::Read));
 
@@ -1151,19 +1156,48 @@ async fn install_clears_stale_not_issued_and_reported_refused_state() {
 }
 
 #[test]
-fn vended_gcs_and_azure_builders_rewrite_gcs_scheme_and_disable_skip_signature() {
-    use object_store::StaticCredentialProvider;
-    use object_store::azure::{AzureConfigKey, AzureCredential, MicrosoftAzureBuilder};
-    use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder, GoogleConfigKey};
+fn vended_gcs_and_azure_builders_isolate_ambient_creds_and_rewrite_schemes() {
+    use object_store::azure::{AzureConfigKey, AzureCredential, AzureCredentialProvider};
+    use object_store::gcp::{GcpCredential, GoogleConfigKey};
+    use object_store::{ClientConfigKey, StaticCredentialProvider};
 
+    // GCS: ignores bare `SERVICE_ACCOUNT` / `GOOGLE_SERVICE_ACCOUNT*`, keeps `GOOGLE_BASE_URL`
+    // and `Client(_)` options, rewrites `gcs://` -> `gs://`, and disables `skip_signature`.
     let gcs_url = Url::parse("gcs://my-gcs-bucket/warehouse/table").unwrap();
     let gcp_provider = Arc::new(StaticCredentialProvider::new(GcpCredential {
         bearer: "ya29.test-token".to_string(),
     }));
     let gcs_builder = crate::vended::apply_vended_gcs_builder(
-        GoogleCloudStorageBuilder::new().with_skip_signature(true),
+        crate::vended::vended_gcs_builder_from_vars([
+            ("SERVICE_ACCOUNT", "/nonexistent/sa.json"),
+            ("GOOGLE_SERVICE_ACCOUNT", "/nonexistent/sa.json"),
+            ("GOOGLE_SERVICE_ACCOUNT_KEY", "{not-json}"),
+            ("GOOGLE_BASE_URL", "https://storage.custom.example.com"),
+            ("GOOGLE_ALLOW_HTTP", "true"),
+            ("GOOGLE_SKIP_SIGNATURE", "true"),
+        ]),
         &gcs_url,
         gcp_provider,
+    );
+    assert_eq!(
+        gcs_builder.get_config_value(&GoogleConfigKey::ServiceAccount),
+        None
+    );
+    assert_eq!(
+        gcs_builder.get_config_value(&GoogleConfigKey::ServiceAccountKey),
+        None
+    );
+    assert_eq!(
+        gcs_builder
+            .get_config_value(&GoogleConfigKey::BaseUrl)
+            .as_deref(),
+        Some("https://storage.custom.example.com")
+    );
+    assert_eq!(
+        gcs_builder
+            .get_config_value(&GoogleConfigKey::Client(ClientConfigKey::AllowHttp))
+            .as_deref(),
+        Some("true")
     );
     assert_eq!(
         gcs_builder
@@ -1171,78 +1205,122 @@ fn vended_gcs_and_azure_builders_rewrite_gcs_scheme_and_disable_skip_signature()
             .as_deref(),
         Some("false")
     );
-    // `gcs://` was rewritten to `gs://`, so `build()` succeeds instead of rejecting the scheme.
     gcs_builder.build().unwrap();
 
-    let azure_provider = Arc::new(StaticCredentialProvider::new(AzureCredential::SASToken(
-        vec![("sv".to_string(), "2024-01-01".to_string())],
-    )));
-    let azure_builder = crate::vended::apply_vended_azure_builder(
-        MicrosoftAzureBuilder::new().with_skip_signature(true),
-        "abfss://container@account.dfs.core.windows.net/warehouse/table".to_string(),
-        azure_provider,
-    );
-    assert_eq!(
-        azure_builder
-            .get_config_value(&AzureConfigKey::SkipSignature)
-            .as_deref(),
-        Some("false")
-    );
-    azure_builder.build().unwrap();
+    // Azure: ignores `AZURE_STORAGE_USE_EMULATOR` and ambient keys, keeps non-credential
+    // endpoint/client options, rewrites `wasbs://` -> `abfs://`, and disables `skip_signature`.
+    let azure_provider: AzureCredentialProvider = Arc::new(StaticCredentialProvider::new(
+        AzureCredential::SASToken(vec![("sv".to_string(), "2024-01-01".to_string())]),
+    ));
+    for raw in [
+        "abfss://container@account.dfs.core.windows.net/warehouse/table",
+        "wasbs://container@account.blob.core.windows.net/warehouse/table",
+    ] {
+        let azure_url = Url::parse(raw).unwrap();
+        let azure_builder = crate::vended::apply_vended_azure_builder(
+            crate::vended::vended_azure_builder_from_vars([
+                ("AZURE_STORAGE_USE_EMULATOR", "true"),
+                ("AZURE_STORAGE_ACCOUNT_KEY", "c2VjcmV0"),
+                ("AZURE_SKIP_SIGNATURE", "true"),
+                ("AZURE_ALLOW_HTTP", "true"),
+                ("AZURE_DISABLE_TAGGING", "true"),
+            ]),
+            &azure_url,
+            Arc::clone(&azure_provider),
+        );
+        assert_eq!(
+            azure_builder
+                .get_config_value(&AzureConfigKey::UseEmulator)
+                .as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            azure_builder.get_config_value(&AzureConfigKey::AccessKey),
+            None
+        );
+        assert_eq!(
+            azure_builder
+                .get_config_value(&AzureConfigKey::DisableTagging)
+                .as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            azure_builder
+                .get_config_value(&AzureConfigKey::SkipSignature)
+                .as_deref(),
+            Some("false")
+        );
+        azure_builder.build().unwrap();
+    }
 }
 
 #[tokio::test]
-async fn invalidate_not_issued_from_error_matches_only_reporting_table() {
+async fn invalidate_not_issued_routes_isolates_owner_direction_and_warm_reads() {
     let session = registry();
     let (stores, _, _, _) = memory_stores();
     let loc_a = Url::parse("memory:///warehouse/t_a").unwrap();
     let loc_b = Url::parse("memory:///warehouse/t_b").unwrap();
-    let reason_a = "the catalog did not issue storage credentials for table uc.default.t_a, so the storage credentials of the environment were used: UC_REFUSED_WRITE_403";
-    let reason_b = "the catalog did not issue storage credentials for table uc.default.t_b, so the storage credentials of the environment were used: UC_REFUSED_OTHER";
 
+    // Owner A in S5 (both Read and ReadWrite NotIssued); Owner B in S3 (Write NotIssued).
+    stores
+        .install_not_issued(&session, &loc_a, "owner_a", StorageAccess::Read, "read 403")
+        .unwrap();
     stores.set_not_issued(
         &loc_a,
         "owner_a",
         StorageAccess::Read,
         Duration::from_secs(300),
     );
+    stores
+        .install_not_issued(
+            &session,
+            &loc_a,
+            "owner_a",
+            StorageAccess::ReadWrite,
+            "write 403",
+        )
+        .unwrap();
     stores.set_not_issued(
         &loc_a,
         "owner_a",
         StorageAccess::ReadWrite,
         Duration::from_secs(300),
     );
-    stores
-        .install_not_issued(&session, &loc_a, "owner_a", reason_a)
-        .unwrap();
 
+    stores
+        .install_not_issued(
+            &session,
+            &loc_b,
+            "owner_b",
+            StorageAccess::ReadWrite,
+            "write 403 b",
+        )
+        .unwrap();
     stores.set_not_issued(
         &loc_b,
         "owner_b",
         StorageAccess::ReadWrite,
         Duration::from_secs(300),
     );
-    stores
-        .install_not_issued(&session, &loc_b, "owner_b", reason_b)
-        .unwrap();
 
-    // Unrelated worker failure does not invalidate any negative cache entry.
-    assert!(!stores.invalidate_not_issued_from_error("task error: division by zero"));
+    // Invalidating `(owner_a, loc_a, ReadWrite)` leaves `(owner_a, Read)` and `owner_b` intact.
+    assert!(stores.invalidate_not_issued_routes(&[FailedNotIssuedRoute {
+        owner: "owner_a".to_string(),
+        location: loc_a.to_string(),
+        access: StorageAccess::ReadWrite,
+    }]));
     assert!(stores.is_not_issued(&loc_a, "owner_a", StorageAccess::Read));
-    assert!(stores.is_not_issued(&loc_a, "owner_a", StorageAccess::ReadWrite));
-    assert!(stores.is_not_issued(&loc_b, "owner_b", StorageAccess::ReadWrite));
-
-    // Worker 403 containing `({reason_a})` invalidates `owner_a` (Read and ReadWrite) only.
-    let worker_error = format!(
-        "task error: External: PermissionDenied: Error performing PUT ... 403 Forbidden ({reason_a})"
-    );
-    assert!(stores.invalidate_not_issued_from_error(&worker_error));
-    assert!(!stores.is_not_issued(&loc_a, "owner_a", StorageAccess::Read));
     assert!(!stores.is_not_issued(&loc_a, "owner_a", StorageAccess::ReadWrite));
     assert!(stores.is_not_issued(&loc_b, "owner_b", StorageAccess::ReadWrite));
 
-    // Repeated call with the same error is a no-op once already invalidated.
-    assert!(!stores.invalidate_not_issued_from_error(&worker_error));
+    // In cold S3 (`owner_b`), a worker Read failure maps back to `ReadWrite` invalidation.
+    assert!(stores.invalidate_not_issued_routes(&[FailedNotIssuedRoute {
+        owner: "owner_b".to_string(),
+        location: loc_b.to_string(),
+        access: StorageAccess::Read,
+    }]));
+    assert!(!stores.is_not_issued(&loc_b, "owner_b", StorageAccess::ReadWrite));
+    assert!(stores.is_not_issued(&loc_a, "owner_a", StorageAccess::Read));
 }
 
 #[tokio::test]
@@ -1572,60 +1650,6 @@ async fn reloading_shadowed_owner_promotes_route_on_driver_and_worker() {
     assert!(driver.contains(&location, "owner1"));
 }
 
-#[tokio::test]
-async fn invalidate_not_issued_from_error_handles_truncated_4kib_reason() {
-    let session = registry();
-    let (stores, _, _, _) = memory_stores();
-    let loc_a = Url::parse("memory:///warehouse/t_long_a").unwrap();
-    let loc_b = Url::parse("memory:///warehouse/t_long_b").unwrap();
-    let loc_c = Url::parse("memory:///warehouse/t_long_c").unwrap();
-    let body = "R".repeat(4096);
-    let reason_a = format!(
-        "the catalog did not issue storage credentials for table uc.default.t_long_a, so the storage credentials of the environment were used: {body}END_A"
-    );
-    // Same 4 KiB tail as `reason_a`, different table name in the leading prefix.
-    let reason_b = format!(
-        "the catalog did not issue storage credentials for table uc.default.t_long_b, so the storage credentials of the environment were used: {body}END_A"
-    );
-    // Same leading prefix as `reason_a`, different trailing suffix.
-    let reason_c = format!(
-        "the catalog did not issue storage credentials for table uc.default.t_long_a, so the storage credentials of the environment were used: {body}END_C"
-    );
-
-    for (loc, owner, reason) in [
-        (&loc_a, "owner_a", &reason_a),
-        (&loc_b, "owner_b", &reason_b),
-        (&loc_c, "owner_c", &reason_c),
-    ] {
-        stores.set_not_issued(
-            loc,
-            owner,
-            StorageAccess::ReadWrite,
-            Duration::from_secs(300),
-        );
-        stores
-            .install_not_issued(&session, loc, owner, reason)
-            .unwrap();
-    }
-
-    // Simulate `TaskMonitor` head+tail truncation at 4096 bytes with `\n[truncated]\n`.
-    let full_error = format!(
-        "task error: External: PermissionDenied: Error performing PUT 403 Forbidden ({reason_a})"
-    );
-    let truncated_error = format!(
-        "{}\n[truncated]\n{}",
-        &full_error[..1360],
-        &full_error[full_error.len() - 2720..]
-    );
-    assert!(truncated_error.len() <= 4096);
-    assert!(!truncated_error.contains(&reason_a));
-
-    assert!(stores.invalidate_not_issued_from_error(&truncated_error));
-    assert!(!stores.is_not_issued(&loc_a, "owner_a", StorageAccess::ReadWrite));
-    assert!(stores.is_not_issued(&loc_b, "owner_b", StorageAccess::ReadWrite));
-    assert!(stores.is_not_issued(&loc_c, "owner_c", StorageAccess::ReadWrite));
-}
-
 #[derive(Debug, Clone, Copy)]
 enum MultipartFailure {
     PutPartForbidden,
@@ -1762,15 +1786,15 @@ async fn not_issued_multipart_upload_explains_errors_and_invalidates_cache() {
     let (stores, _, _, _) = memory_stores();
 
     // 1. `put_part` returning 403 appends the refusal reason and invalidates `not_issued`.
+    stores
+        .install_not_issued(&session, &loc, "tbl", StorageAccess::ReadWrite, reason)
+        .unwrap();
     stores.set_not_issued(
         &loc,
         "tbl",
         StorageAccess::ReadWrite,
         Duration::from_secs(300),
     );
-    stores
-        .install_not_issued(&session, &loc, "tbl", reason)
-        .unwrap();
     assert!(stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
     let store = session.get_store(&loc).unwrap();
     let mut upload = store.put_multipart(&path).await.unwrap();
@@ -1779,27 +1803,27 @@ async fn not_issued_multipart_upload_explains_errors_and_invalidates_cache() {
     assert!(err.to_string().contains(reason), "{err}");
     assert!(!stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
 
-    // Cluster-mode error-string invalidation also matches the formatted `put_part` error.
-    stores.set_not_issued(
-        &loc,
-        "tbl",
-        StorageAccess::ReadWrite,
-        Duration::from_secs(300),
+    // Structured worker failure reporting matches the tripped route.
+    assert_eq!(
+        stores.failed_not_issued_routes(),
+        vec![FailedNotIssuedRoute {
+            owner: "tbl".to_string(),
+            location: loc.to_string(),
+            access: StorageAccess::ReadWrite,
+        }]
     );
-    assert!(stores.invalidate_not_issued_from_error(&err.to_string()));
-    assert!(!stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
 
     // 2. `complete` returning 403 appends the refusal reason and invalidates `not_issued`.
     *fail_on.lock().unwrap() = MultipartFailure::CompleteForbidden;
+    stores
+        .install_not_issued(&session, &loc, "tbl", StorageAccess::ReadWrite, reason)
+        .unwrap();
     stores.set_not_issued(
         &loc,
         "tbl",
         StorageAccess::ReadWrite,
         Duration::from_secs(300),
     );
-    stores
-        .install_not_issued(&session, &loc, "tbl", reason)
-        .unwrap();
     assert!(stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
     let mut upload = store.put_multipart(&path).await.unwrap();
     upload.put_part("chunk".into()).await.unwrap();
@@ -1810,15 +1834,15 @@ async fn not_issued_multipart_upload_explains_errors_and_invalidates_cache() {
 
     // 3. `abort` returning 401 appends the refusal reason and invalidates `not_issued`.
     *fail_on.lock().unwrap() = MultipartFailure::AbortUnauthenticated;
+    stores
+        .install_not_issued(&session, &loc, "tbl", StorageAccess::ReadWrite, reason)
+        .unwrap();
     stores.set_not_issued(
         &loc,
         "tbl",
         StorageAccess::ReadWrite,
         Duration::from_secs(300),
     );
-    stores
-        .install_not_issued(&session, &loc, "tbl", reason)
-        .unwrap();
     assert!(stores.is_not_issued(&loc, "tbl", StorageAccess::ReadWrite));
     let mut upload = store.put_multipart(&path).await.unwrap();
     let err = upload.abort().await.unwrap_err();
@@ -1828,15 +1852,15 @@ async fn not_issued_multipart_upload_explains_errors_and_invalidates_cache() {
 
     // 4. Non-access errors (e.g. `NotFound`) are left unchanged and do not invalidate `not_issued`.
     *fail_on.lock().unwrap() = MultipartFailure::PutPartNotFound;
+    stores
+        .install_not_issued(&session, &loc, "tbl", StorageAccess::ReadWrite, reason)
+        .unwrap();
     stores.set_not_issued(
         &loc,
         "tbl",
         StorageAccess::ReadWrite,
         Duration::from_secs(300),
     );
-    stores
-        .install_not_issued(&session, &loc, "tbl", reason)
-        .unwrap();
     let mut upload = store.put_multipart(&path).await.unwrap();
     let err = upload.put_part("chunk".into()).await.unwrap_err();
     assert!(matches!(err, object_store::Error::NotFound { .. }));
@@ -1929,10 +1953,10 @@ async fn remove_if_generation_only_evicts_matching_install_generation() {
     assert!(stores.contains(&loc2, owner));
 
     // 5. Subsequent `install_not_issued` advances generation; stale removal is a no-op.
-    stores.set_not_issued(&loc2, owner, StorageAccess::Read, Duration::from_secs(300));
     stores
-        .install_not_issued(&session, &loc2, owner, "refused")
+        .install_not_issued(&session, &loc2, owner, StorageAccess::Read, "refused")
         .unwrap();
+    stores.set_not_issued(&loc2, owner, StorageAccess::Read, Duration::from_secs(300));
     let gen6 = stores.owner_generation(owner).unwrap();
     assert!(gen6 > gen5);
     assert!(!stores.remove_if_generation(owner, gen5));
@@ -2023,10 +2047,361 @@ async fn contains_access_and_warm_read_to_read_write_upgrade_and_not_issued_tran
     assert!(!stores.contains_access(&loc, owner, StorageAccess::ReadWrite));
 
     stores
-        .install_not_issued(&session_registry, &loc, owner, "write refused")
+        .install_not_issued(
+            &session_registry,
+            &loc,
+            owner,
+            StorageAccess::ReadWrite,
+            "write refused",
+        )
         .unwrap();
     assert_eq!(stores.routes_version(), 3);
     assert!(!stores.storage_changed.lock().unwrap().contains(owner));
     assert!(!stores.contains_access(&loc, owner, StorageAccess::Read));
     assert!(!stores.contains_access(&loc, owner, StorageAccess::ReadWrite));
+}
+
+#[tokio::test]
+async fn s0_to_s5_directional_not_issued_state_machine_and_invariants() {
+    let session = registry();
+    let default_store = Arc::new(InMemory::new());
+    let root_read = Arc::new(InMemory::new());
+    let data_read = Arc::new(InMemory::new());
+    let vended_write = Arc::new(InMemory::new());
+    let loc_root = Url::parse("memory:///warehouse/s4_tbl").unwrap();
+    let loc_data = Url::parse("memory:///warehouse/s4_tbl/data").unwrap();
+    session.register_store(
+        &loc_root,
+        Arc::clone(&default_store) as Arc<dyn ObjectStore>,
+    );
+
+    let factory: VendedStoreFactory = {
+        let root_read = Arc::clone(&root_read);
+        let data_read = Arc::clone(&data_read);
+        let vended_write = Arc::clone(&vended_write);
+        Arc::new(move |req| match req.access {
+            StorageAccess::Read if req.location.path().ends_with("/data") => {
+                Ok(Arc::clone(&data_read) as Arc<dyn ObjectStore>)
+            }
+            StorageAccess::Read => Ok(Arc::clone(&root_read) as Arc<dyn ObjectStore>),
+            StorageAccess::ReadWrite => Ok(Arc::clone(&vended_write) as Arc<dyn ObjectStore>),
+        })
+    };
+    let stores = VendedObjectStores::with_factory(factory);
+    let (fetch, _) = counting_fetch(None);
+    let owner = "multi_s4";
+
+    // 1. Multi-prefix S1(R) -> S4 preserves BOTH vended Read prefixes and overlays shared
+    //    Write NotIssued atomic; generation cleanup at overlay generation reverts ONLY Write!
+    let ro = |k: &str| TableStorageCredentials {
+        access: StorageAccess::Read,
+        ..s3_credentials(k, None)
+    };
+    stores
+        .install_all(
+            &session,
+            owner,
+            vec![
+                (loc_root.clone(), ro("K_ROOT"), fetch.clone()),
+                (loc_data.clone(), ro("K_DATA"), fetch.clone()),
+            ],
+        )
+        .unwrap();
+    let gen_s1 = stores.owner_generation(owner).unwrap();
+    stores
+        .install_not_issued(
+            &session,
+            &loc_root,
+            owner,
+            StorageAccess::ReadWrite,
+            "write 403",
+        )
+        .unwrap();
+    stores.set_not_issued(
+        &loc_root,
+        owner,
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+    let gen_s4 = stores.owner_generation(owner).unwrap();
+    assert!(gen_s4 > gen_s1);
+    assert!(stores.contains_access(&loc_root, owner, StorageAccess::Read));
+    assert!(stores.contains_access(&loc_data, owner, StorageAccess::Read));
+    assert!(!stores.contains_access(&loc_root, owner, StorageAccess::ReadWrite));
+    assert!(stores.is_not_issued(&loc_root, owner, StorageAccess::ReadWrite));
+
+    // Reads hit their respective vended read stores; writes hit ambient default store.
+    let p_root = Path::from("warehouse/s4_tbl/meta.json");
+    let p_data = Path::from("warehouse/s4_tbl/data/part-0.parquet");
+    root_read.put(&p_root, "meta".into()).await.unwrap();
+    data_read.put(&p_data, "data".into()).await.unwrap();
+    let store = session.get_store(&loc_root).unwrap();
+    assert_eq!(read_bytes(store.as_ref(), &p_root).await, b"meta");
+    assert_eq!(read_bytes(store.as_ref(), &p_data).await, b"data");
+    let p_write = Path::from("warehouse/s4_tbl/data/new.parquet");
+    store.put(&p_write, "ambient".into()).await.unwrap();
+    assert_eq!(
+        read_bytes(default_store.as_ref(), &p_write).await,
+        b"ambient"
+    );
+    assert!(vended_write.head(&p_write).await.is_err());
+
+    // Overlay-only `remove_if_generation(gen_s4)` reverts ONLY Write NotIssued and keeps Read!
+    assert!(stores.remove_if_generation(owner, gen_s4));
+    assert!(stores.contains_access(&loc_root, owner, StorageAccess::Read));
+    assert!(stores.contains_access(&loc_data, owner, StorageAccess::Read));
+    assert!(!stores.is_not_issued(&loc_root, owner, StorageAccess::ReadWrite));
+
+    // 2. Re-enter S4 then recover in place to S1(RW) with identical key material:
+    //    `routes_version` MUST still bump so workers drop `write_not_issued`.
+    stores
+        .install_not_issued(
+            &session,
+            &loc_root,
+            owner,
+            StorageAccess::ReadWrite,
+            "write 403 again",
+        )
+        .unwrap();
+    let v_s4 = stores.routes_version();
+    let rw = |k: &str| TableStorageCredentials {
+        access: StorageAccess::ReadWrite,
+        ..s3_credentials(k, None)
+    };
+    stores
+        .install_all(
+            &session,
+            owner,
+            vec![
+                (loc_root.clone(), rw("K_ROOT"), fetch.clone()),
+                (loc_data.clone(), rw("K_DATA"), fetch.clone()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(stores.routes_version(), v_s4 + 1);
+    assert!(stores.contains_access(&loc_root, owner, StorageAccess::ReadWrite));
+    let p_vended_write = Path::from("warehouse/s4_tbl/data/vended_after_s4.parquet");
+    store.put(&p_vended_write, "vended".into()).await.unwrap();
+    assert_eq!(
+        read_bytes(vended_write.as_ref(), &p_vended_write).await,
+        b"vended"
+    );
+
+    // 3. Multi-owner shared prefix: overlaying Write NotIssued on owner B must NOT jump B
+    //    ahead of owner A on reads (`read_seq` preserved) and keeps A active on writes.
+    let shared_loc = Url::parse("memory:///warehouse/shared_prefix").unwrap();
+    let read_a = Arc::new(InMemory::new());
+    let read_b = Arc::new(InMemory::new());
+    let write_a = Arc::new(InMemory::new());
+    let multi_factory: VendedStoreFactory = {
+        let read_a = Arc::clone(&read_a);
+        let read_b = Arc::clone(&read_b);
+        let write_a = Arc::clone(&write_a);
+        Arc::new(move |req| match req.access {
+            StorageAccess::Read => match &req.kind {
+                StorageCredential::S3 { access_key_id, .. } if access_key_id == "A" => {
+                    Ok(Arc::clone(&read_a) as Arc<dyn ObjectStore>)
+                }
+                _ => Ok(Arc::clone(&read_b) as Arc<dyn ObjectStore>),
+            },
+            StorageAccess::ReadWrite => Ok(Arc::clone(&write_a) as Arc<dyn ObjectStore>),
+        })
+    };
+    let multi_stores = VendedObjectStores::with_factory(multi_factory);
+    let multi_reg = registry();
+    // Install B first, then A (so A has higher read_seq and write_seq).
+    multi_stores
+        .install(&multi_reg, &shared_loc, "B", ro("B"), fetch.clone())
+        .unwrap();
+    multi_stores
+        .install(&multi_reg, &shared_loc, "A", rw("A"), fetch)
+        .unwrap();
+    // Overlay Write NotIssued on B: A MUST still win both reads AND writes!
+    multi_stores
+        .install_not_issued(
+            &multi_reg,
+            &shared_loc,
+            "B",
+            StorageAccess::ReadWrite,
+            "B write denied",
+        )
+        .unwrap();
+    let p_shared = Path::from("warehouse/shared_prefix/f.txt");
+    read_a.put(&p_shared, "from-A".into()).await.unwrap();
+    read_b.put(&p_shared, "from-B".into()).await.unwrap();
+    let multi_store = multi_reg.get_store(&shared_loc).unwrap();
+    assert_eq!(read_bytes(multi_store.as_ref(), &p_shared).await, b"from-A");
+    multi_store.put(&p_shared, "written".into()).await.unwrap();
+    assert_eq!(read_bytes(write_a.as_ref(), &p_shared).await, b"written");
+}
+
+#[tokio::test]
+async fn root_prefix_list_none_routes_through_vended_and_not_issued_routes() {
+    let default_store = Arc::new(InMemory::new());
+    let vended_store = Arc::new(InMemory::new());
+    let routing = PrefixRoutingObjectStore::new(Arc::clone(&default_store) as Arc<dyn ObjectStore>);
+
+    default_store
+        .put(&Path::from("default_only.txt"), "d".into())
+        .await
+        .unwrap();
+    vended_store
+        .put(&Path::from("vended_only.txt"), "v".into())
+        .await
+        .unwrap();
+
+    // Non-root route: `list(None)` still uses default store.
+    routing.set_route(
+        Path::from("sub"),
+        "sub_owner",
+        Arc::clone(&vended_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&vended_store) as Arc<dyn ObjectStore>,
+    );
+    assert_eq!(paths(&routing, None).await, vec!["default_only.txt"]);
+
+    // Root route (`Path::ROOT`): `list(None)`, `list_with_offset(None, ...)`, and
+    // `list_with_delimiter(None)` all route through the root vended store.
+    routing.set_route(
+        Path::ROOT,
+        "root_owner",
+        Arc::clone(&vended_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&vended_store) as Arc<dyn ObjectStore>,
+    );
+    assert_eq!(paths(&routing, None).await, vec!["vended_only.txt"]);
+    let offset_paths = routing
+        .list_with_offset(None, &Path::from("a"))
+        .map_ok(|meta| meta.location.to_string())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(offset_paths, vec!["vended_only.txt"]);
+    let listed = routing.list_with_delimiter(None).await.unwrap();
+    assert_eq!(listed.objects.len(), 1);
+    assert_eq!(listed.objects[0].location.as_ref(), "vended_only.txt");
+}
+
+#[tokio::test]
+async fn same_route_writer_allows_not_issued_and_default_copy_rename_but_blocks_vended_crossings() {
+    let default_store = Arc::new(InMemory::new());
+    let vended_store = Arc::new(InMemory::new());
+    let routing = PrefixRoutingObjectStore::new(Arc::clone(&default_store) as Arc<dyn ObjectStore>);
+
+    routing.set_not_issued_route(
+        Path::from("ni_a"),
+        "owner_a",
+        StorageAccess::ReadWrite,
+        "declined a",
+        Arc::new(AtomicBool::new(false)),
+    );
+    routing.set_not_issued_route(
+        Path::from("ni_b"),
+        "owner_b",
+        StorageAccess::ReadWrite,
+        "declined b",
+        Arc::new(AtomicBool::new(false)),
+    );
+    routing.set_route(
+        Path::from("vended"),
+        "owner_v",
+        Arc::clone(&vended_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&vended_store) as Arc<dyn ObjectStore>,
+    );
+
+    let p_a = Path::from("ni_a/file.txt");
+    let p_b = Path::from("ni_b/file.txt");
+    let p_def = Path::from("plain/file.txt");
+    let p_v = Path::from("vended/file.txt");
+    default_store.put(&p_a, "payload".into()).await.unwrap();
+
+    // `NotIssued` <-> `default` and `NotIssued` <-> `NotIssued` both succeed against `default`.
+    routing.copy(&p_a, &p_def).await.unwrap();
+    assert_eq!(read_bytes(default_store.as_ref(), &p_def).await, b"payload");
+    routing.rename(&p_def, &p_b).await.unwrap();
+    assert_eq!(read_bytes(default_store.as_ref(), &p_b).await, b"payload");
+
+    // Crossing a vended route with `default` or `NotIssued` is still rejected.
+    assert!(matches!(
+        routing.copy(&p_a, &p_v).await,
+        Err(object_store::Error::NotSupported { .. })
+    ));
+    assert!(matches!(
+        routing.rename(&p_v, &p_def).await,
+        Err(object_store::Error::NotSupported { .. })
+    ));
+}
+
+#[tokio::test]
+async fn try_reuse_compatible_routes_updates_refresh_fetch_callback() {
+    let session = registry();
+    let (stores, _, _, _) = memory_stores();
+    let loc = Url::parse("memory:///warehouse/fetch_update").unwrap();
+    let owner = "fetch_owner";
+
+    let stale_calls = Arc::new(Mutex::new(0usize));
+    let fresh_calls = Arc::new(Mutex::new(0usize));
+    let stale_fetch: StorageCredentialFetch = {
+        let stale_calls = Arc::clone(&stale_calls);
+        Arc::new(move |_| {
+            *stale_calls.lock().unwrap() += 1;
+            Box::pin(async move { Err("stale staging_table_id".to_string()) })
+        })
+    };
+    let fresh_fetch: StorageCredentialFetch = {
+        let fresh_calls = Arc::clone(&fresh_calls);
+        Arc::new(move |_| {
+            *fresh_calls.lock().unwrap() += 1;
+            Box::pin(async move { Ok(s3_credentials("KEY_FRESH", Some(now_ms() + 3_600_000))) })
+        })
+    };
+
+    // 1. Initial install with `stale_fetch` (e.g. staged create).
+    stores
+        .install_all(
+            &session,
+            owner,
+            vec![(
+                loc.clone(),
+                TableStorageCredentials {
+                    access: StorageAccess::Read,
+                    ..s3_credentials("KEY_1", Some(now_ms() + 3_600_000))
+                },
+                stale_fetch,
+            )],
+        )
+        .unwrap();
+
+    // 2. Compatible in-place reuse supplies `fresh_fetch` (e.g. post-commit table).
+    stores
+        .install_all(
+            &session,
+            owner,
+            vec![(
+                loc.clone(),
+                TableStorageCredentials {
+                    access: StorageAccess::Read,
+                    ..s3_credentials("KEY_1", Some(now_ms() + 3_600_000))
+                },
+                fresh_fetch,
+            )],
+        )
+        .unwrap();
+
+    // 3. Requesting `ReadWrite` (cold on write provider) triggers a fetch: MUST call `fresh_fetch`,
+    //    never `stale_fetch`.
+    let token = Arc::from(stores.routes().unwrap().token.as_slice());
+    let refreshed = stores
+        .credentials(&StorageCredentialsRequest {
+            token,
+            owner: owner.to_string(),
+            location: loc.to_string(),
+            access: StorageAccess::ReadWrite,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        refreshed.credential,
+        s3_credentials("KEY_FRESH", None).credential
+    );
+    assert_eq!(*stale_calls.lock().unwrap(), 0);
+    assert_eq!(*fresh_calls.lock().unwrap(), 1);
 }

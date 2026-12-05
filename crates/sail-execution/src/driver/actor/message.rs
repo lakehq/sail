@@ -12,7 +12,7 @@ use sail_celeborn::lifecycle::LifecycleManagerActor;
 use sail_common::actor::ActorHandle;
 use sail_common::telemetry::{SpanAssociation, SpanAttribute};
 use sail_common_datafusion::error::CommonErrorCause;
-use sail_object_store::VendedObjectStores;
+use sail_object_store::{FailedNotIssuedRoute, VendedObjectStores};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -76,6 +76,7 @@ pub enum DriverMessage {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+        failed_not_issued_routes: Vec<FailedNotIssuedRoute>,
         /// The sequence number from the worker,
         /// or [None] if it is a forced update within the driver.
         sequence: Option<u64>,
@@ -242,6 +243,7 @@ impl SpanAssociation for DriverMessage {
                 status,
                 message,
                 cause,
+                failed_not_issued_routes: _,
                 sequence: _,
             } => {
                 p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
