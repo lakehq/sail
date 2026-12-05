@@ -31,7 +31,7 @@ enum NormalizedPrefix {
     /// Scheme-only prefix such as `"s3"`, `"s3a"`, `"s3://"`, `"gs"`, `"abfss://"`.
     SchemeOnly(String),
     /// Full URL prefix with equivalent schemes normalized, authority case preserved,
-    /// trailing slashes stripped, and both raw and percent-decoded path segments retained.
+    /// at most one trailing slash stripped, and both raw and percent-decoded path segments retained.
     Url {
         scheme: String,
         authority: String,
@@ -109,7 +109,7 @@ fn parse_normalized_prefix(raw: &str) -> Option<NormalizedPrefix> {
             return None;
         }
         let (authority, raw_path) = match rest.split_once('/') {
-            Some((authority, path)) => (authority, path.trim_end_matches('/')),
+            Some((authority, path)) => (authority, path),
             None => (rest, ""),
         };
         if authority.is_empty() {
@@ -118,11 +118,22 @@ fn parse_normalized_prefix(raw: &str) -> Option<NormalizedPrefix> {
         let (raw_segments, segments) = if raw_path.is_empty() {
             (Vec::new(), Vec::new())
         } else {
+            // Strip at most one trailing '/' to match `object_store::path::Path::from_url_path`;
+            // repeated slashes (`//`), leading `//`, and trailing `//` produce empty segments
+            // that `Path::from_url_path` rejects.
+            let stripped = raw_path.strip_suffix('/').unwrap_or(raw_path);
             let mut raw = Vec::new();
             let mut decoded_segments = Vec::new();
-            for segment in raw_path.split('/') {
+            for segment in stripped.split('/') {
+                if segment.is_empty() {
+                    return None;
+                }
                 let decoded = decode_percent_segment(segment);
-                if decoded == "." || decoded == ".." {
+                if decoded
+                    .split('/')
+                    .any(|part| part.is_empty() || part == "." || part == "..")
+                    || decoded.bytes().any(|b| b.is_ascii_control())
+                {
                     return None;
                 }
                 raw.push(segment.to_string());
@@ -207,15 +218,17 @@ fn is_routable_disjoint_prefix(raw: &str) -> bool {
     if raw_path.contains('\\') {
         return false;
     }
-    let has_raw_dot_segment = raw_path.split('/').any(|segment| {
-        segment == "."
+    let stripped = raw_path.strip_suffix('/').unwrap_or(raw_path);
+    let has_invalid_segment = stripped.split('/').any(|segment| {
+        segment.is_empty()
+            || segment == "."
             || segment == ".."
             || segment.eq_ignore_ascii_case("%2e")
             || segment.eq_ignore_ascii_case("%2e%2e")
             || segment.eq_ignore_ascii_case(".%2e")
             || segment.eq_ignore_ascii_case("%2e.")
     });
-    if has_raw_dot_segment {
+    if has_invalid_segment {
         return false;
     }
     Url::parse(trimmed).is_ok_and(|url| {
@@ -1855,5 +1868,84 @@ mod tests {
         assert_eq!(disjoint.len(), 2);
         assert_eq!(disjoint[0].location, "s3://icebucket/ice/db/my%20table");
         assert_eq!(disjoint[1].location, "s3://icebucket/ice/db/my table");
+    }
+
+    #[test]
+    fn rejects_empty_path_segments_while_preserving_valid_trailing_slash_prefixes() {
+        fn s3_key(k: &str) -> [(&'static str, &str); 2] {
+            [
+                ("s3.access-key-id", k),
+                ("s3.secret-access-key", "secret-val"),
+            ]
+        }
+
+        let invalid_prefixes = [
+            "s3://otherbucket/a//b",
+            "s3://otherbucket//a/b",
+            "s3://otherbucket/a/b//",
+            "s3://otherbucket//",
+            "s3://bucket/wh/tbl/data//part",
+            "s3://otherbucket/a/%2F/b",
+            "s3://otherbucket/a%2F../b",
+        ];
+        for invalid in invalid_prefixes {
+            assert!(
+                parse_normalized_prefix(invalid).is_none(),
+                "expected parse_normalized_prefix to reject empty path segment: {invalid}"
+            );
+            if !invalid.contains("%2F") {
+                assert!(
+                    !is_routable_disjoint_prefix(invalid),
+                    "expected is_routable_disjoint_prefix to reject empty path segment: {invalid}"
+                );
+            }
+        }
+
+        for valid in ["s3://bucket", "s3://bucket/", "s3://bucket/wh/tbl/"] {
+            assert!(
+                parse_normalized_prefix(valid).is_some(),
+                "expected parse_normalized_prefix to accept valid prefix: {valid}"
+            );
+        }
+        assert!(is_routable_disjoint_prefix("s3://bucket/wh/sibling/"));
+
+        let location = "s3://bucket/wh/tbl";
+        let creds = extract_table_storage_credentials(
+            location,
+            &HashMap::new(),
+            None,
+            Some(&[
+                cred("s3://bucket/wh/tbl/", &s3_key("KEY_ROOT")),
+                cred("s3://bucket/wh/sibling/", &s3_key("KEY_SIBLING")),
+                cred("s3://bucket/wh/tbl/data/", &s3_key("KEY_DATA")),
+                cred("s3://otherbucket/a//b", &s3_key("KEY_INTERNAL")),
+                cred("s3://otherbucket//a/b", &s3_key("KEY_LEADING")),
+                cred("s3://otherbucket/a/b//", &s3_key("KEY_TRAILING")),
+                cred("s3://otherbucket//", &s3_key("KEY_BUCKET_DOUBLE")),
+                cred("s3://bucket/wh/tbl/data//part", &s3_key("KEY_SUB_INTERNAL")),
+                cred("s3://otherbucket/a/%2F/b", &s3_key("KEY_ENCODED_EMPTY")),
+                cred("s3://otherbucket/a%2F../b", &s3_key("KEY_ENCODED_DOTDOT")),
+            ]),
+        )
+        .unwrap();
+
+        let extracted: Vec<(&str, Option<&str>)> = creds
+            .iter()
+            .map(|scoped| {
+                let key = match &scoped.credentials.credential {
+                    StorageCredential::S3 { access_key_id, .. } => Some(access_key_id.as_str()),
+                    _ => None,
+                };
+                (scoped.location.as_str(), key)
+            })
+            .collect();
+        assert_eq!(
+            extracted,
+            vec![
+                ("s3://bucket/wh/tbl", Some("KEY_ROOT")),
+                ("s3://bucket/wh/sibling/", Some("KEY_SIBLING")),
+                ("s3://bucket/wh/tbl/data/", Some("KEY_DATA")),
+            ]
+        );
     }
 }
