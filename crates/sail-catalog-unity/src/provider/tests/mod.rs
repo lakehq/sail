@@ -477,6 +477,36 @@ fn test_table_info_ignores_onelake_all_zero_partition_indexes() {
     };
     assert!(partition_by.is_empty());
     assert!(columns.iter().all(|column| !column.is_partition));
+
+    // OneLake also emits `partition_index: 0` on single-column unpartitioned tables;
+    // Spark (`ALL_PARTITION_COLUMNS_NOT_ALLOWED`) and Delta
+    // (`DELTA_CANNOT_USE_ALL_COLUMNS_FOR_PARTITION`) forbid all-partition tables.
+    let single_column: r#gen::TableInfo = serde_json::from_value(serde_json::json!({
+        "catalog_name": "catalog",
+        "schema_name": "schema",
+        "name": "single_col_table",
+        "columns": [{
+            "name": "id",
+            "type_name": "int",
+            "type_text": "int",
+            "nullable": true,
+            "partition_index": 0
+        }]
+    }))
+    .unwrap();
+    let single_status = provider
+        .table_info_to_table_status(single_column, "catalog", "schema", true)
+        .unwrap();
+    let TableKind::Table {
+        columns,
+        partition_by,
+        ..
+    } = single_status.kind
+    else {
+        panic!("expected table status");
+    };
+    assert!(partition_by.is_empty());
+    assert!(columns.iter().all(|column| !column.is_partition));
 }
 
 #[test]

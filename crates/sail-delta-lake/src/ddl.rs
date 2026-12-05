@@ -6,6 +6,7 @@ use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_field};
 
 use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
 use crate::delta_log::{LogStoreRef, StorageConfig};
@@ -290,14 +291,24 @@ fn replace_delta_type(
         if old.is_nullable() && !new.is_nullable() {
             return plan_err!("Cannot tighten nullability of '{}'", path.join("."));
         }
-        let ty = replace_delta_type(
-            old.data_type(),
-            new.data_type(),
-            path,
-            mapping,
-            case_sensitive,
-            drops,
-        )?;
+        let old_is_variant = is_variant_storage_field(old.as_ref());
+        let new_is_variant = is_variant_storage_field(new.as_ref());
+        let ty = if old_is_variant || new_is_variant {
+            if old_is_variant && new_is_variant {
+                old.data_type().clone()
+            } else {
+                return plan_err!("Cannot change the structure of column '{}'", path.join("."));
+            }
+        } else {
+            replace_delta_type(
+                old.data_type(),
+                new.data_type(),
+                path,
+                mapping,
+                case_sensitive,
+                drops,
+            )?
+        };
         let mut updated = old.as_ref().clone().with_data_type(ty);
         if !collection {
             updated = updated.with_nullable(new.is_nullable());
@@ -306,6 +317,15 @@ fn replace_delta_type(
             updated.metadata_mut().insert("comment", comment.clone());
         }
         Ok(Arc::new(updated))
+    }
+    let old_is_variant = is_marked_variant_storage_type(current);
+    let new_is_variant = is_marked_variant_storage_type(target);
+    if old_is_variant || new_is_variant {
+        return if old_is_variant && new_is_variant {
+            Ok(current.clone())
+        } else {
+            plan_err!("Cannot change the structure of column '{}'", path.join("."))
+        };
     }
     match (current, target) {
         (DataType::Struct(old), DataType::Struct(new)) => {
@@ -347,7 +367,9 @@ fn replace_delta_type(
                                 "Cannot add a required column to an existing Delta table"
                             );
                         }
-                        reject_nested_required_fields(new.data_type())?;
+                        if !is_variant_storage_field(new.as_ref()) {
+                            reject_nested_required_fields(new.data_type())?;
+                        }
                         Ok(new.clone())
                     }
                 })
@@ -428,8 +450,22 @@ pub(crate) async fn alter_columns(
                 "Delta does not support changing comments or nullability of collection elements"
             );
         }
-        if let ColumnChange::Add { data_type, .. } = change {
-            reject_nested_required_fields(data_type)?;
+        if let ColumnChange::Add {
+            data_type,
+            metadata,
+            ..
+        } = change
+        {
+            let field = datafusion::arrow::datatypes::Field::new("", data_type.clone(), true)
+                .with_metadata(
+                    metadata
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<datafusion::arrow::datatypes::Metadata>(),
+                );
+            if !is_variant_storage_field(&field) {
+                reject_nested_required_fields(data_type)?;
+            }
         }
         if matches!(
             change,
@@ -649,13 +685,23 @@ fn is_collection_slot(fields: &datafusion::arrow::datatypes::Fields, path: &[Str
                 else {
                     return false;
                 };
+                if is_variant_storage_field(field.as_ref()) {
+                    return false;
+                }
                 field.data_type().clone()
             }
-            DataType::List(field) | DataType::LargeList(field)
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _)
+            | DataType::ListView(field)
+            | DataType::LargeListView(field)
                 if name.eq_ignore_ascii_case("element") =>
             {
                 if i + 1 == path.len() {
                     return true;
+                }
+                if is_variant_storage_field(field.as_ref()) {
+                    return false;
                 }
                 field.data_type().clone()
             }
@@ -673,7 +719,13 @@ fn is_collection_slot(fields: &datafusion::arrow::datatypes::Fields, path: &[Str
                 if i + 1 == path.len() {
                     return true;
                 }
-                fields[index].data_type().clone()
+                let Some(entry) = fields.get(index) else {
+                    return false;
+                };
+                if is_variant_storage_field(entry.as_ref()) {
+                    return false;
+                }
+                entry.data_type().clone()
             }
             _ => return false,
         };
@@ -683,25 +735,40 @@ fn is_collection_slot(fields: &datafusion::arrow::datatypes::Fields, path: &[Str
 
 fn reject_nested_required_fields(ty: &datafusion::arrow::datatypes::DataType) -> Result<()> {
     use datafusion::arrow::datatypes::DataType;
+
+    if is_marked_variant_storage_type(ty) {
+        return Ok(());
+    }
     match ty {
         DataType::Struct(fields) => {
             for field in fields {
                 if !field.is_nullable() {
                     return plan_err!("Cannot add a required column to an existing Delta table");
                 }
-                reject_nested_required_fields(field.data_type())?;
-            }
-        }
-        DataType::List(field) | DataType::LargeList(field) => {
-            reject_nested_required_fields(field.data_type())?
-        }
-        DataType::Map(field, _) => {
-            if let DataType::Struct(fields) = field.data_type() {
-                for field in fields {
+                if !is_variant_storage_field(field.as_ref()) {
                     reject_nested_required_fields(field.data_type())?;
                 }
             }
         }
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field) => {
+            if !is_variant_storage_field(field.as_ref()) {
+                reject_nested_required_fields(field.data_type())?;
+            }
+        }
+        DataType::Map(field, _) => {
+            if let DataType::Struct(fields) = field.data_type() {
+                for field in fields {
+                    if !is_variant_storage_field(field.as_ref()) {
+                        reject_nested_required_fields(field.data_type())?;
+                    }
+                }
+            }
+        }
+        DataType::Dictionary(_, value) => reject_nested_required_fields(value)?,
         _ => {}
     }
     Ok(())
@@ -710,11 +777,23 @@ fn reject_nested_required_fields(ty: &datafusion::arrow::datatypes::DataType) ->
 fn validate_unmapped_names(fields: &datafusion::arrow::datatypes::Fields) -> Result<()> {
     use datafusion::arrow::datatypes::DataType;
     fn nested(ty: &DataType) -> Result<()> {
+        if is_marked_variant_storage_type(ty) {
+            return Ok(());
+        }
         match ty {
             DataType::Struct(fields) => validate_unmapped_names(fields),
-            DataType::List(field) | DataType::LargeList(field) | DataType::Map(field, _) => {
-                nested(field.data_type())
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _)
+            | DataType::ListView(field)
+            | DataType::LargeListView(field)
+            | DataType::Map(field, _) => {
+                if !is_variant_storage_field(field.as_ref()) {
+                    nested(field.data_type())?;
+                }
+                Ok(())
             }
+            DataType::Dictionary(_, value) => nested(value),
             _ => Ok(()),
         }
     }
@@ -728,7 +807,9 @@ fn validate_unmapped_names(fields: &datafusion::arrow::datatypes::Fields) -> Res
                 field.name()
             );
         }
-        nested(field.data_type())?;
+        if !is_variant_storage_field(field.as_ref()) {
+            nested(field.data_type())?;
+        }
     }
     Ok(())
 }
@@ -889,4 +970,74 @@ fn preserve_type_metadata(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use parquet_variant_compute::VariantType;
+    use sail_common_datafusion::variant::{VARIANT_VALUE_FIELD_NAME, variant_metadata_field};
+
+    use super::reject_nested_required_fields;
+
+    fn variant_storage_type() -> DataType {
+        DataType::Struct(
+            vec![
+                Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, false),
+                variant_metadata_field(DataType::Binary, false),
+            ]
+            .into(),
+        )
+    }
+
+    fn variant_field(name: &str, nullable: bool) -> Field {
+        Field::new(name, variant_storage_type(), nullable).with_extension_type(VariantType)
+    }
+
+    #[test]
+    fn reject_nested_required_fields_covers_arrow_list_and_dictionary_types()
+    -> datafusion_common::Result<()> {
+        let required_struct =
+            DataType::Struct(vec![Field::new("req", DataType::Int32, false)].into());
+        let required_variant_struct = DataType::Struct(vec![variant_field("v", false)].into());
+        let ordinary_binary_struct = DataType::Struct(
+            vec![
+                Field::new("metadata", DataType::Binary, false),
+                Field::new("value", DataType::Binary, false),
+            ]
+            .into(),
+        );
+
+        for bad_elem in [
+            required_struct,
+            required_variant_struct,
+            ordinary_binary_struct,
+        ] {
+            let elem = Arc::new(Field::new("item", bad_elem.clone(), true));
+            for container in [
+                DataType::FixedSizeList(elem.clone(), 2),
+                DataType::ListView(elem.clone()),
+                DataType::LargeListView(elem),
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(bad_elem)),
+            ] {
+                assert!(
+                    reject_nested_required_fields(&container).is_err(),
+                    "expected rejection for {container:?}"
+                );
+            }
+        }
+
+        let variant_elem = Arc::new(variant_field("item", true));
+        for container in [
+            DataType::FixedSizeList(variant_elem.clone(), 2),
+            DataType::ListView(variant_elem.clone()),
+            DataType::LargeListView(variant_elem),
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(variant_storage_type())),
+        ] {
+            reject_nested_required_fields(&container)?;
+        }
+        Ok(())
+    }
 }

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, StructArray,
-    new_null_array,
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, LargeListViewArray, ListArray,
+    ListViewArray, MapArray, StructArray, new_null_array,
 };
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{
@@ -14,16 +14,252 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion_common::{DataFusionError, Result, exec_err};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-use sail_common_datafusion::array::record_batch::cast_array_recursively;
+pub(crate) use sail_common::utils::string::spark_case_insensitive_name_eq as delta_name_eq;
+use sail_common_datafusion::array::record_batch::{
+    cast_array_recursively, cast_array_recursively_case_insensitive,
+};
 use sail_common_datafusion::schema_evolution::{
     StructFieldMatching, cast_array_with_schema_evolution_relaxed_tz,
 };
+use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_field};
 use serde::{Deserialize, Serialize};
 
 use crate::spec::{
     ColumnMappingMode, ColumnMetadataKey, DataType, DeltaError as DeltaTableError, DeltaResult,
     MetadataValue, StructField, StructType,
 };
+
+/// Finds the unique field index in `fields` matching `name` case-insensitively.
+/// Returns an error if multiple fields match.
+pub(crate) fn find_field_index_case_insensitive(
+    fields: &Fields,
+    name: &str,
+) -> Result<Option<usize>> {
+    let mut matched: Option<usize> = None;
+    for (index, field) in fields.iter().enumerate() {
+        if delta_name_eq(field.name(), name) {
+            if matched.is_some() {
+                return Err(DataFusionError::Plan(format!(
+                    "Found duplicate column(s) under case-insensitive matching: {name}"
+                )));
+            }
+            matched = Some(index);
+        }
+    }
+    Ok(matched)
+}
+
+/// Finds the unique field in `fields` matching `name` case-insensitively.
+pub(crate) fn find_field_case_insensitive<'a>(
+    fields: &'a Fields,
+    name: &str,
+) -> Result<Option<&'a Field>> {
+    Ok(find_field_index_case_insensitive(fields, name)?
+        .and_then(|index| fields.get(index))
+        .map(Arc::as_ref))
+}
+
+/// Case-insensitive field index matching [`delta_name_eq`] exactly (including Unicode pairs
+/// such as ASCII `I` and Turkish `ı`/`İ`).
+pub(crate) enum CaseInsensitiveFieldIndex<'a> {
+    Ascii(HashMap<String, usize>),
+    Unicode(HashMap<usize, Vec<(&'a str, usize)>>),
+}
+
+impl<'a> CaseInsensitiveFieldIndex<'a> {
+    pub(crate) fn try_new(
+        fields: &'a Fields,
+        parent_path: &[String],
+        context: &str,
+    ) -> Result<Self> {
+        if fields.iter().all(|field| field.name().is_ascii()) {
+            let mut map = HashMap::with_capacity(fields.len());
+            for (index, field) in fields.iter().enumerate() {
+                let key = field.name().to_ascii_lowercase();
+                if map.insert(key, index).is_some() {
+                    return Err(duplicate_column_error(parent_path, field.name(), context));
+                }
+            }
+            Ok(Self::Ascii(map))
+        } else {
+            let mut buckets: HashMap<usize, Vec<(&'a str, usize)>> = HashMap::new();
+            for (index, field) in fields.iter().enumerate() {
+                let name = field.name().as_str();
+                let char_len = name.chars().count();
+                let bucket = buckets.entry(char_len).or_default();
+                if bucket
+                    .iter()
+                    .any(|(existing, _)| delta_name_eq(existing, name))
+                {
+                    return Err(duplicate_column_error(parent_path, name, context));
+                }
+                bucket.push((name, index));
+            }
+            Ok(Self::Unicode(buckets))
+        }
+    }
+
+    pub(crate) fn find(&self, fields: &Fields, name: &str) -> Result<Option<usize>> {
+        match self {
+            Self::Ascii(map) => {
+                if name.is_ascii() {
+                    Ok(map.get(&name.to_ascii_lowercase()).copied())
+                } else {
+                    find_field_index_case_insensitive(fields, name)
+                }
+            }
+            Self::Unicode(buckets) => {
+                let char_len = name.chars().count();
+                let Some(bucket) = buckets.get(&char_len) else {
+                    return Ok(None);
+                };
+                let mut matched: Option<usize> = None;
+                for &(existing, index) in bucket {
+                    if delta_name_eq(existing, name) {
+                        if matched.is_some() {
+                            return Err(DataFusionError::Plan(format!(
+                                "Found duplicate column(s) under case-insensitive matching: {name}"
+                            )));
+                        }
+                        matched = Some(index);
+                    }
+                }
+                Ok(matched)
+            }
+        }
+    }
+}
+
+fn duplicate_column_error(parent_path: &[String], name: &str, context: &str) -> DataFusionError {
+    let full_name = if parent_path.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}.{name}", parent_path.join("."))
+    };
+    DataFusionError::Plan(format!(
+        "Found duplicate column(s) in {context}: {full_name}"
+    ))
+}
+
+/// Recursively validates that `schema` has no duplicate-case sibling fields at any nesting level,
+/// skipping Variant storage struct internals.
+pub(crate) fn validate_no_duplicate_case_insensitive_fields(
+    schema: &ArrowSchema,
+    context: &str,
+) -> Result<()> {
+    let mut path = Vec::new();
+    validate_no_duplicate_fields_in_struct_impl(schema.fields(), &mut path, context)
+}
+
+/// Recursively validates that `fields` and all nested types have no duplicate-case sibling fields,
+/// skipping Variant storage struct internals.
+pub(crate) fn validate_no_duplicate_fields_in_struct(
+    fields: &Fields,
+    parent_path: &[String],
+    context: &str,
+) -> Result<()> {
+    let mut path = parent_path.to_vec();
+    validate_no_duplicate_fields_in_struct_impl(fields, &mut path, context)
+}
+
+fn validate_no_duplicate_fields_in_struct_impl(
+    fields: &Fields,
+    path: &mut Vec<String>,
+    context: &str,
+) -> Result<()> {
+    if fields.iter().all(|field| field.name().is_ascii()) {
+        let mut seen = HashSet::with_capacity(fields.len());
+        for field in fields {
+            if !seen.insert(field.name().to_ascii_lowercase()) {
+                return Err(duplicate_column_error(path, field.name(), context));
+            }
+        }
+    } else {
+        let mut buckets: HashMap<usize, Vec<&str>> = HashMap::new();
+        for field in fields {
+            let name = field.name().as_str();
+            let char_len = name.chars().count();
+            let bucket = buckets.entry(char_len).or_default();
+            if bucket.iter().any(|existing| delta_name_eq(existing, name)) {
+                return Err(duplicate_column_error(path, name, context));
+            }
+            bucket.push(name);
+        }
+    }
+
+    for field in fields {
+        if is_variant_storage_field(field.as_ref()) || !is_nested_container_type(field.data_type())
+        {
+            continue;
+        }
+        path.push(field.name().clone());
+        let result = validate_no_duplicate_fields_in_type(field.data_type(), path, context);
+        path.pop();
+        result?;
+    }
+    Ok(())
+}
+
+fn is_nested_container_type(data_type: &ArrowDataType) -> bool {
+    matches!(
+        data_type,
+        ArrowDataType::Struct(_)
+            | ArrowDataType::List(_)
+            | ArrowDataType::LargeList(_)
+            | ArrowDataType::FixedSizeList(_, _)
+            | ArrowDataType::ListView(_)
+            | ArrowDataType::LargeListView(_)
+            | ArrowDataType::Map(_, _)
+    )
+}
+
+fn validate_no_duplicate_fields_in_type(
+    data_type: &ArrowDataType,
+    path: &mut Vec<String>,
+    context: &str,
+) -> Result<()> {
+    if is_marked_variant_storage_type(data_type) {
+        return Ok(());
+    }
+    match data_type {
+        ArrowDataType::Struct(children) => {
+            validate_no_duplicate_fields_in_struct_impl(children, path, context)
+        }
+        ArrowDataType::List(elem)
+        | ArrowDataType::LargeList(elem)
+        | ArrowDataType::FixedSizeList(elem, _)
+        | ArrowDataType::ListView(elem)
+        | ArrowDataType::LargeListView(elem) => {
+            if is_variant_storage_field(elem.as_ref())
+                || !is_nested_container_type(elem.data_type())
+            {
+                return Ok(());
+            }
+            path.push("element".to_string());
+            let result = validate_no_duplicate_fields_in_type(elem.data_type(), path, context);
+            path.pop();
+            result
+        }
+        ArrowDataType::Map(entries, _) => {
+            if let ArrowDataType::Struct(kv_fields) = entries.data_type() {
+                for kv_field in kv_fields {
+                    if is_variant_storage_field(kv_field.as_ref())
+                        || !is_nested_container_type(kv_field.data_type())
+                    {
+                        continue;
+                    }
+                    path.push(kv_field.name().clone());
+                    let result =
+                        validate_no_duplicate_fields_in_type(kv_field.data_type(), path, context);
+                    path.pop();
+                    result?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicalPartitionColumn {
@@ -297,6 +533,10 @@ fn adapt_array_to_physical_field_inner(
         return Ok(new_null_array(physical_field.data_type(), source.len()));
     }
 
+    if is_variant_storage_field(logical_field) || is_variant_storage_field(physical_field) {
+        return cast_array_recursively(source, physical_field.data_type());
+    }
+
     match (logical_field.data_type(), physical_field.data_type()) {
         (ArrowDataType::Struct(logical_fields), ArrowDataType::Struct(physical_fields)) => {
             let Some(source_struct) = source.as_any().downcast_ref::<StructArray>() else {
@@ -313,14 +553,23 @@ fn adapt_array_to_physical_field_inner(
             let arrays = logical_fields
                 .iter()
                 .zip(physical_fields)
-                .map(
-                    |(logical, physical)| match source_struct.column_by_name(logical.name()) {
-                        Some(source) => adapt_array_to_physical_field_inner(
-                            source,
-                            logical.as_ref(),
-                            physical.as_ref(),
-                            source_struct.nulls(),
-                        ),
+                .map(|(logical, physical)| {
+                    match find_field_index_case_insensitive(source_struct.fields(), logical.name())?
+                    {
+                        Some(index) => {
+                            let source = source_struct.columns().get(index).ok_or_else(|| {
+                                DataFusionError::Internal(format!(
+                                    "struct column index {index} out of bounds for field '{}'",
+                                    logical.name()
+                                ))
+                            })?;
+                            adapt_array_to_physical_field_inner(
+                                source,
+                                logical.as_ref(),
+                                physical.as_ref(),
+                                source_struct.nulls(),
+                            )
+                        }
                         None if physical.is_nullable()
                             || source_struct
                                 .nulls()
@@ -332,14 +581,15 @@ fn adapt_array_to_physical_field_inner(
                             "required nested field '{}' is missing from input",
                             logical.name()
                         ),
-                    },
-                )
+                    }
+                })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(StructArray::new(
+            Ok(Arc::new(StructArray::try_new_with_length(
                 physical_fields.clone(),
                 arrays,
                 source_struct.nulls().cloned(),
-            )))
+                source_struct.len(),
+            )?))
         }
         (ArrowDataType::List(logical), ArrowDataType::List(physical)) => {
             let Some(source_list) = source.as_any().downcast_ref::<ListArray>() else {
@@ -390,12 +640,46 @@ fn adapt_array_to_physical_field_inner(
             }
             let values =
                 adapt_array_to_physical_field_inner(source_list.values(), logical, physical, None)?;
-            Ok(Arc::new(FixedSizeListArray::new(
+            Ok(Arc::new(FixedSizeListArray::try_new(
                 Arc::clone(physical),
                 *physical_len,
                 values,
                 source_list.nulls().cloned(),
-            )))
+            )?))
+        }
+        (ArrowDataType::ListView(logical), ArrowDataType::ListView(physical)) => {
+            let Some(source_list) = source.as_any().downcast_ref::<ListViewArray>() else {
+                return exec_err!(
+                    "expected list view array for field '{}'",
+                    logical_field.name()
+                );
+            };
+            let values =
+                adapt_array_to_physical_field_inner(source_list.values(), logical, physical, None)?;
+            Ok(Arc::new(ListViewArray::try_new(
+                Arc::clone(physical),
+                source_list.offsets().clone(),
+                source_list.sizes().clone(),
+                values,
+                source_list.nulls().cloned(),
+            )?))
+        }
+        (ArrowDataType::LargeListView(logical), ArrowDataType::LargeListView(physical)) => {
+            let Some(source_list) = source.as_any().downcast_ref::<LargeListViewArray>() else {
+                return exec_err!(
+                    "expected large list view array for field '{}'",
+                    logical_field.name()
+                );
+            };
+            let values =
+                adapt_array_to_physical_field_inner(source_list.values(), logical, physical, None)?;
+            Ok(Arc::new(LargeListViewArray::try_new(
+                Arc::clone(physical),
+                source_list.offsets().clone(),
+                source_list.sizes().clone(),
+                values,
+                source_list.nulls().cloned(),
+            )?))
         }
         (ArrowDataType::Map(logical, _), ArrowDataType::Map(physical, sorted)) => {
             let Some(source_map) = source.as_any().downcast_ref::<MapArray>() else {
@@ -406,51 +690,29 @@ fn adapt_array_to_physical_field_inner(
             else {
                 return exec_err!("map field '{}' has invalid entries", logical_field.name());
             };
-            if logical_entries.len() != 2 || physical_entries.len() != 2 {
+            let ([logical_key, logical_value], [physical_key, physical_value]) =
+                (logical_entries.as_ref(), physical_entries.as_ref())
+            else {
                 return exec_err!(
                     "cannot adapt map field '{}': expected key/value entries, got {} logical and {} physical entries",
                     logical_field.name(),
                     logical_entries.len(),
                     physical_entries.len()
                 );
-            }
-            let arrays = physical_entries
-                .iter()
-                .map(|physical| {
-                    if !matches!(physical.name().as_str(), "key" | "value") {
-                        return exec_err!(
-                            "map field '{}' has unexpected physical entry '{}'",
-                            logical_field.name(),
-                            physical.name()
-                        );
-                    }
-                    let logical = logical_entries
-                        .iter()
-                        .find(|logical| logical.name() == physical.name())
-                        .ok_or_else(|| {
-                            DataFusionError::Plan(format!(
-                                "map entry '{}' is missing from logical schema",
-                                physical.name()
-                            ))
-                        })?;
-                    let source = source_map
-                        .entries()
-                        .column_by_name(logical.name())
-                        .ok_or_else(|| {
-                            DataFusionError::Plan(format!(
-                                "map entry '{}' is missing from input",
-                                logical.name()
-                            ))
-                        })?;
-                    adapt_array_to_physical_field_inner(
-                        source,
-                        logical.as_ref(),
-                        physical.as_ref(),
-                        source_map.entries().nulls(),
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let entries = StructArray::new(physical_entries.clone(), arrays, None);
+            };
+            let keys = adapt_array_to_physical_field_inner(
+                source_map.keys(),
+                logical_key.as_ref(),
+                physical_key.as_ref(),
+                source_map.entries().nulls(),
+            )?;
+            let values = adapt_array_to_physical_field_inner(
+                source_map.values(),
+                logical_value.as_ref(),
+                physical_value.as_ref(),
+                source_map.entries().nulls(),
+            )?;
+            let entries = StructArray::try_new(physical_entries.clone(), vec![keys, values], None)?;
             Ok(Arc::new(MapArray::try_new(
                 Arc::clone(physical),
                 source_map.offsets().clone(),
@@ -459,7 +721,7 @@ fn adapt_array_to_physical_field_inner(
                 *sorted,
             )?))
         }
-        _ => cast_array_recursively(source, physical_field.data_type()),
+        _ => cast_array_recursively_case_insensitive(source, physical_field.data_type()),
     }
 }
 

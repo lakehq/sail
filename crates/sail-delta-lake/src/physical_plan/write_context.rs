@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_common_datafusion::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY;
 use sail_common_datafusion::datasource::{
     MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode, TableDefinitionReplace,
 };
+use sail_common_datafusion::variant::is_variant_storage_field;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -16,6 +17,10 @@ use crate::conversion::DeltaTypeConverter;
 use crate::delta_log::LogStore;
 use crate::lake_source::{DeltaTableDefinitionInput, build_delta_table_definition};
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
+use crate::schema::converter::{
+    CaseInsensitiveFieldIndex, delta_name_eq, find_field_case_insensitive,
+    validate_no_duplicate_case_insensitive_fields,
+};
 use crate::schema::{
     add_type_widening_metadata, collect_type_changes, column_mapping_mode, evolve_schema,
     format_type_change_path, get_physical_schema, inject_default_expressions,
@@ -254,6 +259,7 @@ pub fn prepare_delta_write_context(
             ),
             &options.target_nullability,
         )));
+    validate_no_duplicate_case_insensitive_fields(&input_schema, "the data to save")?;
     let mut initial_actions: Vec<Action> = Vec::new();
     let mut schema_actions: Vec<Action> = Vec::new();
     let planned_operation = operation_for_sink_mode(table_url, partition_columns, sink_mode);
@@ -570,6 +576,12 @@ fn apply_target_nullability(
             .map(|field| {
                 let nullable = target_nullability
                     .get(field.name())
+                    .or_else(|| {
+                        target_nullability
+                            .iter()
+                            .find(|(key, _)| delta_name_eq(key, field.name()))
+                            .map(|(_, value)| value)
+                    })
                     .copied()
                     .unwrap_or_else(|| field.is_nullable());
                 let mut metadata = field.metadata().clone();
@@ -733,62 +745,51 @@ fn handle_schema_evolution(
 }
 
 fn merge_schemas(table_schema: &Schema, input_schema: &Schema) -> Result<SchemaRef> {
-    let mut field_map: HashMap<String, Field> = HashMap::new();
-    let mut field_order: Vec<String> = Vec::new();
-
-    for field in table_schema.fields() {
-        let field_name = field.name().clone();
-        field_map.insert(field_name.clone(), field.as_ref().clone());
-        field_order.push(field_name);
-    }
+    validate_no_duplicate_case_insensitive_fields(input_schema, "the data to save")?;
+    let table_index =
+        CaseInsensitiveFieldIndex::try_new(table_schema.fields(), &[], "the table schema")?;
+    let mut merged_fields: Vec<Field> = table_schema
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
 
     for input_field in input_schema.fields() {
-        let field_name = input_field.name().clone();
-        if let Some(existing_field) = field_map.get(&field_name) {
-            let promoted_field =
-                DeltaTypeConverter::promote_field_types(existing_field, input_field)?;
-            field_map.insert(field_name, promoted_field);
+        if let Some(idx) = table_index.find(table_schema.fields(), input_field.name())? {
+            let existing_field = merged_fields.get_mut(idx).ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "Field index {idx} missing during schema merge construction",
+                ))
+            })?;
+            *existing_field =
+                DeltaTypeConverter::promote_field_types(existing_field, input_field.as_ref())?;
         } else {
-            field_map.insert(field_name.clone(), input_field.as_ref().clone());
-            field_order.push(field_name);
+            merged_fields.push(input_field.as_ref().clone());
         }
     }
-
-    let merged_fields = field_order
-        .into_iter()
-        .map(|name| {
-            field_map.remove(&name).ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "Field '{name}' missing during schema merge construction",
-                ))
-            })
-        })
-        .collect::<Result<Vec<Field>>>()?;
 
     Ok(Arc::new(Schema::new(merged_fields)))
 }
 
 fn validate_schema_compatibility(table_schema: &Schema, input_schema: &Schema) -> Result<()> {
+    validate_no_duplicate_case_insensitive_fields(input_schema, "the data to save")?;
+    let table_index =
+        CaseInsensitiveFieldIndex::try_new(table_schema.fields(), &[], "the table schema")?;
     for input_field in input_schema.fields() {
-        match table_schema.field_with_name(input_field.name()) {
-            Ok(table_field) => {
-                if table_field.data_type() != input_field.data_type()
-                    && DeltaTypeConverter::validate_cast_safety(
-                        input_field.data_type(),
-                        table_field.data_type(),
-                        input_field.name(),
-                    )
-                    .is_err()
-                {
-                    return Err(DataFusionError::Plan(format!(
-                        "Schema mismatch for field '{}': table has type {:?}, input has type {:?}. Use mergeSchema=true to allow schema evolution.",
-                        input_field.name(),
-                        table_field.data_type(),
-                        input_field.data_type()
-                    )));
-                }
+        match table_index.find(table_schema.fields(), input_field.name())? {
+            Some(idx) => {
+                let table_field = table_schema.fields().get(idx).ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "Field index {idx} missing during schema compatibility check"
+                    ))
+                })?;
+                validate_field_compatibility(
+                    table_field.as_ref(),
+                    input_field.as_ref(),
+                    input_field.name(),
+                )?;
             }
-            Err(_) => {
+            None => {
                 return Err(DataFusionError::Plan(format!(
                     "Field '{}' not found in table schema. Use mergeSchema=true to allow schema evolution.",
                     input_field.name()
@@ -797,6 +798,112 @@ fn validate_schema_compatibility(table_schema: &Schema, input_schema: &Schema) -
         }
     }
     Ok(())
+}
+
+fn validate_field_compatibility(
+    table_field: &Field,
+    input_field: &Field,
+    path: &str,
+) -> Result<()> {
+    let schema_mismatch = || {
+        DataFusionError::Plan(format!(
+            "Schema mismatch for field '{path}': table has type {:?}, input has type {:?}. Use mergeSchema=true to allow schema evolution.",
+            table_field.data_type(),
+            input_field.data_type()
+        ))
+    };
+
+    let table_is_variant = is_variant_storage_field(table_field);
+    let input_is_variant = is_variant_storage_field(input_field);
+    if table_is_variant || input_is_variant {
+        if table_is_variant
+            && (input_is_variant || matches!(input_field.data_type(), ArrowDataType::Null))
+        {
+            return Ok(());
+        }
+        return Err(schema_mismatch());
+    }
+
+    if table_field.data_type() == input_field.data_type() {
+        return Ok(());
+    }
+
+    match (table_field.data_type(), input_field.data_type()) {
+        (ArrowDataType::Struct(table_fields), ArrowDataType::Struct(input_fields)) => {
+            for input_child in input_fields {
+                match find_field_case_insensitive(table_fields, input_child.name())? {
+                    Some(table_child) => {
+                        validate_field_compatibility(
+                            table_child,
+                            input_child.as_ref(),
+                            &format!("{path}.{}", input_child.name()),
+                        )?;
+                    }
+                    None => {
+                        return Err(DataFusionError::Plan(format!(
+                            "Field '{path}.{}' not found in table schema. Use mergeSchema=true to allow schema evolution.",
+                            input_child.name()
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+        (ArrowDataType::List(table_elem), ArrowDataType::List(input_elem))
+        | (ArrowDataType::LargeList(table_elem), ArrowDataType::LargeList(input_elem))
+        | (ArrowDataType::ListView(table_elem), ArrowDataType::ListView(input_elem))
+        | (ArrowDataType::LargeListView(table_elem), ArrowDataType::LargeListView(input_elem)) => {
+            validate_field_compatibility(
+                table_elem.as_ref(),
+                input_elem.as_ref(),
+                &format!("{path}[]"),
+            )
+        }
+        (
+            ArrowDataType::FixedSizeList(table_elem, table_len),
+            ArrowDataType::FixedSizeList(input_elem, input_len),
+        ) if table_len == input_len => validate_field_compatibility(
+            table_elem.as_ref(),
+            input_elem.as_ref(),
+            &format!("{path}[]"),
+        ),
+        (ArrowDataType::Map(table_kv, _), ArrowDataType::Map(input_kv, _)) => {
+            if let (ArrowDataType::Struct(table_entries), ArrowDataType::Struct(input_entries)) =
+                (table_kv.data_type(), input_kv.data_type())
+                && let (Some(t_key), Some(t_val), Some(i_key), Some(i_val)) = (
+                    table_entries.first(),
+                    table_entries.get(1),
+                    input_entries.first(),
+                    input_entries.get(1),
+                )
+            {
+                validate_field_compatibility(
+                    t_key.as_ref(),
+                    i_key.as_ref(),
+                    &format!("{path}.key"),
+                )?;
+                validate_field_compatibility(
+                    t_val.as_ref(),
+                    i_val.as_ref(),
+                    &format!("{path}.value"),
+                )?;
+                return Ok(());
+            }
+            Err(schema_mismatch())
+        }
+        _ => {
+            if DeltaTypeConverter::validate_cast_safety(
+                input_field.data_type(),
+                table_field.data_type(),
+                path,
+            )
+            .is_err()
+            {
+                return Err(schema_mismatch());
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

@@ -111,6 +111,33 @@ pub(crate) fn arrow_type_contains_timestamp(data_type: &DataType) -> bool {
     }
 }
 
+/// Returns `true` for Arrow binary leaf types whose per-file min/max bounds are not
+/// skipping-eligible in Delta Lake (including dictionary- and run-end-encoded binary values).
+pub(crate) fn is_binary_arrow_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => true,
+        DataType::Dictionary(_, value_type) => is_binary_arrow_type(value_type),
+        DataType::RunEndEncoded(_, values) => is_binary_arrow_type(values.data_type()),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `data_type` is a binary type or a nested `Struct` containing any binary
+/// leaf field.
+pub(crate) fn arrow_type_contains_binary(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| arrow_type_contains_binary(field.data_type())),
+        DataType::Dictionary(_, value_type) => arrow_type_contains_binary(value_type),
+        DataType::RunEndEncoded(_, values) => arrow_type_contains_binary(values.data_type()),
+        other => is_binary_arrow_type(other),
+    }
+}
+
 /// Select enough live rows for an unordered LIMIT after exact partition filtering.
 /// Unknown files are needed only when the known counts cannot satisfy the limit.
 pub(crate) fn select_files_for_limit(adds: &[Add], limit: usize) -> Vec<Add> {
@@ -317,6 +344,9 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
         {
             return None;
         }
+        if arrow_type_contains_binary(field.data_type()) {
+            return None;
+        }
 
         let mut has_value = false;
         let values: Vec<Option<&crate::spec::ColumnValueStat>> = self
@@ -511,7 +541,8 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             if let Some(pv) = a.partition_values.get(&storage_name) {
                 return Self::scalar_from_partition_value(dt, pv);
             }
-            if let Some(s) = s
+            if !arrow_type_contains_binary(dt)
+                && let Some(s) = s
                 && let Some(v) = s.min_values.get(&storage_name)
             {
                 return ScalarConverter::column_value_stat_to_arrow_scalar_value(v, dt)
@@ -538,7 +569,8 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             if let Some(pv) = a.partition_values.get(&storage_name) {
                 return Self::scalar_from_partition_value(dt, pv);
             }
-            if let Some(s) = s
+            if !arrow_type_contains_binary(dt)
+                && let Some(s) = s
                 && let Some(v) = s.max_values.get(&storage_name)
             {
                 return ScalarConverter::column_value_stat_to_arrow_scalar_value(v, dt)

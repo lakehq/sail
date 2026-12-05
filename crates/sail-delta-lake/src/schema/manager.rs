@@ -244,9 +244,9 @@ pub fn protocol_for_metadata(metadata: &Metadata) -> DeltaResult<Protocol> {
     protocol_for_metadata_with_base(metadata, None)
 }
 
-/// Build Protocol for a metadata action, validating and merging any explicit
-/// `delta.minReaderVersion` / `delta.minWriterVersion` properties against `existing_protocol`
-/// (or the derived protocol when creating a new table).
+/// Build Protocol for a metadata action, preserving compatible preview table features and
+/// validating and merging any explicit `delta.minReaderVersion` / `delta.minWriterVersion`
+/// properties against `existing_protocol` (or the derived protocol when creating a new table).
 pub fn protocol_for_metadata_with_base(
     metadata: &Metadata,
     existing_protocol: Option<&Protocol>,
@@ -270,6 +270,7 @@ pub fn protocol_for_metadata_with_base(
             existing_table: existing_protocol.is_some(),
         },
         configuration,
+        existing_protocol,
     )?;
     apply_protocol_version_properties(derived, existing_protocol, configuration)
 }
@@ -428,8 +429,14 @@ fn enable_variant_type_features_for_schema(
     reader_features: &mut IndexSet<TableFeature>,
     writer_features: &mut IndexSet<TableFeature>,
     explicit_features: &[TableFeature],
+    existing_protocol: Option<&Protocol>,
 ) {
-    let feature = if explicit_features.contains(&TableFeature::VariantTypePreview)
+    let existing_uses_preview = existing_protocol.is_some_and(|protocol| {
+        protocol.supports_reader_writer_feature(&TableFeature::VariantTypePreview)
+            && !protocol.supports_reader_writer_feature(&TableFeature::VariantType)
+    });
+    let feature = if (explicit_features.contains(&TableFeature::VariantTypePreview)
+        || existing_uses_preview)
         && !explicit_features.contains(&TableFeature::VariantType)
     {
         TableFeature::VariantTypePreview
@@ -596,6 +603,7 @@ pub fn protocol_for_create(
             existing_table: false,
         },
         configuration,
+        None,
     )?;
     apply_protocol_version_properties(derived, None, configuration)
 }
@@ -614,6 +622,7 @@ struct ProtocolFeatureInputs {
 fn derive_protocol_for_features(
     inputs: ProtocolFeatureInputs,
     configuration: &HashMap<String, String>,
+    existing_protocol: Option<&Protocol>,
 ) -> DeltaResult<Protocol> {
     let ProtocolFeatureInputs {
         enable_column_mapping,
@@ -659,6 +668,7 @@ fn derive_protocol_for_features(
             &mut reader_features,
             &mut writer_features,
             &explicit_features,
+            existing_protocol,
         );
     }
 

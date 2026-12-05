@@ -22,6 +22,7 @@ use datafusion::common::scalar::ScalarValue;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 
+use crate::datasource::pruning::is_binary_arrow_type;
 use crate::spec::{
     ColumnValueStat, DeltaError as DeltaTableError, DeltaResult as DeltaResultLocal, StatValue,
 };
@@ -138,6 +139,9 @@ impl ScalarConverter {
         stat_val: &StatValue,
         field_dt: &ArrowDataType,
     ) -> DataFusionResult<Option<ScalarValue>> {
+        if is_binary_arrow_type(field_dt) {
+            return Ok(None);
+        }
         match stat_val {
             StatValue::Null => Ok(Some(ScalarValue::try_new_null(field_dt)?)),
             StatValue::Boolean(value) => Self::bool_to_arrow_scalar_value(*value, field_dt),
@@ -153,11 +157,15 @@ impl ScalarConverter {
         column_stat: &ColumnValueStat,
         field_dt: &ArrowDataType,
     ) -> DataFusionResult<Option<ScalarValue>> {
+        if is_binary_arrow_type(field_dt) {
+            return Ok(None);
+        }
         match (column_stat, field_dt) {
             (ColumnValueStat::Value(value), _) => {
                 Self::stat_value_to_arrow_scalar_value(value, field_dt)
             }
             (ColumnValueStat::Column(values), ArrowDataType::Struct(fields)) => {
+                let mut has_non_null_child = false;
                 let arrays = fields
                     .iter()
                     .map(|field| {
@@ -171,16 +179,17 @@ impl ScalarConverter {
                             },
                             None => ScalarValue::try_new_null(field.data_type())?,
                         };
+                        has_non_null_child |= !scalar.is_null();
                         scalar.to_array_of_size(1)
                     })
                     .collect::<DataFusionResult<Vec<_>>>()?;
                 // Missing statistics may violate a physical child's non-null constraint.
                 // Return an error so scan planning can discard this unusable bound.
-                Ok(Some(ScalarValue::Struct(Arc::new(StructArray::try_new(
-                    fields.clone(),
-                    arrays,
-                    None,
-                )?))))
+                let struct_array = StructArray::try_new(fields.clone(), arrays, None)?;
+                if !has_non_null_child {
+                    return Ok(None);
+                }
+                Ok(Some(ScalarValue::Struct(Arc::new(struct_array))))
             }
             _ => Ok(None),
         }

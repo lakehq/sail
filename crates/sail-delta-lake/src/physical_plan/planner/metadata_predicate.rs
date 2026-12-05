@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema, SchemaRef};
+use datafusion::arrow::datatypes::{
+    DataType as ArrowDataType, Field, Schema as ArrowSchema, SchemaRef,
+};
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{
@@ -17,6 +19,7 @@ use datafusion::logical_expr::{Expr, Operator, lit};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
 
+use crate::datasource::pruning::is_binary_arrow_type;
 use crate::datasource::{predicate_uses_struct_value, simplify_expr};
 use crate::physical_plan::DeltaMetadataStatsExec;
 use crate::schema::{logical_to_physical_arrow_paths, make_physical_arrow_schema};
@@ -351,7 +354,7 @@ impl MetadataPredicateRewriter<'_> {
 
         let null_count = template.apply(self.stats_null_count_expr(&template.logical_path)?);
         if is_not_null {
-            let num_records = self.stats_num_records_expr();
+            let num_records = self.stats_num_records_expr()?;
             Some(
                 disjunction(vec![
                     null_count.clone().is_null(),
@@ -432,44 +435,76 @@ impl MetadataPredicateRewriter<'_> {
         template.logical_path.len() == 1 && self.partition_columns.contains(template.root_name())
     }
 
-    fn stats_num_records_expr(&self) -> Expr {
-        get_field(
+    fn resolve_stats_field<'s>(
+        schema: &'s ArrowSchema,
+        root: &str,
+        physical_path: &[String],
+    ) -> Option<&'s Field> {
+        let mut field = schema.field_with_name(root).ok()?;
+        for segment in physical_path {
+            let ArrowDataType::Struct(children) = field.data_type() else {
+                return None;
+            };
+            field = children
+                .iter()
+                .find(|child| child.name() == segment)?
+                .as_ref();
+        }
+        Some(field)
+    }
+
+    fn physical_path<'s>(&'s self, logical_path: &'s [String]) -> &'s [String] {
+        self.stats_paths
+            .get(logical_path)
+            .map(Vec::as_slice)
+            .unwrap_or(logical_path)
+    }
+
+    fn stats_num_records_expr(&self) -> Option<Expr> {
+        let field = self
+            .stats_schema
+            .field_with_name(STATS_FIELD_NUM_RECORDS)
+            .ok()?;
+        if !matches!(field.data_type(), ArrowDataType::Int64) {
+            return None;
+        }
+        Some(get_field(
             column_expr(FIELD_NAME_STATS_PARSED),
             STATS_FIELD_NUM_RECORDS,
-        )
+        ))
     }
 
     fn stats_null_count_expr(&self, logical_path: &[String]) -> Option<Expr> {
-        self.stats_nested_expr(STATS_FIELD_NULL_COUNT, logical_path)
+        let path = self.physical_path(logical_path);
+        let field = Self::resolve_stats_field(self.stats_schema, STATS_FIELD_NULL_COUNT, path)?;
+        if !matches!(field.data_type(), ArrowDataType::Int64) {
+            return None;
+        }
+        Some(self.stats_nested_expr(STATS_FIELD_NULL_COUNT, path))
     }
 
     fn stats_bound_expr(&self, logical_path: &[String], is_min: bool) -> Option<Expr> {
-        self.stats_nested_expr(
-            if is_min {
-                STATS_FIELD_MIN_VALUES
-            } else {
-                STATS_FIELD_MAX_VALUES
-            },
-            logical_path,
-        )
+        let root = if is_min {
+            STATS_FIELD_MIN_VALUES
+        } else {
+            STATS_FIELD_MAX_VALUES
+        };
+        let path = self.physical_path(logical_path);
+        let field = Self::resolve_stats_field(self.stats_schema, root, path)?;
+        if matches!(field.data_type(), ArrowDataType::Struct(_))
+            || is_binary_arrow_type(field.data_type())
+        {
+            return None;
+        }
+        Some(self.stats_nested_expr(root, path))
     }
 
-    fn stats_nested_expr(&self, root: &str, logical_path: &[String]) -> Option<Expr> {
-        let mut current_type = self.stats_schema.field_with_name(root).ok()?.data_type();
+    fn stats_nested_expr(&self, root: &str, path: &[String]) -> Expr {
         let mut expr = get_field(column_expr(FIELD_NAME_STATS_PARSED), root);
-        let path = self
-            .stats_paths
-            .get(logical_path)
-            .cloned()
-            .unwrap_or_else(|| logical_path.to_vec());
         for segment in path {
-            let ArrowDataType::Struct(fields) = current_type else {
-                return None;
-            };
-            current_type = fields.find(&segment)?.1.data_type();
-            expr = get_field(expr, &segment);
+            expr = get_field(expr, segment);
         }
-        (!matches!(current_type, ArrowDataType::Struct(_))).then_some(expr)
+        expr
     }
 
     fn extract_template(expr: &Expr) -> Option<ExprTemplate> {
@@ -580,7 +615,6 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::array::{Array, Int32Array, Int64Array, StringArray, StructArray};
-    use datafusion::arrow::datatypes::Field;
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::ToDFSchema;
     use datafusion::logical_expr::Expr;

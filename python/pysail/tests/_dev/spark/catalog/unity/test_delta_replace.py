@@ -1502,16 +1502,9 @@ def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejectio
             .option("mergeSchema", "true")
             .saveAsTable(nested_tbl)
         )
-    with pytest.raises(Exception, match="cannot change the columns"):
-        (
-            spark.createDataFrame([(2, (20,))], schema="id INT, s STRUCT<A: INT>")
-            .write.format("delta")
-            .mode("overwrite")
-            .option("mergeSchema", "true")
-            .saveAsTable(nested_tbl)
-        )
     assert _latest_commit(nested_path)[0] == nested_ver
-    # Nested struct subset under `mergeSchema=true` on existing `_delta_log` succeeds.
+    # Nested struct subset (exact-case and case-insensitive) under `mergeSchema=true` on existing `_delta_log` succeeds
+    # without evolving the table schema or introducing duplicate fields.
     (
         spark.createDataFrame([(2, (20,))], schema="id INT, s STRUCT<a: INT>")
         .write.format("delta")
@@ -1520,6 +1513,18 @@ def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejectio
         .saveAsTable(nested_tbl)
     )
     assert _rows(spark, nested_tbl, "id") == [(2, (20, None))]
+    (
+        spark.createDataFrame([(3, (30,))], schema="id INT, s STRUCT<A: INT>")
+        .write.format("delta")
+        .mode("overwrite")
+        .option("mergeSchema", "true")
+        .saveAsTable(nested_tbl)
+    )
+    ci_ver, ci_actions = _latest_commit(nested_path)
+    assert ci_ver == nested_ver + 2
+    assert not _actions(ci_actions, "metaData")
+    assert [f.name for f in spark.table(nested_tbl).schema["s"].dataType.fields] == ["a", "b"]
+    assert _rows(spark, nested_tbl, "id") == [(3, (30, None))]
 
     # 6. Self-reading appends record `isBlindAppend = false`; external appends record `isBlindAppend = true`.
     self_tbl = f"{database}.cm_self_read_append"

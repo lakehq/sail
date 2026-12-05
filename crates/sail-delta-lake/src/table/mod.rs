@@ -22,7 +22,7 @@ use sail_common_datafusion::catalog::delta::{
 };
 use sail_common_datafusion::catalog::{
     CommitAuthority, LakehouseExecutionContext, LakehouseOperation, TableColumnStatus,
-    identity_partition_fields,
+    canonical_storage_scheme, identity_partition_fields,
 };
 use sail_common_datafusion::datasource::LakeSnapshotPins;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -127,7 +127,11 @@ impl DeltaTable {
         match self.state.as_mut() {
             Some(state) => {
                 Arc::make_mut(state)
-                    .update(self.log_store.as_ref(), max_version.map(|v| v as u64))
+                    .update_with_catalog_managed_commits(
+                        self.log_store.as_ref(),
+                        max_version,
+                        self.config.catalog_managed_commits.as_ref(),
+                    )
                     .await?;
                 Ok(())
             }
@@ -1114,8 +1118,29 @@ where
 /// Key for pinning one Delta Lake table snapshot per statement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DeltaPinKey {
-    pub table_url: Url,
-    pub catalog_managed: bool,
+    location: String,
+    query: Option<String>,
+    fragment: Option<String>,
+    catalog_managed: bool,
+}
+
+impl DeltaPinKey {
+    pub(crate) fn new(table_url: &Url, catalog_managed: bool) -> Self {
+        let location = if !table_url.cannot_be_a_base() {
+            let scheme = canonical_storage_scheme(table_url.scheme());
+            let authority = table_url.authority();
+            let path = table_url.path().trim_end_matches('/');
+            format!("{scheme}://{authority}{path}")
+        } else {
+            table_url.as_str().trim_end_matches('/').to_string()
+        };
+        Self {
+            location,
+            query: table_url.query().map(str::to_owned),
+            fragment: table_url.fragment().map(str::to_owned),
+            catalog_managed,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1221,10 +1246,7 @@ pub(crate) async fn load_delta_read_state(
             && options.timestamp_as_of.is_none()
             && !options.read_change_feed
     });
-    let pin_key = pins.map(|_| DeltaPinKey {
-        table_url: table_url.clone(),
-        catalog_managed,
-    });
+    let pin_key = pins.map(|_| DeltaPinKey::new(&table_url, catalog_managed));
     let pinned = match (pins, &pin_key) {
         (Some(pins), Some(pin_key)) => pins.get::<DeltaPinKey, DeltaSnapshot>(pin_key)?,
         _ => None,
@@ -1579,9 +1601,24 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+    use object_store::{ObjectStore, ObjectStoreExt};
+    use url::Url;
+    use uuid::Uuid;
 
-    use super::{effective_catalog_commit_end_version, refresh_catalog_delta_schema};
+    use super::{
+        DeltaPinKey, DeltaTable, effective_catalog_commit_end_version, refresh_catalog_delta_schema,
+    };
+    use crate::delta_log::{LogSegmentResolver, StorageConfig, default_logstore};
     use crate::schema::attach_column_mapping_metadata;
+    use crate::snapshot::{
+        CatalogManagedCommitFile, CatalogManagedCommitSet, DeltaSnapshot, DeltaSnapshotConfig,
+    };
+    use crate::spec::{
+        Action, Add, DataType as DeltaDataType, DeltaError, Metadata, Protocol, StructField,
+        StructType, TableFeature, VersionChecksum, checksum_path, commit_path,
+    };
 
     #[test]
     fn catalog_schema_refresh_appends_snapshot_fields_without_replacing_existing_types() {
@@ -1813,5 +1850,383 @@ mod tests {
         assert_eq!(effective_catalog_commit_end_version(3, Some(7)), Some(3));
         assert_eq!(effective_catalog_commit_end_version(0, None), None);
         assert_eq!(effective_catalog_commit_end_version(-1, None), None);
+    }
+
+    #[test]
+    fn delta_pin_key_canonicalizes_scheme_aliases_and_preserves_distinct_parts()
+    -> Result<(), url::ParseError> {
+        let key = |raw: &str, catalog_managed: bool| -> Result<DeltaPinKey, url::ParseError> {
+            Ok(DeltaPinKey::new(&Url::parse(raw)?, catalog_managed))
+        };
+
+        // Scheme aliases and trailing slashes map to identical keys across cloud providers.
+        let equivalent_groups = [
+            vec![
+                "s3://bucket/table",
+                "s3a://bucket/table",
+                "s3n://bucket/table",
+                "S3A://bucket/table/",
+                "s3n://bucket/table///",
+            ],
+            vec!["s3://bucket", "s3a://bucket/", "s3n://bucket///"],
+            vec![
+                "abfs://container@account.dfs.core.windows.net/table",
+                "abfss://container@account.dfs.core.windows.net/table",
+                "abfss://container@account.dfs.core.windows.net/table/",
+            ],
+            vec![
+                "wasb://container@account.blob.core.windows.net/table",
+                "wasbs://container@account.blob.core.windows.net/table",
+                "wasbs://container@account.blob.core.windows.net/table/",
+            ],
+            vec![
+                "gs://bucket/table",
+                "gcs://bucket/table",
+                "gcs://bucket/table/",
+            ],
+            vec!["file:///tmp/delta/table", "file:///tmp/delta/table/"],
+            vec!["s3://bucket/table?v=1", "s3a://bucket/table/?v=1"],
+            vec!["s3://bucket/table#frag", "s3a://bucket/table/#frag"],
+        ];
+        for group in equivalent_groups {
+            let mut pins = HashMap::new();
+            let canonical = key(group[0], false)?;
+            pins.insert(canonical.clone(), "pinned");
+            for alias in &group[1..] {
+                let alias_key = key(alias, false)?;
+                assert_eq!(alias_key, canonical, "expected {alias} == {}", group[0]);
+                assert_eq!(
+                    pins.get(&alias_key),
+                    Some(&"pinned"),
+                    "expected HashMap hit for {alias} against {}",
+                    group[0]
+                );
+            }
+        }
+
+        // Distinct buckets/authorities (including authority case), paths, queries, fragments,
+        // storage families, and catalog-managed mode must produce distinct keys.
+        let base = key("s3://MyBucket/dir/table", false)?;
+        assert_ne!(base, key("s3://mybucket/dir/table", false)?);
+        assert_ne!(base, key("s3a://mybucket/dir/table", false)?);
+        assert_ne!(base, key("s3://OtherBucket/dir/table", false)?);
+        assert_ne!(base, key("s3://MyBucket/dir/other", false)?);
+        assert_ne!(base, key("s3://MyBucket/dir/table/sub", false)?);
+        assert_ne!(base, key("gs://MyBucket/dir/table", false)?);
+        assert_ne!(base, key("s3://MyBucket/dir/table?v=1", false)?);
+        assert_ne!(base, key("s3://MyBucket/dir/table?", false)?);
+        assert_ne!(
+            key("s3://MyBucket/dir/table?v=1", false)?,
+            key("s3://MyBucket/dir/table?v=2", false)?
+        );
+        assert_ne!(base, key("s3://MyBucket/dir/table#a", false)?);
+        assert_ne!(base, key("s3://MyBucket/dir/table#", false)?);
+        assert_ne!(
+            key("s3://MyBucket/dir/table#a", false)?,
+            key("s3://MyBucket/dir/table#b", false)?
+        );
+        assert_ne!(base, key("s3://MyBucket/dir/table", true)?);
+        assert_ne!(
+            key("abfs://Container@Account.dfs.core.windows.net/table", false)?,
+            key(
+                "abfss://container@account.dfs.core.windows.net/table",
+                false
+            )?
+        );
+        assert_ne!(
+            key("abfs://c@account.dfs.core.windows.net/table", false)?,
+            key("wasb://c@account.dfs.core.windows.net/table", false)?
+        );
+        assert_ne!(
+            key("gs://MyBucket/table", false)?,
+            key("gcs://mybucket/table", false)?
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_incremental_advances_catalog_managed_table_from_clamped_version()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log_store = default_logstore(
+            store.clone(),
+            store.clone(),
+            &Url::parse("memory:///")?,
+            &StorageConfig,
+        );
+
+        let protocol = Protocol::new(
+            3,
+            7,
+            Some(vec![TableFeature::CatalogManaged]),
+            Some(vec![TableFeature::CatalogManaged]),
+        );
+        let schema = StructType::try_new([StructField::not_null("id", DeltaDataType::LONG)])?;
+        let meta_v0 = Metadata::try_new(
+            None,
+            Some("v0".to_string()),
+            schema,
+            Vec::new(),
+            0,
+            HashMap::new(),
+        )?;
+        let meta_v1 = meta_v0.clone().with_description(Some("v1".to_string()));
+        let meta_v2 = meta_v0.clone().with_description(Some("v2".to_string()));
+
+        let v0_bytes = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&Action::Protocol(protocol))?,
+            serde_json::to_string(&Action::Metadata(meta_v0))?,
+        );
+        let v1_name = "00000000000000000001.11111111-1111-1111-1111-111111111111.json";
+        let v1_bytes = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&Action::Metadata(meta_v1))?,
+            serde_json::to_string(&Action::Add(Add {
+                path: "part-1.parquet".to_string(),
+                size: 100,
+                modification_time: 1,
+                data_change: true,
+                ..Default::default()
+            }))?,
+        );
+        let v2_name = "00000000000000000002.22222222-2222-2222-2222-222222222222.json";
+        let v2_bytes = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&Action::Metadata(meta_v2))?,
+            serde_json::to_string(&Action::Add(Add {
+                path: "part-2.parquet".to_string(),
+                size: 200,
+                modification_time: 2,
+                data_change: true,
+                ..Default::default()
+            }))?,
+        );
+
+        store
+            .put(
+                &ObjectPath::from("_delta_log/00000000000000000000.json"),
+                v0_bytes.into(),
+            )
+            .await?;
+        store
+            .put(
+                &ObjectPath::from(format!("_delta_log/_staged_commits/{v1_name}")),
+                v1_bytes.into(),
+            )
+            .await?;
+        store
+            .put(
+                &ObjectPath::from(format!("_delta_log/_staged_commits/{v2_name}")),
+                v2_bytes.into(),
+            )
+            .await?;
+
+        let commits = CatalogManagedCommitSet {
+            latest_table_version: 2,
+            commits: vec![
+                CatalogManagedCommitFile {
+                    version: 1,
+                    file_name: v1_name.to_string(),
+                    file_size: 0,
+                    file_modification_timestamp: 1,
+                    in_commit_timestamp: None,
+                },
+                CatalogManagedCommitFile {
+                    version: 2,
+                    file_name: v2_name.to_string(),
+                    file_size: 0,
+                    file_modification_timestamp: 2,
+                    in_commit_timestamp: None,
+                },
+            ],
+        };
+
+        for require_files in [true, false] {
+            let config = DeltaSnapshotConfig {
+                require_files,
+                catalog_managed_commits: Some(commits.clone()),
+                ..Default::default()
+            };
+            let mut table = DeltaTable::new(log_store.clone(), config);
+
+            table.load_version(0).await?;
+            let snap0 = table.snapshot()?;
+            assert_eq!(snap0.version(), 0);
+            assert_eq!(snap0.metadata().description(), Some("v0"));
+            let commits0 = snap0
+                .load_config()
+                .catalog_managed_commits
+                .as_ref()
+                .ok_or("missing catalog commits at v0")?;
+            assert_eq!(commits0.latest_table_version, 0);
+            assert!(commits0.commits.is_empty());
+
+            // Advance from clamped v0 to v1 via update_incremental(Some(1)).
+            table.load_version(1).await?;
+            let snap1 = table.snapshot()?;
+            assert_eq!(snap1.version(), 1);
+            assert_eq!(snap1.metadata().description(), Some("v1"));
+            assert_eq!(snap1.adds().len(), usize::from(require_files));
+            let commits1 = snap1
+                .load_config()
+                .catalog_managed_commits
+                .as_ref()
+                .ok_or("missing catalog commits at v1")?;
+            assert_eq!(commits1.latest_table_version, 1);
+            assert_eq!(commits1.commits.len(), 1);
+            assert_eq!(commits1.commits[0].version, 1);
+
+            // Failed downward update_incremental leaves snapshot intact and clamped to v1.
+            assert!(table.update_incremental(Some(0)).await.is_err());
+            let snap1_after_err = table.snapshot()?;
+            assert_eq!(snap1_after_err.version(), 1);
+            let commits1_after_err = snap1_after_err
+                .load_config()
+                .catalog_managed_commits
+                .as_ref()
+                .ok_or("missing catalog commits after failed downgrade")?;
+            assert_eq!(commits1_after_err.latest_table_version, 1);
+            assert_eq!(commits1_after_err.commits.len(), 1);
+
+            // Advance from clamped v1 to latest (v2) via update_incremental(None).
+            table.update_incremental(None).await?;
+            let snap2 = table.snapshot()?;
+            assert_eq!(snap2.version(), 2);
+            assert_eq!(snap2.metadata().description(), Some("v2"));
+            assert_eq!(snap2.adds().len(), if require_files { 2 } else { 0 });
+            let commits2 = snap2
+                .load_config()
+                .catalog_managed_commits
+                .as_ref()
+                .ok_or("missing catalog commits at v2")?;
+            assert_eq!(commits2.latest_table_version, 2);
+            assert_eq!(commits2.commits.len(), 2);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catalog_managed_load_rejects_unratified_version_even_with_orphan_crc_or_checkpoint()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log_store = default_logstore(
+            store.clone(),
+            store.clone(),
+            &Url::parse("memory:///")?,
+            &StorageConfig,
+        );
+
+        let protocol = Protocol::new(
+            3,
+            7,
+            Some(vec![TableFeature::CatalogManaged]),
+            Some(vec![TableFeature::CatalogManaged]),
+        );
+        let schema = StructType::try_new([StructField::not_null("id", DeltaDataType::LONG)])?;
+        let meta_v0 = Metadata::try_new(
+            None,
+            Some("v0".to_string()),
+            schema,
+            Vec::new(),
+            0,
+            HashMap::new(),
+        )?;
+        let meta_v1 = meta_v0.clone().with_description(Some("v1".to_string()));
+        let meta_v2 = meta_v0.clone().with_description(Some("v2".to_string()));
+
+        let v0_bytes = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&Action::Protocol(protocol.clone()))?,
+            serde_json::to_string(&Action::Metadata(meta_v0))?,
+        );
+        let v1_bytes = format!("{}\n", serde_json::to_string(&Action::Metadata(meta_v1))?);
+        let v2_bytes = format!(
+            "{}\n",
+            serde_json::to_string(&Action::Metadata(meta_v2.clone()))?
+        );
+
+        store.put(&commit_path(0), v0_bytes.into()).await?;
+        store.put(&commit_path(1), v1_bytes.into()).await?;
+
+        let commits = CatalogManagedCommitSet {
+            latest_table_version: 1,
+            commits: Vec::new(),
+        };
+
+        // Case 1: orphan 00002.crc exists on disk past latest_table_version = 1.
+        let orphan_crc = VersionChecksum {
+            txn_id: None,
+            table_size_bytes: 0,
+            num_files: 0,
+            num_metadata: 1,
+            num_protocol: 1,
+            in_commit_timestamp_opt: None,
+            set_transactions: None,
+            domain_metadata: None,
+            metadata: meta_v2,
+            protocol,
+            file_size_histogram: None,
+            all_files: None,
+        };
+        store
+            .put(&checksum_path(2), serde_json::to_vec(&orphan_crc)?.into())
+            .await?;
+
+        async fn assert_unratified_v2_rejected(
+            log_store: &crate::delta_log::LogStoreRef,
+            commits: &CatalogManagedCommitSet,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            for require_files in [false, true] {
+                let config = DeltaSnapshotConfig {
+                    require_files,
+                    catalog_managed_commits: Some(commits.clone()),
+                    ..Default::default()
+                };
+
+                let mut table = DeltaTable::new(log_store.clone(), config.clone());
+                table.load_version(1).await?;
+                assert_eq!(table.snapshot()?.version(), 1);
+                assert_eq!(table.snapshot()?.metadata().description(), Some("v1"));
+                assert!(matches!(
+                    table.load_version(2).await,
+                    Err(DeltaError::MissingVersion)
+                ));
+
+                let mut fresh_table = DeltaTable::new(log_store.clone(), config.clone());
+                assert!(matches!(
+                    fresh_table.load_version(2).await,
+                    Err(DeltaError::MissingVersion)
+                ));
+                assert!(matches!(
+                    DeltaSnapshot::try_new(log_store.as_ref(), config, Some(2), None).await,
+                    Err(DeltaError::MissingVersion)
+                ));
+            }
+            let resolver = LogSegmentResolver::new(log_store.as_ref(), 2, None, Some(commits));
+            assert!(matches!(
+                resolver.resolve_for_header().await,
+                Err(DeltaError::MissingVersion)
+            ));
+            assert!(matches!(
+                resolver.resolve_for_full_state().await,
+                Err(DeltaError::MissingVersion)
+            ));
+            Ok(())
+        }
+
+        assert_unratified_v2_rejected(&log_store, &commits).await?;
+
+        // Case 2: replace orphan 00002.crc with a real orphan 00002.checkpoint.parquet (and _last_checkpoint).
+        store.delete(&checksum_path(2)).await?;
+        store.put(&commit_path(2), v2_bytes.into()).await?;
+        crate::checkpoint::create_checkpoint_for(2, log_store.as_ref(), Uuid::new_v4()).await?;
+        store.delete(&commit_path(2)).await?;
+
+        assert_unratified_v2_rejected(&log_store, &commits).await?;
+
+        Ok(())
     }
 }

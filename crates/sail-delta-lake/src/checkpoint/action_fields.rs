@@ -6,6 +6,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{
     Array, ArrayRef, StringArray, StructArray, UInt32Array, new_null_array,
 };
+use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{
     DataType as ArrowDataType, Field, FieldRef, Fields, Schema as ArrowSchema,
@@ -14,11 +15,15 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::json::LineDelimitedWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 
+use crate::datasource::pruning::{arrow_type_contains_binary, is_binary_arrow_type};
 use crate::schema::effective_column_mapping_mode;
 use crate::snapshot::materialize::{
     parse_partition_values_array, partition_struct_type, stats_arrow_schema,
 };
-use crate::spec::fields::{FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_STATS_PARSED};
+use crate::spec::fields::{
+    FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_STATS_PARSED, STATS_FIELD_MAX_VALUES,
+    STATS_FIELD_MIN_VALUES,
+};
 use crate::spec::{
     ColumnMappingMode, DeltaError as DeltaTableError, DeltaResult, DomainMetadata, Metadata,
     Protocol, StructType, TableProperties, add_struct_type, clustering_columns,
@@ -398,18 +403,97 @@ pub(crate) fn coalesce_stats_json_from_stats_parsed(
     }
 }
 
+fn strip_binary_field(
+    field: &FieldRef,
+    column: &ArrayRef,
+    parent_nulls: Option<&NullBuffer>,
+) -> DeltaResult<Option<(FieldRef, ArrayRef)>> {
+    if is_binary_arrow_type(field.data_type()) || is_binary_arrow_type(column.data_type()) {
+        return Ok(None);
+    }
+    if let Some(child_struct) = column.as_any().downcast_ref::<StructArray>() {
+        if !arrow_type_contains_binary(child_struct.data_type()) {
+            return Ok(Some((Arc::clone(field), Arc::clone(column))));
+        }
+        let Some(stripped) = strip_binary_fields_from_struct(child_struct, parent_nulls)? else {
+            return Ok(None);
+        };
+        let mut rebuilt_field = field
+            .as_ref()
+            .clone()
+            .with_data_type(stripped.data_type().clone());
+        if stripped.null_count() > 0 {
+            rebuilt_field = rebuilt_field.with_nullable(true);
+        }
+        return Ok(Some((Arc::new(rebuilt_field), Arc::new(stripped))));
+    }
+    Ok(Some((Arc::clone(field), Arc::clone(column))))
+}
+
+fn strip_binary_fields_from_struct(
+    struct_array: &StructArray,
+    parent_nulls: Option<&NullBuffer>,
+) -> DeltaResult<Option<StructArray>> {
+    let effective_nulls = NullBuffer::union(parent_nulls, struct_array.nulls());
+    let mut out_fields: Vec<FieldRef> = Vec::with_capacity(struct_array.fields().len());
+    let mut out_cols: Vec<ArrayRef> = Vec::with_capacity(struct_array.columns().len());
+
+    for (field, column) in struct_array.fields().iter().zip(struct_array.columns()) {
+        if let Some((out_field, out_col)) =
+            strip_binary_field(field, column, effective_nulls.as_ref())?
+        {
+            out_fields.push(out_field);
+            out_cols.push(out_col);
+        }
+    }
+
+    if out_fields.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(StructArray::try_new(
+        Fields::from(out_fields),
+        out_cols,
+        effective_nulls,
+    )?))
+}
+
+fn strip_binary_bounds_for_json(
+    stats_parsed: &StructArray,
+) -> DeltaResult<(Vec<FieldRef>, Vec<ArrayRef>)> {
+    let mut out_fields = Vec::with_capacity(stats_parsed.fields().len());
+    let mut out_cols = Vec::with_capacity(stats_parsed.columns().len());
+
+    for (field, column) in stats_parsed.fields().iter().zip(stats_parsed.columns()) {
+        let is_min_or_max = matches!(
+            field.name().as_str(),
+            STATS_FIELD_MIN_VALUES | STATS_FIELD_MAX_VALUES
+        );
+        if !is_min_or_max {
+            out_fields.push(Arc::clone(field));
+            out_cols.push(Arc::clone(column));
+            continue;
+        }
+        if let Some((out_field, out_col)) = strip_binary_field(field, column, stats_parsed.nulls())?
+        {
+            out_fields.push(out_field);
+            out_cols.push(out_col);
+        }
+    }
+
+    Ok((out_fields, out_cols))
+}
+
 fn stats_parsed_to_json_array(stats_parsed: &StructArray) -> DeltaResult<ArrayRef> {
-    if stats_parsed.fields().is_empty() {
+    let (fields, columns) = strip_binary_bounds_for_json(stats_parsed)?;
+    if fields.is_empty() {
         return Ok(Arc::new(StringArray::from(
             (0..stats_parsed.len())
                 .map(|row| (!stats_parsed.is_null(row)).then(|| "{}".to_string()))
                 .collect::<Vec<_>>(),
         )));
     }
-    let batch = RecordBatch::try_new(
-        Arc::new(ArrowSchema::new(stats_parsed.fields().clone())),
-        stats_parsed.columns().to_vec(),
-    )?;
+    let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns)?;
     let mut buffer = Vec::new();
     {
         let mut writer = LineDelimitedWriter::new(&mut buffer);

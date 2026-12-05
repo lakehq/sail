@@ -21,8 +21,8 @@ pub(crate) use replay::{
     load_replayed_table_state,
 };
 pub(crate) use segment::{
-    LogSegmentResolver, ReplayedTableHeader, ResolvedLogSegment, list_log_files,
-    validate_commit_contiguity_with_compactions,
+    LogSegmentResolver, ReplayedTableHeader, ResolvedLogSegment, SelectedLogSegmentFiles,
+    list_log_files, select_segment_commits_and_compactions,
 };
 pub use store::{
     CommitOrBytes, LogStore, LogStoreConfig, LogStoreRef, ObjectStoreRef, StorageConfig,

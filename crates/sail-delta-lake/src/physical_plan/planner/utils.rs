@@ -19,7 +19,10 @@ use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion_functions_nested::extract::array_element_udf;
 use datafusion_functions_nested::map_extract::map_extract_udf;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
-use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
+use sail_common_datafusion::schema_evolution::{
+    SchemaEvolutionCastColumnExpr, SchemaEvolutionPhysicalExprAdapterFactory, StructFieldMatching,
+};
+use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_field};
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use url::Url;
@@ -39,6 +42,9 @@ use crate::physical_plan::{
     create_sort,
 };
 use crate::schema::PhysicalPartitionColumn;
+use crate::schema::converter::{
+    delta_name_eq, find_field_index_case_insensitive, validate_no_duplicate_case_insensitive_fields,
+};
 use crate::spec::fields::{
     DV_FIELD_OFFSET, DV_FIELD_PATH_OR_INLINE_DV, DV_FIELD_STORAGE_TYPE, FIELD_NAME_DELETION_VECTOR,
     FIELD_NAME_MODIFICATION_TIME, FIELD_NAME_PATH, FIELD_NAME_SIZE, FIELD_NAME_STATS,
@@ -352,12 +358,70 @@ pub fn build_standard_write_layers(
     ))
 }
 
+fn fields_differ_only_by_case(source: &Field, target: &Field) -> bool {
+    let source_is_variant = is_variant_storage_field(source);
+    let target_is_variant = is_variant_storage_field(target);
+    if source_is_variant || target_is_variant {
+        return source_is_variant && target_is_variant && source.data_type() == target.data_type();
+    }
+    types_differ_only_by_case(source.data_type(), target.data_type())
+}
+
+fn types_differ_only_by_case(source: &DataType, target: &DataType) -> bool {
+    if source == target {
+        return true;
+    }
+    if is_marked_variant_storage_type(source) || is_marked_variant_storage_type(target) {
+        return false;
+    }
+    match (source, target) {
+        (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
+            source_fields.len() == target_fields.len()
+                && target_fields.iter().all(|t| {
+                    let mut matches = source_fields
+                        .iter()
+                        .filter(|s| delta_name_eq(s.name(), t.name()));
+                    matches
+                        .next()
+                        .filter(|_| matches.next().is_none())
+                        .is_some_and(|s| fields_differ_only_by_case(s.as_ref(), t.as_ref()))
+                })
+        }
+        (DataType::List(s), DataType::List(t))
+        | (DataType::LargeList(s), DataType::LargeList(t))
+        | (DataType::ListView(s), DataType::ListView(t))
+        | (DataType::LargeListView(s), DataType::LargeListView(t)) => {
+            fields_differ_only_by_case(s.as_ref(), t.as_ref())
+        }
+        (DataType::FixedSizeList(s, s_len), DataType::FixedSizeList(t, t_len))
+            if s_len == t_len =>
+        {
+            fields_differ_only_by_case(s.as_ref(), t.as_ref())
+        }
+        (DataType::Map(s_kv, s_sorted), DataType::Map(t_kv, t_sorted)) if s_sorted == t_sorted => {
+            if let (DataType::Struct(s_entries), DataType::Struct(t_entries)) =
+                (s_kv.data_type(), t_kv.data_type())
+                && let ([s_key, s_val], [t_key, t_val]) = (s_entries.as_ref(), t_entries.as_ref())
+            {
+                fields_differ_only_by_case(s_key.as_ref(), t_key.as_ref())
+                    && fields_differ_only_by_case(s_val.as_ref(), t_val.as_ref())
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 pub fn align_schemas_for_union(
     new_data_plan: Arc<dyn ExecutionPlan>,
     old_data_plan: Arc<dyn ExecutionPlan>,
 ) -> Result<(Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> {
     let new_schema = new_data_plan.schema();
     let old_schema = old_data_plan.schema();
+
+    validate_no_duplicate_case_insensitive_fields(&new_schema, "the data to save")?;
+    validate_no_duplicate_case_insensitive_fields(&old_schema, "the table schema")?;
 
     if new_schema.fields().len() != old_schema.fields().len() {
         return Err(DataFusionError::Plan(
@@ -366,24 +430,35 @@ pub fn align_schemas_for_union(
         ));
     }
 
-    let mut new_projections = Vec::new();
-    let mut old_projections = Vec::new();
+    let mut new_projections = Vec::with_capacity(new_schema.fields().len());
+    let mut old_projections = Vec::with_capacity(old_schema.fields().len());
 
     for (i, field) in new_schema.fields().iter().enumerate() {
-        new_projections.push((
-            Arc::new(Column::new(field.name(), i)) as Arc<dyn PhysicalExpr>,
-            field.name().clone(),
-        ));
-
-        if let Some((old_idx, _)) = old_schema
-            .fields()
-            .iter()
-            .enumerate()
-            .find(|(_, old_field)| old_field.name() == field.name())
+        if let Some(old_idx) = find_field_index_case_insensitive(old_schema.fields(), field.name())?
         {
+            let old_field = old_schema.fields().get(old_idx).ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "Field index {old_idx} out of bounds in old data schema"
+                ))
+            })?;
+            let col_expr = Arc::new(Column::new(field.name(), i)) as Arc<dyn PhysicalExpr>;
+            let new_expr = if field.data_type() != old_field.data_type()
+                && fields_differ_only_by_case(field.as_ref(), old_field.as_ref())
+            {
+                Arc::new(SchemaEvolutionCastColumnExpr::new_with_matching(
+                    col_expr,
+                    Arc::clone(field),
+                    Arc::clone(old_field),
+                    None,
+                    StructFieldMatching::CaseInsensitiveName,
+                )) as Arc<dyn PhysicalExpr>
+            } else {
+                col_expr
+            };
+            new_projections.push((new_expr, old_field.name().clone()));
             old_projections.push((
-                Arc::new(Column::new(field.name(), old_idx)) as Arc<dyn PhysicalExpr>,
-                field.name().clone(),
+                Arc::new(Column::new(old_field.name(), old_idx)) as Arc<dyn PhysicalExpr>,
+                old_field.name().clone(),
             ));
         } else {
             return Err(DataFusionError::Plan(format!(

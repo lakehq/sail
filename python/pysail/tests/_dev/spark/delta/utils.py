@@ -171,3 +171,13 @@ def _assert_unchanged(spark, name, path, before, rows, schema):
     assert _tree(path) == before
     assert spark.table(name).schema == schema
     assert spark.table(name).orderBy("id").collect() == rows
+
+
+@contextmanager
+def _temp_delta_table(spark, prefix: str, ddl_template: str):
+    name = _table_name(prefix)
+    spark.sql(ddl_template.format(name=name)).collect()
+    try:
+        yield name
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()

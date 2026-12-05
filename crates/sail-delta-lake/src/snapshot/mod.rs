@@ -121,6 +121,7 @@ impl DeltaSnapshot {
         domain_metadata: HashMap<String, DomainMetadata>,
         commit_timestamps: BTreeMap<i64, i64>,
     ) -> DeltaResult<Self> {
+        let config = config.clamped_to_version(version);
         let arrow_schema = Arc::new(metadata.parse_schema_arrow()?);
         let table_properties = TableProperties::from(metadata.configuration().iter());
 
@@ -181,14 +182,21 @@ impl DeltaSnapshot {
         replay_hint: Option<&ReplayedTableHeader>,
         header_mode: HeaderLoadMode,
     ) -> DeltaResult<Self> {
+        let max_ratified_version = config
+            .catalog_managed_commits
+            .as_ref()
+            .and_then(|commits| commits.latest_replay_version());
         let target_version = match version {
-            Some(v) => v,
-            None => {
-                if let Some(version) = config
-                    .catalog_managed_commits
-                    .as_ref()
-                    .and_then(|commits| commits.latest_replay_version())
+            Some(v) => {
+                if let Some(max_version) = max_ratified_version
+                    && v > max_version
                 {
+                    return Err(DeltaTableError::MissingVersion);
+                }
+                v
+            }
+            None => {
+                if let Some(version) = max_ratified_version {
                     version
                 } else {
                     match latest_replayable_version(log_store).await {
@@ -201,6 +209,8 @@ impl DeltaSnapshot {
                 }
             }
         };
+
+        let config = config.clamped_to_version(target_version);
 
         // A hint of a later version does not describe the target version.
         let replay_hint = replay_hint.filter(|hint| hint.version <= target_version);
@@ -347,15 +357,29 @@ impl DeltaSnapshot {
         log_store: &dyn LogStore,
         target_version: Option<u64>,
     ) -> DeltaResult<()> {
+        let target_version = target_version
+            .map(|v| {
+                i64::try_from(v)
+                    .map_err(|_| DeltaTableError::generic("target version overflows i64"))
+            })
+            .transpose()?;
+        self.update_with_catalog_managed_commits(log_store, target_version, None)
+            .await
+    }
+
+    pub(crate) async fn update_with_catalog_managed_commits(
+        &mut self,
+        log_store: &dyn LogStore,
+        target_version: Option<i64>,
+        catalog_managed_commits: Option<&CatalogManagedCommitSet>,
+    ) -> DeltaResult<()> {
+        let effective_commits =
+            catalog_managed_commits.or(self.config.catalog_managed_commits.as_ref());
         let target_version = match target_version {
-            Some(v) => i64::try_from(v)
-                .map_err(|_| DeltaTableError::generic("target version overflows i64"))?,
+            Some(v) => v,
             None => {
-                if let Some(version) = self
-                    .config
-                    .catalog_managed_commits
-                    .as_ref()
-                    .and_then(|commits| commits.latest_replay_version())
+                if let Some(version) =
+                    effective_commits.and_then(|commits| commits.latest_replay_version())
                 {
                     version
                 } else {
@@ -365,16 +389,22 @@ impl DeltaSnapshot {
         };
 
         if target_version == self.version() {
+            if let Some(commits) = catalog_managed_commits {
+                self.config.catalog_managed_commits =
+                    Some(commits.clamped_to_version(self.version()));
+            }
             return Ok(());
         }
         if target_version < self.version() {
             return Err(DeltaTableError::generic("Cannot downgrade snapshot"));
         }
 
-        let replay_hint = (!self.config.require_files).then(|| self.replay_hint());
+        let mut config = self.config.clone();
+        config.catalog_managed_commits = effective_commits.cloned();
+        let replay_hint = (!config.require_files).then(|| self.replay_hint());
         *self = Self::try_new(
             log_store,
-            self.config.clone(),
+            config,
             Some(target_version),
             replay_hint.as_ref(),
         )
