@@ -18,7 +18,7 @@ use sail_common_datafusion::catalog::iceberg::is_iceberg_table_marker;
 use sail_common_datafusion::catalog::managed::metadata_location_value;
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, CommitAuthority, LakehouseExecutionContext, MetadataPointerAuthority,
-    ScanAuthority,
+    ReplacementAuthority, ScanAuthority,
 };
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
@@ -77,6 +77,45 @@ use crate::utils::partition_transform::{
 };
 
 const MAX_ALTER_TABLE_PROPERTIES_COMMIT_RETRIES: usize = 5;
+
+/// Evicts staged REST table creation credentials if write planning fails before
+/// handing ownership off to execution (`IcebergCommitExec`).
+struct StagedCreatePlanCleanupGuard<'a> {
+    ctx: &'a dyn Session,
+    catalog_table: Option<Vec<String>>,
+}
+
+impl<'a> StagedCreatePlanCleanupGuard<'a> {
+    fn new(ctx: &'a dyn Session, mode: &SinkMode) -> Self {
+        let catalog_table = match mode {
+            SinkMode::ReplaceTable(replacement)
+                if matches!(
+                    replacement.authority,
+                    ReplacementAuthority::IcebergRestStagedCreate { .. }
+                ) =>
+            {
+                Some(replacement.catalog_table.clone())
+            }
+            _ => None,
+        };
+        Self { ctx, catalog_table }
+    }
+
+    fn disarm(&mut self) {
+        self.catalog_table = None;
+    }
+}
+
+impl Drop for StagedCreatePlanCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(catalog_table) = self.catalog_table.take() {
+            sail_catalog::storage_credentials::remove_table_storage_credentials(
+                &self.ctx,
+                &catalog_table,
+            );
+        }
+    }
+}
 
 /// Iceberg implementation of [`LakeSource`].
 #[derive(Debug, Default)]
@@ -138,6 +177,7 @@ impl DataSource for IcebergLakeSource {
     }
 
     async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
+        let mut staged_cleanup = StagedCreatePlanCleanupGuard::new(ctx, &info.mode);
         self.validate_write_options(
             ctx,
             &info.options,
@@ -162,7 +202,7 @@ impl DataSource for IcebergLakeSource {
             return not_impl_err!("bucketing for Iceberg format");
         }
 
-        Ok(LogicalPlan::Extension(Extension {
+        let plan = LogicalPlan::Extension(Extension {
             node: Arc::new(IcebergWriteNode::new(
                 Arc::new(input),
                 IcebergWriteNodeOptions {
@@ -185,7 +225,9 @@ impl DataSource for IcebergLakeSource {
                     rewrite_lineage: false,
                 },
             )?),
-        }))
+        });
+        staged_cleanup.disarm();
+        Ok(plan)
     }
 }
 
@@ -969,6 +1011,8 @@ pub(crate) async fn plan_iceberg_write(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_plan::empty::EmptyExec;
 
+    let mut staged_cleanup = StagedCreatePlanCleanupGuard::new(ctx, &node.options().mode);
+
     let IcebergWriteNodeOptions {
         output,
         path,
@@ -1399,11 +1443,13 @@ pub(crate) async fn plan_iceberg_write(
             .with_expected_snapshot_id(expected_snapshot_id)
             .with_dynamic_partition_overwrite(true);
     }
-    if defer_commit {
-        builder.build_writer().await
+    let plan = if defer_commit {
+        builder.build_writer().await?
     } else {
-        builder.build().await
-    }
+        builder.build().await?
+    };
+    staged_cleanup.disarm();
+    Ok(plan)
 }
 
 impl IcebergLakeSource {
@@ -2482,6 +2528,257 @@ mod tests {
         }];
         source.validate_write_options(&state, &valid, false)?;
         source.validate_write_options(&state, &valid, true)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_staged_create_physical_planning_evicts_staging_credentials() -> Result<()> {
+        use std::collections::HashMap;
+
+        use datafusion::execution::context::SessionConfig;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::prelude::SessionContext;
+        use datafusion_common::ToDFSchema;
+        use datafusion_expr::EmptyRelation;
+        use object_store::path::Path;
+        use object_store::{ObjectStore, ObjectStoreExt};
+        use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
+        use sail_catalog::provider::{CatalogProvider, Namespace};
+        use sail_catalog::storage_credentials::{
+            InitialStorageCredentials, install_execution_storage_credentials,
+        };
+        use sail_catalog_memory::MemoryCatalogProvider;
+        use sail_common_datafusion::catalog::{
+            ScopedTableStorageCredentials, StorageAccess, StorageCredential, TableReplacement,
+            TableStorageCredentials,
+        };
+        use sail_object_store::{VendedObjectStores, VendedStoreFactory};
+
+        use crate::spec::FormatVersion;
+
+        let location = "memory:///warehouse/staged_plan_fail";
+        let table_url = Url::parse(location).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let namespace = Namespace::try_from(vec!["ns".to_string()])
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let provider = Arc::new(MemoryCatalogProvider::new("ice".into(), namespace, None));
+        let manager = Arc::new(
+            CatalogManager::try_new(CatalogManagerOptions {
+                catalogs: HashMap::from([("ice".into(), provider as Arc<dyn CatalogProvider>)]),
+                default_catalog: "ice".into(),
+                default_database: vec!["ns".into()],
+                global_temporary_database: vec!["global_temp".into()],
+            })
+            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        );
+
+        let vended_store = Arc::new(object_store::memory::InMemory::new());
+        let factory: VendedStoreFactory = {
+            let vended_store = Arc::clone(&vended_store);
+            Arc::new(move |_| Ok(Arc::clone(&vended_store) as Arc<dyn ObjectStore>))
+        };
+        let vended_stores = Arc::new(VendedObjectStores::with_factory(factory));
+
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_extension(manager)
+                .with_extension(vended_stores),
+        );
+        ctx.runtime_env()
+            .register_object_store(&table_url, Arc::new(object_store::memory::InMemory::new()));
+
+        let probe_path = Path::from("warehouse/staged_plan_fail/probe.parquet");
+        vended_store
+            .put(&probe_path, "secret".into())
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let catalog_table = vec!["ice".to_string(), "ns".to_string(), "plan_fail".to_string()];
+        let execution = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("ice".to_string()),
+            catalog_table.clone(),
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some(location.to_string()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::IcebergRest,
+                commit: CommitAuthority::IcebergRestCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        let staging_creds = TableStorageCredentials {
+            credential: StorageCredential::S3 {
+                access_key_id: "STAGING_KEY".to_string(),
+                secret_access_key: "STAGING_SECRET".to_string(),
+                session_token: Some("STAGING_TOKEN".to_string()),
+                endpoint: None,
+            },
+            expires_at_ms: None,
+            access: StorageAccess::ReadWrite,
+        };
+
+        let input_schema: SchemaRef = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int32,
+            true,
+        )]));
+        let mismatched_schema = arrow_schema_to_iceberg(&ArrowSchema::new(vec![ArrowField::new(
+            "server_id",
+            DataType::Int32,
+            true,
+        )]))?;
+        let matching_schema = arrow_schema_to_iceberg(input_schema.as_ref())?;
+
+        let cases = [
+            (
+                mismatched_schema,
+                HashMap::new(),
+                "REST staged schema differs from replacement input",
+            ),
+            (
+                matching_schema,
+                HashMap::from([("write.format.default".to_string(), "avro".to_string())]),
+                "unsupported Iceberg replacement file format avro for write.format.default",
+            ),
+        ];
+
+        for (staged_schema, properties, expected_error) in cases {
+            install_execution_storage_credentials(
+                &ctx,
+                &catalog_table,
+                Some(location),
+                &execution,
+                None,
+                None,
+                InitialStorageCredentials::Provided(vec![ScopedTableStorageCredentials {
+                    location: location.to_string(),
+                    credentials: staging_creds.clone(),
+                }]),
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+            let store_before = ctx
+                .runtime_env()
+                .object_store_registry
+                .get_store(&table_url)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            assert!(
+                store_before.get(&probe_path).await.is_ok(),
+                "staging credentials must be active before planning"
+            );
+
+            let metadata = TableMetadata {
+                format_version: FormatVersion::V2,
+                table_uuid: None,
+                location: location.to_string(),
+                last_sequence_number: 0,
+                last_updated_ms: 0,
+                last_column_id: 1,
+                current_schema_id: staged_schema.schema_id(),
+                schemas: vec![staged_schema],
+                partition_specs: vec![],
+                default_spec_id: 0,
+                last_partition_id: 0,
+                properties,
+                current_snapshot_id: None,
+                next_row_id: None,
+                encryption_keys: vec![],
+                snapshots: vec![],
+                snapshot_log: vec![],
+                metadata_log: vec![],
+                sort_orders: vec![],
+                default_sort_order_id: None,
+                refs: HashMap::new(),
+                statistics: vec![],
+                partition_statistics: vec![],
+            };
+            let metadata_json = serde_json::to_string(&metadata)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+            let logical_input = LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(Arc::clone(&input_schema).to_dfschema()?),
+            });
+            let physical_input: Arc<dyn ExecutionPlan> =
+                Arc::new(EmptyExec::new(Arc::clone(&input_schema)));
+
+            let sink_info = SinkInfo {
+                input: logical_input.clone(),
+                identity_columns_to_track: vec![],
+                sql_insert: false,
+                mode: SinkMode::ReplaceTable(Box::new(TableReplacement {
+                    migration_backup: None,
+                    catalog_table: catalog_table.clone(),
+                    authority: ReplacementAuthority::IcebergRestStagedCreate {
+                        metadata_json,
+                        execution: execution.clone(),
+                    },
+                    require_existing: false,
+                    existing: false,
+                    columns: vec![],
+                    location: location.to_string(),
+                    format: "iceberg".to_string(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    properties: vec![],
+                    property_updates: vec![],
+                    is_external: false,
+                    initial_credentials: None,
+                })),
+                partition_by: vec![],
+                bucket_by: None,
+                sort_order: vec![],
+                options: vec![OptionLayer::OptionList {
+                    items: vec![("path".to_string(), location.to_string())],
+                }],
+                lakehouse_table: Some(execution.clone()),
+                snapshot_pins: None,
+            };
+
+            let state = ctx.state();
+            let logical_write = IcebergLakeSource.create_writer(&state, sink_info).await?;
+
+            // Logical `create_writer` succeeded, so staging credentials remain active for physical planning.
+            let store_after_logical = ctx
+                .runtime_env()
+                .object_store_registry
+                .get_store(&table_url)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            assert!(
+                store_after_logical.get(&probe_path).await.is_ok(),
+                "staging credentials must remain active after logical create_writer succeeds"
+            );
+
+            let LogicalPlan::Extension(ext) = &logical_write else {
+                return plan_err!("expected Extension logical plan from create_writer");
+            };
+            let Some(write_node) = ext.node.as_any().downcast_ref::<IcebergWriteNode>() else {
+                return plan_err!("expected IcebergWriteNode from create_writer");
+            };
+
+            match plan_iceberg_write(&state, &logical_input, physical_input, write_node).await {
+                Err(err) => assert!(
+                    err.to_string().contains(expected_error),
+                    "expected `{expected_error}`, got `{err}`"
+                ),
+                Ok(_) => return plan_err!("expected staged create physical planning to fail"),
+            }
+
+            let store_after_plan_fail = ctx
+                .runtime_env()
+                .object_store_registry
+                .get_store(&table_url)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            assert!(
+                store_after_plan_fail.get(&probe_path).await.is_err(),
+                "staging credentials must be evicted when physical planning fails ({expected_error})"
+            );
+        }
+
         Ok(())
     }
 }
