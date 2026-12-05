@@ -886,8 +886,8 @@ def test_nested_stats_column_path_does_not_match_flat_column(spark, tmp_path: Pa
 
 
 def test_clustering_stats_path_matching_case_sensitivity_and_unicode(spark, tmp_path: Path):
-    """Unmapped tables match clustering stats paths case-insensitively (including Unicode),
-    while column-mapped tables match physical clustering stats paths case-sensitively."""
+    """Clustering physical paths match case-insensitively (including Unicode) both with
+    column mapping disabled and under ``columnMapping.mode = 'name'`` (including ``none -> name`` upgrades)."""
     # 1. Unmapped table: lowercase ASCII + Unicode clustering paths match mixed-case nested fields.
     unmapped_path = tmp_path / "clust_case_unicode_unmapped"
     unmapped_name = _table_name("clust_case_unicode_unmapped")
@@ -920,7 +920,7 @@ def test_clustering_stats_path_matching_case_sensitivity_and_unicode(spark, tmp_
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {unmapped_name}").collect()
 
-    # 2. Name-mapped table: physical clustering paths are matched case-sensitively.
+    # 2. Name-mapped table: case-mismatched physical clustering paths still match case-insensitively.
     mapped_path = tmp_path / "clust_case_mapped"
     mapped_name = _table_name("clust_case_mapped")
     spark.sql(
@@ -933,21 +933,51 @@ def test_clustering_stats_path_matching_case_sensitivity_and_unicode(spark, tmp_
     ).collect()
     try:
         phys_parent, phys_child = _resolve_physical_path(mapped_path, ["Parent", "Child"])
-        # Exact physical path case collects stats; upper-cased physical path does not match.
-        wrong_case = [phys_parent.upper(), phys_child.upper()]
-        assert wrong_case != [phys_parent, phys_child]
-        _inject_clustering_commit(mapped_path, [wrong_case])
+        upper_case = [phys_parent.upper(), phys_child.upper()]
+        assert upper_case != [phys_parent, phys_child]
+        _inject_clustering_commit(mapped_path, [upper_case])
         spark.sql(f"INSERT INTO {mapped_name} VALUES (named_struct('Child', 10L), 1L)").collect()
-        (add_wrong,) = [a["add"] for a in _commits(mapped_path)[2] if "add" in a]
-        stats_wrong = json.loads(add_wrong["stats"])
-        assert not stats_wrong.get("minValues")
-        assert not stats_wrong.get("maxValues")
+        (add_upper,) = [a["add"] for a in _commits(mapped_path)[2] if "add" in a]
+        stats_upper = json.loads(add_upper["stats"])
+        assert stats_upper["minValues"] == {phys_parent: {phys_child: 10}}
+        assert stats_upper["maxValues"] == {phys_parent: {phys_child: 10}}
+        assert "other" not in stats_upper["nullCount"]
 
-        _inject_clustering_commit(mapped_path, [[phys_parent, phys_child]])
-        spark.sql(f"INSERT INTO {mapped_name} VALUES (named_struct('Child', 20L), 2L)").collect()
-        (add_exact,) = [a["add"] for a in _commits(mapped_path)[4] if "add" in a]
-        stats_exact = json.loads(add_exact["stats"])
-        assert stats_exact["minValues"] == {phys_parent: {phys_child: 20}}
-        assert stats_exact["maxValues"] == {phys_parent: {phys_child: 20}}
+        detail_row = spark.sql(f"DESCRIBE DETAIL {mapped_name}").first()
+        assert detail_row is not None
+        assert list(detail_row["clusteringColumns"]) == ["Parent.Child"]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {mapped_name}").collect()
+
+    # 3. `none -> name` column-mapping upgrade with case-mismatched `delta.clustering` (`[["id"]]` vs `ID`).
+    upgrade_path = tmp_path / "clust_upgrade_none_to_name"
+    upgrade_name = _table_name("clust_upgrade_none_to_name")
+    spark.sql(
+        f"CREATE TABLE {upgrade_name} (`ID` BIGINT, other BIGINT) "
+        f"USING delta LOCATION '{escape_sql_string_literal(str(upgrade_path))}' "
+        "TBLPROPERTIES ('delta.dataSkippingNumIndexedCols' = '0')"
+    ).collect()
+    try:
+        _inject_clustering_commit(upgrade_path, [["id"]])
+        spark.sql(f"ALTER TABLE {upgrade_name} SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name')").collect()
+
+        detail_row = spark.sql(f"DESCRIBE DETAIL {upgrade_name}").first()
+        assert detail_row is not None
+        assert list(detail_row["clusteringColumns"]) == ["ID"]
+
+        spark.sql(f"INSERT INTO {upgrade_name} VALUES (7L, 100L), (19L, 200L)").collect()
+        commits = _commits(upgrade_path)
+        latest_adds = [a["add"] for a in commits[max(commits)] if "add" in a]
+        assert len(latest_adds) == 1
+        stats = json.loads(latest_adds[0]["stats"])
+        assert stats["minValues"] == {"ID": 7}
+        assert stats["maxValues"] == {"ID": 19}
+        assert stats["nullCount"] == {"ID": 0}
+
+        # Schema evolution adding an unrelated column must succeed (clustering column still present).
+        spark.sql(f"ALTER TABLE {upgrade_name} ADD COLUMNS (note STRING)").collect()
+        # Dropping the clustering column must still be rejected despite the case difference.
+        with pytest.raises(Exception, match=r"(?i)clustering"):
+            spark.sql(f"ALTER TABLE {upgrade_name} DROP COLUMN `ID`").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {upgrade_name}").collect()
