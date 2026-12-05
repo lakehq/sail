@@ -1085,16 +1085,13 @@ async fn plan_delta_write_inner(
                 )?;
             }
         } else if let Some(catalog_schema) = existing_catalog_schema.as_ref() {
-            let merge_subset_only = delta_options.merge_schema
-                && !replace_table_metadata
-                && !delta_options.overwrite_schema;
             ensure_non_catalog_managed_replace_keeps_schema(
                 lakehouse,
                 NonCatalogManagedBaseline::CatalogFallback(catalog_schema),
                 &physical_input.schema(),
                 partition_by.as_slice(),
                 delta_options.overwrite_schema,
-                merge_subset_only,
+                false,
             )?;
         }
     }
@@ -7810,6 +7807,139 @@ mod tests {
                 !snapshot.protocol().is_catalog_managed(),
                 "external table must not be bootstrapped as catalogManaged"
             );
+        }
+
+        // 4. Missing `_delta_log` `CatalogFallback` with `mergeSchema=true`: because there is no
+        //    existing `_delta_log` to merge into, strict column subsets, reordered columns, and
+        //    nested struct subsets must be rejected while exact schemas remain accepted.
+        {
+            use datafusion::arrow::datatypes::Fields;
+
+            let url = Url::parse("memory:///missing_log_merge_exact/")
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let store = Arc::new(object_store::memory::InMemory::new());
+            ctx.runtime_env().register_object_store(&url, store);
+            let exec = make_exec(CommitAuthority::Filesystem, Some("ext-merge-id"), &url);
+            let fallback = Some(ExistingCatalogSchema {
+                columns: vec![
+                    ("a".to_string(), ArrowDataType::Utf8, true, BTreeMap::new()),
+                    ("b".to_string(), ArrowDataType::Int32, true, BTreeMap::new()),
+                ],
+                partition_by: vec![],
+            });
+            let merge_opts = vec![("mergeSchema".to_string(), "true".to_string())];
+
+            // Strict subset `(a)` vs `(a, b)` -> REJECTED.
+            assert_schema_rejected(
+                run_write_plan(
+                    &ctx,
+                    WritePlanInput {
+                        url: url.clone(),
+                        execution: exec.clone(),
+                        fallback: fallback.clone(),
+                        replace_metadata: false,
+                        fields: vec![Field::new("a", ArrowDataType::Utf8, true)],
+                        partition_cols: vec![],
+                        options: merge_opts.clone(),
+                    },
+                )
+                .await,
+                "missing-log mergeSchema strict subset",
+            );
+
+            // Reordered `(b, a)` vs `(a, b)` -> REJECTED.
+            assert_schema_rejected(
+                run_write_plan(
+                    &ctx,
+                    WritePlanInput {
+                        url: url.clone(),
+                        execution: exec.clone(),
+                        fallback: fallback.clone(),
+                        replace_metadata: false,
+                        fields: vec![
+                            Field::new("b", ArrowDataType::Int32, true),
+                            Field::new("a", ArrowDataType::Utf8, true),
+                        ],
+                        partition_cols: vec![],
+                        options: merge_opts.clone(),
+                    },
+                )
+                .await,
+                "missing-log mergeSchema reordered columns",
+            );
+
+            // Exact schema `(a, b)` -> ACCEPTED.
+            run_write_plan(
+                &ctx,
+                WritePlanInput {
+                    url,
+                    execution: exec,
+                    fallback,
+                    replace_metadata: false,
+                    fields: vec![
+                        Field::new("a", ArrowDataType::Utf8, true),
+                        Field::new("b", ArrowDataType::Int32, true),
+                    ],
+                    partition_cols: vec![],
+                    options: merge_opts.clone(),
+                },
+            )
+            .await?;
+
+            // Nested struct subset `(s: struct<x>)` vs `(s: struct<x, y>)` -> REJECTED,
+            // exact nested struct -> ACCEPTED.
+            let nested_url = Url::parse("memory:///missing_log_merge_nested/")
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let nested_store = Arc::new(object_store::memory::InMemory::new());
+            ctx.runtime_env()
+                .register_object_store(&nested_url, nested_store);
+            let nested_exec = make_exec(
+                CommitAuthority::Filesystem,
+                Some("ext-merge-nested-id"),
+                &nested_url,
+            );
+            let full_struct = ArrowDataType::Struct(Fields::from(vec![
+                Field::new("x", ArrowDataType::Int32, true),
+                Field::new("y", ArrowDataType::Utf8, true),
+            ]));
+            let subset_struct = ArrowDataType::Struct(Fields::from(vec![Field::new(
+                "x",
+                ArrowDataType::Int32,
+                true,
+            )]));
+            let nested_fallback = Some(ExistingCatalogSchema {
+                columns: vec![("s".to_string(), full_struct.clone(), true, BTreeMap::new())],
+                partition_by: vec![],
+            });
+            assert_schema_rejected(
+                run_write_plan(
+                    &ctx,
+                    WritePlanInput {
+                        url: nested_url.clone(),
+                        execution: nested_exec.clone(),
+                        fallback: nested_fallback.clone(),
+                        replace_metadata: false,
+                        fields: vec![Field::new("s", subset_struct, true)],
+                        partition_cols: vec![],
+                        options: merge_opts.clone(),
+                    },
+                )
+                .await,
+                "missing-log mergeSchema nested struct subset",
+            );
+            run_write_plan(
+                &ctx,
+                WritePlanInput {
+                    url: nested_url,
+                    execution: nested_exec,
+                    fallback: nested_fallback,
+                    replace_metadata: false,
+                    fields: vec![Field::new("s", full_struct, true)],
+                    partition_cols: vec![],
+                    options: merge_opts,
+                },
+            )
+            .await?;
         }
 
         Ok(())
