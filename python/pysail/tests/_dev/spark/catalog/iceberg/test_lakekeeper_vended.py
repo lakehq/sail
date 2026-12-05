@@ -15,7 +15,6 @@ Lakekeeper and issued by Silo.
 from __future__ import annotations
 
 import time
-import urllib.parse
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -43,10 +42,10 @@ from pysail.testing.spark.session import spark_session_factory
 from pysail.tests._dev.spark.catalog.iceberg._vended_helpers import (
     exercise_vended_cross_table_isolation,
     exercise_vended_crud_lifecycle,
+    fetch_raw_credentials,
+    fetch_raw_table,
 )
 from pysail.tests._dev.spark.catalog.iceberg.conftest import (
-    ACCESS_DELEGATION,
-    LAKEKEEPER_IMAGE,
     LAKEKEEPER_PROJECT_ID,
     lakekeeper_command_container,
 )
@@ -73,25 +72,10 @@ class _LakekeeperVendedStack:
     silo: SiloStsService
 
     def load_raw_table(self, namespace: str, table: str) -> dict[str, Any]:
-        quoted_ns = urllib.parse.quote(namespace, safe="")
-        quoted_table = urllib.parse.quote(table, safe="")
-        response = requests.get(
-            f"{self.lakekeeper_endpoint}/catalog/v1/{self.warehouse_id}/namespaces/{quoted_ns}/tables/{quoted_table}",
-            headers={ACCESS_DELEGATION: VENDED_ACCESS_DELEGATION},
-            timeout=30,
-        )
-        response.raise_for_status()
-        return response.json()
+        return fetch_raw_table(f"{self.lakekeeper_endpoint}/catalog/v1/{self.warehouse_id}", namespace, table)
 
     def load_raw_credentials(self, namespace: str, table: str) -> dict[str, Any]:
-        quoted_ns = urllib.parse.quote(namespace, safe="")
-        quoted_table = urllib.parse.quote(table, safe="")
-        response = requests.get(
-            f"{self.lakekeeper_endpoint}/catalog/v1/{self.warehouse_id}/namespaces/{quoted_ns}/tables/{quoted_table}/credentials",
-            timeout=30,
-        )
-        response.raise_for_status()
-        return response.json()
+        return fetch_raw_credentials(f"{self.lakekeeper_endpoint}/catalog/v1/{self.warehouse_id}", namespace, table)
 
 
 def _wait_for_lakekeeper_health(endpoint: str) -> None:
@@ -161,7 +145,6 @@ def _bootstrap_sts_warehouse(lakekeeper_endpoint: str, silo: SiloStsService) -> 
 @resource(name="iceberg-lakekeeper-vended", weight=10)
 def lakekeeper_vended_stack() -> Generator[_LakekeeperVendedStack, None, None]:
     """Start Silo (STS + audit webhook), PostgreSQL, and Lakekeeper with STS vending enabled."""
-    pull_image(LAKEKEEPER_IMAGE)
     pull_image(_POSTGRES_IMAGE)
     network = Network()
     network.create()

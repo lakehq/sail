@@ -14,12 +14,10 @@ credentials in both ``local`` and ``local-cluster`` modes.
 
 from __future__ import annotations
 
-import urllib.parse
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import pytest
-import requests
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.network import Network
 from testcontainers.core.wait_strategies import HttpWaitStrategy
@@ -42,8 +40,9 @@ from pysail.testing.spark.session import spark_session_factory
 from pysail.tests._dev.spark.catalog.iceberg._vended_helpers import (
     exercise_vended_cross_table_isolation,
     exercise_vended_crud_lifecycle,
+    fetch_raw_credentials,
+    fetch_raw_table,
 )
-from pysail.tests._dev.spark.catalog.iceberg.conftest import ACCESS_DELEGATION
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -67,25 +66,10 @@ class _GravitinoVendedStack:
     silo: SiloStsService
 
     def load_raw_table(self, namespace: str, table: str) -> dict[str, Any]:
-        quoted_ns = urllib.parse.quote(namespace, safe="")
-        quoted_table = urllib.parse.quote(table, safe="")
-        response = requests.get(
-            f"{self.gravitino_endpoint}/v1/namespaces/{quoted_ns}/tables/{quoted_table}",
-            headers={ACCESS_DELEGATION: VENDED_ACCESS_DELEGATION},
-            timeout=30,
-        )
-        response.raise_for_status()
-        return response.json()
+        return fetch_raw_table(f"{self.gravitino_endpoint}/v1", namespace, table)
 
     def load_raw_credentials(self, namespace: str, table: str) -> dict[str, Any]:
-        quoted_ns = urllib.parse.quote(namespace, safe="")
-        quoted_table = urllib.parse.quote(table, safe="")
-        response = requests.get(
-            f"{self.gravitino_endpoint}/v1/namespaces/{quoted_ns}/tables/{quoted_table}/credentials",
-            timeout=30,
-        )
-        response.raise_for_status()
-        return response.json()
+        return fetch_raw_credentials(f"{self.gravitino_endpoint}/v1", namespace, table)
 
 
 @pytest.fixture(scope="module")

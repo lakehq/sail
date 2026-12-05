@@ -111,7 +111,8 @@ pub(super) fn registry() -> DynamicObjectStoreRegistry {
     DynamicObjectStoreRegistry::new(RuntimeHandle::new(handle.clone(), handle))
 }
 
-/// Returns object stores in memory backed by `VendedCredentialProvider`.
+/// Returns in-memory object stores after validating initial credentials through
+/// `VendedCredentialProvider` (the provider is not retained after construction).
 pub(super) fn provider_stores() -> Arc<VendedObjectStores> {
     let factory: VendedStoreFactory = Arc::new(move |request| {
         let _provider = VendedCredentialProvider::<AwsCredential>::try_new(

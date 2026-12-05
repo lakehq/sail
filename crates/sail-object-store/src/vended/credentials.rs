@@ -17,7 +17,7 @@ use sail_common_datafusion::catalog::{StorageAccess, StorageCredential, TableSto
 use super::lock_unpoisoned;
 
 /// A credential is replaced when it expires within this time.
-pub(super) const REFRESH_MARGIN: Duration = Duration::from_secs(300);
+const REFRESH_MARGIN: Duration = Duration::from_secs(300);
 /// A credential that is not expired yet is replaced at most once within this time,
 /// and a failed replacement is repeated after this time.
 pub(super) const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
@@ -47,7 +47,7 @@ pub(super) fn credential_error(message: String) -> object_store::Error {
 }
 
 /// Returns the message of an error that says why a credential cannot be fetched.
-pub(super) fn credential_error_message(error: object_store::Error) -> String {
+fn credential_error_message(error: object_store::Error) -> String {
     match error {
         object_store::Error::Generic {
             store: "vended credentials",
@@ -347,12 +347,12 @@ impl<C: VendedCredential> VendedCredentialProvider<C> {
     }
 
     /// Whether this provider has received at least one credential for its access level.
-    pub(super) fn has_credential(&self) -> bool {
+    fn has_credential(&self) -> bool {
         self.source.state().current.is_some()
     }
 
     /// Replaces the refresh fetch callback in place when reusing an existing route.
-    pub(super) fn set_fetch(&self, fetch: StorageCredentialFetch) {
+    fn set_fetch(&self, fetch: StorageCredentialFetch) {
         self.source.state().fetch = fetch;
     }
 
@@ -362,7 +362,7 @@ impl<C: VendedCredential> VendedCredentialProvider<C> {
     /// Returns `true` when the active credential changed (including replacing a missing
     /// or expired credential), and `false` when the cached credential was left unchanged
     /// or refreshed with the same credential value.
-    pub(super) fn update_if_newer(&self, credentials: TableStorageCredentials) -> bool
+    fn update_if_newer(&self, credentials: TableStorageCredentials) -> bool
     where
         C: PartialEq,
     {

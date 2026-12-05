@@ -6,13 +6,18 @@
 
 from __future__ import annotations
 
+import urllib.parse
 import uuid
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import requests
+
+from pysail.testing._dev.containers.silo_sts import VENDED_ACCESS_DELEGATION
+from pysail.tests._dev.spark.catalog.iceberg.conftest import ACCESS_DELEGATION
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from pyspark.sql import SparkSession
 
@@ -21,6 +26,43 @@ if TYPE_CHECKING:
 
 def unique_name(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:8]}"
+
+
+def fetch_raw_table(
+    base_v1_url: str,
+    namespace: str,
+    table: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    quoted_ns = urllib.parse.quote(namespace, safe="")
+    quoted_table = urllib.parse.quote(table, safe="")
+    req_headers = {**(headers or {}), ACCESS_DELEGATION: VENDED_ACCESS_DELEGATION}
+    response = requests.get(
+        f"{base_v1_url.rstrip('/')}/namespaces/{quoted_ns}/tables/{quoted_table}",
+        headers=req_headers,
+        timeout=30,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def fetch_raw_credentials(
+    base_v1_url: str,
+    namespace: str,
+    table: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    quoted_ns = urllib.parse.quote(namespace, safe="")
+    quoted_table = urllib.parse.quote(table, safe="")
+    response = requests.get(
+        f"{base_v1_url.rstrip('/')}/namespaces/{quoted_ns}/tables/{quoted_table}/credentials",
+        headers=dict(headers) if headers is not None else None,
+        timeout=30,
+    )
+    response.raise_for_status()
+    return response.json()
 
 
 def assert_real_sts_credentials(

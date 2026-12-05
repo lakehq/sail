@@ -71,21 +71,63 @@ impl fmt::Debug for TableReplacement {
     }
 }
 
+#[derive(PartialEq, Eq, Hash, PartialOrd)]
+struct TableReplacementStructuralFields<'a> {
+    migration_backup: &'a Option<MigrationBackup>,
+    catalog_table: &'a Vec<String>,
+    authority: &'a ReplacementAuthority,
+    require_existing: &'a bool,
+    existing: &'a bool,
+    columns: &'a Vec<(String, DataType, bool, BTreeMap<String, String>)>,
+    location: &'a String,
+    format: &'a String,
+    partition_by: &'a Vec<CatalogPartitionField>,
+    sort_by: &'a Vec<CatalogTableSort>,
+    properties: &'a Vec<(String, String)>,
+    property_updates: &'a Vec<(String, String)>,
+    is_external: &'a bool,
+}
+
+impl TableReplacement {
+    #[inline]
+    fn structural_fields(&self) -> TableReplacementStructuralFields<'_> {
+        let Self {
+            migration_backup,
+            catalog_table,
+            authority,
+            require_existing,
+            existing,
+            columns,
+            location,
+            format,
+            partition_by,
+            sort_by,
+            properties,
+            property_updates,
+            is_external,
+            initial_credentials: _,
+        } = self;
+        TableReplacementStructuralFields {
+            migration_backup,
+            catalog_table,
+            authority,
+            require_existing,
+            existing,
+            columns,
+            location,
+            format,
+            partition_by,
+            sort_by,
+            properties,
+            property_updates,
+            is_external,
+        }
+    }
+}
+
 impl PartialEq for TableReplacement {
     fn eq(&self, other: &Self) -> bool {
-        self.migration_backup == other.migration_backup
-            && self.catalog_table == other.catalog_table
-            && self.authority == other.authority
-            && self.require_existing == other.require_existing
-            && self.existing == other.existing
-            && self.columns == other.columns
-            && self.location == other.location
-            && self.format == other.format
-            && self.partition_by == other.partition_by
-            && self.sort_by == other.sort_by
-            && self.properties == other.properties
-            && self.property_updates == other.property_updates
-            && self.is_external == other.is_external
+        self.structural_fields() == other.structural_fields()
     }
 }
 
@@ -93,62 +135,14 @@ impl Eq for TableReplacement {}
 
 impl Hash for TableReplacement {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.migration_backup.hash(state);
-        self.catalog_table.hash(state);
-        self.authority.hash(state);
-        self.require_existing.hash(state);
-        self.existing.hash(state);
-        self.columns.hash(state);
-        self.location.hash(state);
-        self.format.hash(state);
-        self.partition_by.hash(state);
-        self.sort_by.hash(state);
-        self.properties.hash(state);
-        self.property_updates.hash(state);
-        self.is_external.hash(state);
+        self.structural_fields().hash(state);
     }
 }
 
 impl PartialOrd for TableReplacement {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (
-            (
-                &self.migration_backup,
-                &self.catalog_table,
-                &self.authority,
-                &self.require_existing,
-                &self.existing,
-                &self.columns,
-                &self.location,
-            ),
-            (
-                &self.format,
-                &self.partition_by,
-                &self.sort_by,
-                &self.properties,
-                &self.property_updates,
-                &self.is_external,
-            ),
-        )
-            .partial_cmp(&(
-                (
-                    &other.migration_backup,
-                    &other.catalog_table,
-                    &other.authority,
-                    &other.require_existing,
-                    &other.existing,
-                    &other.columns,
-                    &other.location,
-                ),
-                (
-                    &other.format,
-                    &other.partition_by,
-                    &other.sort_by,
-                    &other.properties,
-                    &other.property_updates,
-                    &other.is_external,
-                ),
-            ))
+        self.structural_fields()
+            .partial_cmp(&other.structural_fields())
     }
 }
 

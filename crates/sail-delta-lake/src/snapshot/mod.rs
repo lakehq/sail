@@ -876,9 +876,7 @@ impl DeltaSnapshot {
         let tracking_supported = self
             .protocol()
             .supports_writer_feature(&TableFeature::RowTracking);
-        let domain_metadata_supported = self
-            .protocol()
-            .supports_writer_feature(&TableFeature::DomainMetadata);
+        let domain_metadata_supported = self.protocol().supports_domain_metadata();
         let tracking_enabled = config
             .get(ENABLE_ROW_TRACKING)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
