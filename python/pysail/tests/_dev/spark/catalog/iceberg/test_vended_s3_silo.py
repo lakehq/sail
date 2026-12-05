@@ -8,22 +8,22 @@ Exercises Sail against real ``pgsty/silo`` (native AWS STS ``AssumeRole`` with
 inline prefix-scoped IAM session policies, region enforcement, and HTTP audit
 webhooks) and real ``apache/iceberg-rest-fixture:1.10.1`` (``ResolvingFileIO``):
 
-- 1.1: Non-default region (``MINIO_SITE_REGION=eu-west-1``) + ``s3.path-style-access=true``
+- Non-default region (``MINIO_SITE_REGION=eu-west-1``) + ``s3.path-style-access=true``
   with real Silo STS (succeeds with ``eu-west-1``, fails closed with wrong region).
-- 3.1: ``s3://`` covered by ``s3a://`` prefix and ``s3n://`` covered by ``s3://`` prefix.
-- 3.2: Same-bucket vended (``vended/``) + ambient (``ambient/``) coexistence verified by audit.
-- 3.3: Real bucket-name case isolation on lowercase ``casebucket`` vs ``CaseBucket``.
-- 4.1: Multi-prefix ``expire_snapshots`` (``delete_stream``) across distinct STS keys.
-- 6.5: Deterministic ``OwnerGeneration`` barrier via ``s3_passthrough_proxy`` + real 409.
-- 7.3: ``local-cluster`` two-session isolation on identical S3 location via ``register_table``.
-- 7.4: ``local-cluster`` multi-owner shared prefix & shadowed-owner promotion/drop on workers.
-- 7.5: ``local-cluster`` in-place AKID rotation on shared workers (short TTL -> refresh).
+- Scheme aliases: ``s3://`` covered by ``s3a://`` prefix and ``s3n://`` covered by ``s3://`` prefix.
+- Same-bucket vended (``vended/``) + ambient (``ambient/``) coexistence verified by audit.
+- Real bucket-name case isolation on lowercase ``casebucket`` vs ``CaseBucket``.
+- Multi-prefix ``expire_snapshots`` (``delete_stream``) across distinct STS keys.
+- Deterministic ``OwnerGeneration`` barrier via ``s3_passthrough_proxy`` + real 409.
+- Percent-encoded location isolation (``pct%20tbl`` vs sibling ``pct tbl``) under strict STS.
+- ``local-cluster`` two-session isolation on identical S3 location via ``register_table``.
+- ``local-cluster`` multi-owner shared prefix & shadowed-owner promotion/drop on workers.
+- ``local-cluster`` in-place AKID rotation on shared workers (short TTL -> refresh).
 """
 
 from __future__ import annotations
 
 import contextlib
-import http.client
 import json
 import os
 import re
@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import boto3
 import pytest
 import requests
+from botocore.exceptions import ClientError
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.network import Network
 from testcontainers.core.wait_strategies import HttpWaitStrategy, LogMessageWaitStrategy
@@ -45,7 +46,10 @@ from testcontainers.core.wait_strategies import HttpWaitStrategy, LogMessageWait
 from pysail.testing._dev.containers.cloud_storage import (
     S3PassthroughProxy,
     assume_silo_role,
+    forward_http_request,
+    read_request_body,
     s3_passthrough_proxy,
+    serve_local_http,
 )
 from pysail.testing._dev.containers.silo_sts import (
     HOST_GATEWAY,
@@ -66,6 +70,10 @@ from pysail.testing._dev.containers.silo_sts import (
 from pysail.testing._dev.isolated_server import isolated_spark_connect_server
 from pysail.testing.resources import resource
 from pysail.testing.spark.session import spark_session_factory
+from pysail.tests._dev.spark.catalog.iceberg._multicloud_helpers import (
+    s3_bucket_and_prefix,
+    split_rest_path,
+)
 from pysail.tests._dev.spark.catalog.iceberg.conftest import ACCESS_DELEGATION
 
 if TYPE_CHECKING:
@@ -95,12 +103,6 @@ class SiloVendResolver(Protocol):
 
 def _unique_name(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:8]}"
-
-
-def _s3_bucket_and_prefix(location: str) -> tuple[str, str]:
-    rest = location.split("://", 1)[1]
-    bucket, _, key_prefix = rest.partition("/")
-    return bucket, key_prefix.strip("/")
 
 
 def _sts_entry(
@@ -139,11 +141,6 @@ def _bogus_s3_entry(prefix: str, *, endpoint: str, region: str = SILO_REGION) ->
             "s3.path-style-access": "true",
         },
     }
-
-
-def _split_rest_path(raw_path: str) -> list[str]:
-    clean = urllib.parse.urlsplit(raw_path).path
-    return [urllib.parse.unquote(p) for p in clean.strip("/").split("/") if p]
 
 
 def _strip_s3_props(props: dict[str, Any]) -> None:
@@ -240,7 +237,7 @@ def _silo_vending_proxy(target: str, default_resolver: SiloVendResolver) -> Iter
             proxy = proxy_holder[0]
             body = self.rfile.read(int(self.headers.get("content-length", "0")))
             parsed_body = json.loads(body) if body else None
-            parts = _split_rest_path(self.path)
+            parts = split_rest_path(self.path)
             delegation = self.headers.get(ACCESS_DELEGATION)
 
             if (
@@ -417,7 +414,7 @@ def silo_iceberg_stack() -> Generator[_SiloIcebergStack, None, None]:
                     _ns: str, _tbl: str, location: str, *, is_refresh: bool
                 ) -> list[dict[str, Any]] | None:
                     _ = is_refresh
-                    bucket, key_prefix = _s3_bucket_and_prefix(location)
+                    bucket, key_prefix = s3_bucket_and_prefix(location)
                     sts = assume_silo_role(silo.host_endpoint, bucket, prefix=key_prefix)
                     return [_sts_entry(location, sts, endpoint=silo.host_endpoint)]
 
@@ -522,9 +519,6 @@ def _region_enforcing_s3_proxy(
     upstream_port = parsed.port or 80
     observed: list[tuple[str, str, str]] = []
     lock = threading.Lock()
-    hop_by_hop = frozenset(
-        {"connection", "keep-alive", "proxy-connection", "te", "trailers", "upgrade", "expect", "transfer-encoding"}
-    )
 
     class RegionHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -533,8 +527,7 @@ def _region_enforcing_s3_proxy(
             pass
 
         def _forward(self) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length) if length else b""
+            body = read_request_body(self)
             auth = self.headers.get("Authorization") or ""
             match = _SIGV4_CRED_RE.search(auth)
             signed_region = match.group(2) if match else ""
@@ -558,40 +551,7 @@ def _region_enforcing_s3_proxy(
                     self.wfile.write(err_xml)
                 return
 
-            conn = http.client.HTTPConnection(upstream_host, upstream_port, timeout=30)
-            try:
-                conn.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
-                has_content_length = False
-                for key, value in self.headers.items():
-                    lower = key.lower()
-                    if lower in hop_by_hop:
-                        continue
-                    if lower == "content-length":
-                        has_content_length = True
-                    conn.putheader(key, value)
-                if not has_content_length and (body or self.command in {"PUT", "POST"}):
-                    conn.putheader("Content-Length", str(len(body)))
-                conn.endheaders(body or None)
-                resp = conn.getresponse()
-                no_body = self.command == "HEAD" or resp.status in {204, 304}
-                resp_body = b"" if no_body else resp.read()
-                if no_body:
-                    resp.read()
-                self.send_response(resp.status, resp.reason)
-                for key, value in resp.getheaders():
-                    lower = key.lower()
-                    if lower in {"transfer-encoding", "connection", "keep-alive"} or (
-                        lower == "content-length" and self.command != "HEAD"
-                    ):
-                        continue
-                    self.send_header(key, value)
-                if not no_body:
-                    self.send_header("Content-Length", str(len(resp_body)))
-                self.end_headers()
-                if resp_body:
-                    self.wfile.write(resp_body)
-            finally:
-                conn.close()
+            forward_http_request(self, upstream_host, upstream_port, body)
 
         do_GET = _forward  # noqa: N815
         do_PUT = _forward  # noqa: N815
@@ -599,20 +559,13 @@ def _region_enforcing_s3_proxy(
         do_DELETE = _forward  # noqa: N815
         do_HEAD = _forward  # noqa: N815
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), RegionHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}", observed
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+    with serve_local_http(RegionHandler) as endpoint:
+        yield endpoint, observed
 
 
 @resource(name="iceberg-silo-eu-region", weight=10)
 def test_silo_explicit_non_default_region_and_wrong_region_rejection() -> None:
-    """1.1: Explicit ``eu-west-1`` region + ``s3.path-style-access=true`` with real Silo STS."""
+    """Explicit ``eu-west-1`` region + ``s3.path-style-access=true`` with real Silo STS."""
     pull_image(_ICEBERG_REST_IMAGE)
     eu_region = "eu-west-1"
     ns = _unique_name("eu_ns")
@@ -707,14 +660,14 @@ def test_silo_explicit_non_default_region_and_wrong_region_rejection() -> None:
 def test_s3_scheme_aliases_bucket_case_multi_prefix_delete_and_owner_generation(
     silo_iceberg_stack: _SiloIcebergStack,
 ) -> None:
-    """Cover 3.1 (s3/s3a/s3n), 3.3 (case isolation), 4.1 (delete_stream), and 6.5 (OwnerGeneration barrier)."""
+    """Verify S3 scheme aliases, bucket case isolation, multi-prefix delete_stream, and OwnerGeneration barrier."""
     silo = silo_iceberg_stack.silo
     s3_proxy = silo_iceberg_stack.s3_proxy
     proxy = silo_iceberg_stack.catalog_proxy
     uid = uuid.uuid4().hex[:8]
     ns = f"silo_local_{uid}"
 
-    # 3.1: Distinct real STS keys for s3:// covered by s3a:// and s3n:// covered by s3://.
+    # Distinct real STS keys for s3:// covered by s3a:// and s3n:// covered by s3://.
     t_s3_name = f"t_s3_by_s3a_{uid}"
     t_s3n_name = f"t_s3n_by_s3_{uid}"
     p_s3 = f"vended_alias/{uid}/s3_by_s3a"
@@ -733,7 +686,7 @@ def test_s3_scheme_aliases_bucket_case_multi_prefix_delete_and_owner_generation(
         lambda _n, _t, _loc, **_kw: [_sts_entry(f"s3://{_BUCKET}/{p_s3n}", sts_s3n, endpoint=silo.host_endpoint)],
     )
 
-    # 3.3: Real lowercase bucket `casebucket` on Silo.
+    # Real lowercase bucket `casebucket` on Silo.
     t_case_name = f"t_case_{uid}"
     p_case = f"wh/{uid}/t_case"
     sts_case = assume_silo_role(silo.host_endpoint, _CASE_BUCKET, prefix=p_case)
@@ -745,7 +698,7 @@ def test_s3_scheme_aliases_bucket_case_multi_prefix_delete_and_owner_generation(
         ],
     )
 
-    # 4.1: Multi-prefix table (`multi/root` + `ext-data`) with TWO distinct prefix-scoped Silo STS keys.
+    # Multi-prefix table (`multi/root` + `ext-data`) with two distinct prefix-scoped Silo STS keys.
     t_multi_name = f"t_multi_{uid}"
     p_multi_root = f"multi/{uid}/root"
     p_ext_data = f"ext-data/{uid}"
@@ -762,7 +715,7 @@ def test_s3_scheme_aliases_bucket_case_multi_prefix_delete_and_owner_generation(
         ],
     )
 
-    # 6.5: OwnerGeneration barrier via s3_passthrough_proxy.
+    # OwnerGeneration barrier via s3_passthrough_proxy.
     t_gen_name = f"gen_race_{uid}"
     p_gen = f"gen_race/{uid}"
     gen_loc = f"s3://{_BUCKET}/{p_gen}"
@@ -788,7 +741,7 @@ def test_s3_scheme_aliases_bucket_case_multi_prefix_delete_and_owner_generation(
         spark = sessions.create()
         spark.sql(f"CREATE NAMESPACE sail.{ns}").collect()
         try:
-            # --- 3.1: s3:// covered by s3a:// AND s3n:// covered by s3:// ---
+            # Scheme aliases: s3:// covered by s3a:// and s3n:// covered by s3://.
             mark = len(silo.settled_audit_events())
             spark.sql(
                 f"CREATE TABLE sail.{ns}.{t_s3_name} (id BIGINT) USING iceberg LOCATION 's3://{_BUCKET}/{p_s3}'"
@@ -800,11 +753,15 @@ def test_s3_scheme_aliases_bucket_case_multi_prefix_delete_and_owner_generation(
             spark.sql(f"INSERT INTO sail.{ns}.{t_s3n_name} VALUES (2)").collect()
             assert [r.id for r in spark.sql(f"SELECT id FROM sail.{ns}.{t_s3_name}").collect()] == [1]
             assert [r.id for r in spark.sql(f"SELECT id FROM sail.{ns}.{t_s3n_name}").collect()] == [2]
-            events_31 = silo.settled_audit_events()[mark:]
-            assert _parquet_access_keys(events_31, key_contains=f"{p_s3}/") == {sts_s3["access_key_id"]}, events_31
-            assert _parquet_access_keys(events_31, key_contains=f"{p_s3n}/") == {sts_s3n["access_key_id"]}, events_31
+            alias_events = silo.settled_audit_events()[mark:]
+            assert _parquet_access_keys(alias_events, key_contains=f"{p_s3}/") == {sts_s3["access_key_id"]}, (
+                alias_events
+            )
+            assert _parquet_access_keys(alias_events, key_contains=f"{p_s3n}/") == {sts_s3n["access_key_id"]}, (
+                alias_events
+            )
 
-            # --- 3.3: Real Docker case isolation on lowercase bucket `casebucket` ---
+            # Bucket case isolation on lowercase bucket `casebucket`.
             spark.sql(
                 f"CREATE TABLE sail.{ns}.{t_case_name} (id BIGINT) USING iceberg "
                 f"LOCATION 's3://{_CASE_BUCKET}/{p_case}'"
@@ -848,8 +805,8 @@ def test_s3_scheme_aliases_bucket_case_multi_prefix_delete_and_owner_generation(
                 6,
             ]
 
-            # --- 4.1: Multi-prefix expire_snapshots (delete_stream across distinct STS keys) ---
-            mark_41 = len(silo.settled_audit_events())
+            # Multi-prefix expire_snapshots (delete_stream across distinct STS keys).
+            multi_mark = len(silo.settled_audit_events())
             spark.sql(
                 f"CREATE TABLE sail.{ns}.{t_multi_name} (id BIGINT) USING iceberg "
                 f"LOCATION 's3://{_BUCKET}/{p_multi_root}' "
@@ -867,7 +824,7 @@ def test_s3_scheme_aliases_bucket_case_multi_prefix_delete_and_owner_generation(
             ]
             fresh_br.sql(f"ALTER TABLE sail.{ns}.{t_multi_name} DROP BRANCH ext_br").collect()
 
-            pre_del_events = silo.settled_audit_events()[mark_41:]
+            pre_del_events = silo.settled_audit_events()[multi_mark:]
             assert _parquet_access_keys(pre_del_events, key_contains=f"{p_ext_data}/") == {sts_data["access_key_id"]}, (
                 pre_del_events
             )
@@ -884,7 +841,7 @@ def test_s3_scheme_aliases_bucket_case_multi_prefix_delete_and_owner_generation(
             )
             assert all(ev[3] != SILO_ADMIN_USER for ev in del_events), del_events
 
-            # --- 6.5: Deterministic OwnerGeneration barrier via s3_passthrough_proxy ---
+            # Deterministic OwnerGeneration barrier via s3_passthrough_proxy.
             entered = threading.Event()
             release = threading.Event()
 
@@ -948,7 +905,7 @@ def test_s3_scheme_aliases_bucket_case_multi_prefix_delete_and_owner_generation(
 def test_same_bucket_vended_and_ambient_coexistence(
     silo_iceberg_stack: _SiloIcebergStack,
 ) -> None:
-    """3.2: Same-bucket vended (``vended/``) + ambient (``ambient/``) coexistence proven by Silo audit webhook."""
+    """Same-bucket vended (``vended/``) and ambient (``ambient/``) coexistence verified by Silo audit webhook."""
     silo = silo_iceberg_stack.silo
     proxy = silo_iceberg_stack.catalog_proxy
     uid = uuid.uuid4().hex[:8]
@@ -1021,13 +978,13 @@ def test_same_bucket_vended_and_ambient_coexistence(
 def test_local_cluster_two_session_isolation_shadowed_owners_and_akid_rotation(
     silo_iceberg_stack: _SiloIcebergStack,
 ) -> None:
-    """Cover 7.3 (2-session isolation), 7.4 (shadowed owners), and 7.5 (in-place AKID rotation) on shared workers."""
+    """Verify two-session isolation, shadowed owners, and in-place AKID rotation on shared workers."""
     silo = silo_iceberg_stack.silo
     proxy = silo_iceberg_stack.catalog_proxy
     uid = uuid.uuid4().hex[:8]
     ns = f"silo_cl_{uid}"
 
-    # 7.3: Two distinct real Silo STS keys for the EXACT same S3 location across two sessions.
+    # Two distinct real Silo STS keys for the exact same S3 location across two sessions.
     t_sess_a = f"t_two_sess_a_{uid}"
     t_sess_b = f"t_two_sess_b_{uid}"
     p_two_sess = f"two_sess/{uid}"
@@ -1046,7 +1003,7 @@ def test_local_cluster_two_session_isolation_shadowed_owners_and_akid_rotation(
         lambda _n, _t, _loc, **_kw: [_sts_entry(two_sess_loc, sts_b, endpoint=silo.host_endpoint)],
     )
 
-    # 7.4: Two owners sharing exact same prefix in a single session on shared workers.
+    # Two owners sharing exact same prefix in a single session on shared workers.
     t_own_1 = f"t_own_1_{uid}"
     t_own_2 = f"t_own_2_{uid}"
     p_shared = f"shared_owner/{uid}"
@@ -1065,7 +1022,7 @@ def test_local_cluster_two_session_isolation_shadowed_owners_and_akid_rotation(
         lambda _n, _t, _loc, **_kw: [_sts_entry(shared_loc, sts_own_2, endpoint=silo.host_endpoint)],
     )
 
-    # 7.5: Short-TTL STS key #1 -> /credentials refresh -> STS key #2 on shared workers.
+    # Short-TTL STS key #1 -> /credentials refresh -> STS key #2 on shared workers.
     t_rot = f"t_rot_{uid}"
     p_rot = f"rot/{uid}"
     rot_loc = f"s3://{_BUCKET}/{p_rot}"
@@ -1090,7 +1047,7 @@ def test_local_cluster_two_session_isolation_shadowed_owners_and_akid_rotation(
         spark = sessions.create()
         spark.sql(f"CREATE NAMESPACE sail.{ns}").collect()
         try:
-            # --- 7.3: Two-session isolation on exact same S3 location on shared workers ---
+            # Two-session isolation on exact same S3 location on shared workers.
             spark.sql(
                 f"CREATE TABLE sail.{ns}.{t_sess_a} (id BIGINT) USING iceberg LOCATION '{two_sess_loc}'"
             ).collect()
@@ -1122,7 +1079,7 @@ def test_local_cluster_two_session_isolation_shadowed_owners_and_akid_rotation(
                 sts_a["access_key_id"]
             }
 
-            # --- 7.4: Multi-owner shared prefix & shadowed-owner promotion/drop on workers ---
+            # Multi-owner shared prefix and shadowed-owner promotion/drop on workers.
             spark.sql(f"CREATE TABLE sail.{ns}.{t_own_1} (id BIGINT) USING iceberg LOCATION '{shared_loc}'").collect()
             spark.sql(f"INSERT INTO sail.{ns}.{t_own_1} VALUES (55), (66)").collect()
             own_meta = proxy.fetch_raw_table(ns, t_own_1)["metadata-location"]
@@ -1158,7 +1115,7 @@ def test_local_cluster_two_session_isolation_shadowed_owners_and_akid_rotation(
                 sts_own_2["access_key_id"]
             }
 
-            # --- 7.5: In-place AKID rotation on shared workers (key #1 -> short TTL -> key #2) ---
+            # In-place AKID rotation on shared workers (key #1 -> short TTL -> key #2).
             spark.sql(f"CREATE TABLE sail.{ns}.{t_rot} (id BIGINT) USING iceberg LOCATION '{rot_loc}'").collect()
             spark.sql(f"INSERT INTO sail.{ns}.{t_rot} VALUES (88), (89)").collect()
 
@@ -1199,5 +1156,158 @@ def test_local_cluster_two_session_isolation_shadowed_owners_and_akid_rotation(
             }
         finally:
             for name in (t_sess_a, t_sess_b, t_own_1, t_own_2, t_rot):
+                proxy.clear_table_resolver(ns, name)
+            spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns} CASCADE").collect()
+
+
+def test_percent_encoded_location_isolation_and_strict_sts_scope(
+    silo_iceberg_stack: _SiloIcebergStack,
+) -> None:
+    """Verify ``pct%20tbl`` never collides with sibling ``pct tbl`` and succeeds under strict ``pct%20tbl/*`` STS."""
+    silo = silo_iceberg_stack.silo
+    proxy = silo_iceberg_stack.catalog_proxy
+    uid = uuid.uuid4().hex[:8]
+    ns = f"pct_iso_{uid}"
+    base_dir = f"pct_iso/{uid}"
+    p_seed = f"{base_dir}/seed_tmp"
+    p_pct = f"{base_dir}/pct%20tbl"
+    p_space = f"{base_dir}/pct tbl"
+    p_ctas = f"{base_dir}/pct%20ctas"
+
+    seed_loc = f"s3://{_BUCKET}/{p_seed}"
+    pct_loc = f"s3://{_BUCKET}/{p_pct}"
+    ctas_loc = f"s3://{_BUCKET}/{p_ctas}"
+
+    t_seed_name = f"t_seed_{uid}"
+    t_pct_name = f"t_pct_{uid}"
+    t_ctas_name = f"t_ctas_{uid}"
+
+    sts_broad = assume_silo_role(silo.host_endpoint, _BUCKET, prefix=base_dir)
+    sts_pct = assume_silo_role(silo.host_endpoint, _BUCKET, prefix=p_pct)
+    sts_ctas = assume_silo_role(silo.host_endpoint, _BUCKET, prefix=p_ctas)
+    assert len({sts_broad["access_key_id"], sts_pct["access_key_id"], sts_ctas["access_key_id"]}) == 3
+
+    # Confirm the strictly scoped STS credential returns 403 when listing the decoded sibling `pct tbl/metadata/`.
+    pct_s3 = boto3.client(
+        "s3",
+        endpoint_url=silo.host_endpoint,
+        aws_access_key_id=sts_pct["access_key_id"],
+        aws_secret_access_key=sts_pct["secret_access_key"],
+        aws_session_token=sts_pct["session_token"],
+        region_name=SILO_REGION,
+    )
+    with pytest.raises(ClientError) as denied_exc:
+        pct_s3.list_objects_v2(Bucket=_BUCKET, Prefix=f"{p_space}/metadata/")
+    assert denied_exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+
+    proxy.set_table_resolver(
+        ns,
+        t_seed_name,
+        lambda _n, _t, _loc, **_kw: [_sts_entry(seed_loc, sts_broad, endpoint=silo.host_endpoint)],
+    )
+    proxy.set_table_resolver(
+        ns,
+        t_pct_name,
+        lambda _n, _t, _loc, **_kw: [_sts_entry(pct_loc, sts_pct, endpoint=silo.host_endpoint)],
+    )
+    proxy.set_table_resolver(
+        ns,
+        t_ctas_name,
+        lambda _n, _t, _loc, **_kw: [_sts_entry(ctas_loc, sts_ctas, endpoint=silo.host_endpoint)],
+    )
+
+    catalog_list = (
+        f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
+    )
+    admin_s3 = _admin_s3_client(silo.host_endpoint)
+    with (
+        isolated_spark_connect_server(
+            mode="local",
+            envs={"SAIL_CATALOG__DEFAULT_CATALOG": "sail", "SAIL_CATALOG__LIST": catalog_list},
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.sql(f"CREATE NAMESPACE sail.{ns}").collect()
+        try:
+            # Plant a real Iceberg metadata file (higher version v99 with row 999) under sibling `pct tbl/metadata/`.
+            spark.sql(f"CREATE TABLE sail.{ns}.{t_seed_name} (id BIGINT) USING iceberg LOCATION '{seed_loc}'").collect()
+            spark.sql(f"INSERT INTO sail.{ns}.{t_seed_name} VALUES (999)").collect()
+            seed_meta_loc = proxy.fetch_raw_table(ns, t_seed_name)["metadata-location"]
+            _, seed_meta_key = s3_bucket_and_prefix(seed_meta_loc)
+            seed_meta_bytes = admin_s3.get_object(Bucket=_BUCKET, Key=seed_meta_key)["Body"].read()
+            admin_s3.put_object(Bucket=_BUCKET, Key=f"{p_space}/metadata/v99.metadata.json", Body=seed_meta_bytes)
+            admin_s3.put_object(Bucket=_BUCKET, Key=f"{p_space}/metadata/version-hint.text", Body=b"99")
+
+            # 1. Strictly scoped STS (`pct%20tbl/*` and `pct%20ctas/*`): creating, appending, reading, and
+            # direct Iceberg path load succeed without touching sibling `pct tbl/metadata/` (which returns 403).
+            strict_sess = sessions.create()
+            mark = len(silo.settled_audit_events())
+            strict_sess.sql(
+                f"CREATE TABLE sail.{ns}.{t_pct_name} (id BIGINT) USING iceberg LOCATION '{pct_loc}'"
+            ).collect()
+            strict_sess.sql(f"INSERT INTO sail.{ns}.{t_pct_name} VALUES (10)").collect()
+            strict_sess.sql(f"INSERT INTO sail.{ns}.{t_pct_name} VALUES (20)").collect()
+            assert [r.id for r in strict_sess.sql(f"SELECT id FROM sail.{ns}.{t_pct_name} ORDER BY id").collect()] == [
+                10,
+                20,
+            ]
+            assert [r.id for r in strict_sess.read.format("iceberg").load(pct_loc).orderBy("id").collect()] == [10, 20]
+
+            strict_sess.sql(
+                f"CREATE TABLE sail.{ns}.{t_ctas_name} USING iceberg LOCATION '{ctas_loc}' "
+                "AS SELECT CAST(30 AS BIGINT) AS id"
+            ).collect()
+            assert [r.id for r in strict_sess.sql(f"SELECT id FROM sail.{ns}.{t_ctas_name}").collect()] == [30]
+
+            strict_events = silo.settled_audit_events()[mark:]
+            assert _parquet_access_keys(strict_events, key_contains=f"{p_pct}/") == {sts_pct["access_key_id"]}, (
+                strict_events
+            )
+            assert _parquet_access_keys(strict_events, key_contains=f"{p_ctas}/") == {sts_ctas["access_key_id"]}, (
+                strict_events
+            )
+            sibling_hits = [
+                ev
+                for ev in strict_events
+                if ev[3] in {sts_pct["access_key_id"], sts_ctas["access_key_id"]} and p_space in ev[1]
+            ]
+            assert not sibling_hits, sibling_hits
+
+            # 2. Even under broad STS covering both `pct%20tbl` and `pct tbl`, reads and appends on `pct%20tbl`
+            # never collide with the higher-version sibling `pct tbl/metadata/v99.metadata.json` (row 999).
+            proxy.set_table_resolver(
+                ns,
+                t_pct_name,
+                lambda _n, _t, _loc, **_kw: [_sts_entry(pct_loc, sts_broad, endpoint=silo.host_endpoint)],
+            )
+            broad_sess = sessions.create()
+            assert [r.id for r in broad_sess.sql(f"SELECT id FROM sail.{ns}.{t_pct_name} ORDER BY id").collect()] == [
+                10,
+                20,
+            ]
+            broad_sess.sql(f"INSERT INTO sail.{ns}.{t_pct_name} VALUES (25)").collect()
+            assert [r.id for r in broad_sess.read.format("iceberg").load(pct_loc).orderBy("id").collect()] == [
+                10,
+                20,
+                25,
+            ]
+            broad_sess.createDataFrame([(26,)], "id LONG").write.format("iceberg").mode("append").save(pct_loc)
+            assert [r.id for r in broad_sess.read.format("iceberg").load(pct_loc).orderBy("id").collect()] == [
+                10,
+                20,
+                25,
+                26,
+            ]
+            sibling_keys = [
+                obj["Key"]
+                for obj in admin_s3.list_objects_v2(Bucket=_BUCKET, Prefix=f"{p_space}/metadata/").get("Contents", [])
+            ]
+            assert sorted(sibling_keys) == [
+                f"{p_space}/metadata/v99.metadata.json",
+                f"{p_space}/metadata/version-hint.text",
+            ]
+        finally:
+            for name in (t_seed_name, t_pct_name, t_ctas_name):
                 proxy.clear_table_resolver(ns, name)
             spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns} CASCADE").collect()

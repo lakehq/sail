@@ -79,7 +79,7 @@ pub(crate) async fn alter_catalog_table(
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     store
         .put_opts(
-            &crate::table::metadata_loader::metadata_location_to_object_path(&next)?,
+            &object_store::path::Path::from(metadata_location_to_object_path_string(&next)?),
             bytes.into(),
             PutOptions {
                 mode: PutMode::Create,

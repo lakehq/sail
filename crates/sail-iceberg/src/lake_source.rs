@@ -1442,6 +1442,7 @@ impl IcebergLakeSource {
             .object_store_registry
             .get_store(&table_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let store_ctx = StoreContext::new(object_store.clone(), &table_url)?;
 
         let initial_latest_meta = find_latest_metadata_file(&object_store, &table_url).await?;
         let mut attempt = 0;
@@ -1457,10 +1458,6 @@ impl IcebergLakeSource {
                 load_metadata_file_bytes(&object_store, &latest_metadata_file).await?;
             let mut table_meta = TableMetadata::from_json(&metadata_bytes)
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
-            let commit_table_uri =
-                crate::utils::raw_table_directory_uri(&table_url, &table_meta.location);
-            let commit_store_ctx =
-                StoreContext::from_raw_location(object_store.clone(), &commit_table_uri)?;
 
             let base_codec = BaseMetadataCodec::capture(Some(&table_meta))?;
             let previous_entry = previous_metadata_log_entry(
@@ -1492,8 +1489,7 @@ impl IcebergLakeSource {
             let current_version =
                 metadata_file_version_from_path(&latest_metadata_file).unwrap_or(0);
             let next_version = current_version + 1;
-            let next_version_files =
-                metadata_files_for_version(&commit_store_ctx, next_version).await?;
+            let next_version_files = metadata_files_for_version(&store_ctx, next_version).await?;
             if !next_version_files.is_empty() {
                 log::warn!(
                     "Detected existing Iceberg metadata files for version {}: {:?}. Retrying attempt {}",
@@ -1511,13 +1507,13 @@ impl IcebergLakeSource {
             table_meta.last_updated_ms = timestamp_ms;
             table_meta.metadata_log.push(previous_entry);
 
-            let publication = MetadataFileCommit::prepare_at_uri(
-                &commit_table_uri,
+            let publication = MetadataFileCommit::prepare(
+                &table_url,
                 &table_meta,
                 next_version,
                 MetadataFileStyle::Versioned(base_codec),
             )?;
-            match publication.write(&commit_store_ctx).await? {
+            match publication.write(&store_ctx).await? {
                 MetadataWriteOutcome::Written => {}
                 MetadataWriteOutcome::Conflict => {
                     if attempt >= MAX_ALTER_TABLE_PROPERTIES_COMMIT_RETRIES {
@@ -1526,7 +1522,7 @@ impl IcebergLakeSource {
                     continue;
                 }
             }
-            publication.write_hint(&commit_store_ctx).await;
+            publication.write_hint(&store_ctx).await;
 
             return Ok((schema, partition_columns_from_table_metadata(&table_meta)?));
         }

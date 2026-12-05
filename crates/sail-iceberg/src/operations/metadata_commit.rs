@@ -79,28 +79,6 @@ impl MetadataFileCommit {
         version: i32,
         style: MetadataFileStyle,
     ) -> Result<Self> {
-        Self::prepare_with_location(metadata, version, style, |file| {
-            table_metadata_location(table_url, file)
-        })
-    }
-
-    pub(crate) fn prepare_at_uri(
-        table_uri: &str,
-        metadata: &TableMetadata,
-        version: i32,
-        style: MetadataFileStyle,
-    ) -> Result<Self> {
-        Self::prepare_with_location(metadata, version, style, |file| {
-            Ok(crate::utils::join_raw_directory_uri(table_uri, file))
-        })
-    }
-
-    fn prepare_with_location(
-        metadata: &TableMetadata,
-        version: i32,
-        style: MetadataFileStyle,
-        build_location: impl FnOnce(&str) -> Result<String>,
-    ) -> Result<Self> {
         let json = metadata
             .to_json()
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
@@ -117,7 +95,7 @@ impl MetadataFileCommit {
                 (format!("metadata/{name}"), name)
             }
         };
-        let location = build_location(&file)?;
+        let location = table_metadata_location(table_url, &file)?;
         let bytes = encode_metadata_file(&file, &json)
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
         Ok(Self {

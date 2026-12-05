@@ -88,7 +88,11 @@ pub(crate) fn metadata_file_version_from_path(path: &str) -> Option<i32> {
 }
 
 pub(crate) fn metadata_location_to_object_path(metadata_location: &str) -> Result<ObjectPath> {
-    crate::utils::raw_url_to_object_path(metadata_location)
+    match crate::utils::parse_absolute_url(metadata_location) {
+        Some(url) => crate::utils::url_to_object_path(&url),
+        None => ObjectPath::parse(metadata_location.trim_start_matches('/'))
+            .map_err(|e| DataFusionError::External(Box::new(e))),
+    }
 }
 
 pub(crate) fn metadata_location_to_object_path_string(metadata_location: &str) -> Result<String> {
@@ -98,18 +102,6 @@ pub(crate) fn metadata_location_to_object_path_string(metadata_location: &str) -
 pub(crate) fn table_metadata_location(table_url: &Url, metadata_file: &str) -> Result<String> {
     if crate::utils::parse_absolute_url(metadata_file).is_some() {
         return Ok(metadata_file.to_string());
-    }
-
-    let trimmed = metadata_file.trim_start_matches('/');
-    if let Some(decoded_base) = crate::utils::decoded_url_to_object_path(table_url)?
-        && strip_path_prefix(trimmed, decoded_base.as_ref()).is_some()
-    {
-        return Ok(format!(
-            "{}://{}/{}",
-            table_url.scheme(),
-            table_url.authority(),
-            trimmed
-        ));
     }
 
     let relative_metadata_file = relative_metadata_file(table_url, metadata_file)?;
@@ -251,17 +243,21 @@ pub async fn find_latest_metadata_file(
         })
 }
 
-async fn list_metadata_files_under_prefix(
+pub(crate) async fn latest_metadata_file(
     object_store: &Arc<dyn object_store::ObjectStore>,
-    base_path: &ObjectPath,
-) -> Result<Vec<(i32, String)>> {
+    table_url: &Url,
+) -> Result<Option<String>> {
     use futures::TryStreamExt;
 
+    log::trace!("Finding latest metadata file");
+    let base_path = crate::utils::url_to_object_path(table_url)?;
+
     log::trace!("Listing metadata directory");
-    let metadata_prefix = base_path.clone().join("metadata");
+    let metadata_prefix = base_path.join("metadata");
+
     let objects = object_store.list(Some(&metadata_prefix));
 
-    objects
+    let metadata_files: Result<Vec<_>, _> = objects
         .try_filter_map(|obj| async move {
             let path_str = obj.location.to_string();
             if let Some(filename) = path_str.split('/').next_back()
@@ -272,56 +268,37 @@ async fn list_metadata_files_under_prefix(
             Ok(None)
         })
         .try_collect()
-        .await
-        .map_err(|e| DataFusionError::Plan(format!("Failed to list metadata directory: {e}")))
-}
+        .await;
 
-pub(crate) async fn latest_metadata_file(
-    object_store: &Arc<dyn object_store::ObjectStore>,
-    table_url: &Url,
-) -> Result<Option<String>> {
-    log::trace!("Finding latest metadata file");
-    let base_path = crate::utils::url_to_object_path(table_url)?;
-    let encoded_result = list_metadata_files_under_prefix(object_store, &base_path).await;
-    let mut files =
-        if let Some(decoded_base_path) = crate::utils::decoded_url_to_object_path(table_url)? {
-            let decoded_result =
-                list_metadata_files_under_prefix(object_store, &decoded_base_path).await;
-            match (encoded_result, decoded_result) {
-                (Ok(mut encoded), Ok(decoded)) => {
-                    encoded.extend(decoded);
-                    encoded
-                }
-                (Ok(encoded), Err(_)) if !encoded.is_empty() => encoded,
-                (Err(_), Ok(decoded)) if !decoded.is_empty() => decoded,
-                (Ok(_), Err(err)) | (Err(err), Ok(_)) | (Err(err), Err(_)) => return Err(err),
+    match metadata_files {
+        Ok(mut files) => {
+            log::trace!("find_latest_metadata_file: found files: {:?}", files);
+            files.sort();
+            // Neither modification time nor the advisory hint establishes commit authority.
+            // Leave ambiguous publications intact for explicit recovery, including old versions.
+            if let Some(pair) = files.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+                return plan_err!(
+                    "Ambiguous Iceberg metadata version {}: {} and {}; explicit recovery required",
+                    pair[0].0,
+                    pair[0].1,
+                    pair[1].1
+                );
             }
-        } else {
-            encoded_result?
-        };
 
-    log::trace!("find_latest_metadata_file: found files: {:?}", files);
-    files.sort();
-    // Neither modification time nor the advisory hint establishes commit authority.
-    // Leave ambiguous publications intact for explicit recovery, including old versions.
-    if let Some(pair) = files.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-        return plan_err!(
-            "Ambiguous Iceberg metadata version {}: {} and {}; explicit recovery required",
-            pair[0].0,
-            pair[0].1,
-            pair[1].1
-        );
-    }
-
-    if let Some((version, latest_file)) = files.last() {
-        log::trace!(
-            "find_latest_metadata_file: selected version {} path={}",
-            version,
-            latest_file
-        );
-        Ok(Some(latest_file.clone()))
-    } else {
-        Ok(None)
+            if let Some((version, latest_file)) = files.last() {
+                log::trace!(
+                    "find_latest_metadata_file: selected version {} path={}",
+                    version,
+                    latest_file
+                );
+                Ok(Some(latest_file.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(e) => {
+            plan_err!("Failed to list metadata directory: {}", e)
+        }
     }
 }
 
