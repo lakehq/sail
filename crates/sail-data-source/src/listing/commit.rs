@@ -950,7 +950,7 @@ impl WriteCommit {
         let commit = self.clone();
         run_to_end(async move {
             let result = commit.clone().publish(files).await;
-            if any_retried {
+            if any_retried && !result.as_ref().is_err_and(is_commit_state_unknown) {
                 commit.remove_leftover().await;
             }
             result
@@ -1349,7 +1349,9 @@ impl WriteCommit {
                     Arc::clone(&needs_leftover_sweep),
                 )
                 .await;
-            if needs_leftover_sweep.load(Ordering::Acquire) {
+            if needs_leftover_sweep.load(Ordering::Acquire)
+                && !result.as_ref().is_err_and(is_commit_state_unknown)
+            {
                 commit.remove_leftover().await;
             }
             result
@@ -4890,6 +4892,101 @@ mod tests {
                 .await
                 .is_ok()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_commit_files_with_catalog_preserves_moved_aside_backups_on_commit_state_unknown()
+    -> Result<()> {
+        use object_store::memory::InMemory;
+        use sail_catalog::provider::CreateFilePartitionOptions;
+
+        let store = Arc::new(InMemory::new());
+        let store_url = ObjectStoreUrl::parse("memory:///")?;
+        let table_path = Path::from("t");
+        let blocker_path = Path::from("t/p=1");
+        let dest_path = Path::from("t/p=1/part-0.parquet");
+        let staged_id = Uuid::new_v4();
+        let staged_path = staged_file_path(&table_path, &WRITE_ID, &staged_id);
+
+        store
+            .put(&blocker_path, b"old-backup".as_slice().into())
+            .await?;
+        store
+            .put(&staged_path, b"new-data".as_slice().into())
+            .await?;
+
+        let commit = WriteCommit {
+            publisher: Publisher::Rename {
+                store: Arc::clone(&store) as Arc<dyn ObjectStore>,
+            },
+            table_path: table_path.clone(),
+            write_id: WRITE_ID,
+            overwrite: FileWriteOverwriteMode::Full,
+            write_success_file: true,
+            local_fs_root: false,
+        };
+        let context = Arc::new(TaskContext::default());
+        context.runtime_env().register_object_store(
+            store_url.as_ref(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+
+        let mut stores = BTreeMap::new();
+        stores.insert(
+            store_url.clone(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let mut old_files = BTreeMap::new();
+        old_files.insert(store_url.clone(), vec![blocker_path]);
+        let prepared = PreparedCatalogCommit {
+            destinations: vec![(store_url.clone(), dest_path.clone())],
+            stores,
+            old_files,
+            has_success_file: false,
+            replace_table: None,
+            to_create: vec![CreateFilePartitionOptions {
+                values: vec!["1".to_string()],
+                location: Some("memory:///t/p=1".to_string()),
+                expected_options: vec![],
+            }],
+            to_drop: vec![],
+            catalog_table: vec!["glue".into(), "db".into(), "t".into()],
+        };
+        let staged = vec![StagedFile {
+            location: dest_path.clone(),
+            size: 8,
+            num_rows: 1,
+            publish: Publish::Rename(staged_id),
+        }];
+
+        let Err(err) = commit
+            .commit_files_with_catalog(context, store_url, staged, true, prepared)
+            .await
+        else {
+            return internal_err!("missing catalog manager should fail partition synchronization");
+        };
+        assert!(
+            err.to_string()
+                .contains("catalog partition metadata could not be synchronized"),
+            "unexpected error: {err}"
+        );
+
+        let objects: Vec<Path> = store
+            .list(Some(&table_path))
+            .map_ok(|meta| meta.location)
+            .try_collect()
+            .await?;
+        let backups: Vec<&Path> = objects
+            .iter()
+            .filter(|loc| {
+                loc.filename()
+                    .is_some_and(|name| is_staged_name_of_write(name, &WRITE_ID))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "moved-aside backup must be preserved");
+        let backup_bytes = store.get(backups[0]).await?.bytes().await?;
+        assert_eq!(backup_bytes.as_ref(), b"old-backup");
         Ok(())
     }
 }

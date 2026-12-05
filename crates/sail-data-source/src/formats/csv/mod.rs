@@ -5,7 +5,7 @@ use datafusion::catalog::Session;
 use datafusion_common::{DataFusionError, Result};
 use sail_common_datafusion::datasource::OptionLayer;
 
-use crate::listing::source::{FormatFactory, ListingDataSource};
+use crate::listing::source::{FormatFactory, ListingDataSource, WriteFormat};
 use crate::options::ResolveOptions;
 use crate::options::r#gen::{CsvReadOptions, CsvWriteOptions};
 
@@ -102,6 +102,25 @@ impl FormatFactory for CsvFormatFactory {
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write> {
         let options = CsvWriteOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
         Ok(CsvWriteFormat { options })
+    }
+
+    fn catalog_table_options(
+        ctx: &dyn Session,
+        options: Vec<OptionLayer>,
+    ) -> Result<Vec<(String, String)>> {
+        let mut table_options = Self::write(ctx, options.clone())?.catalog_write_options();
+        let read_format = Self::read(ctx, options)?;
+        if let Some(line_sep) = read_format.options.line_sep {
+            if let Some((_, existing)) = table_options
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case("lineSep"))
+            {
+                *existing = line_sep.to_string();
+            } else {
+                table_options.push(("lineSep".to_string(), line_sep.to_string()));
+            }
+        }
+        Ok(table_options)
     }
 }
 

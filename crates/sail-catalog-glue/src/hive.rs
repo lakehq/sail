@@ -334,6 +334,13 @@ async fn replace_existing_hive_table(
     // Always list and drop any remaining partitions after UpdateTable succeeds,
     // including partitions concurrently registered between pre-drop and UpdateTable
     // (Glue CreatePartition does not increment Table.VersionId).
+    //
+    // NOTE (out of scope): AWS Glue has no atomic table-and-partition replace API
+    // and CreatePartition does not support Table.VersionId fencing. If a concurrent
+    // append registers a partition after UpdateTable succeeds and before this listing,
+    // that partition can be dropped here. Coordinating table replacement with
+    // concurrent partition mutations requires a table-level serialization or fencing
+    // protocol across catalog writers, which is out of scope for this change.
     let old_partitions = list_glue_partitions(client, provider.catalog_id(), database_name, table)
         .await
         .map_err(|e| {

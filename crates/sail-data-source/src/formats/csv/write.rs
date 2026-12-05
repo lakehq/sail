@@ -64,6 +64,7 @@ impl WriteFormat for CsvWriteFormat {
             ("escape".to_string(), escape),
             ("header".to_string(), self.options.header.to_string()),
             ("nullValue".to_string(), self.options.null_value.clone()),
+            ("lineSep".to_string(), "\n".to_string()),
             ("compression".to_string(), compression),
         ]
     }

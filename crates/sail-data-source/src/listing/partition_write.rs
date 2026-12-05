@@ -61,10 +61,10 @@ pub(crate) fn has_valid_array_layout(data_type: &DataType) -> bool {
 ///
 /// A floating-point value is written as Rust displays it, the day of a date
 /// with milliseconds as the date, and a value of any other data type as
-/// its cast to a string. A row without a value or with an empty string value
-/// has the name of the default partition. `data_type` is the data type of the
-/// column, and `values` can be the values of a dictionary of that data type
-/// in place of the dictionary.
+/// its cast to a string. A row without a value or with an empty string or
+/// binary value has the name of the default partition. `data_type` is the data
+/// type of the column, and `values` can be the values of a dictionary of that
+/// data type in place of the dictionary.
 pub(crate) fn partition_directory_values(
     data_type: &DataType,
     values: &ArrayRef,

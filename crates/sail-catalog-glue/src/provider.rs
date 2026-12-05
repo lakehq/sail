@@ -588,7 +588,7 @@ fn canonical_csv_option_name(key: &str) -> Option<&'static str> {
 fn is_csv_writer_compatible_option(key: &str) -> bool {
     matches!(
         canonical_csv_option_name(key),
-        Some("delimiter" | "quote" | "escape" | "header" | "nullValue" | "compression")
+        Some("delimiter" | "quote" | "escape" | "header" | "nullValue" | "lineSep" | "compression")
     )
 }
 
@@ -602,6 +602,14 @@ fn parse_bool_option(value: &str) -> Option<bool> {
 
 fn normalize_quote_option(value: &str) -> &str {
     if value.is_empty() { "\"" } else { value }
+}
+
+fn normalize_csv_line_sep_option(value: &str) -> &str {
+    if value.is_empty() || value == "\n" {
+        "\n"
+    } else {
+        value
+    }
 }
 
 fn normalize_compression_option(value: &str) -> String {
@@ -659,6 +667,10 @@ fn csv_option_value_matches(key: &str, writer_val: Option<&str>, partition_val: 
     } else if key.eq_ignore_ascii_case("quote") {
         writer_val
             .is_some_and(|v| normalize_quote_option(v) == normalize_quote_option(partition_val))
+    } else if key.eq_ignore_ascii_case("lineSep") {
+        writer_val.is_some_and(|v| {
+            normalize_csv_line_sep_option(v) == normalize_csv_line_sep_option(partition_val)
+        })
     } else if key.eq_ignore_ascii_case("compression") {
         writer_val.is_some_and(|v| {
             normalize_compression_option(v) == normalize_compression_option(partition_val)
@@ -998,16 +1010,24 @@ async fn verify_concurrent_partition(
             if !is_csv_writer_compatible_option(key) {
                 continue;
             }
+            let canonical = canonical_csv_option_name(key);
+            let lookup_key = canonical.unwrap_or(key.as_str());
             let writer_val = expected_options
                 .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .rev()
+                .find(|(k, _)| {
+                    canonical.map_or_else(
+                        || k.eq_ignore_ascii_case(key),
+                        |c| canonical_csv_option_name(k) == Some(c),
+                    )
+                })
                 .map(|(_, v)| v.as_str());
-            if !csv_option_value_matches(key, writer_val, partition_val) {
+            if !csv_option_value_matches(lookup_key, writer_val, partition_val) {
                 return Err(CatalogError::External(format!(
                     "Concurrent Glue partition {:?} was registered with incompatible option '{}' \
                     (partition expects '{}', writer uses '{}')",
                     values,
-                    key,
+                    lookup_key,
                     partition_val,
                     writer_val.unwrap_or("<unset>")
                 )));

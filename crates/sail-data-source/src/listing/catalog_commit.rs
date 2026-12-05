@@ -103,7 +103,12 @@ pub(crate) fn is_staged_object(location: &Path) -> bool {
 }
 
 pub(crate) fn is_commit_state_unknown(error: &DataFusionError) -> bool {
-    matches!(error, DataFusionError::External(e) if e.is::<CommitStateUnknownError>())
+    match error {
+        DataFusionError::External(e) => e.is::<CommitStateUnknownError>(),
+        DataFusionError::Context(_, inner) => is_commit_state_unknown(inner),
+        DataFusionError::Shared(inner) => is_commit_state_unknown(inner),
+        _ => false,
+    }
 }
 
 fn ensure_store(
@@ -292,6 +297,33 @@ pub(crate) async fn prepare_catalog_commit(
     }
 
     if config.partition_columns.is_empty() {
+        if !config.table_options.is_empty() {
+            validate_format_partition_options(
+                &config.write_format,
+                &[],
+                &config.table_options,
+                &config.write_options,
+            )?;
+        }
+        if !rel_files.is_empty()
+            && matches!(overwrite, FileWriteOverwriteMode::None)
+            && !pins_read_compression(&config.write_format, &config.table_options)
+            && let Some(writer_compression) =
+                find_compression_option(&config.write_format, &config.write_options)
+            && let Some(existing_compression) =
+                infer_partition_compression(&table_store, table_path, &config.write_format, &[])
+                    .await?
+        {
+            let expected = canonical_compression_name(existing_compression);
+            let actual = normalize_compression_option(writer_compression);
+            if expected != actual {
+                return exec_err!(
+                    "cannot write {} data into table with incompatible option 'compression' \
+                    (table expects '{expected}', writer uses '{actual}')",
+                    config.write_format
+                );
+            }
+        }
         let mut destinations = Vec::with_capacity(rel_files.len());
         let mut own_paths: HashSet<Path> = HashSet::with_capacity(rel_files.len());
         for rel in rel_files {
@@ -460,14 +492,11 @@ pub(crate) async fn prepare_catalog_commit(
                 // On append, when table/partition metadata does not explicitly pin compression,
                 // validate against the compression of existing files in the partition directory
                 // so mixed compression types are never written into the same partition.
-                if matches!(overwrite, FileWriteOverwriteMode::None)
-                    && !effective_options
-                        .iter()
-                        .any(|(k, _)| k.eq_ignore_ascii_case("compression"))
-                    && let Some((_, writer_compression)) = config
-                        .write_options
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("compression"))
+                if !rel_files.is_empty()
+                    && matches!(overwrite, FileWriteOverwriteMode::None)
+                    && !pins_read_compression(&config.write_format, &effective_options)
+                    && let Some(writer_compression) =
+                        find_compression_option(&config.write_format, &config.write_options)
                     && let Some(existing_compression) = infer_partition_compression(
                         &dest_store,
                         &resolved_dir.1,
@@ -508,6 +537,129 @@ pub(crate) async fn prepare_catalog_commit(
                 to_drop.push(values.clone());
                 to_drop_set.insert(values.clone());
             }
+        }
+    }
+
+    // When table metadata does not pin a compression codec, ensure writing files
+    // with `writer_compression` will not leave untouched partitions in the same
+    // scan group with a different codec, which would fail read-time compression
+    // inference with mixed compression types.
+    //
+    // NOTE (out of scope): Persisting per-partition compression codecs in catalog
+    // descriptors and grouping readers by per-partition codec (or supporting per-file
+    // compression in listing scans) requires substantial reader and catalog changes.
+    // Incompatible codec changes across shared scan groups are rejected here instead.
+    let is_csv = config.write_format.eq_ignore_ascii_case("csv");
+    let table_pins_compression = pins_read_compression(&config.write_format, &config.table_options);
+    if !rel_files.is_empty()
+        && (is_csv || !table_pins_compression)
+        && let Some(writer_compression) =
+            find_compression_option(&config.write_format, &config.write_options)
+    {
+        let actual = normalize_compression_option(writer_compression);
+        let mut has_unpinned_new_partition = false;
+        type WrittenPartitionGroup<'a> = ((String, String), &'a [(String, String)]);
+        let mut unpinned_existing_written: Vec<WrittenPartitionGroup<'_>> = Vec::new();
+        for values in written_partitions.keys() {
+            match existing_by_values.get(values) {
+                None => {
+                    if !table_pins_compression {
+                        has_unpinned_new_partition = true;
+                    }
+                }
+                Some(existing_partition) => {
+                    let effective_pins_compression = if is_csv {
+                        let effective = effective_csv_partition_options(
+                            &config.table_options,
+                            &existing_partition.read_options,
+                        );
+                        pins_read_compression(&config.write_format, &effective)
+                    } else {
+                        table_pins_compression
+                    };
+                    if !effective_pins_compression
+                        && let Some((dest_store_url, _)) = resolved_written_dirs.get(values)
+                    {
+                        unpinned_existing_written.push((
+                            canonical_store_identity(dest_store_url),
+                            existing_partition.read_options.as_slice(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if has_unpinned_new_partition || !unpinned_existing_written.is_empty() {
+            let mut untouched_checks: Vec<(Arc<dyn ObjectStore>, Path, Vec<String>)> = Vec::new();
+            for (values, existing_partition) in &existing_by_values {
+                if written_partitions.contains_key(values) || to_drop_set.contains(values) {
+                    continue;
+                }
+                let existing_format = existing_partition.format.resolve(&config.write_format);
+                if !existing_format.eq_ignore_ascii_case(&config.write_format) {
+                    continue;
+                }
+                let untouched_pins_compression = if is_csv {
+                    let effective = effective_csv_partition_options(
+                        &config.table_options,
+                        &existing_partition.read_options,
+                    );
+                    pins_read_compression(&config.write_format, &effective)
+                } else {
+                    table_pins_compression
+                };
+                if untouched_pins_compression {
+                    continue;
+                }
+                let Some(location) = &existing_partition.location else {
+                    continue;
+                };
+                let (store_url, dir_path) = parse_store_and_path(location)?;
+                let store_id = canonical_store_identity(&store_url);
+                // For newly created CSV partitions, we conservatively match untouched partitions
+                // whose writer-compatible non-compression options match the write, since read-only
+                // options (such as `multiLine` or `comment`) are not carried in `CatalogFileCommit`.
+                let shares_scan_group = if is_csv {
+                    unpinned_existing_written.iter().any(|(ws, w_opts)| {
+                        *ws == store_id && *w_opts == existing_partition.read_options.as_slice()
+                    }) || (has_unpinned_new_partition
+                        && store_id == table_store_id
+                        && csv_options_compatible_ignoring_compression(
+                            &config.table_options,
+                            &existing_partition.read_options,
+                            &config.write_options,
+                        ))
+                } else {
+                    (has_unpinned_new_partition && store_id == table_store_id)
+                        || unpinned_existing_written
+                            .iter()
+                            .any(|(ws, _)| *ws == store_id)
+                };
+                if !shares_scan_group {
+                    continue;
+                }
+                let store = ensure_store(context, &mut stores, &store_url)?;
+                untouched_checks.push((store, dir_path, values.clone()));
+            }
+
+            let format = config.write_format.clone();
+            let checks: Vec<_> = untouched_checks
+                .into_iter()
+                .map(|(store, dir_path, values)| {
+                    let format = format.clone();
+                    let actual = actual.clone();
+                    async move {
+                        validate_untouched_partition_compression(
+                            &store, &dir_path, &format, &values, &actual,
+                        )
+                        .await
+                    }
+                })
+                .collect();
+            stream::iter(checks)
+                .buffer_unordered(16)
+                .try_collect::<Vec<()>>()
+                .await?;
         }
     }
 
@@ -1110,16 +1262,41 @@ fn effective_csv_partition_options(
 ) -> Vec<(String, String)> {
     let mut effective = table_options.to_vec();
     for (key, value) in partition_options {
-        if let Some((_, existing)) = effective
-            .iter_mut()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-        {
+        let canonical = canonical_writer_option_key("csv", key);
+        if let Some((_, existing)) = effective.iter_mut().find(|(k, _)| {
+            canonical.map_or_else(
+                || k.eq_ignore_ascii_case(key),
+                |c| canonical_writer_option_key("csv", k) == Some(c),
+            )
+        }) {
             *existing = value.clone();
         } else {
-            effective.push((key.clone(), value.clone()));
+            effective.push((canonical.unwrap_or(key).to_string(), value.clone()));
         }
     }
     effective
+}
+
+async fn validate_untouched_partition_compression(
+    store: &Arc<dyn ObjectStore>,
+    dir_path: &Path,
+    format: &str,
+    values: &[String],
+    actual: &str,
+) -> Result<()> {
+    if let Some(existing_compression) =
+        infer_partition_compression(store, dir_path, format, values).await?
+    {
+        let expected = canonical_compression_name(existing_compression);
+        if expected != actual {
+            return exec_err!(
+                "cannot write {format} data with incompatible option 'compression' \
+                (untouched partition {:?} uses '{expected}', writer uses '{actual}')",
+                values
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn infer_partition_compression(
@@ -1165,6 +1342,11 @@ async fn infer_partition_compression(
             None => inferred = Some(compression),
             Some(existing) if existing == compression => {}
             Some(_) => {
+                if values.is_empty() {
+                    return exec_err!(
+                        "cannot write {format} data into table because existing files have mixed compression types"
+                    );
+                }
                 return exec_err!(
                     "cannot write {format} data into partition {:?} because existing files have mixed compression types",
                     values
@@ -1175,27 +1357,63 @@ async fn infer_partition_compression(
     Ok(inferred)
 }
 
-fn is_writer_compatible_option(format: &str, key: &str) -> bool {
+fn canonical_writer_option_key(format: &str, key: &str) -> Option<&'static str> {
     if format.eq_ignore_ascii_case("csv") {
-        matches!(
-            key.to_ascii_lowercase().as_str(),
-            "delimiter"
-                | "sep"
-                | "quote"
-                | "escape"
-                | "header"
-                | "nullvalue"
-                | "null_value"
-                | "compression"
-                | "codec"
-        )
+        match key.to_ascii_lowercase().as_str() {
+            "delimiter" | "sep" => Some("delimiter"),
+            "quote" => Some("quote"),
+            "escape" => Some("escape"),
+            "header" => Some("header"),
+            "nullvalue" | "null_value" => Some("nullValue"),
+            "linesep" | "line_sep" | "terminator" => Some("lineSep"),
+            "compression" | "codec" => Some("compression"),
+            _ => None,
+        }
     } else if format.eq_ignore_ascii_case("text") {
-        matches!(
-            key.to_ascii_lowercase().as_str(),
-            "linesep" | "line_sep" | "terminator" | "compression" | "codec"
-        )
+        match key.to_ascii_lowercase().as_str() {
+            "linesep" | "line_sep" | "terminator" => Some("lineSep"),
+            "compression" | "codec" => Some("compression"),
+            _ => None,
+        }
     } else if format.eq_ignore_ascii_case("json") {
-        matches!(key.to_ascii_lowercase().as_str(), "compression" | "codec")
+        match key.to_ascii_lowercase().as_str() {
+            "compression" | "codec" => Some("compression"),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn find_compression_option<'a>(format: &str, options: &'a [(String, String)]) -> Option<&'a str> {
+    options
+        .iter()
+        .rev()
+        .find(|(k, _)| {
+            canonical_writer_option_key(format, k) == Some("compression")
+                || k.eq_ignore_ascii_case("compression")
+        })
+        .map(|(_, v)| v.as_str())
+}
+
+/// Returns whether read-time compression inference is bypassed by an explicit
+/// non-uncompressed codec option. `text` reads always infer compression from file
+/// extensions, and `csv`/`json` reads still infer from extensions when configured
+/// as `UNCOMPRESSED`.
+fn pins_read_compression(format: &str, options: &[(String, String)]) -> bool {
+    if format.eq_ignore_ascii_case("text") {
+        return false;
+    }
+    find_compression_option(format, options)
+        .is_some_and(|v| normalize_compression_option(v) != "UNCOMPRESSED")
+}
+
+fn is_writer_compatible_option(format: &str, key: &str) -> bool {
+    if format.eq_ignore_ascii_case("csv")
+        || format.eq_ignore_ascii_case("text")
+        || format.eq_ignore_ascii_case("json")
+    {
+        canonical_writer_option_key(format, key).is_some()
     } else {
         true
     }
@@ -1213,6 +1431,67 @@ fn normalize_quote_option(value: &str) -> &str {
     if value.is_empty() { "\"" } else { value }
 }
 
+fn normalize_csv_line_sep_option(value: &str) -> &str {
+    if value.is_empty() || value == "\n" {
+        "\n"
+    } else {
+        value
+    }
+}
+
+fn option_value_matches(
+    format: &str,
+    canonical_key: &str,
+    expected: &str,
+    actual: Option<&str>,
+) -> bool {
+    if canonical_key.eq_ignore_ascii_case("header") {
+        actual.is_some_and(
+            |v| match (parse_bool_option(v), parse_bool_option(expected)) {
+                (Some(a), Some(b)) => a == b,
+                _ => v.trim().eq_ignore_ascii_case(expected.trim()),
+            },
+        )
+    } else if canonical_key.eq_ignore_ascii_case("quote") {
+        actual.is_some_and(|v| normalize_quote_option(v) == normalize_quote_option(expected))
+    } else if format.eq_ignore_ascii_case("csv") && canonical_key.eq_ignore_ascii_case("lineSep") {
+        actual.is_some_and(|v| {
+            normalize_csv_line_sep_option(v) == normalize_csv_line_sep_option(expected)
+        })
+    } else if canonical_key.eq_ignore_ascii_case("compression") {
+        actual.is_some_and(|v| {
+            normalize_compression_option(v) == normalize_compression_option(expected)
+        })
+    } else {
+        actual == Some(expected)
+    }
+}
+
+fn csv_options_compatible_ignoring_compression(
+    table_options: &[(String, String)],
+    partition_options: &[(String, String)],
+    write_options: &[(String, String)],
+) -> bool {
+    let effective = effective_csv_partition_options(table_options, partition_options);
+    for (key, expected) in &effective {
+        let Some(canonical_key) = canonical_writer_option_key("csv", key) else {
+            continue;
+        };
+        if canonical_key == "compression" {
+            continue;
+        }
+        let actual = write_options
+            .iter()
+            .rev()
+            .find(|(k, _)| canonical_writer_option_key("csv", k) == Some(canonical_key))
+            .map(|(_, v)| v.as_str());
+        if !option_value_matches("csv", canonical_key, expected, actual) {
+            return false;
+        }
+    }
+    true
+}
+
 fn validate_format_partition_options(
     format: &str,
     values: &[String],
@@ -1226,33 +1505,31 @@ fn validate_format_partition_options(
         if !is_writer_compatible_option(format, key) {
             continue;
         }
+        let canonical = canonical_writer_option_key(format, key);
+        let lookup_key = canonical.unwrap_or(key.as_str());
         let actual = write_options
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, v)| v.as_str());
-        let matches = if key.eq_ignore_ascii_case("header") {
-            actual.is_some_and(
-                |v| match (parse_bool_option(v), parse_bool_option(expected)) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => v.trim().eq_ignore_ascii_case(expected.trim()),
-                },
-            )
-        } else if key.eq_ignore_ascii_case("quote") {
-            actual.is_some_and(|v| normalize_quote_option(v) == normalize_quote_option(expected))
-        } else if key.eq_ignore_ascii_case("compression") {
-            actual.is_some_and(|v| {
-                normalize_compression_option(v) == normalize_compression_option(expected)
+            .rev()
+            .find(|(k, _)| {
+                canonical.map_or_else(
+                    || k.eq_ignore_ascii_case(key),
+                    |c| canonical_writer_option_key(format, k) == Some(c),
+                )
             })
-        } else {
-            actual == Some(expected.as_str())
-        };
+            .map(|(_, v)| v.as_str());
+        let matches = option_value_matches(format, lookup_key, expected, actual);
         if !matches {
+            if values.is_empty() {
+                return exec_err!(
+                    "cannot write {format} data into table with incompatible option '{lookup_key}' \
+                    (table expects '{expected}', writer uses '{}')",
+                    actual.unwrap_or("<unset>")
+                );
+            }
             return exec_err!(
-                "cannot write {format} data into partition {:?} with incompatible option '{}' \
-                (partition expects '{}', writer uses '{}')",
+                "cannot write {format} data into partition {:?} with incompatible option '{lookup_key}' \
+                (partition expects '{expected}', writer uses '{}')",
                 values,
-                key,
-                expected,
                 actual.unwrap_or("<unset>")
             );
         }

@@ -1287,3 +1287,323 @@ def test_full_overwrite_stages_aside_blocking_regular_file(spark, tmp_path):
         assert spark.table(table).collect() == [(1, 1)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_csv_table_and_partition_line_sep_incompatibility_rejected(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    table_name = "csv_linesep_table"
+    table = f"test_db.{table_name}"
+    table_dir = tmp_path / table_name
+    part_dir = table_dir / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.csv").write_text("1,alpha;2,beta;", encoding="utf-8")
+
+    try:
+        glue.create_table(
+            DatabaseName="test_db",
+            TableInput={
+                "Name": table_name,
+                "TableType": "EXTERNAL_TABLE",
+                "Parameters": {"classification": "csv"},
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "id", "Type": "int"},
+                        {"Name": "label", "Type": "string"},
+                    ],
+                    "Location": f"file://{table_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ",", "lineSep": ";"},
+                    },
+                },
+                "PartitionKeys": [{"Name": "p", "Type": "int"}],
+            },
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=table_name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "id", "Type": "int"},
+                        {"Name": "label", "Type": "string"},
+                    ],
+                    "Location": f"file://{part_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ",", "lineSep": ";"},
+                    },
+                },
+            },
+        )
+        assert sorted(spark.table(table).collect()) == [(1, "alpha", 1), (2, "beta", 1)]
+        with pytest.raises(Exception, match="incompatible option 'lineSep'"):
+            spark.sql(f"INSERT INTO {table} VALUES (3, 'gamma', 2)")
+        assert not (table_dir / "p=2").exists()
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, table_name)} == {("1",)}
+        assert sorted(spark.table(table).collect()) == [(1, "alpha", 1), (2, "beta", 1)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+    # Partition-level SerDe lineSep override must also be rejected when table uses default lineSep.
+    part_table_name = "csv_linesep_partition"
+    part_table = f"test_db.{part_table_name}"
+    part_table_dir = tmp_path / part_table_name
+    p1_dir = part_table_dir / "p=1"
+    p1_dir.mkdir(parents=True)
+    (p1_dir / "data.csv").write_text("1,alpha;2,beta;", encoding="utf-8")
+
+    try:
+        spark.sql(
+            f"CREATE TABLE {part_table} (id INT, label STRING, p INT) USING csv "
+            f"PARTITIONED BY (p) LOCATION '{part_table_dir.as_uri()}'"
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=part_table_name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "id", "Type": "int"},
+                        {"Name": "label", "Type": "string"},
+                    ],
+                    "Location": f"file://{p1_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ",", "lineSep": ";"},
+                    },
+                },
+            },
+        )
+        with pytest.raises(Exception, match="incompatible option 'lineSep'"):
+            spark.sql(f"INSERT INTO {part_table} VALUES (3, 'gamma', 1)")
+        assert sorted(p.name for p in p1_dir.iterdir()) == ["data.csv"]
+        assert sorted(spark.table(part_table).collect()) == [(1, "alpha", 1), (2, "beta", 1)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {part_table}")
+
+    # Unpartitioned CSV tables with a custom lineSep must also reject writes before publication.
+    unpart_name = "csv_linesep_unpartitioned"
+    unpart_table = f"test_db.{unpart_name}"
+    unpart_dir = tmp_path / unpart_name
+    unpart_dir.mkdir(parents=True)
+    (unpart_dir / "data.csv").write_text("1,alpha;2,beta;", encoding="utf-8")
+
+    try:
+        glue.create_table(
+            DatabaseName="test_db",
+            TableInput={
+                "Name": unpart_name,
+                "TableType": "EXTERNAL_TABLE",
+                "Parameters": {"classification": "csv"},
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "id", "Type": "int"},
+                        {"Name": "label", "Type": "string"},
+                    ],
+                    "Location": f"file://{unpart_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ",", "lineSep": ";"},
+                    },
+                },
+            },
+        )
+        assert sorted(spark.table(unpart_table).collect()) == [(1, "alpha"), (2, "beta")]
+        before_entries = sorted(p.name for p in unpart_dir.iterdir())
+        with pytest.raises(Exception, match="incompatible option 'lineSep'"):
+            spark.sql(f"INSERT INTO {unpart_table} VALUES (3, 'gamma')")
+        assert sorted(p.name for p in unpart_dir.iterdir()) == before_entries
+        assert sorted(spark.table(unpart_table).collect()) == [(1, "alpha"), (2, "beta")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {unpart_table}")
+
+
+def _data_files(directory):
+    return [p for p in directory.iterdir() if p.is_file() and not p.name.startswith((".", "_"))]
+
+
+@pytest.mark.parametrize("file_format", ["csv", "json", "text"])
+def test_reject_mixed_compression_across_untouched_partitions(spark, moto_endpoint, tmp_path, file_format):
+    glue = _glue_client(moto_endpoint)
+    name = f"mixed_compression_dynamic_{file_format}"
+    table = f"test_db.{name}"
+    location = tmp_path / name
+    conf_key = "spark.sql.sources.partitionOverwriteMode"
+    previous = spark.conf.get(conf_key)
+
+    if file_format == "text":
+        ddl = "(label STRING, p STRING)"
+        schema = "label STRING, p STRING"
+        init_sql = f"INSERT INTO {table} VALUES ('one', 'a'), ('two', 'b')"
+        row_a, row_b, row_c = [("ten", "a")], [("twenty", "b")], [("thirty", "c")]
+        expected_init = [("one", "a"), ("two", "b")]
+        expected_all = [("ten", "a"), ("twenty", "b")]
+        static_insert_a = f"INSERT OVERWRITE {table} PARTITION (p = 'a') VALUES ('plain')"
+    else:
+        ddl = "(id INT, label STRING, p STRING)"
+        schema = "id INT, label STRING, p STRING"
+        init_sql = f"INSERT INTO {table} VALUES (1, 'one', 'a'), (2, 'two', 'b')"
+        row_a, row_b, row_c = [(10, "ten", "a")], [(20, "twenty", "b")], [(30, "thirty", "c")]
+        expected_init = [(1, "one", "a"), (2, "two", "b")]
+        expected_all = [(10, "ten", "a"), (20, "twenty", "b")]
+        static_insert_a = f"INSERT OVERWRITE {table} PARTITION (p = 'a') VALUES (11, 'plain')"
+
+    try:
+        spark.sql(f"CREATE TABLE {table} {ddl} USING {file_format} PARTITIONED BY (p) LOCATION '{location.as_uri()}'")
+        spark.sql(init_sql)
+        df_a = spark.createDataFrame(row_a, schema)
+        df_c = spark.createDataFrame(row_c, schema)
+
+        # Dynamic overwrite changing only partition `p=a` to gzip leaves `p=b` uncompressed.
+        spark.conf.set(conf_key, "dynamic")
+        with pytest.raises(Exception, match="incompatible option 'compression'"):
+            df_a.write.format(file_format).option("compression", "gzip").mode("overwrite").insertInto(table)
+        assert sorted(spark.table(table).collect()) == expected_init
+
+        # Appending a new gzip partition `p=c` while `p=a` and `p=b` are uncompressed is also rejected.
+        with pytest.raises(Exception, match="incompatible option 'compression'"):
+            df_c.write.format(file_format).option("compression", "gzip").mode("append").insertInto(table)
+        assert not (location / "p=c").exists()
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("a",), ("b",)}
+        assert sorted(spark.table(table).collect()) == expected_init
+
+        # Dynamic overwrite covering every existing partition switches the whole scan group to gzip.
+        df_all = spark.createDataFrame(row_a + row_b, schema)
+        df_all.write.format(file_format).option("compression", "gzip").mode("overwrite").insertInto(table)
+        assert sorted(spark.table(table).collect()) == expected_all
+        for part in ("p=a", "p=b"):
+            files = _data_files(location / part)
+            assert files
+            assert all(f.name.endswith(".gz") for f in files)
+
+        # Partial dynamic overwrite with uncompressed data is now rejected while `p=b` remains gzip.
+        with pytest.raises(Exception, match="incompatible option 'compression'"):
+            df_a.write.format(file_format).mode("overwrite").insertInto(table)
+        assert sorted(spark.table(table).collect()) == expected_all
+
+        # Partial static overwrite of only `p=a` with uncompressed data is rejected while `p=b` remains gzip.
+        spark.conf.set(conf_key, "static")
+        with pytest.raises(Exception, match="incompatible option 'compression'"):
+            spark.sql(static_insert_a)
+        assert sorted(spark.table(table).collect()) == expected_all
+
+        # Full static overwrite replaces the whole table (`p=b` is dropped), so switching codecs succeeds.
+        df_a.write.format(file_format).mode("overwrite").insertInto(table)
+        assert sorted(spark.table(table).collect()) == row_a
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("a",)}
+        files_a = _data_files(location / "p=a")
+        assert files_a
+        assert all(not f.name.endswith(".gz") for f in files_a)
+    finally:
+        spark.conf.set(conf_key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("file_format", ["csv", "json", "text"])
+def test_reject_mixed_compression_unpartitioned_table(spark, tmp_path, file_format):
+    name = f"mixed_compression_unpart_{file_format}"
+    table = f"test_db.{name}"
+    location = tmp_path / name
+
+    if file_format == "text":
+        ddl = "(label STRING)"
+        schema = "label STRING"
+        init_sql = f"INSERT INTO {table} VALUES ('one')"
+        row_more = [("two",)]
+        expected_init = [("one",)]
+    else:
+        ddl = "(id INT, label STRING)"
+        schema = "id INT, label STRING"
+        init_sql = f"INSERT INTO {table} VALUES (1, 'one')"
+        row_more = [(2, "two")]
+        expected_init = [(1, "one")]
+
+    try:
+        spark.sql(f"CREATE TABLE {table} {ddl} USING {file_format} LOCATION '{location.as_uri()}'")
+        spark.sql(init_sql)
+        df_more = spark.createDataFrame(row_more, schema)
+
+        with pytest.raises(Exception, match="incompatible option 'compression'"):
+            df_more.write.format(file_format).option("compression", "gzip").mode("append").insertInto(table)
+        assert sorted(spark.table(table).collect()) == expected_init
+
+        # Full overwrite switches the unpartitioned table to gzip.
+        df_more.write.format(file_format).option("compression", "gzip").mode("overwrite").insertInto(table)
+        assert sorted(spark.table(table).collect()) == row_more
+        files = _data_files(location)
+        assert files
+        assert all(f.name.endswith(".gz") for f in files)
+
+        # Subsequent uncompressed append into the gzip table is rejected.
+        with pytest.raises(Exception, match="incompatible option 'compression'"):
+            df_more.write.format(file_format).mode("append").insertInto(table)
+        assert sorted(spark.table(table).collect()) == row_more
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_unicode_case_insensitive_partition_by_column_resolution(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "unicode_partition_col"
+    table = f"test_db.{name}"
+    location = tmp_path / name
+    conf_key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(conf_key)
+
+    try:
+        spark.conf.set(conf_key, "false")
+        df = spark.createDataFrame([(1, "x"), (2, "y")], ["id", "\u00c9"])
+        (
+            df.write.format("parquet")
+            .partitionBy("\u00e9")
+            .option("path", location.as_uri())
+            .mode("overwrite")
+            .saveAsTable(table)
+        )
+        glue_table = glue.get_table(DatabaseName="test_db", Name=name)["Table"]
+        assert [c["Name"] for c in glue_table["PartitionKeys"]] == ["\u00c9"]
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("x",), ("y",)}
+        rows = sorted((r.id, r["\u00c9"]) for r in spark.table(table).collect())
+        assert rows == [(1, "x"), (2, "y")]
+
+        # Appending with the same Unicode case-insensitive partitionBy name must also resolve cleanly.
+        df_more = spark.createDataFrame([(3, "z")], ["id", "\u00c9"])
+        df_more.write.format("parquet").partitionBy("\u00e9").mode("append").saveAsTable(table)
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("x",), ("y",), ("z",)}
+        rows = sorted((r.id, r["\u00c9"]) for r in spark.table(table).collect())
+        assert rows == [(1, "x"), (2, "y"), (3, "z")]
+
+        # Duplicate Unicode partition columns under caseSensitive=false are rejected.
+        with pytest.raises(Exception, match="duplicate partition column"):
+            df.write.format("parquet").partitionBy("\u00c9", "\u00e9").mode("overwrite").save(str(tmp_path / "dup"))
+
+        # Ambiguous Unicode schema columns under caseSensitive=false are rejected.
+        spark.conf.set(conf_key, "true")
+        ambiguous_df = spark.createDataFrame([(1, "x", "y")], ["id", "\u00c9", "\u00e9"])
+        spark.conf.set(conf_key, "false")
+        with pytest.raises(Exception, match="ambiguous partition column"):
+            ambiguous_df.write.format("parquet").partitionBy("\u00e9").mode("overwrite").save(str(tmp_path / "ambig"))
+
+        # Under caseSensitive=true, mismatched Unicode case is rejected for both save and append.
+        spark.conf.set(conf_key, "true")
+        with pytest.raises(Exception, match=r"partition column .* does not exist"):
+            df.write.format("parquet").partitionBy("\u00e9").mode("overwrite").save(str(tmp_path / "cs"))
+        with pytest.raises(Exception, match="different partitioning"):
+            df_more.write.format("parquet").partitionBy("\u00e9").mode("append").saveAsTable(table)
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, name)} == {("x",), ("y",), ("z",)}
+        rows = sorted((r.id, r["\u00c9"]) for r in spark.table(table).collect())
+        assert rows == [(1, "x"), (2, "y"), (3, "z")]
+    finally:
+        spark.conf.set(conf_key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

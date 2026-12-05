@@ -52,6 +52,14 @@ pub trait FormatFactory: Debug + Send + Sync + 'static {
 
     /// Creates the write format.
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write>;
+
+    /// Resolves table-level options used for catalog write compatibility validation.
+    fn catalog_table_options(
+        ctx: &dyn Session,
+        options: Vec<OptionLayer>,
+    ) -> Result<Vec<(String, String)>> {
+        Ok(Self::write(ctx, options)?.catalog_write_options())
+    }
 }
 
 /// A trait for format-specific logic for reading listing files.
@@ -571,8 +579,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                             || k.eq_ignore_ascii_case("option.codec")
                     }))
                 });
-                let table_format = T::write(ctx, table_only_options)?;
-                let mut table_options = table_format.catalog_write_options();
+                let mut table_options = T::catalog_table_options(ctx, table_only_options)?;
                 if !has_explicit_compression {
                     table_options.retain(|(k, _)| !k.eq_ignore_ascii_case("compression"));
                 }

@@ -20,6 +20,7 @@ use sail_catalog::provider::{
     PartitionTransform,
 };
 use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableSort, LakehouseExecutionContext, LakehouseOperation,
     TableColumnStatus, TableKind,
@@ -508,7 +509,12 @@ impl PlanResolver<'_> {
                             "cannot specify table properties when writing to an existing table",
                         ));
                     }
-                    info.validate_write_info(&write_format, &sink_info, &registry)?;
+                    info.validate_write_info(
+                        &write_format,
+                        &sink_info,
+                        &registry,
+                        self.config.case_sensitive,
+                    )?;
                     let lake_source_merge_schema = (info.format.eq_ignore_ascii_case("delta")
                         || info.format.eq_ignore_ascii_case("iceberg"))
                         && Self::has_truthy_option(
@@ -916,7 +922,9 @@ impl PlanResolver<'_> {
         sink_info.snapshot_pins = state.existing_lake_snapshot_pins();
         if let Some(catalog_table) = target_catalog_table
             && data_source.supports_registered_partitions()
-            && (!sink_info.partition_by.is_empty() || deferred_replace_table_json.is_some())
+            && (!sink_info.partition_by.is_empty()
+                || deferred_replace_table_json.is_some()
+                || is_existing_catalog_table)
             && self
                 .ctx
                 .extension::<CatalogManager>()?
@@ -2233,8 +2241,16 @@ impl PlanResolver<'_> {
         schema: &Schema,
         case_sensitive: bool,
     ) -> PlanResult<Vec<CatalogPartitionField>> {
+        let names_match = |left: &str, right: &str| {
+            if case_sensitive {
+                left == right
+            } else {
+                spark_case_insensitive_name_eq(left, right)
+            }
+        };
         let mut resolved_fields = Vec::with_capacity(partition_by.len());
-        let mut seen = Vec::with_capacity(partition_by.len());
+        let mut seen: Vec<(String, Option<PartitionTransform>)> =
+            Vec::with_capacity(partition_by.len());
         for mut field in partition_by {
             if case_sensitive {
                 if let Some(col) = schema.fields().iter().find(|f| f.name() == &field.column) {
@@ -2244,7 +2260,7 @@ impl PlanResolver<'_> {
                 let mut matches = schema
                     .fields()
                     .iter()
-                    .filter(|f| f.name().eq_ignore_ascii_case(&field.column));
+                    .filter(|f| spark_case_insensitive_name_eq(f.name(), &field.column));
                 if let Some(first) = matches.next() {
                     if matches.next().is_some() {
                         return Err(PlanError::analysis(format!(
@@ -2255,21 +2271,15 @@ impl PlanResolver<'_> {
                     field.column = first.name().clone();
                 }
             }
-            let key = if case_sensitive {
-                field.column.clone()
-            } else {
-                field.column.to_ascii_lowercase()
-            };
-            if seen
-                .iter()
-                .any(|(existing, transform)| existing == &key && transform == &field.transform)
-            {
+            if seen.iter().any(|(existing, transform)| {
+                names_match(existing, &field.column) && transform == &field.transform
+            }) {
                 return Err(PlanError::analysis(format!(
                     "duplicate partition column '{}'",
                     field.column
                 )));
             }
-            seen.push((key, field.transform));
+            seen.push((field.column.clone(), field.transform));
             resolved_fields.push(field);
         }
         Ok(resolved_fields)
@@ -2477,9 +2487,10 @@ impl TableInfo {
         format: &str,
         info: &SinkInfo,
         registry: &DataSourceRegistry,
+        case_sensitive: bool,
     ) -> PlanResult<()> {
         if !self.format.eq_ignore_ascii_case("iceberg")
-            && !self.is_empty_or_equivalent_partitioning(&info.partition_by)
+            && !self.is_empty_or_equivalent_partitioning(&info.partition_by, case_sensitive)
         {
             return Err(PlanError::invalid(
                 "cannot specify a different partitioning when writing to an existing table",
@@ -2507,16 +2518,24 @@ impl TableInfo {
         Ok(())
     }
 
-    fn is_empty_or_equivalent_partitioning(&self, partition_by: &[CatalogPartitionField]) -> bool {
+    fn is_empty_or_equivalent_partitioning(
+        &self,
+        partition_by: &[CatalogPartitionField],
+        case_sensitive: bool,
+    ) -> bool {
         partition_by.is_empty()
             || (partition_by.len() == self.partition_by.len()
                 && partition_by
                     .iter()
                     .zip(self.partition_by.iter())
-                    .all(|(a, b)| Self::partition_fields_match(a, b)))
+                    .all(|(a, b)| Self::partition_fields_match(a, b, case_sensitive)))
     }
 
-    fn partition_fields_match(a: &CatalogPartitionField, b: &CatalogPartitionField) -> bool {
+    fn partition_fields_match(
+        a: &CatalogPartitionField,
+        b: &CatalogPartitionField,
+        case_sensitive: bool,
+    ) -> bool {
         fn normalize_transform(
             transform: Option<PartitionTransform>,
         ) -> Option<PartitionTransform> {
@@ -2526,8 +2545,12 @@ impl TableInfo {
             }
         }
 
-        a.column.eq_ignore_ascii_case(&b.column)
-            && normalize_transform(a.transform) == normalize_transform(b.transform)
+        let name_matches = if case_sensitive {
+            a.column == b.column
+        } else {
+            spark_case_insensitive_name_eq(&a.column, &b.column)
+        };
+        name_matches && normalize_transform(a.transform) == normalize_transform(b.transform)
     }
 
     fn is_empty_or_equivalent_bucketing(
