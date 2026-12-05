@@ -7,37 +7,58 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 use super::conflict_checker::WinningCommitSummary;
-use super::{
-    effective_protocol_and_metadata_for_commit, protocol_has_writer_feature, table_property_enabled,
-};
+use super::{effective_protocol_and_metadata_for_commit, table_property_enabled};
 use crate::spec::{
     Add, ColumnMappingMode, CommitAction, CommitConflictError, DeltaError, DeltaOperation,
-    DeltaResult, DomainMetadata, Metadata, Protocol, SaveMode, StructType, TableFeature,
-    TransactionError,
+    DeltaResult, DomainMetadata, Metadata, Protocol, StructType, TableFeature, TransactionError,
 };
 use crate::table::DeltaSnapshot;
 
-const ROW_TRACKING_DOMAIN: &str = "delta.rowTracking";
-const ENABLE_ROW_TRACKING: &str = "delta.enableRowTracking";
-const ROW_TRACKING_SUSPENDED: &str = "delta.rowTrackingSuspended";
-const MATERIALIZED_ROW_ID_COLUMN_NAME: &str = "delta.rowTracking.materializedRowIdColumnName";
-const MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME: &str =
+pub(crate) const ROW_TRACKING_DOMAIN: &str = "delta.rowTracking";
+pub(crate) const ENABLE_ROW_TRACKING: &str = "delta.enableRowTracking";
+pub(crate) const ROW_TRACKING_SUSPENDED: &str = "delta.rowTrackingSuspended";
+pub(crate) const MATERIALIZED_ROW_ID_COLUMN_NAME: &str =
+    "delta.rowTracking.materializedRowIdColumnName";
+pub(crate) const MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME: &str =
     "delta.rowTracking.materializedRowCommitVersionColumnName";
 const PRESERVED_TAG: &str = "delta.rowTracking.preserved";
 
 /// The configuration of the `delta.rowTracking` metadata domain.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RowTrackingDomain {
     row_id_high_water_mark: i64,
 }
 
+/// Parses `rowIdHighWaterMark` from the configuration JSON of the `delta.rowTracking` metadata
+/// domain, accepting both JSON numbers and integer strings.
+pub(crate) fn parse_row_id_high_water_mark(configuration: &str) -> DeltaResult<i64> {
+    let configuration: Value = serde_json::from_str(configuration)?;
+    let value = configuration
+        .as_object()
+        .and_then(|object| object.get("rowIdHighWaterMark"))
+        .ok_or_else(|| {
+            DeltaError::generic("delta.rowTracking domain metadata is missing rowIdHighWaterMark")
+        })?;
+    match value {
+        Value::Number(number) => number.as_i64().ok_or_else(|| {
+            DeltaError::generic("delta.rowTracking rowIdHighWaterMark must be representable as i64")
+        }),
+        Value::String(string) => string.parse::<i64>().map_err(|_| {
+            DeltaError::generic("delta.rowTracking rowIdHighWaterMark must be an integer string")
+        }),
+        _ => Err(DeltaError::generic(
+            "delta.rowTracking rowIdHighWaterMark must be a JSON number or string",
+        )),
+    }
+}
+
 fn supports_row_tracking(protocol: &Protocol) -> bool {
-    protocol_has_writer_feature(protocol, &TableFeature::RowTracking)
+    protocol.supports_writer_feature(&TableFeature::RowTracking)
 }
 
 /// Whether the table configuration enables row tracking.
@@ -129,16 +150,9 @@ pub(crate) fn same_configuration_for_create(
 }
 
 fn num_records(add: &Add) -> DeltaResult<i64> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct NumRecords {
-        num_records: Option<i64>,
-    }
-
-    add.stats
-        .as_deref()
-        .and_then(|stats| serde_json::from_str::<NumRecords>(stats).ok())
-        .and_then(|stats| stats.num_records)
+    add.num_records()
+        .ok()
+        .flatten()
         .filter(|count| *count >= 0)
         .ok_or_else(|| {
             DeltaError::generic(format!(
@@ -238,16 +252,9 @@ pub(super) fn assign_row_tracking(
             && actions
                 .iter()
                 .any(|action| matches!(action, CommitAction::Remove(_)))
-            && !matches!(
-                operation,
-                DeltaOperation::Create {
-                    mode: SaveMode::Overwrite,
-                    ..
-                } | DeltaOperation::Write {
-                    predicate: None,
-                    ..
-                } | DeltaOperation::DynamicPartitionOverwrite { .. }
-            );
+            && !(operation.is_table_replace()
+                || operation.is_unconditional_overwrite()
+                || matches!(operation, DeltaOperation::DynamicPartitionOverwrite { .. }));
         if let Some(info) = actions.iter_mut().find_map(|action| match action {
             CommitAction::CommitInfo(info) => Some(info),
             _ => None,
@@ -340,27 +347,34 @@ pub(super) fn validate_row_tracking(
             )));
         }
     }
+    if let Some(snapshot) = read_snapshot
+        && supports_row_tracking(snapshot.protocol())
+    {
+        for key in [
+            MATERIALIZED_ROW_ID_COLUMN_NAME,
+            MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+        ] {
+            if let Some(existing_name) = snapshot.metadata().configuration().get(key)
+                && configuration.get(key) != Some(existing_name)
+            {
+                return Err(DeltaError::generic(format!(
+                    "Cannot modify table property '{key}'"
+                )));
+            }
+        }
+    }
     if enabled && !supported {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::RowTracking).into());
     }
-    if supported && !protocol.has_writer_feature(&TableFeature::DomainMetadata) {
+    if supported && !protocol.supports_writer_feature(&TableFeature::DomainMetadata) {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into());
     }
     // The files of an existing table need row IDs before the table can track rows. A table
     // that is replaced, or overwritten as a whole, removes all of its files.
-    let replaces_table = matches!(
-        operation,
-        DeltaOperation::Create {
-            mode: SaveMode::Overwrite,
-            ..
-        } | DeltaOperation::Write {
-            mode: SaveMode::Overwrite,
-            predicate: None,
-            ..
-        }
-    );
+    let replaces_or_overwrites_table =
+        operation.is_table_replace() || operation.is_unconditional_overwrite();
     if let Some(snapshot) = read_snapshot
-        && !replaces_table
+        && !replaces_or_overwrites_table
         && supported
         && (!supports_row_tracking(snapshot.protocol())
             || (enabled && !row_tracking_enabled(snapshot.metadata().configuration())))
@@ -389,7 +403,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::spec::{CommitInfo, DataType, StructField};
+    use crate::spec::{CommitInfo, DataType, SaveMode, StructField};
 
     fn row_tracking_protocol() -> Protocol {
         Protocol::new(
@@ -837,5 +851,130 @@ mod tests {
         assert!(!same_configuration_for_create(&left, &right_extra));
         assert!(!same_configuration_for_create(&right_extra, &left));
         assert!(!same_configuration_for_create(&left, &right_different));
+    }
+
+    #[test]
+    fn parse_row_id_high_water_mark_accepts_numbers_and_integer_strings() -> DeltaResult<()> {
+        assert_eq!(
+            parse_row_id_high_water_mark(r#"{"rowIdHighWaterMark":42}"#)?,
+            42
+        );
+        assert_eq!(
+            parse_row_id_high_water_mark(r#"{"rowIdHighWaterMark":"42"}"#)?,
+            42
+        );
+        assert_eq!(
+            parse_row_id_high_water_mark(r#"{"rowIdHighWaterMark":-1}"#)?,
+            -1
+        );
+        for invalid in [
+            r#"{}"#,
+            r#"{"rowIdHighWaterMark":"not-an-int"}"#,
+            r#"{"rowIdHighWaterMark":1.5}"#,
+            r#"{"rowIdHighWaterMark":true}"#,
+            r#"{"rowIdHighWaterMark":999999999999999999999999}"#,
+            "{",
+        ] {
+            assert!(
+                parse_row_id_high_water_mark(invalid).is_err(),
+                "expected invalid HWM error for {invalid}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn validate_row_tracking_forbids_modifying_existing_materialized_columns()
+    -> DeltaResult<()> {
+        use bytes::Bytes;
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use url::Url;
+        use uuid::Uuid;
+
+        use crate::delta_log::{CommitOrBytes, StorageConfig, default_logstore};
+        use crate::spec::Action;
+
+        let protocol = row_tracking_protocol();
+        let initial_metadata = test_metadata(&[
+            (ENABLE_ROW_TRACKING, "true"),
+            (MATERIALIZED_ROW_ID_COLUMN_NAME, "_row-id-col-1"),
+            (
+                MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+                "_row-commit-version-col-1",
+            ),
+        ])?;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let url = Url::parse("memory:///").map_err(DeltaError::generic_err)?;
+        let log_store = default_logstore(store.clone(), store, &url, &StorageConfig);
+        let commit_bytes = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&Action::Protocol(protocol.clone()))?,
+            serde_json::to_string(&Action::Metadata(initial_metadata))?
+        );
+        log_store
+            .write_commit_entry(
+                0,
+                CommitOrBytes::LogBytes(Bytes::from(commit_bytes)),
+                Uuid::new_v4(),
+            )
+            .await?;
+        let snapshot = Arc::new(
+            DeltaSnapshot::try_new(log_store.as_ref(), Default::default(), None, None).await?,
+        );
+        let schema = test_schema()?;
+        let op = DeltaOperation::SetTableProperties {
+            properties: HashMap::new(),
+        };
+
+        // Keeping both materialized names intact succeeds.
+        let unchanged = test_metadata(&[
+            (ENABLE_ROW_TRACKING, "false"),
+            (MATERIALIZED_ROW_ID_COLUMN_NAME, "_row-id-col-1"),
+            (
+                MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+                "_row-commit-version-col-1",
+            ),
+        ])?;
+        validate_row_tracking(Some(&snapshot), &protocol, &unchanged, &schema, &op)?;
+
+        // Changing or removing either materialized column name is rejected at commit time.
+        for bad_config in [
+            vec![
+                (ENABLE_ROW_TRACKING, "true"),
+                (MATERIALIZED_ROW_ID_COLUMN_NAME, "_hijacked"),
+                (
+                    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+                    "_row-commit-version-col-1",
+                ),
+            ],
+            vec![
+                (ENABLE_ROW_TRACKING, "true"),
+                (MATERIALIZED_ROW_ID_COLUMN_NAME, "_row-id-col-1"),
+                (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_hijacked"),
+            ],
+            vec![
+                (ENABLE_ROW_TRACKING, "false"),
+                (
+                    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+                    "_row-commit-version-col-1",
+                ),
+            ],
+            vec![
+                (ENABLE_ROW_TRACKING, "false"),
+                (MATERIALIZED_ROW_ID_COLUMN_NAME, "_row-id-col-1"),
+            ],
+        ] {
+            let bad_metadata = test_metadata(&bad_config)?;
+            let err =
+                validate_row_tracking(Some(&snapshot), &protocol, &bad_metadata, &schema, &op)
+                    .err()
+                    .ok_or_else(|| DeltaError::generic("expected immutability error"))?;
+            assert!(
+                err.to_string().contains("Cannot modify table property"),
+                "{bad_config:?}: {err}"
+            );
+        }
+        Ok(())
     }
 }

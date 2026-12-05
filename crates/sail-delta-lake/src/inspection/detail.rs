@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use datafusion::arrow::array::RecordBatch;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::{InspectionState, history, timestamp_micros};
 use crate::schema::logical_to_physical_arrow_paths;
@@ -66,38 +66,24 @@ pub(super) async fn batch(state: &InspectionState) -> DeltaResult<RecordBatch> {
 
 fn clustering_columns(state: &InspectionState) -> DeltaResult<Vec<String>> {
     let snapshot = &state.snapshot;
-    if !snapshot
-        .protocol()
-        .has_writer_feature(&TableFeature::Clustering)
-    {
+    let columns = crate::transaction::clustering::clustering_columns(
+        snapshot.protocol(),
+        snapshot.domain_metadata(),
+    )?;
+    if columns.is_empty() {
         return Ok(vec![]);
     }
-    let Some(domain) = snapshot.domain_metadata().get("delta.clustering") else {
-        return Ok(vec![]);
-    };
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Clustering {
-        clustering_columns: Vec<Vec<String>>,
-    }
-    let clustering: Clustering = serde_json::from_str(&domain.configuration)?;
-    let names = logical_to_physical_arrow_paths(
-        snapshot.schema(),
-        snapshot.effective_column_mapping_mode(),
-    );
-    clustering
-        .clustering_columns
+    let mode = snapshot.effective_column_mapping_mode();
+    let names = logical_to_physical_arrow_paths(snapshot.schema(), mode);
+    columns
         .iter()
-        .map(|physical| {
+        .map(|column| {
+            let physical = column.path();
             let logical = names
                 .iter()
                 .find_map(|(logical, candidate)| {
-                    (physical.len() == candidate.len()
-                        && physical
-                            .iter()
-                            .zip(candidate)
-                            .all(|(a, b)| a.eq_ignore_ascii_case(b)))
-                    .then_some(logical)
+                    crate::transaction::clustering::physical_path_eq(physical, candidate, mode)
+                        .then_some(logical)
                 })
                 .ok_or_else(|| {
                     DeltaError::generic(format!(

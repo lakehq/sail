@@ -52,8 +52,8 @@ use crate::physical_plan::{
 };
 use crate::schema::adapt_array_to_physical_field;
 use crate::spec::{
-    Action, ColumnMappingMode, DataSkippingNumIndexedCols, DeltaOperation, Metadata, Protocol,
-    TableFeature, TableProperties, physical_data_skipping_columns,
+    Action, ColumnMappingMode, DataSkippingNumIndexedCols, DeltaOperation, Protocol, TableFeature,
+    TableProperties, physical_data_skipping_columns,
 };
 use crate::transaction::OperationMetrics;
 use crate::writer::variant_shredding::{VariantShreddingConfig, variant_top_level_columns};
@@ -459,46 +459,6 @@ impl DeltaWriterExec {
         self.lakehouse_table.as_ref()
     }
 
-    fn effective_protocol_and_metadata(
-        write_context: &DeltaWriteContext,
-    ) -> (Option<&Protocol>, Option<&Metadata>) {
-        let protocol = write_context
-            .schema_actions
-            .iter()
-            .rev()
-            .chain(write_context.initial_actions.iter().rev())
-            .find_map(|action| match action {
-                Action::Protocol(protocol) => Some(protocol),
-                _ => None,
-            })
-            .or_else(|| {
-                write_context
-                    .commit_context
-                    .base_snapshot
-                    .as_ref()
-                    .map(|snapshot| &snapshot.protocol)
-            });
-
-        let metadata = write_context
-            .schema_actions
-            .iter()
-            .rev()
-            .chain(write_context.initial_actions.iter().rev())
-            .find_map(|action| match action {
-                Action::Metadata(metadata) => Some(metadata),
-                _ => None,
-            })
-            .or_else(|| {
-                write_context
-                    .commit_context
-                    .base_snapshot
-                    .as_ref()
-                    .map(|snapshot| &snapshot.metadata)
-            });
-
-        (protocol, metadata)
-    }
-
     fn protocol_supports_variant_shredding(protocol: &Protocol) -> bool {
         protocol.min_reader_version() >= 3
             && protocol.min_writer_version() >= 7
@@ -522,7 +482,7 @@ impl DeltaWriterExec {
             return Ok(VariantShreddingConfig::default());
         }
 
-        let (protocol, metadata) = Self::effective_protocol_and_metadata(write_context);
+        let (protocol, metadata) = write_context.effective_protocol_and_metadata();
         let Some(metadata) = metadata else {
             return Ok(VariantShreddingConfig::default());
         };
@@ -762,18 +722,14 @@ impl DeltaWriterExec {
             let physical_partition_columns = write_context.physical_partition_columns.clone();
             let logical_kernel_for_mapping = write_context.logical_kernel_for_mapping.clone();
             let (effective_protocol, effective_metadata) =
-                Self::effective_protocol_and_metadata(&write_context);
+                write_context.effective_protocol_and_metadata();
             // The files of a clustered table have statistics for the clustering columns,
             // whatever the columns that the table collects statistics for.
             // `REPLACE TABLE` without `CLUSTER BY` resets clustering columns to empty, so old
             // clustering columns do not carry over to the replacement write.
-            let is_replace_table = matches!(
-                operation.as_ref(),
-                Some(DeltaOperation::Create {
-                    mode: crate::spec::SaveMode::Overwrite,
-                    ..
-                })
-            );
+            let is_replace_table = operation
+                .as_ref()
+                .is_some_and(DeltaOperation::is_table_replace);
             let clustering_columns = match (
                 is_replace_table,
                 effective_protocol,
