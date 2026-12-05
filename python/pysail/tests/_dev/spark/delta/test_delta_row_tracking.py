@@ -570,6 +570,98 @@ def test_row_tracking_enable_on_replace_empty_and_rtas(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
 
 
+def _write_crafted_row_tracking_v0(path: Path, domain_configuration: str) -> None:
+    log_dir = path / "_delta_log"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    protocol = {
+        "protocol": {
+            "minReaderVersion": 1,
+            "minWriterVersion": 7,
+            "writerFeatures": ["appendOnly", "invariants", "rowTracking", "domainMetadata"],
+        }
+    }
+    schema = {
+        "type": "struct",
+        "fields": [{"name": "id", "type": "long", "nullable": True, "metadata": {}}],
+    }
+    metadata = {
+        "metaData": {
+            "id": str(uuid.uuid4()),
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": json.dumps(schema),
+            "partitionColumns": [],
+            "configuration": {
+                "delta.enableRowTracking": "true",
+                _ROW_ID_COLUMN: "_row-id-col-crafted",
+                _ROW_COMMIT_VERSION_COLUMN: "_row-commit-version-col-crafted",
+            },
+            "createdTime": 0,
+        }
+    }
+    domain = {
+        "domainMetadata": {
+            "domain": "delta.rowTracking",
+            "configuration": domain_configuration,
+            "removed": False,
+        }
+    }
+    (log_dir / "00000000000000000000.json").write_text(
+        "\n".join(json.dumps(action) for action in (protocol, metadata, domain)) + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_row_tracking_parses_numeric_and_string_high_water_mark_and_rejects_malformed(spark, tmp_path):
+    # String-encoded `"rowIdHighWaterMark": "42"` in crafted v0 JSON -> SQL INSERT assigns baseRowId == 43.
+    str_path = tmp_path / "hwm_string_42"
+    str_name = _table_name("rt_hwm_string")
+    _write_crafted_row_tracking_v0(str_path, '{"rowIdHighWaterMark":"42"}')
+    spark.sql(f"CREATE TABLE {str_name} USING delta LOCATION '{escape_sql_string_literal(str(str_path))}'").collect()
+    try:
+        spark.sql(f"INSERT INTO {str_name} VALUES (100)").collect()
+        v1_actions = _commits(str_path)[1]
+        (add,) = [a["add"] for a in v1_actions if "add" in a]
+        assert add["baseRowId"] == 43
+        assert add["defaultRowCommitVersion"] == 1
+        (domain,) = [a["domainMetadata"] for a in v1_actions if "domainMetadata" in a]
+        assert json.loads(domain["configuration"]) == {"rowIdHighWaterMark": 43}
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {str_name}").collect()
+
+    # Numeric `42` and `-1` high-water marks advance to `43` and `0` respectively.
+    single_row = spark.createDataFrame([(100,)], "id BIGINT").coalesce(1)
+    for label, domain_config, expected_base_row_id in [
+        ("num_42", '{"rowIdHighWaterMark":42}', 43),
+        ("num_neg1", '{"rowIdHighWaterMark":-1}', 0),
+    ]:
+        case_path = tmp_path / f"hwm_{label}"
+        _write_crafted_row_tracking_v0(case_path, domain_config)
+        single_row.write.format("delta").mode("append").save(str(case_path))
+        v1_actions = _commits(case_path)[1]
+        (add,) = [a["add"] for a in v1_actions if "add" in a]
+        assert add["baseRowId"] == expected_base_row_id
+        assert add["defaultRowCommitVersion"] == 1
+        (domain,) = [a["domainMetadata"] for a in v1_actions if "domainMetadata" in a]
+        assert json.loads(domain["configuration"]) == {"rowIdHighWaterMark": expected_base_row_id}
+
+    # Missing, non-integer, float, boolean, overflow, and syntactically malformed HWM values fail closed.
+    for index, (bad_config, pattern) in enumerate(
+        [
+            ("{}", r"missing rowIdHighWaterMark"),
+            ('{"rowIdHighWaterMark":"not-an-int"}', r"integer string"),
+            ('{"rowIdHighWaterMark":1.5}', r"representable as i64"),
+            ('{"rowIdHighWaterMark":true}', r"JSON number or string"),
+            ('{"rowIdHighWaterMark":999999999999999999999999}', r"representable as i64"),
+            ("{", r"EOF while parsing"),
+        ]
+    ):
+        bad_path = tmp_path / f"hwm_invalid_{index}"
+        _write_crafted_row_tracking_v0(bad_path, bad_config)
+        with pytest.raises(Exception, match=pattern):
+            single_row.write.format("delta").mode("append").save(str(bad_path))
+        assert list(_commits(bad_path)) == [0]
+
+
 def test_domain_metadata_crc_fallback_and_empty_array(spark, tmp_path):
     # 1. Table with rowTracking + clustering + custom domain whose `.crc` omits optional `domainMetadata`
     # must fall back to log replay on append and preserve all live domains across full-replay UPDATE + append.
