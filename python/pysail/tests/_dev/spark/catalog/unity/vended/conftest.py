@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qs, parse_qsl, urlsplit
+from urllib.parse import parse_qs, parse_qsl, unquote, urlsplit
 
 import boto3
 import pytest
@@ -34,7 +34,7 @@ from pysail.testing.resources import resource
 from pysail.testing.spark.session import spark_session_factory
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterator
+    from collections.abc import Callable, Generator, Iterator
     from pathlib import Path
 
     from pyspark.sql import SparkSession
@@ -154,31 +154,65 @@ class VendedStorage:
             time.sleep(0.5)
 
 
+_OverridePayload = tuple[int, dict | bytes]
+
+
 @dataclass
 class UnityRbacProxy:
-    """Thin HTTP proxy over real OSS Unity Catalog (`vended_unity_url`) for split-RBAC tests.
+    """Thin HTTP proxy over real OSS Unity Catalog (`vended_unity_url`) for split-RBAC and vended tests.
 
-    All endpoints forward verbatim to real `uc-0.7.0`. Tests can selectively override
-    `GET .../credentials?operation=READ_WRITE` (e.g. `403` / `501`), inject `s3.endpoint`
-    into real vended `READ` credentials, or strip `delta.constraints.*` from UC metadata
-    responses so constraint planning must read `_delta_log` via vended credentials.
+    All endpoints forward verbatim to real Unity Catalog. Tests can selectively override
+    `GET .../credentials` responses, transform table/credential/staging JSON responses,
+    inject table-creation failures, or normalize lookup paths for case-insensitive tests.
     """
 
     unity_url: str
-    read_write_override: tuple[int, dict] | None = None
-    read_override: tuple[int, dict] | None = None
+    read_write_override: _OverridePayload | None = None
+    read_override: _OverridePayload | None = None
+    read_override_once: _OverridePayload | None = None
     inject_read_s3_endpoint: str | None = None
     strip_table_constraints_from_metadata: bool = False
+    credentials_response_transform: Callable[[str, str, int, bytes], tuple[int, bytes]] | None = None
+    table_response_transform: Callable[[str, dict], dict] | None = None
+    staging_create_response_transform: Callable[[str, dict], dict] | None = None
+    fail_table_create_status: int | None = None
+    lowercase_table_lookup_paths: bool = False
     credential_requests: list[tuple[str, str, int]] = field(default_factory=list)
+    all_requests: list[tuple[str, str, str, int]] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def record_request(self, method: str, path: str, query: str, status: int) -> None:
+        with self.lock:
+            self.all_requests.append((method, path, query, status))
 
     def record_credential_request(self, path: str, operation: str, status: int) -> None:
         with self.lock:
             self.credential_requests.append((path, operation, status))
 
+    def pop_read_override_once(self) -> _OverridePayload | None:
+        with self.lock:
+            override = self.read_override_once
+            self.read_override_once = None
+            return override
+
     def snapshot_credential_requests(self) -> list[tuple[str, str, int]]:
         with self.lock:
             return list(self.credential_requests)
+
+    def snapshot_requests(self) -> list[tuple[str, str, str, int]]:
+        with self.lock:
+            return list(self.all_requests)
+
+    def clear_requests(self) -> None:
+        with self.lock:
+            self.credential_requests.clear()
+            self.all_requests.clear()
+
+
+def _encode_override(payload: dict | bytes) -> tuple[bytes, str]:
+    if isinstance(payload, bytes):
+        return payload, "application/json"
+    return json.dumps(payload).encode("utf-8"), "application/json"
 
 
 def _strip_constraints(payload: object) -> object:
@@ -212,26 +246,44 @@ def _proxy_handler(upstream_origin: str, proxy: UnityRbacProxy) -> type[BaseHTTP
 
         def _forward(self, method: str) -> None:
             parsed = urlsplit(self.path)
-            is_credentials = method == "GET" and parsed.path.endswith("/credentials")
+            unquoted_path = unquote(parsed.path)
+            is_credentials = method == "GET" and unquoted_path.endswith("/credentials")
             operation = (parse_qs(parsed.query).get("operation") or [""])[0] if is_credentials else ""
 
             if is_credentials:
-                override = (
-                    proxy.read_write_override
-                    if operation == "READ_WRITE"
-                    else proxy.read_override
-                    if operation == "READ"
-                    else None
-                )
+                override: _OverridePayload | None = None
+                if operation == "READ_WRITE":
+                    override = proxy.read_write_override
+                elif operation == "READ":
+                    override = proxy.pop_read_override_once()
+                    if override is None:
+                        override = proxy.read_override
                 if override is not None:
                     status, payload = override
-                    body = json.dumps(payload).encode("utf-8")
-                    proxy.record_credential_request(parsed.path, operation, status)
-                    self._send(status, body, [("Content-Type", "application/json")])
+                    body, content_type = _encode_override(payload)
+                    proxy.record_credential_request(unquoted_path, operation, status)
+                    proxy.record_request(method, unquoted_path, parsed.query, status)
+                    self._send(status, body, [("Content-Type", content_type)])
                     return
 
             content_length = int(self.headers.get("Content-Length") or 0)
             req_body = self.rfile.read(content_length) if content_length > 0 else None
+
+            if method == "POST" and unquoted_path.endswith("/tables") and proxy.fail_table_create_status is not None:
+                status = proxy.fail_table_create_status
+                body = json.dumps(
+                    {
+                        "error": {
+                            "message": "injected table creation failure",
+                            "type": "InternalError",
+                            "code": status,
+                        }
+                    }
+                ).encode("utf-8")
+                proxy.record_request(method, unquoted_path, parsed.query, status)
+                self._send(status, body, [("Content-Type", "application/json")])
+                return
+
             forward_headers = {
                 k: v
                 for k, v in self.headers.items()
@@ -239,19 +291,26 @@ def _proxy_handler(upstream_origin: str, proxy: UnityRbacProxy) -> type[BaseHTTP
             }
             forward_headers["Accept-Encoding"] = "identity"
 
+            upstream_path = self.path
+            if proxy.lowercase_table_lookup_paths and any(
+                seg in unquoted_path for seg in ("/tables/", "/schemas/", "/credentials")
+            ):
+                upstream_path = parsed.path.lower() + (f"?{parsed.query}" if parsed.query else "")
+
             resp = session().request(
                 method,
-                f"{upstream_origin}{self.path}",
+                f"{upstream_origin}{upstream_path}",
                 headers=forward_headers,
                 data=req_body,
                 timeout=30,
                 allow_redirects=False,
             )
+            resp_status = resp.status_code
             resp_body = resp.content
             resp_headers = [(k, v) for k, v in resp.headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS]
 
             if is_credentials:
-                if resp.status_code == 200 and operation == "READ" and proxy.inject_read_s3_endpoint:
+                if resp_status == 200 and operation == "READ" and proxy.inject_read_s3_endpoint:
                     data = json.loads(resp_body.decode("utf-8"))
                     for entry in data.get("storage-credentials") or []:
                         config = entry.get("config")
@@ -259,18 +318,36 @@ def _proxy_handler(upstream_origin: str, proxy: UnityRbacProxy) -> type[BaseHTTP
                             config["s3.endpoint"] = proxy.inject_read_s3_endpoint
                             config["client.region"] = REGION
                     resp_body = json.dumps(data).encode("utf-8")
-                proxy.record_credential_request(parsed.path, operation, resp.status_code)
+                if proxy.credentials_response_transform is not None:
+                    resp_status, resp_body = proxy.credentials_response_transform(
+                        unquoted_path, operation, resp_status, resp_body
+                    )
+                    if not any(k.lower() == "content-type" for k, _ in resp_headers):
+                        resp_headers.append(("Content-Type", "application/json"))
+                proxy.record_credential_request(unquoted_path, operation, resp_status)
             elif (
-                method == "GET"
-                and resp.status_code == 200
-                and proxy.strip_table_constraints_from_metadata
-                and "/tables/" in parsed.path
-                and not parsed.path.endswith("/credentials")
+                method == "POST"
+                and resp_status == 200
+                and unquoted_path.endswith("/staging-tables")
+                and proxy.staging_create_response_transform is not None
             ):
-                data = _strip_constraints(json.loads(resp_body.decode("utf-8")))
+                data = json.loads(resp_body.decode("utf-8"))
+                data = proxy.staging_create_response_transform(unquoted_path, data)
                 resp_body = json.dumps(data).encode("utf-8")
+            elif method == "GET" and resp_status == 200 and "/tables/" in unquoted_path and not is_credentials:
+                needs_transform = (
+                    proxy.strip_table_constraints_from_metadata or proxy.table_response_transform is not None
+                )
+                if needs_transform:
+                    data = json.loads(resp_body.decode("utf-8"))
+                    if proxy.strip_table_constraints_from_metadata:
+                        data = _strip_constraints(data)
+                    if proxy.table_response_transform is not None and isinstance(data, dict):
+                        data = proxy.table_response_transform(unquoted_path, data)
+                    resp_body = json.dumps(data).encode("utf-8")
 
-            self._send(resp.status_code, resp_body, resp_headers)
+            proxy.record_request(method, unquoted_path, parsed.query, resp_status)
+            self._send(resp_status, resp_body, resp_headers)
 
         def _send(self, status: int, body: bytes, headers: list[tuple[str, str]]) -> None:
             self.send_response(status)
@@ -306,20 +383,32 @@ def _proxy_handler(upstream_origin: str, proxy: UnityRbacProxy) -> type[BaseHTTP
 def unity_rbac_proxy(
     vended_unity_url: str,
     *,
-    read_write_override: tuple[int, dict] | None = None,
-    read_override: tuple[int, dict] | None = None,
+    read_write_override: _OverridePayload | None = None,
+    read_override: _OverridePayload | None = None,
+    read_override_once: _OverridePayload | None = None,
     inject_read_s3_endpoint: str | None = None,
     strip_table_constraints_from_metadata: bool = False,
+    credentials_response_transform: Callable[[str, str, int, bytes], tuple[int, bytes]] | None = None,
+    table_response_transform: Callable[[str, dict], dict] | None = None,
+    staging_create_response_transform: Callable[[str, dict], dict] | None = None,
+    fail_table_create_status: int | None = None,
+    lowercase_table_lookup_paths: bool = False,
 ) -> Iterator[UnityRbacProxy]:
-    """Start a local HTTP proxy forwarding to real `vended_unity_url` with optional RBAC overrides."""
+    """Start a local HTTP proxy forwarding to real `vended_unity_url` with optional overrides and transforms."""
     parsed = urlsplit(vended_unity_url)
     upstream_origin = f"{parsed.scheme}://{parsed.netloc}"
     proxy = UnityRbacProxy(
         unity_url="",
         read_write_override=read_write_override,
         read_override=read_override,
+        read_override_once=read_override_once,
         inject_read_s3_endpoint=inject_read_s3_endpoint,
         strip_table_constraints_from_metadata=strip_table_constraints_from_metadata,
+        credentials_response_transform=credentials_response_transform,
+        table_response_transform=table_response_transform,
+        staging_create_response_transform=staging_create_response_transform,
+        fail_table_create_status=fail_table_create_status,
+        lowercase_table_lookup_paths=lowercase_table_lookup_paths,
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), _proxy_handler(upstream_origin, proxy))
     proxy.unity_url = f"http://127.0.0.1:{server.server_address[1]}{parsed.path}"
@@ -334,85 +423,33 @@ def unity_rbac_proxy(
 
 
 @contextlib.contextmanager
-def rejecting_s3_endpoint() -> Iterator[tuple[str, list[tuple[str, str]]]]:
-    """Start a local HTTP endpoint that immediately rejects every S3 request with 403 AccessDenied.
-
-    Unlike an unreachable port (which triggers ``object_store`` transport Connect retries for minutes),
-    an immediate 403 fails non-retryably while still serving as a distinct non-Silo ``AWS_ENDPOINT``.
-    """
-    hits: list[tuple[str, str]] = []
-    lock = threading.Lock()
-    body = (
-        b'<?xml version="1.0" encoding="UTF-8"?>'
-        b"<Error><Code>AccessDenied</Code><Message>ambient S3 endpoint rejected</Message></Error>"
-    )
-
-    class RejectHandler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, *args) -> None:
-            pass
-
-        def _reject(self, method: str) -> None:
-            content_length = int(self.headers.get("Content-Length") or 0)
-            if content_length > 0:
-                self.rfile.read(content_length)
-            with lock:
-                hits.append((method, self.path))
-            self.send_response(403)
-            self.send_header("Content-Type", "application/xml")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if method != "HEAD":
-                self.wfile.write(body)
-
-        def do_GET(self) -> None:
-            self._reject("GET")
-
-        def do_HEAD(self) -> None:
-            self._reject("HEAD")
-
-        def do_PUT(self) -> None:
-            self._reject("PUT")
-
-        def do_POST(self) -> None:
-            self._reject("POST")
-
-        def do_DELETE(self) -> None:
-            self._reject("DELETE")
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), RejectHandler)
-    url = f"http://127.0.0.1:{server.server_address[1]}"
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield url, hits
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-
-@contextlib.contextmanager
 def unity_vended_server(
     unity_url: str,
     *,
     mode: SailMode,
-    aws_endpoint: str,
+    aws_endpoint: str | None = None,
     ambient_credentials: tuple[str, str] | None = None,
+    extra_envs: dict[str, str] | None = None,
+    extra_catalogs: list[str] | None = None,
 ) -> Iterator[str]:
-    """Start an isolated Sail subprocess configured for Unity Catalog with controlled S3 env."""
-    catalog = f'[{{name="sail", type="unity", uri="{unity_url}", default_catalog="{DEFAULT_CATALOG}"}}]'
+    """Start an isolated Sail subprocess configured for Unity Catalog with controlled cloud storage env."""
+    catalogs = [f'{{name="sail", type="unity", uri="{unity_url}", default_catalog="{DEFAULT_CATALOG}"}}']
+    if extra_catalogs:
+        catalogs.extend(extra_catalogs)
     envs: dict[str, str] = {
-        "SAIL_CATALOG__LIST": catalog,
+        "SAIL_CATALOG__LIST": "[" + ", ".join(catalogs) + "]",
+        "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
         "UNITY_ALLOW_HTTP_URL": "true",
-        "AWS_ENDPOINT": aws_endpoint,
-        "AWS_ALLOW_HTTP": "true",
-        "AWS_REGION": REGION,
     }
+    if aws_endpoint is not None:
+        envs["AWS_ENDPOINT"] = aws_endpoint
+        envs["AWS_ALLOW_HTTP"] = "true"
+        envs["AWS_REGION"] = REGION
     if ambient_credentials is not None:
         envs["AWS_ACCESS_KEY_ID"] = ambient_credentials[0]
         envs["AWS_SECRET_ACCESS_KEY"] = ambient_credentials[1]
+    if extra_envs:
+        envs.update(extra_envs)
     with isolated_spark_connect_server(mode=mode, envs=envs) as server:
         yield server.remote
 

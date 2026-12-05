@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import time
 import uuid
 from typing import TYPE_CHECKING
@@ -426,9 +427,11 @@ def test_replace_as_select_replaces_the_properties_in_the_data_commit(
 
     # The statement replaces the properties and the comment of the table, and enables
     # row tracking, in the commit that replaces the data, as Delta Spark does.
+    # Also verify case-insensitive TBLPROPERTIES overrides OPTIONS on REPLACE.
     spark.sql(
         f"REPLACE TABLE {table} USING delta COMMENT 'replaced' "
-        "TBLPROPERTIES ('delta.enableRowTracking' = 'true', 'owner-team' = 'b') "
+        "OPTIONS ('custom.case' = 'from_options') "
+        "TBLPROPERTIES ('CUSTOM.CASE' = 'from_props', 'delta.enableRowTracking' = 'true', 'owner-team' = 'b') "
         "AS SELECT id FROM range(10, 13)"
     )
     assert _rows(spark, table, "id") == [(10,), (11,), (12,)]
@@ -442,6 +445,8 @@ def test_replace_as_select_replaces_the_properties_in_the_data_commit(
     assert configuration["delta.enableRowTracking"] == "true"
     assert configuration["delta.rowTracking.materializedRowIdColumnName"].startswith("_row-id-col-")
     assert configuration["owner-team"] == "b"
+    assert configuration["CUSTOM.CASE"] == "from_props"
+    assert "custom.case" not in configuration
     assert "team" not in configuration
     # The table keeps its identity in the catalog and its protocol properties.
     assert configuration["io.unitycatalog.tableId"] == created["table_id"]
@@ -453,6 +458,8 @@ def test_replace_as_select_replaces_the_properties_in_the_data_commit(
     if unity_uses_delta_api:
         properties = _delta_api_table_properties(unity_rest_url, table)
         assert properties["owner-team"] == "b"
+        assert properties["CUSTOM.CASE"] == "from_props"
+        assert "custom.case" not in properties
         assert properties["delta.enableRowTracking"] == "true"
         assert "team" not in properties
         assert _UNITY_REQUIRED_PROPERTIES.items() <= properties.items()
@@ -1193,6 +1200,7 @@ def test_empty_replace_preserves_metadata_id_column_metadata_and_strips_protocol
 def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
     spark: SparkSession,
     unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
     database: str,
 ) -> None:
     """Non-CM managed UC table ALTER, ADD CONSTRAINT, and schema-preserving REPLACE."""
@@ -1269,6 +1277,11 @@ def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
         ):
             spark.sql(stmt)
 
+    # On Delta REST API servers, UC reports `catalogManaged` directly in table metadata,
+    # so deleting `_delta_log` proves ADD CONSTRAINT refusal happens before storage reads.
+    if unity_uses_delta_api:
+        cm_loc = _location_to_path(_table_location(spark, cm))
+        shutil.rmtree(cm_loc / "_delta_log")
     with pytest.raises(Exception, match="not yet supported for catalog-managed Delta tables"):
         spark.sql(f"ALTER TABLE {cm} ADD CONSTRAINT id_pos CHECK (id > 0)")
 

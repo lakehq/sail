@@ -1014,3 +1014,96 @@ Feature: Unity Catalog managed Delta table operations
     Then query result
       | key | value |
       | custom.show | initial |
+
+  Scenario: CREATE TABLE IF NOT EXISTS succeeds idempotently on existing populated managed table
+    Given statement
+      """
+      CREATE TABLE unity_table_test.managed_delta_idemp_t (id INT, val STRING) USING delta
+      """
+    Given statement
+      """
+      INSERT INTO unity_table_test.managed_delta_idemp_t VALUES (1, 'keep')
+      """
+    Given statement
+      """
+      CREATE TABLE IF NOT EXISTS unity_table_test.managed_delta_idemp_t (id INT, val STRING) USING delta
+      """
+    When query
+      """
+      SELECT id, val FROM unity_table_test.managed_delta_idemp_t ORDER BY id
+      """
+    Then query result ordered
+      | id | val  |
+      | 1  | keep |
+
+  Scenario: TIMESTAMP AS OF and VERSION AS OF read across unpublished ratified staged commits
+    Given statement
+      """
+      CREATE TABLE unity_table_test.managed_delta_tt_unpublished_t (
+        id INT,
+        val STRING
+      )
+      USING delta
+      """
+    Given variable location for table unity_table_test.managed_delta_tt_unpublished_t
+    Given published Delta commit path for version 1 in location is blocked
+    Given statement
+      """
+      INSERT INTO unity_table_test.managed_delta_tt_unpublished_t VALUES (1, 'v1')
+      """
+    Given statement
+      """
+      INSERT INTO unity_table_test.managed_delta_tt_unpublished_t VALUES (2, 'v2')
+      """
+    Given variable v1_ts for ISO timestamp of staged Delta commit version 1 in location
+    Given blocked published Delta commit path for version 1 in location is removed
+    When query template
+      """
+      SELECT id, val FROM unity_table_test.managed_delta_tt_unpublished_t TIMESTAMP AS OF '{{ v1_ts }}' ORDER BY id
+      """
+    Then query result ordered
+      | id | val |
+      | 1  | v1  |
+    When query
+      """
+      SELECT id, val FROM unity_table_test.managed_delta_tt_unpublished_t VERSION AS OF 1 ORDER BY id
+      """
+    Then query result ordered
+      | id | val |
+      | 1  | v1  |
+    When query
+      """
+      SELECT id, val FROM unity_table_test.managed_delta_tt_unpublished_t ORDER BY id
+      """
+    Then query result ordered
+      | id | val |
+      | 1  | v1  |
+      | 2  | v2  |
+
+  Scenario: VARIANT columns work top-level and nested with column mapping on Delta REST API
+    Given statement
+      """
+      CREATE TABLE unity_table_test.managed_delta_variant_t (
+        id INT,
+        v VARIANT,
+        nested STRUCT<inner_v: VARIANT, tag: STRING>
+      )
+      USING delta
+      TBLPROPERTIES ('delta.columnMapping.mode' = 'name')
+      """
+    Given statement
+      """
+      INSERT INTO unity_table_test.managed_delta_variant_t
+      SELECT
+        1 AS id,
+        parse_json('{"k":42}') AS v,
+        named_struct('inner_v', parse_json('[1,2]'), 'tag', 'ok') AS nested
+      """
+    When query
+      """
+      SELECT id, to_json(v) AS vj, to_json(nested.inner_v) AS iv, nested.tag AS tag
+      FROM unity_table_test.managed_delta_variant_t
+      """
+    Then query result ordered
+      | id | vj       | iv    | tag |
+      | 1  | {"k":42} | [1,2] | ok  |

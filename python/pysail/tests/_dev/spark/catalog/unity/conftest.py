@@ -7,7 +7,9 @@ Uses the Unity Catalog OSS Docker image with its embedded H2 backend.
 
 from __future__ import annotations
 
+import datetime
 import json
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -528,6 +530,26 @@ def variable_for_table_location(name: str, table_name: str, spark: SparkSession,
     return variables
 
 
+@given(
+    parsers.parse("variable {name} for ISO timestamp of staged Delta commit version {version:d} in {location_var}"),
+    target_fixture="variables",
+)
+def variable_for_staged_delta_commit_iso_timestamp(name: str, version: int, location_var: str, variables: dict) -> dict:
+    """Defines a variable with the exact UTC ISO-8601 millisecond timestamp of a staged Delta commit."""
+    location = variables.get(location_var)
+    assert location is not None, f"Variable {location_var!r} not found"
+    staged_files = _staged_delta_commit_files(Path(location.path), version)
+    assert len(staged_files) == 1, f"expected 1 staged commit for version {version}, got {staged_files}"
+    with staged_files[0].open(encoding="utf-8") as f:
+        actions = [json.loads(line) for line in f if line.strip()]
+    commit_info = next(action["commitInfo"] for action in actions if "commitInfo" in action)
+    ts_ms = int(commit_info.get("inCommitTimestamp", commit_info["timestamp"]))
+    sec, ms = divmod(ts_ms, 1000)
+    dt = datetime.datetime.fromtimestamp(sec, tz=datetime.timezone.utc)
+    variables[name] = f"{dt.strftime('%Y-%m-%dT%H:%M:%S')}.{ms:03d}Z"
+    return variables
+
+
 @then(parsers.parse("Unity Catalog table {table_name} is a managed Delta table"))
 def unity_table_is_managed_delta(table_name: str, unity_rest_url: str) -> None:
     table_info = _unity_table_info(unity_rest_url, table_name)
@@ -601,6 +623,16 @@ def block_published_delta_commit_path(version: int, location_var: str, variables
     commit_path = _delta_commit_file(Path(location.path), version)
     assert not commit_path.exists(), f"Delta commit path already exists: {commit_path}"
     commit_path.mkdir(parents=True)
+
+
+@given(parsers.parse("blocked published Delta commit path for version {version:d} in {location_var} is removed"))
+def unblock_published_delta_commit_path(version: int, location_var: str, variables: dict) -> None:
+    location = variables.get(location_var)
+    assert location is not None, f"Variable {location_var!r} not found"
+
+    commit_path = _delta_commit_file(Path(location.path), version)
+    assert commit_path.is_dir(), f"blocked Delta commit path is not a directory: {commit_path}"
+    shutil.rmtree(commit_path)
 
 
 @given(parsers.parse("published Delta commit for version {version:d} in {location_var} is invalid JSON"))

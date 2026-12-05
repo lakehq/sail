@@ -28,6 +28,7 @@ use sail_common_datafusion::catalog::{
 };
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
+use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use url::Url;
 
@@ -332,7 +333,7 @@ impl DeltaCommitExec {
             .extension::<CatalogManager>()?
             .create_table(staged_table.catalog_table(), options)
             .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            .map_err(|e| NonRetryableError::wrap(DataFusionError::External(Box::new(e))))?;
         Ok(())
     }
 

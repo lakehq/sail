@@ -1,24 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# ruff: noqa: S608
+# ruff: noqa: S106, S608
 """Managed Delta tables on storage that Sail reaches only with the credentials that Unity Catalog issues."""
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import requests
 
+from pysail.testing._dev.containers.cloud_storage import assume_silo_role, s3_passthrough_proxy
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
 from pysail.testing.spark.session import spark_session_factory
+from pysail.tests._dev.spark.catalog.unity.vended._delta_seed import (
+    SCHEMA_ID_VAL,
+    build_delta_v0_files,
+    create_unity_schema,
+    finalize_unity_managed_delta_table,
+    future_ms,
+    parse_bucket_prefix,
+    rewrite_table_location,
+    stage_unity_table,
+    upload_files,
+)
 from pysail.tests._dev.spark.catalog.unity.vended.conftest import (
+    REGION,
     STORE_PASSWORD,
     STORE_USER,
-    rejecting_s3_endpoint,
     unity_rbac_proxy,
     unity_vended_server,
 )
@@ -282,10 +295,11 @@ def test_split_rbac_warm_read_preserves_secondary_s3_endpoint_after_write_declin
     spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')")
     prefix = _prefix(vended_unity_url, table)
 
-    # Ambient AWS_ENDPOINT points at an immediately-rejecting non-Silo endpoint with invalid keys;
-    # only vended READ carries the real Silo `s3.endpoint`.
+    # Ambient AWS_ENDPOINT points at a distinct S3 proxy in front of real Silo with invalid keys
+    # (so real Silo returns a genuine 403 InvalidAccessKeyId if ambient creds are ever used),
+    # while only vended READ carries the direct real Silo `s3.endpoint`.
     with (
-        rejecting_s3_endpoint() as (reject_url, reject_hits),
+        s3_passthrough_proxy(vended_storage.endpoint) as ambient_proxy,
         unity_rbac_proxy(
             vended_unity_url,
             read_write_override=_FORBIDDEN_403,
@@ -294,7 +308,7 @@ def test_split_rbac_warm_read_preserves_secondary_s3_endpoint_after_write_declin
         unity_vended_server(
             proxy.unity_url,
             mode=sail_mode,
-            aws_endpoint=reject_url,
+            aws_endpoint=ambient_proxy.endpoint,
             ambient_credentials=("invalid-ambient-key", "invalid-ambient-secret"),
         ) as proxy_remote,
         spark_session_factory(proxy_remote) as sessions,
@@ -306,19 +320,19 @@ def test_split_rbac_warm_read_preserves_secondary_s3_endpoint_after_write_declin
         assert len(issued) == 1
         read_key = issued[0][0]
         assert {x[3] for x in sent if x[0] == "GetObject"} == {read_key}
-        assert not reject_hits
+        assert not ambient_proxy.records()
 
         # Declined EXPLAIN INSERT and INSERT must NOT clobber the vended `s3.endpoint` read route.
         _explain_text(session, f"INSERT INTO {table} VALUES (3, 'c')")
         with pytest.raises(Exception):  # noqa: B017, PT011
             session.sql(f"INSERT INTO {table} VALUES (3, 'c')")
 
-        hits_before_select = len(reject_hits)
+        hits_before_select = len(ambient_proxy.records())
         mark = _mark(vended_storage)
         assert session.sql(f"SELECT * FROM {table} ORDER BY id").collect() == [(1, "a"), (2, "b")]
         _, sent_after = _usage(vended_storage, prefix, mark)
         assert {x[3] for x in sent_after if x[0] == "GetObject"} == {read_key}
-        assert len(reject_hits) == hits_before_select
+        assert len(ambient_proxy.records()) == hits_before_select
 
 
 def test_cold_insert_decline_does_not_poison_subsequent_select(
@@ -350,18 +364,26 @@ def test_cold_insert_decline_does_not_poison_subsequent_select(
         assert get_keys <= read_keys
 
 
-def test_ambient_write_fallback_501_keeps_vended_read_split_route(
-    spark: SparkSession, sail_mode: SailMode, vended_storage: VendedStorage, vended_unity_url: str
+@pytest.mark.parametrize(
+    "write_override",
+    [pytest.param(_NOT_IMPLEMENTED_501, id="501"), pytest.param(_FORBIDDEN_403, id="403")],
+)
+def test_ambient_write_fallback_keeps_vended_read_split_route(
+    spark: SparkSession,
+    sail_mode: SailMode,
+    vended_storage: VendedStorage,
+    vended_unity_url: str,
+    write_override: tuple[int, dict],
 ):
     table = _table()
     spark.sql(f"CREATE TABLE {table} (id INT, name STRING) USING DELTA")
     spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')")
     prefix = _prefix(vended_unity_url, table)
 
-    # Sail has valid ambient Silo credentials (`STORE_USER`/`STORE_PASSWORD`), while UC returns
-    # 501 for READ_WRITE and real STS credentials for READ.
+    # Sail has valid ambient Silo credentials (`STORE_USER`/`STORE_PASSWORD`), while UC refuses
+    # READ_WRITE (501 or 403) and issues real STS credentials for READ.
     with (
-        unity_rbac_proxy(vended_unity_url, read_write_override=_NOT_IMPLEMENTED_501) as proxy,
+        unity_rbac_proxy(vended_unity_url, read_write_override=write_override) as proxy,
         unity_vended_server(
             proxy.unity_url,
             mode=sail_mode,
@@ -380,7 +402,7 @@ def test_ambient_write_fallback_501_keeps_vended_read_split_route(
         assert vended_read_key != STORE_USER
         assert {x[3] for x in sent if x[0] == "GetObject"} == {vended_read_key}
 
-        # 2. Multi-partition INSERT falls back to ambient STORE_USER on 501 (workers execute PutObject in cluster mode).
+        # 2. Multi-partition INSERT falls back to ambient STORE_USER on 501/403 (workers execute PutObject in cluster mode).
         mark = _mark(vended_storage)
         (
             session.range(10, 14)
@@ -458,3 +480,499 @@ def test_vended_dml_replace_and_drop_lifecycle(
         assert spark.sql(f"SELECT * FROM {table}").collect() == [(42,)]
     finally:
         spark.sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
+def test_split_rbac_s3_escalation_direct_rw_and_s4_s5_invalidation(
+    spark: SparkSession, sail_mode: SailMode, vended_storage: VendedStorage, vended_unity_url: str
+):
+    """Covers S3 write escalation after READ 403, cold direct READ_WRITE on INSERT (0 READ calls),
+    and S4/S5 NotIssued negative-cache invalidation after real Silo 403 in both local & local-cluster."""
+    table_esc, table_direct, table_s4 = _table(), _table(), _table()
+    for tbl in (table_esc, table_direct, table_s4):
+        spark.sql(f"CREATE TABLE {tbl} (id INT, val STRING) USING DELTA")
+        spark.sql(f"INSERT INTO {tbl} VALUES (1, 'init')")
+
+    with (
+        unity_rbac_proxy(vended_unity_url) as proxy,
+        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as proxy_remote,
+        spark_session_factory(proxy_remote) as sessions,
+    ):
+        session = sessions.create()
+
+        # 1. S3 escalation: READ 403 does NOT suppress READ_WRITE on INSERT, and the resulting
+        # READ_WRITE STS credential subsequently satisfies SELECT even while READ stays 403.
+        proxy.read_override = _FORBIDDEN_403
+        with pytest.raises(Exception, match=r"(?i)permission denied|403|access denied|forbidden|missing"):
+            session.sql(f"SELECT * FROM {table_esc}").collect()
+        session.sql(f"INSERT INTO {table_esc} VALUES (4, 'escalated')")
+        assert session.sql(f"SELECT id, val FROM {table_esc} ORDER BY id").collect() == [
+            (1, "init"),
+            (4, "escalated"),
+        ]
+        proxy.read_override = None
+
+        # 2. Direct READ_WRITE: cold INSERT requests ONLY READ_WRITE (zero READ calls).
+        proxy.clear_requests()
+        direct_name = table_direct.split(".", 1)[1]
+        session.sql(f"INSERT INTO {table_direct} VALUES (5, 'direct_rw')")
+        direct_ops = [
+            (op, status) for path, op, status in proxy.snapshot_credential_requests() if f"/{direct_name}/" in path
+        ]
+        assert direct_ops == [("READ_WRITE", 200)], (
+            f"expected single READ_WRITE call for {direct_name}, got {direct_ops} "
+            f"(all={proxy.snapshot_credential_requests()})"
+        )
+        assert session.sql(f"SELECT id, val FROM {table_direct} ORDER BY id").collect() == [
+            (1, "init"),
+            (5, "direct_rw"),
+        ]
+
+        # 3. S4/S5 NotIssued: 1-shot 400 with zero ambient creds -> real Silo returns 403 ->
+        # Sail invalidates negative cache and surfaces UC's refusal reason -> immediate retry
+        # fetches fresh real Silo STS credentials and succeeds.
+        proxy.clear_requests()
+        s4_name = table_s4.split(".", 1)[1]
+        proxy.read_override_once = (
+            400,
+            {"error_code": "INVALID_PARAMETER_VALUE", "message": "server-declined-vending-reason"},
+        )
+        with pytest.raises(Exception, match=r"server-declined-vending-reason"):
+            session.sql(f"SELECT * FROM {table_s4}").collect()
+        assert session.sql(f"SELECT id, val FROM {table_s4}").collect() == [(1, "init")]
+        s4_ops = [(op, status) for path, op, status in proxy.snapshot_credential_requests() if f"/{s4_name}/" in path]
+        assert s4_ops == [("READ", 400), ("READ", 200)], f"expected invalidation retry, got {s4_ops}"
+
+
+def _s3_cred_entry(
+    prefix: str,
+    *,
+    access_key_id: str | None,
+    secret_access_key: str | None,
+    session_token: str | None = None,
+    endpoint: str | None = None,
+    region: str | None = None,
+    operation: str = "READ",
+    expiration_time_ms: int | None = None,
+) -> dict[str, Any]:
+    config: dict[str, str] = {}
+    if access_key_id is not None:
+        config["s3.access-key-id"] = access_key_id
+    if secret_access_key is not None:
+        config["s3.secret-access-key"] = secret_access_key
+    if session_token is not None:
+        config["s3.session-token"] = session_token
+    if endpoint is not None:
+        config["s3.endpoint"] = endpoint
+    if region is not None:
+        config["client.region"] = region
+    entry: dict[str, Any] = {"prefix": prefix, "operation": operation, "config": config}
+    if expiration_time_ms is not None:
+        entry["expiration-time-ms"] = expiration_time_ms
+    return entry
+
+
+def test_s3_aliases_env_keys_case_isolation_rfc3986_and_segment_boundary(
+    sail_mode: SailMode, vended_storage: VendedStorage, vended_unity_url: str
+):
+    """Covers S3 parts 2c-2f against real uc-0.7.0 + real Silo STS:
+    2c: s3a:// alias + S3-compat env-keys-only (s3.endpoint + client.region with ambient keys)
+    2d: Invalid S3-compat incomplete keys and non-HTTP endpoint fail closed
+    2e: Real Docker bucket-case isolation (s3://Unity/... rejected; decoy ignored in favor of s3://unity/...)
+    2f: Longest-prefix + RFC 3986 %c3%a9 vs raw UTF-8 cafe + segment boundary (t vs t2).
+    """
+    db = f"s3rules_{uuid.uuid4().hex[:8]}"
+    create_unity_schema(vended_unity_url, db)
+    s3_admin = vended_storage.client("s3")
+
+    def _seed_managed(tname: str, rows: dict[str, list[Any]]) -> str:
+        tid, stg_loc = stage_unity_table(vended_unity_url, db, tname)
+        _, rel_prefix = parse_bucket_prefix(stg_loc)
+        files = build_delta_v0_files(catalog_managed=False, initial_rows=rows, data_schema=SCHEMA_ID_VAL)
+        upload_files(lambda k, b: s3_admin.put_object(Bucket="unity", Key=k, Body=b), rel_prefix, files)
+        finalize_unity_managed_delta_table(vended_unity_url, db, tname, tid, stg_loc)
+        return stg_loc.rstrip("/")
+
+    # Seed genuine MANAGED Delta tables in real uc-0.7.0 + real Silo.
+    loc_s3a = _seed_managed("t_s3a", {"id": [30], "val": ["s3a"]})
+    loc_bad_keys = _seed_managed("t_bad_keys", {"id": [31], "val": ["bad"]})
+    loc_bad_url = _seed_managed("t_bad_url", {"id": [32], "val": ["bad"]})
+    loc_case_fail = _seed_managed("t_case_fail", {"id": [33], "val": ["case"]})
+    loc_case_ok = _seed_managed("t_case_ok", {"id": [34], "val": ["case_ok"]})
+    # Seed real Delta table at raw UTF-8 key `ext/{db}/café/t1` and segment-boundary `ext/{db}/t2`
+    # in real Silo, backed by real MANAGED table entries in uc-0.7.0 with location rewritten in proxy.
+    cafe_files = build_delta_v0_files(
+        catalog_managed=False, initial_rows={"id": [40], "val": ["cafe"]}, data_schema=SCHEMA_ID_VAL
+    )
+    upload_files(lambda k, b: s3_admin.put_object(Bucket="unity", Key=k, Body=b), f"ext/{db}/café/t1", cafe_files)
+    cafe_tid, cafe_stg = stage_unity_table(vended_unity_url, db, "t_cafe")
+    finalize_unity_managed_delta_table(vended_unity_url, db, "t_cafe", cafe_tid, cafe_stg)
+
+    seg_files = build_delta_v0_files(
+        catalog_managed=False, initial_rows={"id": [41], "val": ["seg"]}, data_schema=SCHEMA_ID_VAL
+    )
+    upload_files(lambda k, b: s3_admin.put_object(Bucket="unity", Key=k, Body=b), f"ext/{db}/t2", seg_files)
+    seg_tid, seg_stg = stage_unity_table(vended_unity_url, db, "t_seg")
+    finalize_unity_managed_delta_table(vended_unity_url, db, "t_seg", seg_tid, seg_stg)
+
+    # Part 1 (2c + 2d): Sail with valid ambient Silo creds pointing at ambient_proxy, while vended
+    # s3.endpoint points at vended_s3_proxy (both forwarding to real Silo).
+    with (
+        s3_passthrough_proxy(vended_storage.endpoint) as ambient_proxy,
+        s3_passthrough_proxy(vended_storage.endpoint) as vended_s3_proxy,
+    ):
+        loc_s3a_alias = loc_s3a.replace("s3://", "s3a://", 1)
+
+        def _table_tx_2cd(path: str, data: dict[str, Any]) -> dict[str, Any]:
+            if path.endswith((".t_s3a", "/t_s3a")):
+                return rewrite_table_location(data, loc_s3a_alias)
+            return data
+
+        def _cred_tx_2cd(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
+            if "/t_s3a/" in path:
+                payload = {
+                    "storage-credentials": [
+                        _s3_cred_entry(
+                            "s3://unity/root",
+                            access_key_id=None,
+                            secret_access_key=None,
+                            endpoint=vended_s3_proxy.endpoint,
+                            region=REGION,
+                            operation=op or "READ",
+                        )
+                    ]
+                }
+                return 200, json.dumps(payload).encode("utf-8")
+            if "/t_bad_keys/" in path:
+                payload = {
+                    "storage-credentials": [
+                        _s3_cred_entry(
+                            loc_bad_keys,
+                            access_key_id="ONLY_AK",
+                            secret_access_key=None,
+                            endpoint=vended_s3_proxy.endpoint,
+                            operation=op or "READ",
+                        )
+                    ]
+                }
+                return 200, json.dumps(payload).encode("utf-8")
+            if "/t_bad_url/" in path:
+                payload = {
+                    "storage-credentials": [
+                        _s3_cred_entry(
+                            loc_bad_url,
+                            access_key_id="ak",
+                            secret_access_key="sk",
+                            endpoint="ftp://invalid.example.com",
+                            operation=op or "READ",
+                        )
+                    ]
+                }
+                return 200, json.dumps(payload).encode("utf-8")
+            return status, body
+
+        with (
+            unity_rbac_proxy(
+                vended_unity_url,
+                table_response_transform=_table_tx_2cd,
+                credentials_response_transform=_cred_tx_2cd,
+            ) as proxy,
+            unity_vended_server(
+                proxy.unity_url,
+                mode=sail_mode,
+                aws_endpoint=ambient_proxy.endpoint,
+                ambient_credentials=(STORE_USER, STORE_PASSWORD),
+            ) as remote_2cd,
+            spark_session_factory(remote_2cd) as sessions,
+        ):
+            session = sessions.create()
+            # 2c: s3a:// table location matches canonical s3:// prefix and routes via vended s3.endpoint
+            # using ambient STORE_USER keys without ever hitting ambient_proxy.
+            assert session.sql(f"SELECT id, val FROM {db}.t_s3a").collect() == [(30, "s3a")]
+            assert vended_s3_proxy.records(), "expected S3 traffic to route via vended s3.endpoint"
+            assert not ambient_proxy.records(), f"expected 0 hits on ambient_proxy, got {ambient_proxy.records()}"
+
+            # 2d: Incomplete keys and non-HTTP s3.endpoint fail closed even with valid ambient creds.
+            with pytest.raises(Exception, match=r"(?i)s3\.endpoint|incomplete|not supported"):
+                session.sql(f"SELECT * FROM {db}.t_bad_keys").collect()
+            with pytest.raises(Exception, match=r"(?i)s3\.endpoint|incomplete|not supported"):
+                session.sql(f"SELECT * FROM {db}.t_bad_url").collect()
+
+    # Part 2 (2e + 2f): Sail with ZERO ambient creds against real Silo STS.
+    cafe_sts = assume_silo_role(
+        vended_storage.endpoint,
+        "unity",
+        f"ext/{db}",
+        writable=False,
+        admin_user=STORE_USER,
+        admin_password=STORE_PASSWORD,
+        region=REGION,
+    )
+
+    def _table_tx_2ef(path: str, data: dict[str, Any]) -> dict[str, Any]:
+        if path.endswith((".t_cafe", "/t_cafe")):
+            return rewrite_table_location(data, f"s3://unity/ext/{db}/caf%c3%a9/t1")
+        if path.endswith((".t_seg", "/t_seg")):
+            return rewrite_table_location(data, f"s3://unity/ext/{db}/t2")
+        return data
+
+    def _cred_tx_2ef(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
+        if "/t_case_fail/" in path and status == 200:
+            data = json.loads(body.decode("utf-8"))
+            for entry in data.get("storage-credentials") or []:
+                entry["prefix"] = loc_case_fail.replace("s3://unity/", "s3://Unity/", 1)
+            return 200, json.dumps(data).encode("utf-8")
+        if "/t_case_ok/" in path and status == 200:
+            data = json.loads(body.decode("utf-8"))
+            real_entries = list(data.get("storage-credentials") or [])
+            decoy = _s3_cred_entry(
+                loc_case_ok.replace("s3://unity/", "s3://Unity/", 1),
+                access_key_id="INVALID-UPPER-DECOY",
+                secret_access_key="invalid-secret",
+                session_token="invalid-token",
+                operation=op or "READ",
+                expiration_time_ms=future_ms(),
+            )
+            data["storage-credentials"] = [decoy, *real_entries]
+            return 200, json.dumps(data).encode("utf-8")
+        if "/t_cafe/" in path:
+            payload = {
+                "storage-credentials": [
+                    _s3_cred_entry(
+                        "s3://unity/",
+                        access_key_id="INVALID-ROOT-DECOY",
+                        secret_access_key="invalid-secret",
+                        session_token="invalid-token",
+                        operation=op or "READ",
+                        expiration_time_ms=future_ms(),
+                    ),
+                    _s3_cred_entry(
+                        f"s3://unity/ext/{db}/café",
+                        access_key_id=cafe_sts["access_key_id"],
+                        secret_access_key=cafe_sts["secret_access_key"],
+                        session_token=cafe_sts["session_token"],
+                        operation=op or "READ",
+                        expiration_time_ms=cafe_sts["expiration_ms"],
+                    ),
+                ]
+            }
+            return 200, json.dumps(payload).encode("utf-8")
+        if "/t_seg/" in path:
+            payload = {
+                "storage-credentials": [
+                    _s3_cred_entry(
+                        f"s3://unity/ext/{db}/t",
+                        access_key_id=cafe_sts["access_key_id"],
+                        secret_access_key=cafe_sts["secret_access_key"],
+                        session_token=cafe_sts["session_token"],
+                        operation=op or "READ",
+                        expiration_time_ms=cafe_sts["expiration_ms"],
+                    )
+                ]
+            }
+            return 200, json.dumps(payload).encode("utf-8")
+        return status, body
+
+    with (
+        unity_rbac_proxy(
+            vended_unity_url,
+            table_response_transform=_table_tx_2ef,
+            credentials_response_transform=_cred_tx_2ef,
+        ) as proxy,
+        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as remote_2ef,
+        spark_session_factory(remote_2ef) as sessions,
+    ):
+        session = sessions.create()
+        # 2e: Uppercase bucket prefix s3://Unity/... fails closed on s3://unity/...; valid lowercase
+        # STS credential succeeds even when paired with an invalid uppercase decoy.
+        with pytest.raises(Exception, match=r"(?i)does not cover|access denied|403|missing"):
+            session.sql(f"SELECT * FROM {db}.t_case_fail").collect()
+        assert session.sql(f"SELECT id, val FROM {db}.t_case_ok").collect() == [(34, "case_ok")]
+
+        # 2f: Longest-prefix raw UTF-8 `café` beats invalid `s3://unity/` decoy and matches `%c3%a9`.
+        assert session.sql(f"SELECT id, val FROM {db}.t_cafe").collect() == [(40, "cafe")]
+
+        # 2f: Segment boundary: `.../t` MUST NOT cover `.../t2`.
+        with pytest.raises(Exception, match=r"(?i)does not cover|access denied|403|missing"):
+            session.sql(f"SELECT * FROM {db}.t_seg").collect()
+
+
+_UNSAFE_TRAVERSAL_CASES: list[tuple[str, str]] = [
+    ("s3://unity/uc/other3/tbl", "s3://unity/uc/safe3/.."),
+    ("s3://unity/uc/safe2/tbl", "s3://unity/uc/other/../safe2"),
+    ("s3://unity/uc/safe1/tbl", "s3://unity/uc/other/%2e%2e/safe1"),
+    ("s3://unity/uc/safe1/tbl", "s3://unity/uc/other/%2E%2E/safe1"),
+    ("s3://unity/uc/t1", "s3://unity/uc/./t1"),
+    ("s3://unity/uc/t1", "s3://unity/uc/%2e/t1"),
+    ("s3://unity/uc/t1", "s3://unity/uc//t1"),
+    ("s3://unity/uc/t1", "s3://unity/uc//"),
+    ("s3://unity/uc/t1", "s3://unity//"),
+    ("s3://unity/uc/other5/tbl", "s3://unity/uc/safe5/.\t."),
+    ("s3://unity/uc/other6/tbl", "s3://unity/uc/safe6/.\n."),
+    ("s3://unity/uc/other7/tbl", "s3://unity/uc/safe7/%2e\r%2e"),
+    ("s3://unity/uc/other8/tbl", "s3:\t//unity/uc/safe8/.."),
+    ("s3://unity/uc/safe9/tbl", "s3://unity/uc/other/.\t./safe9"),
+    ("s3://unity/uc/other3/tbl", "s3://unity/uc/safe3/..\x01"),
+    ("s3://unity/uc/safe5/tbl", "s3://unity/uc/safe5/%2e%09%2e"),
+    ("file:///tmp/uc/safe1/tbl", "file:/tmp/uc/other/../safe1"),
+    ("file:///tmp/uc/safe1/tbl", "file:/tmp/uc/./safe1"),
+    ("file:///tmp/uc/safe1/tbl", "file:/tmp/uc/other/%2e%2e/safe1"),
+    ("file:///tmp/uc/safe1/tbl", r"file:\tmp\uc\other\..\safe1"),
+    ("file:///tmp/uc/safe1/tbl", "file:tmp/uc/other/../safe1"),
+    ("file:///tmp/uc/other_tbl", "file:/tmp/uc/safe1/..#://"),
+    ("file:///tmp/uc/other_tbl", r"file:\tmp\uc\safe1\..#://"),
+    ("file:///tmp/uc/safe1/tbl", "file:/tmp/uc/other/../safe1?x=a://b"),
+    ("file:///tmp/uc/safe1/tbl", "file:/tmp/uc/./safe1#://"),
+    ("file:///tmp/uc/safe1/tbl", "file:/tmp/uc/other/%2e%2e/safe1?x=://"),
+    ("file:///tmp/uc/safe1/tbl", "file:/tmp/uc/bad%00/../safe1#://"),
+    ("http://host/safe1/tbl", "http:host/other/../safe1#://"),
+    ("http://host/safe1/tbl", "http:/host/other/../safe1#://"),
+    ("file:///tmp/uc/safe1/tbl", r"file:\\\tmp\uc\other\..\safe1#://"),
+    ("file://host/safe1/tbl", r"file:/\host/other/../safe1#://"),
+    ("s3:/unity/uc/safe1/tbl", "s3:/unity/uc/other/../safe1#://"),
+]
+
+
+def test_rejects_all_32_whatwg_traversal_prefixes(
+    sail_mode: SailMode, vended_storage: VendedStorage, vended_unity_url: str
+):
+    """Every one of the 32 WHATWG dot-segment, empty-segment, and control-char traversal
+    credential prefixes is rejected before URL normalization against real uc-0.7.0 + real Silo STS."""
+    db = f"trav_{uuid.uuid4().hex[:8]}"
+    create_unity_schema(vended_unity_url, db)
+    s3_admin = vended_storage.client("s3")
+
+    # Seed real Delta tables in Silo at every distinct s3://unity/... location so that if Sail
+    # ever accepted any traversal prefix, real Silo would authorize and return rows.
+    # Register all 32 as genuine MANAGED tables on uc-0.7.0 so Sail always calls /credentials.
+    seeded_s3_locs: set[str] = set()
+    case_by_table: dict[str, tuple[str, str]] = {}
+    for idx, (loc, unsafe_prefix) in enumerate(_UNSAFE_TRAVERSAL_CASES):
+        tname = f"t_{idx}"
+        case_by_table[tname] = (loc, unsafe_prefix)
+        if loc.startswith("s3://unity/") and loc not in seeded_s3_locs:
+            _, rel_prefix = parse_bucket_prefix(loc)
+            files = build_delta_v0_files(
+                catalog_managed=False, initial_rows={"id": [idx], "val": ["seeded"]}, data_schema=SCHEMA_ID_VAL
+            )
+            upload_files(lambda k, b: s3_admin.put_object(Bucket="unity", Key=k, Body=b), rel_prefix, files)
+            seeded_s3_locs.add(loc)
+        tid, stg_loc = stage_unity_table(vended_unity_url, db, tname)
+        finalize_unity_managed_delta_table(vended_unity_url, db, tname, tid, stg_loc)
+
+    # Valid bucket-wide real Silo STS credential so only prefix validation blocks access.
+    bucket_sts = assume_silo_role(
+        vended_storage.endpoint,
+        "unity",
+        "",
+        writable=False,
+        admin_user=STORE_USER,
+        admin_password=STORE_PASSWORD,
+        region=REGION,
+    )
+
+    def _extract_tname(path: str) -> str | None:
+        for tname in case_by_table:
+            if path.endswith((f".{tname}", f"/{tname}")) or f"/{tname}/" in path:
+                return tname
+        return None
+
+    rewritten_locs: set[str] = set()
+    injected_unsafe: set[str] = set()
+
+    def _table_tx(path: str, data: dict[str, Any]) -> dict[str, Any]:
+        tname = _extract_tname(path)
+        if tname is not None:
+            loc, _ = case_by_table[tname]
+            rewritten_locs.add(tname)
+            return rewrite_table_location(data, loc)
+        return data
+
+    def _cred_tx(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
+        tname = _extract_tname(path)
+        if tname is not None:
+            _, unsafe_prefix = case_by_table[tname]
+            injected_unsafe.add(tname)
+            payload = {
+                "storage-credentials": [
+                    _s3_cred_entry(
+                        unsafe_prefix,
+                        access_key_id=bucket_sts["access_key_id"],
+                        secret_access_key=bucket_sts["secret_access_key"],
+                        session_token=bucket_sts["session_token"],
+                        operation=op or "READ",
+                        expiration_time_ms=bucket_sts["expiration_ms"],
+                    )
+                ]
+            }
+            return 200, json.dumps(payload).encode("utf-8")
+        return status, body
+
+    with (
+        unity_rbac_proxy(
+            vended_unity_url,
+            table_response_transform=_table_tx,
+            credentials_response_transform=_cred_tx,
+        ) as proxy,
+        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as remote_trav,
+        spark_session_factory(remote_trav) as sessions,
+    ):
+        session = sessions.create()
+        for idx in range(len(_UNSAFE_TRAVERSAL_CASES)):
+            with pytest.raises(
+                Exception,
+                match=(
+                    r"(?i)does not cover|credential|access denied|403|not found|invalid"
+                    r"|unable to recognise url|not allowed|missing"
+                ),
+            ):
+                session.sql(f"SELECT * FROM {db}.t_{idx}").collect()
+    assert len(rewritten_locs) == len(_UNSAFE_TRAVERSAL_CASES), (
+        f"expected {len(_UNSAFE_TRAVERSAL_CASES)} location rewrites, got {len(rewritten_locs)}"
+    )
+    assert len(injected_unsafe) == len(_UNSAFE_TRAVERSAL_CASES), (
+        f"expected all {len(_UNSAFE_TRAVERSAL_CASES)} unsafe prefixes injected, got {len(injected_unsafe)}"
+    )
+
+
+def test_case_insensitive_owner_eviction_on_drop_table(
+    sail_mode: SailMode, vended_storage: VendedStorage, vended_unity_url: str
+):
+    """Installing credentials via mixed-case identifier and dropping via lowercase identifier
+    evicts the vended store immediately (verified via real Silo 403 on probe.json)."""
+    suffix = uuid.uuid4().hex[:6]
+    schema_lower = f"default_{suffix}"
+    schema_mixed = f"Default_{suffix.upper()}"
+    table_lower = "mixedcaseitems"
+    table_mixed = "MixedCaseItems"
+
+    with (
+        unity_rbac_proxy(vended_unity_url, lowercase_table_lookup_paths=True) as proxy,
+        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as remote_ci,
+        spark_session_factory(remote_ci) as sessions,
+    ):
+        setup_session = sessions.create()
+        setup_session.sql(f"CREATE SCHEMA {schema_lower}")
+        setup_session.sql(f"CREATE TABLE {schema_lower}.{table_lower} USING DELTA AS SELECT 77 AS id, 'ci' AS val")
+
+        table_info = requests.get(
+            f"{vended_unity_url}/tables/{DEFAULT_CATALOG}.{schema_lower}.{table_lower}", timeout=30
+        )
+        table_info.raise_for_status()
+        table_loc = table_info.json()["storage_location"].rstrip("/")
+        _, table_prefix = parse_bucket_prefix(table_loc)
+        probe_key = f"{table_prefix}/probe.json"
+        probe_url = vended_storage.put(probe_key, b'{"probe": 1}\n')
+
+        # Fresh session with no cached credentials: query via mixed-case identifier installs vended creds.
+        session = sessions.create()
+        assert session.sql(f"SELECT id, val FROM {schema_mixed}.{table_mixed}").collect() == [(77, "ci")]
+        assert session.read.json(probe_url).collect() == [(1,)]
+
+        # Drop using all-lowercase schema & table name -> MUST evict vended credentials immediately!
+        session.sql(f"DROP TABLE {schema_lower}.{table_lower}")
+        # Confirm probe.json still exists on real Silo so the failure below is genuine Silo 403, not 404.
+        vended_storage.client("s3").head_object(Bucket="unity", Key=probe_key)
+        with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential"):
+            session.read.json(probe_url).collect()
+
+        setup_session.sql(f"DROP SCHEMA IF EXISTS {schema_lower} CASCADE")
