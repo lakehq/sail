@@ -136,14 +136,14 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
             };
             let unknown = matches!(answer, Ok(DeltaCommitOutcome::Unknown(_)));
             outcome_unknown |= unknown;
-            if (unknown || matches!(answer, Ok(DeltaCommitOutcome::Throttled(_))))
+            if (unknown || matches!(answer, Ok(DeltaCommitOutcome::Throttled { .. })))
                 && resends < MAX_COMMIT_RESENDS
             {
                 let base = COMMIT_RESEND_BACKOFF
                     .saturating_mul(1u32.checked_shl(resends).unwrap_or(u32::MAX));
                 let retry_after = match &answer {
-                    Ok(DeltaCommitOutcome::Throttled(message)) => {
-                        parse_retry_after_from_message(message)
+                    Ok(DeltaCommitOutcome::Throttled { retry_after, .. }) => {
+                        retry_after.map(|duration| duration.min(MAX_RETRY_AFTER))
                     }
                     _ => None,
                 };
@@ -474,15 +474,6 @@ const COMMIT_RESEND_BACKOFF: Duration = Duration::from_millis(200);
 /// Maximum `Retry-After` delay honored on throttled commit responses.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
-fn parse_retry_after_from_message(message: &str) -> Option<Duration> {
-    let lower = message.to_ascii_lowercase();
-    let (_, rest) = lower.split_once("retry-after")?;
-    let rest = rest.trim_start_matches(|c: char| c == ':' || c == '=' || c.is_ascii_whitespace());
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let secs = digits.parse::<u64>().ok()?;
-    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
-}
-
 fn retry_backoff_with_jitter(base: Duration, retry_after: Option<Duration>) -> Duration {
     let [random_byte, ..] = *Uuid::new_v4().as_bytes();
     let random_byte = u64::from(random_byte);
@@ -566,7 +557,7 @@ fn refusal(answer: CatalogResult<DeltaCommitOutcome>) -> CatalogError {
         Ok(DeltaCommitOutcome::BackfillRequired(message)) => {
             CatalogError::ResourceExhausted(message)
         }
-        Ok(DeltaCommitOutcome::Throttled(message)) => CatalogError::RateLimited(message),
+        Ok(DeltaCommitOutcome::Throttled { message, .. }) => CatalogError::RateLimited(message),
         Ok(DeltaCommitOutcome::Unknown(message)) => {
             CatalogError::CommitStateUnknown(message.into())
         }
@@ -1914,22 +1905,6 @@ mod tests {
 
     #[test]
     fn retry_backoff_honors_retry_after_and_applies_jitter() {
-        assert_eq!(
-            parse_retry_after_from_message("HTTP 429 Too Many Requests (Retry-After: 5)"),
-            Some(Duration::from_secs(5))
-        );
-        assert_eq!(
-            parse_retry_after_from_message(
-                "Unity Catalog Delta commit rate limited: HTTP 429; Retry-After: 7"
-            ),
-            Some(Duration::from_secs(7))
-        );
-        assert_eq!(
-            parse_retry_after_from_message("throttled retry-after=120"),
-            Some(MAX_RETRY_AFTER)
-        );
-        assert_eq!(parse_retry_after_from_message("HTTP 429 throttled"), None);
-
         let base = Duration::from_millis(200);
         for _ in 0..16 {
             let d = retry_backoff_with_jitter(base, None);

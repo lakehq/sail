@@ -173,6 +173,23 @@ impl OneLakeCatalogProvider {
         status
     }
 
+    fn normalize_resolved_table(
+        &self,
+        mut resolved: LakehouseResolvedTable,
+    ) -> LakehouseResolvedTable {
+        if matches!(self.config.api, OneLakeApiKind::Delta) {
+            if let Some(url) = resolved.status.location.take() {
+                resolved.status.location = Some(normalize_onelake_location(&url).unwrap_or(url));
+            }
+            if let Some(url) = resolved.execution.table_identity.table_uri.take() {
+                resolved.execution.table_identity.table_uri =
+                    Some(normalize_onelake_location(&url).unwrap_or(url));
+            }
+        }
+        resolved.initial_credentials = None;
+        resolved
+    }
+
     fn normalize_delta_database(&self, database: Vec<String>) -> Vec<String> {
         if database.first().is_some_and(|x| x == &self.catalog_name()) {
             database.into_iter().skip(1).collect()
@@ -374,12 +391,14 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
-        let (status, mut resolved) = self
+        let (status, resolved) = self
             .inner
             .get_lakehouse_table(database, table, request)
             .await?;
-        resolved.initial_credentials = None;
-        Ok((self.normalize_table_status(status), resolved))
+        Ok((
+            self.normalize_table_status(status),
+            self.normalize_resolved_table(resolved),
+        ))
     }
 
     async fn resolve_lakehouse_table(
@@ -389,12 +408,11 @@ impl CatalogProvider for OneLakeCatalogProvider {
         status: &TableStatus,
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<LakehouseResolvedTable> {
-        let mut resolved = self
+        let resolved = self
             .inner
             .resolve_lakehouse_table(database, table, status, request)
             .await?;
-        resolved.initial_credentials = None;
-        Ok(resolved)
+        Ok(self.normalize_resolved_table(resolved))
     }
 
     async fn plan_lakehouse_create(
@@ -407,7 +425,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
             .inner
             .plan_lakehouse_create(database, table, request)
             .await?;
-        plan.table.initial_credentials = None;
+        plan.table = self.normalize_resolved_table(plan.table);
         if let Some(staged) = &mut plan.staged {
             staged.initial_credentials = None;
         }
@@ -424,6 +442,12 @@ impl CatalogProvider for OneLakeCatalogProvider {
             .inner
             .begin_table_access(database, table, request)
             .await?;
+        if matches!(self.config.api, OneLakeApiKind::Delta)
+            && let Some(url) = session.context.table_identity.table_uri.take()
+        {
+            session.context.table_identity.table_uri =
+                Some(normalize_onelake_location(&url).unwrap_or(url));
+        }
         session.initial_credentials = None;
         Ok(session)
     }
@@ -1012,11 +1036,18 @@ mod tests {
                     columns: vec![],
                     comment: None,
                     constraints: vec![],
-                    location: Some(
+                    location: Some(if matches!(api, OneLakeApiKind::Delta) {
+                        "https://onelake.dfs.fabric.microsoft.com/workspace/item.Lakehouse/Tables/dbo/orders"
+                            .into()
+                    } else {
                         "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/orders"
-                            .into(),
-                    ),
-                    format: "iceberg".into(),
+                            .into()
+                    }),
+                    format: if matches!(api, OneLakeApiKind::Delta) {
+                        "delta".into()
+                    } else {
+                        "iceberg".into()
+                    },
                     partition_by: vec![],
                     sort_by: vec![],
                     bucket_by: None,
@@ -1039,6 +1070,14 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resolved.initial_credentials, None);
+            if matches!(api, OneLakeApiKind::Delta) {
+                let expected = "abfss://workspace@onelake.dfs.fabric.microsoft.com/item.Lakehouse/Tables/dbo/orders";
+                assert_eq!(resolved.status.location.as_deref(), Some(expected));
+                assert_eq!(
+                    resolved.execution.table_identity.table_uri.as_deref(),
+                    Some(expected)
+                );
+            }
         }
     }
 }

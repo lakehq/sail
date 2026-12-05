@@ -479,11 +479,8 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                         match source.get_table_storage_credentials(read_request).await {
                             Ok(Some(read_initial)) => {
                                 let s3_defaults = read_initial.credential.s3_endpoint().cloned();
-                                let fetch = make_fetch(
-                                    location.to_string(),
-                                    staging_table_id,
-                                    s3_defaults,
-                                );
+                                let fetch =
+                                    make_fetch(location.to_string(), staging_table_id, s3_defaults);
                                 let write_reason =
                                     format_not_issued_reason(&name, Some(&write_message));
                                 stores.report_refused(&owner, &name, &write_message);

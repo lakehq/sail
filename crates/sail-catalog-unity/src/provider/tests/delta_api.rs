@@ -905,16 +905,20 @@ async fn test_legacy_api_is_remembered_and_reports_its_own_error() {
             assert!(error.to_string().contains("legacy answer"), "{error}");
         }
         let table = format!("GET {DELTA_TABLE_PATH}");
-        assert_eq!(
-            received_targets(&server).await,
-            vec![
-                "GET /delta/v1/config?catalog=main&protocol-versions=1.0",
-                table.as_str(),
-                "GET /delta/preview/commits",
-                "GET /delta/preview/commits",
-            ],
-            "status {status}"
-        );
+        let expected_commits = if status == 500 {
+            2 * (1 + usize::try_from(MAX_LOAD_TABLE_RESENDS).unwrap())
+        } else {
+            2
+        };
+        let mut expected = vec![
+            "GET /delta/v1/config?catalog=main&protocol-versions=1.0",
+            table.as_str(),
+        ];
+        expected.extend(std::iter::repeat_n(
+            "GET /delta/preview/commits",
+            expected_commits,
+        ));
+        assert_eq!(received_targets(&server).await, expected, "status {status}");
     }
 }
 

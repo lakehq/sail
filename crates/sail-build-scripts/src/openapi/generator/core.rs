@@ -137,6 +137,15 @@ impl<'a> OpenApiGenerator<'a> {
                         Self::Sign(_) | Self::Request(_) => None,
                     }
                 }
+
+                /// Returns the response headers of an error response.
+                pub fn headers(&self) -> Option<&reqwest::header::HeaderMap> {
+                    match self {
+                        Self::Response(response) => Some(&response.headers),
+                        Self::Unknown(response) => Some(&response.headers),
+                        Self::Sign(_) | Self::Request(_) => None,
+                    }
+                }
             }
 
             /// The maximum length of an error response body that is read. The error is

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -60,10 +61,13 @@ pub struct StagedTableCreate {
     /// The ID of the staging table allocated by the catalog, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging_table_id: Option<String>,
-    /// The table properties for the storage metadata and the table in the catalog,
-    /// which include the properties that the catalog requires for the staged table.
+    /// The table properties for the storage metadata and the table in the catalog.
     #[serde(default)]
     pub properties: Vec<(String, String)>,
+    /// The Delta table properties that the catalog requires for the staged table,
+    /// enforced after Delta property canonicalization and option/table-property merging.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub required_properties: BTreeMap<String, String>,
     /// The Delta protocol that the catalog requires for the storage metadata.
     pub required_protocol: Option<DeltaProtocolInfo>,
     /// The first version of the Delta log created for the table.
@@ -79,6 +83,7 @@ impl fmt::Debug for StagedTableCreate {
         f.debug_struct("StagedTableCreate")
             .field("staging_table_id", &self.staging_table_id)
             .field("properties", &self.properties)
+            .field("required_properties", &self.required_properties)
             .field("required_protocol", &self.required_protocol)
             .field("created_metadata", &self.created_metadata)
             .field(
@@ -93,6 +98,7 @@ impl PartialEq for StagedTableCreate {
     fn eq(&self, other: &Self) -> bool {
         self.staging_table_id == other.staging_table_id
             && self.properties == other.properties
+            && self.required_properties == other.required_properties
             && self.required_protocol == other.required_protocol
             && self.created_metadata == other.created_metadata
     }
@@ -104,6 +110,7 @@ impl Hash for StagedTableCreate {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.staging_table_id.hash(state);
         self.properties.hash(state);
+        self.required_properties.hash(state);
         self.required_protocol.hash(state);
         self.created_metadata.hash(state);
     }
@@ -114,12 +121,14 @@ impl PartialOrd for StagedTableCreate {
         (
             &self.staging_table_id,
             &self.properties,
+            &self.required_properties,
             &self.required_protocol,
             &self.created_metadata,
         )
             .partial_cmp(&(
                 &other.staging_table_id,
                 &other.properties,
+                &other.required_properties,
                 &other.required_protocol,
                 &other.created_metadata,
             ))

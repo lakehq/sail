@@ -31,8 +31,7 @@ use crate::provider::{
 use crate::storage_credentials::{
     InitialStorageCredentials, install_create_plan_storage_credentials,
     install_execution_storage_credentials, install_replacement_storage_credentials,
-    install_table_storage_credentials,
-    remove_table_storage_credentials,
+    install_table_storage_credentials, remove_table_storage_credentials,
 };
 use crate::utils::{quote_names_if_needed, quote_namespace_if_needed};
 
@@ -1471,6 +1470,7 @@ async fn prepare_created_table_storage_metadata<C: SessionExtensionAccessor>(
             replace: false,
             lakehouse_table,
             staging_table_id: None,
+            required_properties: std::collections::BTreeMap::new(),
             required_protocol: None,
         },
     )
@@ -1537,6 +1537,11 @@ fn lake_source_create_table_info(
             .staged
             .as_ref()
             .and_then(|staged| staged.staging_table_id.clone()),
+        required_properties: options
+            .staged
+            .as_ref()
+            .map(|staged| staged.required_properties.clone())
+            .unwrap_or_default(),
         required_protocol: options
             .staged
             .as_ref()

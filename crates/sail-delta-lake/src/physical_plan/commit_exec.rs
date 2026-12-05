@@ -320,6 +320,7 @@ impl DeltaCommitExec {
             staged: Some(Box::new(StagedTableCreate {
                 staging_table_id,
                 properties: vec![],
+                required_properties: Default::default(),
                 required_protocol: None,
                 created_metadata: Some(created),
                 initial_credentials: None,

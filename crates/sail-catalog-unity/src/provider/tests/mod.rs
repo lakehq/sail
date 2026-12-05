@@ -1216,6 +1216,7 @@ pub(super) fn staged_delta_create_options() -> CreateTableOptions {
     options.staged = Some(Box::new(StagedTableCreate {
         staging_table_id: Some(DELTA_TABLE_ID.to_string()),
         properties: options.properties.clone(),
+        required_properties: std::collections::BTreeMap::new(),
         required_protocol: Some(DeltaProtocolInfo::default()),
         created_metadata: Some(delta_create_commit()),
         initial_credentials: None,

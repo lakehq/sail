@@ -22,7 +22,7 @@ use sail_catalog::provider::{
 use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableSort, LakehouseExecutionContext, LakehouseOperation,
-    TableColumnStatus, TableKind,
+    ReplacementAuthority, TableColumnStatus, TableKind,
 };
 use sail_common_datafusion::column_features::{
     ColumnFeatures, ColumnFeaturesBuilder, SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY,
@@ -873,8 +873,9 @@ impl PlanResolver<'_> {
                         let is_replace = matches!(mode, WriteMode::Replace { .. });
                         let supports_staged_ctas = if !is_replace && is_iceberg_rest && is_iceberg {
                             match data_source.as_ref() {
-                                Some(ds) => ds
-                                    .supports_staged_ctas(&self.ctx.state(), &sink_info.options)?,
+                                Some(ds) => {
+                                    ds.supports_staged_ctas(&self.ctx.state(), &sink_info.options)?
+                                }
                                 None => true,
                             }
                         } else {

@@ -8,7 +8,7 @@ use sail_catalog::provider::Namespace;
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::{
     S3Endpoint, StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_key,
-    canonical_storage_location,
+    canonical_storage_location, is_unsafe_decoded_path_segment,
 };
 
 use super::delta_api::{DeltaCommitApi, delta_error_message};
@@ -132,12 +132,13 @@ fn has_unsafe_path_tail(path_and_tail: &str, is_special_scheme: bool) -> bool {
             let Ok(decoded) = percent_encoding::percent_decode_str(segment).decode_utf8() else {
                 return true;
             };
-            if decoded.bytes().any(|b| b.is_ascii_control()) {
+            if is_unsafe_decoded_path_segment(&decoded) {
                 return true;
             }
-            decoded
-                .split(|c| c == '/' || (is_special_scheme && c == '\\'))
-                .any(|part| part.is_empty() || part == "." || part == "..")
+            is_special_scheme
+                && decoded
+                    .split(['/', '\\'])
+                    .any(|part| part.is_empty() || part == "." || part == "..")
         })
 }
 
@@ -354,14 +355,7 @@ pub(super) fn select_storage_credentials(
             let keys = (take("s3.access-key-id"), take("s3.secret-access-key"));
             let session_token = take("s3.session-token");
             if let Some(endpoint) = &endpoint {
-                let valid = reqwest::Url::parse(&endpoint.url).is_ok_and(|x| {
-                    matches!(x.scheme(), "http" | "https")
-                        && x.has_host()
-                        && x.username().is_empty()
-                        && x.password().is_none()
-                        && x.query().is_none()
-                        && x.fragment().is_none()
-                });
+                let valid = S3Endpoint::validate_url(&endpoint.url).is_ok();
                 let complete = match keys {
                     (Some(_), Some(_)) => true,
                     (None, None) => session_token.is_none(),

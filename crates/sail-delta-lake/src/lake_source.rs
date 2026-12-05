@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -71,7 +71,7 @@ use crate::spec::{
     Action, ColumnMappingMode, ColumnMetadataKey, CommitAction, DataType as DeltaDataType,
     DeltaOperation, Metadata, MetadataValue, Protocol, SaveMode, StructField, StructType,
     TableFeature, TableProperties, canonicalize_and_validate_table_properties,
-    route_table_property_key,
+    canonicalize_table_property_key, route_table_property_key,
 };
 use crate::table::{
     DeltaPinKey, DeltaSnapshot, PinnedSnapshotReload, catalog_managed_commit_context,
@@ -419,6 +419,7 @@ impl LakeSource for DeltaLakeSource {
             replace: true,
             lakehouse_table: Some(execution),
             staging_table_id: None,
+            required_properties: BTreeMap::new(),
             required_protocol: None,
         };
         self.create_table_metadata_inner(
@@ -1371,6 +1372,7 @@ impl DeltaLakeSource {
             replace,
             lakehouse_table,
             staging_table_id: _,
+            required_properties,
             required_protocol,
         } = info;
         let unity_required_protocol = required_protocol
@@ -1571,6 +1573,7 @@ impl DeltaLakeSource {
             partition_by: &partition_by,
             properties,
             catalog_managed_table_id: catalog_managed_table_id.as_deref(),
+            unity_required_properties: &required_properties,
             unity_required_protocol: unity_required_protocol.as_ref(),
             replace_snapshot: replace_snapshot.as_deref(),
             catalog_replace: replace_context.is_some(),
@@ -2573,16 +2576,21 @@ fn merge_explicit_table_properties(
 /// The other write options are not part of the table.
 fn delta_create_table_metadata_configuration(
     properties: Vec<(String, String)>,
+    unity_required_properties: &BTreeMap<String, String>,
 ) -> crate::spec::DeltaResult<HashMap<String, String>> {
     let (options, properties): (Vec<_>, Vec<_>) = properties
         .into_iter()
         .partition(|(key, _)| key.starts_with("option."));
     let mut configuration = canonicalize_and_validate_table_properties(
         options.into_iter().filter_map(|(key, value)| {
-            let key = key
-                .strip_prefix("option.")
-                .and_then(route_table_property_key)?;
-            Some((key, value))
+            let opt_key = key.strip_prefix("option.")?;
+            let routed = route_table_property_key(opt_key).or_else(|| {
+                unity_required_properties
+                    .keys()
+                    .find(|required| required.eq_ignore_ascii_case(opt_key))
+                    .cloned()
+            })?;
+            Some((routed, value))
         }),
     )?;
     merge_explicit_table_properties(
@@ -2590,6 +2598,32 @@ fn delta_create_table_metadata_configuration(
         canonicalize_and_validate_table_properties(properties)?,
     );
     Ok(configuration)
+}
+
+fn apply_unity_required_properties(
+    metadata_configuration: &mut HashMap<String, String>,
+    unity_required_properties: &BTreeMap<String, String>,
+) -> Result<()> {
+    for (key, required) in unity_required_properties {
+        let canonical_key = canonicalize_table_property_key(key).unwrap_or(key.as_str());
+        let existing = metadata_configuration
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(canonical_key))
+            .map(|(_, v)| v.as_str());
+        match existing {
+            Some(existing) if unity_fixed_property_matches(existing, required) => {}
+            Some(existing) => {
+                return plan_err!(
+                    "Unity Catalog requires the table property {key}={required} \
+                     for managed Delta tables, but it is set to {existing}"
+                );
+            }
+            None => {
+                metadata_configuration.insert(canonical_key.to_string(), required.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Converts the Delta protocol required by Unity Catalog for a staged managed table.
@@ -2681,6 +2715,7 @@ fn staged_table_protocol_and_metadata(
         partition_by: &table.partition_by,
         properties: table.properties.clone(),
         catalog_managed_table_id: Some(table_id),
+        unity_required_properties: &table.required_properties,
         unity_required_protocol: required_protocol.as_ref(),
         replace_snapshot: None,
         catalog_replace: false,
@@ -2695,6 +2730,7 @@ struct CreateTableMetadataSpec<'a> {
     partition_by: &'a [CatalogPartitionField],
     properties: Vec<(String, String)>,
     catalog_managed_table_id: Option<&'a str>,
+    unity_required_properties: &'a BTreeMap<String, String>,
     unity_required_protocol: Option<&'a Protocol>,
     replace_snapshot: Option<&'a DeltaSnapshot>,
     catalog_replace: bool,
@@ -2713,6 +2749,7 @@ fn create_table_protocol_and_metadata(
         partition_by,
         properties,
         catalog_managed_table_id,
+        unity_required_properties,
         unity_required_protocol,
         replace_snapshot,
         catalog_replace,
@@ -2739,8 +2776,12 @@ fn create_table_protocol_and_metadata(
     } else {
         (comment, properties)
     };
-    let mut metadata_configuration = delta_create_table_metadata_configuration(properties)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let mut metadata_configuration =
+        delta_create_table_metadata_configuration(properties, unity_required_properties)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    if replace_snapshot.is_none() {
+        apply_unity_required_properties(&mut metadata_configuration, unity_required_properties)?;
+    }
     validate_delta_retention_properties(config, &metadata_configuration)?;
     if let Some(snapshot) = replace_snapshot {
         metadata_configuration =
@@ -3987,6 +4028,7 @@ mod tests {
                     replace: false,
                     lakehouse_table: Some(context),
                     staging_table_id: None,
+                    required_properties: BTreeMap::new(),
                     required_protocol: required_protocol
                         .map(serde_json::from_value)
                         .transpose()
@@ -4142,6 +4184,7 @@ mod tests {
             replace: false,
             lakehouse_table: None,
             staging_table_id: None,
+            required_properties: BTreeMap::new(),
             required_protocol: Some(
                 serde_json::from_value(required_protocol)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?,
@@ -4538,6 +4581,7 @@ mod tests {
             replace,
             lakehouse_table: None,
             staging_table_id: None,
+            required_properties: BTreeMap::new(),
             required_protocol: None,
         };
         let commit = |version: i64| {
@@ -4645,6 +4689,7 @@ mod tests {
             replace,
             lakehouse_table: None,
             staging_table_id: None,
+            required_properties: BTreeMap::new(),
             required_protocol: None,
         };
         let schema = |version: i64| {
@@ -4762,6 +4807,7 @@ mod tests {
             replace,
             lakehouse_table,
             staging_table_id: None,
+            required_properties: BTreeMap::new(),
             required_protocol: None,
         };
         DeltaLakeSource
@@ -5217,13 +5263,17 @@ mod tests {
     #[test]
     fn create_table_metadata_configuration_prefers_tblproperties_over_options_regardless_of_case()
     -> Result<()> {
+        let empty_required = BTreeMap::new();
         for _ in 0..32 {
-            let configuration = delta_create_table_metadata_configuration(vec![
-                ("option.delta.appendOnly".to_string(), "true".to_string()),
-                ("DELTA.APPENDONLY".to_string(), "false".to_string()),
-                ("option.delta.customKey".to_string(), "opt".to_string()),
-                ("DELTA.CUSTOMKEY".to_string(), "prop".to_string()),
-            ])
+            let configuration = delta_create_table_metadata_configuration(
+                vec![
+                    ("option.delta.appendOnly".to_string(), "true".to_string()),
+                    ("DELTA.APPENDONLY".to_string(), "false".to_string()),
+                    ("option.delta.customKey".to_string(), "opt".to_string()),
+                    ("DELTA.CUSTOMKEY".to_string(), "prop".to_string()),
+                ],
+                &empty_required,
+            )
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
             assert_eq!(
                 configuration.get("delta.appendOnly").map(String::as_str),
@@ -5286,8 +5336,9 @@ mod tests {
                 if include_option {
                     ddl_props.push(("option.delta.appendOnly".to_string(), "true".to_string()));
                 }
-                let configuration = delta_create_table_metadata_configuration(ddl_props)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let configuration =
+                    delta_create_table_metadata_configuration(ddl_props, &BTreeMap::new())
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 assert_eq!(
                     configuration.get("CustomKey").map(String::as_str),
                     Some("a")
@@ -5343,12 +5394,16 @@ mod tests {
 
     #[test]
     fn explicit_tblproperty_removes_all_case_variants_from_options() -> Result<()> {
+        let empty_required = BTreeMap::new();
         for _ in 0..32 {
-            let configuration = delta_create_table_metadata_configuration(vec![
-                ("option.delta.customKey".to_string(), "1".to_string()),
-                ("option.DELTA.CUSTOMKEY".to_string(), "2".to_string()),
-                ("Delta.CustomKey".to_string(), "3".to_string()),
-            ])
+            let configuration = delta_create_table_metadata_configuration(
+                vec![
+                    ("option.delta.customKey".to_string(), "1".to_string()),
+                    ("option.DELTA.CUSTOMKEY".to_string(), "2".to_string()),
+                    ("Delta.CustomKey".to_string(), "3".to_string()),
+                ],
+                &empty_required,
+            )
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
             assert_eq!(configuration.len(), 1, "{configuration:?}");
             assert_eq!(
@@ -5880,6 +5935,7 @@ mod tests {
                     replace: true,
                     lakehouse_table: Some(make_execution(&plain_url, "leg_ddl", "plain-id")),
                     staging_table_id: None,
+                    required_properties: BTreeMap::new(),
                     required_protocol: None,
                 },
             )
@@ -5916,6 +5972,7 @@ mod tests {
                     replace: true,
                     lakehouse_table: Some(make_execution(&plain_url, "leg_ddl", "plain-id")),
                     staging_table_id: None,
+                    required_properties: BTreeMap::new(),
                     required_protocol: None,
                 },
             )
@@ -5952,6 +6009,7 @@ mod tests {
                     replace: true,
                     lakehouse_table: Some(make_execution(&plain_url, "leg_ddl", "plain-id")),
                     staging_table_id: None,
+                    required_properties: BTreeMap::new(),
                     required_protocol: None,
                 },
             )
@@ -6054,6 +6112,7 @@ mod tests {
                     replace: true,
                     lakehouse_table: Some(make_execution(&plain_url, "leg_ddl", "plain-id")),
                     staging_table_id: None,
+                    required_properties: BTreeMap::new(),
                     required_protocol: None,
                 },
             )
@@ -6424,6 +6483,7 @@ mod tests {
             identity: None,
             metadata: BTreeMap::new(),
         }];
+        let empty_required = BTreeMap::new();
         let (_, created_upper) = create_table_protocol_and_metadata(CreateTableMetadataSpec {
             config: state.config(),
             declared_schema: &arrow_schema,
@@ -6435,6 +6495,7 @@ mod tests {
                 ("CustomKey".to_string(), "v".to_string()),
             ],
             catalog_managed_table_id: Some("staged-id"),
+            unity_required_properties: &empty_required,
             unity_required_protocol: None,
             replace_snapshot: None,
             catalog_replace: false,
@@ -6457,6 +6518,7 @@ mod tests {
             partition_by: &[],
             properties: vec![("COMMENT".to_string(), "prop_ignored".to_string())],
             catalog_managed_table_id: Some("staged-id"),
+            unity_required_properties: &empty_required,
             unity_required_protocol: None,
             replace_snapshot: None,
             catalog_replace: false,
@@ -6474,6 +6536,7 @@ mod tests {
             partition_by: &[],
             properties: vec![("owner".to_string(), "team-a".to_string())],
             catalog_managed_table_id: Some("ext-id"),
+            unity_required_properties: &empty_required,
             unity_required_protocol: None,
             replace_snapshot: Some(&ext_snapshot),
             catalog_replace: false,

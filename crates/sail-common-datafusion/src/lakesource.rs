@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -75,6 +76,9 @@ pub struct LakeSourceCreateTableInfo {
     pub lakehouse_table: Option<LakehouseExecutionContext>,
     /// The ID of the staging table allocated by the catalog, when creating a staged table.
     pub staging_table_id: Option<String>,
+    /// The Delta table properties that the catalog requires for the storage metadata of a
+    /// table it staged.
+    pub required_properties: BTreeMap<String, String>,
     /// The Delta protocol that the catalog requires for the storage metadata of a table
     /// it staged.
     pub required_protocol: Option<DeltaProtocolInfo>,

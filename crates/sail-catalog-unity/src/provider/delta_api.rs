@@ -21,7 +21,7 @@ use tokio::sync::OnceCell;
 use super::commit::delta_ratified_commits_from_load_table;
 use super::{UnityCatalogProvider, request_error};
 use crate::data_type::flatten_spark_field_metadata;
-use crate::delta_gen;
+use crate::{delta_gen, r#gen};
 
 /// The highest version of the Unity Catalog Delta REST API supported by the client.
 const DELTA_API_PROTOCOL_VERSIONS: &str = "1.0";
@@ -64,6 +64,57 @@ pub(super) fn parse_retry_after(value: &str) -> Option<Duration> {
     Some(Duration::from_millis(ms))
 }
 
+/// Extracts and parses an HTTP `Retry-After` header value (delta-seconds or HTTP-date).
+pub(super) fn retry_after_header(headers: Option<&reqwest::header::HeaderMap>) -> Option<Duration> {
+    headers?
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()
+        .and_then(parse_retry_after)
+}
+
+/// Common error inspection interface for OpenAPI client errors eligible for idempotent
+/// read retries.
+pub(super) trait ApiRetryError {
+    fn status(&self) -> Option<reqwest::StatusCode>;
+    fn headers(&self) -> Option<&reqwest::header::HeaderMap>;
+    fn request_error(&self) -> Option<&reqwest::Error>;
+}
+
+impl<E> ApiRetryError for delta_gen::ApiError<E> {
+    fn status(&self) -> Option<reqwest::StatusCode> {
+        delta_gen::ApiError::status(self)
+    }
+
+    fn headers(&self) -> Option<&reqwest::header::HeaderMap> {
+        delta_gen::ApiError::headers(self)
+    }
+
+    fn request_error(&self) -> Option<&reqwest::Error> {
+        match self {
+            Self::Request(error) => Some(error),
+            Self::Sign(_) | Self::Response(_) | Self::Unknown(_) => None,
+        }
+    }
+}
+
+impl<E> ApiRetryError for r#gen::ApiError<E> {
+    fn status(&self) -> Option<reqwest::StatusCode> {
+        r#gen::ApiError::status(self)
+    }
+
+    fn headers(&self) -> Option<&reqwest::header::HeaderMap> {
+        r#gen::ApiError::headers(self)
+    }
+
+    fn request_error(&self) -> Option<&reqwest::Error> {
+        match self {
+            Self::Request(error) => Some(error),
+            Self::Sign(_) | Self::Response(_) | Self::Unknown(_) => None,
+        }
+    }
+}
+
 /// Computes an exponential backoff duration with small jitter (`0.75..=1.0` of the nominal
 /// schedule) so concurrent callers do not synchronize retries.
 pub(super) fn jittered_backoff(resends: u32) -> Duration {
@@ -83,33 +134,24 @@ pub(super) fn jittered_backoff(resends: u32) -> Duration {
 /// when the failure is not transient: timeouts, connection failures, responses whose body
 /// cannot be read to the end, server errors other than 501, and 429, whose `Retry-After`
 /// header is followed.
-fn transient_failure_delay<E>(error: &delta_gen::ApiError<E>, resends: u32) -> Option<Duration> {
-    let (status, headers) = match error {
-        delta_gen::ApiError::Request(error) => {
-            if error.is_timeout()
-                || error.is_connect()
-                || error.is_request()
-                || error.is_body()
-                || error.is_decode()
-            {
-                return Some(jittered_backoff(resends));
-            }
-            (error.status()?, None)
-        }
-        delta_gen::ApiError::Response(response) => (response.status, Some(&response.headers)),
-        delta_gen::ApiError::Unknown(response) => (response.status, Some(&response.headers)),
-        delta_gen::ApiError::Sign(_) => return None,
-    };
+fn transient_failure_delay<E: ApiRetryError>(error: &E, resends: u32) -> Option<Duration> {
+    if let Some(req_err) = error.request_error()
+        && (req_err.is_timeout()
+            || req_err.is_connect()
+            || req_err.is_request()
+            || req_err.is_body()
+            || req_err.is_decode())
+    {
+        return Some(jittered_backoff(resends));
+    }
+    let status = error.status()?;
     let transient = status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || (status.is_server_error() && status != reqwest::StatusCode::NOT_IMPLEMENTED);
     if !transient {
         return None;
     }
-    let retry_after = headers
-        .and_then(|headers| headers.get(reqwest::header::RETRY_AFTER))
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_retry_after)
-        .map(|duration| duration.min(MAX_RETRY_AFTER));
+    let retry_after =
+        retry_after_header(error.headers()).map(|duration| duration.min(MAX_RETRY_AFTER));
     Some(retry_after.unwrap_or_else(|| jittered_backoff(resends)))
 }
 
@@ -136,12 +178,12 @@ pub(super) async fn load_table_or_probed(
     }
 }
 
-/// Sends a request that reads from the Delta REST API, again after a transient failure
-/// since reading is idempotent.
-pub(super) async fn get_with_resends<T, E, F, Fut>(mut load: F) -> Result<T, delta_gen::ApiError<E>>
+/// Sends an idempotent read request again after a transient failure.
+pub(super) async fn get_with_resends<T, E, F, Fut>(mut load: F) -> Result<T, E>
 where
+    E: ApiRetryError,
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, delta_gen::ApiError<E>>>,
+    Fut: Future<Output = Result<T, E>>,
 {
     let mut resends = 0u32;
     let mut timeout_resends = 0u32;
@@ -151,7 +193,9 @@ where
             && resends < MAX_LOAD_TABLE_RESENDS
             && let Some(delay) = transient_failure_delay(error, resends)
         {
-            let timeout = matches!(error, delta_gen::ApiError::Request(e) if e.is_timeout());
+            let timeout = error
+                .request_error()
+                .is_some_and(reqwest::Error::is_timeout);
             if !timeout || timeout_resends < MAX_LOAD_TABLE_TIMEOUT_RESENDS {
                 timeout_resends = timeout_resends.saturating_add(u32::from(timeout));
                 tokio::time::sleep(delay).await;

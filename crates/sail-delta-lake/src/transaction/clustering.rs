@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::conflict_checker::WinningCommitSummary;
 use super::effective_protocol_and_metadata_for_commit;
-use crate::schema::effective_column_mapping_mode;
+use crate::schema::{column_mapping_mode, effective_column_mapping_mode};
 use crate::spec::{
     Action, ColumnMappingMode, ColumnName, CommitAction, CommitConflictError, DataType, DeltaError,
     DeltaOperation, DeltaResult, DomainMetadata, Metadata, Protocol, StructType, TableFeature,

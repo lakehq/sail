@@ -514,6 +514,7 @@ impl LakeSource for IcebergLakeSource {
             replace,
             lakehouse_table,
             staging_table_id: _,
+            required_properties: _,
             required_protocol: _,
         } = info;
         let catalog_table = lakehouse_table

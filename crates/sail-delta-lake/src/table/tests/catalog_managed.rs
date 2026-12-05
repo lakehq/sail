@@ -230,7 +230,10 @@ fn commit_answer(error: CatalogError) -> CatalogResult<DeltaCommitOutcome> {
         CatalogError::ResourceExhausted(message) => {
             Ok(DeltaCommitOutcome::BackfillRequired(message))
         }
-        CatalogError::RateLimited(message) => Ok(DeltaCommitOutcome::Throttled(message)),
+        CatalogError::RateLimited(message) => Ok(DeltaCommitOutcome::Throttled {
+            message,
+            retry_after: None,
+        }),
         CatalogError::CommitStateUnknown(error) => {
             Ok(DeltaCommitOutcome::Unknown(error.to_string()))
         }

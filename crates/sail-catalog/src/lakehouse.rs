@@ -3,12 +3,10 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::time::Duration;
 
 pub use sail_common_datafusion::catalog::delta::DeltaRatifiedCommit;
-use sail_common_datafusion::catalog::delta::{
-    DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY, DeltaRatifiedCommits,
-    unity_table_id_value,
-};
+use sail_common_datafusion::catalog::delta::{DeltaRatifiedCommits, unity_table_id_value};
 use sail_common_datafusion::catalog::{
     CapabilityFingerprint, CatalogProviderId, CatalogTableIdentity, CommitAuthority,
     LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
@@ -322,7 +320,10 @@ pub enum DeltaCommitOutcome {
     /// and reported to it.
     BackfillRequired(String),
     /// The catalog throttled the request, which can be sent again.
-    Throttled(String),
+    Throttled {
+        message: String,
+        retry_after: Option<Duration>,
+    },
     /// The catalog did not tell whether it ratified the commit (a server error, a timeout, or
     /// a network error).
     Unknown(String),
@@ -602,8 +603,12 @@ fn resolved_table_id(format: &LakehouseFormat, properties: &[(String, String)]) 
 }
 
 fn is_unity_delta_table(properties: &[(String, String)]) -> bool {
-    property_value(properties, DELTA_UNITY_TABLE_ID_KEY).is_some()
-        || property_value(properties, DELTA_UNITY_TABLE_ID_LEGACY_KEY).is_some()
+    unity_table_id_value(
+        properties
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    )
+    .is_some()
 }
 
 fn has_iceberg_catalog_marker(properties: &[(String, String)]) -> bool {

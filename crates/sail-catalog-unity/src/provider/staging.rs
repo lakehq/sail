@@ -3,7 +3,7 @@
 //! Unity Catalog Delta table staging, creation registration, and atomic in-place
 //! table replacement (`stage_table_replacement`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{
@@ -17,12 +17,12 @@ use sail_catalog::provider::{
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
     DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY, DeltaCatalogManaged,
-    DeltaCreatedVersion, DeltaProtocolInfo,
+    DeltaCreatedVersion, DeltaProtocolInfo, unity_table_id_value,
 };
 use sail_common_datafusion::catalog::{
     CommitAuthority, ExistingCatalogSchema, LakehouseFormat, LakehouseOperation,
     ReplacementAuthority, StorageAccess, TableColumnStatus, TableKind, TableReplacement,
-    TableStatus, TableStorageCredentials, identity_partition_fields,
+    TableStatus, TableStorageCredentials, canonical_storage_location, identity_partition_fields,
 };
 use sail_common_datafusion::column_features::ColumnFeaturesBuilder;
 
@@ -53,6 +53,7 @@ pub(super) struct DeltaStagedTable {
     pub table_id: String,
     pub location: String,
     pub properties: Vec<(String, String)>,
+    pub required_properties: BTreeMap<String, String>,
     pub required_protocol: DeltaProtocolInfo,
     pub initial_credentials: Option<TableStorageCredentials>,
 }
@@ -63,15 +64,38 @@ impl UnityCatalogProvider {
         database: &Namespace,
         table: &str,
         mut plan: LakehouseCreatePlan,
+        is_write_precondition: bool,
     ) -> CatalogResult<LakehouseCreatePlan> {
         let status = self.get_table(database, table).await?;
-        if let TableKind::Table {
-            location: Some(location),
+        if is_write_precondition {
+            plan.table = self
+                .resolve_lakehouse_table(
+                    database,
+                    table,
+                    &status,
+                    ResolveLakehouseTableRequest {
+                        catalog_table: plan.table.execution.catalog_table.clone(),
+                        operation: LakehouseOperation::Write,
+                        requested_format: None,
+                        options: vec![],
+                    },
+                )
+                .await?;
+        } else if let TableKind::Table {
+            location,
+            properties,
             ..
-        } = status.kind
+        } = &status.kind
         {
-            plan.table.status.location = Some(location.clone());
-            plan.table.execution.table_identity.table_uri = Some(location);
+            if let Some(location) = location.clone() {
+                plan.table.status.location = Some(location.clone());
+                plan.table.execution.table_identity.table_uri = Some(location);
+            }
+            if let Some(table_id) =
+                unity_table_id_value(properties.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            {
+                plan.table.execution.table_identity.table_id = Some(table_id.to_string());
+            }
         }
         plan.materialization = LakehouseCreateMaterialization::None;
         Ok(plan)
@@ -106,10 +130,12 @@ impl UnityCatalogProvider {
                 == DeltaCommitApi::V1
             {
                 let ignore_if_exists = request.options.mode.ignore_if_exists();
+                let is_write_precondition = request.options.is_write_precondition;
                 let Some(DeltaStagedTable {
                     table_id,
                     location,
                     properties,
+                    required_properties,
                     required_protocol,
                     initial_credentials,
                 }) = self
@@ -130,7 +156,7 @@ impl UnityCatalogProvider {
                     }
                     // The table was created concurrently, so the existing table is used.
                     return self
-                        .finalize_existing_create_plan(database, table, plan)
+                        .finalize_existing_create_plan(database, table, plan, is_write_precondition)
                         .await;
                 };
                 plan.table.status.location = Some(location.clone());
@@ -139,6 +165,7 @@ impl UnityCatalogProvider {
                 plan.staged = Some(Box::new(StagedTableCreate {
                     staging_table_id: Some(table_id),
                     properties,
+                    required_properties,
                     required_protocol: Some(required_protocol),
                     created_metadata: None,
                     initial_credentials,
@@ -168,7 +195,7 @@ impl UnityCatalogProvider {
                     {
                         // The table was created concurrently, so the existing table is used.
                         return self
-                            .finalize_existing_create_plan(database, table, plan)
+                            .finalize_existing_create_plan(database, table, plan, true)
                             .await;
                     }
                     Err(e) => return Err(e),
@@ -301,10 +328,11 @@ impl UnityCatalogProvider {
                 .as_ref()
                 .is_none_or(|state| state.catalog_managed != DeltaCatalogManaged::No);
 
-        let existing_table_id = existing_properties
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY))
-            .map(|(_, v)| v.as_str());
+        let existing_table_id = unity_table_id_value(
+            existing_properties
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        );
         if is_catalog_managed
             && let Some(expected_id) = existing_table_id
             && let Some((key, _)) = definition.properties.iter().find(|(k, v)| {
@@ -436,8 +464,9 @@ impl UnityCatalogProvider {
 
     /// Creates a staging table for a managed Delta table with the Delta REST API.
     ///
-    /// Returns the staging table ID, location, create-table properties extended with the
-    /// server-required properties, required protocol, and initial storage credentials.
+    /// Returns the staging table ID, location, caller properties with the table ID,
+    /// server-required properties (enforced by `sail-delta-lake` after property
+    /// canonicalization), required protocol, and initial storage credentials.
     /// Returns `Ok(None)` if the table already exists.
     async fn create_delta_staging_table(
         &self,
@@ -486,49 +515,20 @@ impl UnityCatalogProvider {
                     && !key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
             })
             .collect::<Vec<_>>();
-        let mut required_properties = required_properties
+        // Collect non-null server-required properties (excluding `io.unitycatalog.tableId`)
+        // verbatim for `sail-delta-lake`, which canonicalizes Delta property aliases and
+        // enforces `TBLPROPERTIES` vs `OPTIONS` precedence before writing version 0.
+        // Entries with `None` are writer-generated when the protocol needs the property.
+        let required_properties: BTreeMap<String, String> = required_properties
             .unwrap_or_default()
             .into_iter()
-            .filter(|(key, _)| !key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY))
-            .collect::<Vec<_>>();
-        required_properties.sort();
-        for (key, required) in required_properties {
-            // `TBLPROPERTIES` takes precedence over `OPTIONS` (`option.<key>`).
-            let explicit = properties
-                .iter()
-                .rfind(|(k, _)| !k.starts_with("option.") && k.eq_ignore_ascii_case(&key))
-                .map(|(_, v)| v.as_str());
-            let from_option = properties
-                .iter()
-                .rfind(|(k, _)| {
-                    k.strip_prefix("option.")
-                        .is_some_and(|opt| opt.eq_ignore_ascii_case(&key))
-                })
-                .map(|(_, v)| v.as_str());
-            let existing = explicit.or(from_option);
-            match (existing, required) {
-                // The value is generated by the writer of version 0 of the table when the
-                // protocol of the table needs the property. The server checks the value
-                // when the table is registered with the properties of version 0.
-                (_, None) => {}
-                (Some(existing), Some(required))
-                    if required_property_matches(existing, &required) =>
-                {
-                    // Ensure the bare table property is present when matched only via `option.*`,
-                    // so non-`delta.*` server-required properties are not dropped when building v0.
-                    if explicit.is_none() {
-                        properties.push((key, required));
-                    }
-                }
-                (Some(existing), Some(required)) => {
-                    return Err(CatalogError::InvalidArgument(format!(
-                        "Unity Catalog requires the table property {key}={required} \
-                         for managed Delta tables, but it is set to {existing}"
-                    )));
-                }
-                (None, Some(required)) => properties.push((key, required)),
-            }
-        }
+            .filter_map(|(key, required)| {
+                (!key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY))
+                    .then_some(required)
+                    .flatten()
+                    .map(|value| (key, value))
+            })
+            .collect();
         let initial_credentials =
             select_storage_credentials(credentials, &location, StorageAccess::ReadWrite)?;
         properties.push((DELTA_UNITY_TABLE_ID_KEY.to_string(), table_id.clone()));
@@ -550,6 +550,7 @@ impl UnityCatalogProvider {
             table_id,
             location,
             properties,
+            required_properties,
             required_protocol,
             initial_credentials,
         }))
@@ -788,24 +789,17 @@ pub(super) fn delta_create_table_request(
     })
 }
 
-/// Compares a caller-supplied property value against a server-required value, comparing
-/// boolean literals case-insensitively (`TRUE` == `true`).
-fn required_property_matches(existing: &str, required: &str) -> bool {
-    existing == required
-        || ((required.eq_ignore_ascii_case("true") || required.eq_ignore_ascii_case("false"))
-            && existing.eq_ignore_ascii_case(required))
-}
-
-/// Whether the two locations refer to the same directory. A local path is compared
-/// with and without the `file` scheme.
-fn is_same_location(left: &str, right: &str) -> bool {
+/// Whether the two locations refer to the same storage directory, normalizing equivalent
+/// cloud schemes (`s3a`/`s3`, `gcs`/`gs`, `abfss`/`abfs`, `wasbs`/`wasb`), trailing slashes,
+/// and local paths with or without the `file` scheme.
+pub(super) fn is_same_location(left: &str, right: &str) -> bool {
     let normalize = |location: &str| {
-        let location = location.trim_end_matches('/');
-        let location = location
-            .strip_prefix("file://")
-            .or_else(|| location.strip_prefix("file:"))
-            .unwrap_or(location);
-        location.to_string()
+        let trimmed = location.trim();
+        if trimmed.starts_with('/') {
+            canonical_storage_location(&format!("file://{trimmed}"))
+        } else {
+            canonical_storage_location(trimmed)
+        }
     };
     normalize(left) == normalize(right)
 }

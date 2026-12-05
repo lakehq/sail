@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::time::Duration;
+
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{
     DeltaCommitOutcome, DeltaRatifiedCommit, DeltaRatifiedCommitResponse,
@@ -1323,7 +1325,13 @@ async fn test_delta_commit_errors_from_delta_api() {
     }
     let outcome = commit(10).await.unwrap();
     assert!(
-        matches!(&outcome, DeltaCommitOutcome::Throttled(msg) if !msg.contains("Retry-After")),
+        matches!(
+            &outcome,
+            DeltaCommitOutcome::Throttled {
+                retry_after: None,
+                ..
+            }
+        ),
         "{outcome:?}"
     );
     // The commit is not ratified when the table does not exist.
@@ -1476,6 +1484,17 @@ async fn test_delta_commit_429_propagates_retry_after_header() {
         .mount(&server)
         .await;
 
+    // 429 without a `Retry-After` header whose body mentions `retry-after: 600` must not
+    // spoof a retry delay.
+    Mock::given(method("POST"))
+        .and(path(DELTA_TABLE_PATH))
+        .and(wiremock::matchers::body_partial_json(serde_json::json!({
+            "updates": [{"commit": {"version": 23}}]
+        })))
+        .respond_with(ResponseTemplate::new(429).set_body_string("slow down retry-after: 600"))
+        .mount(&server)
+        .await;
+
     let provider = mock_provider(&server, "main");
     let database = Namespace::try_from(vec!["default"]).unwrap();
     let commit = async |version: i64| {
@@ -1491,17 +1510,87 @@ async fn test_delta_commit_429_propagates_retry_after_header() {
 
     let outcome = commit(20).await;
     assert!(
-        matches!(&outcome, DeltaCommitOutcome::Throttled(msg) if msg.contains("Retry-After: 7")),
+        matches!(
+            &outcome,
+            DeltaCommitOutcome::Throttled {
+                retry_after: Some(delay),
+                ..
+            } if *delay == Duration::from_secs(7)
+        ),
         "{outcome:?}"
     );
     let outcome = commit(21).await;
     assert!(
-        matches!(&outcome, DeltaCommitOutcome::Throttled(msg) if msg.contains("Retry-After: 12")),
+        matches!(
+            &outcome,
+            DeltaCommitOutcome::Throttled {
+                retry_after: Some(delay),
+                ..
+            } if *delay == Duration::from_secs(12)
+        ),
         "{outcome:?}"
     );
     let outcome = commit(22).await;
     assert!(
-        matches!(&outcome, DeltaCommitOutcome::Throttled(msg) if msg.contains("Retry-After: ")),
+        matches!(
+            &outcome,
+            DeltaCommitOutcome::Throttled {
+                retry_after: Some(delay),
+                ..
+            } if *delay >= Duration::from_secs(5) && *delay <= Duration::from_secs(10)
+        ),
         "{outcome:?}"
+    );
+    let outcome = commit(23).await;
+    assert!(
+        matches!(
+            &outcome,
+            DeltaCommitOutcome::Throttled {
+                retry_after: None,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_legacy_delta_get_commits_retries_transient_503() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/delta/preview/commits"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("temporarily unavailable"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/delta/preview/commits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "latest_table_version": 2,
+            "commits": [{
+                "version": 2,
+                "timestamp": 1700000000002i64,
+                "file_name": "00000000000000000002.uuid.json",
+                "file_size": 100,
+                "file_modification_timestamp": 1700000000002i64
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let provider = mock_provider(&server, "main").with_legacy_delta_api();
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let response = provider
+        .get_delta_ratified_commits(&database, "events", delta_ratified_commit_request(0, None))
+        .await
+        .unwrap();
+    assert_eq!(response.latest_table_version, 2);
+    assert_eq!(response.commits.len(), 1);
+    assert_eq!(
+        received_targets(&server).await,
+        vec![
+            "GET /delta/preview/commits".to_string(),
+            "GET /delta/preview/commits".to_string(),
+        ]
     );
 }
