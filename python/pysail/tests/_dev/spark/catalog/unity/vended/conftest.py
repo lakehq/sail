@@ -178,12 +178,7 @@ class UnityRbacProxy:
     fail_table_create_status: int | None = None
     lowercase_table_lookup_paths: bool = False
     credential_requests: list[tuple[str, str, int]] = field(default_factory=list)
-    all_requests: list[tuple[str, str, str, int]] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
-
-    def record_request(self, method: str, path: str, query: str, status: int) -> None:
-        with self.lock:
-            self.all_requests.append((method, path, query, status))
 
     def record_credential_request(self, path: str, operation: str, status: int) -> None:
         with self.lock:
@@ -199,20 +194,9 @@ class UnityRbacProxy:
         with self.lock:
             return list(self.credential_requests)
 
-    def snapshot_requests(self) -> list[tuple[str, str, str, int]]:
-        with self.lock:
-            return list(self.all_requests)
-
     def clear_requests(self) -> None:
         with self.lock:
             self.credential_requests.clear()
-            self.all_requests.clear()
-
-
-def _encode_override(payload: dict | bytes) -> tuple[bytes, str]:
-    if isinstance(payload, bytes):
-        return payload, "application/json"
-    return json.dumps(payload).encode("utf-8"), "application/json"
 
 
 def _strip_constraints(payload: object) -> object:
@@ -260,10 +244,9 @@ def _proxy_handler(upstream_origin: str, proxy: UnityRbacProxy) -> type[BaseHTTP
                         override = proxy.read_override
                 if override is not None:
                     status, payload = override
-                    body, content_type = _encode_override(payload)
+                    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
                     proxy.record_credential_request(unquoted_path, operation, status)
-                    proxy.record_request(method, unquoted_path, parsed.query, status)
-                    self._send(status, body, [("Content-Type", content_type)])
+                    self._send(status, body, [("Content-Type", "application/json")])
                     return
 
             content_length = int(self.headers.get("Content-Length") or 0)
@@ -280,7 +263,6 @@ def _proxy_handler(upstream_origin: str, proxy: UnityRbacProxy) -> type[BaseHTTP
                         }
                     }
                 ).encode("utf-8")
-                proxy.record_request(method, unquoted_path, parsed.query, status)
                 self._send(status, body, [("Content-Type", "application/json")])
                 return
 
@@ -346,7 +328,6 @@ def _proxy_handler(upstream_origin: str, proxy: UnityRbacProxy) -> type[BaseHTTP
                         data = proxy.table_response_transform(unquoted_path, data)
                     resp_body = json.dumps(data).encode("utf-8")
 
-            proxy.record_request(method, unquoted_path, parsed.query, resp_status)
             self._send(resp_status, resp_body, resp_headers)
 
         def _send(self, status: int, body: bytes, headers: list[tuple[str, str]]) -> None:

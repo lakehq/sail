@@ -65,20 +65,6 @@ _BEARER_SECRET = "SUPER-SECRET-UC-BEARER-TOKEN-999"
 
 
 @pytest.fixture(scope="module")
-def unity_fault_proxy(
-    unity_rest_url: str,
-    unity_catalog_initialized: None,
-) -> Generator[UnityFaultProxy, None, None]:
-    """Start a thin reverse proxy over the real Unity Catalog container (both uc-0.7.0 and uc-0.4.0)."""
-    del unity_catalog_initialized
-    proxy = UnityFaultProxy(unity_rest_url)
-    try:
-        yield proxy
-    finally:
-        proxy.close()
-
-
-@pytest.fixture(scope="module")
 def remote(unity_fault_proxy: UnityFaultProxy) -> Generator[str, None, None]:
     catalogs = [
         f'{{name="sail", type="unity", uri="{unity_fault_proxy.url_for("main")}", '
@@ -730,14 +716,14 @@ def test_catalog_managed_v1_discovery_validation_corrupt_missing_retry_and_check
     unity_uses_delta_api: bool,  # noqa: FBT001
     database: str,
 ) -> None:
-    """Covers published catalogManaged overriding catalog No (2a), wrong-version / version gap rejection (2d),
-    corrupt published log on CM=No failing ALTER without writes (2e), V1 missing _delta_log error naming
-    table & location (2f), 1-shot pre-ratify 500 resending exact same staged commit file (4c), and
-    obstructed v1 suppressing checkpoint at checkpointInterval=2 with v3 ICT resolved from staged v2 (4g)."""
+    """Verify published catalogManaged overriding catalog No, wrong-version / version gap rejection,
+    corrupt published log on CM=No failing ALTER without writes, V1 missing _delta_log error naming
+    table and location, 1-shot pre-ratify 500 resending the exact same staged commit file, and
+    obstructed v1 suppressing checkpoint at checkpointInterval=2 with v3 ICT resolved from staged v2."""
     _require_v1(unity_uses_delta_api)
     unity_fault_proxy.reset()
     try:
-        # 2a. Published catalogManaged protocol overrides catalog reporting No (delta.feature.catalogManaged stripped).
+        # Published catalogManaged protocol overrides catalog reporting No (delta.feature.catalogManaged stripped).
         ovr_tbl = f"{database}.ovr_no"
         spark.sql(f"CREATE TABLE {ovr_tbl} (id INT, val STRING) USING delta")
         spark.sql(f"INSERT INTO {ovr_tbl} VALUES (1, 'v1')")
@@ -774,7 +760,7 @@ def test_catalog_managed_v1_discovery_validation_corrupt_missing_retry_and_check
         assert _rows(spark, f"SELECT id, val FROM {ovr_tbl} ORDER BY id") == [(1, "v1")]
         unity_fault_proxy.reset()
 
-        # 2d. Wrong-version filename / version gap (v0 -> v2 missing v1) rejected cleanly!
+        # Wrong-version filename / version gap (v0 -> v2 missing v1) rejected cleanly.
         bad_ver = f"{database}.bad_ver"
         spark.sql(f"CREATE TABLE {bad_ver} (id INT, val STRING) USING delta")
         spark.sql(f"INSERT INTO {bad_ver} VALUES (1, 'v1')")
@@ -811,7 +797,7 @@ def test_catalog_managed_v1_discovery_validation_corrupt_missing_retry_and_check
             spark.sql(f"SELECT * FROM {bad_ver}").collect()
         unity_fault_proxy.reset()
 
-        # 2e. Corrupt published log on CM=No managed table fails ALTER & writes nothing (ZERO proxy).
+        # Corrupt published log on CM=No managed table fails ALTER and writes nothing.
         corrupt_ncm = f"{database}.corrupt_ncm"
         stg = requests.post(
             f"{unity_rest_url}/staging-tables",
@@ -836,7 +822,7 @@ def test_catalog_managed_v1_discovery_validation_corrupt_missing_retry_and_check
         after_files = sorted(str(p.relative_to(ncm_path)) for p in ncm_path.rglob("*"))
         assert after_files == before_files
 
-        # 2f. V1 missing _delta_log names BOTH table and location and writes NOTHING (ZERO proxy).
+        # V1 missing _delta_log names both table and location and writes nothing.
         v1_nolog = f"{database}.v1_nolog"
         spark.sql(f"CREATE TABLE {v1_nolog} (id INT) USING delta")
         nolog_loc_str = _table_location(spark, v1_nolog)
@@ -849,7 +835,7 @@ def test_catalog_managed_v1_discovery_validation_corrupt_missing_retry_and_check
         assert str(nolog_path) in msg_nl
         assert not (nolog_path / "_delta_log").exists()
 
-        # 4c. 1-shot pre-ratify 500 keeps staged file & retries exact same staged filename (`fn0 == fn1`).
+        # 1-shot pre-ratify 500 keeps staged file and retries the exact same staged filename (`fn0 == fn1`).
         t_retry = f"{database}.t_unk_retry"
         spark.sql(f"CREATE TABLE {t_retry} (id INT, val STRING) USING delta")
         unity_fault_proxy.reset()
@@ -878,7 +864,7 @@ def test_catalog_managed_v1_discovery_validation_corrupt_missing_retry_and_check
         assert fn0 == fn1
         assert _rows(spark, f"SELECT id, val FROM {t_retry}") == [(3, "resent_same")]
 
-        # 4g. Obstructed v1 suppresses checkpoint at checkpointInterval=2 & v3 resolves ICT from staged v2 (ZERO proxy).
+        # Obstructed v1 suppresses checkpoint at checkpointInterval=2 and v3 resolves ICT from staged v2.
         t_ckpt = f"{database}.t_ckpt_obs"
         spark.sql(
             f"CREATE TABLE {t_ckpt} (id INT, val STRING) USING delta TBLPROPERTIES ('delta.checkpointInterval' = '2')"
@@ -915,29 +901,29 @@ def test_catalog_managed_v1_reconciliation_scenarios(
     unity_uses_delta_api: bool,  # noqa: FBT001
     database: str,
 ) -> None:
-    """Covers filesystem-vs-catalog commit reconciliation scenarios S1&5, S3, S4a, S4b, and S6 on real uc-0.7.0."""
+    """Verify filesystem-vs-catalog commit reconciliation scenarios on real uc-0.7.0."""
     _require_v1(unity_uses_delta_api)
     unity_fault_proxy.reset()
     spark_b = SparkSession.builder.remote(remote).create()
     try:
-        # S1 & S5: Published commit of another writer / overwritten corrupt published commit stops backfill
-        # and reports the blocking commit path without overwriting the foreign file!
-        s1_tbl = f"{database}.s1_other"
-        spark.sql(f"CREATE TABLE {s1_tbl} (id INT, val STRING) USING delta")
-        s1_loc = _location_to_path(_table_location(spark, s1_tbl))
-        v1_s1 = _delta_commit_file(s1_loc, 1)
-        v1_s1.mkdir(parents=True)
+        # Published commit of another writer / overwritten corrupt published commit stops backfill
+        # and reports the blocking commit path without overwriting the foreign file.
+        foreign_pub_tbl = f"{database}.foreign_pub_other"
+        spark.sql(f"CREATE TABLE {foreign_pub_tbl} (id INT, val STRING) USING delta")
+        foreign_pub_loc = _location_to_path(_table_location(spark, foreign_pub_tbl))
+        v1_foreign = _delta_commit_file(foreign_pub_loc, 1)
+        v1_foreign.mkdir(parents=True)
         try:
-            spark.sql(f"INSERT INTO {s1_tbl} VALUES (2, 'ratified')")
+            spark.sql(f"INSERT INTO {foreign_pub_tbl} VALUES (2, 'ratified')")
         finally:
-            shutil.rmtree(v1_s1)
+            shutil.rmtree(v1_foreign)
         other_bytes = b'{"commitInfo":{"txnId":"different-writer","operation":"WRITE"}}\n'
-        v1_s1.write_bytes(other_bytes)
+        v1_foreign.write_bytes(other_bytes)
         unity_fault_proxy.add_rule(
             FaultRule(
                 route_tag="main",
                 method="POST",
-                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/s1_other"),
+                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/foreign_pub_other"),
                 action="respond",
                 status=429,
                 body=delta_error_bytes("ResourceExhaustedException", 429, "unbackfilled commit limit reached"),
@@ -945,19 +931,19 @@ def test_catalog_managed_v1_reconciliation_scenarios(
             )
         )
         with pytest.raises(Exception, match=r"(?i)00000000000000000001\.json|publish|backfill|limit"):
-            spark.sql(f"INSERT INTO {s1_tbl} VALUES (3, 'blocked')")
-        assert v1_s1.read_bytes() == other_bytes
+            spark.sql(f"INSERT INTO {foreign_pub_tbl} VALUES (3, 'blocked')")
+        assert v1_foreign.read_bytes() == other_bytes
         unity_fault_proxy.reset()
 
-        # S3: Rewritten published JSONL (CRLF + trailing blank line + reordered JSON keys) recognized as ratified!
-        s3_tbl = f"{database}.s3_rewritten"
-        spark.sql(f"CREATE TABLE {s3_tbl} (id INT, val STRING) USING delta")
-        s3_loc = _location_to_path(_table_location(spark, s3_tbl))
-        v1_s3 = _delta_commit_file(s3_loc, 1)
-        v1_s3.mkdir(parents=True)
+        # Rewritten published JSONL (CRLF + trailing blank line + reordered JSON keys) recognized as ratified.
+        rewritten_tbl = f"{database}.rewritten_pub"
+        spark.sql(f"CREATE TABLE {rewritten_tbl} (id INT, val STRING) USING delta")
+        rewritten_loc = _location_to_path(_table_location(spark, rewritten_tbl))
+        v1_rewritten = _delta_commit_file(rewritten_loc, 1)
+        v1_rewritten.mkdir(parents=True)
         try:
-            spark.sql(f"INSERT INTO {s3_tbl} VALUES (2, 'rew')")
-            (staged_v1,) = _staged_delta_commit_files(s3_loc, 1)
+            spark.sql(f"INSERT INTO {rewritten_tbl} VALUES (2, 'rew')")
+            (staged_v1,) = _staged_delta_commit_files(rewritten_loc, 1)
             raw_rf1 = staged_v1.read_bytes()
             reordered_lines = [
                 json.dumps(json.loads(line), sort_keys=True)
@@ -967,18 +953,18 @@ def test_catalog_managed_v1_reconciliation_scenarios(
             rewritten_bytes = ("\r\n".join(reordered_lines) + "\r\n\r\n").encode("utf-8")
 
             def _swap_block_for_rewritten() -> None:
-                if v1_s3.is_dir():
-                    shutil.rmtree(v1_s3)
-                v1_s3.write_bytes(rewritten_bytes)
+                if v1_rewritten.is_dir():
+                    shutil.rmtree(v1_rewritten)
+                v1_rewritten.write_bytes(rewritten_bytes)
 
             # Keep v1 blocked on attempt 1 so Sail does not backfill beforehand; when proxy returns 429,
             # replace the block with the rewritten CRLF/reordered JSONL so reconciliation recognizes it as
-            # ratified, sends set-latest-backfilled-version=1, and commits v2 cleanly!
+            # ratified, sends set-latest-backfilled-version=1, and commits v2 cleanly.
             unity_fault_proxy.add_rule(
                 FaultRule(
                     route_tag="main",
                     method="POST",
-                    path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/s3_rewritten"),
+                    path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/rewritten_pub"),
                     action="respond",
                     status=429,
                     body=delta_error_bytes("ResourceExhaustedException", 429, "please backfill"),
@@ -986,37 +972,37 @@ def test_catalog_managed_v1_reconciliation_scenarios(
                     remaining=1,
                 )
             )
-            spark.sql(f"INSERT INTO {s3_tbl} VALUES (3, 'after_rew')")
+            spark.sql(f"INSERT INTO {rewritten_tbl} VALUES (3, 'after_rew')")
         finally:
-            if v1_s3.is_dir():
-                shutil.rmtree(v1_s3)
-        assert 2 in _published_versions(s3_loc)
-        s3_posts = [
+            if v1_rewritten.is_dir():
+                shutil.rmtree(v1_rewritten)
+        assert 2 in _published_versions(rewritten_loc)
+        rewritten_posts = [
             json.loads(r.body.decode("utf-8"))
             for r in unity_fault_proxy.records("main")
             if r.method == "POST"
             and "/delta/v1/" in r.rel_path
-            and urlsplit(r.rel_path).path.endswith("/tables/s3_rewritten")
+            and urlsplit(r.rel_path).path.endswith("/tables/rewritten_pub")
         ]
         assert any(
             u.get("action") == "set-latest-backfilled-version" and u.get("latest-published-version") == 1
-            for post in s3_posts
+            for post in rewritten_posts
             for u in post.get("updates", [])
-        ), s3_posts
-        assert _rows(spark, f"SELECT id, val FROM {s3_tbl} ORDER BY id") == [(2, "rew"), (3, "after_rew")]
+        ), rewritten_posts
+        assert _rows(spark, f"SELECT id, val FROM {rewritten_tbl} ORDER BY id") == [(2, "rew"), (3, "after_rew")]
         unity_fault_proxy.reset()
 
-        # S4a: Losing staged commit after 500 unknown outcome (another writer won v1 and its staged file
-        # is missing from storage) -> non-blind INSERT OVERWRITE conflicts immediately!
-        s4a_tbl = f"{database}.s4_lost"
-        spark.sql(f"CREATE TABLE {s4a_tbl} (id INT, val STRING) USING delta")
-        s4a_loc = _location_to_path(_table_location(spark, s4a_tbl))
+        # Losing staged commit after 500 unknown outcome (another writer won v1 and its staged file
+        # is missing from storage) -> non-blind INSERT OVERWRITE conflicts immediately.
+        lost_overwrite_tbl = f"{database}.lost_overwrite"
+        spark.sql(f"CREATE TABLE {lost_overwrite_tbl} (id INT, val STRING) USING delta")
+        lost_overwrite_loc = _location_to_path(_table_location(spark, lost_overwrite_tbl))
 
         def _other_wins_v1_missing_staged(record: RecordedRequest) -> None:
             payload = json.loads(record.body.decode("utf-8"))
             my_fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
-            spark_b.sql(f"INSERT INTO {s4a_tbl} VALUES (50, 'winner')").collect()
-            for staged_path in _staged_delta_commit_files(s4a_loc, 1):
+            spark_b.sql(f"INSERT INTO {lost_overwrite_tbl} VALUES (50, 'winner')").collect()
+            for staged_path in _staged_delta_commit_files(lost_overwrite_loc, 1):
                 if staged_path.name != my_fname:
                     staged_path.unlink()
 
@@ -1024,7 +1010,7 @@ def test_catalog_managed_v1_reconciliation_scenarios(
             FaultRule(
                 route_tag="main",
                 method="POST",
-                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/s4_lost"),
+                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/lost_overwrite"),
                 action="respond",
                 status=500,
                 body=delta_error_bytes("InternalError", 500, "unknown 500 while other won"),
@@ -1033,14 +1019,14 @@ def test_catalog_managed_v1_reconciliation_scenarios(
             )
         )
         with pytest.raises(Exception, match=r"(?i)conflict|concurrent|version"):
-            spark.sql(f"INSERT OVERWRITE {s4a_tbl} VALUES (51, 'should_conflict')")
+            spark.sql(f"INSERT OVERWRITE {lost_overwrite_tbl} VALUES (51, 'should_conflict')")
         unity_fault_proxy.reset()
 
-        # S4b: Winning writer's v1 is published & backfilled in UC (commits=[], latest-table-version=1) ->
-        # blind append after 500 Lost rebases cleanly to v2!
-        s4b_tbl = f"{database}.s4_lost_rebase"
-        spark.sql(f"CREATE TABLE {s4b_tbl} (id INT, val STRING) USING delta")
-        s4b_loc = _location_to_path(_table_location(spark, s4b_tbl))
+        # Winning writer's v1 is published & backfilled in UC (commits=[], latest-table-version=1) ->
+        # blind append after 500 Lost rebases cleanly to v2.
+        lost_rebase_tbl = f"{database}.lost_rebase"
+        spark.sql(f"CREATE TABLE {lost_rebase_tbl} (id INT, val STRING) USING delta")
+        lost_rebase_loc = _location_to_path(_table_location(spark, lost_rebase_tbl))
 
         def _strip_v1_commit(
             _record: RecordedRequest,
@@ -1057,8 +1043,8 @@ def test_catalog_managed_v1_reconciliation_scenarios(
         def _other_wins_v1_backfilled(record: RecordedRequest) -> None:
             payload = json.loads(record.body.decode("utf-8"))
             my_fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
-            spark_b.sql(f"INSERT INTO {s4b_tbl} VALUES (50, 'winner')").collect()
-            for staged_path in _staged_delta_commit_files(s4b_loc, 1):
+            spark_b.sql(f"INSERT INTO {lost_rebase_tbl} VALUES (50, 'winner')").collect()
+            for staged_path in _staged_delta_commit_files(lost_rebase_loc, 1):
                 if staged_path.name != my_fname:
                     staged_path.unlink()
             # Keep v1 stripped from UC's unbackfilled commits across both reconciliation and rebase reloads,
@@ -1067,7 +1053,7 @@ def test_catalog_managed_v1_reconciliation_scenarios(
                 FaultRule(
                     route_tag="main",
                     method="GET",
-                    path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/s4_lost_rebase"),
+                    path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/lost_rebase"),
                     action="response_transform",
                     response_transform=_strip_v1_commit,
                     remaining=None,
@@ -1078,7 +1064,7 @@ def test_catalog_managed_v1_reconciliation_scenarios(
             FaultRule(
                 route_tag="main",
                 method="POST",
-                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/s4_lost_rebase"),
+                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/lost_rebase"),
                 action="respond",
                 status=500,
                 body=delta_error_bytes("InternalError", 500, "unknown 500 while other won"),
@@ -1086,29 +1072,30 @@ def test_catalog_managed_v1_reconciliation_scenarios(
                 remaining=1,
             )
         )
-        spark.sql(f"INSERT INTO {s4b_tbl} VALUES (51, 'rebased_after_lost')")
-        assert _rows(spark, f"SELECT id, val FROM {s4b_tbl} ORDER BY id") == [
+        spark.sql(f"INSERT INTO {lost_rebase_tbl} VALUES (51, 'rebased_after_lost')")
+        assert _rows(spark, f"SELECT id, val FROM {lost_rebase_tbl} ORDER BY id") == [
             (50, "winner"),
             (51, "rebased_after_lost"),
         ]
         unity_fault_proxy.reset()
 
-        # S6: Staged commit externally published to 000...001.json (and backfilled so commits=[] with
-        # latest-table-version=1) before 500 unknown outcome -> recognized as ratified by content comparison!
-        s6_tbl = f"{database}.s6_ext_pub"
-        spark.sql(f"CREATE TABLE {s6_tbl} (id INT, val STRING) USING delta")
-        s6_loc = _location_to_path(_table_location(spark, s6_tbl))
+        # Staged commit externally published to 000...001.json (and backfilled so commits=[] with
+        # latest-table-version=1) before 500 unknown outcome -> recognized as ratified by content comparison.
+        ext_pub_tbl = f"{database}.ext_pub_ratified"
+        spark.sql(f"CREATE TABLE {ext_pub_tbl} (id INT, val STRING) USING delta")
+        ext_pub_loc = _location_to_path(_table_location(spark, ext_pub_tbl))
 
         def _external_publish_and_backfill(record: RecordedRequest) -> None:
             payload = json.loads(record.body.decode("utf-8"))
             fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
-            staged_bytes = (s6_loc / "_delta_log" / "_staged_commits" / fname).read_bytes()
-            _delta_commit_file(s6_loc, 1).write_bytes(staged_bytes)
+            staged_bytes = (ext_pub_loc / "_delta_log" / "_staged_commits" / fname).read_bytes()
+            _delta_commit_file(ext_pub_loc, 1).write_bytes(staged_bytes)
             unity_fault_proxy.add_rule(
                 FaultRule(
                     route_tag="main",
                     method="GET",
-                    path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/s6_ext_pub"),
+                    path_predicate=lambda p: "/delta/v1/" in p
+                    and urlsplit(p).path.endswith("/tables/ext_pub_ratified"),
                     action="response_transform",
                     response_transform=_strip_v1_commit,
                     remaining=None,
@@ -1119,7 +1106,7 @@ def test_catalog_managed_v1_reconciliation_scenarios(
             FaultRule(
                 route_tag="main",
                 method="POST",
-                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/s6_ext_pub"),
+                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/ext_pub_ratified"),
                 action="forward_then_respond",
                 status=500,
                 body=delta_error_bytes("InternalError", 500, "500 after external publish"),
@@ -1127,8 +1114,8 @@ def test_catalog_managed_v1_reconciliation_scenarios(
                 remaining=1,
             )
         )
-        spark.sql(f"INSERT INTO {s6_tbl} VALUES (60, 'ext_published')")
-        assert _rows(spark, f"SELECT id, val FROM {s6_tbl} ORDER BY id") == [(60, "ext_published")]
+        spark.sql(f"INSERT INTO {ext_pub_tbl} VALUES (60, 'ext_published')")
+        assert _rows(spark, f"SELECT id, val FROM {ext_pub_tbl} ORDER BY id") == [(60, "ext_published")]
     finally:
         unity_fault_proxy.reset()
         spark_b.stop()
@@ -1141,12 +1128,12 @@ def test_legacy_uc_multipage_bootstrap_ctas_adopt_and_no_credentials(
     unity_uses_delta_api: bool,  # noqa: FBT001
     database: str,
 ) -> None:
-    """Legacy uc-0.4.0: multi-page GET /delta/preview/commits (2b), missing _delta_log v0 bootstrap (2g),
-    CTAS adopting pre-existing v0 column-mapping physical names & partition dir (3a), and zero /credentials (4e)."""
+    """Legacy uc-0.4.0: multi-page GET /delta/preview/commits, missing _delta_log v0 bootstrap,
+    CTAS adopting pre-existing v0 column-mapping physical names and partition dir, and zero /credentials calls."""
     _require_legacy(unity_uses_delta_api)
     unity_fault_proxy.reset()
     try:
-        # 2b. Legacy multi-page GET /delta/preview/commits (proxy slices real commits to page size 1,
+        # Legacy multi-page GET /delta/preview/commits (proxy slices real commits to page size 1,
         # keeping real latest_table_version=3)!
         mp_tbl = f"{database}.mp_tbl"
         spark.sql(f"CREATE TABLE {mp_tbl} (id INT, val STRING) USING delta")
@@ -1194,7 +1181,7 @@ def test_legacy_uc_multipage_bootstrap_ctas_adopt_and_no_credentials(
         assert len(get_commits_calls) >= 3, f"expected >=3 paginated commit pages, got {len(get_commits_calls)}"
         unity_fault_proxy.reset()
 
-        # 2g. Legacy uc-0.4.0 missing _delta_log bootstraps v0 on read!
+        # Legacy uc-0.4.0 missing _delta_log bootstraps v0 on read.
         leg_boot = f"{database}.leg_boot"
         stg = requests.post(
             f"{unity_rest_url}/staging-tables",
@@ -1219,7 +1206,7 @@ def test_legacy_uc_multipage_bootstrap_ctas_adopt_and_no_credentials(
         assert _rows(spark, f"SELECT id FROM {leg_boot}") == []
         assert _delta_commit_file(boot_path, 0).is_file()
 
-        # 3a. Legacy uc-0.4.0 CTAS adopts pre-existing v0 column-mapping physical names & partition dir!
+        # Legacy uc-0.4.0 CTAS adopts pre-existing v0 column-mapping physical names and partition dir.
         mapped_fields = [
             {
                 "name": "id",
@@ -1293,7 +1280,7 @@ def test_legacy_uc_multipage_bootstrap_ctas_adopt_and_no_credentials(
         pq_names = pq.read_schema(pq_files[0]).names
         assert "phys_id_col" in pq_names, pq_names
 
-        # #29 (4e): Legacy uc-0.4.0 never calls /credentials!
+        # Legacy uc-0.4.0 never calls /credentials.
         assert not [r for r in unity_fault_proxy.records("main") if "/credentials" in r.rel_path]
     finally:
         unity_fault_proxy.reset()
@@ -1313,7 +1300,7 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
     unity_fault_proxy.reset()
     created_catalogs: list[str] = []
     try:
-        # 2a. Single-flight coalescing: 8 concurrent queries on a brand-new real UC catalog with 80ms-delayed /config -> 1 hit!
+        # Single-flight coalescing: 8 concurrent queries on a brand-new real UC catalog with 80ms-delayed /config -> 1 hit.
         sf_cat = f"sfcat_{uuid.uuid4().hex[:6]}"
         create_uc_catalog(unity_rest_url, sf_cat, unity_storage_root / sf_cat)
         created_catalogs.append(sf_cat)
@@ -1346,7 +1333,7 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
         assert len(config_hits) == 1, f"expected single-flight /delta/v1/config hit == 1, got {len(config_hits)}"
         unity_fault_proxy.reset()
 
-        # 2b. Missing catalog 404 NoSuchCatalogException is NOT cached; creating catalog via POST /catalogs
+        # Missing catalog 404 NoSuchCatalogException is not cached; creating catalog via POST /catalogs
         #     on real uc-0.7.0 succeeds via V1 afterward!
         missing_cat = f"misscat_{uuid.uuid4().hex[:6]}"
         with pytest.raises(Exception, match=r"(?i)not found|catalog"):
@@ -1364,7 +1351,7 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
         )
         assert not [r for r in unity_fault_proxy.records("main") if "/delta/preview/commits" in r.rel_path]
 
-        # 2c. Refused /delta/v1/config (403) + 503->200 fallback load_table probe caches V1, and
+        # Refused /delta/v1/config (403) + 503->200 fallback load_table probe caches V1, and
         #     reuse_cat reuses probed load_table with ZERO duplicate requests ([503, 200])!
         refuse_cat = f"refcat_{uuid.uuid4().hex[:6]}"
         create_uc_catalog(unity_rest_url, refuse_cat, unity_storage_root / refuse_cat)
@@ -1448,7 +1435,7 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
         ]
         assert [r.status for r in reuse_load_reqs] == [503, 200]
 
-        # 2d. Pre-header TCP drop AND mid-body truncated TCP drop (partial_body) on load_table are retried!
+        # Pre-header TCP drop and mid-body truncated TCP drop (partial_body) on load_table are retried.
         unity_fault_proxy.add_rule(
             FaultRule(
                 route_tag="main",
@@ -1472,7 +1459,7 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
         )
         assert _rows(spark, f"SELECT id, val FROM {refuse_cat}.db.t1") == [(3, "reused")]
 
-        # 2e. Any 200 /delta/v1/config body (even minimal arbitrary JSON) enables V1!
+        # Any 200 /delta/v1/config body (even minimal arbitrary JSON) enables V1.
         any200_cat = f"any200_{uuid.uuid4().hex[:6]}"
         create_uc_catalog(unity_rest_url, any200_cat, unity_storage_root / any200_cat)
         created_catalogs.append(any200_cat)
@@ -1491,7 +1478,7 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
         )
         assert _rows(spark, f"SELECT id, val FROM {any200_cat}.db.t1") == [(4, "any200")]
 
-        # 2f. Confirmed V1 surfaces 501, while 400 UnsupportedTableFormatException falls back cleanly!
+        # Confirmed V1 surfaces 501, while 400 UnsupportedTableFormatException falls back cleanly.
         unity_fault_proxy.add_rule(
             FaultRule(
                 route_tag="main",
@@ -1635,7 +1622,7 @@ def test_pagination_loop_guard_large_404_bearer_redaction_and_commit_errors(
     _require_v1(unity_uses_delta_api)
     unity_fault_proxy.reset()
     try:
-        # 3a. Repeated next_page_token fails cleanly instead of looping infinitely.
+        # Repeated next_page_token fails cleanly instead of looping infinitely.
         unity_fault_proxy.add_rule(
             FaultRule(
                 route_tag="bearer_cat",
@@ -1671,7 +1658,7 @@ def test_pagination_loop_guard_large_404_bearer_redaction_and_commit_errors(
             spark.sql(f"SHOW TABLES IN bearer_cat.{database}").collect()
         unity_fault_proxy.reset()
 
-        # 3b. >4096B 404 error body does not fail unexpectedly and never leaks bearer token!
+        # >4096B 404 error body does not fail unexpectedly and never leaks bearer token.
         big_body = "x" * 6000
         unity_fault_proxy.add_rule(
             FaultRule(
@@ -1688,7 +1675,7 @@ def test_pagination_loop_guard_large_404_bearer_redaction_and_commit_errors(
             spark.sql(f"SELECT * FROM bearer_cat.{database}.big404").collect()
         assert _BEARER_SECRET not in str(exc_404.value)
 
-        # 3c. table-uuid mismatch, invalid latest-table-version (-2), and omitted latest-table-version!
+        # table-uuid mismatch, invalid latest-table-version (-2), and omitted latest-table-version.
         meta_tbl = f"bearer_cat.{database}.meta_check"
         spark.sql(f"CREATE TABLE {meta_tbl} (id INT, val STRING) USING delta")
         spark.sql(f"INSERT INTO {meta_tbl} VALUES (1, 'ok')")
@@ -1743,7 +1730,7 @@ def test_pagination_loop_guard_large_404_bearer_redaction_and_commit_errors(
         )
         assert _rows(spark, f"SELECT id, val FROM {meta_tbl} ORDER BY id") == [(1, "ok"), (2, "v2")]
 
-        # 3d. Commit error matrix (400, 401, 403, 404, 501) + 429 Retry-After (delta-seconds "1" & RFC 2822 HTTP-date)!
+        # Commit error matrix (400, 401, 403, 404, 501) + 429 Retry-After (delta-seconds "1" & RFC 2822 HTTP-date).
         commit_tbl = f"bearer_cat.{database}.commit_err"
         spark.sql(f"CREATE TABLE {commit_tbl} (id INT) USING delta")
 
@@ -1818,12 +1805,12 @@ def test_staging_errors_redaction_recovery_required_protocol_and_properties(
     unity_uses_delta_api: bool,  # noqa: FBT001
     database: str,
 ) -> None:
-    """Malformed-200 staging secret redaction (4a), IF NOT EXISTS skipping redundant GET /tables + 409 fallback (4c),
-    and invalid/future required-protocol & required-properties conflict enforcement (4d)."""
+    """Malformed-200 staging secret redaction, IF NOT EXISTS skipping redundant GET /tables + 409 fallback,
+    and invalid/future required-protocol and required-properties conflict enforcement."""
     _require_v1(unity_uses_delta_api)
     unity_fault_proxy.reset()
     try:
-        # 4a. Malformed 200 staging response containing secret canary MUST NOT leak the canary!
+        # Malformed 200 staging response containing secret canary must not leak the canary.
         canary = "STAGING-CRED-CANARY-SECRET-XYZ"
         unity_fault_proxy.add_rule(
             FaultRule(
@@ -1840,7 +1827,7 @@ def test_staging_errors_redaction_recovery_required_protocol_and_properties(
             spark.sql(f"CREATE TABLE {database}.bad_stg (id INT) USING delta")
         assert canary not in str(exc_stg.value)
 
-        # 4c. CREATE TABLE IF NOT EXISTS skips redundant GET /tables after POST /staging-tables,
+        # CREATE TABLE IF NOT EXISTS skips redundant GET /tables after POST /staging-tables,
         #     and falls back to GET /tables on 409 AlreadyExistsException race!
         unity_fault_proxy.clear_records()
         spark.sql(f"CREATE TABLE IF NOT EXISTS {database}.no_preempt (id INT) USING delta")
@@ -1887,7 +1874,7 @@ def test_staging_errors_redaction_recovery_required_protocol_and_properties(
             for r in race_reqs[post_create_idx + 1 :]
         ), f"expected fallback GET /tables after 409 race, got {race_reqs}"
 
-        # 4d. Invalid/future required-protocol and required-properties conflict on real staging response!
+        # Invalid/future required-protocol and required-properties conflict on real staging response.
         def _is_staging(p: str) -> bool:
             return "/delta/v1/" in p and urlsplit(p).path.endswith("/staging-tables")
 

@@ -7,8 +7,8 @@
 Tests Sail end-to-end against real OSS Unity Catalog (`uc-0.7.0`), real `fake-gcs-server`
 fronted by `gcs_bearer_proxy` (enforcing `Authorization: Bearer`), and real Azurite
 (natively validating genuine HMAC-SHA256 Azure Blob Service SAS tokens):
-- 2a: GCS `gs://` + `gcs://` alias + real Bearer-authenticated write & read + GCS case isolation
-- 2b: Azure `abfss://` -> `abfs://`, `wasbs://` -> `wasb://` + genuine SAS write & read + Azure case isolation.
+- GCS `gs://` + `gcs://` alias + real Bearer-authenticated write & read + GCS case isolation
+- Azure `abfss://` -> `abfs://`, `wasbs://` -> `wasb://` + genuine SAS write & read + Azure case isolation.
 """
 
 from __future__ import annotations
@@ -97,7 +97,7 @@ def multicloud_unity_url(tmp_path_factory: pytest.TempPathFactory) -> Generator[
 
 
 def test_unity_vended_gcs_schemes_and_case_isolation(multicloud_unity_url: str):
-    """Covers 2a (GCS) against real uc-0.7.0 + real fake-gcs-server + gcs_bearer_proxy:
+    """Verify GCS against real uc-0.7.0 + real fake-gcs-server + gcs_bearer_proxy:
     - `gs://` read & write with vended `gcs.oauth-token` (zero ambient GCP creds)
     - `gcs://` alias (registered canonically as `gs://` in uc-0.7.0, scheme rewritten in thin proxy)
     - GCS bucket-case isolation (`gs://GcsLower/...` fails closed on `gs://gcslower/...`;
@@ -232,7 +232,7 @@ def test_unity_vended_gcs_schemes_and_case_isolation(multicloud_unity_url: str):
 
 
 def test_unity_vended_azure_schemes_and_case_isolation(multicloud_unity_url: str):
-    """Covers 2b (Azure) against real uc-0.7.0 + real Azurite with genuine HMAC-SHA256 SAS tokens:
+    """Verify Azure against real uc-0.7.0 + real Azurite with genuine HMAC-SHA256 SAS tokens:
     - `abfss://` table location matching `abfs://` credential prefix (read & write, zero ambient creds)
     - `wasbs://` alias (registered canonically as `abfss://` in uc-0.7.0, scheme rewritten in thin proxy)
       matching `wasb://` credential prefix with leading `?` SAS token

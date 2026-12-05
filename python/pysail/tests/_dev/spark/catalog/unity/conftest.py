@@ -25,6 +25,7 @@ from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
 from pysail.testing._dev.spark.steps.delta import delta_log_assert
 from pysail.testing._dev.spark.steps.sql import PathWrapper
 from pysail.testing.spark.session import spark_connect_server
+from pysail.tests._dev.spark.catalog.unity._fault_proxy import UnityFaultProxy
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -32,6 +33,20 @@ if TYPE_CHECKING:
     from pyspark.sql import SparkSession
 
     from pysail.testing._dev.containers.unity_defaults import UnityCatalogServer
+
+
+@pytest.fixture(scope="module")
+def unity_fault_proxy(
+    unity_rest_url: str,
+    unity_catalog_initialized: None,
+) -> Generator[UnityFaultProxy, None, None]:
+    """Start a thin reverse proxy over the real Unity Catalog container (both uc-0.7.0 and uc-0.4.0)."""
+    del unity_catalog_initialized
+    proxy = UnityFaultProxy(unity_rest_url)
+    try:
+        yield proxy
+    finally:
+        proxy.close()
 
 
 @pytest.fixture(scope="module")

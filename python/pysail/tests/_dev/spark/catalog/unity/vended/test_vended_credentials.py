@@ -482,13 +482,13 @@ def test_vended_dml_replace_and_drop_lifecycle(
         spark.sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
 
 
-def test_split_rbac_s3_escalation_direct_rw_and_s4_s5_invalidation(
+def test_split_rbac_write_escalation_direct_rw_and_negative_cache_invalidation(
     spark: SparkSession, sail_mode: SailMode, vended_storage: VendedStorage, vended_unity_url: str
 ):
-    """Covers S3 write escalation after READ 403, cold direct READ_WRITE on INSERT (0 READ calls),
-    and S4/S5 NotIssued negative-cache invalidation after real Silo 403 in both local & local-cluster."""
-    table_esc, table_direct, table_s4 = _table(), _table(), _table()
-    for tbl in (table_esc, table_direct, table_s4):
+    """Verify write escalation after READ 403, cold direct READ_WRITE on INSERT (0 READ calls),
+    and NotIssued negative-cache invalidation after real Silo 403 in both local and local-cluster."""
+    table_esc, table_direct, table_neg_cache = _table(), _table(), _table()
+    for tbl in (table_esc, table_direct, table_neg_cache):
         spark.sql(f"CREATE TABLE {tbl} (id INT, val STRING) USING DELTA")
         spark.sql(f"INSERT INTO {tbl} VALUES (1, 'init')")
 
@@ -499,7 +499,7 @@ def test_split_rbac_s3_escalation_direct_rw_and_s4_s5_invalidation(
     ):
         session = sessions.create()
 
-        # 1. S3 escalation: READ 403 does NOT suppress READ_WRITE on INSERT, and the resulting
+        # 1. Write escalation: READ 403 does not suppress READ_WRITE on INSERT, and the resulting
         # READ_WRITE STS credential subsequently satisfies SELECT even while READ stays 403.
         proxy.read_override = _FORBIDDEN_403
         with pytest.raises(Exception, match=r"(?i)permission denied|403|access denied|forbidden|missing"):
@@ -527,20 +527,22 @@ def test_split_rbac_s3_escalation_direct_rw_and_s4_s5_invalidation(
             (5, "direct_rw"),
         ]
 
-        # 3. S4/S5 NotIssued: 1-shot 400 with zero ambient creds -> real Silo returns 403 ->
+        # 3. NotIssued invalidation: 1-shot 400 with zero ambient creds -> real Silo returns 403 ->
         # Sail invalidates negative cache and surfaces UC's refusal reason -> immediate retry
         # fetches fresh real Silo STS credentials and succeeds.
         proxy.clear_requests()
-        s4_name = table_s4.split(".", 1)[1]
+        neg_cache_name = table_neg_cache.split(".", 1)[1]
         proxy.read_override_once = (
             400,
             {"error_code": "INVALID_PARAMETER_VALUE", "message": "server-declined-vending-reason"},
         )
         with pytest.raises(Exception, match=r"server-declined-vending-reason"):
-            session.sql(f"SELECT * FROM {table_s4}").collect()
-        assert session.sql(f"SELECT id, val FROM {table_s4}").collect() == [(1, "init")]
-        s4_ops = [(op, status) for path, op, status in proxy.snapshot_credential_requests() if f"/{s4_name}/" in path]
-        assert s4_ops == [("READ", 400), ("READ", 200)], f"expected invalidation retry, got {s4_ops}"
+            session.sql(f"SELECT * FROM {table_neg_cache}").collect()
+        assert session.sql(f"SELECT id, val FROM {table_neg_cache}").collect() == [(1, "init")]
+        neg_cache_ops = [
+            (op, status) for path, op, status in proxy.snapshot_credential_requests() if f"/{neg_cache_name}/" in path
+        ]
+        assert neg_cache_ops == [("READ", 400), ("READ", 200)], f"expected invalidation retry, got {neg_cache_ops}"
 
 
 def _s3_cred_entry(
@@ -574,11 +576,11 @@ def _s3_cred_entry(
 def test_s3_aliases_env_keys_case_isolation_rfc3986_and_segment_boundary(
     sail_mode: SailMode, vended_storage: VendedStorage, vended_unity_url: str
 ):
-    """Covers S3 parts 2c-2f against real uc-0.7.0 + real Silo STS:
-    2c: s3a:// alias + S3-compat env-keys-only (s3.endpoint + client.region with ambient keys)
-    2d: Invalid S3-compat incomplete keys and non-HTTP endpoint fail closed
-    2e: Real Docker bucket-case isolation (s3://Unity/... rejected; decoy ignored in favor of s3://unity/...)
-    2f: Longest-prefix + RFC 3986 %c3%a9 vs raw UTF-8 cafe + segment boundary (t vs t2).
+    """Verify S3 credential routing rules against real uc-0.7.0 + real Silo STS:
+    - s3a:// alias + S3-compat env-keys-only (s3.endpoint + client.region with ambient keys)
+    - Invalid S3-compat incomplete keys and non-HTTP endpoint fail closed
+    - Real Docker bucket-case isolation (s3://Unity/... rejected; decoy ignored in favor of s3://unity/...)
+    - Longest-prefix + RFC 3986 %c3%a9 vs raw UTF-8 cafe + segment boundary (t vs t2).
     """
     db = f"s3rules_{uuid.uuid4().hex[:8]}"
     create_unity_schema(vended_unity_url, db)
@@ -614,7 +616,7 @@ def test_s3_aliases_env_keys_case_isolation_rfc3986_and_segment_boundary(
     seg_tid, seg_stg = stage_unity_table(vended_unity_url, db, "t_seg")
     finalize_unity_managed_delta_table(vended_unity_url, db, "t_seg", seg_tid, seg_stg)
 
-    # Part 1 (2c + 2d): Sail with valid ambient Silo creds pointing at ambient_proxy, while vended
+    # Part 1: Sail with valid ambient Silo creds pointing at ambient_proxy, while vended
     # s3.endpoint points at vended_s3_proxy (both forwarding to real Silo).
     with (
         s3_passthrough_proxy(vended_storage.endpoint) as ambient_proxy,
@@ -622,12 +624,12 @@ def test_s3_aliases_env_keys_case_isolation_rfc3986_and_segment_boundary(
     ):
         loc_s3a_alias = loc_s3a.replace("s3://", "s3a://", 1)
 
-        def _table_tx_2cd(path: str, data: dict[str, Any]) -> dict[str, Any]:
+        def _table_tx_s3_env(path: str, data: dict[str, Any]) -> dict[str, Any]:
             if path.endswith((".t_s3a", "/t_s3a")):
                 return rewrite_table_location(data, loc_s3a_alias)
             return data
 
-        def _cred_tx_2cd(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
+        def _cred_tx_s3_env(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
             if "/t_s3a/" in path:
                 payload = {
                     "storage-credentials": [
@@ -673,31 +675,31 @@ def test_s3_aliases_env_keys_case_isolation_rfc3986_and_segment_boundary(
         with (
             unity_rbac_proxy(
                 vended_unity_url,
-                table_response_transform=_table_tx_2cd,
-                credentials_response_transform=_cred_tx_2cd,
+                table_response_transform=_table_tx_s3_env,
+                credentials_response_transform=_cred_tx_s3_env,
             ) as proxy,
             unity_vended_server(
                 proxy.unity_url,
                 mode=sail_mode,
                 aws_endpoint=ambient_proxy.endpoint,
                 ambient_credentials=(STORE_USER, STORE_PASSWORD),
-            ) as remote_2cd,
-            spark_session_factory(remote_2cd) as sessions,
+            ) as remote_s3_env,
+            spark_session_factory(remote_s3_env) as sessions,
         ):
             session = sessions.create()
-            # 2c: s3a:// table location matches canonical s3:// prefix and routes via vended s3.endpoint
+            # s3a:// table location matches canonical s3:// prefix and routes via vended s3.endpoint
             # using ambient STORE_USER keys without ever hitting ambient_proxy.
             assert session.sql(f"SELECT id, val FROM {db}.t_s3a").collect() == [(30, "s3a")]
             assert vended_s3_proxy.records(), "expected S3 traffic to route via vended s3.endpoint"
             assert not ambient_proxy.records(), f"expected 0 hits on ambient_proxy, got {ambient_proxy.records()}"
 
-            # 2d: Incomplete keys and non-HTTP s3.endpoint fail closed even with valid ambient creds.
+            # Incomplete keys and non-HTTP s3.endpoint fail closed even with valid ambient creds.
             with pytest.raises(Exception, match=r"(?i)s3\.endpoint|incomplete|not supported"):
                 session.sql(f"SELECT * FROM {db}.t_bad_keys").collect()
             with pytest.raises(Exception, match=r"(?i)s3\.endpoint|incomplete|not supported"):
                 session.sql(f"SELECT * FROM {db}.t_bad_url").collect()
 
-    # Part 2 (2e + 2f): Sail with ZERO ambient creds against real Silo STS.
+    # Part 2: Sail with zero ambient creds against real Silo STS.
     cafe_sts = assume_silo_role(
         vended_storage.endpoint,
         "unity",
@@ -708,14 +710,14 @@ def test_s3_aliases_env_keys_case_isolation_rfc3986_and_segment_boundary(
         region=REGION,
     )
 
-    def _table_tx_2ef(path: str, data: dict[str, Any]) -> dict[str, Any]:
+    def _table_tx_case_utf8(path: str, data: dict[str, Any]) -> dict[str, Any]:
         if path.endswith((".t_cafe", "/t_cafe")):
             return rewrite_table_location(data, f"s3://unity/ext/{db}/caf%c3%a9/t1")
         if path.endswith((".t_seg", "/t_seg")):
             return rewrite_table_location(data, f"s3://unity/ext/{db}/t2")
         return data
 
-    def _cred_tx_2ef(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
+    def _cred_tx_case_utf8(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
         if "/t_case_fail/" in path and status == 200:
             data = json.loads(body.decode("utf-8"))
             for entry in data.get("storage-credentials") or []:
@@ -775,23 +777,23 @@ def test_s3_aliases_env_keys_case_isolation_rfc3986_and_segment_boundary(
     with (
         unity_rbac_proxy(
             vended_unity_url,
-            table_response_transform=_table_tx_2ef,
-            credentials_response_transform=_cred_tx_2ef,
+            table_response_transform=_table_tx_case_utf8,
+            credentials_response_transform=_cred_tx_case_utf8,
         ) as proxy,
-        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as remote_2ef,
-        spark_session_factory(remote_2ef) as sessions,
+        unity_vended_server(proxy.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as remote_case_utf8,
+        spark_session_factory(remote_case_utf8) as sessions,
     ):
         session = sessions.create()
-        # 2e: Uppercase bucket prefix s3://Unity/... fails closed on s3://unity/...; valid lowercase
+        # Uppercase bucket prefix s3://Unity/... fails closed on s3://unity/...; valid lowercase
         # STS credential succeeds even when paired with an invalid uppercase decoy.
         with pytest.raises(Exception, match=r"(?i)does not cover|access denied|403|missing"):
             session.sql(f"SELECT * FROM {db}.t_case_fail").collect()
         assert session.sql(f"SELECT id, val FROM {db}.t_case_ok").collect() == [(34, "case_ok")]
 
-        # 2f: Longest-prefix raw UTF-8 `café` beats invalid `s3://unity/` decoy and matches `%c3%a9`.
+        # Longest-prefix raw UTF-8 `café` beats invalid `s3://unity/` decoy and matches `%c3%a9`.
         assert session.sql(f"SELECT id, val FROM {db}.t_cafe").collect() == [(40, "cafe")]
 
-        # 2f: Segment boundary: `.../t` MUST NOT cover `.../t2`.
+        # Segment boundary: `.../t` must not cover `.../t2`.
         with pytest.raises(Exception, match=r"(?i)does not cover|access denied|403|missing"):
             session.sql(f"SELECT * FROM {db}.t_seg").collect()
 

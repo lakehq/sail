@@ -5,10 +5,12 @@
 """Real-Docker Unity Catalog staging-credential lifecycle and error redaction tests.
 
 Runs against real OSS Unity Catalog (`uc-0.7.0`), real Silo S3/STS, and `s3_passthrough_proxy`:
-- 4a-ii: `EXPLAIN CREATE TABLE ... AS SELECT` evicts staging credentials when dropped
-- 4b: Failed registration (`POST /tables` 500) evicts staging credentials
-- 4c: Short-lived staging credentials refresh via real `GET /delta/v1/staging-tables/{id}/credentials`
-- 4d: `/credentials` error matrix (`401`/`403`/`500`/`504`/malformed `200`) redacts secret canaries.
+- `EXPLAIN CREATE TABLE ... AS SELECT` evicts staging credentials when dropped
+- Failed post-v0 registration (`POST /tables` 500) and failed post-v0 commit read
+  (`GET .../00000000000000000000.json` 403) do not retry `DeltaCommitExec` in `local-cluster`
+  and evict staging credentials
+- Short-lived staging credentials refresh via real `GET /delta/v1/staging-tables/{id}/credentials`
+- `/credentials` error matrix (`401`/`403`/`500`/`504`/malformed `200`) redacts secret canaries.
 """
 
 from __future__ import annotations
@@ -54,16 +56,14 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
     vended_unity_url: str,
     sail_mode: SailMode,
 ):
-    """Covers 4a-ii (EXPLAIN CTAS evicts staging creds), 4b (POST /tables 500 does not retry
-    DeltaCommitExec in local-cluster and evicts staging creds), 4c (short-lived staging cred
-    refreshes via real uc-0.7.0 GET /staging-tables/{id}/credentials), and 4d (/credentials
-    401/403/500/504/malformed-200 redacts secret canaries).
+    """Verify EXPLAIN CTAS eviction, non-retryable post-v0 registration and v0 read failures in local-cluster,
+    short-TTL staging refresh via uc-0.7.0, and /credentials error secret redaction.
     """
     db = f"stg_{uuid.uuid4().hex[:8]}"
     create_unity_schema(vended_unity_url, db)
     s3_admin = vended_storage.client("s3")
 
-    # Seed 5 genuine MANAGED Delta tables on real uc-0.7.0 + real Silo for 4d error redaction matrix.
+    # Seed 5 genuine MANAGED Delta tables on real uc-0.7.0 + real Silo for the error redaction matrix.
     seed_files = build_delta_v0_files(
         catalog_managed=False, initial_rows={"id": [1], "val": ["ok"]}, data_schema=SCHEMA_ID_VAL
     )
@@ -96,7 +96,7 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
     ):
         session = sessions.create()
 
-        # 4a-ii: EXPLAIN CREATE TABLE ... AS SELECT evicts staging creds when physical plan is dropped.
+        # EXPLAIN CREATE TABLE ... AS SELECT evicts staging creds when physical plan is dropped.
         captured_staging.clear()
         session.sql(f"EXPLAIN CREATE TABLE {db}.ctas_explain USING delta AS SELECT 1 AS id").collect()
         assert captured_staging, "expected EXPLAIN CTAS to call POST /staging-tables"
@@ -106,7 +106,7 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
         with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential"):
             session.read.json(explain_probe).collect()
 
-        # 4b: Failed registration (500 on POST /tables) surfaces the registration error without
+        # Failed registration (500 on POST /tables) surfaces the registration error without
         # retrying DeltaCommitExec (even in local-cluster) and evicts staging credentials.
         captured_staging.clear()
         s3_proxy.clear()
@@ -127,8 +127,52 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
         with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential"):
             session.read.json(fail_probe).collect()
 
-        # 4c: Short-lived staging creds (500ms TTL) + pausing .parquet PUT 1.1s triggers refresh via
-        # real uc-0.7.0 GET /delta/v1/staging-tables/{id}/credentials -> fresh real Silo STS key!
+        # Transient 403 on GET .../00000000000000000000.json right after v0 commit (during post-v0
+        # staged registration readback) must be non-retryable in local-cluster: parquet_puts == 1,
+        # v0 PUT == 1, and the real 403 error surfaces instead of being masked by a retry.
+        captured_staging.clear()
+        s3_proxy.clear()
+        s3_proxy.clear_hooks()
+        # Two GETs follow the v0 PUT: post-commit state load (best-effort) and register_staged_table's
+        # unity_create_commit readback. Inject 403 on both so unity_create_commit fails with 403 while
+        # any retry would see 200.
+        for _ in range(2):
+            s3_proxy.add_respond_once(
+                lambda method, _bucket, key: (
+                    method == "GET"
+                    and key.endswith("/_delta_log/00000000000000000000.json")
+                    and s3_proxy.count(method="PUT", key=key) >= 1
+                ),
+                403,
+                b'<?xml version="1.0" encoding="UTF-8"?>'
+                b"<Error><Code>AccessDenied</Code><Message>injected-post-v0-read-403</Message></Error>",
+            )
+        try:
+            with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|injected-post-v0-read-403") as r_exc:
+                session.sql(f"CREATE TABLE {db}.ctas_fail_v0_read USING delta AS SELECT 1 AS id")
+            assert "version 1 of a catalog-managed Delta table" not in str(r_exc.value)
+        finally:
+            s3_proxy.clear_hooks()
+        assert captured_staging, "expected failed post-v0 read CTAS to call POST /staging-tables"
+        read_fail_loc = str(captured_staging[-1]["location"]).rstrip("/")
+        _, read_fail_prefix = parse_bucket_prefix(read_fail_loc)
+        parquet_puts = sum(
+            1
+            for method, _b, key, _status in s3_proxy.records()
+            if method == "PUT" and key.startswith(f"{read_fail_prefix}/") and key.endswith(".parquet")
+        )
+        assert parquet_puts == 1, (
+            f"expected parquet_puts == 1 (no scheduler retry after v0 commit in {sail_mode}): {s3_proxy.records()}"
+        )
+        assert s3_proxy.count(method="PUT", key=f"{read_fail_prefix}/_delta_log/00000000000000000000.json") == 1, (
+            f"expected v0 PUT == 1 in {sail_mode}: {s3_proxy.records()}"
+        )
+        read_fail_probe = vended_storage.put(f"{read_fail_prefix}/probe.json", b'{"probe": 1}\n')
+        with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential"):
+            session.read.json(read_fail_probe).collect()
+
+        # Short-lived staging creds (500ms TTL) + pausing .parquet PUT 1.1s triggers refresh via
+        # real uc-0.7.0 GET /delta/v1/staging-tables/{id}/credentials -> fresh real Silo STS key.
         captured_staging.clear()
         proxy.clear_requests()
         short_ttl_once[0] = True
@@ -159,7 +203,7 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
         }
         assert len(distinct_keys) >= 2, f"expected >=2 distinct real Silo STS keys after refresh, got {distinct_keys}"
 
-        # 4d: /credentials error matrix (401/403/500/504/malformed-200) redacts secret canaries.
+        # /credentials error matrix (401/403/500/504/malformed-200) redacts secret canaries.
         secret_canary = "VENDED-CRED-SECRET-CANARY-888"
         error_cases: list[tuple[int, dict[str, Any] | bytes]] = [
             (401, {"error": {"type": "UnauthorizedException", "message": "denied"}, "secret": secret_canary}),

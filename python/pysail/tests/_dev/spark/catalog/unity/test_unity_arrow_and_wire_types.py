@@ -20,7 +20,6 @@ from pysail.testing._dev.isolated_server import isolated_spark_connect_server
 from pysail.tests._dev.spark.catalog.unity._fault_proxy import (
     FaultRule,
     RecordedRequest,
-    UnityFaultProxy,
 )
 
 if TYPE_CHECKING:
@@ -29,6 +28,8 @@ if TYPE_CHECKING:
 
     from pyspark.sql import SparkSession
 
+    from pysail.tests._dev.spark.catalog.unity._fault_proxy import UnityFaultProxy
+
 
 def _write_arrow_file(directory: Path, table: pa.Table, filename: str = "part0.arrow") -> Path:
     directory.mkdir(parents=True, exist_ok=True)
@@ -36,20 +37,6 @@ def _write_arrow_file(directory: Path, table: pa.Table, filename: str = "part0.a
     with pa.OSFile(str(target), "wb") as sink, ipc.new_file(sink, table.schema) as writer:
         writer.write_table(table)
     return directory
-
-
-@pytest.fixture(scope="module")
-def unity_fault_proxy(
-    unity_rest_url: str,
-    unity_catalog_initialized: None,
-) -> Generator[UnityFaultProxy, None, None]:
-    """Start a thin reverse proxy over real Unity Catalog (both uc-0.7.0 and uc-0.4.0)."""
-    del unity_catalog_initialized
-    proxy = UnityFaultProxy(unity_rest_url)
-    try:
-        yield proxy
-    finally:
-        proxy.close()
 
 
 @pytest.fixture(scope="module")

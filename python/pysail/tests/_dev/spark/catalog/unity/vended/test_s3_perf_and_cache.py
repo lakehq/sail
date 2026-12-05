@@ -25,6 +25,7 @@ from pysail.testing._dev.containers.cloud_storage import s3_passthrough_proxy
 from pysail.testing._dev.containers.unity import pull_image
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
 from pysail.testing.spark.session import spark_session_factory
+from pysail.tests._dev.spark.catalog.unity._fault_proxy import table_api_column
 from pysail.tests._dev.spark.catalog.unity.vended._delta_seed import (
     SCHEMA_ID_VAL,
     build_delta_v0_files,
@@ -33,7 +34,6 @@ from pysail.tests._dev.spark.catalog.unity.vended._delta_seed import (
     finalize_unity_managed_delta_table,
     parse_bucket_prefix,
     stage_unity_table,
-    unity_column,
     upload_files,
 )
 from pysail.tests._dev.spark.catalog.unity.vended.conftest import (
@@ -115,13 +115,13 @@ def _delta_load_table(unity_url: str, schema: str, table: str) -> dict[str, Any]
 
 
 def test_http_head_get_perf_invariants_and_table_cache_key(vended_storage: VendedStorage, vended_unity_url: str):
-    """Covers exact S3 HTTP HEAD/GET invariants and DeltaTableCache key hit/miss on real uc-0.7.0 + real Silo:
-    1a: 0 HEAD on staged commit when uc-0.7.0 provides file-size > 0 vs 1 HEAD when file-size == 0
-    1b: Non-catalog-managed managed table loaded once (GET 000...000.json == 1)
-    1c: INSERT publishes from in-memory log bytes (0 GETs on _staged_commits)
-    1d: TableCacheKey hit on versionAsOf=1 (metadataAsDataRead=true) as latest-table-version advances 1->2,
-        vs cache miss when the v1 staged commit file swaps
-    1e: Published non-CM table under metadataAsDataRead=true hits DeltaTableCache with 0 extra HEADs.
+    """Verify exact S3 HTTP HEAD/GET invariants and DeltaTableCache key hit/miss on real uc-0.7.0 + real Silo:
+    - 0 HEAD on staged commit when uc-0.7.0 provides file-size > 0 vs 1 HEAD when file-size == 0
+    - Non-catalog-managed managed table loaded once (GET 000...000.json == 1)
+    - INSERT publishes from in-memory log bytes (0 GETs on _staged_commits)
+    - TableCacheKey hit on versionAsOf=1 (metadataAsDataRead=true) as latest-table-version advances 1->2,
+      vs cache miss when the v1 staged commit file swaps
+    - Published non-CM table under metadataAsDataRead=true hits DeltaTableCache with 0 extra HEADs.
     """
     db = f"perf_{uuid.uuid4().hex[:8]}"
     create_unity_schema(vended_unity_url, db)
@@ -158,7 +158,7 @@ def test_http_head_get_perf_invariants_and_table_cache_key(vended_storage: Vende
     ):
         writer = sessions.create()
 
-        # 1a. 0 HEAD when catalog supplies real file-size > 0 vs 1 HEAD when file-size == 0.
+        # 0 HEAD when catalog supplies real file-size > 0 vs 1 HEAD when file-size == 0.
         writer.sql(f"CREATE TABLE {db}.t_sized USING DELTA AS SELECT 1 AS id, 'v0' AS val")
         writer.sql(f"INSERT INTO {db}.t_sized VALUES (2, 'v1')")
         sized_prefix = _table_prefix(vended_unity_url, db, "t_sized")
@@ -188,7 +188,7 @@ def test_http_head_get_perf_invariants_and_table_cache_key(vended_storage: Vende
             s3_proxy.records()
         )
 
-        # 1b. Non-catalog-managed managed table on real Silo: GET 000...000.json == 1.
+        # Non-catalog-managed managed table on real Silo: GET 000...000.json == 1.
         ncm_id, ncm_loc = stage_unity_table(vended_unity_url, db, "ncm_once")
         _, ncm_prefix = parse_bucket_prefix(ncm_loc)
         ncm_files = build_delta_v0_files(
@@ -204,7 +204,7 @@ def test_http_head_get_perf_invariants_and_table_cache_key(vended_storage: Vende
             s3_proxy.records()
         )
 
-        # 1c. INSERT publishes from in-memory log bytes: 0 GETs on _staged_commits during INSERT.
+        # INSERT publishes from in-memory log bytes: 0 GETs on _staged_commits during INSERT.
         writer.sql(f"CREATE TABLE {db}.t_pub USING DELTA AS SELECT 1 AS id, 'v0' AS val")
         pub_prefix = _table_prefix(vended_unity_url, db, "t_pub")
         s3_proxy.clear()
@@ -215,7 +215,7 @@ def test_http_head_get_perf_invariants_and_table_cache_key(vended_storage: Vende
         # Published v1 commit exists directly on real Silo.
         s3_admin.head_object(Bucket="unity", Key=f"{pub_prefix}/_delta_log/00000000000000000001.json")
 
-        # 1d. TableCacheKey hit on versionAsOf=1 (metadataAsDataRead=true) as latest-table-version
+        # TableCacheKey hit on versionAsOf=1 (metadataAsDataRead=true) as latest-table-version
         # advances 1 -> 2, vs cache miss when v1 staged commit file swaps.
         writer.sql(f"CREATE TABLE {db}.t_cache USING DELTA AS SELECT 1 AS id, 'v0' AS val")
         writer.sql(f"INSERT INTO {db}.t_cache VALUES (2, 'c1')")
@@ -295,7 +295,7 @@ def test_http_head_get_perf_invariants_and_table_cache_key(vended_storage: Vende
             f"expected DeltaTableCache miss ({first_fc1_gets} GETs) after v1 swap, got {miss_fc1_gets}"
         )
 
-        # 1e. Published non-CM table under `metadataAsDataRead=true` hits DeltaTableCache with 0 extra HEADs
+        # Published non-CM table under `metadataAsDataRead=true` hits DeltaTableCache with 0 extra HEADs
         # (only the single log-scan HEAD on 000...000.json, never a second HEAD inside DeltaTableCache::get).
         ncm_v0_key = f"{ncm_prefix}/_delta_log/00000000000000000000.json"
         s3_proxy.clear()
@@ -320,7 +320,7 @@ def test_http_head_get_perf_invariants_and_table_cache_key(vended_storage: Vende
 
 
 def test_legacy_missing_delta_log_concurrent_s3_412_bootstrap(vended_storage: VendedStorage, legacy_unity_url: str):
-    """Covers 2g S3 412 against real uc-0.4.0 + real Silo (and confirms legacy never calls /credentials):
+    """Verify S3 412 bootstrap recovery against real uc-0.4.0 + real Silo (and confirm legacy never calls /credentials):
     a competing v0 uploaded directly to real Silo right before Sail's conditional v0 PUT triggers a
     real Silo HTTP 412 Precondition Failed, and Sail recovers cleanly by reading the winning v0."""
     db = f"leg412_{uuid.uuid4().hex[:8]}"
@@ -335,7 +335,7 @@ def test_legacy_missing_delta_log_concurrent_s3_412_bootstrap(vended_storage: Ve
         "leg_boot",
         boot_id,
         boot_loc,
-        columns=[unity_column("id", "INT", 0)],
+        columns=[table_api_column("id", "INT", 0)],
         extra_properties={
             "delta.feature.catalogManaged": "supported",
             "delta.enableInCommitTimestamps": "true",
@@ -374,12 +374,12 @@ def test_legacy_missing_delta_log_concurrent_s3_412_bootstrap(vended_storage: Ve
         assert session.sql(f"SELECT id FROM {db}.leg_boot").collect() == []
         assert s3_proxy.count(method="PUT", key=v0_key, status=412) == 1, s3_proxy.records()
         s3_admin.head_object(Bucket="unity", Key=v0_key)
-        # Legacy uc-0.4.0 never receives Delta REST API /credentials calls (covers 4e).
+        # Legacy uc-0.4.0 never receives Delta REST API /credentials calls.
         assert not legacy_proxy.snapshot_credential_requests(), legacy_proxy.snapshot_credential_requests()
 
 
 def test_v1_ctas_column_mapping_mismatch_on_concurrent_s3_412(vended_storage: VendedStorage, vended_unity_url: str):
-    """Covers 3b S3 412 against real uc-0.7.0 + real Silo STS:
+    """Verify CTAS column-mapping mismatch detection on S3 412 against real uc-0.7.0 + real Silo STS:
     when a concurrent writer creates a v0 log with conflicting column-mapping physical names right
     before Sail's conditional v0 PUT, real Silo returns HTTP 412 and Sail rejects the mismatch."""
     db = f"cm412_{uuid.uuid4().hex[:8]}"

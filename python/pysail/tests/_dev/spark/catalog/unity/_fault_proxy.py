@@ -278,36 +278,23 @@ class UnityFaultProxy:
                     self._run_callbacks(rule, record)
                     self._send_synthetic(rule.status, rule.body, rule.headers, record)
                     return
-                if rule.action == "before_forward":
+                if rule.action in ("before_forward", "response_transform"):
                     self._run_callbacks(rule, record)
                     upstream_resp = self._forward(method, raw_rel_path, req_body)
-                    if rule.response_transform is not None:
+                    if rule.action == "response_transform" or rule.response_transform is not None:
                         hdrs = {
                             k: v
                             for k, v in upstream_resp.headers.items()
                             if k.lower()
                             not in ("transfer-encoding", "connection", "content-length", "content-encoding")
                         }
+                        assert rule.response_transform is not None
                         status, out_hdrs, out_body = rule.response_transform(
                             record, upstream_resp.status_code, hdrs, upstream_resp.content
                         )
                         self._send_synthetic(status, out_body, out_hdrs, record)
                         return
                     self._write_upstream_response(upstream_resp, record)
-                    return
-                if rule.action == "response_transform":
-                    self._run_callbacks(rule, record)
-                    upstream_resp = self._forward(method, raw_rel_path, req_body)
-                    hdrs = {
-                        k: v
-                        for k, v in upstream_resp.headers.items()
-                        if k.lower() not in ("transfer-encoding", "connection", "content-length", "content-encoding")
-                    }
-                    assert rule.response_transform is not None
-                    status, out_hdrs, out_body = rule.response_transform(
-                        record, upstream_resp.status_code, hdrs, upstream_resp.content
-                    )
-                    self._send_synthetic(status, out_body, out_hdrs, record)
                     return
                 self._write_upstream_response(self._forward(method, raw_rel_path, req_body), record)
 

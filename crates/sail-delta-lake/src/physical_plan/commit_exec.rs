@@ -333,7 +333,7 @@ impl DeltaCommitExec {
             .extension::<CatalogManager>()?
             .create_table(staged_table.catalog_table(), options)
             .await
-            .map_err(|e| NonRetryableError::wrap(DataFusionError::External(Box::new(e))))?;
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
         Ok(())
     }
 
@@ -1079,7 +1079,9 @@ impl ExecutionPlan for DeltaCommitExec {
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
             };
             if let Some(staged_table) = &staged_table {
-                Self::register_staged_table(&context, staged_table, &log_store, &sink_mode).await?;
+                Self::register_staged_table(&context, staged_table, &log_store, &sink_mode)
+                    .await
+                    .map_err(NonRetryableError::wrap)?;
             }
 
             let retries =

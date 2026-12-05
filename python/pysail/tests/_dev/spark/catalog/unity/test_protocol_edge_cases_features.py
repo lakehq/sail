@@ -19,7 +19,6 @@ from pysail.testing._dev.isolated_server import isolated_spark_connect_server
 from pysail.tests._dev.spark.catalog.unity._fault_proxy import (
     FaultRule,
     RecordedRequest,
-    UnityFaultProxy,
     table_api_column,
     write_local_delta_v0,
 )
@@ -34,21 +33,9 @@ if TYPE_CHECKING:
 
     from pyspark.sql import SparkSession
 
+    from pysail.tests._dev.spark.catalog.unity._fault_proxy import UnityFaultProxy
+
 scenarios("features/protocol_edge_cases.feature")
-
-
-@pytest.fixture(scope="module")
-def unity_fault_proxy(
-    unity_rest_url: str,
-    unity_catalog_initialized: None,
-) -> Generator[UnityFaultProxy, None, None]:
-    """Start a thin reverse proxy in front of the real Unity Catalog container (both uc-0.7.0 and uc-0.4.0)."""
-    del unity_catalog_initialized
-    proxy = UnityFaultProxy(unity_rest_url)
-    try:
-        yield proxy
-    finally:
-        proxy.close()
 
 
 @pytest.fixture(scope="module")
@@ -394,11 +381,13 @@ def _setup_geography_tables(
         _drop_schema_direct(unity_rest_url, schema)
 
 
-@given(parsers.parse('real Unity Catalog table "{name}" in schema "{schema}" has proxied table_type "{object_type}"'))
-def _setup_non_table_object(
+def _setup_proxied_table_type(
+    *,
     name: str,
     schema: str,
     object_type: str,
+    columns_sql: str,
+    insert_sql: str | None,
     spark: SparkSession,
     unity_rest_url: str,
     unity_storage_root: Path,
@@ -407,7 +396,9 @@ def _setup_non_table_object(
     _drop_schema_direct(unity_rest_url, schema)
     _ensure_schema_direct(unity_rest_url, schema)
     loc = (unity_storage_root / schema / name).as_uri()
-    spark.sql(f"CREATE TABLE {schema}.{name} (id INT) USING delta LOCATION '{loc}'")
+    spark.sql(f"CREATE TABLE {schema}.{name} ({columns_sql}) USING delta LOCATION '{loc}'")
+    if insert_sql is not None:
+        spark.sql(insert_sql)
 
     full_name = f"{DEFAULT_CATALOG}.{schema}.{name}"
 
@@ -439,6 +430,29 @@ def _setup_non_table_object(
     finally:
         unity_fault_proxy.reset()
         _drop_schema_direct(unity_rest_url, schema)
+
+
+@given(parsers.parse('real Unity Catalog table "{name}" in schema "{schema}" has proxied table_type "{object_type}"'))
+def _setup_non_table_object(
+    name: str,
+    schema: str,
+    object_type: str,
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_storage_root: Path,
+    unity_fault_proxy: UnityFaultProxy,
+) -> Generator[None, None, None]:
+    yield from _setup_proxied_table_type(
+        name=name,
+        schema=schema,
+        object_type=object_type,
+        columns_sql="id INT",
+        insert_sql=None,
+        spark=spark,
+        unity_rest_url=unity_rest_url,
+        unity_storage_root=unity_storage_root,
+        unity_fault_proxy=unity_fault_proxy,
+    )
 
 
 @given(
@@ -455,39 +469,14 @@ def _setup_future_table_type(
     unity_storage_root: Path,
     unity_fault_proxy: UnityFaultProxy,
 ) -> Generator[None, None, None]:
-    _drop_schema_direct(unity_rest_url, schema)
-    _ensure_schema_direct(unity_rest_url, schema)
-    loc = (unity_storage_root / schema / name).as_uri()
-    spark.sql(f"CREATE TABLE {schema}.{name} (id INT, val STRING) USING delta LOCATION '{loc}'")
-    spark.sql(f"INSERT INTO {schema}.{name} VALUES (7, 'future')")
-
-    full_name = f"{DEFAULT_CATALOG}.{schema}.{name}"
-
-    def _rewrite_type(
-        record: RecordedRequest,
-        status: int,
-        headers: dict[str, str],
-        body: bytes,
-    ) -> tuple[int, dict[str, str], bytes]:
-        del record
-        if status == 200 and body:
-            data = json.loads(body.decode("utf-8"))
-            data["table_type"] = object_type
-            return status, headers, json.dumps(data).encode("utf-8")
-        return status, headers, body
-
-    unity_fault_proxy.add_rule(
-        FaultRule(
-            route_tag="bdd",
-            method="GET",
-            path_predicate=lambda p: urlsplit(p).path == f"/tables/{full_name}",
-            action="response_transform",
-            response_transform=_rewrite_type,
-            remaining=None,
-        )
+    yield from _setup_proxied_table_type(
+        name=name,
+        schema=schema,
+        object_type=object_type,
+        columns_sql="id INT, val STRING",
+        insert_sql=f"INSERT INTO {schema}.{name} VALUES (7, 'future')",
+        spark=spark,
+        unity_rest_url=unity_rest_url,
+        unity_storage_root=unity_storage_root,
+        unity_fault_proxy=unity_fault_proxy,
     )
-    try:
-        yield
-    finally:
-        unity_fault_proxy.reset()
-        _drop_schema_direct(unity_rest_url, schema)

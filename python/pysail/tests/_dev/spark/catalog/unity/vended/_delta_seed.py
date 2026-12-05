@@ -16,6 +16,7 @@ import pyarrow.parquet as pq
 import requests
 
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
+from pysail.tests._dev.spark.catalog.unity._fault_proxy import table_api_column
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -192,23 +193,6 @@ def upload_files(put_fn: Callable[[str, bytes], None], prefix: str, files: list[
         put_fn(full_key, data)
 
 
-def unity_column(name: str, type_name: str, position: int) -> dict[str, Any]:
-    """Build a Unity Catalog Table API column entry with a Spark StructField ``type_json``."""
-    type_text = type_name.lower()
-    spark_type = "integer" if type_name == "INT" else type_text
-    return {
-        "name": name,
-        "type_name": type_name,
-        "type_text": type_text,
-        "type_json": json.dumps(
-            {"name": name, "type": spark_type, "nullable": True, "metadata": {}},
-            separators=(",", ":"),
-        ),
-        "nullable": True,
-        "position": position,
-    }
-
-
 def create_unity_catalog(unity_url: str, name: str, storage_root: str) -> None:
     """Create a real catalog in OSS Unity Catalog via ``POST /catalogs``."""
     resp = requests.post(
@@ -265,7 +249,9 @@ def finalize_unity_managed_delta_table(
         "table_type": "MANAGED",
         "data_source_format": "DELTA",
         "storage_location": staging_location,
-        "columns": columns if columns is not None else [unity_column("id", "INT", 0), unity_column("val", "STRING", 1)],
+        "columns": columns
+        if columns is not None
+        else [table_api_column("id", "INT", 0), table_api_column("val", "STRING", 1)],
         "properties": properties,
     }
     resp = requests.post(f"{unity_url}/tables", json=payload, timeout=30)
