@@ -389,6 +389,7 @@ impl ChangeDataFeedSource {
             return Ok(Arc::new(DeltaScanByAddsExec::new(
                 build_eager_adds_input(files, session.config().target_partitions())?,
                 self.log_store.config().location.clone(),
+                self.snapshot.metadata().id().to_string(),
                 self.snapshot.version(),
                 schema.clone(),
                 output,

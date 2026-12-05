@@ -120,6 +120,7 @@ pub async fn build_delete_plan(
     let scan_exec = Arc::new(DeltaScanByAddsExec::new(
         find_files_writer,
         ctx.table_url().clone(),
+        snapshot_state.metadata().id().to_string(),
         version,
         table_schema.clone(),
         table_schema.clone(),
@@ -363,6 +364,7 @@ pub async fn build_delete_plan_mor(
     let scan: Arc<dyn ExecutionPlan> = Arc::new(DeltaScanByAddsExec::new(
         find_files,
         ctx.table_url().clone(),
+        snapshot_state.metadata().id().to_string(),
         version,
         Arc::clone(&table_schema),
         Arc::clone(&scan_schema),

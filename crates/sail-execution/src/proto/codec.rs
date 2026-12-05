@@ -1278,6 +1278,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::DeltaScanByAdds(r#gen::DeltaScanByAddsExecNode {
                 input,
                 table_url,
+                table_id,
                 table_schema,
                 output_schema,
                 scan_config_json,
@@ -1351,6 +1352,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let scan = DeltaScanByAddsExec::new(
                     input,
                     table_url,
+                    table_id,
                     version,
                     table_schema,
                     output_schema,
@@ -3272,6 +3274,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::DeltaScanByAdds(r#gen::DeltaScanByAddsExecNode {
                 input,
                 table_url: delta_scan_by_adds_exec.table_url().to_string(),
+                table_id: delta_scan_by_adds_exec.table_id().to_string(),
                 table_schema,
                 output_schema: Some(output_schema),
                 scan_config_json,
@@ -7903,6 +7906,7 @@ mod tests {
             DeltaScanByAddsExec::new(
                 files,
                 Url::parse("file:///tmp/optimize").map_err(|e| plan_datafusion_err!("{e}"))?,
+                "table-1".to_string(),
                 42,
                 schema.clone(),
                 schema,
@@ -7975,6 +7979,7 @@ mod tests {
             .downcast_ref::<DeltaScanByAddsExec>()
             .ok_or_else(|| plan_datafusion_err!("expected scan"))?;
         assert!(scan.preserves_file_groups());
+        assert_eq!(scan.table_id(), "table-1");
         assert_eq!(scan.version(), 42);
         assert_eq!(scan.properties().output_partitioning().partition_count(), 4);
         assert_eq!(scan.benefits_from_input_partitioning(), vec![false]);

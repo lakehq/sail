@@ -465,6 +465,134 @@ def test_delta_table_cache_reloads_on_v0_drop_and_recreate_at_same_url(spark: Sp
     assert spark.sql(f"SELECT code, tag FROM delta.`{loc_ident}`").collect() == [Row(code=99, tag="second")]
 
 
+def test_delta_table_cache_reloads_on_checkpoint_only_drop_and_recreate(spark: SparkSession, tmp_path: Path) -> None:
+    """Dropping and recreating a checkpoint-only Delta table (expired JSON commits) at the same URL
+    and version invalidates DeltaTableCache via planner-observed table_id."""
+    table_dir = tmp_path / "recreated_ckpt_only"
+    loc = escape_sql_string_literal(str(table_dir))
+
+    def _create_checkpoint_only_v1(cols_ddl: str, values_sql: str) -> None:
+        tname = f"default.ckpt_recreate_{uuid.uuid4().hex[:8]}"
+        try:
+            spark.sql(
+                f"""
+                CREATE TABLE {tname} ({cols_ddl})
+                USING delta
+                LOCATION '{loc}'
+                TBLPROPERTIES ('delta.checkpointInterval' = '1')
+                """
+            )
+            spark.sql(f"INSERT INTO {tname} VALUES {values_sql}")
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {tname}")
+        log_dir = table_dir / "_delta_log"
+        assert (log_dir / "00000000000000000001.checkpoint.parquet").exists()
+        for json_file in log_dir.glob("*.json"):
+            json_file.unlink()
+        assert list(log_dir.glob("*.json")) == []
+
+    _create_checkpoint_only_v1("id INT, label STRING", "(1, 'first')")
+    first = (
+        spark.read.format("delta")
+        .option("metadataAsDataRead", "true")
+        .load(str(table_dir))
+        .select("id", "label")
+        .collect()
+    )
+    assert first == [Row(id=1, label="first")]
+
+    shutil.rmtree(table_dir)
+    _create_checkpoint_only_v1("code BIGINT, tag STRING", "(99, 'second')")
+    second = (
+        spark.read.format("delta")
+        .option("metadataAsDataRead", "true")
+        .load(str(table_dir))
+        .select("code", "tag")
+        .collect()
+    )
+    assert second == [Row(code=99, tag="second")]
+
+
+def test_metadata_as_data_skips_stats_parsed_projection_when_stats_json_complete(
+    spark: SparkSession, tmp_path: Path
+) -> None:
+    """Metadata-as-data replay omits `__sail_delta_stats_parsed` when Parquet checkpoint row-group
+    null counts prove every `add` row has non-null `add.stats`, and falls back when any `add.stats`
+    is null."""
+    table_dir = tmp_path / "mad_stats_parsed_elision"
+    loc = escape_sql_string_literal(str(table_dir))
+    tname = f"default.mad_stats_elide_{uuid.uuid4().hex[:8]}"
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {tname} (id BIGINT)
+            USING delta
+            LOCATION '{loc}'
+            TBLPROPERTIES (
+                'delta.checkpointInterval' = '2',
+                'delta.checkpoint.writeStatsAsStruct' = 'true',
+                'delta.checkpoint.writeStatsAsJson' = 'true'
+            )
+            """
+        )
+        spark.sql(f"INSERT INTO {tname} VALUES (1)")
+        spark.sql(f"INSERT INTO {tname} VALUES (2)")
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {tname}")
+
+    ckpt_path = table_dir / "_delta_log" / "00000000000000000002.checkpoint.parquet"
+    assert ckpt_path.exists()
+    ckpt_tbl = pq.read_table(str(ckpt_path))
+    add_col = ckpt_tbl.column("add").combine_chunks()
+    add_field_names = [f.name for f in add_col.type]
+    assert "stats" in add_field_names
+    assert "stats_parsed" in add_field_names
+
+    # 1. All `add` rows have non-null `add.stats` -> omit `__sail_delta_stats_parsed` in both modes.
+    for strategy in ("hash", "sort"):
+        view = f"v_mad_complete_{strategy}_{uuid.uuid4().hex[:6]}"
+        (
+            spark.read.format("delta")
+            .option("metadataAsDataRead", "true")
+            .option("deltaLogReplayStrategy", strategy)
+            .load(str(table_dir))
+            .createOrReplaceTempView(view)
+        )
+        plan = "\n".join(r[0] for r in spark.sql(f"EXPLAIN SELECT id FROM {view} WHERE id = 2").collect())
+        assert "DeltaLogReplayExec" in plan
+        assert "__sail_delta_stats_parsed" not in plan, f"unexpected stats_parsed projection ({strategy}):\n{plan}"
+        assert spark.sql(f"SELECT id FROM {view} WHERE id = 2").collect() == [Row(id=2)]
+
+    # 2. Null out `add.stats` on one `add` row in a copy while keeping `add.stats_parsed` -> must fall back.
+    mixed_dir = tmp_path / "mad_stats_parsed_mixed"
+    shutil.copytree(table_dir, mixed_dir)
+    mixed_ckpt = mixed_dir / "_delta_log" / "00000000000000000002.checkpoint.parquet"
+    rows = ckpt_tbl.to_pylist()
+    nulled = 0
+    for row in rows:
+        if row.get("add") is not None and nulled == 0:
+            row["add"]["stats"] = None
+            nulled += 1
+    assert nulled == 1
+    mixed_tbl = pa.Table.from_pylist(rows, schema=ckpt_tbl.schema)
+    pq.write_table(mixed_tbl, str(mixed_ckpt))
+
+    for strategy in ("hash", "sort"):
+        view = f"v_mad_mixed_{strategy}_{uuid.uuid4().hex[:6]}"
+        (
+            spark.read.format("delta")
+            .option("metadataAsDataRead", "true")
+            .option("deltaLogReplayStrategy", strategy)
+            .load(str(mixed_dir))
+            .createOrReplaceTempView(view)
+        )
+        plan = "\n".join(r[0] for r in spark.sql(f"EXPLAIN SELECT id FROM {view} WHERE id = 2").collect())
+        assert "DeltaLogReplayExec" in plan
+        assert "__sail_delta_stats_parsed" in plan, f"expected stats_parsed fallback ({strategy}):\n{plan}"
+        assert spark.sql(f"SELECT id FROM {view} WHERE id = 1").collect() == [Row(id=1)]
+        assert spark.sql(f"SELECT id FROM {view} WHERE id = 2").collect() == [Row(id=2)]
+
+
 def test_direct_path_refuses_catalog_managed_filesystem_commits(spark: SparkSession, tmp_path: Path) -> None:
     """Direct path writes refuse committing to a catalogManaged table and refuse enabling
     catalogManaged via a filesystem ALTER TABLE commit."""

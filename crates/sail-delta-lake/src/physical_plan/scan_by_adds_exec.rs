@@ -66,6 +66,7 @@ struct ScanByAddsStreamState {
     input: SendableRecordBatchStream,
     context: Arc<TaskContext>,
     table_url: Url,
+    table_id: String,
     table_version: i64,
     output_schema: SchemaRef,
     scan_schema: SchemaRef,
@@ -99,6 +100,7 @@ impl ScanByAddsStreamState {
         input: SendableRecordBatchStream,
         context: Arc<TaskContext>,
         table_url: Url,
+        table_id: String,
         table_version: i64,
         scan_output_schema: SchemaRef,
         output_schema: SchemaRef,
@@ -126,6 +128,7 @@ impl ScanByAddsStreamState {
             input,
             context,
             table_url,
+            table_id,
             table_version,
             output_schema,
             scan_schema,
@@ -168,6 +171,7 @@ impl ScanByAddsStreamState {
                             .get(
                                 self.context.as_ref(),
                                 &self.table_url,
+                                &self.table_id,
                                 self.table_version,
                                 catalog_managed_commits,
                             )
@@ -623,6 +627,7 @@ fn metadata_record_batches(
 pub struct DeltaScanByAddsExec {
     input: Arc<dyn ExecutionPlan>,
     table_url: Url,
+    table_id: String,
     version: i64,
     table_schema: SchemaRef,
     scan_output_schema: SchemaRef,
@@ -648,6 +653,7 @@ impl DeltaScanByAddsExec {
     pub fn new(
         input: Arc<dyn ExecutionPlan>,
         table_url: Url,
+        table_id: String,
         version: i64,
         table_schema: SchemaRef,
         output_schema: SchemaRef,
@@ -663,6 +669,7 @@ impl DeltaScanByAddsExec {
         Self {
             input,
             table_url,
+            table_id,
             version,
             table_schema,
             scan_output_schema: Arc::clone(&output_schema),
@@ -710,6 +717,10 @@ impl DeltaScanByAddsExec {
 
     pub fn table_url(&self) -> &Url {
         &self.table_url
+    }
+
+    pub fn table_id(&self) -> &str {
+        &self.table_id
     }
 
     pub fn version(&self) -> i64 {
@@ -918,6 +929,7 @@ impl ExecutionPlan for DeltaScanByAddsExec {
         }
         let input_stream = self.input.execute(partition, Arc::clone(&context))?;
         let table_url = self.table_url.clone();
+        let table_id = self.table_id.clone();
         let table_version = self.version;
         let output_schema = self.schema();
         let scan_config = self.scan_config.clone();
@@ -933,6 +945,7 @@ impl ExecutionPlan for DeltaScanByAddsExec {
             input_stream,
             context,
             table_url,
+            table_id,
             table_version,
             Arc::clone(&self.scan_output_schema),
             Arc::clone(&output_schema),
@@ -1243,6 +1256,7 @@ mod tests {
             input,
             Url::parse("file:///tmp/delta-table")
                 .map_err(|error| DataFusionError::External(Box::new(error)))?,
+            "table-1".to_string(),
             0,
             Arc::clone(&schema),
             schema,
@@ -1380,6 +1394,7 @@ mod tests {
         let scan = DeltaScanByAddsExec::new(
             input,
             table_url,
+            "table-1".to_string(),
             1,
             table_schema,
             output_schema,
@@ -1436,6 +1451,7 @@ mod tests {
         let scan = DeltaScanByAddsExec::new(
             input,
             table_url,
+            "table-1".to_string(),
             1,
             table_schema,
             output_schema,

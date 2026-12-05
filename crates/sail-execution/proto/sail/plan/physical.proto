@@ -1034,6 +1034,7 @@ message DeltaScanByAddsExecNode {
   string catalog_managed_commits_json = 12;
   repeated PhysicalProjectionExpr input_file_projection = 13;
   bool preserve_file_groups = 14;
+  string table_id = 15;
   // TODO: Consider snapshot hints (partition columns, kernel schema) to avoid worker log reads.
 }
 

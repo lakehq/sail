@@ -284,6 +284,24 @@ def test_http_head_get_perf_invariants_and_table_cache_key(
         f"expected DeltaTableCache miss ({len(first_fc1_gets)} GETs) after v1 swap, got {len(miss_fc1_gets)}"
     )
 
+    # 1e. Published non-CM table under `metadataAsDataRead=true` hits DeltaTableCache with 0 extra HEADs
+    # (only the single log-scan HEAD on 000...000.json, never a second HEAD inside DeltaTableCache::get).
+    cloud.clear_requests()
+    assert spark.read.option("metadataAsDataRead", "true").table(f"{db}.ncm_once").collect() == [Row(id=10, val="once")]
+    cold_v0_heads = [r for r in cloud.requests() if r.method == "HEAD" and "00000000000000000000.json" in r.key]
+    cold_v0_gets = [r for r in cloud.requests() if r.method == "GET" and "00000000000000000000.json" in r.key]
+    assert len(cold_v0_heads) == 1, f"expected 1 log-scan HEAD (0 from DeltaTableCache), got {cold_v0_heads}"
+    assert len(cold_v0_gets) >= 2, f"expected >=2 GETs on cold cache, got {len(cold_v0_gets)}"
+
+    cloud.clear_requests()
+    assert spark.read.option("metadataAsDataRead", "true").table(f"{db}.ncm_once").collect() == [Row(id=10, val="once")]
+    warm_v0_heads = [r for r in cloud.requests() if r.method == "HEAD" and "00000000000000000000.json" in r.key]
+    warm_v0_gets = [r for r in cloud.requests() if r.method == "GET" and "00000000000000000000.json" in r.key]
+    assert len(warm_v0_heads) == 1, f"expected 1 log-scan HEAD (0 from DeltaTableCache hit), got {warm_v0_heads}"
+    assert len(warm_v0_gets) == len(cold_v0_gets) - 1, (
+        f"expected DeltaTableCache hit ({len(cold_v0_gets) - 1} GETs), got {len(warm_v0_gets)}"
+    )
+
 
 # ---------------------------------------------------------------------------
 # 2. Discovery, Multi-Page Commits, Corrupt/Invalid Commits & Missing Logs

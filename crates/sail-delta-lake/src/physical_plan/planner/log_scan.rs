@@ -27,7 +27,8 @@ use datafusion_common::extensions::Extensions;
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
-use parquet::file::metadata::PageIndexPolicy;
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
+use parquet::schema::types::Type as ParquetType;
 use sail_cache::scope::scoped_file_metadata_cache;
 use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema::{clear_metadata, mark_partially_present_fields_nullable};
@@ -36,6 +37,7 @@ use super::context::PlannerContext;
 use crate::checkpoint::legacy_int96_stats_paths;
 use crate::datasource::create_object_store_url;
 use crate::physical_plan::COL_LOG_VERSION;
+use crate::spec::fields::{FIELD_NAME_PATH, FIELD_NAME_STATS, FIELD_NAME_STATS_PARSED};
 use crate::spec::{
     CheckpointActionRow, delta_log_file_path, is_json_checkpoint_filename, parse_version_prefix,
 };
@@ -118,6 +120,9 @@ pub struct LogScanOptions {
     pub projection: Option<Vec<String>>,
     /// Optional pushdown predicate for checkpoint parquet scans.
     pub parquet_predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// Whether the caller needs stats JSON and therefore may require `add.stats_parsed` fallback
+    /// inspection on Parquet checkpoint and sidecar footers.
+    pub inspect_stats_parsed: bool,
 }
 
 fn parse_log_version_prefix(filename: &str) -> Option<u64> {
@@ -263,19 +268,93 @@ async fn infer_parquet_checkpoint_schema(
 }
 // SPDX-SnippetEnd
 
-/// Collects the deduplicated column paths of legacy-calendar Spark INT96 `add.stats_parsed`
-/// min/max bounds across Parquet checkpoint and sidecar files, reusing the cached footers.
-async fn collect_legacy_int96_stats_paths(
+#[derive(Default)]
+struct ParquetCheckpointStatsInfo {
+    needs_stats_parsed_fallback: bool,
+    legacy_int96_stats_paths: Vec<Vec<String>>,
+}
+
+fn schema_has_add_stats_parsed(metadata: &ParquetMetaData) -> bool {
+    let ParquetType::GroupType { fields, .. } =
+        metadata.file_metadata().schema_descr().root_schema()
+    else {
+        return false;
+    };
+    fields.iter().any(|field| {
+        field.name() == "add"
+            && matches!(
+                field.as_ref(),
+                ParquetType::GroupType { fields, .. }
+                    if fields
+                        .iter()
+                        .any(|child| child.name() == FIELD_NAME_STATS_PARSED)
+            )
+    })
+}
+
+/// Returns `true` if a Parquet checkpoint or sidecar file may contain an `add` row whose
+/// `add.stats` JSON string is null while `add.stats_parsed` is present.
+///
+/// Conservatively returns `true` whenever `add.stats_parsed` is present in the file schema and
+/// Parquet row-group null-count statistics cannot prove every `add` row has non-null `add.stats`.
+fn parquet_file_needs_stats_parsed_fallback(metadata: &ParquetMetaData) -> bool {
+    if !schema_has_add_stats_parsed(metadata) {
+        return false;
+    }
+    let columns = metadata.file_metadata().schema_descr().columns();
+    let path_idx = columns
+        .iter()
+        .position(|column| column.path().parts() == ["add", FIELD_NAME_PATH]);
+    let stats_idx = columns
+        .iter()
+        .position(|column| column.path().parts() == ["add", FIELD_NAME_STATS]);
+    let (Some(path_idx), Some(stats_idx)) = (path_idx, stats_idx) else {
+        return true;
+    };
+    for row_group in metadata.row_groups() {
+        if row_group.num_rows() <= 0 {
+            continue;
+        }
+        let Some(stats_nulls) = row_group
+            .columns()
+            .get(stats_idx)
+            .and_then(|column| column.statistics())
+            .and_then(|stats| stats.null_count_opt())
+        else {
+            return true;
+        };
+        if stats_nulls == 0 {
+            continue;
+        }
+        let Some(path_nulls) = row_group
+            .columns()
+            .get(path_idx)
+            .and_then(|column| column.statistics())
+            .and_then(|stats| stats.null_count_opt())
+        else {
+            return true;
+        };
+        if stats_nulls != path_nulls {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspects cached Parquet checkpoint and sidecar footers to determine whether `add.stats_parsed`
+/// fallback is needed and, when needed, collects legacy-calendar Spark INT96 `add.stats_parsed`
+/// min/max column paths.
+async fn inspect_parquet_checkpoint_stats(
     metadata_size_hint: Option<usize>,
     concurrency: usize,
     store: Arc<dyn ObjectStore>,
     file_metadata_cache: Arc<FileMetadataCache>,
     objects: Vec<ObjectMeta>,
-) -> Result<Vec<Vec<String>>> {
+) -> Result<ParquetCheckpointStatsInfo> {
     if objects.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ParquetCheckpointStatsInfo::default());
     }
-    let per_file: Vec<Vec<Vec<String>>> = stream::iter(objects)
+    let per_file: Vec<(bool, Vec<Vec<String>>)> = stream::iter(objects)
         .map(move |object| {
             let store = Arc::clone(&store);
             let file_metadata_cache = Arc::clone(&file_metadata_cache);
@@ -286,14 +365,28 @@ async fn collect_legacy_int96_stats_paths(
                     .with_page_index_policy(Some(PageIndexPolicy::Skip))
                     .fetch_metadata()
                     .await?;
-                Ok::<_, DataFusionError>(legacy_int96_stats_paths(metadata.as_ref()))
+                let needs_fallback = parquet_file_needs_stats_parsed_fallback(metadata.as_ref());
+                let legacy_paths = if needs_fallback {
+                    legacy_int96_stats_paths(metadata.as_ref())
+                } else {
+                    Vec::new()
+                };
+                Ok::<_, DataFusionError>((needs_fallback, legacy_paths))
             }
         })
         .buffer_unordered(concurrency)
         .try_collect()
         .await?;
-    let paths: BTreeSet<Vec<String>> = per_file.into_iter().flatten().collect();
-    Ok(paths.into_iter().collect())
+    let mut needs_stats_parsed_fallback = false;
+    let mut paths = BTreeSet::new();
+    for (file_needs_fallback, file_paths) in per_file {
+        needs_stats_parsed_fallback |= file_needs_fallback;
+        paths.extend(file_paths);
+    }
+    Ok(ParquetCheckpointStatsInfo {
+        needs_stats_parsed_fallback,
+        legacy_int96_stats_paths: paths.into_iter().collect(),
+    })
 }
 
 fn to_partitioned_files(metas: Vec<ObjectMeta>) -> Result<Vec<PartitionedFile>> {
@@ -414,6 +507,7 @@ pub(super) struct DeltaLogDatasourceScans {
     pub commit_scan: Option<Arc<dyn ExecutionPlan>>,
     pub checkpoint_files: Vec<String>,
     pub commit_files: Vec<String>,
+    pub needs_stats_parsed_fallback: bool,
     pub legacy_int96_stats_paths: Vec<Vec<String>>,
 }
 
@@ -500,14 +594,21 @@ pub(super) async fn build_delta_log_datasource_scans_with_options(
         .execution
         .meta_fetch_concurrency
         .get();
-    let legacy_int96_stats_paths = collect_legacy_int96_stats_paths(
-        metadata_size_hint,
-        meta_fetch_concurrency,
-        Arc::clone(&store),
-        Arc::clone(&metadata_cache),
-        all_parquet_metas,
-    )
-    .await?;
+    let ParquetCheckpointStatsInfo {
+        needs_stats_parsed_fallback,
+        legacy_int96_stats_paths,
+    } = if options.inspect_stats_parsed {
+        inspect_parquet_checkpoint_stats(
+            metadata_size_hint,
+            meta_fetch_concurrency,
+            Arc::clone(&store),
+            Arc::clone(&metadata_cache),
+            all_parquet_metas,
+        )
+        .await?
+    } else {
+        ParquetCheckpointStatsInfo::default()
+    };
     let has_json_files = !json_checkpoint_metas.is_empty() || !commit_metas.is_empty();
 
     let replay_schema = match (parquet_schema, has_json_files) {
@@ -625,6 +726,7 @@ pub(super) async fn build_delta_log_datasource_scans_with_options(
         commit_scan,
         checkpoint_files,
         commit_files,
+        needs_stats_parsed_fallback,
         legacy_int96_stats_paths,
     })
 }

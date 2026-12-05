@@ -237,6 +237,7 @@ pub(crate) async fn plan(
         DeltaScanByAddsExec::new(
             files,
             snapshot.table_url().clone(),
+            snapshot.metadata().id().to_string(),
             snapshot.version(),
             schema.clone(),
             schema.clone(),

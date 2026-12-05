@@ -185,7 +185,6 @@ impl OneLakeCatalogProvider {
                     Some(normalize_onelake_location(&url).unwrap_or(url));
             }
         }
-        resolved.initial_credentials = None;
         resolved
     }
 
@@ -356,7 +355,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
                 execution.table_identity.table_uri = Some(abfss);
             }
         }
-        replacement.initial_credentials = None;
         Ok(replacement)
     }
 
@@ -422,9 +420,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
             .plan_lakehouse_create(database, table, request)
             .await?;
         plan.table = self.normalize_resolved_table(plan.table);
-        if let Some(staged) = &mut plan.staged {
-            staged.initial_credentials = None;
-        }
         Ok(plan)
     }
 
@@ -434,18 +429,9 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: BeginTableAccessRequest,
     ) -> CatalogResult<TableAccessSession> {
-        let mut session = self
-            .inner
+        self.inner
             .begin_table_access(database, table, request)
-            .await?;
-        if matches!(self.config.api, OneLakeApiKind::Delta)
-            && let Some(url) = session.context.table_identity.table_uri.take()
-        {
-            session.context.table_identity.table_uri =
-                Some(normalize_onelake_location(&url).unwrap_or(url));
-        }
-        session.initial_credentials = None;
-        Ok(session)
+            .await
     }
 
     async fn get_table_storage_credentials(
@@ -741,39 +727,6 @@ mod tests {
             ));
             self.result.lock().unwrap().take().unwrap()
         }
-
-        async fn resolve_lakehouse_table(
-            &self,
-            _database: &Namespace,
-            _table: &str,
-            status: &TableStatus,
-            request: ResolveLakehouseTableRequest,
-        ) -> CatalogResult<LakehouseResolvedTable> {
-            use sail_common_datafusion::catalog::{
-                ScopedTableStorageCredentials, StorageAccess, StorageCredential,
-                TableStorageCredentials,
-            };
-
-            let mut resolved = sail_catalog::lakehouse::resolve_lakehouse_table_status(
-                "recording",
-                request.catalog_table,
-                status,
-                request.operation,
-                &[],
-            );
-            resolved.initial_credentials = Some(vec![ScopedTableStorageCredentials {
-                location: "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/orders"
-                    .into(),
-                credentials: TableStorageCredentials {
-                    credential: StorageCredential::AzureSas {
-                        token: "?sv=2024-01-01&sig=test".into(),
-                    },
-                    expires_at_ms: None,
-                    access: StorageAccess::Read,
-                },
-            }]);
-            Ok(resolved)
-        }
     }
 
     async fn recorded_rename(api: OneLakeApiKind, result: CatalogResult<()>) -> CatalogResult<()> {
@@ -932,81 +885,5 @@ mod tests {
         // Degenerate inputs -> no conversion.
         assert_eq!(normalize_onelake_location("single-segment"), None);
         assert_eq!(normalize_onelake_location("ws/"), None);
-    }
-
-    #[tokio::test]
-    async fn resolve_lakehouse_table_clears_initial_credentials() {
-        use sail_common_datafusion::catalog::{LakehouseOperation, TableKind};
-
-        for api in [OneLakeApiKind::Delta, OneLakeApiKind::Iceberg] {
-            let inner = Arc::new(RecordingCatalog {
-                calls: Mutex::new(Vec::new()),
-                result: Mutex::new(None),
-            });
-            let provider = OneLakeCatalogProvider {
-                name: "onelake".into(),
-                config: OneLakeCatalogConfig {
-                    workspace: "workspace".into(),
-                    item_name: "item".into(),
-                    item_type: Some("Lakehouse".into()),
-                    api,
-                },
-                inner,
-            };
-            let database = Namespace {
-                head: "dbo".into(),
-                tail: vec![],
-            };
-            let status = TableStatus {
-                catalog: Some("onelake".into()),
-                database: vec!["dbo".into()],
-                name: "orders".into(),
-                kind: TableKind::Table {
-                    columns: vec![],
-                    comment: None,
-                    constraints: vec![],
-                    location: Some(if matches!(api, OneLakeApiKind::Delta) {
-                        "https://onelake.dfs.fabric.microsoft.com/workspace/item.Lakehouse/Tables/dbo/orders"
-                            .into()
-                    } else {
-                        "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/orders"
-                            .into()
-                    }),
-                    format: if matches!(api, OneLakeApiKind::Delta) {
-                        "delta".into()
-                    } else {
-                        "iceberg".into()
-                    },
-                    partition_by: vec![],
-                    sort_by: vec![],
-                    bucket_by: None,
-                    properties: vec![],
-                    is_external: false,
-                },
-            };
-            let resolved = provider
-                .resolve_lakehouse_table(
-                    &database,
-                    "orders",
-                    &status,
-                    ResolveLakehouseTableRequest {
-                        catalog_table: vec!["onelake".into(), "dbo".into(), "orders".into()],
-                        operation: LakehouseOperation::Read,
-                        requested_format: None,
-                        options: vec![],
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(resolved.initial_credentials, None);
-            if matches!(api, OneLakeApiKind::Delta) {
-                let expected = "abfss://workspace@onelake.dfs.fabric.microsoft.com/item.Lakehouse/Tables/dbo/orders";
-                assert_eq!(resolved.status.location.as_deref(), Some(expected));
-                assert_eq!(
-                    resolved.execution.table_identity.table_uri.as_deref(),
-                    Some(expected)
-                );
-            }
-        }
     }
 }

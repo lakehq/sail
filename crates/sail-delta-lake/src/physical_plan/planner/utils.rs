@@ -530,12 +530,14 @@ async fn build_log_replay_pipeline_with_files(
     let log_scan_options = LogScanOptions {
         projection: Some(vec!["add".to_string(), "remove".to_string()]),
         parquet_predicate: options.parquet_predicate,
+        inspect_stats_parsed: options.include_stats_json,
     };
     let DeltaLogDatasourceScans {
         checkpoint_scan: checkpoint_scan_opt,
         commit_scan: commit_scan_opt,
         checkpoint_files,
         commit_files,
+        needs_stats_parsed_fallback,
         legacy_int96_stats_paths,
     } = build_delta_log_datasource_scans_with_options(
         ctx,
@@ -733,6 +735,7 @@ async fn build_log_replay_pipeline_with_files(
         None
     };
     let stats_parsed_expr = if options.include_stats_json
+        && needs_stats_parsed_fallback
         && let Some(stats_parsed_field) = add_struct_fields
             .iter()
             .find(|field| field.name() == FIELD_NAME_STATS_PARSED)

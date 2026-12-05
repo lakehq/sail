@@ -5,58 +5,39 @@ use std::sync::Arc;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result};
 use moka::future::Cache as FutureCache;
-use object_store::{Error as ObjectStoreError, ObjectMeta, ObjectStoreExt};
 use url::Url;
 
 use crate::delta_log::{LogStoreRef, StorageConfig};
 use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig};
-use crate::spec::commit_path;
 use crate::table::{DeltaSnapshot, DeltaTable, create_logstore_with_object_store};
 
 const DEFAULT_MAX_ENTRIES: u64 = 1024;
 
-/// The storage identity of a published commit file, used to prevent serving a stale cached
-/// snapshot if a table is dropped and recreated at the same URL and version (for example v0).
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(crate) struct CommitObjectIdentity {
-    e_tag: Option<String>,
-    version: Option<String>,
-    last_modified_nanos: Option<i64>,
-    size: u64,
-}
-
-impl CommitObjectIdentity {
-    fn from_meta(meta: &ObjectMeta) -> Self {
-        Self {
-            e_tag: meta.e_tag.clone(),
-            version: meta.version.clone(),
-            last_modified_nanos: meta.last_modified.timestamp_nanos_opt(),
-            size: meta.size,
-        }
-    }
-}
-
-/// The key of a table that is loaded at a version. A version of a catalog-managed table is
-/// loaded with catalog commits, which are identified by their versions and their files.
-/// What a catalog tells about the latest version of the table is not part of the key, since
-/// it changes with every commit to the table while the version stays the same.
+/// The key of a table that is loaded at a version. Including the planner-observed Delta table UUID
+/// (`table_id`) prevents serving a stale cached snapshot if a table is dropped and recreated at the
+/// same URL and version (including when old JSON commit files have expired) without issuing a
+/// storage `HEAD` on cache lookups. A version of a catalog-managed table is loaded with catalog
+/// commits, which are identified by their versions and their files. What a catalog tells about the
+/// latest version of the table is not part of the key, since it changes with every commit to the
+/// table while the version stays the same.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct TableCacheKey {
     pub(crate) table_url: String,
+    pub(crate) table_id: String,
     pub(crate) version: i64,
     pub(crate) catalog_managed_commits: Option<Vec<(i64, String)>>,
-    pub(crate) commit_identity: Option<CommitObjectIdentity>,
 }
 
 impl TableCacheKey {
     fn new(
         table_url: &Url,
+        table_id: &str,
         version: i64,
         catalog_managed_commits: Option<&CatalogManagedCommitSet>,
-        commit_identity: Option<CommitObjectIdentity>,
     ) -> Self {
         Self {
             table_url: table_url.to_string(),
+            table_id: table_id.to_string(),
             version,
             catalog_managed_commits: catalog_managed_commits.map(|commits| {
                 commits
@@ -65,7 +46,6 @@ impl TableCacheKey {
                     .map(|commit| (commit.version, commit.file_name.clone()))
                     .collect()
             }),
-            commit_identity,
         }
     }
 }
@@ -91,42 +71,21 @@ impl DeltaTableCache {
         &self,
         context: &TaskContext,
         table_url: &Url,
+        table_id: &str,
         version: i64,
         catalog_managed_commits: Option<&CatalogManagedCommitSet>,
     ) -> Result<Arc<CachedTable>> {
-        let log_store = create_task_log_store(context, table_url)?;
-        // Unpublished catalog-managed commits already carry a unique per-commit UUID filename in
-        // `catalog_managed_commits`. For published commits (including v0), verify the commit
-        // object identity via HEAD so dropping and recreating a table at the same URL and
-        // version never returns a stale cached snapshot.
-        let is_unpublished_catalog_commit = catalog_managed_commits.is_some_and(|commits| {
-            commits
-                .commits
-                .iter()
-                .any(|commit| commit.version == version)
-        });
-        let commit_identity = if is_unpublished_catalog_commit {
-            None
-        } else {
-            let path = commit_path(version);
-            match log_store.object_store(None).head(&path).await {
-                Ok(meta) => Some(CommitObjectIdentity::from_meta(&meta)),
-                Err(ObjectStoreError::NotFound { .. }) => None,
-                Err(_) => {
-                    return load_table_with_log_store(
-                        log_store,
-                        version,
-                        catalog_managed_commits.cloned(),
-                    )
-                    .await;
-                }
-            }
-        };
-        let key = TableCacheKey::new(table_url, version, catalog_managed_commits, commit_identity);
-        let catalog_managed_commits = catalog_managed_commits.cloned();
+        if table_id.is_empty() {
+            let log_store = create_task_log_store(context, table_url)?;
+            return load_table_with_log_store(log_store, version, catalog_managed_commits.cloned())
+                .await;
+        }
+        let key = TableCacheKey::new(table_url, table_id, version, catalog_managed_commits);
         self.cache
-            .try_get_with(key, async move {
-                load_table_with_log_store(log_store, version, catalog_managed_commits).await
+            .try_get_with(key, async {
+                let log_store = create_task_log_store(context, table_url)?;
+                load_table_with_log_store(log_store, version, catalog_managed_commits.cloned())
+                    .await
             })
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))
@@ -204,12 +163,16 @@ mod tests {
         let url = Url::parse("file:///tmp/table").unwrap();
 
         assert_eq!(
-            TableCacheKey::new(&url, 7, None, None),
-            TableCacheKey::new(&url, 7, None, None)
+            TableCacheKey::new(&url, "table-a", 7, None),
+            TableCacheKey::new(&url, "table-a", 7, None)
         );
         assert_ne!(
-            TableCacheKey::new(&url, 7, None, None),
-            TableCacheKey::new(&url, 8, None, None)
+            TableCacheKey::new(&url, "table-a", 7, None),
+            TableCacheKey::new(&url, "table-a", 8, None)
+        );
+        assert_ne!(
+            TableCacheKey::new(&url, "table-a", 7, None),
+            TableCacheKey::new(&url, "table-b", 7, None)
         );
     }
 }
