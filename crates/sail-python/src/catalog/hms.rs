@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use pyo3::prelude::*;
+use sail_catalog::provider::RuntimeAwareCatalogProvider;
 use sail_catalog_hms::{HmsCatalogConfig, HmsCatalogProvider};
 
 use crate::catalog::provider::PyCatalogProvider;
@@ -36,17 +37,21 @@ impl PyHmsCatalogProvider {
         connect_timeout_secs: Option<u64>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let runtime = GlobalState::instance(py)?.runtime.handle();
-        let catalog = HmsCatalogProvider::new(
-            name,
-            HmsCatalogConfig {
-                uris,
-                thrift_transport,
-                auth,
-                kerberos_service_principal,
-                min_sasl_qop,
-                connect_timeout_secs,
+        let catalog = RuntimeAwareCatalogProvider::try_new(
+            || {
+                HmsCatalogProvider::try_new(
+                    name,
+                    HmsCatalogConfig {
+                        uris,
+                        thrift_transport,
+                        auth,
+                        kerberos_service_principal,
+                        min_sasl_qop,
+                        connect_timeout_secs,
+                    },
+                )
             },
-            runtime.clone(),
+            runtime.primary().clone(),
         )
         .map_err(to_py_error)?;
         Ok(

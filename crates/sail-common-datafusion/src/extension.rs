@@ -7,15 +7,46 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::{SessionState, TaskContext};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::{Result, internal_datafusion_err};
+use sail_common::runtime::RuntimeHandle;
 
 pub trait SessionExtension: Send + Sync + 'static {
     fn name() -> &'static str;
+}
+
+impl SessionExtension for RuntimeHandle {
+    fn name() -> &'static str {
+        "RuntimeHandle"
+    }
 }
 
 pub trait SessionExtensionAccessor {
     fn extension<T: SessionExtension>(&self) -> Result<Arc<T>>;
     fn session_config(&self) -> SessionConfig;
     fn runtime_env(&self) -> Arc<RuntimeEnv>;
+
+    /// Returns the session [`RuntimeHandle`] extension, falling back to the current Tokio runtime
+    /// when one is active.
+    fn try_runtime_handle(&self) -> Option<RuntimeHandle> {
+        self.extension::<RuntimeHandle>()
+            .ok()
+            .map(|runtime| (*runtime).clone())
+            .or_else(|| RuntimeHandle::try_current().ok())
+    }
+
+    /// Returns the session [`RuntimeHandle`] extension, falling back to the current Tokio runtime.
+    fn runtime_handle(&self) -> RuntimeHandle {
+        self.try_runtime_handle()
+            .unwrap_or_else(RuntimeHandle::current)
+    }
+}
+
+/// Returns the [`RuntimeHandle`] extension from `config`, falling back to the current Tokio runtime
+/// when one is active.
+pub fn runtime_handle_from_config(config: &SessionConfig) -> Option<RuntimeHandle> {
+    config
+        .get_extension::<RuntimeHandle>()
+        .map(|runtime| (*runtime).clone())
+        .or_else(|| RuntimeHandle::try_current().ok())
 }
 
 impl SessionExtensionAccessor for SessionContext {

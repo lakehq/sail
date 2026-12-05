@@ -1891,10 +1891,8 @@ mod tests {
 
         use crate::runtime::RuntimeEnvFactory;
 
-        let handle = tokio::runtime::Handle::current();
         let config = AppConfig::load().map_err(|e| internal_datafusion_err!("{e}"))?;
-        let mut factory =
-            RuntimeEnvFactory::new(Arc::new(config), RuntimeHandle::new(handle.clone(), handle));
+        let mut factory = RuntimeEnvFactory::new(Arc::new(config), RuntimeHandle::current());
         let (runtime_env, multipart) = factory.create(Ok)?;
         let config = SessionConfig::new().with_extension(multipart);
         let (display, context) = write_range_in_session(

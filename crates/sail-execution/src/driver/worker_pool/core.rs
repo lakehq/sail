@@ -447,7 +447,7 @@ impl WorkerPool {
         }
         let stream = futures::stream::once(async move {
             client
-                .fetch_task_streams(keys, schema.clone())
+                .fetch_task_streams(keys, schema)
                 .await
                 .map_err(TaskStreamError::from)
         })
@@ -487,7 +487,7 @@ impl WorkerPool {
                 host, port, client, ..
             } => {
                 let client = client.get_or_insert_with(|| {
-                    let options = ClientOptions {
+                    let client_options = ClientOptions {
                         enable_tls: options.enable_tls,
                         host: host.clone(),
                         port: *port,
@@ -499,7 +499,7 @@ impl WorkerPool {
                             .shuffle_backend
                             .flight_initial_connection_window_size(),
                     };
-                    WorkerClientSet::new(options)
+                    WorkerClientSet::new(client_options, options.runtime.clone())
                 });
                 Ok(client.clone())
             }

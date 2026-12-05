@@ -12,6 +12,7 @@ use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     CreateTableColumnOptions, CreateTableMode, CreateTableOptions, StageTableOptions,
 };
+use sail_common::runtime::HandleExt;
 use sail_common_datafusion::catalog::{LakehouseExecutionContext, TableKind, TableReplacement};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureCall;
@@ -236,29 +237,32 @@ pub(crate) async fn execute(
         let url =
             location.ok_or_else(|| DataFusionError::Plan("Missing import location".into()))?;
         let metadata = empty_table_metadata(&url, iceberg_schema, spec, &options.properties)?;
+        let runtime = ctx.runtime_handle();
         let ctx = Arc::clone(ctx);
         let output_schema = invocation.procedure.schema();
-        return tokio::spawn(async move {
-            registration::import(
-                &ctx,
-                registration::Import {
-                    destination,
-                    source,
-                    source_kind: status.kind,
-                    backup,
-                    drop_backup,
-                    options,
-                    url,
-                    metadata,
-                    parallelism,
-                    ignore_missing,
-                    output_schema,
-                },
-            )
+        return runtime
+            .primary()
+            .spawn_detached(async move {
+                registration::import(
+                    &ctx,
+                    registration::Import {
+                        destination,
+                        source,
+                        source_kind: status.kind,
+                        backup,
+                        drop_backup,
+                        options,
+                        url,
+                        metadata,
+                        parallelism,
+                        ignore_missing,
+                        output_schema,
+                    },
+                )
+                .await
+            })
             .await
-        })
-        .await
-        .map_err(|e| catalog_error(CatalogError::CommitStateUnknown(e.to_string().into())))?;
+            .map_err(|e| catalog_error(CatalogError::CommitStateUnknown(e.to_string().into())))?;
     }
     let stage = if let Some(name) = backup {
         StageTableOptions::IcebergMigration {
@@ -315,6 +319,7 @@ async fn publish_rest_import(
         crate::operations::replacement::rest_table_changes(&replacement, &metadata, &metadata)?;
     updates.extend(prepared.updates);
     let mut cleanup = stage_manifests(store, &prepared.staged_files).await?;
+    let runtime = ctx.runtime_handle();
     let ctx = Arc::clone(ctx);
     let publish = async move {
         let coordinator =
@@ -343,9 +348,13 @@ async fn publish_rest_import(
             }
         }
     };
-    tokio::spawn(publish).await.map_err(|error| {
-        catalog_error(CatalogError::CommitStateUnknown(error.to_string().into()))
-    })??;
+    runtime
+        .primary()
+        .spawn_detached(publish)
+        .await
+        .map_err(|error| {
+            catalog_error(CatalogError::CommitStateUnknown(error.to_string().into()))
+        })??;
     Ok(prepared.output)
 }
 
@@ -406,7 +415,8 @@ async fn prepare_import(
     ignore_missing: bool,
     output_schema: datafusion::arrow::datatypes::SchemaRef,
 ) -> Result<(StoreContext, PreparedSnapshotOperation)> {
-    let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?;
+    let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?
+        .with_session_config(ctx.session_config());
     let prepared = AddFiles::for_migration(source.to_vec(), parallelism as usize, ignore_missing)
         .prepare(
             ctx,

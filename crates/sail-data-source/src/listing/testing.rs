@@ -203,6 +203,7 @@ impl FaultStore {
             Mode::Multipart => Publisher::Multipart {
                 store: self.clone(),
                 multipart: self.clone(),
+                runtime: sail_common::runtime::RuntimeHandle::try_current().ok(),
             },
         }
     }
