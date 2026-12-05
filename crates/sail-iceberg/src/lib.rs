@@ -23,6 +23,7 @@ pub mod schema_evolution;
 pub mod spec;
 pub mod table;
 pub mod utils;
+pub mod wap;
 
 pub use datasource::type_converter::*;
 pub use datasource::*;

@@ -23,12 +23,25 @@ pub enum LakeRelationTimeTravel {
     Supported,
 }
 
+/// Write behavior exposed by a lake relation.
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+pub enum LakeRelationWrite {
+    /// The relation cannot be written to (e.g. metadata tables or time-travel selectors).
+    Disallowed { reason: String },
+    /// Writes target the base catalog table with additional write options
+    /// (e.g. `[("branch", "<name>")]`).
+    Options(Vec<(String, String)>),
+}
+
 /// A format-owned relation resolved relative to a catalog table.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct LakeRelation {
     name: String,
     access: LakeRelationAccess,
     time_travel: LakeRelationTimeTravel,
+    time_travel_error: Option<String>,
+    selects_table_version: bool,
+    write: LakeRelationWrite,
 }
 
 impl LakeRelation {
@@ -37,11 +50,33 @@ impl LakeRelation {
         access: LakeRelationAccess,
         time_travel: LakeRelationTimeTravel,
     ) -> Self {
+        let name = name.into();
+        let write = LakeRelationWrite::Disallowed {
+            reason: format!("Cannot write to lake relation '{name}'"),
+        };
         Self {
-            name: name.into(),
+            name,
             access,
             time_travel,
+            time_travel_error: None,
+            selects_table_version: false,
+            write,
         }
+    }
+
+    pub fn with_time_travel_error(mut self, reason: impl Into<String>) -> Self {
+        self.time_travel_error = Some(reason.into());
+        self
+    }
+
+    pub fn with_selects_table_version(mut self, selects_table_version: bool) -> Self {
+        self.selects_table_version = selects_table_version;
+        self
+    }
+
+    pub fn with_write(mut self, write: LakeRelationWrite) -> Self {
+        self.write = write;
+        self
     }
 
     pub fn name(&self) -> &str {
@@ -54,6 +89,18 @@ impl LakeRelation {
 
     pub fn time_travel(&self) -> LakeRelationTimeTravel {
         self.time_travel
+    }
+
+    pub fn time_travel_error(&self) -> Option<&str> {
+        self.time_travel_error.as_deref()
+    }
+
+    pub fn selects_table_version(&self) -> bool {
+        self.selects_table_version
+    }
+
+    pub fn write(&self) -> &LakeRelationWrite {
+        &self.write
     }
 }
 

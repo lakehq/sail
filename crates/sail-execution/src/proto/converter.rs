@@ -8,28 +8,37 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, FieldRef, Float16Type, Schema};
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{Result, ScalarValue, plan_datafusion_err, plan_err};
+use datafusion::datasource::sink::DataSinkExec;
 use datafusion::logical_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion::logical_expr::{HigherOrderUDF, LambdaParametersProgress, ValueOrLambda};
 use datafusion::physical_expr::expressions::{LambdaExpr, LambdaVariable, Literal};
 use datafusion::physical_expr::{HigherOrderFunctionExpr, PhysicalExpr};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::sorts::partitioned_topk::PartitionedTopKExec;
 use datafusion_proto::physical_plan::to_proto::serialize_physical_expr_with_converter;
 use datafusion_proto::physical_plan::{
     PhysicalExtensionCodec, PhysicalPlanDecodeContext, PhysicalPlanNodeExt,
     PhysicalProtoConverterExtension,
 };
 use datafusion_proto::protobuf::{
-    PhysicalExprNode, PhysicalExtensionExprNode, PhysicalPlanNode, physical_expr_node,
+    PhysicalExprNode, PhysicalExtensionExprNode, PhysicalExtensionNode, PhysicalPlanNode,
+    physical_expr_node, physical_plan_node,
 };
 use prost::Message;
+use sail_data_source::formats::arrow::ArrowSink;
 
 use crate::plan::r#gen::extended_physical_expr_node::ExprKind;
+use crate::plan::r#gen::extended_physical_plan_node::NodeKind;
 use crate::plan::r#gen::{
-    ExtendedPhysicalExprNode, Float16LiteralExprNode, HigherOrderUdfExprNode, LambdaExprNode,
-    LambdaVariableExprNode,
+    EmptyGroupingSetsExecNode, ExtendedPhysicalExprNode, ExtendedPhysicalPlanNode,
+    Float16LiteralExprNode, HigherOrderUdfExprNode, LambdaExprNode, LambdaVariableExprNode,
 };
 use crate::proto::decode::{try_decode_field_ref, try_decode_higher_order_udf};
 use crate::proto::encode::{try_encode_field_ref, try_encode_higher_order_udf};
+
+// Limit the allocation represented by a single count on the wire.
+pub(super) const MAX_EMPTY_GROUPING_SETS: usize = 65_536;
 
 #[derive(Default)]
 pub(super) struct RemotePhysicalProtoConverter {
@@ -64,7 +73,54 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
         plan: &Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
     ) -> Result<PhysicalPlanNode> {
-        PhysicalPlanNode::try_from_physical_plan_with_converter(Arc::clone(plan), codec, self)
+        let arrow_sink = plan
+            .downcast_ref::<DataSinkExec>()
+            .is_some_and(|exec| exec.sink().is::<ArrowSink>());
+        if arrow_sink || plan.is::<PartitionedTopKExec>() {
+            // The DataFusion fallback extension encoder bypasses the converter for
+            // extension inputs. These nodes consume inputs instead of embedded plans.
+            let mut node = vec![];
+            codec.try_encode(Arc::clone(plan), &mut node, self)?;
+            let inputs = plan
+                .children()
+                .into_iter()
+                .map(|child| self.execution_plan_to_proto(child, codec))
+                .collect::<Result<_>>()?;
+            return Ok(PhysicalPlanNode {
+                physical_plan_type: Some(physical_plan_node::PhysicalPlanType::Extension(
+                    PhysicalExtensionNode {
+                        node,
+                        inputs,
+                        plan_name: None,
+                    },
+                )),
+            });
+        }
+        let proto =
+            PhysicalPlanNode::try_from_physical_plan_with_converter(Arc::clone(plan), codec, self)?;
+        if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
+            let groups = aggregate.group_expr();
+            if groups.is_empty() && groups.has_grouping_set() {
+                if groups.groups().len() > MAX_EMPTY_GROUPING_SETS {
+                    return plan_err!("too many empty grouping sets: {}", groups.groups().len());
+                }
+                let node = ExtendedPhysicalPlanNode {
+                    node_kind: Some(NodeKind::EmptyGroupingSets(EmptyGroupingSetsExecNode {
+                        group_count: groups.groups().len() as u64,
+                    })),
+                };
+                return Ok(PhysicalPlanNode {
+                    physical_plan_type: Some(physical_plan_node::PhysicalPlanType::Extension(
+                        PhysicalExtensionNode {
+                            node: node.encode_to_vec(),
+                            inputs: vec![proto],
+                            plan_name: None,
+                        },
+                    )),
+                });
+            }
+        }
+        Ok(proto)
     }
 
     fn proto_to_physical_expr(

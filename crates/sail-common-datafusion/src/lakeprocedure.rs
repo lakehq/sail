@@ -25,6 +25,9 @@ pub enum LakeProcedureDataType {
     TimestampMicros,
     /// SQL text resolved against the target table by the engine.
     SqlPredicate,
+    /// A table or view name resolved as a relational input by the engine.
+    RelationName,
+    StringArray,
 }
 
 impl LakeProcedureDataType {
@@ -33,7 +36,7 @@ impl LakeProcedureDataType {
             Self::Boolean => DataType::Boolean,
             Self::Int32 => DataType::Int32,
             Self::Int64 => DataType::Int64,
-            Self::Utf8 | Self::SqlPredicate => DataType::Utf8,
+            Self::Utf8 | Self::SqlPredicate | Self::RelationName => DataType::Utf8,
             Self::StringMap => DataType::Map(
                 Arc::new(Field::new(
                     "entries",
@@ -48,6 +51,7 @@ impl LakeProcedureDataType {
                 )),
                 false,
             ),
+            Self::StringArray => DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
             Self::Int64Array => DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
             Self::TimestampMicros => DataType::Timestamp(TimeUnit::Microsecond, None),
         }
@@ -60,8 +64,12 @@ impl LakeProcedureDataType {
                 | (Self::Boolean, LakeProcedureValue::Boolean(_))
                 | (Self::Int32, LakeProcedureValue::Int32(_))
                 | (Self::Int64, LakeProcedureValue::Int64(_))
-                | (Self::Utf8 | Self::SqlPredicate, LakeProcedureValue::Utf8(_))
+                | (
+                    Self::Utf8 | Self::SqlPredicate | Self::RelationName,
+                    LakeProcedureValue::Utf8(_)
+                )
                 | (Self::StringMap, LakeProcedureValue::StringMap(_))
+                | (Self::StringArray, LakeProcedureValue::StringArray(_))
                 | (Self::Int64Array, LakeProcedureValue::Int64Array(_))
                 | (
                     Self::TimestampMicros,
@@ -87,6 +95,7 @@ pub enum LakeProcedureValue {
     StringMap(BTreeMap<String, String>),
     Int64Array(Vec<Option<i64>>),
     TimestampMicros(i64),
+    StringArray(Vec<Option<String>>),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -467,6 +476,7 @@ pub enum LakeProcedurePlanningTarget {
     Table {
         info: Box<SourceInfo>,
         predicates: Vec<LakeProcedurePredicate>,
+        input: Option<Box<LogicalPlan>>,
     },
 }
 

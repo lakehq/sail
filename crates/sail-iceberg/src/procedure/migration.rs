@@ -18,7 +18,7 @@ use sail_common_datafusion::lakeprocedure::LakeProcedureCall;
 
 use super::add_files::{AddFiles, ImportOutput, catalog_directory_url, supports_import_format};
 use super::arguments::{
-    optional_bool, optional_i32, optional_string, optional_string_map, required_string,
+    optional_bool, optional_i32, optional_string, optional_string_map, required_string, table_name,
 };
 use super::descriptor::IcebergProcedureType;
 use super::snapshot::operation::PreparedSnapshotOperation;
@@ -39,13 +39,6 @@ mod registration;
 
 fn catalog_error(error: CatalogError) -> DataFusionError {
     DataFusionError::External(Box::new(error))
-}
-
-fn table_name(name: &str) -> Result<Vec<String>> {
-    sail_sql_analyzer::parser::parse_object_name(name)
-        .and_then(sail_sql_analyzer::expression::from_ast_object_name)
-        .map(Into::into)
-        .map_err(|error| DataFusionError::Plan(error.to_string()))
 }
 
 pub(crate) async fn execute(
@@ -321,7 +314,7 @@ async fn publish_rest_import(
     let (requirements, mut updates) =
         crate::operations::replacement::rest_table_changes(&replacement, &metadata, &metadata)?;
     updates.extend(prepared.updates);
-    let mut cleanup = stage_manifests(store, &prepared.manifests).await?;
+    let mut cleanup = stage_manifests(store, &prepared.staged_files).await?;
     let ctx = Arc::clone(ctx);
     let publish = async move {
         let coordinator =
@@ -382,7 +375,7 @@ async fn publish_path_import(
             replacement,
             Box::pin(async move {
                 ensure_new_table_location(&store, &url).await?;
-                let mut cleanup = stage_manifests(&store, &prepared.manifests).await?;
+                let mut cleanup = stage_manifests(&store, &prepared.staged_files).await?;
                 cleanup.publication_started();
                 match publication.write(&store).await {
                     Ok(MetadataWriteOutcome::Written) => publication.write_hint(&store).await,

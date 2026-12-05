@@ -81,3 +81,10 @@ pub(super) fn optional_string_map(
         value => plan_err!("Procedure argument '{name}' is not a string map: {value:?}"),
     }
 }
+
+pub(super) fn table_name(name: &str) -> Result<Vec<String>> {
+    sail_sql_analyzer::parser::parse_object_name(name)
+        .and_then(sail_sql_analyzer::expression::from_ast_object_name)
+        .map(Into::into)
+        .map_err(|error| DataFusionError::Plan(error.to_string()))
+}

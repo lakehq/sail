@@ -7,19 +7,26 @@ mod options;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-pub(crate) use message::TaskRunnerMessage;
+use datafusion::execution::TaskContext;
+pub(crate) use message::{TaskBatchContext, TaskRunnerMessage};
 pub use options::{TaskRunnerComponents, TaskRunnerExtensions, TaskRunnerPlacement};
 use tokio::sync::oneshot;
 
-use crate::id::TaskKey;
+use crate::id::{JobId, TaskKey};
 use crate::task_runner::registry::TaskRegistry;
 
 pub struct TaskRunnerActor {
     session_id: String,
     signals: HashMap<TaskKey, oneshot::Sender<()>>,
+    /// Pipelined tasks whose initial `Running` status report is held until their
+    /// local streams are created.
+    deferred_running: HashSet<TaskKey>,
     tasks: TaskRegistry,
+    /// The task context of each job that runs on this worker, built from the driver session.
+    job_contexts: HashMap<JobId, Arc<TaskContext>>,
     extensions: TaskRunnerExtensions,
     placement: TaskRunnerPlacement,
 }

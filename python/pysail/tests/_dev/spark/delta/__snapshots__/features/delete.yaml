@@ -283,6 +283,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       DeltaCommitExec(table_path=file://<tmp>/delete_explain_codegen/)
@@ -384,6 +387,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -532,14 +538,6 @@ data:
     placement=Driver
     DeltaCommitExec(table_path=file://<tmp>/delete_explain_codegen/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 5 ===
-    inputs=[StageInput(stage=4, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_explain_includes_json_delta_log_commits_when_present"
 data:

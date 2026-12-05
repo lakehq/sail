@@ -14,7 +14,7 @@ use sail_catalog::lakehouse::{
 use sail_catalog::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace,
+    Namespace, RegisteredIcebergSnapshot, StageTableOptions, TablePublication,
 };
 use sail_catalog_iceberg::{
     IcebergRestCatalogOptions, IcebergRestCatalogProvider, REST_CATALOG_PROP_URI,
@@ -232,6 +232,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         &self.name
     }
 
+    fn default_namespace(&self) -> Namespace {
+        self.inner.default_namespace()
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,
@@ -270,6 +274,38 @@ impl CatalogProvider for OneLakeCatalogProvider {
     ) -> CatalogResult<TableStatus> {
         let status = self.inner.create_table(database, table, options).await?;
         Ok(self.normalize_table_status(status))
+    }
+
+    async fn register_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
+        self.inner
+            .register_iceberg_table(database, table, metadata_file)
+            .await
+    }
+
+    async fn stage_table_replacement(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: StageTableOptions,
+    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+        self.inner
+            .stage_table_replacement(database, table, options)
+            .await
+    }
+
+    async fn publish_table_replacement(
+        &self,
+        replacement: sail_common_datafusion::catalog::TableReplacement,
+        publication: TablePublication,
+    ) -> CatalogResult<()> {
+        self.inner
+            .publish_table_replacement(replacement, publication)
+            .await
     }
 
     fn create_table_metadata_requirement(
@@ -537,6 +573,59 @@ mod tests {
         async fn drop_view(&self, _: &Namespace, _: &str, _: DropViewOptions) -> CatalogResult<()> {
             unreachable!()
         }
+
+        async fn stage_table_replacement(
+            &self,
+            database: &Namespace,
+            table: &str,
+            _options: StageTableOptions,
+        ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+            self.calls.lock().unwrap().push((
+                database.clone(),
+                table.into(),
+                database.clone(),
+                "stage".into(),
+            ));
+            self.result.lock().unwrap().take().unwrap()?;
+            Ok(sail_common_datafusion::catalog::TableReplacement {
+                migration_backup: None,
+                catalog_table: vec!["onelake".into(), database.head.to_string(), table.into()],
+                authority: sail_common_datafusion::catalog::ReplacementAuthority::Path {
+                    catalog_generation: 1,
+                    database_generation: 1,
+                    table_generation: 1,
+                },
+                require_existing: false,
+                existing: false,
+                columns: vec![],
+                location: "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/t".into(),
+                format: "iceberg".into(),
+                partition_by: vec![],
+                sort_by: vec![],
+                properties: vec![],
+                property_updates: vec![],
+                is_external: false,
+            })
+        }
+
+        async fn publish_table_replacement(
+            &self,
+            replacement: sail_common_datafusion::catalog::TableReplacement,
+            publication: TablePublication,
+        ) -> CatalogResult<()> {
+            publication.await?;
+            let database = Namespace {
+                head: replacement.catalog_table[1].clone().into(),
+                tail: vec![],
+            };
+            self.calls.lock().unwrap().push((
+                database.clone(),
+                replacement.catalog_table[2].clone(),
+                database,
+                "publish".into(),
+            ));
+            self.result.lock().unwrap().take().unwrap()
+        }
     }
 
     async fn recorded_rename(api: OneLakeApiKind, result: CatalogResult<()>) -> CatalogResult<()> {
@@ -601,6 +690,68 @@ mod tests {
                 matches!(error, CatalogError::External(message) if message == "remote failure")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn table_replacement_forwards_stage_and_publish_to_inner() {
+        let inner = Arc::new(RecordingCatalog {
+            calls: Mutex::new(Vec::new()),
+            result: Mutex::new(Some(Ok(()))),
+        });
+        let provider = OneLakeCatalogProvider {
+            name: "onelake".into(),
+            config: OneLakeCatalogConfig {
+                workspace: "workspace".into(),
+                item_name: "item".into(),
+                item_type: Some("Lakehouse".into()),
+                api: OneLakeApiKind::Iceberg,
+            },
+            inner: inner.clone(),
+        };
+        let database = Namespace {
+            head: "dbo".into(),
+            tail: vec![],
+        };
+        let options = StageTableOptions::Definition(CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: None,
+            format: "iceberg".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            mode: sail_catalog::provider::CreateTableMode::CreateOrReplace,
+            properties: vec![],
+            is_external: false,
+            is_write_precondition: true,
+        });
+        let replacement = provider
+            .stage_table_replacement(&database, "orders", options)
+            .await
+            .unwrap();
+        *inner.result.lock().unwrap() = Some(Ok(()));
+        provider
+            .publish_table_replacement(replacement, Box::pin(async { Ok(()) }))
+            .await
+            .unwrap();
+        assert_eq!(
+            *inner.calls.lock().unwrap(),
+            vec![
+                (
+                    database.clone(),
+                    "orders".into(),
+                    database.clone(),
+                    "stage".into()
+                ),
+                (
+                    database.clone(),
+                    "orders".into(),
+                    database,
+                    "publish".into()
+                ),
+            ]
+        );
     }
 
     #[test]

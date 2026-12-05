@@ -443,6 +443,9 @@ pub struct SnapshotProducer<'a> {
     pub dynamic_partition_overwrite: bool,
     pub snapshot_properties: BTreeMap<String, String>,
     action_summary_properties: crate::operation_metrics::ActionSummaryProperties,
+    commit_target: crate::wap::SnapshotCommitTarget,
+    target_branch_exists: bool,
+    target_branch_retention: SnapshotRetention,
 }
 
 pub(crate) struct PreparedSnapshotCommit {
@@ -453,6 +456,7 @@ pub(crate) struct PreparedSnapshotCommit {
 pub(crate) struct CreatedPathCleanup {
     store_ctx: StoreContext,
     created_paths: Vec<ObjectPath>,
+    external_paths: Vec<(std::sync::Arc<dyn object_store::ObjectStore>, ObjectPath)>,
     cleanup_on_drop: bool,
 }
 
@@ -461,6 +465,7 @@ impl CreatedPathCleanup {
         Self {
             store_ctx,
             created_paths: Vec::new(),
+            external_paths: Vec::new(),
             cleanup_on_drop: true,
         }
     }
@@ -469,15 +474,33 @@ impl CreatedPathCleanup {
         self.created_paths.push(path);
     }
 
+    pub(crate) fn register_at(
+        &mut self,
+        store: std::sync::Arc<dyn object_store::ObjectStore>,
+        path: ObjectPath,
+    ) {
+        if std::sync::Arc::ptr_eq(&store, &self.store_ctx.prefixed) {
+            self.register(path);
+        } else {
+            self.external_paths.push((store, path));
+        }
+    }
+
     pub(crate) async fn cleanup(&mut self) {
         let paths = std::mem::take(&mut self.created_paths);
         self.cleanup_on_drop = false;
-        cleanup_created_paths(&self.store_ctx, &paths).await;
+        cleanup_created_paths(
+            &self.store_ctx,
+            &paths,
+            std::mem::take(&mut self.external_paths),
+        )
+        .await;
     }
 
     pub(crate) fn disarm(&mut self) {
         self.cleanup_on_drop = false;
         self.created_paths.clear();
+        self.external_paths.clear();
     }
 
     pub(crate) fn publication_started(&mut self) {
@@ -491,15 +514,18 @@ impl CreatedPathCleanup {
 
 impl Drop for CreatedPathCleanup {
     fn drop(&mut self) {
-        if !self.cleanup_on_drop || self.created_paths.is_empty() {
+        if !self.cleanup_on_drop
+            || (self.created_paths.is_empty() && self.external_paths.is_empty())
+        {
             return;
         }
         let store_ctx = self.store_ctx.clone();
         let paths = std::mem::take(&mut self.created_paths);
+        let external = std::mem::take(&mut self.external_paths);
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
-                    cleanup_created_paths(&store_ctx, &paths).await;
+                    cleanup_created_paths(&store_ctx, &paths, external).await;
                 });
             }
             Err(error) => {
@@ -538,7 +564,18 @@ impl PreparedSnapshotCommit {
     }
 }
 
-async fn cleanup_created_paths(store_ctx: &StoreContext, paths: &[ObjectPath]) {
+async fn cleanup_created_paths(
+    store_ctx: &StoreContext,
+    paths: &[ObjectPath],
+    external: Vec<(std::sync::Arc<dyn object_store::ObjectStore>, ObjectPath)>,
+) {
+    for (store, path) in external {
+        if let Err(error) = store.delete(&path).await
+            && !matches!(error, object_store::Error::NotFound { .. })
+        {
+            log::warn!("Failed to remove uncommitted Iceberg object {path}: {error}");
+        }
+    }
     let paths = paths.iter().rev().cloned().collect::<Vec<_>>();
     let locations = futures::stream::iter(paths.into_iter().map(Ok));
     let mut deletions = store_ctx.prefixed.delete_stream(Box::pin(locations));
@@ -574,7 +611,29 @@ impl<'a> SnapshotProducer<'a> {
             dynamic_partition_overwrite: false,
             snapshot_properties: BTreeMap::new(),
             action_summary_properties: Default::default(),
+            commit_target: crate::wap::SnapshotCommitTarget::default(),
+            target_branch_exists: true,
+            target_branch_retention: SnapshotRetention::Branch {
+                min_snapshots_to_keep: None,
+                max_snapshot_age_ms: None,
+                max_ref_age_ms: None,
+            },
         }
+    }
+
+    pub(crate) fn with_commit_target(
+        mut self,
+        commit_target: crate::wap::SnapshotCommitTarget,
+        table_meta: Option<&crate::spec::TableMetadata>,
+    ) -> Self {
+        self.target_branch_exists = table_meta
+            .map(|meta| crate::wap::target_branch_exists(meta, &commit_target))
+            .unwrap_or(!self.is_bootstrap);
+        if let Some(branch) = commit_target.branch_name() {
+            self.target_branch_retention = crate::wap::target_branch_retention(table_meta, branch);
+        }
+        self.commit_target = commit_target;
+        self
     }
 
     pub fn with_snapshot_properties(mut self, properties: BTreeMap<String, String>) -> Self {
@@ -1156,34 +1215,16 @@ impl<'a> SnapshotProducer<'a> {
         let new_sequence_number = self.tx.next_sequence_number(format_version)?;
 
         let parent_snapshot = self.tx.snapshot();
-        let parent_manifest_list_path_str = parent_snapshot.manifest_list();
         let mut parent_manifest_entries = Vec::new();
-
         if !self.is_bootstrap
             && update_kind.carries_parent_manifests()
-            && !parent_manifest_list_path_str.is_empty()
+            && (!parent_snapshot.manifest_list().is_empty()
+                || parent_snapshot.manifests().is_some())
         {
-            let (store_ref, manifest_list_path) = store_ctx
-                .resolve(parent_manifest_list_path_str)
-                .map_err(|e| format!("{}", e))?;
-
-            log::trace!(
-                "snapshot producer: loading parent manifest list: {}",
-                manifest_list_path
-            );
-            let manifest_list_data = store_ref
-                .get(&manifest_list_path)
-                .await
-                .map_err(|e| format!("Failed to get parent manifest list: {}", e))?
-                .bytes()
-                .await
-                .map_err(|e| format!("Failed to read parent manifest list bytes: {}", e))?;
             let parent_manifest_list =
-                crate::spec::ManifestList::parse_with_version(&manifest_list_data, format_version)?;
-            log::trace!(
-                "snapshot producer: found parent manifest files: {}",
-                parent_manifest_list.entries().len()
-            );
+                crate::io::load_snapshot_manifest_list(store_ctx, parent_snapshot)
+                    .await
+                    .map_err(|e| format!("Failed to load parent manifest list: {e}"))?;
             for mut manifest_file in parent_manifest_list.into_entries() {
                 populate_retained_manifest_counts(store_ctx, &mut manifest_file).await?;
                 parent_manifest_entries.push(manifest_file);
@@ -1480,35 +1521,43 @@ impl<'a> SnapshotProducer<'a> {
 
         let new_snapshot = snapshot_builder.build()?;
 
-        let updates = vec![
-            TableUpdate::AddSnapshot {
-                snapshot: new_snapshot.clone(),
-            },
-            TableUpdate::SetSnapshotRef {
-                ref_name: MAIN_BRANCH.to_string(),
+        let mut updates = vec![TableUpdate::AddSnapshot {
+            snapshot: new_snapshot.clone(),
+        }];
+        if let Some(branch) = self.commit_target.branch_name() {
+            updates.push(TableUpdate::SetSnapshotRef {
+                ref_name: branch.to_string(),
                 reference: SnapshotReference {
                     snapshot_id: new_snapshot.snapshot_id(),
-                    retention: SnapshotRetention::Branch {
-                        min_snapshots_to_keep: None,
-                        max_snapshot_age_ms: None,
-                        max_ref_age_ms: None,
-                    },
+                    retention: self.target_branch_retention.clone(),
                 },
-            },
-        ];
+            });
+        }
 
-        // For bootstrap mode, expect no existing snapshot (None)
-        // For normal mode, expect the current snapshot ID
-        let expected_snapshot_id = if self.is_bootstrap {
-            None
-        } else {
-            Some(self.tx.snapshot().snapshot_id())
+        let requirements = match &self.commit_target {
+            crate::wap::SnapshotCommitTarget::StageOnly => {
+                let expected_snapshot_id = if self.is_bootstrap {
+                    None
+                } else {
+                    Some(self.tx.snapshot().snapshot_id())
+                };
+                vec![TableRequirement::RefSnapshotIdMatch {
+                    r#ref: MAIN_BRANCH.to_string(),
+                    snapshot_id: expected_snapshot_id,
+                }]
+            }
+            crate::wap::SnapshotCommitTarget::Branch { name: branch, .. } => {
+                let expected_snapshot_id = if self.is_bootstrap || !self.target_branch_exists {
+                    None
+                } else {
+                    Some(self.tx.snapshot().snapshot_id())
+                };
+                vec![TableRequirement::RefSnapshotIdMatch {
+                    r#ref: branch.clone(),
+                    snapshot_id: expected_snapshot_id,
+                }]
+            }
         };
-
-        let requirements = vec![TableRequirement::RefSnapshotIdMatch {
-            r#ref: MAIN_BRANCH.to_string(),
-            snapshot_id: expected_snapshot_id,
-        }];
 
         Ok(ActionCommit::new(updates, requirements))
     }

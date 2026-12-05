@@ -2,9 +2,11 @@
 
 pub mod approx_percentile;
 pub mod array_agg;
+pub mod bit_and_or_xor;
 pub mod bitmap_and_agg;
 pub mod bitmap_construct_agg;
 pub mod bitmap_or_agg;
+pub mod bool_and_or;
 pub mod count_min_sketch;
 pub mod first_last;
 pub mod grouping_id;

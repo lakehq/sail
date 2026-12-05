@@ -151,6 +151,7 @@ impl PlanResolver<'_> {
             CommandNode::GetFunction { function } => {
                 self.resolve_catalog_command(CatalogCommand::GetFunction {
                     function: function.into(),
+                    system_functions: list_built_in_function_statuses(),
                 })
             }
             CommandNode::DatabaseExists { database } => {

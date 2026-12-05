@@ -16,11 +16,14 @@ use sail_common::actor::ActorHandle;
 use sail_common::config::{AppConfig, ExecutionMode};
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::activity::ActivityTracker;
+use sail_common_datafusion::session::config::InitialConfigOptions;
 use sail_common_datafusion::session::job::{JobRunner, JobService};
+use sail_common_datafusion::session::parquet::ParquetWriteConfig;
 use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
 use sail_common_datafusion::session::shared_cte::SharedCteConfig;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
 use sail_delta_lake::session_extension::DeltaTableCache;
+use sail_execution::job_runner::apply_cluster_constraints;
 use sail_physical_optimizer::{PhysicalOptimizerOptions, get_physical_optimizers};
 use sail_telemetry::telemetry::global_system_store_reader;
 
@@ -85,7 +88,11 @@ impl ServerSessionFactory {
 
 impl SessionFactory<ServerSessionInfo> for ServerSessionFactory {
     fn create(&mut self, mut info: ServerSessionInfo) -> Result<SessionContext> {
-        let state = self.create_session_state(&mut info)?;
+        let mut state = self.create_session_state(&mut info)?;
+        let initial = Arc::clone(state.config_options());
+        state
+            .config_mut()
+            .set_extension(Arc::new(InitialConfigOptions::new(initial)));
         let context = SessionContext::new_with_state(state);
 
         // Register the `first_value` UDAF since the `replace_distinct_aggregate` optimizer rule
@@ -109,6 +116,10 @@ impl ServerSessionFactory {
         let Some(job_runner) = info.job_runner.take() else {
             return internal_err!("job runner is missing from server session information");
         };
+        let cluster = matches!(
+            self.config.mode,
+            ExecutionMode::LocalCluster | ExecutionMode::KubernetesCluster
+        );
         let mut config = SessionConfig::new()
             // We do not use the DataFusion catalog and schema since we manage catalogs ourselves.
             .with_create_default_catalog_and_schema(false)
@@ -130,14 +141,19 @@ impl ServerSessionFactory {
             )))
             .with_extension(Arc::new(
                 SharedCteConfig::new(self.config.optimizer.share_cte_definitions)
-                    .with_spills_kept_rows(!matches!(
-                        self.config.mode,
-                        ExecutionMode::LocalCluster | ExecutionMode::KubernetesCluster
-                    )),
+                    .with_spills_kept_rows(!cluster),
             ))
             .with_extension(Arc::new(ShuffleWriteConfig::new(
                 self.config.cluster.shuffle_write_buffer_size,
             )))
+            .with_extension(Arc::new(
+                ParquetWriteConfig::new(self.config.parquet.max_open_files_per_task)
+                    .with_max_records_per_file(self.config.parquet.max_records_per_file)
+                    .with_write_success_file(self.config.parquet.write_success_file)
+                    // The tasks of one process share its threads and its memory, and
+                    // a file is encoded in parallel, so one task writes as fast as many.
+                    .with_single_writer_task(!cluster),
+            ))
             .with_extension(Arc::new(self.create_system_table_service(info)?))
             .with_extension(Arc::new(DeltaTableCache::default()));
         self.apply_execution_config(&mut config)?;
@@ -146,15 +162,19 @@ impl ServerSessionFactory {
             &self.config.parquet,
         )?;
         self.apply_optimizer_config(&mut config)?;
+        if cluster {
+            apply_cluster_constraints(config.options_mut());
+        }
         let config = self.mutator.mutate_config(config, info)?;
         Ok(config)
     }
 
     fn create_session_state(&mut self, info: &mut ServerSessionInfo) -> Result<SessionState> {
         let config = self.create_session_config(info)?;
-        let runtime = self
+        let (runtime, multipart) = self
             .runtime_env
             .create(|builder| self.mutator.mutate_runtime_env(builder, info))?;
+        let config = config.with_extension(multipart);
         // We do not add default features to the session state,
         // since we manage data sources and functions ourselves.
         let builder = SessionStateBuilder::new()
@@ -198,13 +218,6 @@ impl ServerSessionFactory {
             .execution
             .use_row_number_estimates_to_optimize_partitioning;
         execution.listing_table_ignore_subdirectory = false;
-        // Coordinated fallback shares state across partitions in one process.
-        if matches!(
-            self.config.mode,
-            ExecutionMode::LocalCluster | ExecutionMode::KubernetesCluster
-        ) {
-            execution.enable_nlj_coordinated_fallback = false;
-        }
         Ok(())
     }
 
@@ -214,15 +227,6 @@ impl ServerSessionFactory {
         optimizer.prefer_hash_join = self.config.optimizer.prefer_hash_join;
         optimizer.enable_window_topn = self.config.optimizer.enable_window_topn;
         optimizer.expand_views_at_output = self.config.optimizer.expand_views_at_output;
-        // DataFusion 55's hash-join dynamic filter assumes every plan partition reports to
-        // process-local state. Cluster execution uses independently decoded task plans, so keep
-        // join filters disabled while allowing task-local TopK and aggregate filters.
-        if matches!(
-            self.config.mode,
-            ExecutionMode::LocalCluster | ExecutionMode::KubernetesCluster
-        ) {
-            optimizer.enable_join_dynamic_filter_pushdown = false;
-        }
         Ok(())
     }
 }

@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::any::Any;
-
 use datafusion::execution::SendableRecordBatchStream;
 use fastrace::Span;
 use fastrace::future::FutureExt;
 use futures::StreamExt;
 use sail_common::actor::ActorHandle;
 use sail_common::telemetry::SpanAttribute;
-use sail_common_datafusion::error::CommonErrorCause;
+use sail_common_datafusion::error::{CommonErrorCause, panic_message};
 use sail_python_udf::error::PyErrExtractor;
 use tokio::sync::oneshot;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::driver::TaskStatus;
 use crate::id::{TaskKey, TaskKeyDisplay};
+use crate::stream::error::TaskStreamError;
 use crate::task_runner::{TaskRunnerActor, TaskRunnerMessage};
 
 pub struct TaskMonitor {
@@ -87,7 +86,10 @@ impl TaskMonitor {
             Ok(()) => None,
             Err(error) if error.is_cancelled() => None,
             Err(error) if error.is_panic() => {
-                let message = format!("task panicked: {}", Self::panic_message(error.into_panic()));
+                let message = format!(
+                    "task panicked: {}",
+                    panic_message(error.into_panic().as_ref())
+                );
                 Some(Self::status(
                     key,
                     TaskStatus::Failed,
@@ -121,18 +123,8 @@ impl TaskMonitor {
         TaskRunnerMessage::ReportTaskStatus {
             key,
             status,
-            message,
-            cause,
-        }
-    }
-
-    fn panic_message(payload: Box<dyn Any + Send>) -> String {
-        if let Some(message) = payload.downcast_ref::<&str>() {
-            (*message).to_string()
-        } else if let Some(message) = payload.downcast_ref::<String>() {
-            message.clone()
-        } else {
-            "unknown panic".to_string()
+            message: message.map(TaskStreamError::bound_message),
+            cause: cause.map(TaskStreamError::bound_cause),
         }
     }
 
@@ -166,7 +158,13 @@ impl TaskMonitor {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::common::DataFusionError;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use futures::future;
+    use sail_common_datafusion::error::RemoteError;
 
     use super::*;
     use crate::id::JobId;
@@ -174,13 +172,7 @@ mod tests {
     #[tokio::test]
     async fn preserves_unknown_commit_cause_through_task_status_and_remote_error()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::Arc;
-
-        use datafusion::arrow::datatypes::Schema;
-        use datafusion::common::DataFusionError;
-        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
         use sail_catalog::error::CatalogError;
-        use sail_common_datafusion::error::RemoteError;
 
         let error = DataFusionError::Collection(vec![
             DataFusionError::Execution("another failure".into()),
@@ -217,12 +209,7 @@ mod tests {
     #[tokio::test]
     async fn preserves_replanning_cause_through_task_status_and_remote_error()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::Arc;
-
-        use datafusion::arrow::datatypes::Schema;
-        use datafusion::common::DataFusionError;
-        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-        use sail_common_datafusion::error::{CommitRequiresReplanningError, RemoteError};
+        use sail_common_datafusion::error::CommitRequiresReplanningError;
 
         let stream = RecordBatchStreamAdapter::new(
             Arc::new(Schema::empty()),
@@ -305,16 +292,86 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn extracts_panic_messages() {
-        assert_eq!(
-            TaskMonitor::panic_message(Box::new("literal panic")),
-            "literal panic"
+    #[tokio::test]
+    async fn bounds_huge_message_and_cause_while_preserving_variant_and_retryability()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sail_common_datafusion::error::StreamAbortedError;
+
+        use crate::stream::error::{MAX_STATUS_CAUSE_JSON_BYTES, MAX_STATUS_MESSAGE_BYTES};
+
+        let huge_cause = CommonErrorCause::CommitStateUnknown(format!(
+            "HEAD_MON:{}:TAIL_MON",
+            "\0".repeat(1024 * 1024)
+        ));
+        let stream = RecordBatchStreamAdapter::new(
+            Arc::new(Schema::empty()),
+            futures::stream::iter([Err(DataFusionError::External(Box::new(RemoteError {
+                cause: huge_cause,
+            })))]),
         );
-        assert_eq!(
-            TaskMonitor::panic_message(Box::new("owned panic".to_string())),
-            "owned panic"
+        let TaskRunnerMessage::ReportTaskStatus {
+            status: TaskStatus::Failed,
+            message: Some(message),
+            cause: Some(cause),
+            ..
+        } = TaskMonitor::execute(task_key(), Box::pin(stream)).await
+        else {
+            return Err("expected failed task status with message and cause".into());
+        };
+        assert!(message.len() <= MAX_STATUS_MESSAGE_BYTES);
+        assert!(message.starts_with("task error:"));
+        assert!(message.contains("\n[truncated]\n"));
+        assert!(message.ends_with(":TAIL_MON"));
+
+        assert!(serde_json::to_string(&cause)?.len() <= MAX_STATUS_CAUSE_JSON_BYTES);
+        assert!(!cause.is_retryable());
+        assert!(matches!(
+            cause,
+            CommonErrorCause::CommitStateUnknown(text)
+                if text.starts_with("HEAD_MON:")
+                    && text.contains("\n[truncated]\n")
+                    && text.ends_with(":TAIL_MON")
+        ));
+
+        // Huge `StreamAborted(Some(NonRetryable(...)))` also bounds while preserving
+        // non-retryability and outermost `StreamAborted`.
+        let huge_aborted = StreamAbortedError(Some(RemoteError {
+            cause: CommonErrorCause::NonRetryable(Box::new(CommonErrorCause::Execution(format!(
+                "HEAD_ABT:{}:TAIL_ABT",
+                "\0".repeat(1024 * 1024)
+            )))),
+        }));
+        let stream = RecordBatchStreamAdapter::new(
+            Arc::new(Schema::empty()),
+            futures::stream::iter([Err(DataFusionError::External(Box::new(huge_aborted)))]),
         );
-        assert_eq!(TaskMonitor::panic_message(Box::new(42)), "unknown panic");
+        let TaskRunnerMessage::ReportTaskStatus {
+            status: TaskStatus::Failed,
+            message: Some(message),
+            cause: Some(cause),
+            ..
+        } = TaskMonitor::execute(task_key(), Box::pin(stream)).await
+        else {
+            return Err("expected failed task status for aborted non-retryable cause".into());
+        };
+        assert!(message.len() <= MAX_STATUS_MESSAGE_BYTES);
+        assert!(serde_json::to_string(&cause)?.len() <= MAX_STATUS_CAUSE_JSON_BYTES);
+        assert!(!cause.is_retryable());
+        assert!(matches!(
+            cause,
+            CommonErrorCause::StreamAborted(Some(inner))
+                if matches!(
+                    inner.as_ref(),
+                    CommonErrorCause::NonRetryable(leaf)
+                        if matches!(
+                            leaf.as_ref(),
+                            CommonErrorCause::Execution(text)
+                                if text.starts_with("HEAD_ABT:")
+                                    && text.contains("\n[truncated]\n")
+                                    && text.ends_with(":TAIL_ABT")
+                        )
+                )
+        ));
+        Ok(())
     }
 }

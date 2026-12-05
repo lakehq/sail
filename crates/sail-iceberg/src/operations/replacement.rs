@@ -6,6 +6,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::Schema as ArrowSchema;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
+use object_store::ObjectStoreExt;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common_datafusion::catalog::{ReplacementAuthority, TableReplacement};
@@ -401,6 +402,16 @@ pub(crate) async fn commit_replacement(
     if replacement.catalog.authority.rest_metadata().is_some() {
         return commit_rest_replacement(context, table_url, store, replacement, commit).await;
     }
+    if replacement.catalog.authority.is_metadata_location_cas() {
+        return commit_metadata_location_cas_replacement(
+            context,
+            table_url,
+            store,
+            replacement,
+            commit,
+        )
+        .await;
+    }
     validate_base(store, table_url, replacement.base_metadata_file.as_deref()).await?;
     let mut metadata = replacement.metadata;
     let mut snapshot = prepare_bootstrap_snapshot(table_url, store, commit, &metadata).await?;
@@ -506,6 +517,135 @@ pub(crate) async fn commit_replacement(
         )
         .await
         .map_err(replacement_catalog_error)
+}
+
+async fn commit_metadata_location_cas_replacement(
+    context: &Arc<TaskContext>,
+    table_url: &Url,
+    store: &StoreContext,
+    replacement: IcebergTableReplacement,
+    commit: &IcebergCommitInfo,
+) -> Result<()> {
+    let previous_location = match &replacement.catalog.authority {
+        ReplacementAuthority::IcebergMetadataLocationCas {
+            metadata_location, ..
+        } => metadata_location.clone(),
+        _ => return plan_err!("expected Iceberg metadata-location CAS replacement authority"),
+    };
+    let mut metadata = replacement.metadata;
+    let mut snapshot = prepare_bootstrap_snapshot(table_url, store, commit, &metadata).await?;
+    let previous = previous_location
+        .as_deref()
+        .map(|location| {
+            previous_metadata_log_entry(
+                table_url,
+                PreviousMetadataFile::CatalogLocation(location),
+                metadata.last_updated_ms,
+            )
+        })
+        .transpose()?;
+    for update in snapshot.action_commit().updates() {
+        match update {
+            TableUpdate::AddSnapshot { snapshot } => {
+                metadata.last_sequence_number = snapshot.sequence_number();
+                if let Some(rows) = snapshot.added_rows {
+                    metadata.advance_next_row_id(rows);
+                }
+                metadata.snapshots.push(snapshot.clone());
+            }
+            TableUpdate::SetSnapshotRef {
+                ref_name,
+                reference,
+            } => {
+                if ref_name == MAIN_BRANCH {
+                    metadata.current_snapshot_id = Some(reference.snapshot_id);
+                    metadata.snapshot_log.push(SnapshotLog {
+                        timestamp_ms: crate::utils::timestamp::monotonic_timestamp_ms(),
+                        snapshot_id: reference.snapshot_id,
+                    });
+                }
+                metadata.refs.insert(ref_name.clone(), reference.clone());
+            }
+            _ => return plan_err!("unexpected Iceberg replacement snapshot update"),
+        }
+    }
+    if let Some(previous) = previous {
+        metadata.metadata_log.push(previous);
+    }
+    metadata.last_updated_ms = crate::utils::timestamp::monotonic_timestamp_ms();
+    let version = previous_location
+        .as_deref()
+        .map(|location| metadata_file_version_from_path(location).map_or(1, |v| v + 1))
+        .unwrap_or(0);
+    let publication =
+        MetadataFileCommit::prepare(table_url, &metadata, version, MetadataFileStyle::Unique)?;
+    match publication.write(store).await {
+        Ok(MetadataWriteOutcome::Written) => {}
+        Ok(MetadataWriteOutcome::Conflict) => {
+            snapshot.cleanup().await;
+            return Err(requires_replanning(
+                "Iceberg replacement metadata file already exists",
+            ));
+        }
+        Err(error) => {
+            snapshot.cleanup().await;
+            return Err(error);
+        }
+    }
+    let mut catalog = replacement.catalog;
+    catalog.properties.retain(|(key, _)| {
+        !sail_common_datafusion::catalog::managed::is_metadata_location_key(key)
+            && !key.eq_ignore_ascii_case(
+                sail_common_datafusion::catalog::managed::PREVIOUS_METADATA_LOCATION_KEY,
+            )
+    });
+    catalog.properties.push((
+        sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY.into(),
+        publication.location().into(),
+    ));
+    if let Some(previous_location) = previous_location {
+        catalog.properties.push((
+            sail_common_datafusion::catalog::managed::PREVIOUS_METADATA_LOCATION_KEY.into(),
+            previous_location,
+        ));
+    }
+    let manager = context.extension::<CatalogManager>()?;
+    snapshot.publication_started();
+    match manager
+        .publish_table_replacement(catalog, Box::pin(async { Ok(()) }))
+        .await
+    {
+        Ok(()) => {
+            snapshot.commit_succeeded();
+            Ok(())
+        }
+        Err(error) => {
+            if is_definitely_unpublished_catalog_error(&error) {
+                snapshot.publication_did_not_happen();
+                let _ = store.prefixed.delete(publication.path()).await;
+                snapshot.cleanup().await;
+            }
+            Err(replacement_catalog_error(error))
+        }
+    }
+}
+
+fn is_definitely_unpublished_catalog_error(error: &CatalogError) -> bool {
+    matches!(
+        error,
+        CatalogError::Conflict(_)
+            | CatalogError::CommitRejected(_)
+            | CatalogError::StaleMetadata(_)
+            | CatalogError::NotFound(_, _)
+            | CatalogError::AlreadyExists(_, _)
+            | CatalogError::InvalidArgument(_)
+            | CatalogError::NotSupported(_)
+            | CatalogError::UnsupportedCapability(_)
+            | CatalogError::Unauthorized(_)
+            | CatalogError::Forbidden(_)
+            | CatalogError::AuthExpired(_)
+            | CatalogError::ReadOnly(_)
+    )
 }
 
 // [CREDIT]: https://github.com/apache/iceberg/blob/2234c549de60/core/src/main/java/org/apache/iceberg/UpdateRequirements.java#L40-L205
@@ -642,11 +782,6 @@ pub(crate) fn rest_table_changes(
     if !properties.is_empty() {
         updates.push(TableUpdate::SetProperties {
             updates: properties,
-        });
-    }
-    if !create && base.refs.contains_key(MAIN_BRANCH) {
-        updates.push(TableUpdate::RemoveSnapshotRef {
-            ref_name: MAIN_BRANCH.into(),
         });
     }
     Ok((requirements, updates))
@@ -885,13 +1020,12 @@ async fn register_replacement_layout(
 }
 
 async fn commit_rest_replacement(
-    context: &Arc<TaskContext>,
+    context: &TaskContext,
     table_url: &Url,
     store: &StoreContext,
     mut replacement: IcebergTableReplacement,
     commit: &IcebergCommitInfo,
 ) -> Result<()> {
-    use crate::catalog_support::commit::{CatalogCommitOutcome, IcebergCatalogCommitCoordinator};
     let mut base: TableMetadata = serde_json::from_str(
         replacement
             .catalog
@@ -922,9 +1056,29 @@ async fn commit_rest_replacement(
     } else {
         commit
     };
-    let (requirements, mut updates) = rest_replacement_changes(&replacement, &base)?;
-    let mut snapshot =
-        prepare_bootstrap_snapshot(table_url, store, commit, &replacement.metadata).await?;
+    publish_rest_replacement_snapshot(context, table_url, store, replacement, &base, Some(commit))
+        .await
+}
+
+async fn publish_rest_replacement_snapshot(
+    context: &TaskContext,
+    table_url: &Url,
+    store: &StoreContext,
+    replacement: IcebergTableReplacement,
+    base: &TableMetadata,
+    commit: Option<&IcebergCommitInfo>,
+) -> Result<()> {
+    use crate::catalog_support::commit::{CatalogCommitOutcome, commit_catalog_updates};
+
+    let manager = context.extension::<CatalogManager>()?;
+    let (requirements, mut updates) = rest_replacement_changes(&replacement, base)?;
+    let mut snapshot = crate::operations::bootstrap::prepare_bootstrap_snapshot_for_commit(
+        table_url,
+        store,
+        commit,
+        &replacement.metadata,
+    )
+    .await?;
     updates.extend(snapshot.action_commit().updates().iter().cloned());
     let execution = replacement
         .catalog
@@ -934,12 +1088,10 @@ async fn commit_rest_replacement(
         .ok_or_else(|| {
             DataFusionError::Plan("Missing REST replacement execution binding".into())
         })?;
-    let context = context.clone();
     // This task owns publication and cleanup. A cancelled caller cannot delete committed manifests.
     tokio::spawn(async move {
-        let coordinator = IcebergCatalogCommitCoordinator::new(context.as_ref(), &replacement.catalog.catalog_table);
         snapshot.publication_started();
-        match coordinator.commit(&execution, requirements, updates).await {
+        match commit_catalog_updates(&manager, &replacement.catalog.catalog_table, &execution, requirements, updates).await {
             Ok(CatalogCommitOutcome::Committed(response)) => {
                 snapshot.commit_succeeded();
                 let metadata = response.payload().and_then(|payload| payload.get("metadata"))
@@ -966,6 +1118,264 @@ async fn commit_rest_replacement(
             }
         }
     }).await.map_err(|error| DataFusionError::External(Box::new(CatalogError::CommitStateUnknown(error.to_string().into()))))?
+}
+
+pub(crate) async fn commit_empty_replacement(
+    context: &TaskContext,
+    catalog: TableReplacement,
+) -> Result<()> {
+    use datafusion::arrow::datatypes::Field;
+    use sail_common_datafusion::column_features::ColumnFeatureKey;
+
+    use crate::catalog_support::commit::{CatalogCommitOutcome, IcebergCatalogCommitCoordinator};
+    use crate::datasource::type_converter::{
+        ICEBERG_FIELD_INITIAL_DEFAULT, ICEBERG_FIELD_WRITE_DEFAULT,
+    };
+    use crate::spec::Literal;
+
+    let table_url =
+        crate::lake_source::IcebergLakeSource::parse_table_url(vec![catalog.location.clone()])
+            .await?;
+    let fields = catalog
+        .columns
+        .iter()
+        .map(|(name, data_type, nullable, metadata)| {
+            let mut field_metadata = metadata
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<HashMap<_, _>>();
+            let field =
+                Field::new(name, data_type.clone(), *nullable).with_metadata(field_metadata.clone());
+            if let Some(default) = field_metadata.get(ColumnFeatureKey::CurrentDefault.as_str()) {
+                let single = arrow_schema_to_iceberg(&ArrowSchema::new(vec![field.clone()]))?;
+                let field_type = single
+                    .fields()
+                    .first()
+                    .map(|nested| nested.field_type.as_ref())
+                    .ok_or_else(|| {
+                        DataFusionError::Plan(format!(
+                            "Failed to resolve Iceberg type for column '{name}'"
+                        ))
+                    })?;
+                let literal = Literal::try_from_str(default, field_type)
+                    .map_err(|error| {
+                        DataFusionError::Plan(format!(
+                            "Failed to convert default value to Iceberg literal for column '{name}': {error}"
+                        ))
+                    })?
+                    .ok_or_else(|| {
+                        DataFusionError::Plan(format!(
+                            "column '{name}' has NULL/null default; null defaults are not supported here"
+                        ))
+                    })?;
+                let json = literal.try_into_json(field_type).map_err(|error| {
+                    DataFusionError::Plan(format!(
+                        "Failed to serialize default literal for column '{name}': {error}"
+                    ))
+                })?;
+                let serialized = serde_json::to_string(&json).map_err(|error| {
+                    DataFusionError::Plan(format!(
+                        "Failed to encode default literal JSON for column '{name}': {error}"
+                    ))
+                })?;
+                field_metadata.insert(ICEBERG_FIELD_INITIAL_DEFAULT.to_string(), serialized.clone());
+                field_metadata.insert(ICEBERG_FIELD_WRITE_DEFAULT.to_string(), serialized);
+                return Ok(Field::new(name, data_type.clone(), *nullable).with_metadata(field_metadata));
+            }
+            Ok(field)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let input_schema = ArrowSchema::new(fields);
+
+    match &catalog.authority {
+        ReplacementAuthority::IcebergRestStagedCreate {
+            metadata_json,
+            execution,
+        } => {
+            let base: TableMetadata = serde_json::from_str(metadata_json)
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            let execution = execution.clone();
+            let replacement =
+                prepare_replacement(&table_url, catalog, None, Some(&base), &input_schema)?;
+            let (requirements, updates) = rest_replacement_changes(&replacement, &base)?;
+            let coordinator =
+                IcebergCatalogCommitCoordinator::new(context, &replacement.catalog.catalog_table);
+            match coordinator.commit(&execution, requirements, updates).await {
+                Ok(CatalogCommitOutcome::Committed(response)) => {
+                    let metadata = response
+                        .payload()
+                        .and_then(|payload| payload.get("metadata"))
+                        .cloned()
+                        .and_then(|value| serde_json::from_value::<TableMetadata>(value).ok());
+                    if metadata.as_ref().is_none_or(|metadata| {
+                        metadata.table_uuid != replacement.metadata.table_uuid
+                    }) || response.metadata_location().is_none()
+                    {
+                        return Err(DataFusionError::External(Box::new(
+                            CatalogError::CommitStateUnknown(
+                                "Invalid REST replacement commit response"
+                                    .to_string()
+                                    .into(),
+                            ),
+                        )));
+                    }
+                    Ok(())
+                }
+                Ok(CatalogCommitOutcome::Conflict | CatalogCommitOutcome::NotSupported) => Err(
+                    requires_replanning("Iceberg REST replacement rejected; replan the operation"),
+                ),
+                Err(error) => Err(replacement_commit_error(error)),
+            }
+        }
+        ReplacementAuthority::IcebergRestExisting {
+            metadata_json,
+            execution,
+            ..
+        } => {
+            let mut base: TableMetadata = serde_json::from_str(metadata_json)
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            let execution = execution.clone();
+            let mut replacement =
+                prepare_replacement(&table_url, catalog, None, Some(&base), &input_schema)?;
+            register_replacement_layout(context, &mut replacement, &mut base).await?;
+            // Publish an empty snapshot so the catalog and metadata file agree on main.
+            if base.current_snapshot_id.is_some_and(|id| id >= 0)
+                || base.refs.contains_key(MAIN_BRANCH)
+            {
+                let object_store = context
+                    .runtime_env()
+                    .object_store_registry
+                    .get_store(&table_url)?;
+                let store = StoreContext::new(object_store, &table_url)?;
+                return publish_rest_replacement_snapshot(
+                    context,
+                    &table_url,
+                    &store,
+                    replacement,
+                    &base,
+                    None,
+                )
+                .await;
+            }
+            let (requirements, updates) = rest_replacement_changes(&replacement, &base)?;
+            let coordinator =
+                IcebergCatalogCommitCoordinator::new(context, &replacement.catalog.catalog_table);
+            match coordinator.commit(&execution, requirements, updates).await {
+                Ok(CatalogCommitOutcome::Committed(response)) => {
+                    let metadata = response
+                        .payload()
+                        .and_then(|payload| payload.get("metadata"))
+                        .cloned()
+                        .and_then(|value| serde_json::from_value::<TableMetadata>(value).ok());
+                    if metadata.as_ref().is_none_or(|metadata| {
+                        metadata.table_uuid != replacement.metadata.table_uuid
+                    }) || response.metadata_location().is_none()
+                    {
+                        return Err(DataFusionError::External(Box::new(
+                            CatalogError::CommitStateUnknown(
+                                "Invalid REST replacement commit response"
+                                    .to_string()
+                                    .into(),
+                            ),
+                        )));
+                    }
+                    Ok(())
+                }
+                Ok(CatalogCommitOutcome::Conflict | CatalogCommitOutcome::NotSupported) => Err(
+                    requires_replanning("Iceberg REST replacement rejected; replan the operation"),
+                ),
+                Err(error) => Err(replacement_commit_error(error)),
+            }
+        }
+        ReplacementAuthority::IcebergMetadataLocationCas {
+            metadata_location, ..
+        } => {
+            let previous_location = metadata_location.clone();
+            let base = if let Some(location) = &previous_location {
+                Some(
+                    crate::table::Table::load_with_metadata_location(
+                        context.runtime_env().as_ref(),
+                        table_url.clone(),
+                        Some(location.clone()),
+                    )
+                    .await?
+                    .metadata()
+                    .clone(),
+                )
+            } else {
+                None
+            };
+            let replacement =
+                prepare_replacement(&table_url, catalog, None, base.as_ref(), &input_schema)?;
+            let mut metadata = replacement.metadata;
+            if let Some(previous) = previous_location.as_deref() {
+                metadata.metadata_log.push(previous_metadata_log_entry(
+                    &table_url,
+                    PreviousMetadataFile::CatalogLocation(previous),
+                    metadata.last_updated_ms,
+                )?);
+            }
+            metadata.last_updated_ms = crate::utils::timestamp::monotonic_timestamp_ms();
+            let version = previous_location
+                .as_deref()
+                .map(|location| metadata_file_version_from_path(location).map_or(1, |v| v + 1))
+                .unwrap_or(0);
+            let publication = MetadataFileCommit::prepare(
+                &table_url,
+                &metadata,
+                version,
+                MetadataFileStyle::Unique,
+            )?;
+            let object_store = context
+                .runtime_env()
+                .object_store_registry
+                .get_store(&table_url)
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            let store = StoreContext::new(object_store, &table_url)?;
+            match publication.write(&store).await {
+                Ok(MetadataWriteOutcome::Written) => {}
+                Ok(MetadataWriteOutcome::Conflict) => {
+                    return Err(requires_replanning(
+                        "Iceberg replacement metadata file already exists",
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+            let mut catalog = replacement.catalog;
+            catalog.properties.retain(|(key, _)| {
+                !sail_common_datafusion::catalog::managed::is_metadata_location_key(key)
+                    && !key.eq_ignore_ascii_case(
+                        sail_common_datafusion::catalog::managed::PREVIOUS_METADATA_LOCATION_KEY,
+                    )
+            });
+            catalog.properties.push((
+                sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY.into(),
+                publication.location().into(),
+            ));
+            if let Some(previous_location) = previous_location {
+                catalog.properties.push((
+                    sail_common_datafusion::catalog::managed::PREVIOUS_METADATA_LOCATION_KEY.into(),
+                    previous_location,
+                ));
+            }
+            let manager = context.extension::<CatalogManager>()?;
+            match manager
+                .publish_table_replacement(catalog, Box::pin(async { Ok(()) }))
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    if is_definitely_unpublished_catalog_error(&error) {
+                        let _ = store.prefixed.delete(publication.path()).await;
+                    }
+                    Err(replacement_catalog_error(error))
+                }
+            }
+        }
+        ReplacementAuthority::Path { .. } => {
+            plan_err!("empty Iceberg table replacement requires catalog authority")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1206,9 +1616,10 @@ mod tests {
         );
         assert!(updates.contains(&TableUpdate::SetCurrentSchema { schema_id: -1 }));
         assert!(updates.contains(&TableUpdate::SetDefaultSortOrder { sort_order_id: -1 }));
-        assert!(updates.contains(&TableUpdate::RemoveSnapshotRef {
-            ref_name: MAIN_BRANCH.into()
-        }));
+        let remove_main = TableUpdate::RemoveSnapshotRef {
+            ref_name: MAIN_BRANCH.into(),
+        };
+        assert!(!updates.contains(&remove_main));
         let properties = updates
             .iter()
             .find_map(|update| match update {
@@ -1742,6 +2153,7 @@ mod tests {
                     snapshot_properties: Default::default(),
                     table_uri: url.to_string(),
                     row_count: 1,
+                    dynamic_partition_overwrite: false,
                     action_summary: None,
                     data_files: vec![DataFile {
                         content: DataContentType::Data,
@@ -1775,6 +2187,7 @@ mod tests {
                     table_properties: vec![],
                     lakehouse_table: None,
                     snapshot_update_kind: SnapshotUpdateKind::FullOverwrite,
+                    commit_target: Default::default(),
                     schema: None,
                     partition_spec: None,
                 };
@@ -2010,6 +2423,7 @@ mod tests {
                 snapshot_properties: Default::default(),
                 table_uri: url.to_string(),
                 row_count: 1,
+                dynamic_partition_overwrite: false,
                 action_summary: None,
                 data_files: vec![old_file],
                 delete_files: vec![],
@@ -2020,6 +2434,7 @@ mod tests {
                 table_properties: vec![],
                 lakehouse_table: None,
                 snapshot_update_kind: SnapshotUpdateKind::FastAppend,
+                commit_target: Default::default(),
                 schema: None,
                 partition_spec: None,
             };
@@ -2150,6 +2565,365 @@ mod tests {
             )
             .is_err(),
             "write.format.default=orc must not silently select a Parquet writer"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used)]
+    async fn metadata_location_cas_replacement_creates_replaces_and_cleans_up_on_conflict()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Mutex;
+
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+        use sail_catalog::manager::CatalogManagerOptions;
+        use sail_catalog::provider::{
+            AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableOptions,
+            CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+            TablePublication,
+        };
+        use sail_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, CommitAuthority, DatabaseStatus,
+            LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
+            MetadataPointerAuthority, ScanAuthority, TableLifecycle, TableStatus,
+        };
+
+        struct CasCatalog {
+            published: Mutex<Vec<TableReplacement>>,
+            next_result: Mutex<Option<sail_catalog::error::CatalogResult<()>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CatalogProvider for CasCatalog {
+            fn get_name(&self) -> &str {
+                "hms"
+            }
+            async fn create_database(
+                &self,
+                _: &Namespace,
+                _: CreateDatabaseOptions,
+            ) -> sail_catalog::error::CatalogResult<DatabaseStatus> {
+                unreachable!()
+            }
+            async fn get_database(
+                &self,
+                _: &Namespace,
+            ) -> sail_catalog::error::CatalogResult<DatabaseStatus> {
+                unreachable!()
+            }
+            async fn list_databases(
+                &self,
+                _: Option<&Namespace>,
+            ) -> sail_catalog::error::CatalogResult<Vec<DatabaseStatus>> {
+                unreachable!()
+            }
+            async fn drop_database(
+                &self,
+                _: &Namespace,
+                _: DropDatabaseOptions,
+            ) -> sail_catalog::error::CatalogResult<()> {
+                unreachable!()
+            }
+            async fn create_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: CreateTableOptions,
+            ) -> sail_catalog::error::CatalogResult<TableStatus> {
+                unreachable!()
+            }
+            async fn get_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+            ) -> sail_catalog::error::CatalogResult<TableStatus> {
+                unreachable!()
+            }
+            async fn list_tables(
+                &self,
+                _: &Namespace,
+            ) -> sail_catalog::error::CatalogResult<Vec<TableStatus>> {
+                unreachable!()
+            }
+            async fn drop_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: DropTableOptions,
+            ) -> sail_catalog::error::CatalogResult<()> {
+                unreachable!()
+            }
+            async fn alter_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: AlterTableOptions,
+            ) -> sail_catalog::error::CatalogResult<()> {
+                unreachable!()
+            }
+            async fn create_view(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: CreateViewOptions,
+            ) -> sail_catalog::error::CatalogResult<TableStatus> {
+                unreachable!()
+            }
+            async fn get_view(
+                &self,
+                _: &Namespace,
+                _: &str,
+            ) -> sail_catalog::error::CatalogResult<TableStatus> {
+                unreachable!()
+            }
+            async fn list_views(
+                &self,
+                _: &Namespace,
+            ) -> sail_catalog::error::CatalogResult<Vec<TableStatus>> {
+                unreachable!()
+            }
+            async fn drop_view(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: DropViewOptions,
+            ) -> sail_catalog::error::CatalogResult<()> {
+                unreachable!()
+            }
+            async fn publish_table_replacement(
+                &self,
+                replacement: TableReplacement,
+                publication: TablePublication,
+            ) -> sail_catalog::error::CatalogResult<()> {
+                publication.await?;
+                let result = self
+                    .next_result
+                    .lock()
+                    .expect("lock")
+                    .take()
+                    .unwrap_or(Ok(()));
+                if result.is_ok() {
+                    self.published.lock().expect("lock").push(replacement);
+                }
+                result
+            }
+        }
+
+        let url = Url::parse("memory:///table/")?;
+        let store = Arc::new(InMemory::new());
+        let context = StoreContext::new(store.clone(), &url)?;
+        let provider = Arc::new(CasCatalog {
+            published: Mutex::new(Vec::new()),
+            next_result: Mutex::new(Some(Ok(()))),
+        });
+        let manager = Arc::new(CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: HashMap::from([(
+                "hms".to_string(),
+                provider.clone() as Arc<dyn CatalogProvider>,
+            )]),
+            default_catalog: "hms".into(),
+            default_database: vec!["default".into()],
+            global_temporary_database: vec!["global_temp".into()],
+        })?);
+        let mut session = datafusion::execution::SessionStateBuilder::new().build();
+        session.config_mut().set_extension(manager);
+        let task = session.task_ctx();
+
+        let execution = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("hms".into()),
+            vec!["hms".into(), "default".into(), "t".into()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some(url.to_string()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::External,
+                pointer: MetadataPointerAuthority::CatalogPropertyCas,
+                commit: CommitAuthority::IcebergMetadataLocationCas,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+
+        // 1. Staged create (existing = false)
+        let mut create_catalog = catalog(false);
+        create_catalog.catalog_table = vec!["hms".into(), "default".into(), "t".into()];
+        create_catalog.location = url.to_string();
+        create_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+            metadata_location: None,
+            execution: execution.clone(),
+        };
+        let schema1 = ArrowSchema::new(vec![Field::new("id", DataType::Int64, false)]);
+        let replacement1 = prepare_replacement(&url, create_catalog, None, None, &schema1)?;
+        let commit1 = IcebergCommitInfo {
+            commit_target: Default::default(),
+            snapshot_properties: Default::default(),
+            table_uri: url.to_string(),
+            row_count: 0,
+            dynamic_partition_overwrite: false,
+            action_summary: None,
+            data_files: vec![],
+            delete_files: vec![],
+            manifest_path: String::new(),
+            manifest_list_path: String::new(),
+            updates: vec![],
+            requirements: vec![],
+            table_properties: vec![],
+            lakehouse_table: None,
+            snapshot_update_kind: SnapshotUpdateKind::FullOverwrite,
+            schema: None,
+            partition_spec: None,
+        };
+        commit_replacement(&task, &url, &context, replacement1, &commit1).await?;
+
+        let published1 = provider
+            .published
+            .lock()
+            .expect("lock")
+            .pop()
+            .expect("published");
+        let loc1 = sail_common_datafusion::catalog::managed::metadata_location_value(
+            published1
+                .properties
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+        .expect("metadata_location")
+        .to_string();
+        assert!(
+            loc1.contains("/metadata/00000-"),
+            "unexpected first location: {loc1}"
+        );
+        assert!(
+            sail_common_datafusion::catalog::managed::previous_metadata_location_update(
+                &published1.properties
+            )
+            .is_none()
+        );
+
+        let metadata1_path = Path::from(
+            loc1.strip_prefix("memory:///table/")
+                .expect("relative metadata path"),
+        );
+        let metadata1_bytes = context.prefixed.get(&metadata1_path).await?.bytes().await?;
+        let metadata1: TableMetadata = serde_json::from_slice(&metadata1_bytes)?;
+
+        // 2. Replace existing table (existing = true)
+        *provider.next_result.lock().expect("lock") = Some(Ok(()));
+        let mut replace_catalog = catalog(true);
+        replace_catalog.catalog_table = vec!["hms".into(), "default".into(), "t".into()];
+        replace_catalog.location = url.to_string();
+        replace_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+            metadata_location: Some(loc1.clone()),
+            execution: execution.clone(),
+        };
+        let schema2 = ArrowSchema::new(vec![Field::new("val", DataType::Utf8, true)]);
+        let replacement2 = prepare_replacement(
+            &url,
+            replace_catalog,
+            Some(metadata1_path.to_string()),
+            Some(&metadata1),
+            &schema2,
+        )?;
+        commit_replacement(&task, &url, &context, replacement2, &commit1).await?;
+
+        let published2 = provider
+            .published
+            .lock()
+            .expect("lock")
+            .pop()
+            .expect("published");
+        let loc2 = sail_common_datafusion::catalog::managed::metadata_location_value(
+            published2
+                .properties
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+        .expect("metadata_location")
+        .to_string();
+        assert!(
+            loc2.contains("/metadata/00001-"),
+            "unexpected second location: {loc2}"
+        );
+        assert_eq!(
+            sail_common_datafusion::catalog::managed::previous_metadata_location_update(
+                &published2.properties
+            ),
+            Some(loc1.as_str())
+        );
+
+        let metadata2_path = Path::from(
+            loc2.strip_prefix("memory:///table/")
+                .expect("relative metadata path"),
+        );
+        let metadata2_bytes = context.prefixed.get(&metadata2_path).await?.bytes().await?;
+        let metadata2: TableMetadata = serde_json::from_slice(&metadata2_bytes)?;
+        assert_eq!(metadata2.table_uuid, metadata1.table_uuid);
+        assert_eq!(metadata2.metadata_log.len(), 1);
+        assert_eq!(metadata2.metadata_log[0].metadata_file, loc1);
+        assert_eq!(metadata2.snapshots.len(), 2);
+
+        // 3. Conflict cleans up newly written metadata file and returns replanning error
+        let before_conflict_count = store.list(None).try_collect::<Vec<_>>().await?.len();
+        *provider.next_result.lock().expect("lock") = Some(Err(CatalogError::Conflict(
+            "stale metadata_location".into(),
+        )));
+        let mut conflict_catalog = catalog(true);
+        conflict_catalog.catalog_table = vec!["hms".into(), "default".into(), "t".into()];
+        conflict_catalog.location = url.to_string();
+        conflict_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+            metadata_location: Some(loc2.clone()),
+            execution: execution.clone(),
+        };
+        let replacement3 = prepare_replacement(
+            &url,
+            conflict_catalog,
+            Some(metadata2_path.to_string()),
+            Some(&metadata2),
+            &schema1,
+        )?;
+        let err = commit_replacement(&task, &url, &context, replacement3, &commit1)
+            .await
+            .expect_err("conflict should fail");
+        assert!(
+            matches!(&err, DataFusionError::External(source) if source.is::<CommitRequiresReplanningError>()),
+            "expected CommitRequiresReplanningError, got {err:?}"
+        );
+        let after_conflict_count = store.list(None).try_collect::<Vec<_>>().await?.len();
+        assert_eq!(
+            after_conflict_count, before_conflict_count,
+            "definite conflict must clean up unpublished metadata and snapshot files"
+        );
+
+        // 4. Uncertain External error must NOT delete newly written metadata or snapshot files
+        *provider.next_result.lock().expect("lock") = Some(Err(CatalogError::External(
+            "lost response after mutation".into(),
+        )));
+        let mut uncertain_catalog = catalog(true);
+        uncertain_catalog.catalog_table = vec!["hms".into(), "default".into(), "t".into()];
+        uncertain_catalog.location = url.to_string();
+        uncertain_catalog.authority = ReplacementAuthority::IcebergMetadataLocationCas {
+            metadata_location: Some(loc2.clone()),
+            execution: execution.clone(),
+        };
+        let replacement4 = prepare_replacement(
+            &url,
+            uncertain_catalog,
+            Some(metadata2_path.to_string()),
+            Some(&metadata2),
+            &schema1,
+        )?;
+        let _ = commit_replacement(&task, &url, &context, replacement4, &commit1)
+            .await
+            .expect_err("uncertain failure should return error");
+        let after_uncertain_count = store.list(None).try_collect::<Vec<_>>().await?.len();
+        assert!(
+            after_uncertain_count > before_conflict_count,
+            "uncertain External error must not delete newly written metadata or snapshot files"
         );
         Ok(())
     }

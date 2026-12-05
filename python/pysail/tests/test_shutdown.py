@@ -159,6 +159,8 @@ def test_spark_cancels_query_while_python_callback_is_blocked(kind, tmp_path):
     from pyspark.sql.connect.proto.base_pb2_grpc import SparkConnectServiceStub
     from pyspark.sql.types import LongType
 
+    from pysail.testing.spark.session import patch_spark_connect_session
+
     if kind in {"analyze", "source_schema"}:
         pytest.importorskip("pyspark", minversion="4.1")
 
@@ -187,6 +189,7 @@ def test_spark_cancels_query_while_python_callback_is_blocked(kind, tmp_path):
                 yield batch
 
         spark = SparkSession.builder.remote(f"sc://{address}").create()
+        patch_spark_connect_session(spark)
         try:
             df = spark.range(0, 1, 1, 1)
             if kind in {"scalar", "scalar_literal"}:

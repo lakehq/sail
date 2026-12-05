@@ -1,0 +1,15 @@
+- name: "collations"
+  scope: "sql_builtin"
+  group: "generator_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.Collations"
+  signatures:
+    - "collations()"
+  usage: "collations() - Get all of the Spark SQL string collations"
+  examples: |2-
+
+        Examples:
+          > SELECT * FROM collations() WHERE NAME = 'UTF8_BINARY';
+           SYSTEM  BUILTIN  UTF8_BINARY NULL  NULL  ACCENT_SENSITIVE  CASE_SENSITIVE  NO_PAD  NULL
+      
+  since: "4.0.0"

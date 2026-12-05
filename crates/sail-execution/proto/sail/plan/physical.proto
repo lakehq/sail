@@ -93,7 +93,16 @@ message ExtendedPhysicalPlanNode {
     RangeResampleExecNode range_resample = 76;
     RangeResampleDecisionExecNode range_resample_decision = 77;
     HivePartitionWriteExecNode hive_partition_write = 78;
+    ParquetWriteExecNode parquet_write = 79;
+    FileWriteCommitExecNode file_write_commit = 80;
+    ArrowSinkExecNode arrow_sink = 81;
+    EmptyGroupingSetsExecNode empty_grouping_sets = 82;
   }
+}
+
+// The child is the native aggregate. Its flattened group masks lose the number of empty sets.
+message EmptyGroupingSetsExecNode {
+  uint64 group_count = 1;
 }
 
 message HivePartitionWriteExecNode {
@@ -856,6 +865,7 @@ message ParquetExecNode {
 
 message ArrowExecNode {
   bytes base_config = 1;
+  StructFieldMatching struct_field_matching = 2;
 }
 
 message TextExecNode {
@@ -871,6 +881,7 @@ message BinarySourceExecNode {
 
 message AvroExecNode {
   bytes base_config = 1;
+  StructFieldMatching struct_field_matching = 2;
 }
 
 message WorkTableExecNode {
@@ -1073,9 +1084,42 @@ message TextSinkExecNode {
   optional PhysicalSortExprNodeCollection sort_order = 6;
 }
 
+// The input is carried by the enclosing extension node.
+message ArrowSinkExecNode {
+  bytes base_config = 1;
+  string compression = 2;
+  optional int32 compression_level = 3;
+  uint64 alignment = 4;
+  optional PhysicalSortExprNodeCollection sort_order = 5;
+}
+
 message FileDeleteExecNode {
   string object_store_url = 1;
   string path = 2;
+}
+
+message ParquetWriteExecNode {
+  bytes input = 1;
+  string object_store_url = 2;
+  string table_path = 3;
+  string write_id = 4;
+  repeated string partition_columns = 5;
+  bytes options = 6;
+  string file_suffix = 7;
+  LexOrdering ordering = 8;
+  bool write_sorting_columns = 9;
+  uint64 max_open_files_per_task = 10;
+  bytes schema = 11;
+  uint64 max_records_per_file = 12;
+}
+
+message FileWriteCommitExecNode {
+  bytes input = 1;
+  string object_store_url = 2;
+  string table_path = 3;
+  string write_id = 4;
+  bool overwrite = 5;
+  bool write_success_file = 6;
 }
 
 message StreamCollectorExecNode {
@@ -1278,6 +1322,18 @@ message IcebergCommitExecNode {
   }
   // Typed private replacement metadata and staged catalog identity, never a live guard.
   optional string table_replacement_json = 11;
+  // Target branch name for branch commits; absent means "main".
+  optional string target_branch = 12;
+  // Stage the snapshot only without advancing any branch ref (spark.wap.id).
+  bool stage_only = 13;
+  // Whether the target branch may be auto-created if missing (e.g. spark.wap.branch).
+  bool create_branch_if_missing = 14;
+  optional IcebergOverwriteFilter overwrite_filter = 15;
+}
+
+message IcebergOverwriteFilter {
+  bytes predicate = 1;
+  bytes probe_schema = 2;
 }
 
 message IcebergRewriteDataFilesOutput {
@@ -1452,6 +1508,8 @@ message IcebergProcedureExecNode {
   bytes input = 3;
   // JSON-encoded RewriteDataFilesPlan. Empty for other procedures.
   string rewrite_data_files = 4;
+  // JSON-encoded Iceberg Predicate for procedure filtering. Empty when omitted.
+  string predicate = 5;
 }
 
 message BarrierExecNode {

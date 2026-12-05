@@ -9,7 +9,7 @@ data:
     == Plan Steps ==
     initial_logical_plan:
     Barrier
-      DeltaWrite: options=DeltaWriteNodeOptions { identity_columns_to_track: [], output: Empty, path: "<tmp>/distributed_delta_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [] }, OptionList { items: [("path", "<tmp>/distributed_delta_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["distributed_delta_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("<tmp>/distributed_delta_commit") }, operation: Write, format: Delta, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:distributed_delta_commit:Delta:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }) }
+      DeltaWrite: options=DeltaWriteNodeOptions { identity_columns_to_track: [], output: Empty, path: "<tmp>/distributed_delta_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [] }, OptionList { items: [("path", "<tmp>/distributed_delta_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["sail", "default", "distributed_delta_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("<tmp>/distributed_delta_commit") }, operation: Write, format: Delta, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:sail.default.distributed_delta_commit:Delta:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }) }
         Projection: CASE WHEN Boolean(true) THEN range.id ELSE Int64(NULL) END AS id
           Projection: range.#1 AS id
             Projection: range.#0 AS #1
@@ -51,7 +51,7 @@ data:
 
     logical_plan after simplify_expressions:
     Barrier
-      DeltaWrite: options=DeltaWriteNodeOptions { identity_columns_to_track: [], output: Empty, path: "<tmp>/distributed_delta_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [] }, OptionList { items: [("path", "<tmp>/distributed_delta_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["distributed_delta_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("<tmp>/distributed_delta_commit") }, operation: Write, format: Delta, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:distributed_delta_commit:Delta:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }) }
+      DeltaWrite: options=DeltaWriteNodeOptions { identity_columns_to_track: [], output: Empty, path: "<tmp>/distributed_delta_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [] }, OptionList { items: [("path", "<tmp>/distributed_delta_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["sail", "default", "distributed_delta_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("<tmp>/distributed_delta_commit") }, operation: Write, format: Delta, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:sail.default.distributed_delta_commit:Delta:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }) }
         Projection: range.id AS id
           Projection: range.#1 AS id
             Projection: range.#0 AS #1
@@ -144,7 +144,7 @@ data:
 
     logical_plan after optimize_projections:
     Barrier
-      DeltaWrite: options=DeltaWriteNodeOptions { identity_columns_to_track: [], output: Empty, path: "<tmp>/distributed_delta_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [] }, OptionList { items: [("path", "<tmp>/distributed_delta_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["distributed_delta_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("<tmp>/distributed_delta_commit") }, operation: Write, format: Delta, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:distributed_delta_commit:Delta:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }) }
+      DeltaWrite: options=DeltaWriteNodeOptions { identity_columns_to_track: [], output: Empty, path: "<tmp>/distributed_delta_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [] }, OptionList { items: [("path", "<tmp>/distributed_delta_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["sail", "default", "distributed_delta_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("<tmp>/distributed_delta_commit") }, operation: Write, format: Delta, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:sail.default.distributed_delta_commit:Delta:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }) }
         Projection: range.id AS id
           TableScan: range projection=[id]
 
@@ -270,7 +270,7 @@ data:
 
     logical_plan:
     Barrier
-      DeltaWrite: options=DeltaWriteNodeOptions { identity_columns_to_track: [], output: Empty, path: "<tmp>/distributed_delta_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [] }, OptionList { items: [("path", "<tmp>/distributed_delta_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["distributed_delta_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("<tmp>/distributed_delta_commit") }, operation: Write, format: Delta, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:distributed_delta_commit:Delta:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }) }
+      DeltaWrite: options=DeltaWriteNodeOptions { identity_columns_to_track: [], output: Empty, path: "<tmp>/distributed_delta_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [] }, OptionList { items: [("path", "<tmp>/distributed_delta_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["sail", "default", "distributed_delta_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("<tmp>/distributed_delta_commit") }, operation: Write, format: Delta, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:sail.default.distributed_delta_commit:Delta:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }) }
         Projection: range.id AS id
           TableScan: range projection=[id]
 
@@ -340,6 +340,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -403,6 +406,9 @@ data:
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSatisfiedKeyDistribution:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
@@ -444,14 +450,6 @@ data:
     placement=Driver
     DeltaCommitExec(table_path=file://<tmp>/distributed_delta_commit/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 2 ===
-    inputs=[StageInput(stage=1, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_iceberg_commit_runs_on_the_driver_after_parallel_file_writing"
 data:
@@ -462,7 +460,7 @@ data:
     == Plan Steps ==
     initial_logical_plan:
     Barrier
-      IcebergWrite: options=IcebergWriteNodeOptions { output: Empty, path: "file://<tmp>/distributed_iceberg_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [("metadata_location", "file://<tmp>/distributed_iceberg_commit/metadata/v1.metadata.json")] }, OptionList { items: [("path", "file://<tmp>/distributed_iceberg_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["distributed_iceberg_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("file://<tmp>/distributed_iceberg_commit") }, operation: Write, format: Iceberg, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:distributed_iceberg_commit:Iceberg:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }), planned_metadata_location: None, defer_commit: false, target_file_size: None, preserve_input_partitions: false, rewrite_lineage: false }
+      IcebergWrite: options=IcebergWriteNodeOptions { output: Empty, path: "file://<tmp>/distributed_iceberg_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [("metadata_location", "file://<tmp>/distributed_iceberg_commit/metadata/v1.metadata.json")] }, OptionList { items: [("path", "file://<tmp>/distributed_iceberg_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["sail", "default", "distributed_iceberg_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("file://<tmp>/distributed_iceberg_commit") }, operation: Write, format: Iceberg, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:sail.default.distributed_iceberg_commit:Iceberg:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }), planned_metadata_location: None, defer_commit: false, target_file_size: None, preserve_input_partitions: false, rewrite_lineage: false }
         Projection: CASE WHEN Boolean(true) THEN range.id ELSE Int64(NULL) END AS id
           Projection: range.#1 AS id
             Projection: range.#0 AS #1
@@ -504,7 +502,7 @@ data:
 
     logical_plan after simplify_expressions:
     Barrier
-      IcebergWrite: options=IcebergWriteNodeOptions { output: Empty, path: "file://<tmp>/distributed_iceberg_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [("metadata_location", "file://<tmp>/distributed_iceberg_commit/metadata/v1.metadata.json")] }, OptionList { items: [("path", "file://<tmp>/distributed_iceberg_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["distributed_iceberg_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("file://<tmp>/distributed_iceberg_commit") }, operation: Write, format: Iceberg, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:distributed_iceberg_commit:Iceberg:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }), planned_metadata_location: None, defer_commit: false, target_file_size: None, preserve_input_partitions: false, rewrite_lineage: false }
+      IcebergWrite: options=IcebergWriteNodeOptions { output: Empty, path: "file://<tmp>/distributed_iceberg_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [("metadata_location", "file://<tmp>/distributed_iceberg_commit/metadata/v1.metadata.json")] }, OptionList { items: [("path", "file://<tmp>/distributed_iceberg_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["sail", "default", "distributed_iceberg_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("file://<tmp>/distributed_iceberg_commit") }, operation: Write, format: Iceberg, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:sail.default.distributed_iceberg_commit:Iceberg:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }), planned_metadata_location: None, defer_commit: false, target_file_size: None, preserve_input_partitions: false, rewrite_lineage: false }
         Projection: range.id AS id
           Projection: range.#1 AS id
             Projection: range.#0 AS #1
@@ -597,7 +595,7 @@ data:
 
     logical_plan after optimize_projections:
     Barrier
-      IcebergWrite: options=IcebergWriteNodeOptions { output: Empty, path: "file://<tmp>/distributed_iceberg_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [("metadata_location", "file://<tmp>/distributed_iceberg_commit/metadata/v1.metadata.json")] }, OptionList { items: [("path", "file://<tmp>/distributed_iceberg_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["distributed_iceberg_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("file://<tmp>/distributed_iceberg_commit") }, operation: Write, format: Iceberg, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:distributed_iceberg_commit:Iceberg:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }), planned_metadata_location: None, defer_commit: false, target_file_size: None, preserve_input_partitions: false, rewrite_lineage: false }
+      IcebergWrite: options=IcebergWriteNodeOptions { output: Empty, path: "file://<tmp>/distributed_iceberg_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [("metadata_location", "file://<tmp>/distributed_iceberg_commit/metadata/v1.metadata.json")] }, OptionList { items: [("path", "file://<tmp>/distributed_iceberg_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["sail", "default", "distributed_iceberg_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("file://<tmp>/distributed_iceberg_commit") }, operation: Write, format: Iceberg, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:sail.default.distributed_iceberg_commit:Iceberg:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }), planned_metadata_location: None, defer_commit: false, target_file_size: None, preserve_input_partitions: false, rewrite_lineage: false }
         Projection: range.id AS id
           TableScan: range projection=[id]
 
@@ -723,7 +721,7 @@ data:
 
     logical_plan:
     Barrier
-      IcebergWrite: options=IcebergWriteNodeOptions { output: Empty, path: "file://<tmp>/distributed_iceberg_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [("metadata_location", "file://<tmp>/distributed_iceberg_commit/metadata/v1.metadata.json")] }, OptionList { items: [("path", "file://<tmp>/distributed_iceberg_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["distributed_iceberg_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("file://<tmp>/distributed_iceberg_commit") }, operation: Write, format: Iceberg, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:distributed_iceberg_commit:Iceberg:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }), planned_metadata_location: None, defer_commit: false, target_file_size: None, preserve_input_partitions: false, rewrite_lineage: false }
+      IcebergWrite: options=IcebergWriteNodeOptions { output: Empty, path: "file://<tmp>/distributed_iceberg_commit", mode: Append, partition_by: [], bucket_by: None, sort_order: [], options: [TablePropertyList { items: [("metadata_location", "file://<tmp>/distributed_iceberg_commit/metadata/v1.metadata.json")] }, OptionList { items: [("path", "file://<tmp>/distributed_iceberg_commit")] }], lakehouse_table: Some(LakehouseExecutionContext { catalog_provider_id: CatalogProviderId("sail"), catalog_table: ["sail", "default", "distributed_iceberg_commit"], table_identity: CatalogTableIdentity { table_id: None, table_uri: Some("file://<tmp>/distributed_iceberg_commit") }, operation: Write, format: Iceberg, authority: CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }, pointer: StorageDiscovery, commit: Filesystem, scan: ClientLakeSource, access_session: None, rest_session: None, versioned_catalog: None, cross_format: None, governance: None, capability_fingerprint: CapabilityFingerprint("sail:sail.default.distributed_iceberg_commit:Iceberg:CatalogRegistered { lifecycle: External, pointer: StorageDiscovery, commit: Filesystem }") }), planned_metadata_location: None, defer_commit: false, target_file_size: None, preserve_input_partitions: false, rewrite_lineage: false }
         Projection: range.id AS id
           TableScan: range projection=[id]
 
@@ -791,6 +789,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after PushDownInputFileMetadata:
+    SAME TEXT AS ABOVE
+
+    physical_plan after ResolveWriterInputs:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -862,6 +863,9 @@ data:
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSatisfiedKeyDistribution:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
@@ -903,14 +907,6 @@ data:
     placement=Driver
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 2 ===
-    inputs=[StageInput(stage=1, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_iceberg_cow_rewrites_run_on_workers_and_commit_on_the_driver[DELETE FROM distributed_iceberg_commit WHERE id < 10-390-0]"
 data:
@@ -1281,6 +1277,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
@@ -1374,6 +1373,9 @@ data:
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSatisfiedKeyDistribution:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
@@ -1453,14 +1455,6 @@ data:
     placement=Driver
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 4 ===
-    inputs=[StageInput(stage=3, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_iceberg_cow_rewrites_run_on_workers_and_commit_on_the_driver[MERGE INTO distributed_iceberg_commit t USING (SELECT id FROM range(10)) s ON t.id = s.id AND t.id < 10 WHEN MATCHED THEN UPDATE SET id = t.id + 1000-400-10]"
 data:
@@ -2016,6 +2010,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
@@ -2140,6 +2137,9 @@ data:
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSatisfiedKeyDistribution:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
@@ -2253,14 +2253,6 @@ data:
     placement=Driver
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 5 ===
-    inputs=[StageInput(stage=4, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_iceberg_cow_rewrites_run_on_workers_and_commit_on_the_driver[UPDATE distributed_iceberg_commit SET id = id + 1000 WHERE id < 10-400-10]"
 data:
@@ -2645,6 +2637,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
@@ -2741,6 +2736,9 @@ data:
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSatisfiedKeyDistribution:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
@@ -2823,14 +2821,6 @@ data:
     placement=Driver
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 4 ===
-    inputs=[StageInput(stage=3, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_iceberg_metadata_delete_commits_without_scanning_data_files"
 data:
@@ -3173,6 +3163,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -3229,6 +3222,9 @@ data:
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSatisfiedKeyDistribution:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
@@ -3257,11 +3253,3 @@ data:
     placement=Driver
     IcebergCommitExec(table_path=file://<tmp>/distributed_iceberg_commit/)
       DataSourceExec: partitions=1, partition_sizes=[1]
-
-    === stage 1 ===
-    inputs=[StageInput(stage=0, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
