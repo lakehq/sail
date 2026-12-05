@@ -27,7 +27,10 @@ pub use mapping::{
     assign_column_mapping, column_mapping_metadata_only, column_mapping_mode,
     compute_max_column_id, without_column_mapping_metadata,
 };
-pub(crate) use mapping::{effective_column_mapping_mode, effective_column_mapping_mode_arrow};
+pub(crate) use mapping::{
+    effective_column_mapping_mode, effective_column_mapping_mode_arrow,
+    resolve_physical_partition_columns,
+};
 pub use normalize::{normalize_delta_schema, strip_column_mapping_metadata};
 pub use type_widening::{
     add_type_widening_metadata, collect_type_changes, format_type_change_path,

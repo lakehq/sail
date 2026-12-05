@@ -1561,16 +1561,8 @@ impl std::future::IntoFuture for PreparedCommit {
 
                             let metadata_compatible =
                                 creation_metadata.as_ref().is_none_or(|txn| {
-                                    txn.parse_schema()
-                                        .ok()
-                                        .zip(snapshot.metadata().parse_schema().ok())
-                                        .is_some_and(|(left, right)| left == right)
-                                        && txn.partition_columns()
-                                            == snapshot.metadata().partition_columns()
-                                        && row_tracking::same_configuration_for_create(
-                                            txn.configuration(),
-                                            snapshot.metadata().configuration(),
-                                        )
+                                    create_metadata_matches(txn, snapshot.metadata(), false)
+                                        .unwrap_or(false)
                                 });
                             if !metadata_compatible {
                                 return Err(TransactionError::CommitConflict(
@@ -1630,31 +1622,13 @@ impl std::future::IntoFuture for PreparedCommit {
                                     v,
                                 )
                                 .await?;
-                                row_tracking::check_files_added_concurrently(
+                                check_winning_commit_conflicts(
                                     snapshot,
-                                    &local_actions,
-                                    &summary,
-                                )
-                                .map_err(TransactionError::CommitConflict)?;
-                                clustering::check_concurrent_clustering_conflict(
-                                    snapshot,
+                                    &transaction_info,
                                     &local_actions,
                                     &this.data.operation,
-                                    &summary,
-                                )
-                                .map_err(TransactionError::CommitConflict)?;
-                                let conflict_checker = ConflictChecker::new(
-                                    &transaction_info,
                                     summary,
-                                    Some(&this.data.operation),
-                                );
-
-                                match conflict_checker.check_conflicts() {
-                                    Ok(_) => {}
-                                    Err(err) => {
-                                        return Err(TransactionError::CommitConflict(err).into());
-                                    }
-                                }
+                                )?;
                             }
                             // Update snapshot to latest version after successful conflict check
                             if let Some(snapshot) = &mut read_snapshot {
@@ -1852,6 +1826,55 @@ impl PreparedCommit {
     }
 }
 
+/// Checks whether a concurrent table creation's metadata matches an existing table's metadata.
+///
+/// For catalog-managed tables, the catalog creates the table from the column names and types,
+/// so field metadata is excluded from the comparison except for the column mapping annotations
+/// used to write the data files.
+pub(crate) fn create_metadata_matches(
+    create_metadata: &Metadata,
+    existing_metadata: &Metadata,
+    catalog_managed: bool,
+) -> DeltaResult<bool> {
+    let create_schema = create_metadata.parse_schema()?;
+    let existing_schema = existing_metadata.parse_schema()?;
+    let schema_matches = if catalog_managed {
+        // The JSON form is compared, as the order of the fields is part of it.
+        let fields = |schema| {
+            serde_json::to_value(crate::schema::column_mapping_metadata_only(schema))
+                .map_err(|e| DeltaError::generic(e.to_string()))
+        };
+        fields(&create_schema)? == fields(&existing_schema)?
+            && crate::schema::column_mapping_mode(create_metadata.configuration())
+                == crate::schema::column_mapping_mode(existing_metadata.configuration())
+    } else {
+        create_schema == existing_schema
+    };
+    Ok(schema_matches
+        && create_metadata.partition_columns() == existing_metadata.partition_columns()
+        && (catalog_managed
+            || row_tracking::same_configuration_for_create(
+                create_metadata.configuration(),
+                existing_metadata.configuration(),
+            )))
+}
+
+fn check_winning_commit_conflicts(
+    read_snapshot: &DeltaSnapshot,
+    transaction_info: &TransactionInfo<'_>,
+    actions: &[CommitAction],
+    operation: &DeltaOperation,
+    summary: WinningCommitSummary,
+) -> Result<(), TransactionError> {
+    row_tracking::check_files_added_concurrently(read_snapshot, actions, &summary)
+        .map_err(TransactionError::CommitConflict)?;
+    clustering::check_concurrent_clustering_conflict(read_snapshot, actions, operation, &summary)
+        .map_err(TransactionError::CommitConflict)?;
+    ConflictChecker::new(transaction_info, summary, Some(operation))
+        .check_conflicts()
+        .map_err(TransactionError::CommitConflict)
+}
+
 /// Checks the transaction against the commits that the catalog ratified after the read
 /// snapshot of the transaction, up to `latest_version`. A commit that is not published yet
 /// is read from its staged commit file in `commits`.
@@ -1873,18 +1896,13 @@ pub(crate) async fn check_catalog_managed_commit_conflicts(
             .unwrap_or_else(|| commit_path(version));
         let bytes = store.get(&path).await?.bytes().await?;
         let summary = WinningCommitSummary::try_from_bytes(version, &bytes)?;
-        row_tracking::check_files_added_concurrently(read_snapshot, actions, &summary)
-            .map_err(TransactionError::CommitConflict)?;
-        clustering::check_concurrent_clustering_conflict(
+        check_winning_commit_conflicts(
             read_snapshot,
+            &transaction_info,
             actions,
             operation,
-            &summary,
-        )
-        .map_err(TransactionError::CommitConflict)?;
-        ConflictChecker::new(&transaction_info, summary, Some(operation))
-            .check_conflicts()
-            .map_err(TransactionError::CommitConflict)?;
+            summary,
+        )?;
     }
     Ok(())
 }

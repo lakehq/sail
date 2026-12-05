@@ -16,8 +16,8 @@ use sail_catalog::provider::{
 };
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
-    DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY, DeltaCatalogManaged,
-    DeltaCreatedVersion, DeltaProtocolInfo, unity_table_id_value,
+    DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY, DELTA_UNITY_TABLE_ID_OLD_KEY,
+    DeltaCatalogManaged, DeltaCreatedVersion, DeltaProtocolInfo, unity_table_id_value,
 };
 use sail_common_datafusion::catalog::{
     CommitAuthority, ExistingCatalogSchema, LakehouseFormat, LakehouseOperation,
@@ -337,7 +337,8 @@ impl UnityCatalogProvider {
             && let Some(expected_id) = existing_table_id
             && let Some((key, _)) = definition.properties.iter().find(|(k, v)| {
                 (k.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY)
-                    || k.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY))
+                    || k.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
+                    || k.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_OLD_KEY))
                     && !v.eq_ignore_ascii_case(expected_id)
             })
         {

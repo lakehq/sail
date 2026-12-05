@@ -194,6 +194,25 @@ pub fn column_mapping_mode(configuration: &HashMap<String, String>) -> ColumnMap
         .unwrap_or_default()
 }
 
+/// Resolves logical partition column names to physical names under `mode`.
+pub(crate) fn resolve_physical_partition_columns(
+    schema: &StructType,
+    partition_columns: &[String],
+    mode: ColumnMappingMode,
+) -> datafusion_common::Result<Vec<String>> {
+    partition_columns
+        .iter()
+        .map(|logical_name| {
+            let field = schema.field(logical_name).ok_or_else(|| {
+                datafusion_common::DataFusionError::Plan(format!(
+                    "Partition column '{logical_name}' not found in logical schema"
+                ))
+            })?;
+            Ok(field.physical_name(mode).to_string())
+        })
+        .collect()
+}
+
 /// Assigns the column mapping of a table definition: annotates the schema from the base,
 /// and sets the mode and the maximum column ID in the configuration.
 pub fn assign_column_mapping(

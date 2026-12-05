@@ -9,6 +9,7 @@ use super::managed;
 pub const DELTA_TABLE_TYPE_VALUE: &str = "delta";
 pub const DELTA_UNITY_TABLE_ID_KEY: &str = "io.unitycatalog.tableId";
 pub const DELTA_UNITY_TABLE_ID_LEGACY_KEY: &str = "table_id";
+pub const DELTA_UNITY_TABLE_ID_OLD_KEY: &str = "ucTableId";
 
 /// A Delta protocol, with the fields of the `protocol` action of the Delta log.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -163,6 +164,7 @@ pub struct DeltaCatalogState {
 pub fn is_delta_coordinated_property(key: &str) -> bool {
     key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY)
         || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
+        || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_OLD_KEY)
         || key
             .to_ascii_lowercase()
             .starts_with("delta.coordinatedcommits.")
@@ -196,6 +198,7 @@ mod tests {
         for key in [
             DELTA_UNITY_TABLE_ID_KEY,
             DELTA_UNITY_TABLE_ID_LEGACY_KEY,
+            DELTA_UNITY_TABLE_ID_OLD_KEY,
             "delta.coordinatedCommits.commitCoordinator-preview",
             "delta.coordinatedCommits.tableConf-preview",
             "delta.feature.catalogManaged",

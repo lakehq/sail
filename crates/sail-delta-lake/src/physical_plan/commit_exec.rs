@@ -39,8 +39,7 @@ use crate::delta_log::{LogStoreRef, StorageConfig, get_object_store_from_context
 use crate::physical_plan::action_schema::{ExecCommitMeta, IdentityHighWaterMarks};
 use crate::physical_plan::{COL_ACTION, DeltaCommitContext, decode_actions_and_meta_from_batch};
 use crate::schema::{
-    column_mapping_metadata_only, column_mapping_mode, metadata_for_create_with_struct_type,
-    normalize_delta_schema, protocol_for_metadata,
+    metadata_for_create_with_struct_type, normalize_delta_schema, protocol_for_metadata,
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
@@ -295,11 +294,14 @@ impl DeltaCommitExec {
             })?;
         let created = crate::lake_source::unity_create_commit(log_store.as_ref()).await?;
         let staging_table_id = staged_table.table_identity.table_id.clone().or_else(|| {
-            created
-                .metadata
-                .configuration
-                .get(sail_common_datafusion::catalog::delta::DELTA_UNITY_TABLE_ID_KEY)
-                .cloned()
+            sail_common_datafusion::catalog::delta::unity_table_id_value(
+                created
+                    .metadata
+                    .configuration
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            )
+            .map(str::to_string)
         });
         let options = CreateTableOptions {
             columns: vec![],
@@ -439,10 +441,8 @@ impl DeltaCommitExec {
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
-        if let Some(protocol) = actions.iter().find_map(|action| match action {
-            CommitAction::Protocol(protocol) => Some(protocol),
-            _ => None,
-        }) && !catalog_managed
+        if let Some(protocol) = CommitAction::last_protocol(actions)
+            && !catalog_managed
             && protocol != snapshot.protocol()
         {
             return Err(DataFusionError::Plan(
@@ -450,39 +450,13 @@ impl DeltaCommitExec {
             ));
         }
 
-        if let Some(metadata) = actions.iter().find_map(|action| match action {
-            CommitAction::Metadata(metadata) => Some(metadata),
-            _ => None,
-        }) {
-            let create_schema = metadata
-                .parse_schema()
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let existing_schema = snapshot
-                .metadata()
-                .parse_schema()
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            // The catalog creates the table from the column names and types, so the
-            // field metadata of the written data is not part of the comparison, except
-            // for the column mapping that the data files are written with.
-            let schema_matches = if catalog_managed {
-                // The JSON form is compared, as the order of the fields is part of it.
-                let fields = |schema| {
-                    serde_json::to_value(column_mapping_metadata_only(schema))
-                        .map_err(|e| DataFusionError::External(Box::new(e)))
-                };
-                fields(&create_schema)? == fields(&existing_schema)?
-                    && column_mapping_mode(metadata.configuration())
-                        == column_mapping_mode(snapshot.metadata().configuration())
-            } else {
-                create_schema == existing_schema
-            };
-            let metadata_matches = schema_matches
-                && metadata.partition_columns() == snapshot.metadata().partition_columns()
-                && (catalog_managed
-                    || crate::transaction::row_tracking::same_configuration_for_create(
-                        metadata.configuration(),
-                        snapshot.metadata().configuration(),
-                    ));
+        if let Some(metadata) = CommitAction::last_metadata(actions) {
+            let metadata_matches = crate::transaction::create_metadata_matches(
+                metadata,
+                snapshot.metadata(),
+                catalog_managed,
+            )
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
             if !metadata_matches {
                 return Err(DataFusionError::Plan(
                     "Delta table already exists with different metadata".to_string(),

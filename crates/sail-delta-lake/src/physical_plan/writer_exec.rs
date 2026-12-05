@@ -52,7 +52,7 @@ use crate::physical_plan::{
 };
 use crate::schema::{
     adapt_array_to_physical_field, column_mapping_metadata_only, column_mapping_mode,
-    without_column_mapping_metadata,
+    resolve_physical_partition_columns, without_column_mapping_metadata,
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
@@ -583,17 +583,8 @@ impl DeltaWriterExec {
             return Ok(());
         }
 
-        let resolved_partitions = partition_columns
-            .iter()
-            .map(|logical_name| {
-                let field = existing_schema.field(logical_name).ok_or_else(|| {
-                    DataFusionError::Plan(format!(
-                        "Partition column '{logical_name}' not found in logical schema"
-                    ))
-                })?;
-                Ok(field.physical_name(existing_mode).to_string())
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let resolved_partitions =
+            resolve_physical_partition_columns(&existing_schema, partition_columns, existing_mode)?;
         let existing_id = existing_metadata.id().to_string();
         let max_column_id = existing_metadata
             .configuration()

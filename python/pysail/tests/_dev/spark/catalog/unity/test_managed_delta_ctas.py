@@ -448,8 +448,12 @@ def test_staged_ctas_preserves_column_metadata_and_strips_source_column_mapping(
     actions = _assert_created_with_data(spark, unity_rest_url, dst_df, 1)
     (metadata,) = _actions(actions, "metaData")
     id_field = json.loads(metadata["schemaString"])["fields"][0]
-    assert id_field["metadata"].get("comment") == "df id"
-    assert id_field["metadata"].get("owner_tag") == "analytics"
+    spark_meta = id_field["metadata"].get("SPARK::metadata::json") or id_field["metadata"]
+    assert spark_meta.get("comment") == "df id"
+    assert spark_meta.get("owner_tag") == "analytics"
+    uc_df_field = _delta_api_table(unity_rest_url, dst_df)["metadata"]["columns"]["fields"][0]
+    assert uc_df_field["metadata"].get("comment") == "df id"
+    assert uc_df_field["metadata"].get("owner_tag") == "analytics"
 
     # 3. Staged CTAS from a column-mapped source into an unmapped destination strips all source
     # `delta.columnMapping.*` and Parquet field-ID metadata while keeping user comments.

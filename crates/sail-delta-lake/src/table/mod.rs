@@ -17,12 +17,10 @@ use datafusion_common::{DataFusionError, Result};
 use object_store::ObjectStore;
 use sail_catalog::lakehouse::DeltaRatifiedCommitResponse;
 use sail_catalog::manager::CatalogManager;
-use sail_common_datafusion::catalog::delta::{
-    DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY, DeltaCatalogManaged,
-    DeltaCatalogState,
-};
+use sail_common_datafusion::catalog::delta::{DeltaCatalogManaged, DeltaCatalogState};
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, TableColumnStatus, identity_partition_fields,
+    CommitAuthority, LakehouseExecutionContext, LakehouseOperation, TableColumnStatus,
+    identity_partition_fields,
 };
 use sail_common_datafusion::datasource::LakeSnapshotPins;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -31,8 +29,8 @@ use url::Url;
 
 use crate::catalog::coordinator::DeltaCatalogCommitCoordinator;
 use crate::catalog_managed::{
-    CatalogManagedDeltaTable, catalog_managed_delta_table, metadata_with_catalog_managed,
-    protocol_with_catalog_managed,
+    CatalogManagedDeltaTable, catalog_managed_delta_table, is_unity_catalog_response_property,
+    metadata_with_catalog_managed, protocol_with_catalog_managed,
 };
 use crate::datasource::{DeltaScanConfig, df_logical_schema};
 pub mod features;
@@ -472,6 +470,18 @@ pub(crate) fn catalog_managed_commit_context(
     lakehouse_table.filter(|context| context.commit == CommitAuthority::DeltaRatifiedCommit)
 }
 
+pub(crate) fn existing_catalog_managed_commit_context(
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+) -> Option<&LakehouseExecutionContext> {
+    catalog_managed_commit_context(lakehouse_table).filter(|context| {
+        context.table_identity.table_id.is_some()
+            && !matches!(
+                context.operation,
+                LakehouseOperation::Create | LakehouseOperation::Register
+            )
+    })
+}
+
 /// Whether a commit of the actions to the snapshot uses the catalog-managed protocol:
 /// the last protocol action in the commit, or else the protocol of the snapshot.
 pub(crate) fn is_catalog_managed_commit(
@@ -496,21 +506,6 @@ where
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     Ok(catalog_managed_delta_table(status.kind))
-}
-
-fn is_unity_catalog_response_property(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "comment"
-            | "created_at"
-            | "created_by"
-            | "owner"
-            | "table_type"
-            | "updated_at"
-            | "updated_by"
-    ) || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY)
-        || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
 }
 
 fn delta_bootstrap_configuration(properties: Vec<(String, String)>) -> HashMap<String, String> {

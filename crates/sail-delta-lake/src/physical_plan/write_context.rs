@@ -21,7 +21,8 @@ use crate::schema::{
     inject_default_expressions, inject_generation_expressions, inject_identity_columns,
     is_supported_type_change_for_schema_evolution, metadata_for_create_with_struct_type,
     normalize_delta_schema, protocol_can_write_type_widening, protocol_for_metadata,
-    schema_contains_type_widening_metadata, strip_column_mapping_metadata,
+    resolve_physical_partition_columns, schema_contains_type_widening_metadata,
+    strip_column_mapping_metadata,
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
@@ -242,6 +243,7 @@ impl DeltaTableReplacement {
                 &desired,
                 metadata.configuration(),
             );
+        let metadata = crate::lake_source::strip_protocol_properties(metadata);
         let protocol = snapshot.protocol().merge_upgrade_requirements(&desired);
         context.operation = Some(DeltaOperation::Create {
             mode: SaveMode::Overwrite,
@@ -284,20 +286,8 @@ impl DeltaTableReplacement {
                 .unwrap_or(ColumnMappingBase::After(0));
             assign_column_mapping(&schema, mode, base, configuration)
         };
-        context.physical_partition_columns = metadata
-            .partition_columns()
-            .iter()
-            .map(|name| {
-                schema
-                    .field(name)
-                    .map(|field| field.physical_name(mode).to_string())
-                    .ok_or_else(|| {
-                        DataFusionError::Plan(format!(
-                            "Partition column '{name}' not found in logical schema"
-                        ))
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        context.physical_partition_columns =
+            resolve_physical_partition_columns(&schema, metadata.partition_columns(), mode)?;
         context.final_schema =
             crate::schema::without_column_mapping_metadata(&context.final_schema);
         context.effective_column_mapping_mode = mode;
@@ -493,18 +483,11 @@ pub fn prepare_delta_write_context(
                 })?
             };
 
-            let resolved_partitions = partition_columns
-                .iter()
-                .map(|logical_name| {
-                    let field = logical_kernel.field(logical_name).ok_or_else(|| {
-                        DataFusionError::Plan(format!(
-                            "Partition column '{}' not found in logical schema",
-                            logical_name
-                        ))
-                    })?;
-                    Ok(field.physical_name(effective_mode).to_string())
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let resolved_partitions = resolve_physical_partition_columns(
+                &logical_kernel,
+                partition_columns,
+                effective_mode,
+            )?;
             (resolved_partitions, Some(logical_kernel))
         } else {
             (partition_columns.to_vec(), None)

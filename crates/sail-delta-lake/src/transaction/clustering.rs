@@ -219,20 +219,27 @@ pub(super) fn finalize_clustering(
     Ok(())
 }
 
-fn winning_clustering_columns(winning_commit: &WinningCommitSummary) -> Option<Vec<ColumnName>> {
-    let domain = winning_commit
-        .actions
-        .iter()
-        .rev()
-        .find_map(|action| match action {
-            Action::DomainMetadata(domain) if domain.domain == CLUSTERING_DOMAIN => Some(domain),
-            _ => None,
-        })?;
+/// Returns the clustering columns set by the last `delta.clustering` domain metadata action
+/// in `actions`, `Some(vec![])` if removed, or `None` if absent.
+pub(crate) fn clustering_columns_from_actions(
+    actions: &[Action],
+) -> DeltaResult<Option<Vec<Vec<String>>>> {
+    let Some(domain) = actions.iter().rev().find_map(|action| match action {
+        Action::DomainMetadata(domain) if domain.domain == CLUSTERING_DOMAIN => Some(domain),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
     if domain.removed {
-        return Some(vec![]);
+        return Ok(Some(vec![]));
     }
-    parse_clustering_columns(&domain.configuration)
+    Ok(Some(parse_clustering_columns(&domain.configuration)?))
+}
+
+fn winning_clustering_columns(winning_commit: &WinningCommitSummary) -> Option<Vec<ColumnName>> {
+    clustering_columns_from_actions(&winning_commit.actions)
         .ok()
+        .flatten()
         .map(|columns| columns.into_iter().map(ColumnName::new).collect())
 }
 
