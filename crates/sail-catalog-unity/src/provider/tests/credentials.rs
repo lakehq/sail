@@ -1014,17 +1014,16 @@ async fn write_request_errors(response: ResponseTemplate) -> Vec<(&'static str, 
 }
 
 /// The error of a request that the server refuses by the `User-Agent` header says which
-/// option to set and where it is documented, and has the answer of the server.
+/// option to set, and has the answer of the server.
 #[tokio::test]
-async fn test_refused_user_agent_error_names_the_option_and_the_documentation() {
+async fn test_refused_user_agent_error_names_the_option() {
     let errors = write_request_errors(refused_user_agent_response()).await;
     assert_eq!(errors.len(), 5);
     for (request, error) in errors {
         let message = error.to_string();
         for expected in [
             "Unity Catalog rejected the `User-Agent` header that Sail sent.",
-            "Set the `user_agent` option of the catalog to a value that the server accepts",
-            "https://docs.lakesail.com/sail/latest/guide/catalog/unity.html#user-agent",
+            "Set the `user_agent` option of the catalog to a value that the server accepts.",
             "The provided User-Agent 'Sail/0.7.3' is insufficient.",
         ] {
             assert!(message.contains(expected), "{request}: {message}");

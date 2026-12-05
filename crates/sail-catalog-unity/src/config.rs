@@ -246,13 +246,8 @@ pub struct UnityCatalogConfig {
 /// Delta protocol and the Spark API. They have no version, since Sail does not follow the
 /// version of one release of Delta Lake or of Spark.
 /// Remove the two products when Databricks recognizes Sail by its own name.
-/// See the section "User-Agent" in `docs/guide/catalog/unity.md`.
 pub(crate) const UNITY_USER_AGENT: &str =
     concat!("Sail/", env!("CARGO_PKG_VERSION"), " Delta Spark");
-
-/// Where the `User-Agent` header of the requests to Unity Catalog is documented.
-const USER_AGENT_DOCUMENTATION: &str =
-    "https://docs.lakesail.com/sail/latest/guide/catalog/unity.html#user-agent";
 
 /// Returns the message of the error for an HTTP 400 response of Unity Catalog. When the
 /// response says that the server refuses the `User-Agent` header of the request, the
@@ -272,8 +267,7 @@ pub(crate) fn bad_request_message(message: String) -> String {
     }
     format!(
         "Unity Catalog rejected the `User-Agent` header that Sail sent. Set the `user_agent` \
-         option of the catalog to a value that the server accepts, see \
-         {USER_AGENT_DOCUMENTATION}. {message}"
+         option of the catalog to a value that the server accepts. {message}"
     )
 }
 
@@ -660,7 +654,6 @@ mod tests {
             let message = bad_request_message(format!("Failed to create table: {refusal}"));
             assert!(message.starts_with("Unity Catalog rejected"), "{message}");
             assert!(message.contains(hint), "{message}");
-            assert!(message.contains(USER_AGENT_DOCUMENTATION), "{message}");
             assert!(
                 message.ends_with(&format!("Failed to create table: {refusal}")),
                 "{message}"
