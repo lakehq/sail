@@ -293,8 +293,11 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<(TableStatus, Option<Vec<ScopedTableStorageCredentials>>)> {
-        let status = self.create_table(database, table, options).await?;
-        Ok((status, None))
+        let (status, credentials) = self
+            .inner
+            .create_table_with_credentials(database, table, options)
+            .await?;
+        Ok((self.normalize_table_status(status), credentials))
     }
 
     async fn register_iceberg_table(
@@ -314,12 +317,9 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         options: StageTableOptions,
     ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
-        let mut replacement = self
-            .inner
+        self.inner
             .stage_table_replacement(database, table, options)
-            .await?;
-        replacement.initial_credentials = None;
-        Ok(replacement)
+            .await
     }
 
     async fn publish_table_replacement(
@@ -340,11 +340,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
     }
 
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-        self.inner
-            .lakehouse_capabilities()
-            .into_iter()
-            .filter(|capability| *capability != LakehouseCapability::CredentialVending)
-            .collect()
+        self.inner.lakehouse_capabilities()
     }
 
     async fn get_lakehouse_table(
@@ -353,11 +349,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
-        let (status, mut resolved) = self
+        let (status, resolved) = self
             .inner
             .get_lakehouse_table(database, table, request)
             .await?;
-        resolved.initial_credentials = None;
         Ok((self.normalize_table_status(status), resolved))
     }
 
@@ -367,12 +362,9 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: LakehouseCreateRequest,
     ) -> CatalogResult<LakehouseCreatePlan> {
-        let mut plan = self
-            .inner
+        self.inner
             .plan_lakehouse_create(database, table, request)
-            .await?;
-        plan.table.initial_credentials = None;
-        Ok(plan)
+            .await
     }
 
     async fn begin_table_access(
@@ -381,24 +373,20 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: BeginTableAccessRequest,
     ) -> CatalogResult<TableAccessSession> {
-        let mut session = self
-            .inner
+        self.inner
             .begin_table_access(database, table, request)
-            .await?;
-        session.initial_credentials = None;
-        Ok(session)
+            .await
     }
 
     async fn get_table_storage_credentials(
         &self,
-        _database: &Namespace,
-        _table: &str,
-        _request: TableStorageCredentialsRequest,
+        database: &Namespace,
+        table: &str,
+        request: TableStorageCredentialsRequest,
     ) -> CatalogResult<Option<TableStorageCredentials>> {
-        // OneLake accesses `abfss://...@onelake.dfs.fabric.microsoft.com` using
-        // Microsoft Entra environment/session credentials rather than vended storage
-        // credentials.
-        Ok(None)
+        self.inner
+            .get_table_storage_credentials(database, table, request)
+            .await
     }
 
     async fn plan_lakehouse_scan(
@@ -831,70 +819,5 @@ mod tests {
         // Degenerate inputs -> no conversion.
         assert_eq!(normalize_onelake_location("single-segment"), None);
         assert_eq!(normalize_onelake_location("ws/"), None);
-    }
-
-    #[tokio::test]
-    async fn get_table_storage_credentials_returns_none() {
-        for api in [OneLakeApiKind::Delta, OneLakeApiKind::Iceberg] {
-            let inner = Arc::new(RecordingCatalog {
-                calls: Mutex::new(Vec::new()),
-                result: Mutex::new(None),
-            });
-            let provider = OneLakeCatalogProvider {
-                name: "onelake".into(),
-                config: OneLakeCatalogConfig {
-                    workspace: "workspace".into(),
-                    item_name: "item".into(),
-                    item_type: Some("Lakehouse".into()),
-                    api,
-                },
-                inner,
-            };
-            let database = Namespace {
-                head: "dbo".into(),
-                tail: vec![],
-            };
-            let creds = provider
-                .get_table_storage_credentials(
-                    &database,
-                    "orders",
-                    TableStorageCredentialsRequest {
-                        location:
-                            "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/orders"
-                                .into(),
-                        access: sail_common_datafusion::catalog::StorageAccess::Read,
-                        s3_defaults: None,
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(creds, None);
-        }
-    }
-
-    #[test]
-    fn lakehouse_capabilities_excludes_credential_vending() {
-        for api in [OneLakeApiKind::Delta, OneLakeApiKind::Iceberg] {
-            let provider = OneLakeCatalogProvider::new(
-                "onelake".into(),
-                "workspace".into(),
-                "item".into(),
-                Some("Lakehouse".into()),
-                api,
-                Some("test-token".into()),
-            )
-            .unwrap();
-            let capabilities = provider.lakehouse_capabilities();
-            assert!(
-                !capabilities.contains(&LakehouseCapability::CredentialVending),
-                "OneLake ({api:?}) must not advertise CredentialVending: {capabilities:?}"
-            );
-            if matches!(api, OneLakeApiKind::Iceberg) {
-                assert!(
-                    capabilities.contains(&LakehouseCapability::IcebergRestCommit),
-                    "OneLake Iceberg should preserve non-vending Iceberg capabilities: {capabilities:?}"
-                );
-            }
-        }
     }
 }
