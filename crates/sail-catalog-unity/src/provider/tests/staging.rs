@@ -476,30 +476,48 @@ async fn test_replace_of_external_delta_table_is_a_commit_to_its_location() {
         )
         .await
         .unwrap();
+    let with_column_nullable = |name: &str,
+                                data_type: DataType,
+                                nullable: bool,
+                                is_write_precondition,
+                                properties: Vec<(&str, &str)>| {
+        let mut options = external(DELTA_TABLE_URI, is_write_precondition);
+        options.columns = vec![CreateTableColumnOptions {
+            metadata: Default::default(),
+            name: name.to_string(),
+            data_type,
+            nullable,
+            comment: None,
+            default: None,
+            generated_always_as: None,
+            identity: None,
+        }];
+        options.properties.extend(
+            properties
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        options
+    };
     let with_column =
         |name: &str, data_type: DataType, is_write_precondition, properties: Vec<(&str, &str)>| {
-            let mut options = external(DELTA_TABLE_URI, is_write_precondition);
-            options.columns = vec![CreateTableColumnOptions {
-                metadata: Default::default(),
-                name: name.to_string(),
-                data_type,
-                nullable: true,
-                comment: None,
-                default: None,
-                generated_always_as: None,
-                identity: None,
-            }];
-            options.properties.extend(
-                properties
-                    .into_iter()
-                    .map(|(key, value)| (key.to_string(), value.to_string())),
-            );
-            options
+            with_column_nullable(name, data_type, true, is_write_precondition, properties)
         };
     for (stage_options, rejected) in [
         // Empty REPLACE with changed column -> rejected.
         (
             StageTableOptions::Definition(with_column("id", DataType::Int64, false, vec![])),
+            true,
+        ),
+        // Empty REPLACE tightening nullability -> rejected.
+        (
+            StageTableOptions::Definition(with_column_nullable(
+                "a",
+                DataType::Utf8,
+                false,
+                false,
+                vec![],
+            )),
             true,
         ),
         // Empty REPLACE with identical column -> allowed.
@@ -517,6 +535,17 @@ async fn test_replace_of_external_delta_table_is_a_commit_to_its_location() {
             },
             true,
         ),
+        // CRTAS (`replace_metadata = true`, no `overwriteSchema`) with non-null literal on a
+        // nullable column -> allowed because `_delta_log` preserves v0 nullability.
+        (
+            StageTableOptions::ResolvedReplace {
+                definition: with_column_nullable("a", DataType::Utf8, false, true, vec![]),
+                existing: Box::new(existing.clone()),
+                resolved: Box::new(resolved.clone()),
+                replace_metadata: true,
+            },
+            false,
+        ),
         // V1 saveAsTable(overwrite) with `overwriteSchema = true` and changed column -> rejected.
         (
             StageTableOptions::ResolvedReplace {
@@ -531,6 +560,52 @@ async fn test_replace_of_external_delta_table_is_a_commit_to_its_location() {
                 replace_metadata: false,
             },
             true,
+        ),
+        // V1 saveAsTable(overwrite) with `overwriteSchema = true` and tightened nullability -> rejected.
+        (
+            StageTableOptions::ResolvedReplace {
+                definition: with_column_nullable(
+                    "a",
+                    DataType::Utf8,
+                    false,
+                    true,
+                    vec![("option.overwriteSchema", "true")],
+                ),
+                existing: Box::new(existing.clone()),
+                resolved: Box::new(resolved.clone()),
+                replace_metadata: false,
+            },
+            true,
+        ),
+        // V1 saveAsTable(overwrite) with `mergeSchema = true` and changed column -> rejected.
+        (
+            StageTableOptions::ResolvedReplace {
+                definition: with_column(
+                    "id",
+                    DataType::Int64,
+                    true,
+                    vec![("option.mergeSchema", "true")],
+                ),
+                existing: Box::new(existing.clone()),
+                resolved: Box::new(resolved.clone()),
+                replace_metadata: false,
+            },
+            true,
+        ),
+        // V1 saveAsTable(overwrite) with `mergeSchema = true` and identical column -> allowed.
+        (
+            StageTableOptions::ResolvedReplace {
+                definition: with_column(
+                    "a",
+                    DataType::Utf8,
+                    true,
+                    vec![("option.mergeSchema", "true")],
+                ),
+                existing: Box::new(existing.clone()),
+                resolved: Box::new(resolved.clone()),
+                replace_metadata: false,
+            },
+            false,
         ),
         // V1 saveAsTable(overwrite) without `overwriteSchema` -> allowed.
         (

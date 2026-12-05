@@ -105,13 +105,66 @@ impl UnityCatalogProvider {
     }
 }
 
+/// Returns `true` if `location` has a hierarchical `scheme://authority/...` path containing
+/// empty segments (`//`), invalid UTF-8 percent-encoding, or dot segments (`.`, `..`,
+/// `%2e`, `%2e%2e`, etc.) that WHATWG `Url::parse` would silently collapse.
+fn has_unsafe_url_path_segments(location: &str) -> bool {
+    let Some((scheme, rest)) = location.split_once("://") else {
+        return false;
+    };
+    let is_special_scheme = matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "file" | "http" | "https" | "ftp" | "ws" | "wss"
+    );
+    let Some(delim_idx) =
+        rest.find(|c| c == '/' || c == '?' || c == '#' || (is_special_scheme && c == '\\'))
+    else {
+        return false;
+    };
+    let Some(delim) = rest.as_bytes().get(delim_idx).copied() else {
+        return false;
+    };
+    if delim != b'/' && !(is_special_scheme && delim == b'\\') {
+        return false;
+    }
+    let Some(path_and_tail) = rest.get(delim_idx.saturating_add(1)..) else {
+        return false;
+    };
+    let raw_path = match path_and_tail.find(['?', '#']) {
+        Some(idx) => path_and_tail.get(..idx).unwrap_or(path_and_tail),
+        None => path_and_tail,
+    };
+    if raw_path.starts_with('/') || (is_special_scheme && raw_path.starts_with('\\')) {
+        return true;
+    }
+    let raw_path = raw_path.strip_suffix('/').unwrap_or(raw_path);
+    if raw_path.is_empty() {
+        return false;
+    }
+    raw_path
+        .split(|c| c == '/' || (is_special_scheme && c == '\\'))
+        .any(|segment| {
+            if segment.is_empty() {
+                return true;
+            }
+            let Ok(decoded) = percent_encoding::percent_decode_str(segment).decode_utf8() else {
+                return true;
+            };
+            decoded
+                .split(|c| c == '/' || (is_special_scheme && c == '\\'))
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        })
+}
+
 /// Normalized representation of a storage location for segment-boundary prefix matching.
 ///
 /// Parseable hierarchical URLs are compared by canonical scheme (folding aliases such as
 /// `s3a`/`s3n` -> `s3`, `gcs` -> `gs`, `abfss` -> `abfs`, `wasbs` -> `wasb`), verbatim
 /// authority case, and percent-decoded path segments (matching `Path::from_url_path` in
 /// Delta storage I/O so RFC 3986 percent-encoding hex case and raw UTF-8 match identically).
-/// Unparseable locations fall back to [`canonical_storage_location`].
+/// Locations with unsafe path segments (`.`, `..`, `%2e`, `%2e%2e`, `//`, invalid UTF-8)
+/// are rejected completely before `Url::parse` can collapse them. Unparseable non-URL
+/// locations without unsafe path segments fall back to [`canonical_storage_location`].
 #[derive(Debug, Clone, Eq, PartialEq)]
 enum NormalizedStorageLocation {
     Parsed {
@@ -123,12 +176,17 @@ enum NormalizedStorageLocation {
 }
 
 impl NormalizedStorageLocation {
-    fn parse(location: &str) -> Self {
+    fn parse(location: &str) -> Option<Self> {
         let trimmed = location.trim();
+        if has_unsafe_url_path_segments(trimmed) {
+            return None;
+        }
         if let Ok(url) = reqwest::Url::parse(trimmed)
             && !url.cannot_be_a_base()
-            && let Ok(decoded) = percent_encoding::percent_decode_str(url.path()).decode_utf8()
         {
+            let Ok(decoded) = percent_encoding::percent_decode_str(url.path()).decode_utf8() else {
+                return None;
+            };
             let path = decoded.strip_prefix('/').unwrap_or(&decoded);
             let path = path.strip_suffix('/').unwrap_or(path);
             let segments: Vec<String> = if path.is_empty() {
@@ -136,19 +194,20 @@ impl NormalizedStorageLocation {
             } else {
                 path.split('/').map(ToOwned::to_owned).collect()
             };
-            if !segments
+            if segments
                 .iter()
                 .any(|segment| segment.is_empty() || segment == "." || segment == "..")
             {
-                let (scheme, authority) = canonical_storage_key(&url);
-                return Self::Parsed {
-                    scheme,
-                    authority,
-                    segments,
-                };
+                return None;
             }
+            let (scheme, authority) = canonical_storage_key(&url);
+            return Some(Self::Parsed {
+                scheme,
+                authority,
+                segments,
+            });
         }
-        Self::Raw(canonical_storage_location(trimmed))
+        Some(Self::Raw(canonical_storage_location(trimmed)))
     }
 
     /// Returns a specificity rank if `self` covers `target` on a path segment boundary.
@@ -196,7 +255,7 @@ pub(super) fn select_storage_credentials(
     access: StorageAccess,
 ) -> CatalogResult<Option<TableStorageCredentials>> {
     let raw_location = location.trim_end_matches('/');
-    let normalized_location = NormalizedStorageLocation::parse(raw_location);
+    let normalized_location = NormalizedStorageLocation::parse(location);
     // The prefixes of the credentials that are not for the location.
     let mut other_prefixes = vec![];
     let selected = response
@@ -204,9 +263,13 @@ pub(super) fn select_storage_credentials(
         .unwrap_or_default()
         .into_iter()
         .filter_map(|item| {
-            let raw_prefix = item.prefix.as_deref()?.trim_end_matches('/');
-            let normalized_prefix = NormalizedStorageLocation::parse(raw_prefix);
-            let Some(length) = normalized_prefix.covers(&normalized_location) else {
+            let prefix = item.prefix.as_deref()?;
+            let raw_prefix = prefix.trim_end_matches('/');
+            let Some(length) = normalized_location
+                .as_ref()
+                .zip(NormalizedStorageLocation::parse(prefix))
+                .and_then(|(target, normalized_prefix)| normalized_prefix.covers(target))
+            else {
                 other_prefixes.push(raw_prefix.to_string());
                 return None;
             };
@@ -424,5 +487,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(access_key(selected).as_deref(), Some("KEY_CAFE"));
+    }
+
+    #[test]
+    fn rejects_dot_and_empty_path_segments_before_url_normalization() {
+        for (location, unsafe_prefix) in [
+            ("s3://bucket/uc/other3/tbl", "s3://bucket/uc/safe3/.."),
+            ("s3://bucket/uc/safe2/tbl", "s3://bucket/uc/other/../safe2"),
+            (
+                "s3://bucket/uc/safe1/tbl",
+                "s3://bucket/uc/other/%2e%2e/safe1",
+            ),
+            (
+                "s3://bucket/uc/safe1/tbl",
+                "s3://bucket/uc/other/%2E%2E/safe1",
+            ),
+            ("s3://bucket/uc/t1", "s3://bucket/uc/./t1"),
+            ("s3://bucket/uc/t1", "s3://bucket/uc/%2e/t1"),
+            ("s3://bucket/uc/t1", "s3://bucket/uc//t1"),
+            ("s3://bucket/uc/t1", "s3://bucket/uc//"),
+            ("s3://bucket/uc/t1", "s3://bucket//"),
+        ] {
+            assert!(
+                NormalizedStorageLocation::parse(unsafe_prefix).is_none(),
+                "expected unsafe prefix to be rejected: {unsafe_prefix}"
+            );
+            let err = select_storage_credentials(
+                s3_response(&[(unsafe_prefix, "KEY_UNSAFE")]),
+                location,
+                StorageAccess::Read,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, CatalogError::CredentialUnavailable(_)),
+                "location={location}, prefix={unsafe_prefix}, err={err:?}"
+            );
+        }
+
+        // Percent-encoded slashes still match Delta `Path::from_url_path` segments.
+        let selected = select_storage_credentials(
+            s3_response(&[("s3://bucket/uc/p%2Fq", "KEY_PCT2F")]),
+            "s3://bucket/uc/p/q/tbl",
+            StorageAccess::Read,
+        )
+        .unwrap();
+        assert_eq!(access_key(selected).as_deref(), Some("KEY_PCT2F"));
     }
 }

@@ -712,6 +712,54 @@ impl UnityCatalogProvider {
     }
 }
 
+/// Checks nested nullability (`List` element, `Map` value, `Struct` child fields) between
+/// two Arrow data types whose Unity Catalog type strings already match.
+fn arrow_nested_nullability_matches(existing: &DataType, new: &DataType) -> bool {
+    match (existing, new) {
+        (
+            DataType::List(e)
+            | DataType::ListView(e)
+            | DataType::LargeList(e)
+            | DataType::LargeListView(e)
+            | DataType::FixedSizeList(e, _),
+            DataType::List(n)
+            | DataType::ListView(n)
+            | DataType::LargeList(n)
+            | DataType::LargeListView(n)
+            | DataType::FixedSizeList(n, _),
+        ) => {
+            e.is_nullable() == n.is_nullable()
+                && arrow_nested_nullability_matches(e.data_type(), n.data_type())
+        }
+        (DataType::Map(e, _), DataType::Map(n, _)) => match (e.data_type(), n.data_type()) {
+            (DataType::Struct(ef), DataType::Struct(nf)) => {
+                match (ef.first(), ef.get(1), nf.first(), nf.get(1)) {
+                    (Some(ek), Some(ev), Some(nk), Some(nv)) => {
+                        ev.is_nullable() == nv.is_nullable()
+                            && arrow_nested_nullability_matches(ek.data_type(), nk.data_type())
+                            && arrow_nested_nullability_matches(ev.data_type(), nv.data_type())
+                    }
+                    _ => true,
+                }
+            }
+            _ => true,
+        },
+        (DataType::Struct(ef), DataType::Struct(nf)) => {
+            ef.len() == nf.len()
+                && ef.iter().zip(nf.iter()).all(|(e, n)| {
+                    e.is_nullable() == n.is_nullable()
+                        && arrow_nested_nullability_matches(e.data_type(), n.data_type())
+                })
+        }
+        (DataType::Dictionary(_, ev), DataType::Dictionary(_, nv)) => {
+            arrow_nested_nullability_matches(ev, nv)
+        }
+        (DataType::Dictionary(_, ev), n) => arrow_nested_nullability_matches(ev, n),
+        (e, DataType::Dictionary(_, nv)) => arrow_nested_nullability_matches(e, nv),
+        _ => true,
+    }
+}
+
 /// Rejects the replacement of a Delta table whose commits the catalog does not ratify with
 /// other columns or another partitioning.
 ///
@@ -736,10 +784,16 @@ pub(super) fn ensure_replace_keeps_columns(
             .contains(&key.to_ascii_lowercase().as_str())
             && value.eq_ignore_ascii_case("true")
     });
-    let changes_schema = replace_metadata || overwrites_schema;
+    let merges_schema = options.properties.iter().any(|(key, value)| {
+        ["option.mergeschema", "option.merge_schema"].contains(&key.to_ascii_lowercase().as_str())
+            && value.eq_ignore_ascii_case("true")
+    });
+    let changes_schema = replace_metadata || overwrites_schema || merges_schema;
     if options.columns.is_empty() || !changes_schema {
         return Ok(());
     }
+    let check_nullability =
+        overwrites_schema || (replace_metadata && !options.is_write_precondition);
     // The types are compared as the catalog has them.
     let column_type = |data_type: &DataType| {
         data_type_to_unity_type(data_type, false)
@@ -754,12 +808,21 @@ pub(super) fn ensure_replace_keeps_columns(
             && columns.iter().zip(&options.columns).all(|(existing, new)| {
                 existing.name.eq_ignore_ascii_case(&new.name)
                     && column_type(&existing.data_type) == column_type(&new.data_type)
+                    && (!check_nullability
+                        || (existing.nullable == new.nullable
+                            && arrow_nested_nullability_matches(
+                                &existing.data_type,
+                                &new.data_type,
+                            )))
             }));
-    let same_partitioning = partition_by.len() == options.partition_by.len()
-        && partition_by
-            .iter()
-            .zip(&options.partition_by)
-            .all(|(existing, new)| existing.column.eq_ignore_ascii_case(&new.column));
+    let preserves_partitioning =
+        options.partition_by.is_empty() && !replace_metadata && !overwrites_schema;
+    let same_partitioning = preserves_partitioning
+        || (partition_by.len() == options.partition_by.len()
+            && partition_by
+                .iter()
+                .zip(&options.partition_by)
+                .all(|(existing, new)| existing.column.eq_ignore_ascii_case(&new.column)));
     if same_columns && same_partitioning {
         return Ok(());
     }

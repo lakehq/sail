@@ -609,6 +609,7 @@ impl LakeSource for DeltaLakeSource {
                     snapshot,
                     &declared_schema,
                     &declared_partitions,
+                    true,
                 )?;
             }
         }
@@ -1315,16 +1316,25 @@ async fn plan_delta_write_inner(
         .map(|snapshot| snapshot.metadata().partition_columns().clone());
 
     if in_place_replace
-        && (replace_table_metadata || delta_options.overwrite_schema)
+        && (replace_table_metadata || delta_options.overwrite_schema || delta_options.merge_schema)
         && !snapshot_is_catalog_managed
         && let Some(snapshot) = &table_snapshot
         && let Some(lakehouse) = catalog_managed_commit_context(lakehouse_table.as_ref())
     {
+        let effective_partitions = if partition_by.is_empty()
+            && !replace_table_metadata
+            && !delta_options.overwrite_schema
+        {
+            snapshot.metadata().partition_columns().as_slice()
+        } else {
+            partition_by.as_slice()
+        };
         ensure_non_catalog_managed_replace_keeps_schema(
             lakehouse,
             snapshot,
             &physical_input.schema(),
-            &partition_by,
+            effective_partitions,
+            delta_options.overwrite_schema,
         )?;
     }
 
@@ -3126,26 +3136,39 @@ fn extract_identity_columns(
         .collect()
 }
 
-fn delta_struct_types_match(existing: &StructType, new: &StructType) -> bool {
+fn delta_struct_types_match(
+    existing: &StructType,
+    new: &StructType,
+    check_nullability: bool,
+) -> bool {
     existing.fields().len() == new.fields().len()
         && existing.fields().zip(new.fields()).all(|(e, n)| {
             e.name().eq_ignore_ascii_case(n.name())
-                && delta_data_types_match(e.data_type(), n.data_type())
+                && (!check_nullability || e.is_nullable() == n.is_nullable())
+                && delta_data_types_match(e.data_type(), n.data_type(), check_nullability)
         })
 }
 
-fn delta_data_types_match(existing: &crate::spec::DataType, new: &crate::spec::DataType) -> bool {
+fn delta_data_types_match(
+    existing: &crate::spec::DataType,
+    new: &crate::spec::DataType,
+    check_nullability: bool,
+) -> bool {
     use crate::spec::DataType;
     match (existing, new) {
         (DataType::Primitive(e), DataType::Primitive(n)) => e == n,
         (DataType::Array(e), DataType::Array(n)) => {
-            delta_data_types_match(e.element_type(), n.element_type())
+            (!check_nullability || e.contains_null() == n.contains_null())
+                && delta_data_types_match(e.element_type(), n.element_type(), check_nullability)
         }
         (DataType::Map(e), DataType::Map(n)) => {
-            delta_data_types_match(e.key_type(), n.key_type())
-                && delta_data_types_match(e.value_type(), n.value_type())
+            (!check_nullability || e.value_contains_null() == n.value_contains_null())
+                && delta_data_types_match(e.key_type(), n.key_type(), check_nullability)
+                && delta_data_types_match(e.value_type(), n.value_type(), check_nullability)
         }
-        (DataType::Struct(e), DataType::Struct(n)) => delta_struct_types_match(e, n),
+        (DataType::Struct(e), DataType::Struct(n)) => {
+            delta_struct_types_match(e, n, check_nullability)
+        }
         (DataType::Variant(_), DataType::Variant(_)) => true,
         _ => false,
     }
@@ -3159,6 +3182,7 @@ fn ensure_non_catalog_managed_replace_keeps_schema(
     snapshot: &DeltaSnapshot,
     new_schema: &SchemaRef,
     new_partition_columns: &[String],
+    check_nullability: bool,
 ) -> Result<()> {
     let existing_schema = snapshot
         .metadata()
@@ -3167,7 +3191,8 @@ fn ensure_non_catalog_managed_replace_keeps_schema(
     let normalized_new = normalize_delta_schema(new_schema);
     let new_delta_schema = StructType::try_from(normalized_new.as_ref())
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let same_columns = delta_struct_types_match(&existing_schema, &new_delta_schema);
+    let same_columns =
+        delta_struct_types_match(&existing_schema, &new_delta_schema, check_nullability);
     let existing_partitions = snapshot.metadata().partition_columns();
     let same_partitioning = existing_partitions.len() == new_partition_columns.len()
         && existing_partitions
@@ -6418,6 +6443,7 @@ mod tests {
              table_id: &str,
              replace_metadata: bool,
              overwrite_schema: bool,
+             merge_schema: bool,
              fields: Vec<Field>,
              partition_by: Vec<CatalogPartitionField>| {
                 let ctx = ctx.clone();
@@ -6450,12 +6476,19 @@ mod tests {
                         is_external: false,
                         initial_credentials: None,
                     };
-                    let options = if overwrite_schema {
-                        vec![OptionLayer::OptionList {
-                            items: vec![("overwriteSchema".to_string(), "true".to_string())],
-                        }]
-                    } else {
+                    let mut option_items = Vec::new();
+                    if overwrite_schema {
+                        option_items.push(("overwriteSchema".to_string(), "true".to_string()));
+                    }
+                    if merge_schema {
+                        option_items.push(("mergeSchema".to_string(), "true".to_string()));
+                    }
+                    let options = if option_items.is_empty() {
                         vec![]
+                    } else {
+                        vec![OptionLayer::OptionList {
+                            items: option_items,
+                        }]
                     };
                     let node = DeltaWriteNode::new(
                         Arc::new(logical_input.clone()),
@@ -6477,12 +6510,49 @@ mod tests {
                 }
             };
 
+        // 1c-null. Empty DDL REPLACE tightening nullability on legacy non-CM table must be rejected.
+        let Err(err) = DeltaLakeSource
+            .create_table_metadata(
+                ctx.runtime_env(),
+                ctx.state().config(),
+                LakeSourceCreateTableInfo {
+                    path: plain_url.to_string(),
+                    columns: vec![LakeSourceCreateTableColumn {
+                        name: "id".to_string(),
+                        data_type: ArrowDataType::Int32,
+                        nullable: false,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                        metadata: BTreeMap::new(),
+                    }],
+                    comment: None,
+                    partition_by: vec![],
+                    properties: vec![],
+                    replace: true,
+                    lakehouse_table: Some(make_execution(&plain_url, "leg_ddl", "plain-id")),
+                    staging_table_id: None,
+                    required_protocol: None,
+                },
+            )
+            .await
+        else {
+            return plan_err!("expected legacy non-CM DDL REPLACE nullability change to fail");
+        };
+        assert!(
+            err.to_string()
+                .contains("Unity Catalog cannot change the columns or the partitioning of table"),
+            "{err}"
+        );
+
         // 1d. REPLACE ... AS SELECT adding a column on legacy non-CM table must fail at planning.
         let Err(err) = plan_replace_write(
             &plain_url,
             "leg_as",
             "plain-id",
             true,
+            false,
             false,
             vec![
                 Field::new("id", ArrowDataType::Int32, true),
@@ -6507,6 +6577,7 @@ mod tests {
             "plain-id",
             false,
             true,
+            false,
             vec![
                 Field::new("id", ArrowDataType::Int32, true),
                 Field::new("part", ArrowDataType::Utf8, true),
@@ -6523,14 +6594,61 @@ mod tests {
             "{err}"
         );
 
-        // 1f. REPLACE ... AS SELECT with same schema & partitioning on legacy non-CM table succeeds.
+        // 1e-null. saveAsTable(overwrite, overwriteSchema=true) tightening nullability must fail.
+        let Err(err) = plan_replace_write(
+            &plain_url,
+            "leg_sat_null",
+            "plain-id",
+            false,
+            true,
+            false,
+            vec![Field::new("id", ArrowDataType::Int32, false)],
+            vec![],
+        )
+        .await
+        else {
+            return plan_err!("expected legacy non-CM overwriteSchema nullability change to fail");
+        };
+        assert!(
+            err.to_string()
+                .contains("Unity Catalog cannot change the columns or the partitioning of table"),
+            "{err}"
+        );
+
+        // 1e-merge. saveAsTable(overwrite, mergeSchema=true) adding a column must fail at planning.
+        let Err(err) = plan_replace_write(
+            &plain_url,
+            "leg_sat_merge",
+            "plain-id",
+            false,
+            false,
+            true,
+            vec![
+                Field::new("id", ArrowDataType::Int32, true),
+                Field::new("extra_col", ArrowDataType::Int32, false),
+            ],
+            vec![],
+        )
+        .await
+        else {
+            return plan_err!("expected legacy non-CM mergeSchema column addition to fail");
+        };
+        assert!(
+            err.to_string()
+                .contains("Unity Catalog cannot change the columns or the partitioning of table"),
+            "{err}"
+        );
+
+        // 1f. REPLACE ... AS SELECT with same schema & partitioning (including non-null literals
+        // onto a nullable column when overwriteSchema=false) on legacy non-CM table succeeds.
         plan_replace_write(
             &plain_url,
             "leg_same",
             "plain-id",
             true,
             false,
-            vec![Field::new("id", ArrowDataType::Int32, true)],
+            false,
+            vec![Field::new("id", ArrowDataType::Int32, false)],
             vec![],
         )
         .await?;
@@ -6542,6 +6660,7 @@ mod tests {
             "cm-table-id",
             true,
             false,
+            false,
             vec![
                 Field::new("id", ArrowDataType::Int32, true),
                 Field::new("part", ArrowDataType::Utf8, true),
@@ -6550,6 +6669,51 @@ mod tests {
         )
         .await?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn delta_struct_types_match_checks_nested_nullability_when_enabled() -> Result<()> {
+        use crate::spec::{ArrayType, DataType, MapType};
+
+        let make = |arr_null: bool, map_val_null: bool, nested_null: bool| -> Result<StructType> {
+            let nested =
+                StructType::try_new(vec![StructField::new("x", DataType::INTEGER, nested_null)])
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            StructType::try_new(vec![
+                StructField::new(
+                    "arr",
+                    DataType::Array(Box::new(ArrayType::new(DataType::INTEGER, arr_null))),
+                    true,
+                ),
+                StructField::new(
+                    "mp",
+                    DataType::Map(Box::new(MapType::new(
+                        DataType::STRING,
+                        DataType::INTEGER,
+                        map_val_null,
+                    ))),
+                    true,
+                ),
+                StructField::new("st", DataType::Struct(Box::new(nested)), true),
+            ])
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+        };
+
+        let base = make(true, true, true)?;
+        assert!(delta_struct_types_match(
+            &base,
+            &make(true, true, true)?,
+            true
+        ));
+        for changed in [
+            make(false, true, true)?,
+            make(true, false, true)?,
+            make(true, true, false)?,
+        ] {
+            assert!(!delta_struct_types_match(&base, &changed, true));
+            assert!(delta_struct_types_match(&base, &changed, false));
+        }
         Ok(())
     }
 

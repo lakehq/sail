@@ -36,7 +36,16 @@ fn escape_raw_url_path_percents(location: &str) -> Cow<'_, str> {
     let Some((scheme, rest)) = location.split_once("://") else {
         return Cow::Borrowed(location);
     };
-    let Some((authority, raw_path_and_tail)) = rest.split_once('/') else {
+    let Some(delim_idx) = rest.find(['/', '?', '#']) else {
+        return Cow::Borrowed(location);
+    };
+    if rest.as_bytes().get(delim_idx) != Some(&b'/') {
+        return Cow::Borrowed(location);
+    }
+    let (Some(authority), Some(raw_path_and_tail)) = (
+        rest.get(..delim_idx),
+        rest.get(delim_idx.saturating_add(1)..),
+    ) else {
         return Cow::Borrowed(location);
     };
     let (raw_path, tail) = match raw_path_and_tail.find(['?', '#']) {
@@ -1530,6 +1539,16 @@ mod tests {
         );
         assert_eq!(with_query.query(), Some("k=%20"));
         assert_eq!(with_query.fragment(), Some("f%20"));
+
+        // Pathless URLs whose query or fragment contains `/` must not be treated as paths.
+        assert_eq!(
+            escape_raw_url_path_percents("s3://bucket?a=/b%20c"),
+            "s3://bucket?a=/b%20c"
+        );
+        assert_eq!(
+            escape_raw_url_path_percents("s3://bucket#frag/a%20b"),
+            "s3://bucket#frag/a%20b"
+        );
     }
 
     #[tokio::test]
