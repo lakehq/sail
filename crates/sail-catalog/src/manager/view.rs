@@ -116,14 +116,10 @@ impl CatalogManager {
         self.temporary_views.drop_view(view, if_exists)
     }
 
-    pub async fn drop_maybe_temporary_view<T: AsRef<str>>(
-        &self,
-        view: &[T],
-        options: DropViewOptions,
-    ) -> CatalogResult<()> {
+    pub fn try_drop_temporary_view<T: AsRef<str>>(&self, view: &[T]) -> CatalogResult<bool> {
         if let [name] = view {
             match self.temporary_views.drop_view(name.as_ref(), false) {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(true),
                 Err(CatalogError::NotFound(_, _)) => {}
                 Err(e) => return Err(e),
             }
@@ -132,10 +128,21 @@ impl CatalogManager {
             && self.state()?.is_global_temporary_view_database(x)
         {
             match GLOBAL_TEMPORARY_VIEW_MANAGER.drop_view(name.as_ref(), false) {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(true),
                 Err(CatalogError::NotFound(_, _)) => {}
                 Err(e) => return Err(e),
             }
+        }
+        Ok(false)
+    }
+
+    pub async fn drop_maybe_temporary_view<T: AsRef<str>>(
+        &self,
+        view: &[T],
+        options: DropViewOptions,
+    ) -> CatalogResult<()> {
+        if self.try_drop_temporary_view(view)? {
+            return Ok(());
         }
         self.drop_view(view, options).await
     }

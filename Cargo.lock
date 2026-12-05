@@ -7010,6 +7010,7 @@ dependencies = [
  "regex",
  "sail-common",
  "sail-common-datafusion",
+ "sail-object-store",
  "serde",
  "serde_arrow",
  "serde_json",
@@ -7098,6 +7099,7 @@ dependencies = [
  "sail-catalog",
  "sail-common-datafusion",
  "tokio",
+ "url",
 ]
 
 [[package]]

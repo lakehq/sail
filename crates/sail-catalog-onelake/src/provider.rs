@@ -406,6 +406,18 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner.drop_table(database, table, options).await
     }
 
+    async fn drop_table_with_cleanup(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: DropTableOptions,
+        cleanup: sail_catalog::provider::ManagedTableCleanup,
+    ) -> CatalogResult<()> {
+        self.inner
+            .drop_table_with_cleanup(database, table, options, cleanup)
+            .await
+    }
+
     async fn rename_table(
         &self,
         database: &Namespace,

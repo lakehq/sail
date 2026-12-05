@@ -20,3 +20,4 @@ arrow = { workspace = true }
 async-trait = { workspace = true }
 dashmap = { workspace = true }
 tokio = { workspace = true }
+url = { workspace = true }

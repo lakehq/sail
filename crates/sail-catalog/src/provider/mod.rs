@@ -26,6 +26,15 @@ use crate::lakehouse::{
 pub type TablePublication =
     std::pin::Pin<Box<dyn std::future::Future<Output = CatalogResult<()>> + Send + 'static>>;
 
+pub type ManagedTableCleanup = Box<
+    dyn FnOnce(
+            String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = CatalogResult<()>> + Send + 'static>,
+        > + Send
+        + 'static,
+>;
+
 /// The current snapshot reported by the catalog that registered the table.
 pub struct RegisteredIcebergSnapshot {
     pub id: i64,
@@ -256,6 +265,18 @@ pub trait CatalogProvider: Send + Sync {
         table: &str,
         options: DropTableOptions,
     ) -> CatalogResult<()>;
+
+    /// Drops a table in the catalog and runs `cleanup` for managed table storage while holding
+    /// the provider's exclusive table lifecycle lock when storage cleanup is client-driven.
+    async fn drop_table_with_cleanup(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: DropTableOptions,
+        _cleanup: ManagedTableCleanup,
+    ) -> CatalogResult<()> {
+        self.drop_table(database, table, options).await
+    }
 
     async fn rename_table(
         &self,

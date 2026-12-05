@@ -59,6 +59,7 @@ impl MemoryCatalogProvider {
             CatalogError::InvalidArgument("replacement requires a table location".into())
         })?;
         let mut properties = Vec::new();
+        let mut is_external = options.is_external;
         if let Some(status) = existing
             && !migration
         {
@@ -67,6 +68,7 @@ impl MemoryCatalogProvider {
                     format,
                     location: old_location,
                     properties: old_properties,
+                    is_external: old_is_external,
                     ..
                 } if format.eq_ignore_ascii_case(&options.format) => {
                     if old_location.as_deref() != Some(location.as_str()) {
@@ -75,6 +77,7 @@ impl MemoryCatalogProvider {
                         ));
                     }
                     properties = old_properties.clone();
+                    is_external |= *old_is_external;
                 }
                 _ => {
                     return Err(CatalogError::NotSupported(
@@ -132,7 +135,7 @@ impl MemoryCatalogProvider {
                 .into_iter()
                 .chain(options.comment.map(|value| ("comment".to_string(), value)))
                 .collect(),
-            is_external: options.is_external,
+            is_external,
         })
     }
 
@@ -169,11 +172,13 @@ impl MemoryCatalogProvider {
         let database = Namespace::try_from(namespace)?;
         let table = table.clone();
         let databases = self.databases.clone();
+        let cleanup_gate = self.cleanup_gate.clone();
         let namespace_gate = self.namespace_gate(&database);
         let table_gate = self.table_gate(&database, &table);
         // Only this short final publication is reserved, not worker execution. Dropping the
         // caller's JoinHandle detaches this task; publication and status installation continue.
         tokio::spawn(async move {
+            let _cleanup = cleanup_gate.read_owned().await;
             // Reserve the whole namespace only when the publication also installs a backup name.
             let (_shared, _exclusive) = if replacement.migration_backup.is_some() {
                 (None, Some(namespace_gate.write_owned().await))
