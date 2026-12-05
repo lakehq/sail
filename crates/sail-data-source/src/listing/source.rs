@@ -489,6 +489,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             options,
             lakehouse_table,
             sql_insert: _,
+            replace_table: _,
             identity_columns_to_track: _,
             snapshot_pins: _,
         } = info;
