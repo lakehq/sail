@@ -18,14 +18,13 @@ use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
 use parquet_variant::{ObjectBuilder, VariantBuilder};
-use sail_common::utils::string::spark_case_insensitive_name_eq;
 
 use crate::conversion::ScalarExt;
 use crate::deletion_vector::z85;
 use crate::spec::utils::encode_path;
 use crate::spec::{
     Add, ColumnCountStat, ColumnName, ColumnValueStat, DeltaError as DeltaTableError, StatValue,
-    Stats,
+    Stats, physical_path_starts_with,
 };
 
 /// Column selection rules for collecting per-file Delta statistics.
@@ -111,21 +110,6 @@ fn stats_from_file_metadata(
     )
 }
 
-fn path_starts_with(column_path: &[String], prefix: &[String], case_insensitive: bool) -> bool {
-    !prefix.is_empty()
-        && column_path.len() >= prefix.len()
-        && column_path
-            .iter()
-            .zip(prefix)
-            .all(|(column_part, prefix_part)| {
-                if case_insensitive {
-                    spark_case_insensitive_name_eq(column_part, prefix_part)
-                } else {
-                    column_part == prefix_part
-                }
-            })
-}
-
 fn stats_from_metadata(
     partition_values: &IndexMap<String, ScalarValue>,
     schema_descriptor: Arc<SchemaDescriptor>,
@@ -202,16 +186,15 @@ fn stats_from_metadata(
                 let selected = {
                     let column_descr = schema_descriptor.column(idx);
                     let parts = column_descr.path().parts();
-                    stats_cols
-                        .iter()
-                        .any(|configured| path_starts_with(parts, configured.path(), false))
-                        || selection.required_stats_columns.iter().any(|required| {
-                            path_starts_with(
-                                parts,
-                                required.path(),
-                                selection.required_stats_case_insensitive,
-                            )
-                        })
+                    stats_cols.iter().any(|configured| {
+                        physical_path_starts_with(parts, configured.path(), false)
+                    }) || selection.required_stats_columns.iter().any(|required| {
+                        physical_path_starts_with(
+                            parts,
+                            required.path(),
+                            selection.required_stats_case_insensitive,
+                        )
+                    })
                 };
                 if selected {
                     handle_column(idx)?;
@@ -238,7 +221,7 @@ fn stats_from_metadata(
                     let column_descr = schema_descriptor.column(idx);
                     let parts = column_descr.path().parts();
                     selection.required_stats_columns.iter().any(|required| {
-                        path_starts_with(
+                        physical_path_starts_with(
                             parts,
                             required.path(),
                             selection.required_stats_case_insensitive,
@@ -1004,16 +987,24 @@ mod tests {
             "leaf".to_string(),
         ];
 
-        assert!(path_starts_with(&column, &same_case, false));
-        assert!(!path_starts_with(&column, &lower_case, false));
-        assert!(path_starts_with(&column, &lower_case, true));
-        assert!(!path_starts_with(&column, &too_long, true));
-        assert!(!path_starts_with(&column, &[], false));
-        assert!(!path_starts_with(&column, &[], true));
+        assert!(physical_path_starts_with(&column, &same_case, false));
+        assert!(!physical_path_starts_with(&column, &lower_case, false));
+        assert!(physical_path_starts_with(&column, &lower_case, true));
+        assert!(!physical_path_starts_with(&column, &too_long, true));
+        assert!(!physical_path_starts_with(&column, &[], false));
+        assert!(!physical_path_starts_with(&column, &[], true));
 
         let unicode_column = vec!["Café".to_string(), "Über".to_string()];
         let unicode_lower = vec!["café".to_string(), "über".to_string()];
-        assert!(!path_starts_with(&unicode_column, &unicode_lower, false));
-        assert!(path_starts_with(&unicode_column, &unicode_lower, true));
+        assert!(!physical_path_starts_with(
+            &unicode_column,
+            &unicode_lower,
+            false
+        ));
+        assert!(physical_path_starts_with(
+            &unicode_column,
+            &unicode_lower,
+            true
+        ));
     }
 }

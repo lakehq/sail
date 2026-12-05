@@ -93,8 +93,17 @@ fn parse_scan_row_columns(raw: RecordBatch, snapshot: &DeltaSnapshot) -> DeltaRe
     if let Some((stats_idx, _)) = raw.schema_ref().column_with_name(FIELD_NAME_STATS) {
         let stats_source_arrow = build_stats_source_schema(snapshot)?;
         let stats_source_kernel = StructType::try_from(&stats_source_arrow)?;
-        let stats_schema =
-            stats_schema(&stats_source_kernel, snapshot.table_properties())?.make_physical(mode);
+        let clustering_columns = crate::transaction::clustering::clustering_columns(
+            snapshot.protocol(),
+            snapshot.domain_metadata(),
+        )?;
+        let stats_schema = stats_schema(
+            &stats_source_kernel,
+            snapshot.table_properties(),
+            mode,
+            &clustering_columns,
+        )?
+        .make_physical(mode);
         let stats_schema = Arc::new(stats_schema);
         let arrow_stats_schema = Arc::new(ArrowSchema::try_from(stats_schema.as_ref())?);
         let stats_batch = raw.project(&[stats_idx])?;
