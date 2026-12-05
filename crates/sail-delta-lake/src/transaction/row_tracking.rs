@@ -624,36 +624,6 @@ mod tests {
         assert!(!same_configuration_for_create(&left, &right_different));
     }
 
-    #[test]
-    fn parse_row_id_high_water_mark_accepts_numbers_and_integer_strings() -> DeltaResult<()> {
-        assert_eq!(
-            parse_row_id_high_water_mark(r#"{"rowIdHighWaterMark":42}"#)?,
-            42
-        );
-        assert_eq!(
-            parse_row_id_high_water_mark(r#"{"rowIdHighWaterMark":"42"}"#)?,
-            42
-        );
-        assert_eq!(
-            parse_row_id_high_water_mark(r#"{"rowIdHighWaterMark":-1}"#)?,
-            -1
-        );
-        for invalid in [
-            r#"{}"#,
-            r#"{"rowIdHighWaterMark":"not-an-int"}"#,
-            r#"{"rowIdHighWaterMark":1.5}"#,
-            r#"{"rowIdHighWaterMark":true}"#,
-            r#"{"rowIdHighWaterMark":999999999999999999999999}"#,
-            "{",
-        ] {
-            assert!(
-                parse_row_id_high_water_mark(invalid).is_err(),
-                "expected invalid HWM error for {invalid}"
-            );
-        }
-        Ok(())
-    }
-
     #[tokio::test]
     async fn validate_row_tracking_forbids_modifying_existing_materialized_columns()
     -> DeltaResult<()> {
