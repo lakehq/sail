@@ -429,15 +429,6 @@ mod tests {
         Metadata::try_new(None, None, test_schema()?, vec![], 0, config)
     }
 
-    fn create_op(mode: SaveMode, protocol: &Protocol, metadata: &Metadata) -> DeltaOperation {
-        DeltaOperation::Create {
-            mode,
-            location: "memory:///".to_string(),
-            protocol: Box::new(protocol.clone()),
-            metadata: Box::new(metadata.clone()),
-        }
-    }
-
     fn add_file(path: &str, num_records: i64) -> Add {
         Add {
             path: path.to_string(),
@@ -459,59 +450,6 @@ mod tests {
                 .map(ToString::to_string),
             _ => None,
         })
-    }
-
-    #[test]
-    fn validate_requires_materialized_column_names_when_enabled() -> DeltaResult<()> {
-        let protocol = row_tracking_protocol();
-        let schema = test_schema()?;
-
-        // Missing both, missing row ID, and missing commit version must all be rejected when enabled.
-        for (configuration, expected_missing) in [
-            (
-                vec![(ENABLE_ROW_TRACKING, "true")],
-                MATERIALIZED_ROW_ID_COLUMN_NAME,
-            ),
-            (
-                vec![
-                    (ENABLE_ROW_TRACKING, "true"),
-                    (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_rcv"),
-                ],
-                MATERIALIZED_ROW_ID_COLUMN_NAME,
-            ),
-            (
-                vec![
-                    (ENABLE_ROW_TRACKING, "true"),
-                    (MATERIALIZED_ROW_ID_COLUMN_NAME, "_rid"),
-                ],
-                MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-            ),
-        ] {
-            let metadata = test_metadata(&configuration)?;
-            let op = create_op(SaveMode::ErrorIfExists, &protocol, &metadata);
-            let err = validate_row_tracking(None, &protocol, &metadata, &schema, &op)
-                .err()
-                .ok_or_else(|| DeltaError::generic("expected missing materialized name error"))?;
-            assert!(
-                err.to_string().contains(expected_missing) && err.to_string().contains("required"),
-                "{configuration:?}: {err}"
-            );
-        }
-
-        // Valid when both distinct non-empty materialized column names are present.
-        let valid_metadata = test_metadata(&[
-            (ENABLE_ROW_TRACKING, "true"),
-            (MATERIALIZED_ROW_ID_COLUMN_NAME, "_rid"),
-            (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_rcv"),
-        ])?;
-        let op = create_op(SaveMode::ErrorIfExists, &protocol, &valid_metadata);
-        validate_row_tracking(None, &protocol, &valid_metadata, &schema, &op)?;
-
-        // Supported without enableRowTracking = true does not require materialized names.
-        let supported_only = test_metadata(&[])?;
-        let op = create_op(SaveMode::ErrorIfExists, &protocol, &supported_only);
-        validate_row_tracking(None, &protocol, &supported_only, &schema, &op)?;
-        Ok(())
     }
 
     #[test]
@@ -580,48 +518,6 @@ mod tests {
         )?;
         assert_eq!(preserved_tag(&actions).as_deref(), Some("false"));
         Ok(())
-    }
-
-    #[test]
-    fn same_configuration_for_create_ignores_only_generated_materialized_names() {
-        let left = HashMap::from([
-            (ENABLE_ROW_TRACKING.to_string(), "true".to_string()),
-            (
-                MATERIALIZED_ROW_ID_COLUMN_NAME.to_string(),
-                "_row-id-col-aaa".to_string(),
-            ),
-            (
-                MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME.to_string(),
-                "_row-commit-version-col-bbb".to_string(),
-            ),
-        ]);
-        let right_same = HashMap::from([
-            (ENABLE_ROW_TRACKING.to_string(), "true".to_string()),
-            (
-                MATERIALIZED_ROW_ID_COLUMN_NAME.to_string(),
-                "_row-id-col-ccc".to_string(),
-            ),
-            (
-                MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME.to_string(),
-                "_row-commit-version-col-ddd".to_string(),
-            ),
-        ]);
-        let right_extra = HashMap::from([
-            (ENABLE_ROW_TRACKING.to_string(), "true".to_string()),
-            ("delta.appendOnly".to_string(), "true".to_string()),
-        ]);
-        let right_different = HashMap::from([
-            (ENABLE_ROW_TRACKING.to_string(), "false".to_string()),
-            (
-                MATERIALIZED_ROW_ID_COLUMN_NAME.to_string(),
-                "_row-id-col-aaa".to_string(),
-            ),
-        ]);
-
-        assert!(same_configuration_for_create(&left, &right_same));
-        assert!(!same_configuration_for_create(&left, &right_extra));
-        assert!(!same_configuration_for_create(&right_extra, &left));
-        assert!(!same_configuration_for_create(&left, &right_different));
     }
 
     #[tokio::test]

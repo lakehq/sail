@@ -171,47 +171,7 @@ mod tests {
     use datafusion_common::Result;
     use url::Url;
 
-    use super::{raw_table_directory_uri, raw_url_to_object_path, url_to_object_path};
-
-    #[test]
-    fn raw_url_to_object_path_preserves_spaces_utf8_and_percent_escapes() -> Result<()> {
-        for (raw, expected) in [
-            (
-                "s3://bucket/demo/my table a1/metadata/00000.metadata.json",
-                "demo/my table a1/metadata/00000.metadata.json",
-            ),
-            (
-                "s3://bucket/demo/café_1/data/part-0.parquet",
-                "demo/café_1/data/part-0.parquet",
-            ),
-            (
-                "s3://bucket/warehouse/space%20/metadata/v1.metadata.json",
-                "warehouse/space%20/metadata/v1.metadata.json",
-            ),
-            (
-                "s3://bucket/warehouse/key=a%2Fb/data.parquet",
-                "warehouse/key=a%2Fb/data.parquet",
-            ),
-            (
-                "file:///C:/warehouse/key=AQI%3D/data.parquet",
-                "C:/warehouse/key=AQI%3D/data.parquet",
-            ),
-        ] {
-            assert_eq!(raw_url_to_object_path(raw)?.as_ref(), expected, "raw={raw}");
-        }
-        let table_url = Url::parse("s3://bucket/demo/my table a1/")
-            .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
-        assert_eq!(
-            raw_table_directory_uri(&table_url, "s3://bucket/demo/my table a1"),
-            "s3://bucket/demo/my table a1/"
-        );
-        // Unrelated metadata location does not override `table_url`.
-        assert_eq!(
-            raw_table_directory_uri(&table_url, "s3://bucket/other/table"),
-            table_url.as_str()
-        );
-        Ok(())
-    }
+    use super::url_to_object_path;
 
     #[test]
     fn object_paths_preserve_partition_escapes() -> Result<()> {

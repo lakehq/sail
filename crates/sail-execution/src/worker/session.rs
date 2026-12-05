@@ -22,8 +22,6 @@ use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_common_datafusion::session::time_zone::{
     insert_spark_session_time_zone, spark_session_time_zone,
 };
-#[cfg(test)]
-use sail_object_store::VendedStoreFactory;
 use sail_object_store::{
     DynamicObjectStoreRegistry, FailedNotIssuedRoute, SessionStorageCredentialFetch, StorageRoutes,
     VendedObjectStores,
@@ -187,8 +185,6 @@ pub(crate) struct WorkerStorageState {
     session: Option<WorkerStorageSession>,
     runtime: RuntimeHandle,
     storage_credentials: SessionStorageCredentialFetch,
-    #[cfg(test)]
-    store_factory: Option<VendedStoreFactory>,
 }
 
 impl WorkerStorageState {
@@ -200,15 +196,7 @@ impl WorkerStorageState {
             session: None,
             runtime,
             storage_credentials,
-            #[cfg(test)]
-            store_factory: None,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_store_factory(mut self, factory: VendedStoreFactory) -> Self {
-        self.store_factory = Some(factory);
-        self
     }
 
     /// Applies storage routes from the worker's driver session, lazily creating the
@@ -264,13 +252,6 @@ impl WorkerStorageState {
         worker: &TaskContext,
         registry: Arc<DynamicObjectStoreRegistry>,
     ) -> Arc<VendedObjectStores> {
-        #[cfg(test)]
-        if let Some(factory) = &self.store_factory {
-            return Arc::new(
-                VendedObjectStores::with_factory(Arc::clone(factory))
-                    .with_dynamic_registry(registry),
-            );
-        }
         if let Some(base) = worker
             .session_config()
             .get_extension::<VendedObjectStores>()

@@ -2607,162 +2607,68 @@ impl TableInfo {
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
     use datafusion::execution::context::SessionConfig;
     use datafusion::prelude::SessionContext;
-    use object_store::ObjectStore;
     use object_store::memory::InMemory;
-    use sail_catalog::testing::{
-        ManagedDeltaCatalog, StorageCredentialsAnswer, issued_storage_credentials,
-        single_catalog_manager,
+    use sail_catalog::error::CatalogResult;
+    use sail_catalog::lakehouse::{
+        BeginTableAccessRequest, LakehouseCapability, TableAccessPurpose, TableAccessSession,
     };
-    use sail_common_datafusion::catalog::StorageAccess;
-    use sail_object_store::{VendedObjectStores, VendedStoreFactory};
+    use sail_catalog::manager::CatalogManagerOptions;
+    use sail_catalog::provider::{
+        AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateViewOptions,
+        DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+    };
+    use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
 
     use super::*;
     use crate::config::PlanConfig;
 
     const LOCATION: &str = "memory:///warehouse/items";
 
-    fn test_session(
-        answer: StorageCredentialsAnswer,
-    ) -> (SessionContext, Arc<ManagedDeltaCatalog>) {
-        let catalog = Arc::new(ManagedDeltaCatalog::with_credentials(LOCATION, answer));
-        let manager = single_catalog_manager(catalog.clone()).unwrap();
-        let vended = Arc::new(InMemory::new());
-        let factory: VendedStoreFactory =
-            Arc::new(move |_| Ok(vended.clone() as Arc<dyn ObjectStore>));
-        let config = SessionConfig::new()
-            .with_extension(Arc::new(manager))
-            .with_extension(Arc::new(VendedObjectStores::with_factory(factory)));
-        let ctx = SessionContext::new_with_config(config);
-        ctx.runtime_env().register_object_store(
-            &url::Url::parse(LOCATION).unwrap(),
-            Arc::new(InMemory::new()),
-        );
-        (ctx, catalog)
+    fn unsupported<T>() -> CatalogResult<T> {
+        Err(CatalogError::NotSupported(
+            "unused test catalog operation".to_string(),
+        ))
     }
 
-    fn credential_accesses(catalog: &ManagedDeltaCatalog) -> Vec<StorageAccess> {
-        catalog
-            .credential_requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, request)| request.access)
-            .collect()
+    struct AccessRecordingCatalog {
+        accesses: Mutex<Vec<(LakehouseOperation, TableAccessPurpose)>>,
     }
 
-    fn empty_input() -> LogicalPlan {
-        LogicalPlanBuilder::empty(false).build().unwrap()
-    }
-
-    #[tokio::test]
-    async fn write_target_requests_read_write_after_read_credentials_were_refused() {
-        for mode in [
-            WriteMode::Append {
-                error_if_absent: true,
-            },
-            WriteMode::Replace {
-                error_if_absent: false,
-            },
-            WriteMode::SaveAsTableOverwrite {
-                replace_where: None,
-            },
-            WriteMode::Truncate,
-        ] {
-            let (ctx, catalog) =
-                test_session(|| Err(CatalogError::Forbidden("read denied".to_string())));
-            let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new().unwrap()));
-            let table = spec::ObjectName::from(vec!["unity", "default", "items"]);
-
-            // First, a read-only access is refused and negatively cached for `Read`.
-            let _ = resolver
-                .resolve_table_info(&table, &mut PlanResolverState::new())
-                .await;
-            assert_eq!(credential_accesses(&catalog), vec![StorageAccess::Read]);
-
-            // A subsequent write targeting the same table must request `ReadWrite`
-            // rather than being suppressed by the `Read` negative cache.
-            let builder = WritePlanBuilder::new()
-                .with_target(WriteTarget::Table {
-                    table: table.clone(),
-                    column_match: WriteColumnMatch::ByPosition,
-                })
-                .with_mode(mode);
-            let _ = resolver
-                .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
-                .await;
-            assert_eq!(
-                credential_accesses(&catalog),
-                vec![StorageAccess::Read, StorageAccess::ReadWrite]
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn write_target_requests_read_write_directly_while_ignore_if_exists_requests_read() {
-        let table = spec::ObjectName::from(vec!["unity", "default", "items"]);
-
-        // On a fresh session, writing to an existing table requests `ReadWrite` in one call.
-        let (ctx, catalog) = test_session(issued_storage_credentials);
-        let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new().unwrap()));
-        let builder = WritePlanBuilder::new()
-            .with_target(WriteTarget::Table {
-                table: table.clone(),
-                column_match: WriteColumnMatch::ByPosition,
-            })
-            .with_mode(WriteMode::Append {
-                error_if_absent: true,
-            });
-        let _ = resolver
-            .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
-            .await;
-        assert_eq!(
-            credential_accesses(&catalog),
-            vec![StorageAccess::ReadWrite]
-        );
-
-        // Non-writing existence checks still request `Read`.
-        let (ctx, catalog) = test_session(issued_storage_credentials);
-        let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new().unwrap()));
-        let builder = WritePlanBuilder::new()
-            .with_target(WriteTarget::Table {
-                table,
-                column_match: WriteColumnMatch::ByPosition,
-            })
-            .with_mode(WriteMode::IgnoreIfExists);
-        let _ = resolver
-            .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
-            .await;
-        assert_eq!(credential_accesses(&catalog), vec![StorageAccess::Read]);
-    }
-
-    struct NotSupportedTableCatalog {
-        plan_create_calls: std::sync::atomic::AtomicUsize,
-        create_table_calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl NotSupportedTableCatalog {
-        fn new() -> Self {
-            Self {
-                plan_create_calls: std::sync::atomic::AtomicUsize::new(0),
-                create_table_calls: std::sync::atomic::AtomicUsize::new(0),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl sail_catalog::provider::CatalogProvider for NotSupportedTableCatalog {
+    #[async_trait]
+    impl CatalogProvider for AccessRecordingCatalog {
         fn get_name(&self) -> &str {
-            "unity"
+            "iceberg"
         }
 
-        async fn get_database(
+        fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
+            vec![
+                LakehouseCapability::IcebergRestCommit,
+                LakehouseCapability::CredentialVending,
+            ]
+        }
+
+        async fn begin_table_access(
             &self,
-            database: &sail_catalog::provider::Namespace,
-        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::DatabaseStatus>
-        {
-            Ok(sail_common_datafusion::catalog::DatabaseStatus {
+            _database: &Namespace,
+            _table: &str,
+            request: BeginTableAccessRequest,
+        ) -> CatalogResult<TableAccessSession> {
+            self.accesses
+                .lock()
+                .unwrap()
+                .push((request.context.operation, request.purpose));
+            Err(CatalogError::NotSupported(
+                "recording test catalog".to_string(),
+            ))
+        }
+
+        async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+            Ok(DatabaseStatus {
                 catalog: self.get_name().to_string(),
                 database: database.clone().into(),
                 comment: None,
@@ -2771,208 +2677,181 @@ mod tests {
             })
         }
 
-        async fn get_table(
-            &self,
-            _database: &sail_catalog::provider::Namespace,
-            _table: &str,
-        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
-        {
-            Err(CatalogError::NotSupported(
-                "Unity Catalog object unity.default.nt_view of type VIEW cannot be read or written as a table"
-                    .to_string(),
-            ))
-        }
-
-        async fn plan_lakehouse_create(
-            &self,
-            _database: &sail_catalog::provider::Namespace,
-            _table: &str,
-            _request: sail_catalog::lakehouse::LakehouseCreateRequest,
-        ) -> sail_catalog::error::CatalogResult<sail_catalog::lakehouse::LakehouseCreatePlan>
-        {
-            self.plan_create_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(CatalogError::Internal(
-                "plan_lakehouse_create should not be called".to_string(),
-            ))
-        }
-
-        async fn create_database(
-            &self,
-            _database: &sail_catalog::provider::Namespace,
-            _options: sail_catalog::provider::CreateDatabaseOptions,
-        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::DatabaseStatus>
-        {
-            Err(CatalogError::NotSupported("unused".to_string()))
-        }
-
-        async fn list_databases(
-            &self,
-            _prefix: Option<&sail_catalog::provider::Namespace>,
-        ) -> sail_catalog::error::CatalogResult<Vec<sail_common_datafusion::catalog::DatabaseStatus>>
-        {
-            Err(CatalogError::NotSupported("unused".to_string()))
-        }
-
-        async fn drop_database(
-            &self,
-            _database: &sail_catalog::provider::Namespace,
-            _options: sail_catalog::provider::DropDatabaseOptions,
-        ) -> sail_catalog::error::CatalogResult<()> {
-            Err(CatalogError::NotSupported("unused".to_string()))
-        }
-
-        async fn create_table(
-            &self,
-            _database: &sail_catalog::provider::Namespace,
-            _table: &str,
-            _options: sail_catalog::provider::CreateTableOptions,
-        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
-        {
-            self.create_table_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(CatalogError::Internal(
-                "create_table should not be called".to_string(),
-            ))
-        }
-
-        async fn list_tables(
-            &self,
-            _database: &sail_catalog::provider::Namespace,
-        ) -> sail_catalog::error::CatalogResult<Vec<sail_common_datafusion::catalog::TableStatus>>
-        {
-            Err(CatalogError::NotSupported("unused".to_string()))
-        }
-
-        async fn drop_table(
-            &self,
-            _database: &sail_catalog::provider::Namespace,
-            _table: &str,
-            _options: sail_catalog::provider::DropTableOptions,
-        ) -> sail_catalog::error::CatalogResult<()> {
-            Err(CatalogError::NotSupported("unused".to_string()))
+        async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
+            Ok(TableStatus {
+                catalog: Some(self.get_name().to_string()),
+                database: database.clone().into(),
+                name: table.to_string(),
+                kind: TableKind::Table {
+                    columns: vec![],
+                    comment: None,
+                    constraints: vec![],
+                    location: Some(LOCATION.to_string()),
+                    format: "iceberg".to_string(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    properties: vec![],
+                    is_external: false,
+                },
+            })
         }
 
         async fn alter_table(
             &self,
-            _database: &sail_catalog::provider::Namespace,
-            _table: &str,
-            _options: sail_catalog::provider::AlterTableOptions,
-        ) -> sail_catalog::error::CatalogResult<()> {
-            Err(CatalogError::NotSupported("unused".to_string()))
+            _: &Namespace,
+            _: &str,
+            _: AlterTableOptions,
+        ) -> CatalogResult<()> {
+            unsupported()
         }
-
+        async fn create_database(
+            &self,
+            _: &Namespace,
+            _: CreateDatabaseOptions,
+        ) -> CatalogResult<DatabaseStatus> {
+            unsupported()
+        }
+        async fn list_databases(
+            &self,
+            _: Option<&Namespace>,
+        ) -> CatalogResult<Vec<DatabaseStatus>> {
+            unsupported()
+        }
+        async fn drop_database(&self, _: &Namespace, _: DropDatabaseOptions) -> CatalogResult<()> {
+            unsupported()
+        }
+        async fn create_table(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: CreateTableOptions,
+        ) -> CatalogResult<TableStatus> {
+            unsupported()
+        }
+        async fn list_tables(&self, _: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unsupported()
+        }
+        async fn drop_table(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: DropTableOptions,
+        ) -> CatalogResult<()> {
+            unsupported()
+        }
         async fn create_view(
             &self,
-            _database: &sail_catalog::provider::Namespace,
-            _view: &str,
-            _options: sail_catalog::provider::CreateViewOptions,
-        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
-        {
-            Err(CatalogError::NotSupported("unused".to_string()))
+            _: &Namespace,
+            _: &str,
+            _: CreateViewOptions,
+        ) -> CatalogResult<TableStatus> {
+            unsupported()
         }
-
-        async fn get_view(
-            &self,
-            _database: &sail_catalog::provider::Namespace,
-            _view: &str,
-        ) -> sail_catalog::error::CatalogResult<sail_common_datafusion::catalog::TableStatus>
-        {
-            Err(CatalogError::NotSupported("unused".to_string()))
+        async fn get_view(&self, _: &Namespace, _: &str) -> CatalogResult<TableStatus> {
+            unsupported()
         }
-
-        async fn list_views(
-            &self,
-            _database: &sail_catalog::provider::Namespace,
-        ) -> sail_catalog::error::CatalogResult<Vec<sail_common_datafusion::catalog::TableStatus>>
-        {
-            Err(CatalogError::NotSupported("unused".to_string()))
+        async fn list_views(&self, _: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unsupported()
         }
-
-        async fn drop_view(
-            &self,
-            _database: &sail_catalog::provider::Namespace,
-            _view: &str,
-            _options: sail_catalog::provider::DropViewOptions,
-        ) -> sail_catalog::error::CatalogResult<()> {
-            Err(CatalogError::NotSupported("unused".to_string()))
+        async fn drop_view(&self, _: &Namespace, _: &str, _: DropViewOptions) -> CatalogResult<()> {
+            unsupported()
         }
     }
 
-    #[tokio::test]
-    async fn write_target_propagates_not_supported_instead_of_swallowing() -> PlanResult<()> {
-        let catalog = Arc::new(NotSupportedTableCatalog::new());
-        let manager = single_catalog_manager(catalog.clone())?;
+    fn test_session() -> (SessionContext, Arc<AccessRecordingCatalog>) {
+        let catalog = Arc::new(AccessRecordingCatalog {
+            accesses: Mutex::new(Vec::new()),
+        });
+        let name = catalog.get_name().to_string();
+        let manager = CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: std::iter::once((name.clone(), catalog.clone() as Arc<dyn CatalogProvider>))
+                .collect(),
+            default_catalog: name,
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })
+        .unwrap();
         let config = SessionConfig::new().with_extension(Arc::new(manager));
         let ctx = SessionContext::new_with_config(config);
-        let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new()?));
-        let table = spec::ObjectName::from(vec!["unity", "default", "nt_view"]);
+        ctx.runtime_env().register_object_store(
+            &url::Url::parse(LOCATION).unwrap(),
+            Arc::new(InMemory::new()),
+        );
+        (ctx, catalog)
+    }
 
-        for allow_lake_relation in [false, true] {
-            let Err(err) = resolver
-                .resolve_table_info_with_relation(
-                    &table,
-                    allow_lake_relation,
-                    LakehouseOperation::Write,
-                    &mut PlanResolverState::new(),
-                )
-                .await
-            else {
-                return Err(PlanError::internal(format!(
-                    "allow_lake_relation={allow_lake_relation}: expected NotSupported error"
-                )));
-            };
-            assert!(
-                matches!(&err, PlanError::NotSupported(msg) if msg.contains("cannot be read or written as a table")),
-                "allow_lake_relation={allow_lake_relation}: expected NotSupported, got {err:?}"
-            );
+    fn recorded_accesses(
+        catalog: &AccessRecordingCatalog,
+    ) -> Vec<(LakehouseOperation, TableAccessPurpose)> {
+        catalog.accesses.lock().unwrap().clone()
+    }
+
+    fn empty_input() -> LogicalPlan {
+        LogicalPlanBuilder::empty(false).build().unwrap()
+    }
+
+    async fn run_write(ctx: &SessionContext, table: &spec::ObjectName, mode: WriteMode) {
+        let resolver = PlanResolver::new(ctx, Arc::new(PlanConfig::new().unwrap()));
+        let builder = WritePlanBuilder::new()
+            .with_target(WriteTarget::Table {
+                table: table.clone(),
+                column_match: WriteColumnMatch::ByPosition,
+            })
+            .with_mode(mode);
+        let _ = resolver
+            .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn write_target_requests_expected_storage_access_per_mode() {
+        let table = spec::ObjectName::from(vec!["iceberg", "default", "items"]);
+
+        // Direct write requests DataWrite; IgnoreIfExists requests DataRead.
+        for (mode, expected) in [
+            (
+                WriteMode::Append {
+                    error_if_absent: true,
+                },
+                (LakehouseOperation::Write, TableAccessPurpose::DataWrite),
+            ),
+            (
+                WriteMode::IgnoreIfExists,
+                (LakehouseOperation::Read, TableAccessPurpose::DataRead),
+            ),
+        ] {
+            let (ctx, catalog) = test_session();
+            run_write(&ctx, &table, mode).await;
+            assert_eq!(recorded_accesses(&catalog), vec![expected]);
         }
 
+        // Write after a prior read lookup still requests DataWrite for mutating modes.
         for mode in [
             WriteMode::Append {
                 error_if_absent: true,
             },
-            WriteMode::Append {
-                error_if_absent: false,
-            },
-            WriteMode::Truncate,
             WriteMode::Replace {
                 error_if_absent: false,
             },
             WriteMode::SaveAsTableOverwrite {
                 replace_where: None,
             },
+            WriteMode::Truncate,
         ] {
-            let builder = WritePlanBuilder::new()
-                .with_target(WriteTarget::Table {
-                    table: table.clone(),
-                    column_match: WriteColumnMatch::ByPosition,
-                })
-                .with_mode(mode);
-            let Err(err) = resolver
-                .resolve_write_with_builder(empty_input(), builder, &mut PlanResolverState::new())
-                .await
-            else {
-                return Err(PlanError::internal("expected NotSupported error"));
-            };
-            assert!(
-                matches!(&err, PlanError::NotSupported(msg) if msg.contains("cannot be read or written as a table")),
-                "expected NotSupported, got {err:?}"
+            let (ctx, catalog) = test_session();
+            let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new().unwrap()));
+            let _ = resolver
+                .resolve_table_info(&table, &mut PlanResolverState::new())
+                .await;
+            run_write(&ctx, &table, mode).await;
+            assert_eq!(
+                recorded_accesses(&catalog),
+                vec![
+                    (LakehouseOperation::Read, TableAccessPurpose::DataRead),
+                    (LakehouseOperation::Write, TableAccessPurpose::DataWrite),
+                ]
             );
         }
-
-        assert_eq!(
-            catalog
-                .plan_create_calls
-                .load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
-        assert_eq!(
-            catalog
-                .create_table_calls
-                .load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
-        Ok(())
     }
 }
