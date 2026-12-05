@@ -646,6 +646,36 @@ impl VendedObjectStores {
             .is_some_and(|store| store.is_active_route(&prefix, owner))
     }
 
+    /// Whether the storage location is currently accessed with vended credentials
+    /// issued for `owner` that already cover `access`.
+    pub fn contains_access(&self, location: &Url, owner: &str, access: StorageAccess) -> bool {
+        let Ok(prefix) = Self::prefix(location) else {
+            return false;
+        };
+        if lock_unpoisoned(&self.storage_changed).contains(owner) {
+            return false;
+        }
+        // Canonical lock order: acquire `session` before `stores`.
+        let session = self.session();
+        let place = Self::canonical_place(location);
+        let has_access = session
+            .routes
+            .get(&(owner.to_string(), place))
+            .is_some_and(|route| {
+                route.not_issued.is_none()
+                    && route
+                        .credentials
+                        .as_ref()
+                        .is_some_and(|creds| creds.has_access(access))
+            });
+        if !has_access {
+            return false;
+        }
+        lock_unpoisoned(&self.stores)
+            .get(&Self::key(location))
+            .is_some_and(|store| store.is_active_route(&prefix, owner))
+    }
+
     /// Remembers for the given time that no credentials are issued for the storage
     /// location, owner, and access level.
     pub fn set_not_issued(
@@ -950,7 +980,7 @@ impl VendedObjectStores {
             )?,
             write: VendedCredentialProvider::try_new(
                 StorageAccess::ReadWrite,
-                initial_write.clone(),
+                initial_write,
                 fetch,
             )?,
         });
@@ -993,12 +1023,13 @@ impl VendedObjectStores {
                     let factory = Arc::clone(factory);
                     let location = location.clone();
                     let kind = kind.clone();
+                    let credentials = Arc::clone(&credentials);
                     Arc::new(LazyStorePair::new(move || {
                         let pair = factory(VendedStoreRequest {
                             location: &location,
                             access: StorageAccess::ReadWrite,
                             kind: &kind,
-                            initial: initial_write.clone(),
+                            initial: credentials.current_credentials(StorageAccess::ReadWrite),
                             fetch: Arc::clone(&fetch),
                         });
                         async move { pair }
@@ -1104,6 +1135,7 @@ impl VendedObjectStores {
         let routing_store = pending.resolve(self, &stores, registry, location, false)?;
 
         pending.commit(self, &mut stores, registry);
+        lock_unpoisoned(&self.storage_changed).remove(owner);
         remove_owner_routes(&stores, owner);
         routing_store.set_not_issued_route(prefix, owner, reason);
         Self::record_owner_routes_locked(

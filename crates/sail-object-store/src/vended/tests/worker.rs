@@ -1062,3 +1062,94 @@ async fn worker_updates_credentials_on_in_place_rotation_and_skips_unchanged_rel
         "KEY_TTL2"
     );
 }
+
+#[tokio::test]
+async fn worker_tracks_warm_read_to_read_write_upgrade_and_not_issued_fallback() {
+    let loc = Url::parse("memory:///warehouse/upgrade_tbl").unwrap();
+    let file_path = Path::from("warehouse/upgrade_tbl/part-0.parquet");
+    let (catalog_fetch, catalog_calls) = counting_fetch(None);
+    let (session, _) = provider_stores();
+    let session_registry = registry();
+    let (worker, worker_providers) = provider_stores();
+    let worker_registry = registry();
+    let (fetch, driver_requests) = session_fetch(&session);
+
+    // 1. Driver installs READ-only credential (v1); worker reads with KEY_RO.
+    session
+        .install_all(
+            &session_registry,
+            "t_upgrade",
+            vec![(
+                loc.clone(),
+                TableStorageCredentials {
+                    access: StorageAccess::Read,
+                    ..s3_credentials("KEY_RO", None)
+                },
+                catalog_fetch.clone(),
+            )],
+        )
+        .unwrap();
+    assert_eq!(session.routes_version(), 1);
+    worker
+        .apply_routes(&worker_registry, &session.routes().unwrap(), &fetch)
+        .unwrap();
+    let worker_store = worker_registry.get_store(&loc).unwrap();
+    let _ = worker_store.head(&file_path).await;
+    assert_eq!(driver_requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        key_id(&provider(&worker_providers, StorageAccess::Read)).await,
+        "KEY_RO"
+    );
+
+    // 2. Driver upgrades in place to READ_WRITE (v2); worker applies bumped route and fetches
+    //    the cached READ_WRITE credential from driver with 0 extra catalog fetches.
+    session
+        .install_all(
+            &session_registry,
+            "t_upgrade",
+            vec![(
+                loc.clone(),
+                TableStorageCredentials {
+                    access: StorageAccess::ReadWrite,
+                    ..s3_credentials("KEY_RW", None)
+                },
+                catalog_fetch,
+            )],
+        )
+        .unwrap();
+    assert_eq!(session.routes_version(), 2);
+    worker
+        .apply_routes(&worker_registry, &session.routes().unwrap(), &fetch)
+        .unwrap();
+    let _ = worker_store.put(&file_path, "data".into()).await;
+    assert!(catalog_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        key_id(&provider(&worker_providers, StorageAccess::ReadWrite)).await,
+        "KEY_RW"
+    );
+
+    // 3. Driver falls back to NotIssued (v3); worker switches to NotIssued and surfaces the
+    //    catalog refusal reason when ambient storage fails.
+    session
+        .install_not_issued(&session_registry, &loc, "t_upgrade", "write declined 403")
+        .unwrap();
+    assert_eq!(session.routes_version(), 3);
+    let routes_v3 = session.routes().unwrap();
+    assert_eq!(
+        routes_v3.routes[0].not_issued.as_deref(),
+        Some("write declined 403")
+    );
+    worker
+        .apply_routes(&worker_registry, &routes_v3, &fetch)
+        .unwrap();
+    assert!(!worker.contains(&loc, "t_upgrade"));
+    worker_store.put(&file_path, "data".into()).await.unwrap();
+    let err = worker_store
+        .get_range(&file_path, 100..200)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("write declined 403"),
+        "expected catalog refusal reason on worker NotIssued route, got: {err}"
+    );
+}

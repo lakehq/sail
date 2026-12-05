@@ -217,6 +217,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.default_namespace()
     }
 
+    fn canonical_namespace(&self, database: &Namespace) -> Namespace {
+        self.inner.canonical_namespace(database)
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,

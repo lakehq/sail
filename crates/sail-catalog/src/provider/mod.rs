@@ -54,6 +54,16 @@ pub trait CatalogProvider: Send + Sync {
         }
     }
 
+    /// Returns the canonical namespace for `database` within this catalog.
+    ///
+    /// Providers that resolve multiple namespace forms to the same underlying database
+    /// (for example, Unity Catalog expanding a 1-segment `[schema]` to
+    /// `[default_catalog, schema]`) override this so session-scoped caches such as
+    /// vended storage credentials treat all aliases as one canonical owner.
+    fn canonical_namespace(&self, database: &Namespace) -> Namespace {
+        database.clone()
+    }
+
     /// Whether each session has its own catalog of this name, with its own tables, as
     /// for a catalog that keeps its tables in the memory of the session. A catalog of
     /// the same name in another session is otherwise the same catalog.
