@@ -13,6 +13,7 @@ use datafusion_common::{DataFusionError, Result, exec_err, internal_err};
 use sail_catalog::command::CatalogCommand;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
+use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 /// A physical plan node that executes a [`CatalogCommand`].
@@ -113,6 +114,9 @@ impl ExecutionPlan for CatalogCommandExec {
                 .await
                 .map_err(|e| match e {
                     CatalogError::CommitStateUnknown(_) => DataFusionError::External(Box::new(e)),
+                    CatalogError::DataFusionError(e) if NonRetryableError::is_non_retryable(&e) => {
+                        e
+                    }
                     _ => datafusion_common::exec_datafusion_err!("{e}"),
                 })?;
             Ok(batch)

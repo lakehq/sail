@@ -677,7 +677,7 @@ def gcs_bearer_proxy(
 
 @dataclass
 class S3PassthroughProxy:
-    """SigV4-preserving HTTP/1.1 reverse proxy with request recording and pre-forward hooks."""
+    """SigV4-preserving HTTP/1.1 reverse proxy with request recording, pre-forward hooks, and one-shot overrides."""
 
     endpoint: str
     _lock: threading.RLock = field(default_factory=threading.RLock)

@@ -34,6 +34,7 @@ use sail_common_datafusion::datasource::{
     LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
     create_sort_order, find_path_in_options, run_write_access_cleanups,
 };
+use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
     LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
@@ -1605,7 +1606,11 @@ impl DeltaLakeSource {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let mut result = LakeSourceCreateTableResult::default();
         if report_create_commit {
-            result.created_metadata = Some(unity_create_commit(log_store.as_ref()).await?);
+            result.created_metadata = Some(
+                unity_create_commit(log_store.as_ref())
+                    .await
+                    .map_err(NonRetryableError::wrap)?,
+            );
         }
         Ok(result)
     }

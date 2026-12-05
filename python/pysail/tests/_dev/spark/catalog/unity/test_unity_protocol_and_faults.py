@@ -2176,3 +2176,130 @@ def test_unity_user_agent_env_precedence_and_refused_hint(
             f"{unity_rest_url}/schemas/{quote(f'{DEFAULT_CATALOG}.{uadb}', safe='')}?force=true",
             timeout=10,
         )
+
+
+def test_catalog_command_non_retryable_replace_and_alter_in_cluster_mode(
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    unity_catalog_initialized: None,
+) -> None:
+    """Empty catalog-managed REPLACE TABLE (409 and CommitStateUnknown) and ALTER TABLE (409)
+    must not be retried by the cluster scheduler in `local-cluster` mode."""
+    del unity_catalog_initialized
+    _require_v1(unity_uses_delta_api)
+    nrdb = f"cm_nr_{uuid.uuid4().hex[:6]}"
+    tbl = f"{nrdb}.t_nr"
+    create_uc_schema(unity_rest_url, DEFAULT_CATALOG, nrdb)
+    proxy = UnityFaultProxy(unity_rest_url)
+
+    def is_table_delta_path(path: str) -> bool:
+        return "/delta/v1/" in path and urlsplit(path).path.endswith("/tables/t_nr")
+
+    try:
+        catalog_list = (
+            f'[{{name="sail", type="unity", uri="{proxy.url_for("main")}", default_catalog="{DEFAULT_CATALOG}"}}]'
+        )
+        with (
+            isolated_spark_connect_server(
+                mode="local-cluster",
+                envs={
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                    "SAIL_CATALOG__LIST": catalog_list,
+                    "UNITY_ALLOW_HTTP_URL": "true",
+                },
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark_a = sessions.create()
+            spark_b = sessions.create()
+            spark_a.sql(f"CREATE TABLE {tbl} (id INT, val STRING) USING delta").collect()
+            spark_a.sql(f"INSERT INTO {tbl} VALUES (1, 'init')").collect()
+
+            # 1. Empty catalog-managed REPLACE TABLE hitting real concurrent 409 in local-cluster:
+            #    must NOT retry (0 retries) and concurrent writer's rows must remain intact!
+            proxy.reset()
+            proxy.add_rule(
+                FaultRule(
+                    "main",
+                    "POST",
+                    is_table_delta_path,
+                    "before_forward",
+                    callback=lambda: spark_b.sql(f"INSERT INTO {tbl} VALUES (99, 'concurrent')").collect(),
+                    remaining=1,
+                )
+            )
+            with pytest.raises(Exception, match=r"(?i)conflict"):
+                spark_a.sql(f"REPLACE TABLE {tbl} (id INT, val STRING) USING delta").collect()
+            commit_posts = [r for r in proxy.records("main") if r.method == "POST" and is_table_delta_path(r.rel_path)]
+            assert len(commit_posts) == 2, f"expected 1 concurrent + 1 failed replace POST (0 retries): {commit_posts}"
+            assert _rows(spark_a, f"SELECT id, val FROM {tbl} ORDER BY id") == [(1, "init"), (99, "concurrent")]
+
+            # 2. Empty catalog-managed REPLACE TABLE hitting CommitStateUnknown (4x 500 + reconcile GET 500)
+            #    in local-cluster: must NOT retry (total POSTs == 4) and existing rows must remain intact!
+            proxy.reset()
+            post_500_hits = [0]
+            proxy.add_rule(
+                FaultRule(
+                    "main",
+                    "POST",
+                    is_table_delta_path,
+                    "respond",
+                    status=500,
+                    body=delta_error_bytes("InternalServerError", 500, "ambiguous replace 500"),
+                    callback=lambda: post_500_hits.__setitem__(0, post_500_hits[0] + 1),
+                    remaining=4,
+                )
+            )
+            proxy.add_rule(
+                FaultRule(
+                    "main",
+                    "GET",
+                    lambda p: is_table_delta_path(p) and post_500_hits[0] >= 4,
+                    "respond",
+                    status=500,
+                    body=delta_error_bytes("InternalServerError", 500, "reconcile get 500"),
+                    remaining=4,
+                )
+            )
+            with pytest.raises(Exception, match=r"(?i)commit state unknown"):
+                spark_a.sql(f"REPLACE TABLE {tbl} (id INT, val STRING) USING delta").collect()
+            csu_posts = [r for r in proxy.records("main") if r.method == "POST" and is_table_delta_path(r.rel_path)]
+            csu_reconcile_gets = [
+                r
+                for r in proxy.records("main")
+                if r.method == "GET" and is_table_delta_path(r.rel_path) and r.status == 500
+            ]
+            assert len(csu_posts) == 4, f"expected exactly 4 POSTs (1 + 3 resends, 0 task retries): {csu_posts}"
+            assert len(csu_reconcile_gets) == 4, f"expected reconciliation GET 500s: {csu_reconcile_gets}"
+            assert _rows(spark_a, f"SELECT id, val FROM {tbl} ORDER BY id") == [(1, "init"), (99, "concurrent")]
+
+            # 3. Catalog-managed ALTER TABLE hitting real concurrent 409 in local-cluster:
+            #    must NOT retry (0 retries) and the property must remain unset!
+            proxy.reset()
+            proxy.add_rule(
+                FaultRule(
+                    "main",
+                    "POST",
+                    is_table_delta_path,
+                    "before_forward",
+                    callback=lambda: spark_b.sql(f"INSERT INTO {tbl} VALUES (100, 'concurrent_alter')").collect(),
+                    remaining=1,
+                )
+            )
+            with pytest.raises(Exception, match=r"(?i)conflict"):
+                spark_a.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('cluster_nr_prop' = 'should_not_commit')").collect()
+            alter_posts = [r for r in proxy.records("main") if r.method == "POST" and is_table_delta_path(r.rel_path)]
+            assert len(alter_posts) == 2, f"expected 1 concurrent + 1 failed alter POST (0 retries): {alter_posts}"
+            assert _rows(spark_a, f"SELECT id, val FROM {tbl} ORDER BY id") == [
+                (1, "init"),
+                (99, "concurrent"),
+                (100, "concurrent_alter"),
+            ]
+            props = {r.key: r.value for r in spark_a.sql(f"SHOW TBLPROPERTIES {tbl}").collect()}
+            assert "cluster_nr_prop" not in props, props
+    finally:
+        proxy.close()
+        requests.delete(
+            f"{unity_rest_url}/schemas/{quote(f'{DEFAULT_CATALOG}.{nrdb}', safe='')}?force=true",
+            timeout=10,
+        )

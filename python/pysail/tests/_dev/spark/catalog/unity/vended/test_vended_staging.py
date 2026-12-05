@@ -6,8 +6,9 @@
 
 Runs against real OSS Unity Catalog (`uc-0.7.0`), real Silo S3/STS, and `s3_passthrough_proxy`:
 - `EXPLAIN CREATE TABLE ... AS SELECT` evicts staging credentials when dropped
-- Failed post-v0 registration (`POST /tables` 500) and failed post-v0 commit read
-  (`GET .../00000000000000000000.json` 403) do not retry `DeltaCommitExec` in `local-cluster`
+- Failed post-v0 registration (`POST /tables` 500/403) and failed post-v0 commit read
+  (`GET .../00000000000000000000.json` 403) do not retry `DeltaCommitExec` or
+  `CatalogCommandExec` (both CTAS and non-CTAS `CREATE TABLE`) in `local-cluster`
   and evict staging credentials
 - Short-lived staging credentials refresh via real `GET /delta/v1/staging-tables/{id}/credentials`
 - `/credentials` error matrix (`401`/`403`/`500`/`504`/malformed `200`) redacts secret canaries.
@@ -170,6 +171,68 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
         read_fail_probe = vended_storage.put(f"{read_fail_prefix}/probe.json", b'{"probe": 1}\n')
         with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential"):
             session.read.json(read_fail_probe).collect()
+
+        # Non-CTAS staged CREATE TABLE: post-v0 POST /tables 500 and 403 must be non-retryable
+        # in local-cluster (`staging_tables == 1`, `v0_puts == 1`, staging credentials evicted).
+        for fail_status in (500, 403):
+            captured_staging.clear()
+            s3_proxy.clear()
+            proxy.fail_table_create_status = fail_status
+            try:
+                with pytest.raises(
+                    Exception,
+                    match=rf"(?i){fail_status}|create table|injected|failed|forbidden|permission",
+                ):
+                    session.sql(f"CREATE TABLE {db}.ddl_fail_reg_{fail_status} (id INT) USING delta").collect()
+            finally:
+                proxy.fail_table_create_status = None
+            assert len(captured_staging) == 1, (
+                f"expected staging_tables == 1 for non-CTAS CREATE TABLE POST /tables {fail_status} "
+                f"in {sail_mode}: {captured_staging}"
+            )
+            ddl_fail_loc = str(captured_staging[0]["location"]).rstrip("/")
+            _, ddl_fail_prefix = parse_bucket_prefix(ddl_fail_loc)
+            assert s3_proxy.count(method="PUT", key=f"{ddl_fail_prefix}/_delta_log/00000000000000000000.json") == 1, (
+                f"expected v0 PUT == 1 for non-CTAS POST /tables {fail_status} in {sail_mode}: {s3_proxy.records()}"
+            )
+            ddl_fail_probe = vended_storage.put(f"{ddl_fail_prefix}/probe.json", b'{"probe": 1}\n')
+            with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential"):
+                session.read.json(ddl_fail_probe).collect()
+
+        # Non-CTAS staged CREATE TABLE: post-v0 GET .../00000000000000000000.json 403 must be
+        # non-retryable in local-cluster (`staging_tables == 1`, `v0_puts == 1`, creds evicted).
+        # Two GETs follow the v0 PUT: post-commit state load (best-effort) and unity_create_commit
+        # readback, so inject 403 on both while any retry would see 200.
+        captured_staging.clear()
+        s3_proxy.clear()
+        s3_proxy.clear_hooks()
+        for _ in range(2):
+            s3_proxy.add_respond_once(
+                lambda method, _bucket, key: (
+                    method == "GET"
+                    and key.endswith("/_delta_log/00000000000000000000.json")
+                    and s3_proxy.count(method="PUT", key=key) >= 1
+                ),
+                403,
+                b'<?xml version="1.0" encoding="UTF-8"?>'
+                b"<Error><Code>AccessDenied</Code><Message>injected-ddl-post-v0-read-403</Message></Error>",
+            )
+        try:
+            with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|injected-ddl-post-v0-read-403"):
+                session.sql(f"CREATE TABLE {db}.ddl_fail_v0_read (id INT) USING delta").collect()
+        finally:
+            s3_proxy.clear_hooks()
+        assert len(captured_staging) == 1, (
+            f"expected staging_tables == 1 for non-CTAS post-v0 GET 403 in {sail_mode}: {captured_staging}"
+        )
+        ddl_read_loc = str(captured_staging[0]["location"]).rstrip("/")
+        _, ddl_read_prefix = parse_bucket_prefix(ddl_read_loc)
+        assert s3_proxy.count(method="PUT", key=f"{ddl_read_prefix}/_delta_log/00000000000000000000.json") == 1, (
+            f"expected v0 PUT == 1 for non-CTAS post-v0 GET 403 in {sail_mode}: {s3_proxy.records()}"
+        )
+        ddl_read_probe = vended_storage.put(f"{ddl_read_prefix}/probe.json", b'{"probe": 1}\n')
+        with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential"):
+            session.read.json(ddl_read_probe).collect()
 
         # Short-lived staging creds (500ms TTL) + pausing .parquet PUT 1.1s triggers refresh via
         # real uc-0.7.0 GET /delta/v1/staging-tables/{id}/credentials -> fresh real Silo STS key.

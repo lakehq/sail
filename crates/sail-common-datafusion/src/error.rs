@@ -86,14 +86,59 @@ pub struct CommitRequiresReplanningError(pub String);
 pub struct NonRetryableError(#[source] pub Box<dyn std::error::Error + Send + Sync + 'static>);
 
 impl NonRetryableError {
+    pub fn is_non_retryable(error: &(dyn std::error::Error + 'static)) -> bool {
+        Self::is_non_retryable_inner(error, &mut HashSet::new())
+    }
+
+    fn is_non_retryable_inner(
+        error: &(dyn std::error::Error + 'static),
+        seen: &mut HashSet<*const dyn std::error::Error>,
+    ) -> bool {
+        let ptr = error as *const _;
+        if !seen.insert(ptr) {
+            return false;
+        }
+        if let Some(e) = error.downcast_ref::<ArrowError>() {
+            return match e {
+                ArrowError::ExternalError(e) => Self::is_non_retryable_inner(e.as_ref(), seen),
+                _ => false,
+            };
+        }
+        if let Some(e) = error.downcast_ref::<DataFusionError>() {
+            return match e {
+                DataFusionError::ArrowError(e, _) => Self::is_non_retryable_inner(e.as_ref(), seen),
+                DataFusionError::External(e) => Self::is_non_retryable_inner(e.as_ref(), seen),
+                DataFusionError::Context(_, e) => Self::is_non_retryable_inner(e.as_ref(), seen),
+                DataFusionError::Diagnostic(_, e) => Self::is_non_retryable_inner(e.as_ref(), seen),
+                DataFusionError::Shared(e) => Self::is_non_retryable_inner(e.as_ref(), seen),
+                DataFusionError::Collection(errors) => {
+                    errors.iter().any(|e| Self::is_non_retryable_inner(e, seen))
+                }
+                _ => false,
+            };
+        }
+        if let Some(e) = error.downcast_ref::<StreamAbortedError>() {
+            return e
+                .0
+                .as_ref()
+                .is_some_and(|remote| !remote.cause.is_retryable());
+        }
+        if let Some(e) = error.downcast_ref::<RemoteError>() {
+            return !e.cause.is_retryable();
+        }
+        if error.is::<CommitStateUnknownError>()
+            || error.is::<CommitRequiresReplanningError>()
+            || error.is::<Self>()
+        {
+            return true;
+        }
+        error
+            .source()
+            .is_some_and(|e| Self::is_non_retryable_inner(e, seen))
+    }
+
     pub fn wrap(error: DataFusionError) -> DataFusionError {
-        if matches!(
-            &error,
-            DataFusionError::External(e)
-                if e.is::<CommitStateUnknownError>()
-                    || e.is::<CommitRequiresReplanningError>()
-                    || e.is::<Self>()
-        ) {
+        if Self::is_non_retryable(&error) {
             return error;
         }
         DataFusionError::External(Box::new(Self(Box::new(error))))
@@ -490,6 +535,65 @@ mod tests {
         assert!(matches!(
             CommonErrorCause::new::<NoPythonError>(&unknown),
             CommonErrorCause::CommitStateUnknown(_)
+        ));
+        assert!(NonRetryableError::is_non_retryable(&unknown));
+        assert!(!NonRetryableError::is_non_retryable(
+            &DataFusionError::Execution("transient".into())
+        ));
+        let wrapped_context = DataFusionError::Context("outer".into(), Box::new(unknown));
+        assert!(NonRetryableError::is_non_retryable(&wrapped_context));
+        assert!(matches!(
+            NonRetryableError::wrap(wrapped_context),
+            DataFusionError::Context(_, _)
+        ));
+
+        let wrapped_shared = DataFusionError::Shared(std::sync::Arc::new(NonRetryableError::wrap(
+            DataFusionError::Execution("conflict".into()),
+        )));
+        assert!(NonRetryableError::is_non_retryable(&wrapped_shared));
+        assert!(matches!(
+            NonRetryableError::wrap(wrapped_shared),
+            DataFusionError::Shared(_)
+        ));
+
+        let wrapped_arrow = DataFusionError::ArrowError(
+            Box::new(ArrowError::ExternalError(Box::new(
+                CommitRequiresReplanningError("stale".into()),
+            ))),
+            None,
+        );
+        assert!(NonRetryableError::is_non_retryable(&wrapped_arrow));
+        assert!(matches!(
+            NonRetryableError::wrap(wrapped_arrow),
+            DataFusionError::ArrowError(_, _)
+        ));
+
+        let wrapped_collection = DataFusionError::Collection(vec![
+            DataFusionError::Execution("retryable".into()),
+            DataFusionError::External(Box::new(RemoteError {
+                cause: CommonErrorCause::NonRetryable(Box::new(CommonErrorCause::Execution(
+                    "permanent".into(),
+                ))),
+            })),
+        ]);
+        assert!(NonRetryableError::is_non_retryable(&wrapped_collection));
+        assert!(matches!(
+            NonRetryableError::wrap(wrapped_collection),
+            DataFusionError::Collection(_)
+        ));
+
+        let wrapped_aborted =
+            DataFusionError::External(Box::new(StreamAbortedError(Some(RemoteError {
+                cause: CommonErrorCause::CommitStateUnknown("ambiguous".into()),
+            }))));
+        assert!(NonRetryableError::is_non_retryable(&wrapped_aborted));
+        assert!(matches!(
+            NonRetryableError::wrap(wrapped_aborted),
+            DataFusionError::External(e) if e.is::<StreamAbortedError>()
+        ));
+
+        assert!(!NonRetryableError::is_non_retryable(
+            &DataFusionError::External(Box::new(StreamAbortedError(None)))
         ));
     }
 

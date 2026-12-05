@@ -9,6 +9,7 @@ use sail_common_datafusion::catalog::{
     TableKind,
 };
 use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
+use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     CloneMetrics, LakeSourceCreateTableColumn, LakeSourceCreateTableInfo,
@@ -551,9 +552,17 @@ impl CatalogCommand {
                 else {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 };
+                let staged_v0_committed = options
+                    .staged
+                    .as_ref()
+                    .is_some_and(|staged| staged.created_metadata.is_some());
                 let created = manager.create_table_with_credentials(&table, options).await;
                 cleanup_guard.run_now();
-                let (status, initial_credentials) = created?;
+                let (status, initial_credentials) = if staged_v0_committed {
+                    created.map_err(non_retryable_catalog_error)?
+                } else {
+                    created?
+                };
                 if let Some(entries) = initial_credentials
                     && !entries.is_empty()
                     && create_plan.table.execution.commit
@@ -583,7 +592,8 @@ impl CatalogCommand {
                         &status,
                         &create_plan,
                     )
-                    .await?;
+                    .await
+                    .map_err(non_retryable_catalog_error)?;
                 }
                 display.bools().to_record_batch(vec![true])?
             }
@@ -900,8 +910,7 @@ impl CatalogCommand {
                     let lakehouse_table = resolved.execution;
                     let result = lake_source
                         .alter_table(ctx, &location, storage_operation, Some(lakehouse_table))
-                        .await
-                        .map_err(|e| CatalogError::External(e.to_string()))?;
+                        .await?;
 
                     // Storage is the source of truth for lakehouse ALTER TABLE
                     // operations, but metadata reads still flow through the
@@ -1285,6 +1294,18 @@ impl CatalogCommand {
             }
         };
         Ok(batch)
+    }
+}
+
+fn non_retryable_catalog_error(error: CatalogError) -> CatalogError {
+    match error {
+        CatalogError::CommitStateUnknown(_) => error,
+        CatalogError::DataFusionError(e) => {
+            CatalogError::DataFusionError(NonRetryableError::wrap(e))
+        }
+        other => CatalogError::DataFusionError(NonRetryableError::wrap(
+            datafusion_common::exec_datafusion_err!("{other}"),
+        )),
     }
 }
 
