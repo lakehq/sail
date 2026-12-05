@@ -50,6 +50,7 @@ impl DataSource for ConsoleDataSource {
             options,
             lakehouse_table: _,
             sql_insert: _,
+            replace_table: _,
             identity_columns_to_track: _,
             snapshot_pins: _,
         } = info;
