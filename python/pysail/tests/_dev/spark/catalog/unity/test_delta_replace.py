@@ -6,20 +6,28 @@
 from __future__ import annotations
 
 import json
+import time
+import uuid
 from typing import TYPE_CHECKING
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import pyarrow.parquet as pq
 import pytest
+import requests
 from pyspark.sql.functions import col
+from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 
 from pysail.tests._dev.spark.catalog.unity.conftest import (
     _actions,
     _columns,
+    _create_table_with_table_api,
     _delta_api_table,
     _location_to_path,
     _table_location,
+    _unity_column,
     _unity_table_info,
+    _unity_table_parts,
+    _write_seed_delta_log,
 )
 from pysail.tests._dev.spark.delta.utils import _commits
 
@@ -691,3 +699,848 @@ def test_replace_as_select_with_a_new_schema_assigns_new_column_mapping(spark: S
 
     spark.sql(f"INSERT INTO {table} VALUES (4, 'r')")
     assert _rows(spark, table, "n") == [(3, "q"), (4, "r")]
+
+
+def _table_api_column(
+    name: str,
+    type_name: str,
+    position: int,
+    *,
+    partition_index: int | None = None,
+) -> dict:
+    """Build a Unity Catalog Table API column entry with a Spark StructField `type_json`."""
+    type_text = type_name.lower()
+    spark_type = "integer" if type_name == "INT" else type_text
+    column: dict = {
+        "name": name,
+        "type_name": type_name,
+        "type_text": type_text,
+        "type_json": json.dumps(
+            {"name": name, "type": spark_type, "nullable": True, "metadata": {}},
+            separators=(",", ":"),
+        ),
+        "nullable": True,
+        "position": position,
+    }
+    if partition_index is not None:
+        column["partition_index"] = partition_index
+    return column
+
+
+def _register_external_delta_without_log(
+    unity_rest_url: str,
+    table_name: str,
+    location: Path,
+    columns: list[dict],
+) -> None:
+    """Register an external Delta table directly in Unity Catalog with no `_delta_log`."""
+    catalog_name, schema_name, name = _unity_table_parts(table_name)
+    location.mkdir(parents=True, exist_ok=True)
+    response = requests.post(
+        f"{unity_rest_url}/tables",
+        json={
+            "name": name,
+            "catalog_name": catalog_name,
+            "schema_name": schema_name,
+            "table_type": "EXTERNAL",
+            "data_source_format": "DELTA",
+            "storage_location": location.as_uri(),
+            "columns": columns,
+        },
+        timeout=10,
+    )
+    response.raise_for_status()
+    assert not (location / "_delta_log").exists()
+
+
+def _write_plain_v0_delta_log(
+    location: Path,
+    fields: list[dict],
+    partition_columns: list[str] | None = None,
+) -> None:
+    """Write a non-catalog-managed version-0 Delta log at `location`."""
+    timestamp = int(time.time() * 1000)
+    actions = [
+        {
+            "commitInfo": {
+                "timestamp": timestamp,
+                "operation": "CREATE TABLE",
+                "operationParameters": {},
+                "isolationLevel": "Serializable",
+                "isBlindAppend": True,
+                "engineInfo": "sail-unity-catalog-test",
+            }
+        },
+        {"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}},
+        {
+            "metaData": {
+                "id": str(uuid.uuid4()),
+                "format": {"provider": "parquet", "options": {}},
+                "schemaString": json.dumps({"type": "struct", "fields": fields}, separators=(",", ":")),
+                "partitionColumns": list(partition_columns or []),
+                "configuration": {},
+                "createdTime": timestamp,
+            }
+        },
+    ]
+    log_dir = location / "_delta_log"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with (log_dir / "00000000000000000000.json").open("w", encoding="utf-8") as handle:
+        for action in actions:
+            handle.write(json.dumps(action, separators=(",", ":")))
+            handle.write("\n")
+
+
+def _register_seeded_cm_table_with_ict_enablement(
+    unity_rest_url: str,
+    table_name: str,
+    *,
+    delta_api: bool,
+) -> tuple[Path, str, str]:
+    """Register a catalog-managed Delta table carrying ICT enablement properties at v0."""
+    catalog_name, schema_name, name = _unity_table_parts(table_name)
+    columns = [_unity_column("id", "INT", 0), _unity_column("name", "STRING", 1)]
+    enablement_ts = str(int(time.time() * 1000) - 5_000)
+
+    if delta_api:
+        schema_url = (
+            f"{unity_rest_url}/delta/v1/catalogs/{quote(catalog_name, safe='')}/schemas/{quote(schema_name, safe='')}"
+        )
+        staging = requests.post(f"{schema_url}/staging-tables", json={"name": name}, timeout=10)
+        staging.raise_for_status()
+        staged = staging.json()
+        table_id = staged["table-id"]
+        staging_location = staged["location"]
+        required_protocol = staged["required-protocol"]
+        reader_features = sorted(required_protocol.get("reader-features") or [])
+        writer_features = sorted(required_protocol.get("writer-features") or [])
+        properties = {k: v for k, v in (staged.get("required-properties") or {}).items() if v is not None}
+        properties["io.unitycatalog.tableId"] = table_id
+        properties["delta.inCommitTimestampEnablementVersion"] = "0"
+        properties["delta.inCommitTimestampEnablementTimestamp"] = enablement_ts
+        path = _location_to_path(staging_location)
+        timestamp = _write_seed_delta_log(
+            path,
+            table_id,
+            protocol={
+                "minReaderVersion": required_protocol["min-reader-version"],
+                "minWriterVersion": required_protocol["min-writer-version"],
+                "readerFeatures": reader_features,
+                "writerFeatures": writer_features,
+            },
+            configuration=properties,
+        )
+        created = requests.post(
+            f"{schema_url}/tables",
+            json={
+                "name": name,
+                "location": staging_location,
+                "table-type": "MANAGED",
+                "columns": {
+                    "type": "struct",
+                    "fields": [
+                        {
+                            "name": column["name"],
+                            "type": json.loads(column["type_json"]),
+                            "nullable": column["nullable"],
+                            "metadata": {},
+                        }
+                        for column in columns
+                    ],
+                },
+                "protocol": {
+                    "min-reader-version": required_protocol["min-reader-version"],
+                    "min-writer-version": required_protocol["min-writer-version"],
+                    "reader-features": reader_features,
+                    "writer-features": writer_features,
+                },
+                "properties": properties,
+                "last-commit-timestamp-ms": timestamp,
+            },
+            timeout=10,
+        )
+        created.raise_for_status()
+        return path, table_id, enablement_ts
+
+    staging = requests.post(
+        f"{unity_rest_url}/staging-tables",
+        json={"name": name, "catalog_name": catalog_name, "schema_name": schema_name},
+        timeout=10,
+    )
+    staging.raise_for_status()
+    staged = staging.json()
+    table_id = staged["id"]
+    staging_location = staged["staging_location"]
+    path = _location_to_path(staging_location)
+    configuration = {
+        "delta.feature.catalogManaged": "supported",
+        "delta.enableInCommitTimestamps": "true",
+        "delta.inCommitTimestampEnablementVersion": "0",
+        "delta.inCommitTimestampEnablementTimestamp": enablement_ts,
+        "io.unitycatalog.tableId": table_id,
+    }
+    _write_seed_delta_log(path, table_id, configuration=configuration)
+    _create_table_with_table_api(
+        unity_rest_url, table_name, staging_location, columns, configuration
+    ).raise_for_status()
+    return path, table_id, enablement_ts
+
+
+def _register_non_cm_managed_delta_table(
+    unity_rest_url: str,
+    table_name: str,
+) -> tuple[Path, str]:
+    """Register a managed UC Delta table whose v0 log is NOT catalog-managed."""
+    catalog_name, schema_name, name = _unity_table_parts(table_name)
+    staging = requests.post(
+        f"{unity_rest_url}/staging-tables",
+        json={"name": name, "catalog_name": catalog_name, "schema_name": schema_name},
+        timeout=10,
+    )
+    staging.raise_for_status()
+    staged = staging.json()
+    table_id = staged["id"]
+    staging_location = staged["staging_location"]
+    path = _location_to_path(staging_location)
+    _write_plain_v0_delta_log(
+        path,
+        [
+            {"name": "id", "type": "integer", "nullable": True, "metadata": {}},
+            {"name": "name", "type": "string", "nullable": True, "metadata": {}},
+        ],
+    )
+    columns = [_table_api_column("id", "INT", 0), _table_api_column("name", "STRING", 1)]
+    _create_table_with_table_api(
+        unity_rest_url,
+        table_name,
+        staging_location,
+        columns,
+        properties={"io.unitycatalog.tableId": table_id},
+    ).raise_for_status()
+    return path, table_id
+
+
+def test_overwrite_and_replace_empty_external_partitioned_table_catalog_fallback(
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_storage_root: Path,
+    database: str,
+) -> None:
+    """CR-A5-2: External partitioned UC tables with no `_delta_log` enforce CatalogFallback accurately."""
+    part_columns = [
+        _table_api_column("id", "INT", 0),
+        _table_api_column("p", "STRING", 1, partition_index=0),
+    ]
+
+    # 1. Rejection matrix: every invalid overwrite/replace must fail BEFORE bootstrapping `_delta_log`.
+    reject_table = f"{database}.ext_fallback_reject"
+    reject_path = unity_storage_root / database / "ext_fallback_reject"
+    _register_external_delta_without_log(unity_rest_url, reject_table, reject_path, part_columns)
+
+    valid_df = spark.createDataFrame([(1, "a"), (2, "b")], schema="id INT, p STRING")
+    wrong_type_df = spark.createDataFrame([(1, "a")], schema="id BIGINT, p STRING")
+    subset_df = spark.createDataFrame([(1,)], schema="id INT")
+
+    with pytest.raises(Exception, match=r"(?i)cannot change the columns|partition column mismatch"):
+        valid_df.write.format("delta").mode("overwrite").partitionBy("id").saveAsTable(reject_table)
+    assert not (reject_path / "_delta_log").exists()
+
+    with pytest.raises(Exception, match="cannot change the columns"):
+        (valid_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable(reject_table))
+    assert not (reject_path / "_delta_log").exists()
+
+    with pytest.raises(Exception, match="cannot change the columns"):
+        (
+            wrong_type_df.write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "true")
+            .partitionBy("p")
+            .saveAsTable(reject_table)
+        )
+    assert not (reject_path / "_delta_log").exists()
+
+    with pytest.raises(Exception, match="cannot change the columns"):
+        spark.sql(f"REPLACE TABLE {reject_table} (id INT, p STRING) USING delta")
+    assert not (reject_path / "_delta_log").exists()
+
+    with pytest.raises(Exception, match="cannot change the columns"):
+        spark.sql(f"REPLACE TABLE {reject_table} (id INT, p STRING) USING delta PARTITIONED BY (id)")
+    assert not (reject_path / "_delta_log").exists()
+
+    with pytest.raises(Exception, match="cannot change the columns"):
+        (subset_df.write.format("delta").mode("overwrite").option("mergeSchema", "true").saveAsTable(reject_table))
+    assert not (reject_path / "_delta_log").exists()
+
+    # 2. Success matrix: each valid CatalogFallback mode bootstraps a non-CM v0 partitioned Delta log.
+    success_cases = [
+        (
+            "plain_overwrite",
+            lambda tbl: valid_df.write.format("delta").mode("overwrite").saveAsTable(tbl),
+            [(1, "a"), (2, "b")],
+            ["p"],
+        ),
+        (
+            "uppercase_df_col",
+            lambda tbl: (
+                spark.createDataFrame([(3, "c")], schema="id INT, P STRING")
+                .write.format("delta")
+                .mode("overwrite")
+                .saveAsTable(tbl)
+            ),
+            [(3, "c")],
+            ["P"],
+        ),
+        (
+            "explicit_partition_by_ci",
+            lambda tbl: valid_df.write.format("delta").mode("overwrite").partitionBy("P").saveAsTable(tbl),
+            [(1, "a"), (2, "b")],
+            ["p"],
+        ),
+        (
+            "overwrite_schema_with_partition_by",
+            lambda tbl: (
+                valid_df.write.format("delta")
+                .mode("overwrite")
+                .option("overwriteSchema", "true")
+                .partitionBy("p")
+                .saveAsTable(tbl)
+            ),
+            [(1, "a"), (2, "b")],
+            ["p"],
+        ),
+        (
+            "sql_replace_matching_partition",
+            lambda tbl: spark.sql(f"REPLACE TABLE {tbl} (id INT, p STRING) USING delta PARTITIONED BY (p)"),
+            [],
+            ["p"],
+        ),
+    ]
+    for suffix, writer, expected_rows, expected_partitions in success_cases:
+        tbl = f"{database}.ext_fb_{suffix}"
+        path = unity_storage_root / database / f"ext_fb_{suffix}"
+        _register_external_delta_without_log(unity_rest_url, tbl, path, part_columns)
+        writer(tbl)
+        version, actions = _latest_commit(path)
+        assert version == 0, suffix
+        (protocol,) = _actions(actions, "protocol")
+        assert "catalogManaged" not in (protocol.get("writerFeatures") or []), suffix
+        (metadata,) = _actions(actions, "metaData")
+        assert [c.lower() for c in metadata["partitionColumns"]] == [c.lower() for c in expected_partitions], suffix
+        assert _rows(spark, tbl, "id") == expected_rows, suffix
+
+    # 3. Missing-log `mergeSchema=true` on unpartitioned external table requires exact column match.
+    merge_table = f"{database}.ext_fb_merge"
+    merge_path = unity_storage_root / database / "ext_fb_merge"
+    _register_external_delta_without_log(
+        unity_rest_url,
+        merge_table,
+        merge_path,
+        [_table_api_column("a", "STRING", 0), _table_api_column("b", "INT", 1)],
+    )
+    with pytest.raises(Exception, match="cannot change the columns"):
+        (
+            spark.createDataFrame([("x",)], schema="a STRING")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("mergeSchema", "true")
+            .saveAsTable(merge_table)
+        )
+    assert not (merge_path / "_delta_log").exists()
+    with pytest.raises(Exception, match="cannot change the columns"):
+        (
+            spark.createDataFrame([(1, "x")], schema="b INT, a STRING")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("mergeSchema", "true")
+            .saveAsTable(merge_table)
+        )
+    assert not (merge_path / "_delta_log").exists()
+    (
+        spark.createDataFrame([("x", 1)], schema="a STRING, b INT")
+        .write.format("delta")
+        .mode("overwrite")
+        .option("mergeSchema", "true")
+        .saveAsTable(merge_table)
+    )
+    assert _rows(spark, merge_table, "b") == [("x", 1)]
+
+
+def test_external_partitioned_replace_allows_partition_column_reordering_only(
+    spark: SparkSession,
+    unity_storage_root: Path,
+    database: str,
+) -> None:
+    """Partitioned external UC tables allow partition-column placement shifts, rejecting data/partition reorder."""
+    table = f"{database}.ext_part_order"
+    path = unity_storage_root / database / "ext_part_order"
+    location = path.as_uri()
+    spark.sql(
+        f"CREATE TABLE {table} (a INT, b STRING, p1 STRING, p2 INT) USING delta "
+        f"PARTITIONED BY (p1, p2) LOCATION '{location}'"
+    )
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'one', 'x', 10)")
+
+    # Both `(p1, a, p2, b)` and `(a, b, p1, p2)` succeed across empty REPLACE, RTAS, and overwriteSchema.
+    spark.sql(f"REPLACE TABLE {table} (p1 STRING, a INT, p2 INT, b STRING) USING delta PARTITIONED BY (p1, p2)")
+    spark.sql(
+        f"REPLACE TABLE {table} USING delta PARTITIONED BY (p1, p2) AS SELECT 'y' AS p1, 2 AS a, 20 AS p2, 'two' AS b"
+    )
+    assert _rows(spark, table, "a") == [(2, "two", "y", 20)]
+
+    reordered_part_df = spark.createDataFrame([("z", 3, 30, "three")], schema="p1 STRING, a INT, p2 INT, b STRING")
+    (
+        reordered_part_df.write.format("delta")
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+        .partitionBy("p1", "p2")
+        .saveAsTable(table)
+    )
+    assert _rows(spark, table, "a") == [(3, "three", "z", 30)]
+    version_before, _ = _latest_commit(path)
+
+    # Non-partition reorder, partition reorder, and partition change must all be rejected.
+    with pytest.raises(Exception, match="cannot change the columns"):
+        spark.sql(
+            f"REPLACE TABLE {table} USING delta PARTITIONED BY (p1, p2) "
+            "AS SELECT 'bad' AS b, 4 AS a, 'z' AS p1, 40 AS p2"
+        )
+    with pytest.raises(Exception, match="cannot change the columns"):
+        spark.sql(
+            f"REPLACE TABLE {table} USING delta PARTITIONED BY (p2, p1) "
+            "AS SELECT 4 AS a, 'bad' AS b, 'z' AS p1, 40 AS p2"
+        )
+    with pytest.raises(Exception, match="cannot change the columns"):
+        spark.sql(
+            f"REPLACE TABLE {table} USING delta PARTITIONED BY (a) AS SELECT 4 AS a, 'bad' AS b, 'z' AS p1, 40 AS p2"
+        )
+    assert _latest_commit(path)[0] == version_before
+    assert _rows(spark, table, "a") == [(3, "three", "z", 30)]
+
+
+def test_catalog_managed_replace_rejects_ict_enablement_and_feature_overrides(
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
+    """Sweep-1F-1: CM REPLACE rejects overrides of ICT enablement, catalogManaged, and tableId properties."""
+    # 1. Natural catalog-managed table created via SQL.
+    natural = f"{database}.cm_natural_guard"
+    spark.sql(f"CREATE TABLE {natural} (id INT, name STRING) USING delta")
+    spark.sql(f"INSERT INTO {natural} VALUES (1, 'one')")
+    natural_info = _unity_table_info(unity_rest_url, natural)
+    natural_loc = _location_to_path(_table_location(spark, natural))
+    version_before, _ = _latest_commit(natural_loc)
+
+    bad_props_list = [
+        "'delta.feature.catalogManaged' = 'false'",
+        "'delta.enableInCommitTimestamps' = 'false'",
+        "'enable_in_commit_timestamps' = 'false'",
+        "'io.unitycatalog.tableId' = '00000000-0000-0000-0000-000000000000'",
+        f"'io.unitycatalog.tableId' = '{natural_info['table_id']}', "
+        "'ucTableId' = '00000000-0000-0000-0000-000000000000'",
+    ]
+    for props in bad_props_list:
+        with pytest.raises(
+            Exception,
+            match=r"(?i)cannot|requires the table property|catalogManaged|supported|inCommitTimestamp",
+        ):
+            spark.sql(f"REPLACE TABLE {natural} (id INT, name STRING) USING delta TBLPROPERTIES ({props})")
+        with pytest.raises(
+            Exception,
+            match=r"(?i)cannot|requires the table property|catalogManaged|supported|inCommitTimestamp",
+        ):
+            spark.sql(f"REPLACE TABLE {natural} USING delta TBLPROPERTIES ({props}) AS SELECT 2 AS id, 'two' AS name")
+    assert _latest_commit(natural_loc)[0] == version_before
+    assert _rows(spark, natural, "id") == [(1, "one")]
+
+    # Case-insensitive boolean match succeeds.
+    spark.sql(
+        f"REPLACE TABLE {natural} USING delta TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'TRUE') "
+        "AS SELECT 2 AS id, 'two' AS name"
+    )
+    assert _rows(spark, natural, "id") == [(2, "two")]
+
+    # 2. Seeded CM table carrying `delta.inCommitTimestampEnablementVersion` & `Timestamp`.
+    seeded = f"{database}.cm_seeded_ict"
+    seeded_loc, _, enablement_ts = _register_seeded_cm_table_with_ict_enablement(
+        unity_rest_url, seeded, delta_api=unity_uses_delta_api
+    )
+    spark.sql(f"INSERT INTO {seeded} VALUES (10, 'seed')")
+    seeded_version, _ = _latest_commit(seeded_loc)
+
+    ict_override_props = [
+        "'delta.inCommitTimestampEnablementVersion' = '999'",
+        "'in_commit_timestamp_enablement_version' = '999'",
+        "'delta.inCommitTimestampEnablementTimestamp' = '9999999999999'",
+        "'in_commit_timestamp_enablement_timestamp' = '9999999999999'",
+    ]
+    for props in ict_override_props:
+        with pytest.raises(
+            Exception,
+            match=r"(?i)inCommitTimestampEnablement|requires the table property|cannot",
+        ):
+            spark.sql(f"REPLACE TABLE {seeded} (id INT, name STRING) USING delta TBLPROPERTIES ({props})")
+        with pytest.raises(
+            Exception,
+            match=r"(?i)inCommitTimestampEnablement|requires the table property|cannot",
+        ):
+            spark.sql(f"REPLACE TABLE {seeded} USING delta TBLPROPERTIES ({props}) AS SELECT 20 AS id, 'bad' AS name")
+    assert _latest_commit(seeded_loc)[0] == seeded_version
+    assert _rows(spark, seeded, "id") == [(10, "seed")]
+
+    # Clean empty REPLACE and RTAS both succeed and retain the original ICT enablement metadata.
+    spark.sql(f"REPLACE TABLE {seeded} (id INT, name STRING) USING delta")
+    _, actions = _latest_commit(seeded_loc)
+    (metadata,) = _actions(actions, "metaData")
+    assert metadata["configuration"]["delta.inCommitTimestampEnablementVersion"] == "0"
+    assert metadata["configuration"]["delta.inCommitTimestampEnablementTimestamp"] == enablement_ts
+
+    spark.sql(f"REPLACE TABLE {seeded} USING delta AS SELECT 30 AS id, 'ok' AS name")
+    _, actions = _latest_commit(seeded_loc)
+    (metadata,) = _actions(actions, "metaData")
+    assert metadata["configuration"]["delta.inCommitTimestampEnablementVersion"] == "0"
+    assert metadata["configuration"]["delta.inCommitTimestampEnablementTimestamp"] == enablement_ts
+    assert _rows(spark, seeded, "id") == [(30, "ok")]
+
+
+def test_empty_replace_preserves_metadata_id_column_metadata_and_strips_protocol_properties(
+    spark: SparkSession,
+    unity_rest_url: str,
+    database: str,
+) -> None:
+    """Sweep-1F-2 + Sweep-1C-2 + Sweep-1F-3: Empty & query REPLACE preserve metaData.id, strip delta.feature.*, keep comments."""
+    table = f"{database}.cm_meta_id_and_strip"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT COMMENT 'orig id', name STRING) USING delta "
+        "TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
+    )
+    created = _unity_table_info(unity_rest_url, table)
+    location = _location_to_path(_table_location(spark, table))
+    _, v0_actions = _latest_commit(location)
+    (v0_meta,) = _actions(v0_actions, "metaData")
+    original_metadata_id = v0_meta["id"]
+    detail_before = spark.sql(f"DESCRIBE DETAIL {table}").collect()[0]
+    assert detail_before["id"] == original_metadata_id
+
+    # Empty REPLACE with column comments and explicit `delta.feature.*` property.
+    spark.sql(
+        f"REPLACE TABLE {table} (id INT COMMENT 'replaced id', score DOUBLE COMMENT 'score note') USING delta "
+        "TBLPROPERTIES ('delta.feature.changeDataFeed' = 'supported', 'team' = 'b')"
+    )
+    _, actions = _latest_commit(location)
+    (metadata,) = _actions(actions, "metaData")
+    assert metadata["id"] == original_metadata_id
+    detail_after_empty = spark.sql(f"DESCRIBE DETAIL {table}").collect()[0]
+    assert detail_after_empty["id"] == original_metadata_id
+
+    config = metadata["configuration"]
+    assert config["io.unitycatalog.tableId"] == created["table_id"]
+    assert config["team"] == "b"
+    assert not any(
+        k.lower().startswith("delta.feature.") or k.lower() in ("delta.minreaderversion", "delta.minwriterversion")
+        for k in config
+    ), config
+    fields = {f["name"]: f for f in json.loads(metadata["schemaString"])["fields"]}
+    assert fields["id"]["metadata"].get("comment") == "replaced id"
+    assert fields["score"]["metadata"].get("comment") == "score note"
+
+    # Query REPLACE (RTAS) also preserves metaData.id and strips protocol properties.
+    spark.sql(
+        f"REPLACE TABLE {table} USING delta "
+        "TBLPROPERTIES ('delta.feature.changeDataFeed' = 'supported', 'team' = 'c') "
+        "AS SELECT CAST(1 AS INT) AS id"
+    )
+    _, actions = _latest_commit(location)
+    (metadata,) = _actions(actions, "metaData")
+    assert metadata["id"] == original_metadata_id
+    config = metadata["configuration"]
+    assert config["team"] == "c"
+    assert not any(
+        k.lower().startswith("delta.feature.") or k.lower() in ("delta.minreaderversion", "delta.minwriterversion")
+        for k in config
+    ), config
+    assert _rows(spark, table, "id") == [(1,)]
+
+
+def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
+    spark: SparkSession,
+    unity_rest_url: str,
+    database: str,
+) -> None:
+    """Dup-PR3-H2 + ADD CONSTRAINT + non-CM managed REPLACE schema preservation."""
+    # 1. Non-CM managed UC table: ALTER ICT & ADD CONSTRAINT succeed, schema-changing REPLACE is rejected.
+    non_cm = f"{database}.non_cm_managed"
+    non_cm_loc, _ = _register_non_cm_managed_delta_table(unity_rest_url, non_cm)
+
+    spark.sql(f"ALTER TABLE {non_cm} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')")
+    v1, actions = _latest_commit(non_cm_loc)
+    assert v1 == 1
+    (meta,) = _actions(actions, "metaData")
+    assert meta["configuration"]["delta.enableInCommitTimestamps"] == "true"
+
+    spark.sql(f"ALTER TABLE {non_cm} ADD CONSTRAINT id_pos CHECK (id > 0)")
+    spark.sql(f"INSERT INTO {non_cm} VALUES (1, 'ok')")
+    with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+        spark.sql(f"INSERT INTO {non_cm} VALUES (0, 'bad')")
+    assert _rows(spark, non_cm, "id") == [(1, "ok")]
+
+    # Non-CM managed REPLACE: matching schema succeeds (including non-null SQL literal onto nullable col).
+    spark.sql(f"REPLACE TABLE {non_cm} (id INT, name STRING) USING delta")
+    spark.sql(f"REPLACE TABLE {non_cm} USING delta AS SELECT 2 AS id, 'two' AS name")
+    assert _rows(spark, non_cm, "id") == [(2, "two")]
+    non_cm_ver, _ = _latest_commit(non_cm_loc)
+
+    # Non-CM managed REPLACE changing columns, nullability, or partitioning is rejected.
+    with pytest.raises(Exception, match="cannot change the columns"):
+        spark.sql(f"REPLACE TABLE {non_cm} (id BIGINT, name STRING) USING delta")
+    with pytest.raises(Exception, match="cannot change the columns"):
+        spark.sql(f"REPLACE TABLE {non_cm} (id INT NOT NULL, name STRING) USING delta")
+    with pytest.raises(Exception, match="cannot change the columns"):
+        spark.sql(f"REPLACE TABLE {non_cm} (id INT, name STRING) USING delta PARTITIONED BY (name)")
+    with pytest.raises(Exception, match="cannot change the columns"):
+        spark.sql(f"REPLACE TABLE {non_cm} USING delta AS SELECT 3 AS id, 'three' AS name, 1 AS extra")
+    not_null_schema = StructType(
+        [StructField("id", IntegerType(), nullable=False), StructField("name", StringType(), nullable=True)]
+    )
+    with pytest.raises(Exception, match="cannot change the columns"):
+        (
+            spark.createDataFrame([(3, "three")], schema=not_null_schema)
+            .write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "true")
+            .saveAsTable(non_cm)
+        )
+    with pytest.raises(Exception, match="cannot change the columns"):
+        (
+            spark.createDataFrame([(3, "three", "extra")], schema="id INT, name STRING, extra STRING")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("mergeSchema", "true")
+            .saveAsTable(non_cm)
+        )
+    assert _latest_commit(non_cm_loc)[0] == non_cm_ver
+    assert _rows(spark, non_cm, "id") == [(2, "two")]
+
+    # 2. Catalog-managed UC table: matching ICT SET succeeds; conflicting SET/UNSET, coordinated props & ADD CONSTRAINT fail.
+    cm = f"{database}.cm_managed_alter"
+    spark.sql(f"CREATE TABLE {cm} (id INT, name STRING) USING delta")
+    spark.sql(f"ALTER TABLE {cm} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')")
+
+    for stmt in [
+        f"ALTER TABLE {cm} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')",
+        f"ALTER TABLE {cm} UNSET TBLPROPERTIES ('delta.enableInCommitTimestamps')",
+        f"ALTER TABLE {cm} SET TBLPROPERTIES ('io.unitycatalog.tableId' = 'bad-id')",
+        f"ALTER TABLE {cm} UNSET TBLPROPERTIES ('io.unitycatalog.tableId')",
+        f"ALTER TABLE {cm} SET TBLPROPERTIES ('ucTableId' = 'bad-id')",
+        f"ALTER TABLE {cm} SET TBLPROPERTIES ('delta.feature.catalogManaged' = 'false')",
+        f"ALTER TABLE {cm} SET TBLPROPERTIES ('delta.coordinatedCommits.commitCoordinator-preview' = 'none')",
+    ]:
+        with pytest.raises(
+            Exception,
+            match=r"(?i)coordination|requires the table property|cannot|catalogManaged|supported",
+        ):
+            spark.sql(stmt)
+
+    with pytest.raises(Exception, match="not yet supported for catalog-managed Delta tables"):
+        spark.sql(f"ALTER TABLE {cm} ADD CONSTRAINT id_pos CHECK (id > 0)")
+
+
+def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejection(
+    spark: SparkSession,
+    unity_storage_root: Path,
+    database: str,
+) -> None:
+    """External REPLACE comment/owner/dynamic-overwrite semantics, managed LOCATION/column features, non-Delta rejection."""
+    # 1. External partitioned table: REPLACE ignores dynamic partition overwrite mode, updates comment/properties/owner.
+    ext = f"{database}.ext_replace_props"
+    ext_path = unity_storage_root / database / "ext_replace_props"
+    spark.sql(
+        f"CREATE TABLE {ext} (id INT, p STRING) USING delta PARTITIONED BY (p) "
+        f"LOCATION '{ext_path.as_uri()}' TBLPROPERTIES ('custom.ext_old' = 'v1')"
+    )
+    spark.sql(f"INSERT INTO {ext} VALUES (1, 'p1'), (2, 'p2')")
+
+    prev_mode = spark.conf.get("spark.sql.sources.partitionOverwriteMode", "static")
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+    try:
+        spark.sql(
+            f"REPLACE TABLE {ext} USING delta PARTITIONED BY (p) "
+            "COMMENT 'new ext comment' TBLPROPERTIES ('owner' = 'ext_owner', 'custom.ext_new' = 'v2') "
+            "AS SELECT 10 AS id, 'p1' AS p"
+        )
+    finally:
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", prev_mode)
+
+    assert _rows(spark, ext, "id") == [(10, "p1")]
+    _, actions = _latest_commit(ext_path)
+    (metadata,) = _actions(actions, "metaData")
+    assert metadata["description"] == "new ext comment"
+    assert metadata["configuration"]["owner"] == "ext_owner"
+    assert metadata["configuration"]["custom.ext_new"] == "v2"
+    assert "custom.ext_old" not in metadata["configuration"]
+
+    # Case-insensitive COMMENT property extraction & SQL COMMENT precedence on external REPLACE.
+    spark.sql(
+        f"REPLACE TABLE {ext} (id INT, p STRING) USING delta PARTITIONED BY (p) TBLPROPERTIES ('COMMENT' = 'upper_ext')"
+    )
+    _, actions = _latest_commit(ext_path)
+    (metadata,) = _actions(actions, "metaData")
+    assert metadata["description"] == "upper_ext"
+    assert "COMMENT" not in metadata["configuration"]
+
+    spark.sql(
+        f"REPLACE TABLE {ext} (id INT, p STRING) USING delta PARTITIONED BY (p) "
+        "COMMENT 'explicit_ext' TBLPROPERTIES ('COMMENT' = 'ignored_ext')"
+    )
+    _, actions = _latest_commit(ext_path)
+    (metadata,) = _actions(actions, "metaData")
+    assert metadata["description"] == "explicit_ext"
+    assert "COMMENT" not in metadata["configuration"]
+
+    # 2. Managed REPLACE: strips system `owner`, encodes column features, rejects `LOCATION`.
+    managed = f"{database}.cm_replace_features"
+    spark.sql(f"CREATE TABLE {managed} (id INT) USING delta")
+    managed_loc = _location_to_path(_table_location(spark, managed))
+    spark.sql(
+        f"REPLACE TABLE {managed} ("
+        "id INT NOT NULL DEFAULT 1 COMMENT 'pk', "
+        "doubled INT GENERATED ALWAYS AS (id * 2)"
+        ") USING delta COMMENT 'clause_comment' "
+        "TBLPROPERTIES ('COMMENT' = 'ignored', 'owner' = 'sys_stripped', "
+        "'delta.feature.allowColumnDefaults' = 'supported')"
+    )
+    _, actions = _latest_commit(managed_loc)
+    (metadata,) = _actions(actions, "metaData")
+    assert metadata["description"] == "clause_comment"
+    assert "COMMENT" not in metadata["configuration"]
+    assert "owner" not in metadata["configuration"]
+    fields = {f["name"]: f for f in json.loads(metadata["schemaString"])["fields"]}
+    assert fields["id"]["nullable"] is False
+    assert fields["id"]["metadata"].get("comment") == "pk"
+    assert fields["id"]["metadata"].get("CURRENT_DEFAULT") == "1"
+    assert fields["doubled"]["metadata"].get("delta.generationExpression") == "id * 2"
+
+    with pytest.raises(Exception, match="REPLACE with LOCATION on a managed Delta table"):
+        spark.sql(
+            f"REPLACE TABLE {managed} (id INT) USING delta "
+            f"LOCATION '{(unity_storage_root / database / 'forbidden_loc').as_uri()}'"
+        )
+
+    # 3. Non-Delta REPLACE is rejected in Unity Catalog (both non-existent and existing targets).
+    pq_table = f"{database}.pq_replace_reject"
+    pq_loc = (unity_storage_root / database / "pq_replace_reject").as_uri()
+    for stmt in [
+        f"CREATE OR REPLACE TABLE {pq_table} (id INT) USING parquet LOCATION '{pq_loc}'",
+        f"CREATE OR REPLACE TABLE {pq_table} USING parquet LOCATION '{pq_loc}' AS SELECT 1 AS id",
+    ]:
+        with pytest.raises(Exception, match="Unity Catalog supports REPLACE for Delta tables only"):
+            spark.sql(stmt)
+    with pytest.raises(Exception, match="Unity Catalog supports REPLACE for Delta tables only"):
+        (
+            spark.createDataFrame([(1,)], schema="id INT")
+            .write.format("parquet")
+            .mode("overwrite")
+            .option("path", pq_loc)
+            .saveAsTable(pq_table)
+        )
+    spark.sql(f"CREATE TABLE {pq_table} (id INT) USING parquet LOCATION '{pq_loc}'")
+    for stmt in [
+        f"REPLACE TABLE {pq_table} (id INT) USING parquet LOCATION '{pq_loc}'",
+        f"CREATE OR REPLACE TABLE {pq_table} (id INT) USING parquet LOCATION '{pq_loc}'",
+        f"CREATE OR REPLACE TABLE {pq_table} USING parquet LOCATION '{pq_loc}' AS SELECT 1 AS id",
+    ]:
+        with pytest.raises(Exception, match="Unity Catalog supports REPLACE for Delta tables only"):
+            spark.sql(stmt)
+
+    # 4. Direct path overwrite of a catalog-managed table without catalog coordination is refused.
+    managed_ver, _ = _latest_commit(managed_loc)
+    with pytest.raises(Exception, match="catalog-managed Delta writes require a managed catalog table reference"):
+        spark.createDataFrame([(1, 2)], schema="id INT, doubled INT").write.format("delta").mode("overwrite").save(
+            str(managed_loc)
+        )
+    assert _latest_commit(managed_loc)[0] == managed_ver
+
+    # 5. External non-CM nested struct nullability & mergeSchema subset/drift validation.
+    nested_tbl = f"{database}.ext_nested_struct"
+    nested_path = unity_storage_root / database / "ext_nested_struct"
+    spark.sql(
+        f"CREATE TABLE {nested_tbl} (id INT, s STRUCT<a: INT, b: STRING>) USING delta LOCATION '{nested_path.as_uri()}'"
+    )
+    spark.sql(f"INSERT INTO {nested_tbl} VALUES (1, named_struct('a', 10, 'b', 'x'))")
+    nested_ver, _ = _latest_commit(nested_path)
+
+    tight_nested_schema = StructType(
+        [
+            StructField("id", IntegerType(), nullable=True),
+            StructField(
+                "s",
+                StructType(
+                    [
+                        StructField("a", IntegerType(), nullable=False),
+                        StructField("b", StringType(), nullable=True),
+                    ]
+                ),
+                nullable=True,
+            ),
+        ]
+    )
+    with pytest.raises(Exception, match="cannot change the columns"):
+        (
+            spark.createDataFrame([(2, (20, "y"))], schema=tight_nested_schema)
+            .write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "true")
+            .saveAsTable(nested_tbl)
+        )
+    with pytest.raises(Exception, match="cannot change the columns"):
+        (
+            spark.createDataFrame([(2, (20, "y", 9))], schema="id INT, s STRUCT<a: INT, b: STRING, c: INT>")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("mergeSchema", "true")
+            .saveAsTable(nested_tbl)
+        )
+    with pytest.raises(Exception, match="cannot change the columns"):
+        (
+            spark.createDataFrame([(2, (20,))], schema="id INT, s STRUCT<A: INT>")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("mergeSchema", "true")
+            .saveAsTable(nested_tbl)
+        )
+    assert _latest_commit(nested_path)[0] == nested_ver
+    # Nested struct subset under `mergeSchema=true` on existing `_delta_log` succeeds.
+    (
+        spark.createDataFrame([(2, (20,))], schema="id INT, s STRUCT<a: INT>")
+        .write.format("delta")
+        .mode("overwrite")
+        .option("mergeSchema", "true")
+        .saveAsTable(nested_tbl)
+    )
+    assert _rows(spark, nested_tbl, "id") == [(2, (20, None))]
+
+    # 6. Self-reading appends record `isBlindAppend = false`; external appends record `isBlindAppend = true`.
+    self_tbl = f"{database}.cm_self_read_append"
+    other_tbl = f"{database}.cm_other_source"
+    spark.sql(f"CREATE TABLE {self_tbl} (id INT) USING delta")
+    spark.sql(f"CREATE TABLE {other_tbl} (id INT) USING delta")
+    spark.sql(f"INSERT INTO {other_tbl} VALUES (1)")
+    self_loc = _location_to_path(_table_location(spark, self_tbl))
+
+    spark.sql(f"INSERT INTO {self_tbl} SELECT id FROM {other_tbl}")
+    _, actions = _latest_commit(self_loc)
+    (ci,) = _actions(actions, "commitInfo")
+    assert ci["isBlindAppend"] is True
+
+    spark.sql(f"INSERT INTO {self_tbl} SELECT id + 10 FROM {self_tbl}")
+    _, actions = _latest_commit(self_loc)
+    (ci,) = _actions(actions, "commitInfo")
+    assert ci["isBlindAppend"] is False
+    assert _rows(spark, self_tbl, "id") == [(1,), (11,)]
+
+    # Path-read of an external table appended into the same named table also records `isBlindAppend = false`.
+    spark.sql(f"INSERT INTO {ext} SELECT id + 100, p FROM delta.`{ext_path}`")
+    _, actions = _latest_commit(ext_path)
+    (ci,) = _actions(actions, "commitInfo")
+    assert ci["isBlindAppend"] is False

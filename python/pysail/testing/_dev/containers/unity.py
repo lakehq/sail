@@ -19,6 +19,7 @@ from pysail.testing._dev.containers.unity_defaults import (
     UNITY_CATALOG_SERVERS,
     UnityCatalogServer,
 )
+from pysail.testing.resources import resource
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -154,6 +155,7 @@ def unity_storage_root(tmp_path_factory: pytest.TempPathFactory, unity_server: U
 
 
 @pytest.fixture(scope="session")
+@resource(name="unity", weight=10)
 def unity_container(
     tmp_path_factory: pytest.TempPathFactory,
     unity_server: UnityCatalogServer,

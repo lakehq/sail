@@ -4,12 +4,13 @@
 
 The storage is an S3-compatible object store whose own security token service issues temporary
 credentials. Unity Catalog asks that service for the credentials of a table, limited to the table
-location and to reading or writing, and Sail gets them from Unity Catalog. Sail has no storage
-credentials of its own, so every storage request that succeeds used credentials that the catalog issued.
+location and to reading or writing, and Sail gets them from Unity Catalog. Sail runs in an isolated
+child subprocess so process-global AWS SDK config (`DEFAULT_AWS_CONFIG`) never leaks across tests.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -18,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import boto3
 import pytest
@@ -28,33 +29,41 @@ from testcontainers.core.wait_strategies import HttpWaitStrategy, LogMessageWait
 
 from pysail.testing._dev.containers.unity import pull_image
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
-from pysail.testing.spark.session import spark_connect_server, spark_session_factory
+from pysail.testing._dev.isolated_server import SailMode, isolated_spark_connect_server
+from pysail.testing.resources import resource
+from pysail.testing.spark.session import spark_session_factory
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Iterator
     from pathlib import Path
 
     from pyspark.sql import SparkSession
 
 _STORE_IMAGE = "pgsty/silo:RELEASE.2026-09-03T13-18-01Z"
 _UNITY_IMAGE = "unitycatalog/unitycatalog:v0.7.0"
-_STORE_USER = "storeadmin"
-_STORE_PASSWORD = "storepassword"  # noqa: S105
+STORE_USER = "storeadmin"
+STORE_PASSWORD = "storepassword"  # noqa: S105
 _BUCKET = "unity"
-_REGION = "us-east-1"
+REGION = "us-east-1"
 _HOST = "host.docker.internal"
 # The shortest lifetime of the credentials that the object store issues.
 _LIFETIME_SECONDS = 900
 # The time to wait for the first report of the object store to the test.
 _HOOK_TIMEOUT_SECONDS = 30
-_ENVIRONMENT_CREDENTIALS = (
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_PROFILE",
-    "AWS_WEB_IDENTITY_TOKEN_FILE",
-    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+_HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "content-encoding",
+        "content-length",
+        "host",
+    }
 )
 
 
@@ -80,9 +89,9 @@ class VendedStorage:
         return boto3.client(
             service,
             endpoint_url=self.endpoint,
-            aws_access_key_id=_STORE_USER,
-            aws_secret_access_key=_STORE_PASSWORD,
-            region_name=_REGION,
+            aws_access_key_id=STORE_USER,
+            aws_secret_access_key=STORE_PASSWORD,
+            region_name=REGION,
         )
 
     def put(self, key: str, body: bytes) -> str:
@@ -145,6 +154,269 @@ class VendedStorage:
             time.sleep(0.5)
 
 
+@dataclass
+class UnityRbacProxy:
+    """Thin HTTP proxy over real OSS Unity Catalog (`vended_unity_url`) for split-RBAC tests.
+
+    All endpoints forward verbatim to real `uc-0.7.0`. Tests can selectively override
+    `GET .../credentials?operation=READ_WRITE` (e.g. `403` / `501`), inject `s3.endpoint`
+    into real vended `READ` credentials, or strip `delta.constraints.*` from UC metadata
+    responses so constraint planning must read `_delta_log` via vended credentials.
+    """
+
+    unity_url: str
+    read_write_override: tuple[int, dict] | None = None
+    read_override: tuple[int, dict] | None = None
+    inject_read_s3_endpoint: str | None = None
+    strip_table_constraints_from_metadata: bool = False
+    credential_requests: list[tuple[str, str, int]] = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def record_credential_request(self, path: str, operation: str, status: int) -> None:
+        with self.lock:
+            self.credential_requests.append((path, operation, status))
+
+    def snapshot_credential_requests(self) -> list[tuple[str, str, int]]:
+        with self.lock:
+            return list(self.credential_requests)
+
+
+def _strip_constraints(payload: object) -> object:
+    if isinstance(payload, dict):
+        props = payload.get("properties")
+        if isinstance(props, dict):
+            payload["properties"] = {k: v for k, v in props.items() if not k.lower().startswith("delta.constraints.")}
+        metadata = payload.get("metadata")
+        if isinstance(metadata, dict) and isinstance(metadata.get("properties"), dict):
+            metadata["properties"] = {
+                k: v for k, v in metadata["properties"].items() if not k.lower().startswith("delta.constraints.")
+            }
+    return payload
+
+
+def _proxy_handler(upstream_origin: str, proxy: UnityRbacProxy) -> type[BaseHTTPRequestHandler]:
+    thread_local = threading.local()
+
+    def session() -> requests.Session:
+        sess = getattr(thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            thread_local.session = sess
+        return sess
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args) -> None:
+            pass
+
+        def _forward(self, method: str) -> None:
+            parsed = urlsplit(self.path)
+            is_credentials = method == "GET" and parsed.path.endswith("/credentials")
+            operation = (parse_qs(parsed.query).get("operation") or [""])[0] if is_credentials else ""
+
+            if is_credentials:
+                override = (
+                    proxy.read_write_override
+                    if operation == "READ_WRITE"
+                    else proxy.read_override
+                    if operation == "READ"
+                    else None
+                )
+                if override is not None:
+                    status, payload = override
+                    body = json.dumps(payload).encode("utf-8")
+                    proxy.record_credential_request(parsed.path, operation, status)
+                    self._send(status, body, [("Content-Type", "application/json")])
+                    return
+
+            content_length = int(self.headers.get("Content-Length") or 0)
+            req_body = self.rfile.read(content_length) if content_length > 0 else None
+            forward_headers = {
+                k: v
+                for k, v in self.headers.items()
+                if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() != "accept-encoding"
+            }
+            forward_headers["Accept-Encoding"] = "identity"
+
+            resp = session().request(
+                method,
+                f"{upstream_origin}{self.path}",
+                headers=forward_headers,
+                data=req_body,
+                timeout=30,
+                allow_redirects=False,
+            )
+            resp_body = resp.content
+            resp_headers = [(k, v) for k, v in resp.headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS]
+
+            if is_credentials:
+                if resp.status_code == 200 and operation == "READ" and proxy.inject_read_s3_endpoint:
+                    data = json.loads(resp_body.decode("utf-8"))
+                    for entry in data.get("storage-credentials") or []:
+                        config = entry.get("config")
+                        if isinstance(config, dict):
+                            config["s3.endpoint"] = proxy.inject_read_s3_endpoint
+                            config["client.region"] = REGION
+                    resp_body = json.dumps(data).encode("utf-8")
+                proxy.record_credential_request(parsed.path, operation, resp.status_code)
+            elif (
+                method == "GET"
+                and resp.status_code == 200
+                and proxy.strip_table_constraints_from_metadata
+                and "/tables/" in parsed.path
+                and not parsed.path.endswith("/credentials")
+            ):
+                data = _strip_constraints(json.loads(resp_body.decode("utf-8")))
+                resp_body = json.dumps(data).encode("utf-8")
+
+            self._send(resp.status_code, resp_body, resp_headers)
+
+        def _send(self, status: int, body: bytes, headers: list[tuple[str, str]]) -> None:
+            self.send_response(status)
+            for key, value in headers:
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            self._forward("GET")
+
+        def do_POST(self) -> None:
+            self._forward("POST")
+
+        def do_PUT(self) -> None:
+            self._forward("PUT")
+
+        def do_PATCH(self) -> None:
+            self._forward("PATCH")
+
+        def do_DELETE(self) -> None:
+            self._forward("DELETE")
+
+        def do_HEAD(self) -> None:
+            self._forward("HEAD")
+
+    return ProxyHandler
+
+
+@contextlib.contextmanager
+def unity_rbac_proxy(
+    vended_unity_url: str,
+    *,
+    read_write_override: tuple[int, dict] | None = None,
+    read_override: tuple[int, dict] | None = None,
+    inject_read_s3_endpoint: str | None = None,
+    strip_table_constraints_from_metadata: bool = False,
+) -> Iterator[UnityRbacProxy]:
+    """Start a local HTTP proxy forwarding to real `vended_unity_url` with optional RBAC overrides."""
+    parsed = urlsplit(vended_unity_url)
+    upstream_origin = f"{parsed.scheme}://{parsed.netloc}"
+    proxy = UnityRbacProxy(
+        unity_url="",
+        read_write_override=read_write_override,
+        read_override=read_override,
+        inject_read_s3_endpoint=inject_read_s3_endpoint,
+        strip_table_constraints_from_metadata=strip_table_constraints_from_metadata,
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _proxy_handler(upstream_origin, proxy))
+    proxy.unity_url = f"http://127.0.0.1:{server.server_address[1]}{parsed.path}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield proxy
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@contextlib.contextmanager
+def rejecting_s3_endpoint() -> Iterator[tuple[str, list[tuple[str, str]]]]:
+    """Start a local HTTP endpoint that immediately rejects every S3 request with 403 AccessDenied.
+
+    Unlike an unreachable port (which triggers ``object_store`` transport Connect retries for minutes),
+    an immediate 403 fails non-retryably while still serving as a distinct non-Silo ``AWS_ENDPOINT``.
+    """
+    hits: list[tuple[str, str]] = []
+    lock = threading.Lock()
+    body = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b"<Error><Code>AccessDenied</Code><Message>ambient S3 endpoint rejected</Message></Error>"
+    )
+
+    class RejectHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args) -> None:
+            pass
+
+        def _reject(self, method: str) -> None:
+            content_length = int(self.headers.get("Content-Length") or 0)
+            if content_length > 0:
+                self.rfile.read(content_length)
+            with lock:
+                hits.append((method, self.path))
+            self.send_response(403)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if method != "HEAD":
+                self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            self._reject("GET")
+
+        def do_HEAD(self) -> None:
+            self._reject("HEAD")
+
+        def do_PUT(self) -> None:
+            self._reject("PUT")
+
+        def do_POST(self) -> None:
+            self._reject("POST")
+
+        def do_DELETE(self) -> None:
+            self._reject("DELETE")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RejectHandler)
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield url, hits
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@contextlib.contextmanager
+def unity_vended_server(
+    unity_url: str,
+    *,
+    mode: SailMode,
+    aws_endpoint: str,
+    ambient_credentials: tuple[str, str] | None = None,
+) -> Iterator[str]:
+    """Start an isolated Sail subprocess configured for Unity Catalog with controlled S3 env."""
+    catalog = f'[{{name="sail", type="unity", uri="{unity_url}", default_catalog="{DEFAULT_CATALOG}"}}]'
+    envs: dict[str, str] = {
+        "SAIL_CATALOG__LIST": catalog,
+        "UNITY_ALLOW_HTTP_URL": "true",
+        "AWS_ENDPOINT": aws_endpoint,
+        "AWS_ALLOW_HTTP": "true",
+        "AWS_REGION": REGION,
+    }
+    if ambient_credentials is not None:
+        envs["AWS_ACCESS_KEY_ID"] = ambient_credentials[0]
+        envs["AWS_SECRET_ACCESS_KEY"] = ambient_credentials[1]
+    with isolated_spark_connect_server(mode=mode, envs=envs) as server:
+        yield server.remote
+
+
 def _handler(storage: VendedStorage) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -183,6 +455,7 @@ def _wait_for(url: str) -> None:
 
 
 @pytest.fixture(scope="module")
+@resource(name="unity-vended", weight=10)
 def vended_storage() -> Generator[VendedStorage, None, None]:
     """Start the object store, which reports each request to the test."""
     pull_image(_STORE_IMAGE)
@@ -195,8 +468,8 @@ def vended_storage() -> Generator[VendedStorage, None, None]:
         container = (
             DockerContainer(_STORE_IMAGE)
             .with_exposed_ports(9000)
-            .with_env("MINIO_ROOT_USER", _STORE_USER)
-            .with_env("MINIO_ROOT_PASSWORD", _STORE_PASSWORD)
+            .with_env("MINIO_ROOT_USER", STORE_USER)
+            .with_env("MINIO_ROOT_PASSWORD", STORE_PASSWORD)
             .with_env("MINIO_AUDIT_WEBHOOK_ENABLE_test", "on")
             .with_env("MINIO_AUDIT_WEBHOOK_ENDPOINT_test", f"{hook}/audit")
             .with_command("server /data")
@@ -238,7 +511,7 @@ def vended_unity_url(
     properties: Path = tmp_path_factory.mktemp("unity_vended") / "server.properties"
     properties.write_text(
         "server.env=dev\nserver.authorization=disable\nserver.managed-table.enabled=true\n"
-        f"s3.bucketPath.0=s3://{_BUCKET}\ns3.region.0={_REGION}\n"
+        f"s3.bucketPath.0=s3://{_BUCKET}\ns3.region.0={REGION}\n"
         "s3.awsRoleArn.0=arn:aws:iam::000000000000:role/unity\n"
         "s3.accessKey.0=unity\ns3.secretKey.0=unity\n"
     )
@@ -267,32 +540,23 @@ def vended_unity_url(
 
 
 @pytest.fixture(scope="module", params=["local", "local-cluster"])
-def remote(
-    request: pytest.FixtureRequest, vended_storage: VendedStorage, vended_unity_url: str
-) -> Generator[str, None, None]:
-    """Start Sail server with Unity catalog and without storage credentials in the environment.
+def sail_mode(request: pytest.FixtureRequest) -> SailMode:
+    return request.param
+
+
+@pytest.fixture(scope="module")
+def remote(sail_mode: SailMode, vended_storage: VendedStorage, vended_unity_url: str) -> Generator[str, None, None]:
+    """Start Sail in an isolated child subprocess with Unity catalog and zero ambient AWS creds.
 
     In cluster mode, the workers have no storage credentials either. They get the credentials
     that the catalog issued to the session from the driver.
     """
-    catalog = f'[{{name="sail", type="unity", uri="{vended_unity_url}", default_catalog="{DEFAULT_CATALOG}"}}]'
-    with pytest.MonkeyPatch.context() as mp:
-        for name in _ENVIRONMENT_CREDENTIALS:
-            mp.delenv(name, raising=False)
-        with spark_connect_server(
-            envs={
-                "SAIL_MODE": request.param,
-                "SAIL_CATALOG__LIST": catalog,
-                "UNITY_ALLOW_HTTP_URL": "true",
-                "AWS_ENDPOINT": vended_storage.endpoint,
-                "AWS_ALLOW_HTTP": "true",
-                "AWS_REGION": _REGION,
-                "AWS_EC2_METADATA_DISABLED": "true",
-                "AWS_SHARED_CREDENTIALS_FILE": "/nonexistent/credentials",
-                "AWS_CONFIG_FILE": "/nonexistent/config",
-            },
-        ) as server:
-            yield server.remote
+    with unity_vended_server(
+        vended_unity_url,
+        mode=sail_mode,
+        aws_endpoint=vended_storage.endpoint,
+    ) as server_remote:
+        yield server_remote
 
 
 @pytest.fixture(scope="module", autouse=True)
