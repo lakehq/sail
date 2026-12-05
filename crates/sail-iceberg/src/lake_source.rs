@@ -150,6 +150,7 @@ impl DataSource for IcebergLakeSource {
             identity_columns_to_track: _,
             input,
             sql_insert,
+            replace_table: _,
             mode,
             partition_by,
             bucket_by,
@@ -2695,6 +2696,7 @@ mod tests {
                 input: logical_input.clone(),
                 identity_columns_to_track: vec![],
                 sql_insert: false,
+                replace_table: false,
                 mode: SinkMode::ReplaceTable(Box::new(TableReplacement {
                     migration_backup: None,
                     catalog_table: catalog_table.clone(),
@@ -2840,6 +2842,7 @@ mod tests {
             input: logical_input.clone(),
             identity_columns_to_track: vec![],
             sql_insert: false,
+            replace_table: false,
             mode: SinkMode::ReplaceTable(Box::new(TableReplacement {
                 migration_backup: None,
                 catalog_table: catalog_table.clone(),
