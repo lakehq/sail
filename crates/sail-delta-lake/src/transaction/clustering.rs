@@ -26,7 +26,7 @@ use crate::spec::{
 };
 use crate::table::DeltaSnapshot;
 
-pub(super) const CLUSTERING_DOMAIN: &str = "delta.clustering";
+pub(crate) const CLUSTERING_DOMAIN: &str = "delta.clustering";
 
 fn column_mapping_mode(configuration: &HashMap<String, String>) -> ColumnMappingMode {
     configuration
@@ -55,7 +55,9 @@ fn no_clustering_columns() -> DeltaResult<DomainMetadata> {
 
 /// Parses the clustering columns from the configuration of the `delta.clustering`
 /// metadata domain.
-fn parse_clustering_columns(configuration: &str) -> serde_json::Result<Vec<Vec<String>>> {
+pub(crate) fn parse_clustering_columns(
+    configuration: &str,
+) -> serde_json::Result<Vec<Vec<String>>> {
     serde_json::from_str::<ClusteringDomain>(configuration).map(|domain| domain.clustering_columns)
 }
 
