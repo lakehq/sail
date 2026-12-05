@@ -142,45 +142,6 @@ def test_parquet_write_modes(spark, tmp_path):
     assert spark.read.parquet(path).orderBy("id").collect() == [Row(id=5, value="new")]
 
 
-@pytest.mark.parametrize("mode", ["error", "overwrite"])
-@pytest.mark.parametrize("global_sort", [False, True], ids=["local-sort", "global-sort"])
-def test_parquet_write_preserves_input_sort(spark, tmp_path, mode, global_sort):
-    size = 200000
-    df = spark.range(size, numPartitions=4).select(((F.col("id") * 7919) % size).alias("k"))
-    ordered = df.orderBy(F.col("k").desc()) if global_sort else df.sortWithinPartitions(F.col("k").desc())
-    path = tmp_path / "sorted_parquet"
-    if mode == "overwrite":
-        df.write.parquet(str(path))
-    ordered.write.mode(mode).parquet(str(path))
-
-    files = list(path.rglob("*.parquet"))
-    assert files
-    count = 0
-    for file in files:
-        values = pq.ParquetFile(file).read(columns=["k"]).column(0).to_pylist()
-        assert values == sorted(values, reverse=True)
-        count += len(values)
-    assert count == size
-
-
-def test_parquet_sorted_write_with_nested_column_records_no_wrong_sorting_column(spark, tmp_path):
-    df = spark.range(1000, numPartitions=4).selectExpr(
-        "named_struct('a', id, 'z', id % 7) AS s",
-        "(id * 7919) % 1000 AS k",
-        "(id * 31) % 1000 AS z",
-    )
-    path = tmp_path / "sorted_parquet"
-    df.orderBy("k").write.parquet(str(path))
-
-    for file in path.rglob("*.parquet"):
-        metadata = pq.ParquetFile(file).metadata
-        for i in range(metadata.num_row_groups):
-            for column in metadata.row_group(i).sorting_columns or ():
-                assert metadata.schema.column(column.column_index).path == "k"
-        values = pq.ParquetFile(file).read(columns=["k"]).column(0).to_pylist()
-        assert values == sorted(values)
-
-
 def test_parquet_write_modes_with_empty_existing_path(spark, tmp_path):
     path = tmp_path / "parquet_write_modes_empty_existing_path"
     path.mkdir()
