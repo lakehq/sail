@@ -82,7 +82,7 @@ fn clustering_columns(state: &InspectionState) -> DeltaResult<Vec<String>> {
             let logical = names
                 .iter()
                 .find_map(|(logical, candidate)| {
-                    crate::transaction::clustering::physical_path_eq(physical, candidate, mode)
+                    crate::transaction::clustering::physical_path_eq(physical, candidate)
                         .then_some(logical)
                 })
                 .ok_or_else(|| {
