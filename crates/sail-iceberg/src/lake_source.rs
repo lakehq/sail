@@ -146,6 +146,7 @@ impl DataSource for IcebergLakeSource {
             identity_columns_to_track: _,
             input,
             sql_insert,
+            replace_table: _,
             mode,
             partition_by,
             bucket_by,
