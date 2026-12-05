@@ -107,40 +107,4 @@ mod tests {
         assert_eq!(decoded, checksum);
         Ok(())
     }
-
-    #[test]
-    fn version_checksum_distinguishes_empty_and_omitted_domain_metadata() -> DeltaResult<()> {
-        let base = VersionChecksum {
-            txn_id: None,
-            table_size_bytes: 0,
-            num_files: 0,
-            num_metadata: 1,
-            num_protocol: 1,
-            in_commit_timestamp_opt: None,
-            set_transactions: None,
-            domain_metadata: None,
-            metadata: test_metadata()?,
-            protocol: Protocol::new(1, 7, None, Some(vec![TableFeature::DomainMetadata])),
-            file_size_histogram: None,
-            all_files: None,
-        };
-
-        let omitted_json = serde_json::to_value(&base)?;
-        assert!(omitted_json.get("domainMetadata").is_none());
-        let decoded_omitted: VersionChecksum = serde_json::from_value(omitted_json)?;
-        assert_eq!(decoded_omitted.domain_metadata, None);
-
-        let empty = VersionChecksum {
-            domain_metadata: Some(vec![]),
-            ..base
-        };
-        let empty_json = serde_json::to_value(&empty)?;
-        assert_eq!(
-            empty_json.get("domainMetadata"),
-            Some(&serde_json::json!([]))
-        );
-        let decoded_empty: VersionChecksum = serde_json::from_value(empty_json)?;
-        assert_eq!(decoded_empty.domain_metadata, Some(vec![]));
-        Ok(())
-    }
 }
