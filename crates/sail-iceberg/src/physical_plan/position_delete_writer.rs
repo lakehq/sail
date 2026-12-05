@@ -12,7 +12,6 @@ use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
-use url::Url;
 
 use crate::io::StoreContext;
 use crate::operations::write::arrow_parquet::ArrowParquetWriter;
@@ -209,7 +208,7 @@ impl PositionDeleteAccumulator {
         self,
         table_store: &StoreContext,
         data_store: &StoreContext,
-        data_url: &Url,
+        data_location: &str,
         metadata_size_hint: Option<usize>,
     ) -> Result<Vec<DataFile>> {
         if self.rows_by_group.is_empty() {
@@ -249,7 +248,7 @@ impl PositionDeleteAccumulator {
         }
         crate::io::deletion_vector::write_deletion_vectors(
             data_store,
-            data_url,
+            data_location,
             vectors,
             crate::io::deletion_vector::TARGET_PUFFIN_SIZE,
         )
@@ -259,7 +258,7 @@ impl PositionDeleteAccumulator {
     pub(crate) async fn finish(
         self,
         data_store_ctx: &StoreContext,
-        data_url: &Url,
+        data_location: &str,
     ) -> Result<Vec<DataFile>> {
         let mut delete_files = Vec::with_capacity(self.rows_by_group.len());
         for rows in self.rows_by_group.into_values() {
@@ -270,7 +269,7 @@ impl PositionDeleteAccumulator {
             delete_files.push(
                 write_position_delete_file(
                     data_store_ctx,
-                    data_url,
+                    data_location,
                     &rows.target,
                     &rows.positions_by_file,
                     referenced_data_file.map(String::as_str),
@@ -329,7 +328,7 @@ const POSITION_DELETE_POS_ID: &str = "2147483545";
 
 async fn write_position_delete_file(
     data_store_ctx: &StoreContext,
-    data_url: &Url,
+    data_location: &str,
     target: &PositionDeleteTarget,
     positions_by_file: &BTreeMap<String, RoaringTreemap>,
     referenced_data_file: Option<&str>,
@@ -371,7 +370,7 @@ async fn write_position_delete_file(
         .map_err(DataFusionError::Execution)?;
     let mut delete_file = delete_writer_common::write_delete_parquet_file(
         data_store_ctx,
-        data_url,
+        data_location,
         "delete",
         writer,
         target.partition_spec_id,
@@ -411,6 +410,7 @@ mod tests {
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjectPath;
     use parquet::arrow::ArrowWriter;
+    use url::Url;
 
     use super::*;
     use crate::io::test_store::TestStore;
@@ -429,7 +429,7 @@ mod tests {
             let path = "file:///table/data/source.parquet";
             let previous = crate::io::deletion_vector::write_deletion_vectors(
                 &store,
-                &url,
+                url.as_str(),
                 vec![crate::io::deletion_vector::DeletionVector {
                     referenced_data_file: path.to_string(),
                     partition_spec_id: 0,
@@ -487,7 +487,7 @@ mod tests {
                 .add_batch(&base, &batch, "file", "pos")
                 .expect("positions");
             let files = accumulator
-                .finish_deletion_vectors(&store, &store, &url, None)
+                .finish_deletion_vectors(&store, &store, url.as_str(), None)
                 .await
                 .expect("DV without manifests");
             assert_eq!(files.len(), 1);
@@ -589,7 +589,7 @@ mod tests {
             let mut accumulator = PositionDeleteAccumulator::try_new(&base)?;
             accumulator.add_batch(&base, &batch, "file", "pos")?;
             let files = accumulator
-                .finish_deletion_vectors(&table_store, &data_store, &url, Some(hint))
+                .finish_deletion_vectors(&table_store, &data_store, url.as_str(), Some(hint))
                 .await?;
             assert_eq!(files.len(), 1);
             let positions = load_deleted_positions(

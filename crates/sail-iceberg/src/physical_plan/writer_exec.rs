@@ -661,15 +661,19 @@ impl ExecutionPlan for IcebergWriterExec {
                     &write_context.data_location,
                 )?;
                 if base_table_context.is_some_and(|base| base.format_version == FormatVersion::V3) {
-                    let table_store = StoreContext::new(
+                    let table_uri = write_context
+                        .table_location
+                        .as_deref()
+                        .unwrap_or_else(|| table_url.as_str());
+                    let table_store = StoreContext::from_raw_location(
                         get_object_store_from_context(&context, &table_url)?,
-                        &table_url,
+                        table_uri,
                     )?;
                     position_deletes
                         .finish_deletion_vectors(
                             &table_store,
                             &data_store_ctx,
-                            &data_location,
+                            &write_context.data_location,
                             context
                                 .session_config()
                                 .options()
@@ -680,7 +684,7 @@ impl ExecutionPlan for IcebergWriterExec {
                         .await?
                 } else {
                     position_deletes
-                        .finish(&data_store_ctx, &data_location)
+                        .finish(&data_store_ctx, &write_context.data_location)
                         .await?
                 }
             } else {

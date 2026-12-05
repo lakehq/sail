@@ -117,11 +117,9 @@ pub fn raw_url_to_object_path(raw: &str) -> Result<object_store::path::Path> {
 pub(crate) fn raw_table_directory_uri(table_url: &Url, metadata_location: &str) -> String {
     let trimmed = metadata_location.trim();
     if let Some(parsed) = parse_absolute_url(trimmed) {
-        let schemes_compatible = parsed.scheme() == table_url.scheme()
-            || matches!(
-                (table_url.scheme(), parsed.scheme()),
-                ("s3", "s3a") | ("s3a", "s3")
-            );
+        let schemes_compatible =
+            sail_common_datafusion::catalog::canonical_storage_scheme(parsed.scheme())
+                == sail_common_datafusion::catalog::canonical_storage_scheme(table_url.scheme());
         if schemes_compatible
             && parsed.authority() == table_url.authority()
             && parsed.path().trim_end_matches('/') == table_url.path().trim_end_matches('/')
@@ -134,6 +132,73 @@ pub(crate) fn raw_table_directory_uri(table_url: &Url, metadata_location: &str) 
         }
     }
     table_url.to_string()
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_segment(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'%' {
+            let hi = bytes.get(i + 1).copied().and_then(decode_hex_nibble);
+            let lo = bytes.get(i + 2).copied().and_then(decode_hex_nibble);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                decoded.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(byte);
+        i += 1;
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// If `table_url`'s path contains percent-encoded characters (such as `%20` for spaces or
+/// `%C3%A9` for UTF-8) that safely decode to a distinct object path without introducing
+/// slashes, dot-traversal, empty segments, or control characters, returns that decoded path.
+pub(crate) fn decoded_url_to_object_path(
+    table_url: &Url,
+) -> Result<Option<object_store::path::Path>> {
+    let encoded = url_to_object_path(table_url)?;
+    let encoded_str = encoded.as_ref();
+    if !encoded_str.contains('%') {
+        return Ok(None);
+    }
+    let mut changed = false;
+    let mut decoded_segments = Vec::new();
+    for segment in encoded_str.split('/') {
+        if segment.contains('%') {
+            let Some(decoded) = percent_decode_segment(segment) else {
+                return Ok(None);
+            };
+            if sail_common_datafusion::catalog::is_unsafe_decoded_path_segment(&decoded) {
+                return Ok(None);
+            }
+            if decoded != segment {
+                changed = true;
+            }
+            decoded_segments.push(decoded);
+        } else {
+            decoded_segments.push(segment.to_string());
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let joined = decoded_segments.join("/");
+    object_store::path::Path::parse(&joined)
+        .map(Some)
+        .map_err(|e| DataFusionError::External(Box::new(e)))
 }
 
 pub(crate) fn join_raw_directory_uri(base_uri: &str, relative_path: &str) -> String {

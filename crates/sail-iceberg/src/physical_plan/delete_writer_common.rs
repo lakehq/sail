@@ -13,13 +13,17 @@ use crate::physical_plan::write_location;
 use crate::spec::DataFile;
 use crate::spec::types::values::Literal;
 
-pub(crate) fn store_context(context: &TaskContext, location_url: &Url) -> Result<StoreContext> {
+pub(crate) fn store_context(
+    context: &TaskContext,
+    location_url: &Url,
+    raw_location: &str,
+) -> Result<StoreContext> {
     let object_store = context
         .runtime_env()
         .object_store_registry
         .get_store(location_url)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    StoreContext::new(object_store, location_url)
+    StoreContext::from_raw_location(object_store, raw_location)
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +68,7 @@ impl IcebergDeleteWriterConfig {
 
 pub(crate) async fn write_delete_parquet_file(
     data_store_ctx: &StoreContext,
-    data_url: &Url,
+    data_location: &str,
     file_prefix: &str,
     writer: ArrowParquetWriter,
     partition_spec_id: i32,
@@ -79,7 +83,7 @@ pub(crate) async fn write_delete_parquet_file(
         .put(&path, object_store::PutPayload::from(bytes))
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let delete_file_path = write_location::manifest_file_path(data_url, &relative_path);
+    let delete_file_path = crate::utils::join_raw_directory_uri(data_location, &relative_path);
 
     DataFileWriter::new(partition_spec_id, delete_file_path, partition)
         .finish_without_bounds(meta)

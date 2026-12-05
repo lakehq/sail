@@ -45,7 +45,6 @@ impl Table {
             .object_store_registry
             .get_store(&table_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let store_ctx = StoreContext::new(object_store.clone(), &table_url)?;
         let (metadata_file, metadata_location) = match metadata_location {
             Some(location) => {
                 let metadata_file =
@@ -92,10 +91,16 @@ impl Table {
                     .object_store_registry
                     .get_store(&metadata_url)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let store_ctx = StoreContext::new(store, &metadata_url)?;
+                let raw_uri =
+                    crate::utils::raw_table_directory_uri(&metadata_url, &metadata.location);
+                let store_ctx = StoreContext::from_raw_location(store, &raw_uri)?;
                 (metadata_url, store_ctx)
             }
-            None => (table_url, store_ctx),
+            None => {
+                let raw_uri = crate::utils::raw_table_directory_uri(&table_url, &metadata.location);
+                let store_ctx = StoreContext::from_raw_location(object_store, &raw_uri)?;
+                (table_url, store_ctx)
+            }
         };
 
         Ok(Self {

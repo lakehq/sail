@@ -2,7 +2,11 @@
 
 # ruff: noqa: S608
 
+from __future__ import annotations
+
+import json
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -17,6 +21,9 @@ from pyiceberg.types import FixedType, LongType, NestedField, TimestampType, UUI
 
 from pysail.testing._dev.spark.steps.iceberg import _current_deletion_vectors, _current_snapshot, _find_latest_metadata
 from pysail.tests._dev.spark.iceberg.test_iceberg_merge import _current_manifest_entries, _local_file_path
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.mark.parametrize("format_version", [2, 3])
@@ -397,3 +404,156 @@ def test_iceberg_rejects_invalid_overwrite_mode(spark, tmp_path):
         spark.range(1).write.format("iceberg").mode("overwrite").option("overwrite-mode", "bogus_mode").save(
             path.as_uri()
         )
+
+
+def _seed_raw_location_iceberg_table(spark, tmp_path: Path, dir_name: str, extra_props: str = "") -> tuple[Path, str]:
+    """Create a real local-disk Iceberg V2 table whose metadata.location uses literal raw spaces/UTF-8."""
+    seed_dir = tmp_path / "seed"
+    raw_dir = tmp_path / dir_name
+    props = "'format-version'='2'"
+    if extra_props:
+        props = f"{props}, {extra_props}"
+    spark.sql(
+        f"CREATE TABLE seed_raw_tbl (id BIGINT, val STRING) USING iceberg "
+        f"LOCATION '{seed_dir.as_uri()}' TBLPROPERTIES ({props})"
+    )
+    try:
+        seed_meta_path = seed_dir / "metadata" / "v1.metadata.json"
+        meta = json.loads(seed_meta_path.read_text(encoding="utf-8"))
+        raw_uri = f"file://{raw_dir.as_posix()}"
+        meta["location"] = raw_uri
+        (raw_dir / "metadata").mkdir(parents=True, exist_ok=True)
+        (raw_dir / "metadata" / "v1.metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+    finally:
+        spark.sql("DROP TABLE IF EXISTS seed_raw_tbl")
+    return raw_dir, f"file://{raw_dir.as_posix()}"
+
+
+@pytest.mark.parametrize(("dir_name", "slug"), [("my table", "space"), ("café table", "utf8")])
+def test_raw_space_and_utf8_filesystem_commit_mor_and_replace(spark, tmp_path, dir_name, slug):
+    raw_dir, raw_uri = _seed_raw_location_iceberg_table(
+        spark,
+        tmp_path,
+        dir_name,
+        extra_props="'write.merge.mode'='merge-on-read', 'write.delete.mode'='merge-on-read'",
+    )
+    table_name = f"raw_ice_{slug}"
+    encoded_sibling = tmp_path / dir_name.replace(" ", "%20").replace("é", "%C3%A9")
+    spark.sql(f"CREATE TABLE {table_name} USING iceberg LOCATION '{raw_dir.as_posix()}'")
+    try:
+        # 1. Non-REST filesystem INSERT writes v2.metadata.json & data under literal raw dir.
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b'), (3, 'c')").collect()
+        assert (raw_dir / "metadata" / "v2.metadata.json").exists()
+        assert not encoded_sibling.exists()
+        assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {table_name} ORDER BY id").collect()] == [
+            (1, "a"),
+            (2, "b"),
+            (3, "c"),
+        ]
+        # Direct unregistered path read also discovers latest raw-space metadata.
+        assert [tuple(r) for r in spark.read.format("iceberg").load(raw_dir.as_posix()).orderBy("id").collect()] == [
+            (1, "a"),
+            (2, "b"),
+            (3, "c"),
+        ]
+
+        # 2. V2 MoR MERGE (position delete Parquet) writes and reads via raw path.
+        spark.sql(
+            f"""
+            MERGE INTO {table_name} t
+            USING (SELECT CAST(1 AS BIGINT) AS id, 'a2' AS val UNION ALL SELECT CAST(2 AS BIGINT), 'del') s
+            ON t.id = s.id
+            WHEN MATCHED AND s.id = 2 THEN DELETE
+            WHEN MATCHED THEN UPDATE SET val = s.val
+            """
+        ).collect()
+        v2_deletes = [entry.data_file for entry in _current_manifest_entries(raw_dir, ManifestContent.DELETES)]
+        assert len(v2_deletes) == 1
+        assert v2_deletes[0].file_path.startswith(f"{raw_uri}/data/")
+        assert (raw_dir / "data" / v2_deletes[0].file_path.rsplit("/", 1)[-1]).exists()
+        assert not encoded_sibling.exists()
+        assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {table_name} ORDER BY id").collect()] == [
+            (1, "a2"),
+            (3, "c"),
+        ]
+
+        # 3. Upgrade to V3 and run MoR MERGE + DELETE (Puffin deletion vectors) via raw path.
+        spark.sql(f"ALTER TABLE {table_name} SET TBLPROPERTIES ('format-version'='3')").collect()
+        spark.sql(
+            f"""
+            MERGE INTO {table_name} t
+            USING (SELECT CAST(3 AS BIGINT) AS id) s
+            ON t.id = s.id
+            WHEN MATCHED THEN DELETE
+            """
+        ).collect()
+        v3_deletes = [entry.data_file for entry in _current_manifest_entries(raw_dir, ManifestContent.DELETES)]
+        assert len(v3_deletes) >= 1
+        assert all(d.file_path.startswith(f"{raw_uri}/data/") for d in v3_deletes)
+        assert all((raw_dir / "data" / d.file_path.rsplit("/", 1)[-1]).exists() for d in v3_deletes)
+        assert not encoded_sibling.exists()
+        assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {table_name} ORDER BY id").collect()] == [(1, "a2")]
+
+        # Second V3 delete merges into existing deletion vector via raw table_store.
+        spark.sql(f"DELETE FROM {table_name} WHERE id = 1").collect()
+        assert spark.sql(f"SELECT id, val FROM {table_name}").collect() == []
+        assert not encoded_sibling.exists()
+
+        # 4. Non-REST filesystem REPLACE TABLE AS SELECT writes manifests & metadata to raw dir.
+        spark.sql(
+            f"REPLACE TABLE {table_name} USING iceberg AS SELECT CAST(10 AS BIGINT) AS id, 'replaced' AS val"
+        ).collect()
+        assert not encoded_sibling.exists()
+        latest_meta = _find_latest_metadata(raw_dir)
+        assert latest_meta["location"] == raw_uri
+        assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {table_name}").collect()] == [(10, "replaced")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_write_data_path_whitespace_fallback_and_relative_raw_space(spark, tmp_path):
+    raw_dir, raw_uri = _seed_raw_location_iceberg_table(
+        spark,
+        tmp_path,
+        "my table",
+        extra_props="'write.data.path'='custom data'",
+    )
+    table_name = "raw_write_data_path_tbl"
+    encoded_sibling = tmp_path / "my%20table"
+    spark.sql(f"CREATE TABLE {table_name} USING iceberg LOCATION '{raw_dir.as_posix()}'")
+    try:
+        # Relative write.data.path joins onto raw_dir without re-percent-encoding spaces.
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'x')").collect()
+        entries = _current_manifest_entries(raw_dir, ManifestContent.DATA)
+        assert len(entries) == 1
+        assert entries[0].data_file.file_path.startswith(f"{raw_uri}/custom data/")
+        assert (raw_dir / "custom data" / entries[0].data_file.file_path.rsplit("/", 1)[-1]).exists()
+        assert not (raw_dir / "data").exists()
+        assert not encoded_sibling.exists()
+
+        # Whitespace write.data.path must not short-circuit fallback to write.folder-storage.path,
+        # both via catalog SQL INSERT (table-property option layer) and direct path write (metadata).
+        spark.sql(
+            f"ALTER TABLE {table_name} SET TBLPROPERTIES "
+            "('write.data.path'='   ', 'write.folder-storage.path'='folder data')"
+        ).collect()
+        spark.sql(f"INSERT INTO {table_name} VALUES (2, 'y')").collect()
+        spark.createDataFrame([(3, "z")], "id LONG, val STRING").write.format("iceberg").mode("append").save(
+            raw_dir.as_posix()
+        )
+        entries = _current_manifest_entries(raw_dir, ManifestContent.DATA)
+        folder_entries = [e for e in entries if e.data_file.file_path.startswith(f"{raw_uri}/folder data/")]
+        assert len(folder_entries) == 2
+        assert all(
+            (raw_dir / "folder data" / e.data_file.file_path.rsplit("/", 1)[-1]).exists() for e in folder_entries
+        )
+        assert not (raw_dir / "data").exists()
+        assert not encoded_sibling.exists()
+
+        assert [tuple(r) for r in spark.sql(f"SELECT id, val FROM {table_name} ORDER BY id").collect()] == [
+            (1, "x"),
+            (2, "y"),
+            (3, "z"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
