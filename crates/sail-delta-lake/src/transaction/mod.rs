@@ -886,30 +886,7 @@ fn finalize_attempt_actions(
         }
     }
 
-    if read_snapshot.is_some()
-        && !old_in_commit_timestamps_enabled
-        && new_in_commit_timestamps_enabled
-        && let Some(in_commit_timestamp) = in_commit_timestamp
-        && let Some(metadata) = finalized_actions
-            .iter_mut()
-            .rev()
-            .find_map(|action| match action {
-                CommitAction::Metadata(metadata) => Some(metadata),
-                _ => None,
-            })
-    {
-        *metadata = metadata
-            .clone()
-            .add_config_key(
-                "delta.inCommitTimestampEnablementVersion".to_string(),
-                version.to_string(),
-            )
-            .add_config_key(
-                "delta.inCommitTimestampEnablementTimestamp".to_string(),
-                in_commit_timestamp.to_string(),
-            );
-    } else if let Some(snapshot) = read_snapshot
-        && old_in_commit_timestamps_enabled
+    if let Some(snapshot) = read_snapshot
         && new_in_commit_timestamps_enabled
         && let Some(metadata) = finalized_actions
             .iter_mut()
@@ -919,12 +896,25 @@ fn finalize_attempt_actions(
                 _ => None,
             })
     {
-        let config = metadata.configuration();
-        let new_ver = config.get("delta.inCommitTimestampEnablementVersion");
-        let new_ts = config.get("delta.inCommitTimestampEnablementTimestamp");
-        match snapshot.in_commit_timestamp_enablement() {
-            Some((existing_ver, existing_ts)) => match (new_ver, new_ts) {
-                (None, None) => {
+        if !old_in_commit_timestamps_enabled {
+            if let Some(in_commit_timestamp) = in_commit_timestamp {
+                *metadata = metadata
+                    .clone()
+                    .add_config_key(
+                        "delta.inCommitTimestampEnablementVersion".to_string(),
+                        version.to_string(),
+                    )
+                    .add_config_key(
+                        "delta.inCommitTimestampEnablementTimestamp".to_string(),
+                        in_commit_timestamp.to_string(),
+                    );
+            }
+        } else {
+            let config = metadata.configuration();
+            let new_ver = config.get("delta.inCommitTimestampEnablementVersion");
+            let new_ts = config.get("delta.inCommitTimestampEnablementTimestamp");
+            match (snapshot.in_commit_timestamp_enablement(), new_ver, new_ts) {
+                (Some((existing_ver, existing_ts)), None, None) => {
                     *metadata = metadata
                         .clone()
                         .add_config_key(
@@ -936,19 +926,11 @@ fn finalize_attempt_actions(
                             existing_ts.to_string(),
                         );
                 }
-                (Some(v), Some(t))
+                (Some((existing_ver, existing_ts)), Some(v), Some(t))
                     if v.parse::<i64>().ok() == Some(existing_ver)
                         && t.parse::<i64>().ok() == Some(existing_ts) => {}
+                (None, None, None) => {}
                 _ => {
-                    return Err(DeltaError::generic(
-                        "Cannot modify or partially unset delta.inCommitTimestampEnablementVersion \
-                         or delta.inCommitTimestampEnablementTimestamp while in-commit timestamps \
-                         remain enabled",
-                    ));
-                }
-            },
-            None => {
-                if new_ver.is_some() || new_ts.is_some() {
                     return Err(DeltaError::generic(
                         "Cannot modify or partially unset delta.inCommitTimestampEnablementVersion \
                          or delta.inCommitTimestampEnablementTimestamp while in-commit timestamps \
@@ -1040,7 +1022,7 @@ fn validate_effective_commit_target(
     for action in actions {
         match action {
             CommitAction::DomainMetadata(domain) => {
-                if !protocol.supports_writer_feature(&TableFeature::DomainMetadata) {
+                if !protocol.supports_domain_metadata() {
                     return Err(TransactionError::TableFeaturesRequired(
                         TableFeature::DomainMetadata,
                     )
@@ -2170,7 +2152,7 @@ impl PostCommit {
         operation_id: Uuid,
         post_commit_snapshot: Option<&DeltaSnapshot>,
     ) {
-        let write_checksum_enabled = match find_last_protocol_and_metadata(&self.data.actions).1 {
+        let write_checksum_enabled = match CommitAction::last_metadata(&self.data.actions) {
             Some(metadata) => crate::spec::TableProperties::from(metadata.configuration().iter())
                 .write_checksum_file_enabled(),
             None => self

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from contextlib import contextmanager
 from urllib.parse import quote
 from urllib.request import url2pathname
@@ -96,6 +97,10 @@ def write_delta_with_row_groups(path, column_mapping, include_stats, *, value_pa
     log = path / "_delta_log"
     log.mkdir()
     (log / "00000000000000000000.json").write_text("".join(json.dumps(action) + "\n" for action in actions))
+
+
+def _table_name(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
 
 def _commits(path):

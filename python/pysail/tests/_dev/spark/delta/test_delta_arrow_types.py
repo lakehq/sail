@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import datetime
 import json
-import uuid
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -26,7 +25,7 @@ from pysail.tests._dev.spark.delta.test_delta_clustering import (
     _inject_clustering_commit,
     _read_checkpoint_adds_stats_parsed,
 )
-from pysail.tests._dev.spark.delta.utils import _commits, _effective
+from pysail.tests._dev.spark.delta.utils import _commits, _effective, _table_name
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -405,7 +404,7 @@ def test_arrow_decimal_variants_promotion_and_narrowing(spark, tmp_path: Path) -
     # 4. Incompatible scale narrowing / mismatch: Decimal64(10, 4) into Decimal128(12, 2) is rejected
     # both without and with `mergeSchema=true`.
     mismatch_path = tmp_path / "delta_decimal_mismatch"
-    name = f"dec_mismatch_{uuid.uuid4().hex[:8]}"
+    name = _table_name("dec_mismatch")
     spark.sql(
         f"CREATE TABLE {name} (amount DECIMAL(12, 2)) USING delta "
         f"LOCATION '{escape_sql_string_literal(str(mismatch_path))}'"
