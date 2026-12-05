@@ -24,7 +24,7 @@ use crate::deletion_vector::z85;
 use crate::spec::utils::encode_path;
 use crate::spec::{
     Add, ColumnCountStat, ColumnName, ColumnValueStat, DeltaError as DeltaTableError, StatValue,
-    Stats, physical_path_starts_with,
+    Stats, column_path_starts_with,
 };
 
 /// Column selection rules for collecting per-file Delta statistics.
@@ -180,21 +180,25 @@ fn stats_from_metadata(
     // Required columns (e.g. clustering columns) always receive statistics in addition to
     // whichever selection applies.
     let num_columns = schema_descriptor.num_columns();
+    let is_required = |parts: &[String]| {
+        selection.required_stats_columns.iter().any(|required| {
+            column_path_starts_with(
+                parts,
+                required.path(),
+                selection.required_stats_case_insensitive,
+            )
+        })
+    };
     if let Some(stats_cols) = selection.stats_columns {
         if !stats_cols.is_empty() || !selection.required_stats_columns.is_empty() {
             for idx in 0..num_columns {
                 let selected = {
                     let column_descr = schema_descriptor.column(idx);
                     let parts = column_descr.path().parts();
-                    stats_cols.iter().any(|configured| {
-                        physical_path_starts_with(parts, configured.path(), false)
-                    }) || selection.required_stats_columns.iter().any(|required| {
-                        physical_path_starts_with(
-                            parts,
-                            required.path(),
-                            selection.required_stats_case_insensitive,
-                        )
-                    })
+                    stats_cols
+                        .iter()
+                        .any(|configured| column_path_starts_with(parts, configured.path(), false))
+                        || is_required(parts)
                 };
                 if selected {
                     handle_column(idx)?;
@@ -220,13 +224,7 @@ fn stats_from_metadata(
                 let selected = idx < limit || {
                     let column_descr = schema_descriptor.column(idx);
                     let parts = column_descr.path().parts();
-                    selection.required_stats_columns.iter().any(|required| {
-                        physical_path_starts_with(
-                            parts,
-                            required.path(),
-                            selection.required_stats_case_insensitive,
-                        )
-                    })
+                    is_required(parts)
                 };
                 if selected {
                     handle_column(idx)?;
