@@ -382,3 +382,155 @@ Feature: Delta Lake Checkpoint stats_parsed and partitionValues_parsed
       Then query result
         | min_id | max_id |
         | 1      | 40000  |
+
+  Rule: dataSkippingStatsColumns matches nested ASCII and Unicode paths case-insensitively and ignores non-matching paths
+
+    Scenario: Nested ASCII and Unicode case-insensitive stats paths and prefix matching
+      Given variable location for temporary directory delta_cp_stats_unicode_case
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_unicode_case_test
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_unicode_case_test (
+          `Parent` STRUCT<`Child`: BIGINT>,
+          `Café` STRUCT<`Über`: BIGINT>,
+          other BIGINT
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.dataSkippingStatsColumns' = 'parent.child,`café`.`über`',
+          'delta.checkpointInterval' = '1',
+          'delta.checkpoint.writeStatsAsStruct' = 'true',
+          'delta.checkpoint.writeStatsAsJson' = 'false'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_unicode_case_test VALUES
+          (named_struct('Child', 10L), named_struct('Über', 100L), 1L),
+          (named_struct('Child', 30L), named_struct('Über', NULL), 2L)
+        """
+      Then checkpoint parquet file 00000000000000000001.checkpoint.parquet in location contains add fields
+        | path                                   | value |
+        | stats_parsed.numRecords                | 2     |
+        | stats_parsed.minValues.Parent.Child    | 10    |
+        | stats_parsed.maxValues.Parent.Child    | 30    |
+        | stats_parsed.nullCount.Parent.Child    | 0     |
+        | stats_parsed.minValues['Café']['Über'] | 100   |
+        | stats_parsed.maxValues['Café']['Über'] | 100   |
+        | stats_parsed.nullCount['Café']['Über'] | 1     |
+        | stats_parsed.minValues.other           | null  |
+        | stats_parsed.nullCount.other           | null  |
+
+    Scenario: Struct prefix matches nested leaves while too-long and empty paths collect no column stats
+      Given variable location for temporary directory delta_cp_stats_prefix
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_prefix_test
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_prefix_test (
+          `Parent` STRUCT<`Child`: BIGINT>,
+          other BIGINT
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.dataSkippingStatsColumns' = 'Parent',
+          'delta.checkpointInterval' = '1',
+          'delta.checkpoint.writeStatsAsStruct' = 'true',
+          'delta.checkpoint.writeStatsAsJson' = 'false'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_prefix_test VALUES
+          (named_struct('Child', 5L), 1L),
+          (named_struct('Child', 9L), 2L)
+        """
+      Then checkpoint parquet file 00000000000000000001.checkpoint.parquet in location contains add fields
+        | path                                | value |
+        | stats_parsed.minValues.Parent.Child | 5     |
+        | stats_parsed.maxValues.Parent.Child | 9     |
+        | stats_parsed.minValues.other        | null  |
+
+    Scenario Outline: Too-long or empty dataSkippingStatsColumns collects no column stats
+      Given variable location for temporary directory delta_cp_stats_nomatch_<case_id>
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_nomatch_<case_id>_test
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_nomatch_<case_id>_test (
+          `Parent` STRUCT<`Child`: BIGINT>
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.dataSkippingStatsColumns' = '<stats_cols>',
+          'delta.checkpointInterval' = '1',
+          'delta.checkpoint.writeStatsAsStruct' = 'true',
+          'delta.checkpoint.writeStatsAsJson' = 'false'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_nomatch_<case_id>_test VALUES (named_struct('Child', 7L))
+        """
+      Then checkpoint parquet file 00000000000000000001.checkpoint.parquet in location contains add fields
+        | path                   | value |
+        | stats_parsed.numRecords | 1    |
+        | stats_parsed.minValues | null  |
+        | stats_parsed.maxValues | null  |
+        | stats_parsed.nullCount | null  |
+
+      Examples:
+        | case_id  | stats_cols        |
+        | too_long | parent.child.leaf |
+        | empty    |                   |
+
+  Rule: Non-eligible Delta types emit nullCount without minValues or maxValues
+
+    Scenario: ARRAY, MAP, and VARIANT columns emit only nullCount in checkpoint stats_parsed
+      Given variable location for temporary directory delta_cp_stats_non_eligible
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_non_eligible_test
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_non_eligible_test (
+          arr ARRAY<BIGINT>,
+          mp MAP<STRING, BIGINT>,
+          var VARIANT
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.dataSkippingStatsColumns' = 'arr,mp,var,missing',
+          'delta.checkpointInterval' = '1',
+          'delta.checkpoint.writeStatsAsStruct' = 'true',
+          'delta.checkpoint.writeStatsAsJson' = 'false'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_non_eligible_test
+        VALUES
+          (array(1L, 2L), map('a', 1L), parse_json('{"k":1}')),
+          (CAST(NULL AS ARRAY<BIGINT>), CAST(NULL AS MAP<STRING, BIGINT>), CAST(NULL AS VARIANT))
+        """
+      Then checkpoint parquet file 00000000000000000001.checkpoint.parquet in location contains add fields
+        | path                        | value |
+        | stats_parsed.numRecords     | 2     |
+        | stats_parsed.minValues      | null  |
+        | stats_parsed.maxValues      | null  |
+        | stats_parsed.nullCount.arr  | 1     |
+        | stats_parsed.nullCount.mp   | 1     |
+        | stats_parsed.nullCount.var  | 1     |
+        | stats_parsed.nullCount.missing | null |
