@@ -728,7 +728,7 @@ def test_checkpoint_stats_parsed_clustering_column_mapping(spark, tmp_path: Path
 @pytest.mark.parametrize("checkpoint_policy", ["classic", "v2"])
 @pytest.mark.parametrize("mapped", [False, True], ids=["unmapped", "name-mapped"])
 def test_checkpoint_stats_parsed_nested_struct_clustering_column(
-    spark, tmp_path: Path, checkpoint_policy: str, mapped: bool
+    spark, tmp_path: Path, checkpoint_policy: str, *, mapped: bool
 ):
     path = tmp_path / f"ckpt_nested_{mapped}_{checkpoint_policy}"
     extra = {"delta.dataSkippingNumIndexedCols": "1"}
@@ -886,3 +886,71 @@ def test_nested_stats_column_path_does_not_match_flat_column(spark, tmp_path: Pa
         assert adds[0]["stats_parsed"]["numRecords"] == 2
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_clustering_stats_path_matching_case_sensitivity_and_unicode(spark, tmp_path: Path):
+    """Unmapped tables match clustering stats paths case-insensitively (including Unicode),
+    while column-mapped tables match physical clustering stats paths case-sensitively."""
+    # 1. Unmapped table: lowercase ASCII + Unicode clustering paths match mixed-case nested fields.
+    unmapped_path = tmp_path / "clust_case_unicode_unmapped"
+    unmapped_name = _table_name("clust_case_unicode_unmapped")
+    spark.sql(
+        f"CREATE TABLE {unmapped_name} (`Parent` STRUCT<`Child`: BIGINT>, `Café` STRUCT<`Über`: BIGINT>, other BIGINT) "
+        f"USING delta LOCATION '{escape_sql_string_literal(str(unmapped_path))}' "
+        "TBLPROPERTIES ("
+        "'delta.dataSkippingNumIndexedCols' = '0', "
+        "'delta.checkpointInterval' = '2', "
+        "'delta.checkpoint.writeStatsAsStruct' = 'true', "
+        "'delta.checkpoint.writeStatsAsJson' = 'false'"
+        ")"
+    ).collect()
+    try:
+        _inject_clustering_commit(unmapped_path, [["parent", "child"], ["café", "über"]])
+        spark.sql(
+            f"INSERT INTO {unmapped_name} VALUES "
+            "(named_struct('Child', 10L), named_struct('Über', 100L), 1L), "
+            "(named_struct('Child', 30L), named_struct('Über', 200L), 2L)"
+        ).collect()
+        (add_v2,) = [a["add"] for a in _commits(unmapped_path)[2] if "add" in a]
+        stats_v2 = json.loads(add_v2["stats"])
+        assert stats_v2["minValues"] == {"Parent": {"Child": 10}, "Café": {"Über": 100}}
+        assert stats_v2["maxValues"] == {"Parent": {"Child": 30}, "Café": {"Über": 200}}
+        assert "other" not in stats_v2["nullCount"]
+
+        _, ckpt_adds = _read_checkpoint_adds_stats_parsed(unmapped_path, 2, "classic")
+        assert ckpt_adds[0]["stats_parsed"]["minValues"] == {"Parent": {"Child": 10}, "Café": {"Über": 100}}
+        assert ckpt_adds[0]["stats_parsed"]["maxValues"] == {"Parent": {"Child": 30}, "Café": {"Über": 200}}
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {unmapped_name}").collect()
+
+    # 2. Name-mapped table: physical clustering paths are matched case-sensitively.
+    mapped_path = tmp_path / "clust_case_mapped"
+    mapped_name = _table_name("clust_case_mapped")
+    spark.sql(
+        f"CREATE TABLE {mapped_name} (`Parent` STRUCT<`Child`: BIGINT>, other BIGINT) "
+        f"USING delta LOCATION '{escape_sql_string_literal(str(mapped_path))}' "
+        "TBLPROPERTIES ("
+        "'delta.columnMapping.mode' = 'name', "
+        "'delta.dataSkippingNumIndexedCols' = '0'"
+        ")"
+    ).collect()
+    try:
+        phys_parent, phys_child = _resolve_physical_path(mapped_path, ["Parent", "Child"])
+        # Exact physical path case collects stats; upper-cased physical path does not match.
+        wrong_case = [phys_parent.upper(), phys_child.upper()]
+        assert wrong_case != [phys_parent, phys_child]
+        _inject_clustering_commit(mapped_path, [wrong_case])
+        spark.sql(f"INSERT INTO {mapped_name} VALUES (named_struct('Child', 10L), 1L)").collect()
+        (add_wrong,) = [a["add"] for a in _commits(mapped_path)[2] if "add" in a]
+        stats_wrong = json.loads(add_wrong["stats"])
+        assert not stats_wrong.get("minValues")
+        assert not stats_wrong.get("maxValues")
+
+        _inject_clustering_commit(mapped_path, [[phys_parent, phys_child]])
+        spark.sql(f"INSERT INTO {mapped_name} VALUES (named_struct('Child', 20L), 2L)").collect()
+        (add_exact,) = [a["add"] for a in _commits(mapped_path)[4] if "add" in a]
+        stats_exact = json.loads(add_exact["stats"])
+        assert stats_exact["minValues"] == {phys_parent: {phys_child: 20}}
+        assert stats_exact["maxValues"] == {phys_parent: {phys_child: 20}}
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {mapped_name}").collect()
