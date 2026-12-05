@@ -374,16 +374,13 @@ fn validate_and_build_header(
     }
     let domain_metadata = match checksum.domain_metadata {
         Some(domains) => {
-            let mut map = HashMap::with_capacity(domains.len());
-            for domain in domains {
-                if domain.removed || map.insert(domain.domain.clone(), domain).is_some() {
-                    debug!(
-                        "crc-header: invalid domainMetadata entry in checksum at version \
-                         {version}; falling back to log replay"
-                    );
-                    return None;
-                }
-            }
+            let Some(map) = crate::spec::checksum::parse_checksum_domain_metadata(domains) else {
+                debug!(
+                    "crc-header: invalid domainMetadata entry in checksum at version \
+                     {version}; falling back to log replay"
+                );
+                return None;
+            };
             map
         }
         None if checksum.protocol.may_have_domain_metadata() => {

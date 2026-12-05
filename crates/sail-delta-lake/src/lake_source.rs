@@ -1386,6 +1386,12 @@ impl DeltaLakeSource {
             .iter()
             .map(|(key, _)| crate::spec::properties::canonicalize_alter_table_property_key(key))
             .collect();
+        if let Some(key) = canonical_unsets
+            .iter()
+            .find(|key| crate::spec::properties::is_materialized_row_tracking_property(key))
+        {
+            return plan_err!("Cannot unset table property '{key}'");
+        }
         validate_delta_retention_properties(ctx.session_config(), &validated_sets)?;
 
         let existing_config = snapshot.metadata().configuration().clone();
