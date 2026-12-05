@@ -14,15 +14,21 @@
 //! per session (none are today) would also need to be scoped by session.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use datafusion::common::{HashMap, Result, TableReference};
 use datafusion::datasource::listing::ListingTableUrl;
-use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileMetadataCache};
+use datafusion::execution::TaskContext;
+use datafusion::execution::cache::cache_manager::{
+    CachedFileMetadataEntry, FileMetadataCache, ListFilesCache,
+};
 use datafusion::execution::cache::{Cache, CacheEntryInfo};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use object_store::path::{Path, PathPart};
+
+use crate::file_listing_cache::MokaFileListingCache;
 
 /// Returns the cache scope of the object store at `object_store_url` in the session with
 /// `session_id`. Only `memory` URLs include the session ID.
@@ -51,6 +57,15 @@ fn prefixed(scope: PathPart<'_>, path: &Path) -> Path {
     std::iter::once(scope).chain(path.parts()).collect()
 }
 
+/// Returns the table reference that scopes file listing cache entries on `object_store_url`
+/// in the session with `session_id`.
+pub(crate) fn listing_cache_scope(
+    object_store_url: &ObjectStoreUrl,
+    session_id: &str,
+) -> TableReference {
+    TableReference::bare(cache_scope(object_store_url, session_id).as_ref())
+}
+
 /// Returns the table reference that scopes the file listing cache entries of `url` to its
 /// object store in the session with `session_id`.
 ///
@@ -58,7 +73,7 @@ fn prefixed(scope: PathPart<'_>, path: &Path) -> Path {
 /// listing prefix, so every listing of a prefix must use this reference for the same store.
 /// This scopes the list files cache (DataFusion's `ListFilesCache`) keys.
 pub fn listing_table_ref(url: &ListingTableUrl, session_id: &str) -> TableReference {
-    TableReference::bare(cache_scope(&url.object_store(), session_id).as_ref())
+    listing_cache_scope(&url.object_store(), session_id)
 }
 
 /// Returns `url` with the table reference that scopes its file listing cache entries to its
@@ -68,6 +83,97 @@ pub fn listing_table_ref(url: &ListingTableUrl, session_id: &str) -> TableRefere
 pub fn scoped_listing_url(url: &ListingTableUrl, session_id: &str) -> ListingTableUrl {
     url.clone()
         .with_table_ref(listing_table_ref(url, session_id))
+}
+
+/// Evicts cached file listings on `object_store_url` (within `session_id` for `memory`
+/// stores, or shared across sessions otherwise), as well as unscoped entries (`table: None`),
+/// whose path is an ancestor of, equal to, or a descendant of `prefix`.
+pub fn invalidate_listing_cache_prefix(
+    cache: &ListFilesCache,
+    object_store_url: &ObjectStoreUrl,
+    session_id: &str,
+    prefix: &Path,
+) {
+    let scope = listing_cache_scope(object_store_url, session_id);
+    for key in cache.list_entries().into_keys() {
+        let same_scope = key.table.is_none() || key.table.as_ref() == Some(&scope);
+        if same_scope && (key.path.prefix_matches(prefix) || prefix.prefix_matches(&key.path)) {
+            cache.remove(&key);
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ListingCacheTarget {
+    Indexed(Arc<MokaFileListingCache>),
+    Generic(Arc<ListFilesCache>),
+}
+
+/// Captured file listing cache invalidation handle scoped to one object store and session.
+///
+/// Uses the prefix-indexed [`MokaFileListingCache`] fast path when attached to the session
+/// config and matching the runtime cache, falling back to [`invalidate_listing_cache_prefix`]
+/// on the generic [`ListFilesCache`] trait otherwise.
+#[derive(Clone)]
+pub struct ListingCacheInvalidation {
+    target: ListingCacheTarget,
+    object_store_url: ObjectStoreUrl,
+    session_id: String,
+}
+
+impl ListingCacheInvalidation {
+    /// Captures the listing cache invalidation target from `context`, or returns `None` when
+    /// no file listing cache is configured on the runtime.
+    pub fn from_task_context(
+        context: &TaskContext,
+        object_store_url: ObjectStoreUrl,
+    ) -> Option<Self> {
+        let runtime_cache = context.runtime_env().cache_manager.get_list_files_cache()?;
+        let target = match context
+            .session_config()
+            .get_extension::<MokaFileListingCache>()
+            .filter(|indexed| std::ptr::addr_eq(Arc::as_ptr(indexed), Arc::as_ptr(&runtime_cache)))
+        {
+            Some(indexed) => ListingCacheTarget::Indexed(indexed),
+            None => ListingCacheTarget::Generic(runtime_cache),
+        };
+        Some(Self {
+            target,
+            object_store_url,
+            session_id: context.session_id(),
+        })
+    }
+
+    /// Returns `true` when invalidation uses the indexed [`MokaFileListingCache`] fast path.
+    pub fn is_indexed(&self) -> bool {
+        matches!(self.target, ListingCacheTarget::Indexed(_))
+    }
+
+    /// Evicts cached file listings overlapping `prefix` within this handle's scope.
+    pub fn invalidate(&self, prefix: &Path) {
+        match &self.target {
+            ListingCacheTarget::Indexed(cache) => {
+                cache.invalidate_prefix(&self.object_store_url, &self.session_id, prefix);
+            }
+            ListingCacheTarget::Generic(cache) => {
+                invalidate_listing_cache_prefix(
+                    cache.as_ref(),
+                    &self.object_store_url,
+                    &self.session_id,
+                    prefix,
+                );
+            }
+        }
+    }
+}
+
+impl fmt::Debug for ListingCacheInvalidation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListingCacheInvalidation")
+            .field("object_store_url", &self.object_store_url)
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Returns a view of the shared file metadata cache whose keys are scoped to one object store
@@ -166,12 +272,14 @@ impl Cache<Path, CachedFileMetadataEntry> for ObjectStoreScopedFileMetadataCache
 mod tests {
     use std::any::Any;
 
+    use datafusion::execution::cache::TableScopedPath;
     use datafusion::execution::cache::cache_manager::{
-        CacheManager, CacheManagerConfig, FileMetadata,
+        CacheManager, CacheManagerConfig, CachedFileList, FileMetadata,
     };
     use object_store::ObjectMeta;
 
     use super::*;
+    use crate::file_listing_cache::MokaFileListingCache;
 
     struct TestFileMetadata;
 
@@ -294,6 +402,131 @@ mod tests {
             vec![path]
         );
         assert!(bucket_b.list_entries().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn invalidate_listing_cache_prefix_evicts_overlapping_prefixes_in_scope() -> Result<()> {
+        let cache = MokaFileListingCache::new(None, None);
+        let put = |url: &str, session: &str, path: &Path| -> Result<TableScopedPath> {
+            let listing = ListingTableUrl::parse(format!("{url}/"))?;
+            let key = TableScopedPath {
+                table: Some(listing_table_ref(&listing, session)),
+                path: path.clone(),
+            };
+            cache.put(&key, CachedFileList::new(vec![]));
+            Ok(key)
+        };
+        let put_unscoped = |path: &Path| -> TableScopedPath {
+            let key = TableScopedPath {
+                table: None,
+                path: path.clone(),
+            };
+            cache.put(&key, CachedFileList::new(vec![]));
+            key
+        };
+
+        let s3_a = ObjectStoreUrl::parse("s3://bucket-a")?;
+        let memory = ObjectStoreUrl::parse("memory://")?;
+
+        let root_s3 = put("s3://bucket-a", "s1", &Path::default())?;
+        let parent = put("s3://bucket-a", "s1", &Path::from("warehouse/table"))?;
+        let exact = put("s3://bucket-a", "s1", &Path::from("warehouse/table/p=2"))?;
+        let child = put("s3://bucket-a", "s1", &Path::from("warehouse/table/p=1"))?;
+        let sibling = put("s3://bucket-a", "s1", &Path::from("warehouse/table_other"))?;
+        let other_bucket = put("s3://bucket-b", "s1", &Path::from("warehouse/table"))?;
+        let unscoped_s3 = put_unscoped(&Path::from("warehouse/table/p=2"));
+        let unscoped_sibling = put_unscoped(&Path::from("warehouse/table_other"));
+
+        // Writing a child partition evicts cached root, parent, and unscoped overlapping entries,
+        // leaving siblings and other buckets untouched.
+        invalidate_listing_cache_prefix(
+            &cache,
+            &s3_a,
+            "s2",
+            &Path::from("warehouse/table/p=2/sub"),
+        );
+        assert!(!cache.contains_key(&root_s3));
+        assert!(!cache.contains_key(&parent));
+        assert!(!cache.contains_key(&exact));
+        assert!(!cache.contains_key(&unscoped_s3));
+        assert!(cache.contains_key(&child));
+        assert!(cache.contains_key(&sibling));
+        assert!(cache.contains_key(&unscoped_sibling));
+        assert!(cache.contains_key(&other_bucket));
+
+        // Exact-path match evicts the exact entry and any descendant while sparing siblings.
+        let exact_table = put("s3://bucket-a", "s1", &Path::from("warehouse/table"))?;
+        invalidate_listing_cache_prefix(&cache, &s3_a, "s1", &Path::from("warehouse/table"));
+        assert!(!cache.contains_key(&exact_table));
+        assert!(!cache.contains_key(&child));
+        assert!(cache.contains_key(&sibling));
+        assert!(cache.contains_key(&other_bucket));
+
+        // Writing at empty/root prefix evicts all descendant listings in that store while sparing
+        // other buckets and sessions.
+        let mem_s1_root_target = put("memory://", "s1", &Path::from("warehouse/table"))?;
+        let mem_s2_root_target = put("memory://", "s2", &Path::from("warehouse/table"))?;
+        invalidate_listing_cache_prefix(&cache, &s3_a, "s1", &Path::default());
+        assert!(!cache.contains_key(&sibling));
+        assert!(!cache.contains_key(&unscoped_sibling));
+        assert!(cache.contains_key(&other_bucket));
+        assert!(cache.contains_key(&mem_s1_root_target));
+        assert!(cache.contains_key(&mem_s2_root_target));
+
+        // Memory-store invalidation stays isolated to the session while also evicting unscoped
+        // (`table: None`) overlapping entries.
+        let unscoped_mem = put_unscoped(&Path::from("warehouse/table/p=9"));
+        let mem_s1_root = put("memory://", "s1", &Path::default())?;
+        let mem_s2_root = put("memory://", "s2", &Path::default())?;
+        invalidate_listing_cache_prefix(&cache, &memory, "s1", &Path::from("warehouse/table"));
+        assert!(!cache.contains_key(&mem_s1_root_target));
+        assert!(!cache.contains_key(&mem_s1_root));
+        assert!(!cache.contains_key(&unscoped_mem));
+        assert!(cache.contains_key(&mem_s2_root_target));
+        assert!(cache.contains_key(&mem_s2_root));
+
+        // URL-encoded and escaped partition segments match ancestors/exact/descendants without
+        // colliding with sibling prefixes sharing the same string prefix.
+        let encoded_listing = ListingTableUrl::parse("s3://bucket-a/warehouse/table/p=a%20b/")?;
+        let encoded_path = encoded_listing.prefix().clone();
+        let encoded_parent = put("s3://bucket-a", "s1", &Path::from("warehouse/table"))?;
+        let encoded_exact = put("s3://bucket-a", "s1", &encoded_path)?;
+        let encoded_child = put(
+            "s3://bucket-a",
+            "s1",
+            &encoded_path.clone().join("part-0.parquet"),
+        )?;
+        let encoded_sibling = put(
+            "s3://bucket-a",
+            "s1",
+            ListingTableUrl::parse("s3://bucket-a/warehouse/table/p=a%20b_other/")?.prefix(),
+        )?;
+        invalidate_listing_cache_prefix(&cache, &s3_a, "s1", &encoded_path);
+        assert!(!cache.contains_key(&encoded_parent));
+        assert!(!cache.contains_key(&encoded_exact));
+        assert!(!cache.contains_key(&encoded_child));
+        assert!(cache.contains_key(&encoded_sibling));
+
+        let slash_path = Path::from_iter(["warehouse", "table", "p=a/b"]);
+        assert_eq!(slash_path.as_ref(), "warehouse/table/p=a%2Fb");
+        let slash_parent = put("s3://bucket-a", "s1", &Path::from("warehouse/table"))?;
+        let slash_exact = put("s3://bucket-a", "s1", &slash_path)?;
+        let slash_child = put(
+            "s3://bucket-a",
+            "s1",
+            &slash_path.clone().join("part-0.parquet"),
+        )?;
+        let slash_sibling = put(
+            "s3://bucket-a",
+            "s1",
+            &Path::from_iter(["warehouse", "table", "p=a/b_other"]),
+        )?;
+        invalidate_listing_cache_prefix(&cache, &s3_a, "s1", &slash_path);
+        assert!(!cache.contains_key(&slash_parent));
+        assert!(!cache.contains_key(&slash_exact));
+        assert!(!cache.contains_key(&slash_child));
+        assert!(cache.contains_key(&slash_sibling));
         Ok(())
     }
 }
