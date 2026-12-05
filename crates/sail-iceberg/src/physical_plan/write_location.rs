@@ -5,109 +5,31 @@ use std::collections::HashMap;
 use datafusion_common::{DataFusionError, Result};
 use url::Url;
 
-fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|v| !v.is_empty())
-}
-
-fn explicit_data_path<'a>(
-    write_data_path: Option<&'a str>,
-    write_folder_storage_path: Option<&'a str>,
-    properties: &'a HashMap<String, String>,
-) -> Option<&'a str> {
-    non_empty_trimmed(write_data_path)
-        .or_else(|| non_empty_trimmed(write_folder_storage_path))
-        .or_else(|| non_empty_trimmed(properties.get("write.data.path").map(String::as_str)))
-        .or_else(|| {
-            non_empty_trimmed(
-                properties
-                    .get("write.folder-storage.path")
-                    .map(String::as_str),
-            )
-        })
-}
-
-pub(crate) fn resolve_raw_data_location_from_options_and_properties(
-    write_data_path: Option<&str>,
-    write_folder_storage_path: Option<&str>,
-    properties: &HashMap<String, String>,
-    table_url: &Url,
-    raw_table_location: Option<&str>,
-) -> Result<String> {
-    let validated = resolve_data_location_from_options_and_properties(
-        write_data_path,
-        write_folder_storage_path,
-        properties,
-        table_url,
-    )?;
-    if let Some(raw) = explicit_data_path(write_data_path, write_folder_storage_path, properties) {
-        if crate::utils::parse_absolute_url(raw).is_some() {
-            return Ok(if raw.ends_with('/') {
-                raw.to_string()
-            } else {
-                format!("{raw}/")
-            });
-        }
-        let normalized = raw.replace('\\', "/");
-        if crate::utils::file_url_from_absolute_path(&normalized).is_some() {
-            return Ok(validated.to_string());
-        }
-        let mut relative = normalized.as_str();
-        while let Some(rest) = relative.strip_prefix("./") {
-            relative = rest;
-        }
-        if !relative.is_empty()
-            && !relative.starts_with('/')
-            && !relative
-                .split('/')
-                .any(|segment| segment == "." || segment == "..")
-            && !relative.contains(['?', '#'])
-        {
-            let base = raw_table_location
-                .map(|raw_table| crate::utils::raw_table_directory_uri(table_url, raw_table))
-                .unwrap_or_else(|| table_url.to_string());
-            let joined = crate::utils::join_raw_directory_uri(&base, relative);
-            return Ok(if joined.ends_with('/') {
-                joined
-            } else {
-                format!("{joined}/")
-            });
-        }
-        return Ok(validated.to_string());
-    }
-    if let Some(raw_table) = raw_table_location {
-        let base = crate::utils::raw_table_directory_uri(table_url, raw_table);
-        return Ok(format!("{base}data/"));
-    }
-    Ok(validated.to_string())
-}
-
 pub(crate) fn resolve_data_location_from_options_and_properties(
     write_data_path: Option<&str>,
     write_folder_storage_path: Option<&str>,
     properties: &HashMap<String, String>,
     table_url: &Url,
 ) -> Result<Url> {
-    resolve_data_location_from_property_value(
-        explicit_data_path(write_data_path, write_folder_storage_path, properties),
+    if let Some(data_location) = resolve_data_location_from_property_value(
+        write_data_path.or(write_folder_storage_path),
         table_url,
-    )?
-    .map_or_else(
-        || {
-            table_url.join("data/").map_err(|error| {
-                DataFusionError::Plan(format!("Invalid default Iceberg data path: {error}"))
-            })
-        },
-        Ok,
-    )
+    )? {
+        return Ok(data_location);
+    }
+    resolve_data_location_from_properties(properties, table_url)
 }
 
 pub(crate) fn resolve_data_location_from_property_value(
     value: Option<&str>,
     table_url: &Url,
 ) -> Result<Option<Url>> {
-    let Some(raw) = non_empty_trimmed(value) else {
+    let Some(raw) = value.map(str::trim) else {
         return Ok(None);
     };
+    if raw.is_empty() {
+        return Ok(None);
+    }
 
     let normalized_path = raw.replace('\\', "/");
     let mut data_url = match (
@@ -141,7 +63,21 @@ pub(crate) fn resolve_data_location_from_properties(
     properties: &HashMap<String, String>,
     table_url: &Url,
 ) -> Result<Url> {
-    resolve_data_location_from_options_and_properties(None, None, properties, table_url)
+    resolve_data_location_from_property_value(
+        properties
+            .get("write.data.path")
+            .or_else(|| properties.get("write.folder-storage.path"))
+            .map(String::as_str),
+        table_url,
+    )?
+    .map_or_else(
+        || {
+            table_url.join("data/").map_err(|error| {
+                DataFusionError::Plan(format!("Invalid default Iceberg data path: {error}"))
+            })
+        },
+        Ok,
+    )
 }
 
 pub(crate) fn parquet_file_name(file_prefix: &str) -> String {

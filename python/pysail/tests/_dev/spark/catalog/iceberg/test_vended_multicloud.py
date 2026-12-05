@@ -127,7 +127,7 @@ def test_gcs_schemes_poisoned_env_and_bucket_case_isolation(
         spark = sessions.create()
         spark.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{ns}").collect()
         try:
-            # 2.3: gs:// and gcs:// succeed under poisoned GOOGLE_SERVICE_ACCOUNT_KEY + GOOGLE_SKIP_SIGNATURE=true.
+            # Both gs:// and gcs:// succeed under poisoned GOOGLE_SERVICE_ACCOUNT_KEY + GOOGLE_SKIP_SIGNATURE=true.
             gcs_proxy.clear()
             spark.sql(f"CREATE TABLE sail.{ns}.{t_gs_name} (id BIGINT) USING iceberg LOCATION '{gs_loc}'").collect()
             spark.sql(f"INSERT INTO sail.{ns}.{t_gs_name} VALUES (10), (11)").collect()
@@ -144,7 +144,7 @@ def test_gcs_schemes_poisoned_env_and_bucket_case_isolation(
             assert gcs_recs, f"expected GCS proxy requests for {t_gcs_name}, got {gcs_proxy.records()}"
             assert all(r[2] == tok_gcs and 200 <= r[3] < 300 for r in gcs_recs), gcs_recs
 
-            # 2.4: Real Docker case isolation on lowercase bucket `gcslower`.
+            # Bucket case isolation on lowercase bucket `gcslower`.
             spark.sql(
                 f"CREATE TABLE sail.{ns}.{t_case_name} (id BIGINT) USING iceberg LOCATION '{lower_loc}'"
             ).collect()
@@ -239,7 +239,7 @@ def test_azure_adls_wasb_sas_encoding_case_isolation_and_fail_closed(
     mismatch_loc = f"abfss://azlower@{AZURITE_ACCOUNT}.dfs.core.windows.net/wh/{ns}/{t_mismatch}"
     empty_loc = f"abfss://azlower@{AZURITE_ACCOUNT}.dfs.core.windows.net/wh/{ns}/{t_empty}"
 
-    # 2.5: Case-insensitive account suffix + rscd %26/%3D encoding + uppercase/lowercase expiry keys.
+    # Case-insensitive account suffix + rscd %26/%3D encoding + mixed-case expiry keys.
     proxy.set_table_resolver(
         ns,
         t_abfs_full,
@@ -266,7 +266,7 @@ def test_azure_adls_wasb_sas_encoding_case_isolation_and_fail_closed(
             }
         ],
     )
-    # 2.7: wasb:// (no leading ?) and wasbs:// (.blob.core.windows.net + leading ?).
+    # wasb:// (no leading ?) and wasbs:// (.blob.core.windows.net + leading ?).
     proxy.set_table_resolver(
         ns,
         t_wasb,
@@ -287,7 +287,7 @@ def test_azure_adls_wasb_sas_encoding_case_isolation_and_fail_closed(
             }
         ],
     )
-    # Seed 2.6, 2.8 tables initially with valid azlower SAS so data files exist before fail-closed probes.
+    # Seed case-isolation and fail-closed probe tables initially with valid azlower SAS so data files exist.
     for seed_tbl in (t_az_case, t_mismatch, t_empty):
         proxy.set_table_resolver(
             ns,
@@ -307,7 +307,7 @@ def test_azure_adls_wasb_sas_encoding_case_isolation_and_fail_closed(
         spark = sessions.create()
         spark.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{ns}").collect()
         try:
-            # 2.5 + 2.7: abfss (full host + rscd %26/%3D), abfs (short UPPER account), wasb (no ?), wasbs (.blob + ?).
+            # abfss (full host + rscd %26/%3D), abfs (short UPPER account), wasb (no ?), wasbs (.blob + ?).
             for tbl, loc, val in (
                 (t_abfs_full, abfs_full_loc, 101),
                 (t_abfs_short, abfs_short_loc, 102),
@@ -318,7 +318,7 @@ def test_azure_adls_wasb_sas_encoding_case_isolation_and_fail_closed(
                 spark.sql(f"INSERT INTO sail.{ns}.{tbl} VALUES ({val})").collect()
                 assert [r.id for r in spark.sql(f"SELECT id FROM sail.{ns}.{tbl}").collect()] == [val]
 
-            # 2.6: Real Docker container case isolation on lowercase `azlower`.
+            # Container case isolation on lowercase `azlower`.
             spark.sql(
                 f"CREATE TABLE sail.{ns}.{t_az_case} (id BIGINT) USING iceberg LOCATION '{az_lower_loc}'"
             ).collect()
@@ -370,7 +370,7 @@ def test_azure_adls_wasb_sas_encoding_case_isolation_and_fail_closed(
                 201,
             ]
 
-            # 2.8: Mismatched account (`adls.sas-token.otheracct`) & empty SAS (`"?"`) fail closed against real Azurite.
+            # Mismatched account (`adls.sas-token.otheracct`) and empty SAS (`"?"`) fail closed against Azurite.
             spark.sql(
                 f"CREATE TABLE sail.{ns}.{t_mismatch} (id BIGINT) USING iceberg LOCATION '{mismatch_loc}'"
             ).collect()
@@ -408,7 +408,7 @@ def test_multicloud_s3_gcs_azure_distributed_writes_and_reads(
     multicloud_stack: MultiCloudStack,
     mode: SailMode,
 ) -> None:
-    """7.1: Exercise S3 (Silo STS) + GCS (fake-gcs) + Azure (Azurite) writes & reads in local and local-cluster."""
+    """Exercise S3 (Silo STS) + GCS (fake-gcs) + Azure (Azurite) writes and reads in local and local-cluster."""
     assert multicloud_stack.silo is not None
     silo = multicloud_stack.silo
     gcs_proxy = multicloud_stack.gcs_proxy

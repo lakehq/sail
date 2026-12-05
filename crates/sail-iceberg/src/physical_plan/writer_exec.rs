@@ -569,14 +569,14 @@ impl ExecutionPlan for IcebergWriterExec {
             };
 
             let data_object_store = get_object_store_from_context(&context, &data_location)?;
-            let writer_root = crate::utils::raw_url_to_object_path(&write_context.data_location)
+            let writer_root = crate::utils::url_to_object_path(&data_location)
                 .map_err(|e| DataFusionError::Plan(e.to_string()))?;
             let mut writer = IcebergTableWriter::new(
                 data_object_store.clone(),
                 writer_root,
                 writer_config,
                 spec_id_val,
-                write_context.data_location.clone(),
+                data_location.clone(),
             );
 
             let mut position_deletes = if writes_position_deletes {
@@ -656,24 +656,17 @@ impl ExecutionPlan for IcebergWriterExec {
 
             let data_files = writer.close().await.map_err(DataFusionError::Execution)?;
             let delete_files = if let Some(position_deletes) = position_deletes {
-                let data_store_ctx = StoreContext::from_raw_location(
-                    data_object_store,
-                    &write_context.data_location,
-                )?;
+                let data_store_ctx = StoreContext::new(data_object_store, &data_location)?;
                 if base_table_context.is_some_and(|base| base.format_version == FormatVersion::V3) {
-                    let table_uri = write_context
-                        .table_location
-                        .as_deref()
-                        .unwrap_or_else(|| table_url.as_str());
-                    let table_store = StoreContext::from_raw_location(
+                    let table_store = StoreContext::new(
                         get_object_store_from_context(&context, &table_url)?,
-                        table_uri,
+                        &table_url,
                     )?;
                     position_deletes
                         .finish_deletion_vectors(
                             &table_store,
                             &data_store_ctx,
-                            &write_context.data_location,
+                            &data_location,
                             context
                                 .session_config()
                                 .options()
@@ -684,7 +677,7 @@ impl ExecutionPlan for IcebergWriterExec {
                         .await?
                 } else {
                     position_deletes
-                        .finish(&data_store_ctx, &write_context.data_location)
+                        .finish(&data_store_ctx, &data_location)
                         .await?
                 }
             } else {

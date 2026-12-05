@@ -13,8 +13,8 @@ cases and regression coverage that Lakekeeper does not emit:
 - ``endpoints`` omitted, ``405``/``501`` ``/credentials`` fallback caching,
   ``404 NoSuchTableException`` propagation, and empty ``/credentials`` fallback.
 - Multi-prefix routing, ancestor clamping, broad-credential binding for table-owned
-  ``write.data.path`` / ``write.metadata.path``, and percent-encoded sub-prefixes
-  under spaces and UTF-8 locations.
+  ``write.data.path`` / ``write.metadata.path``, and aligned ``storage-credentials``
+  sub-prefixes under percent-encoded table locations.
 - ``access-delegation`` / ``header.X-Iceberg-Access-Delegation`` layer precedence.
 - Staged CTAS and empty ``CREATE OR REPLACE`` RAII credential cleanup and
   existing-table non-eviction on failure.
@@ -45,6 +45,7 @@ from botocore.auth import S3SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.config import Config
 from botocore.credentials import Credentials
+from botocore.exceptions import ClientError
 
 from pysail.testing._dev.containers.cloud_storage import s3_passthrough_proxy
 from pysail.testing._dev.isolated_server import SailMode, isolated_spark_connect_server
@@ -79,14 +80,6 @@ def _unique_name(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
 
-def _encode_location_path(location: str) -> str:
-    """Percent-encode path segments of an ``s3://bucket/...`` URL while preserving slashes."""
-    scheme, rest = location.split("://", 1)
-    authority, _, raw_path = rest.partition("/")
-    encoded_path = "/".join(urllib.parse.quote(segment, safe="") for segment in raw_path.split("/"))
-    return f"{scheme}://{authority}/{encoded_path}" if raw_path else f"{scheme}://{authority}"
-
-
 @dataclass(frozen=True)
 class _RecordedRequest:
     method: str
@@ -106,7 +99,7 @@ class _TableVendPolicy:
     root_prefix_override: str | None = None
     # Omit the root prefix entry so only `extra_credentials` are vended.
     omit_root_credential: bool = False
-    # Extra (prefix_template, valid) entries. Supports `{location}` and `{location_quoted}`.
+    # Extra (prefix_template, valid) entries. Supports `{location}`.
     extra_credentials: list[tuple[str, bool]] = field(default_factory=list)
     # Optional broad ancestor prefix with invalid credentials to verify longest-prefix wins.
     ancestor_invalid_prefix: str | None = None
@@ -138,7 +131,7 @@ class _TableVendPolicy:
     credentials_malformed_200_body: bytes | None = None
     # Extra keys merged verbatim into LoadTableResult.config (e.g. s3.remote-signing-enabled).
     extra_table_config: dict[str, str] = field(default_factory=dict)
-    # Explicit raw storage-credentials entries (supports `{location}` / `{location_quoted}` in prefix).
+    # Explicit raw storage-credentials entries (supports `{location}` in prefix).
     raw_storage_credentials: list[dict[str, Any]] | None = None
     credentials_raw_storage_credentials: list[dict[str, Any]] | None = None
     # Override s3.endpoint returned on GET /credentials (e.g. endpoint-change fail-closed).
@@ -292,9 +285,7 @@ class _VendingProxy:
         return cfg
 
     def _expand_prefix(self, template: str, location: str) -> str:
-        trimmed = location.rstrip("/")
-        quoted = _encode_location_path(trimmed)
-        return template.replace("{location_quoted}", quoted).replace("{location}", trimmed)
+        return template.replace("{location}", location.rstrip("/"))
 
     def rewrite_config_response(self, payload: dict[str, Any]) -> dict[str, Any]:
         # Strip Docker-internal s3.endpoint so host-side Sail never sees http://seaweedfs:8333.
@@ -1034,8 +1025,6 @@ def _s3_client(seaweedfs_host_endpoint: str) -> Any:
 
 
 def _ensure_s3_bucket(seaweedfs_host_endpoint: str, bucket: str) -> None:
-    from botocore.exceptions import ClientError
-
     s3 = _s3_client(seaweedfs_host_endpoint)
     try:
         s3.create_bucket(Bucket=bucket)
@@ -1557,7 +1546,6 @@ def test_multi_prefix_ancestor_clamping_out_of_root_and_percent_subprefix(
     utf8_name = _unique_name("utf8_sub")
     scheme_clamp_name = _unique_name("scheme_clamp")
     safe_only_name = _unique_name("safe_only")
-    sp_raw_name = _unique_name("sp_raw")
     sp_pct20_name = _unique_name("sp_pct20")
     sp_pct2520_name = _unique_name("sp_pct2520")
     bucket_root_name = _unique_name("bucket_root")
@@ -1571,7 +1559,6 @@ def test_multi_prefix_ancestor_clamping_out_of_root_and_percent_subprefix(
     utf8_table = f"{NAMESPACE}.{utf8_name}"
     scheme_clamp_table = f"{NAMESPACE}.{scheme_clamp_name}"
     safe_only_table = f"{NAMESPACE}.{safe_only_name}"
-    sp_raw_table = f"{NAMESPACE}.{sp_raw_name}"
     sp_pct20_table = f"{NAMESPACE}.{sp_pct20_name}"
     sp_pct2520_table = f"{NAMESPACE}.{sp_pct2520_name}"
     bucket_root_table = f"{NAMESPACE}.{bucket_root_name}"
@@ -1579,8 +1566,10 @@ def test_multi_prefix_ancestor_clamping_out_of_root_and_percent_subprefix(
     ext_data_prefix = f"s3://{_BUCKET}/vended_ext_{uid}"
     broad_data_prefix = f"s3://{_BUCKET}/broad_data_{uid}"
     broad_meta_prefix = f"s3://{_BUCKET}/broad_meta_{uid}"
-    space_loc = f"s3://{_BUCKET}/demo/my table {uid}"
-    utf8_loc = f"s3://{_BUCKET}/demo/café_{uid}"
+    space_loc = f"s3://{_BUCKET}/demo/my%20table_{uid}"
+    space_unencoded = f"s3://{_BUCKET}/demo/my table_{uid}"
+    utf8_loc = f"s3://{_BUCKET}/demo/caf%C3%A9_{uid}"
+    utf8_unencoded = f"s3://{_BUCKET}/demo/café_{uid}"
     sp_raw_loc = f"s3://{_BUCKET}/demo/special_{uid}/my table"
     sp_pct20_loc = f"s3://{_BUCKET}/demo/special_{uid}/my%20table"
     sp_pct2520_loc = f"s3://{_BUCKET}/demo/special_{uid}/my%2520table"
@@ -1700,12 +1689,12 @@ def test_multi_prefix_ancestor_clamping_out_of_root_and_percent_subprefix(
             with pytest.raises(Exception):  # noqa: B017, PT011
                 fresh.sql(f"SELECT id FROM {sibling_table}").collect()
 
-        # 5. Percent-encoded `storage-credentials` sub-prefixes under table locations
-        # containing spaces or UTF-8 must match `StoreContext` object paths on read, write,
+        # 5. Unencoded `storage-credentials` sub-prefixes under percent-encoded table locations
+        # (`my%20table`, `caf%C3%A9`) align with `StoreContext` object paths across read, write,
         # staged CTAS, REPLACE TABLE AS SELECT, empty REPLACE TABLE, and refresh.
-        for tbl_name, tbl_fqn, loc in (
-            (space_name, space_table, space_loc),
-            (utf8_name, utf8_table, utf8_loc),
+        for tbl_name, tbl_fqn, loc, unencoded_prefix in (
+            (space_name, space_table, space_loc, space_unencoded),
+            (utf8_name, utf8_table, utf8_loc, utf8_unencoded),
         ):
             vending_catalog.set_policy(
                 tbl_name,
@@ -1713,8 +1702,8 @@ def test_multi_prefix_ancestor_clamping_out_of_root_and_percent_subprefix(
                     mode="storage_credentials",
                     omit_root_credential=True,
                     extra_credentials=[
-                        ("{location_quoted}/data", True),
-                        ("{location_quoted}/metadata", True),
+                        (f"{unencoded_prefix}/data", True),
+                        (f"{unencoded_prefix}/metadata", True),
                     ],
                 ),
             )
@@ -1738,7 +1727,7 @@ def test_multi_prefix_ancestor_clamping_out_of_root_and_percent_subprefix(
                 fresh = sessions.create()
                 assert [r.id for r in fresh.sql(f"SELECT id FROM {tbl_fqn}").collect()] == [91]
 
-        # 6. (4.2) Scheme-only `prefix="s3"` clamps to table location (sibling probe fails closed).
+        # 6. Scheme-only `prefix="s3"` clamps to table location (sibling probe fails closed).
         sibling_probe = _put_s3_object(seaweedfs_host_endpoint, f"sibling_forbidden_{uid}/probe.json", b'{"x": 1}\n')
         vending_catalog.set_policy(
             scheme_clamp_name,
@@ -1752,7 +1741,7 @@ def test_multi_prefix_ancestor_clamping_out_of_root_and_percent_subprefix(
             with pytest.raises(Exception):  # noqa: B017, PT011
                 fresh.read.json(sibling_probe).collect()
 
-        # 7. (4.3) All 8 unsafe/traversal prefixes are never installed (sibling & second-bucket probes fail closed).
+        # 7. Unsafe/traversal prefixes are never installed (sibling & second-bucket probes fail closed).
         _ensure_s3_bucket(seaweedfs_host_endpoint, forbidden_bucket)
         escaped_probe = _put_s3_object(seaweedfs_host_endpoint, f"escaped_{uid}/probe.json", b'{"x": 1}\n')
         forbidden_probe = _put_s3_object(seaweedfs_host_endpoint, "probe.json", b'{"x": 1}\n', bucket=forbidden_bucket)
@@ -1783,9 +1772,8 @@ def test_multi_prefix_ancestor_clamping_out_of_root_and_percent_subprefix(
             with pytest.raises(Exception):  # noqa: B017, PT011
                 fresh.read.json(forbidden_probe).collect()
 
-        # 8. (B6 / 4.4) Raw space, literal `%20`, and literal `%2520` table locations with wrong-encoding decoys.
+        # 8. Literal `%20` and `%2520` table locations with differently encoded decoys.
         for tbl_name, tbl_fqn, loc, decoy_prefix, val in (
-            (sp_raw_name, sp_raw_table, sp_raw_loc, sp_pct20_loc, 11),
             (sp_pct20_name, sp_pct20_table, sp_pct20_loc, sp_raw_loc, 12),
             (sp_pct2520_name, sp_pct2520_table, sp_pct2520_loc, sp_pct20_loc, 13),
         ):
@@ -1803,7 +1791,7 @@ def test_multi_prefix_ancestor_clamping_out_of_root_and_percent_subprefix(
                 fresh = sessions.create()
                 assert [r.id for r in fresh.sql(f"SELECT id FROM {tbl_fqn}").collect()] == [val]
 
-        # 9. (4.5) Bucket-root table (`s3://<root-bucket>/`) + `pathGlobFilter` listing exercises root `list(None)`.
+        # 9. Bucket-root table (`s3://<root-bucket>/`) + `pathGlobFilter` listing exercises root `list(None)`.
         _ensure_s3_bucket(seaweedfs_host_endpoint, root_bucket)
         _put_s3_object(seaweedfs_host_endpoint, "root_probe.json", b'{"root_ok": 1}\n', bucket=root_bucket)
         vending_catalog.set_policy(
@@ -1832,7 +1820,6 @@ def test_multi_prefix_ancestor_clamping_out_of_root_and_percent_subprefix(
             utf8_name,
             scheme_clamp_name,
             safe_only_name,
-            sp_raw_name,
             sp_pct20_name,
             sp_pct2520_name,
             bucket_root_name,
@@ -1848,7 +1835,6 @@ def test_multi_prefix_ancestor_clamping_out_of_root_and_percent_subprefix(
             utf8_table,
             scheme_clamp_table,
             safe_only_table,
-            sp_raw_table,
             sp_pct20_table,
             sp_pct2520_table,
             bucket_root_table,
@@ -2205,10 +2191,10 @@ def test_s3_virtual_hosted_custom_endpoint(
     vending_catalog: _VendingProxy,
     seaweedfs_host_endpoint: str,
 ) -> None:
-    """Verify IP-literal path-style fallback (1.2), custom virtual-hosted prefixing, and no double-prefix (1.3)."""
+    """Verify IP-literal path-style fallback, custom virtual-hosted prefixing, and no double-prefixing."""
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {NAMESPACE}").collect()
 
-    # 1.2: IP-literal `s3.endpoint=http://127.0.0.1:<port>` with `s3.path-style-access=false` falls back to path-style.
+    # IP-literal `s3.endpoint=http://127.0.0.1:<port>` with `s3.path-style-access=false` falls back to path-style.
     ip_table_name = _unique_name("ip_path_fallback")
     ip_table = f"{NAMESPACE}.{ip_table_name}"
     with s3_passthrough_proxy(seaweedfs_host_endpoint) as s3_proxy:
@@ -2241,7 +2227,7 @@ def test_s3_virtual_hosted_custom_endpoint(
     prefixed_table = f"{NAMESPACE}.{prefixed_name}"
 
     with _virtual_hosted_s3_proxy(seaweedfs_host_endpoint, _BUCKET) as (vhost_port, observed_hosts):
-        # 1.3: Both unprefixed `http://localhost:<port>/` and pre-prefixed `http://ICEBERGDATA.localhost:<port>/`.
+        # Both unprefixed `http://localhost:<port>/` and pre-prefixed `http://ICEBERGDATA.localhost:<port>/`.
         for tbl_name, tbl_fqn, ep in (
             (table_name, table, f"http://localhost:{vhost_port}/"),
             (prefixed_name, prefixed_table, f"http://{_BUCKET.upper()}.localhost:{vhost_port}/"),
@@ -2277,7 +2263,7 @@ def test_s3_endpoint_validation_remote_signing_secret_isolation_and_uppercase_ht
     seaweedfs_host_endpoint: str,
     sail_mode: SailMode,
 ) -> None:
-    """Cover 1.4 (invalid endpoints), 1.5 (remote signing), 1.6b/c (secret isolation), 2.1 (HTTP://), 2.2 (static defaults)."""
+    """Verify invalid endpoint rejection, remote-signing suppression, secret isolation, uppercase HTTP, and static defaults."""
     ns = f"{NAMESPACE}_validation"
     seaweedfs_port = urllib.parse.urlsplit(seaweedfs_host_endpoint).port
     assert seaweedfs_port is not None
@@ -2286,7 +2272,7 @@ def test_s3_endpoint_validation_remote_signing_secret_isolation_and_uppercase_ht
         _vending_proxy(
             iceberg_rest_endpoint,
             seaweedfs_host_endpoint,
-            # 2.2: Static S3 credentials in `/v1/config` defaults must NEVER vend when a table returns none.
+            # Static S3 credentials in `/v1/config` defaults must never vend when a table returns none.
             config_defaults={
                 "s3.access-key-id": _VALID_ACCESS_KEY,
                 "s3.secret-access-key": _VALID_SECRET_KEY,
@@ -2300,7 +2286,7 @@ def test_s3_endpoint_validation_remote_signing_secret_isolation_and_uppercase_ht
             mode=sail_mode,
             invalid_env=True,
             extra_envs={
-                # 2.1: Poisoned AWS_ENDPOINT_URL + AWS_SKIP_SIGNATURE=true.
+                # Poisoned AWS_ENDPOINT_URL + AWS_SKIP_SIGNATURE=true.
                 "AWS_ENDPOINT_URL": "http://127.0.0.1:1",
                 "AWS_SKIP_SIGNATURE": "true",
             },
@@ -2313,7 +2299,7 @@ def test_s3_endpoint_validation_remote_signing_secret_isolation_and_uppercase_ht
         policy_names: list[str] = []
 
         try:
-            # 1.4: 5 invalid `s3.endpoint` URLs fail closed without leaking `secret-pass`.
+            # Invalid `s3.endpoint` URLs fail closed without leaking `secret-pass`.
             # Seed the table once with valid credentials so read probes are idempotent under local-cluster task retries.
             bad_name = _unique_name("bad_ep")
             bad_tbl = f"{ns}.{bad_name}"
@@ -2340,7 +2326,7 @@ def test_s3_endpoint_validation_remote_signing_secret_isolation_and_uppercase_ht
                 assert "secret-pass" not in err_text, err_text
             proxy.clear_policy(bad_name)
 
-            # 1.5: `s3.remote-signing-enabled: "  TRUE \n"` suppresses explicit `storage-credentials`.
+            # `s3.remote-signing-enabled: "  TRUE \n"` suppresses explicit `storage-credentials`.
             rs_name = _unique_name("remote_sign")
             rs_tbl = f"{ns}.{rs_name}"
             policy_names.append(rs_name)
@@ -2359,7 +2345,7 @@ def test_s3_endpoint_validation_remote_signing_secret_isolation_and_uppercase_ht
             with pytest.raises(Exception):  # noqa: B017, PT011
                 fresh_rs.sql(f"INSERT INTO {rs_tbl} VALUES (2)").collect()
 
-            # 1.6b: Partial secret in `storage-credentials` (AKID only) does NOT borrow secret from `config`.
+            # Partial secret in `storage-credentials` (AKID only) does not borrow secret from `config`.
             partial_name = _unique_name("partial_secret")
             partial_tbl = f"{ns}.{partial_name}"
             policy_names.append(partial_name)
@@ -2385,7 +2371,7 @@ def test_s3_endpoint_validation_remote_signing_secret_isolation_and_uppercase_ht
             with pytest.raises(Exception):  # noqa: B017, PT011
                 fresh_partial.sql(f"INSERT INTO {partial_tbl} VALUES (2)").collect()
 
-            # 1.6c: Cross-cloud credential (`gcs.oauth2.token` for S3 table) never installs vended S3 creds.
+            # Cross-cloud credential (`gcs.oauth2.token` for S3 table) never installs vended S3 creds.
             cc_name = _unique_name("cross_cloud")
             cc_tbl = f"{ns}.{cc_name}"
             policy_names.append(cc_name)
@@ -2405,7 +2391,7 @@ def test_s3_endpoint_validation_remote_signing_secret_isolation_and_uppercase_ht
             with pytest.raises(Exception):  # noqa: B017, PT011
                 fresh_cc.sql(f"INSERT INTO {cc_tbl} VALUES (2)").collect()
 
-            # 2.1: Uppercase `HTTP://127.0.0.1:<port>` overrides poisoned AWS_ENDPOINT_URL + AWS_SKIP_SIGNATURE=true.
+            # Uppercase `HTTP://127.0.0.1:<port>` overrides poisoned AWS_ENDPOINT_URL + AWS_SKIP_SIGNATURE=true.
             upper_name = _unique_name("upper_http")
             upper_tbl = f"{ns}.{upper_name}"
             policy_names.append(upper_name)
@@ -2422,7 +2408,7 @@ def test_s3_endpoint_validation_remote_signing_secret_isolation_and_uppercase_ht
             spark.sql(f"INSERT INTO {upper_tbl} VALUES (1), (2)").collect()
             assert [r.id for r in spark.sql(f"SELECT id FROM {upper_tbl} ORDER BY id").collect()] == [1, 2]
 
-            # 2.2: Static S3 creds in `/v1/config` `defaults` never vend when table returns `mode="none"`.
+            # Static S3 creds in `/v1/config` `defaults` never vend when table returns `mode="none"`.
             static_name = _unique_name("static_defaults")
             static_tbl = f"{ns}.{static_name}"
             policy_names.append(static_name)
@@ -2448,7 +2434,7 @@ def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
     vending_catalog: _VendingProxy,
     seaweedfs_host_endpoint: str,
 ) -> None:
-    """Cover 5.8 (HTTP errors), 5.9 (secret redaction), 5.10 (already-expired), and 7.6 (endpoint change)."""
+    """Verify HTTP error mapping, secret redaction, already-expired rejection, and refresh endpoint change."""
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {NAMESPACE}").collect()
     canary = "SUPER-SECRET-CANARY-987654"
     bad_body = f'{{"not-valid-load-table": "{canary}"}}'.encode()
@@ -2465,7 +2451,7 @@ def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
     created_tables: list[str] = []
 
     try:
-        # 5.8a: 401/403/429 on loadTable map cleanly.
+        # 401/403/429 on loadTable map cleanly.
         for status, err_type in (
             (401, "NotAuthorizedException"),
             (403, "ForbiddenException"),
@@ -2479,7 +2465,7 @@ def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
                 spark.sql(f"SELECT * FROM {NAMESPACE}.{err_lt_name}").collect()
         vending_catalog.clear_policy(err_lt_name)
 
-        # 5.8b: 405/501/400 UnsupportedOperationException on stage-create map to UnsupportedCapability.
+        # 405/501/400 UnsupportedOperationException on stage-create map to UnsupportedCapability.
         for idx, (status, err_type) in enumerate(
             (
                 (405, "UnsupportedOperationException"),
@@ -2496,7 +2482,7 @@ def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
             with pytest.raises(Exception, match=r"(?i)Staged Iceberg table creation is not supported"):
                 spark.sql(f"CREATE OR REPLACE TABLE {NAMESPACE}.{unsup_name} USING iceberg AS SELECT 1 AS id").collect()
 
-        # 5.8c: 400 BadRequestException on stage-create maps to "Failed to stage Iceberg table" (not Unsupported).
+        # 400 BadRequestException on stage-create maps to "Failed to stage Iceberg table" (not Unsupported).
         vending_catalog.set_policy(
             stage_bad_name,
             _TableVendPolicy(fail_stage_create_error=(400, "BadRequestException", "stage-400-bad")),
@@ -2507,14 +2493,14 @@ def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
         assert len(_create_table_requests(vending_catalog, start)) == 1
         vending_catalog.clear_policy(stage_bad_name)
 
-        # 5.9a: Malformed-200 JSON secret-body redaction on loadTable.
+        # Malformed-200 JSON secret-body redaction on loadTable.
         vending_catalog.set_policy(mal_lt_name, _TableVendPolicy(load_table_malformed_200_body=bad_body))
         with pytest.raises(Exception) as exc_lt:  # noqa: PT011
             spark.sql(f"SELECT * FROM {NAMESPACE}.{mal_lt_name}").collect()
         assert canary not in str(exc_lt.value)
         vending_catalog.clear_policy(mal_lt_name)
 
-        # 5.9b: Malformed-200 JSON secret-body redaction on /credentials refresh.
+        # Malformed-200 JSON secret-body redaction on /credentials refresh.
         mal_cred_tbl = f"{NAMESPACE}.{mal_cred_name}"
         created_tables.append(mal_cred_tbl)
         spark.sql(f"CREATE TABLE {mal_cred_tbl} (id BIGINT) USING iceberg").collect()
@@ -2538,7 +2524,7 @@ def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
             assert canary not in str(exc_cred.value)
         vending_catalog.clear_policy(mal_cred_name)
 
-        # 5.9c: Malformed-200 JSON secret-body redaction on register_table.
+        # Malformed-200 JSON secret-body redaction on register_table.
         reg_start = vending_catalog.mark()
         vending_catalog.set_register_malformed_200_body(bad_body)
         with pytest.raises(Exception) as exc_reg:  # noqa: PT011
@@ -2554,7 +2540,7 @@ def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
         )
         vending_catalog.set_register_malformed_200_body(None)
 
-        # 5.10: Already-expired credential (`s3.session-token-expires-at-ms=1000`) fails cleanly without leaking canaries.
+        # Already-expired credential (`s3.session-token-expires-at-ms=1000`) fails cleanly without leaking canaries.
         expired_tbl = f"{NAMESPACE}.{expired_name}"
         created_tables.append(expired_tbl)
         spark.sql(f"CREATE TABLE {expired_tbl} (id BIGINT) USING iceberg").collect()
@@ -2589,7 +2575,7 @@ def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
                 assert leaked not in msg_exp, msg_exp
         vending_catalog.clear_policy(expired_name)
 
-        # 7.6: Endpoint-change fail-closed on refresh ("another storage") in both `local` and `local-cluster`.
+        # Endpoint-change fail-closed on refresh ("another storage") in both `local` and `local-cluster`.
         ep_change_tbl = f"{NAMESPACE}.{ep_change_name}"
         created_tables.append(ep_change_tbl)
         spark.sql(f"CREATE TABLE {ep_change_tbl} (id BIGINT) USING iceberg").collect()

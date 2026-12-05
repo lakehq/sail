@@ -67,9 +67,6 @@ pub struct IcebergWriteContext {
     pub base_table: Option<IcebergBaseWriteContext>,
     pub writer_schema: IcebergSchema,
     pub writer_partition_spec: Option<PartitionSpec>,
-    /// Raw table directory URI preserving literal spaces/UTF-8 from base metadata when available.
-    #[serde(default)]
-    pub table_location: Option<String>,
     pub data_location: String,
     pub commit_writer_schema: bool,
     pub commit_writer_partition_spec: bool,
@@ -180,12 +177,11 @@ pub fn prepare_iceberg_write_context(
         variant_shredding,
     ) = if let Some(table_metadata) = base_metadata {
         crate::properties::validate_write_properties(&table_metadata.properties)?;
-        let data_location = write_location::resolve_raw_data_location_from_options_and_properties(
+        let data_location = write_location::resolve_data_location_from_options_and_properties(
             options.write_data_path.as_deref(),
             options.write_folder_storage_path.as_deref(),
             &table_metadata.properties,
             table_url,
-            Some(&table_metadata.location),
         )?;
         let variant_shredding = options.variant_shredding_config(&table_metadata.properties)?;
         let schema_outcome = SchemaEvolver::evolve(table_metadata, input_schema, schema_mode)?;
@@ -286,12 +282,11 @@ pub fn prepare_iceberg_write_context(
             }
         }
         let partition_spec = Some(builder.build());
-        let data_location = write_location::resolve_raw_data_location_from_options_and_properties(
+        let data_location = write_location::resolve_data_location_from_options_and_properties(
             options.write_data_path.as_deref(),
             options.write_folder_storage_path.as_deref(),
             &metadata_properties,
             table_url,
-            None,
         )?;
         (
             writer_schema,
@@ -310,9 +305,7 @@ pub fn prepare_iceberg_write_context(
         base_table: base_metadata.map(IcebergBaseWriteContext::from_metadata),
         writer_schema,
         writer_partition_spec,
-        table_location: base_metadata
-            .map(|metadata| crate::utils::raw_table_directory_uri(table_url, &metadata.location)),
-        data_location,
+        data_location: data_location.to_string(),
         commit_writer_schema,
         commit_writer_partition_spec,
         requirements,

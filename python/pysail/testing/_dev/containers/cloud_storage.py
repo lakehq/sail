@@ -98,7 +98,7 @@ S3BeforeForwardPredicate = Callable[[str, str, str], bool]
 S3BeforeForwardCallback = Callable[[str, str, str, bytes], None]
 
 
-def _read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
+def read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
     """Read an HTTP/1.1 request body supporting both Content-Length and chunked encoding."""
     if "chunked" in (handler.headers.get("Transfer-Encoding") or "").lower():
         chunks: list[bytes] = []
@@ -118,7 +118,7 @@ def _read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
     return handler.rfile.read(length) if length else b""
 
 
-def _forward_http_request(
+def forward_http_request(
     handler: BaseHTTPRequestHandler,
     upstream_host: str,
     upstream_port: int,
@@ -176,7 +176,7 @@ def _forward_http_request(
 
 
 @contextlib.contextmanager
-def _serve_local_http(handler_cls: type[BaseHTTPRequestHandler]) -> Iterator[str]:
+def serve_local_http(handler_cls: type[BaseHTTPRequestHandler]) -> Iterator[str]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -633,7 +633,7 @@ def gcs_bearer_proxy(
             pass
 
         def _forward(self) -> None:
-            body = _read_request_body(self)
+            body = read_request_body(self)
             scheme, _, raw_token = (self.headers.get("Authorization") or "").partition(" ")
             token = raw_token.strip() if scheme.lower() == "bearer" and raw_token.strip() else None
             allowed = valid_tokens() if callable(valid_tokens) else valid_tokens
@@ -651,7 +651,7 @@ def gcs_bearer_proxy(
             if _handle_xml_write_or_delete(self, token, body):
                 return
 
-            _forward_http_request(
+            forward_http_request(
                 self,
                 upstream_host,
                 upstream_port,
@@ -668,7 +668,7 @@ def gcs_bearer_proxy(
         do_HEAD = _forward  # noqa: N815
         do_PATCH = _forward  # noqa: N815
 
-    with _serve_local_http(BearerHandler) as endpoint:
+    with serve_local_http(BearerHandler) as endpoint:
         proxy = GcsBearerProxy(endpoint=endpoint)
         proxy_holder.append(proxy)
         yield proxy
@@ -761,7 +761,7 @@ def s3_passthrough_proxy(upstream_s3_endpoint: str) -> Iterator[S3PassthroughPro
             pass
 
         def _forward(self) -> None:
-            body = _read_request_body(self)
+            body = read_request_body(self)
             raw_path = urlsplit(self.path).path.lstrip("/")
             parts = raw_path.split("/", 1)
             bucket = unquote(parts[0]) if parts and parts[0] else ""
@@ -773,7 +773,7 @@ def s3_passthrough_proxy(upstream_s3_endpoint: str) -> Iterator[S3PassthroughPro
 
             # Preserve incoming Host, Authorization, If-None-Match, If-Match, and x-amz-*
             # headers verbatim so AWS SigV4 verification succeeds on upstream S3.
-            _forward_http_request(
+            forward_http_request(
                 self,
                 upstream_host,
                 upstream_port,
@@ -787,7 +787,7 @@ def s3_passthrough_proxy(upstream_s3_endpoint: str) -> Iterator[S3PassthroughPro
         do_DELETE = _forward  # noqa: N815
         do_HEAD = _forward  # noqa: N815
 
-    with _serve_local_http(S3ProxyHandler) as endpoint:
+    with serve_local_http(S3ProxyHandler) as endpoint:
         proxy = S3PassthroughProxy(endpoint=endpoint)
         proxy_holder.append(proxy)
         yield proxy

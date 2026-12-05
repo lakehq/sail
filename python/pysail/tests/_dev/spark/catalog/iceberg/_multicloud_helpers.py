@@ -82,7 +82,7 @@ def _strip_server_storage_props(props: dict[str, Any]) -> None:
         props.pop(key, None)
 
 
-def _split_rest_path(raw_path: str) -> list[str]:
+def split_rest_path(raw_path: str) -> list[str]:
     clean = urllib.parse.urlsplit(raw_path).path
     return [urllib.parse.unquote(p) for p in clean.strip("/").split("/") if p]
 
@@ -98,7 +98,7 @@ def _azure_container_from_location(location: str) -> str:
     return container
 
 
-def _s3_bucket_and_prefix(location: str) -> tuple[str, str]:
+def s3_bucket_and_prefix(location: str) -> tuple[str, str]:
     rest = location.split("://", 1)[1]
     bucket, _, key_prefix = rest.partition("/")
     return bucket, key_prefix.strip("/")
@@ -190,7 +190,7 @@ def _multicloud_vending_proxy(
             proxy = proxy_holder[0]
             body = self.rfile.read(int(self.headers.get("content-length", "0")))
             parsed_body = json.loads(body) if body else None
-            parts = _split_rest_path(self.path)
+            parts = split_rest_path(self.path)
             delegation = self.headers.get(ACCESS_DELEGATION)
 
             # Serve GET /v1/namespaces/{ns}/tables/{table}/credentials directly.
@@ -432,7 +432,7 @@ def multicloud_iceberg_stack(
                         }
                     ]
                 if silo is not None and location.startswith(("s3://", "s3a://", "s3n://")):
-                    bucket, key_prefix = _s3_bucket_and_prefix(location)
+                    bucket, key_prefix = s3_bucket_and_prefix(location)
                     sts = assume_silo_role(silo.host_endpoint, bucket, prefix=key_prefix)
                     return [
                         {

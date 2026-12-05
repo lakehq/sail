@@ -6,6 +6,7 @@ use bytes::Bytes;
 use datafusion_common::{DataFusionError, Result, exec_err};
 use object_store::ObjectStoreExt;
 use roaring::{RoaringBitmap, RoaringTreemap};
+use url::Url;
 
 use super::StoreContext;
 use super::puffin::{PUFFIN_MAGIC, append_puffin_footer};
@@ -104,7 +105,7 @@ pub(crate) struct EncodedDeletionVectorFile {
 }
 
 pub(crate) struct DeletionVectorEncoder<'a> {
-    data_location: &'a str,
+    data_url: &'a Url,
     target_size: usize,
     bytes: Vec<u8>,
     blobs: Vec<serde_json::Value>,
@@ -114,9 +115,9 @@ pub(crate) struct DeletionVectorEncoder<'a> {
 }
 
 impl<'a> DeletionVectorEncoder<'a> {
-    pub(crate) fn new(data_location: &'a str, target_size: usize) -> Self {
+    pub(crate) fn new(data_url: &'a Url, target_size: usize) -> Self {
         Self {
-            data_location,
+            data_url,
             target_size,
             bytes: PUFFIN_MAGIC.to_vec(),
             blobs: Vec::new(),
@@ -177,7 +178,7 @@ impl<'a> DeletionVectorEncoder<'a> {
             self.footer_size = 0;
             self.metadata_bytes = 0;
             rolled = Some(finish_encoded_puffin(
-                self.data_location,
+                self.data_url,
                 prev_bytes,
                 prev_blobs,
                 prev_entries,
@@ -230,7 +231,7 @@ impl<'a> DeletionVectorEncoder<'a> {
             return Ok(None);
         }
         Ok(Some(finish_encoded_puffin(
-            self.data_location,
+            self.data_url,
             self.bytes,
             self.blobs,
             self.entries,
@@ -240,11 +241,11 @@ impl<'a> DeletionVectorEncoder<'a> {
 
 pub(crate) async fn write_deletion_vectors(
     store_ctx: &StoreContext,
-    data_location: &str,
+    data_url: &Url,
     vectors: Vec<DeletionVector>,
     target_size: usize,
 ) -> Result<Vec<DataFile>> {
-    let mut encoder = DeletionVectorEncoder::new(data_location, target_size);
+    let mut encoder = DeletionVectorEncoder::new(data_url, target_size);
     let mut files = Vec::new();
     for vector in vectors {
         if let Some(item) = encoder.push(vector)? {
@@ -272,7 +273,7 @@ pub(crate) async fn write_deletion_vectors(
 }
 
 fn finish_encoded_puffin(
-    data_location: &str,
+    data_url: &Url,
     mut bytes: Vec<u8>,
     blobs: Vec<serde_json::Value>,
     mut entries: Vec<DataFile>,
@@ -280,7 +281,10 @@ fn finish_encoded_puffin(
     append_puffin_footer(&mut bytes, blobs)?;
     let file_size_in_bytes = bytes.len() as u64;
     let relative_name = format!("deletion-vector-{}.puffin", uuid::Uuid::new_v4());
-    let file_path = crate::utils::join_raw_directory_uri(data_location, &relative_name);
+    let file_path = data_url
+        .join(&relative_name)
+        .map_err(|error| DataFusionError::External(Box::new(error)))?
+        .to_string();
     for entry in &mut entries {
         entry.file_path = file_path.clone();
         entry.file_size_in_bytes = file_size_in_bytes;
@@ -296,8 +300,6 @@ fn finish_encoded_puffin(
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use url::Url;
-
     use super::*;
     use crate::spec::PrimitiveLiteral;
 
@@ -318,8 +320,7 @@ mod tests {
                         positions: RoaringTreemap::from_iter([id as u64, 65536 + id as u64]),
                     })
                     .collect();
-                let files =
-                    write_deletion_vectors(&store, url.as_str(), vectors, target_size).await?;
+                let files = write_deletion_vectors(&store, &url, vectors, target_size).await?;
                 assert_eq!(files.len(), 2);
                 assert_eq!(files[0].file_path == files[1].file_path, target_size != 1);
                 for (id, file) in files.iter().enumerate() {
@@ -368,7 +369,7 @@ mod tests {
                 }
             }
             assert!(
-                write_deletion_vectors(&store, url.as_str(), vec![], TARGET_PUFFIN_SIZE)
+                write_deletion_vectors(&store, &url, vec![], TARGET_PUFFIN_SIZE)
                     .await?
                     .is_empty()
             );
