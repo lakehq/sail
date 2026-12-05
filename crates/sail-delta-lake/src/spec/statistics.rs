@@ -384,17 +384,17 @@ fn null_count_stats_schema(schema: &StructType) -> Option<StructType> {
     }
 }
 
-struct BaseStatsSelector<'a> {
+struct BaseStatsSelector<'a, 's> {
     column_names: Option<&'a [ColumnName]>,
     n_columns: Option<DataSkippingNumIndexedCols>,
     column_mapping_mode: ColumnMappingMode,
     required_physical_columns: &'a [ColumnName],
     added_columns: u64,
-    logical_path: Vec<String>,
-    physical_path: Vec<String>,
+    logical_path: Vec<&'s str>,
+    physical_path: Vec<&'s str>,
 }
 
-impl BaseStatsSelector<'_> {
+impl<'s> BaseStatsSelector<'_, 's> {
     fn limit_reached(&self) -> bool {
         matches!(
             self.n_columns,
@@ -402,17 +402,23 @@ impl BaseStatsSelector<'_> {
         )
     }
 
-    fn select_fields(&mut self, schema: &StructType) -> Vec<StructField> {
+    fn select_fields(&mut self, schema: &'s StructType) -> Vec<StructField> {
         let mut result = Vec::new();
+        let track_logical = self.column_names.is_some();
+        let track_physical = !self.required_physical_columns.is_empty();
         let required_case_insensitive = self.column_mapping_mode == ColumnMappingMode::None;
         for field in schema.fields() {
-            if self.limit_reached() && self.required_physical_columns.is_empty() {
+            if self.limit_reached() && !track_physical {
                 break;
             }
 
-            self.logical_path.push(field.name.clone());
-            self.physical_path
-                .push(field.physical_name(self.column_mapping_mode).to_string());
+            if track_logical {
+                self.logical_path.push(field.name.as_str());
+            }
+            if track_physical {
+                self.physical_path
+                    .push(field.physical_name(self.column_mapping_mode));
+            }
 
             let selected_field = match field.data_type() {
                 DataType::Struct(inner) => {
@@ -430,23 +436,22 @@ impl BaseStatsSelector<'_> {
                 }
                 data_type => {
                     let included_by_config = match self.column_names {
-                        Some(ns) => should_include_column(
-                            &ColumnName::new(self.logical_path.as_slice()),
-                            ns,
-                        ),
+                        Some(ns) => should_include_column(self.logical_path.as_slice(), ns),
                         None => !self.limit_reached(),
                     };
                     if included_by_config {
                         self.added_columns = self.added_columns.saturating_add(1);
                     }
-                    let included_by_required = self.required_physical_columns.iter().any(|req| {
-                        physical_path_starts_with(
-                            self.physical_path.as_slice(),
-                            req.path(),
-                            required_case_insensitive,
-                        )
-                    });
-                    (included_by_config || included_by_required).then(|| StructField {
+                    let included = included_by_config
+                        || (track_physical
+                            && self.required_physical_columns.iter().any(|req| {
+                                physical_path_starts_with(
+                                    self.physical_path.as_slice(),
+                                    req.path(),
+                                    required_case_insensitive,
+                                )
+                            }));
+                    included.then(|| StructField {
                         name: field.name.clone(),
                         data_type: data_type.clone(),
                         nullable: true,
@@ -455,8 +460,12 @@ impl BaseStatsSelector<'_> {
                 }
             };
 
-            self.logical_path.pop();
-            self.physical_path.pop();
+            if track_logical {
+                self.logical_path.pop();
+            }
+            if track_physical {
+                self.physical_path.pop();
+            }
 
             if let Some(selected_field) = selected_field {
                 result.push(selected_field);
@@ -535,15 +544,14 @@ fn min_max_stats_schema(schema: &StructType) -> Option<StructType> {
     }
 }
 
-fn should_include_column(column_name: &ColumnName, column_names: &[ColumnName]) -> bool {
-    column_names.iter().any(|name: &ColumnName| {
-        physical_path_starts_with(name.as_ref(), column_name.as_ref(), true)
-            || physical_path_starts_with(column_name.as_ref(), name.as_ref(), true)
-    })
+fn should_include_column(column_path: &[&str], column_names: &[ColumnName]) -> bool {
+    column_names
+        .iter()
+        .any(|name| physical_path_starts_with(column_path, name.path(), true))
 }
 
-pub(crate) fn physical_path_starts_with(
-    column_path: &[String],
+pub(crate) fn physical_path_starts_with<A: AsRef<str>>(
+    column_path: &[A],
     prefix: &[String],
     case_insensitive: bool,
 ) -> bool {
@@ -554,9 +562,9 @@ pub(crate) fn physical_path_starts_with(
             .zip(prefix)
             .all(|(column_part, prefix_part)| {
                 if case_insensitive {
-                    spark_case_insensitive_name_eq(column_part, prefix_part)
+                    spark_case_insensitive_name_eq(column_part.as_ref(), prefix_part)
                 } else {
-                    column_part == prefix_part
+                    column_part.as_ref() == prefix_part
                 }
             })
 }
@@ -1049,6 +1057,21 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(nested_names, vec!["col-y"]);
         }
+
+        // A nested stats column path ("s.y") must not falsely match a non-struct column named "s".
+        let flat_s_schema = StructType::try_new([StructField::nullable("s", DataType::LONG)])?;
+        let nested_stats_props = TableProperties {
+            data_skipping_stats_columns: Some(vec![ColumnName::new(["s", "y"])]),
+            ..Default::default()
+        };
+        let flat_stats = super::stats_schema(
+            &flat_s_schema,
+            &nested_stats_props,
+            ColumnMappingMode::None,
+            &[],
+        )?;
+        assert!(flat_stats.field(STATS_FIELD_MIN_VALUES).is_none());
+        assert!(flat_stats.field(STATS_FIELD_NULL_COUNT).is_none());
 
         // Non-eligible types get nullCount only, never empty minValues/maxValues structs.
         let non_eligible_schema = StructType::try_new([
