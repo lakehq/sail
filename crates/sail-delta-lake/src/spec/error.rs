@@ -15,7 +15,7 @@ use crate::spec::protocol::TableFeature;
 pub type DeltaResult<T> = Result<T, DeltaError>;
 
 /// Returns the names of the table features as the Delta protocol declares them.
-fn table_feature_names(features: &[TableFeature]) -> String {
+pub(crate) fn table_feature_names(features: &[TableFeature]) -> String {
     features
         .iter()
         .map(TableFeature::as_str)

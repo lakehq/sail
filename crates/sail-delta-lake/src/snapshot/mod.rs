@@ -1016,9 +1016,12 @@ fn optional_struct_child(array: &StructArray, name: &str) -> Option<(ArrayRef, b
 
 fn map_read_protocol_error(err: TransactionError) -> DeltaTableError {
     match err {
-        TransactionError::UnsupportedTableFeatures(features) => DeltaTableError::Unsupported(
-            format!("Reading this Delta table requires unsupported reader features: {features:?}"),
-        ),
+        TransactionError::UnsupportedTableFeatures(features) => {
+            DeltaTableError::Unsupported(format!(
+                "Reading this Delta table requires unsupported reader features: [{}]",
+                crate::spec::error::table_feature_names(&features)
+            ))
+        }
         TransactionError::CommitConflict(CommitConflictError::UnsupportedReaderVersion(
             version,
         )) => DeltaTableError::Unsupported(format!(
@@ -1932,7 +1935,8 @@ mod tests {
 
         assert!(matches!(
             err,
-            crate::spec::DeltaError::Unsupported(message) if message.contains("mystery")
+            crate::spec::DeltaError::Unsupported(message)
+                if message.contains("[mystery]") && !message.contains("Unknown(")
         ));
     }
 

@@ -80,9 +80,6 @@ pub struct WriterConfig {
     /// Columns that must always have stats collected (e.g. clustering columns),
     /// in addition to `stats_columns` or the first `num_indexed_cols` columns.
     pub required_stats_columns: Vec<ColumnName>,
-    /// Whether `required_stats_columns` should be matched case-insensitively
-    /// (true when column mapping is disabled).
-    pub required_stats_case_insensitive: bool,
     /// Top-level data columns that must not appear in Delta stats.
     pub stats_excluded_columns: HashSet<String>,
     /// Variant shredding behavior for data files written by this writer.
@@ -120,20 +117,14 @@ impl WriterConfig {
             num_indexed_cols,
             stats_columns,
             required_stats_columns: Vec::new(),
-            required_stats_case_insensitive: false,
             stats_excluded_columns,
             variant_shredding,
         }
     }
 
     /// Configure columns that must always have statistics collected (such as clustering columns).
-    pub fn with_required_stats_columns(
-        mut self,
-        required_stats_columns: Vec<ColumnName>,
-        case_insensitive: bool,
-    ) -> Self {
+    pub fn with_required_stats_columns(mut self, required_stats_columns: Vec<ColumnName>) -> Self {
         self.required_stats_columns = required_stats_columns;
-        self.required_stats_case_insensitive = case_insensitive;
         self
     }
 
@@ -302,10 +293,7 @@ impl DeltaWriter {
             self.config.stats_columns.clone(),
             self.config.stats_excluded_columns.clone(),
         )?
-        .with_required_stats_columns(
-            self.config.required_stats_columns.clone(),
-            self.config.required_stats_case_insensitive,
-        );
+        .with_required_stats_columns(self.config.required_stats_columns.clone());
 
         self.current_writer = Some(writer);
         Ok(())
@@ -384,7 +372,6 @@ pub struct PartitionWriter {
     num_indexed_cols: i32,
     stats_columns: Option<Vec<ColumnName>>,
     required_stats_columns: Vec<ColumnName>,
-    required_stats_case_insensitive: bool,
     stats_excluded_columns: HashSet<String>,
     repeated_null_counts: HashMap<ColumnName, u64>,
 }
@@ -415,7 +402,6 @@ impl PartitionWriter {
             num_indexed_cols,
             stats_columns,
             required_stats_columns: Vec::new(),
-            required_stats_case_insensitive: false,
             stats_excluded_columns,
             repeated_null_counts: HashMap::new(),
         };
@@ -425,13 +411,8 @@ impl PartitionWriter {
         Ok(writer)
     }
 
-    pub fn with_required_stats_columns(
-        mut self,
-        required_stats_columns: Vec<ColumnName>,
-        case_insensitive: bool,
-    ) -> Self {
+    pub fn with_required_stats_columns(mut self, required_stats_columns: Vec<ColumnName>) -> Self {
         self.required_stats_columns = required_stats_columns;
-        self.required_stats_case_insensitive = case_insensitive;
         self
     }
 
@@ -744,7 +725,6 @@ impl PartitionWriter {
             num_indexed_cols: self.num_indexed_cols,
             stats_columns: &self.stats_columns,
             required_stats_columns: &self.required_stats_columns,
-            required_stats_case_insensitive: self.required_stats_case_insensitive,
             stats_excluded_columns: &self.stats_excluded_columns,
         };
         create_add(
