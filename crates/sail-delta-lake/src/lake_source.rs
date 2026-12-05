@@ -18,9 +18,8 @@ use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::delta::{
-    DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY, DELTA_UNITY_TABLE_ID_OLD_KEY,
     DeltaCatalogManaged, DeltaCreatedVersion, DeltaMetadataInfo, DeltaProtocolInfo,
-    is_delta_coordinated_property, unity_table_id_value,
+    is_delta_coordinated_property, is_unity_table_id_key, unity_table_id_value,
 };
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, CatalogTableColumnIdentity, CommitAuthority, ExistingCatalogSchema,
@@ -1068,16 +1067,9 @@ async fn plan_delta_write_inner(
         return plan_err!("Cannot use overwriteSchema with dynamic partition overwrite");
     }
 
-    let partitions_match = |left: &[String], right: &[String]| {
-        left.len() == right.len()
-            && left
-                .iter()
-                .zip(right.iter())
-                .all(|(a, b)| spark_case_insensitive_name_eq(a, b))
-    };
     if let Some(existing_partitions) = &existing_partition_columns
         && !partition_by.is_empty()
-        && !partitions_match(&partition_by, existing_partitions)
+        && !partition_columns_match(&partition_by, existing_partitions)
     {
         match mode {
             PhysicalSinkMode::Append => {
@@ -1401,11 +1393,13 @@ impl DeltaLakeSource {
         // the catalog ratified.
         let replace_context =
             existing_catalog_managed_commit_context(lakehouse_table.as_ref()).filter(|_| replace);
-        let task_context = datafusion::execution::TaskContext::default()
-            .with_session_config(config.clone())
-            .with_runtime(runtime_env.clone());
-        let existing_table = if replace_context.is_some() {
-            Some(crate::ddl::open_table_with_files(&task_context, &path, replace_context).await?)
+        let task_context = replace_context.is_some().then(|| {
+            datafusion::execution::TaskContext::default()
+                .with_session_config(config.clone())
+                .with_runtime(runtime_env.clone())
+        });
+        let existing_table = if let Some(task_context) = task_context.as_ref() {
+            Some(crate::ddl::open_table_with_files(task_context, &path, replace_context).await?)
         } else {
             match open_table_with_object_store_and_table_config(
                 table_url.clone(),
@@ -1506,37 +1500,29 @@ impl DeltaLakeSource {
             && replace_context.is_none()
         {
             ensure_not_catalog_managed_delta(snapshot, "REPLACE TABLE without the catalog")?;
-            if replace && let Some(lakehouse) = lakehouse_table.as_ref() {
+        }
+        if replace && let Some(lakehouse) = lakehouse_table.as_ref() {
+            let baseline = if let Some(snapshot) = replace_snapshot.as_ref() {
+                replace_context
+                    .is_none()
+                    .then_some(NonCatalogManagedBaseline::Snapshot(snapshot))
+            } else {
+                existing_catalog_schema.map(NonCatalogManagedBaseline::CatalogFallback)
+            };
+            if let Some(baseline) = baseline {
                 let declared_partitions = partition_by
                     .iter()
                     .map(|field| field.column.clone())
                     .collect::<Vec<_>>();
                 ensure_non_catalog_managed_replace_keeps_schema(
                     lakehouse,
-                    NonCatalogManagedBaseline::Snapshot(snapshot),
+                    baseline,
                     &declared_schema,
                     &declared_partitions,
                     true,
                     false,
                 )?;
             }
-        } else if replace
-            && replace_snapshot.is_none()
-            && let Some(lakehouse) = lakehouse_table.as_ref()
-            && let Some(catalog_schema) = existing_catalog_schema
-        {
-            let declared_partitions = partition_by
-                .iter()
-                .map(|field| field.column.clone())
-                .collect::<Vec<_>>();
-            ensure_non_catalog_managed_replace_keeps_schema(
-                lakehouse,
-                NonCatalogManagedBaseline::CatalogFallback(catalog_schema),
-                &declared_schema,
-                &declared_partitions,
-                true,
-                false,
-            )?;
         }
 
         let (protocol, metadata) = create_table_protocol_and_metadata(CreateTableMetadataSpec {
@@ -1596,9 +1582,13 @@ impl DeltaLakeSource {
             );
         }
 
-        if let (Some(context), Some(snapshot)) = (replace_context, replace_snapshot.as_ref()) {
+        if let (Some(context), Some(snapshot), Some(task_context)) = (
+            replace_context,
+            replace_snapshot.as_ref(),
+            task_context.as_ref(),
+        ) {
             crate::ddl::commit(
-                &task_context,
+                task_context,
                 Some(context),
                 snapshot.clone(),
                 log_store,
@@ -2543,21 +2533,18 @@ fn apply_unity_required_properties(
 ) -> Result<()> {
     for (key, required) in unity_required_properties {
         let canonical_key = canonicalize_table_property_key(key).unwrap_or(key.as_str());
-        let mut matching_keys = Vec::new();
         for (existing_key, existing_value) in metadata_configuration.iter() {
-            if existing_key.eq_ignore_ascii_case(canonical_key) {
-                if !unity_fixed_property_matches(existing_value, required) {
-                    return plan_err!(
-                        "Unity Catalog requires the table property {key}={required} \
-                         for managed Delta tables, but it is set to {existing_value}"
-                    );
-                }
-                matching_keys.push(existing_key.clone());
+            if existing_key.eq_ignore_ascii_case(canonical_key)
+                && !unity_fixed_property_matches(existing_value, required)
+            {
+                return plan_err!(
+                    "Unity Catalog requires the table property {key}={required} \
+                     for managed Delta tables, but it is set to {existing_value}"
+                );
             }
         }
-        for existing_key in matching_keys {
-            metadata_configuration.remove(&existing_key);
-        }
+        metadata_configuration
+            .retain(|existing_key, _| !existing_key.eq_ignore_ascii_case(canonical_key));
         metadata_configuration.insert(canonical_key.to_string(), required.clone());
     }
     Ok(())
@@ -2584,6 +2571,9 @@ fn parse_unity_required_protocol(protocol: DeltaProtocolInfo) -> Result<Protocol
 
 /// Validates that the Delta protocol of a Unity Catalog managed table can be read and written.
 fn validate_unity_required_protocol(protocol: &Protocol) -> Result<()> {
+    crate::transaction::PROTOCOL
+        .validate_feature_lists(protocol)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let mut unsupported = crate::transaction::PROTOCOL
         .unsupported_reader_features(protocol)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -2903,7 +2893,7 @@ const ICT_ENABLEMENT_PROPERTIES: [&str; 2] = [
     "delta.inCommitTimestampEnablementTimestamp",
 ];
 
-pub(crate) fn is_delta_protocol_property(key: &str) -> bool {
+fn is_delta_protocol_property(key: &str) -> bool {
     key.eq_ignore_ascii_case("delta.minReaderVersion")
         || key.eq_ignore_ascii_case("delta.minWriterVersion")
         || key.to_ascii_lowercase().starts_with("delta.feature.")
@@ -2936,10 +2926,7 @@ fn validate_catalog_managed_replace_coordinated_properties(
         if !is_delta_coordinated_property(key) {
             continue;
         }
-        if key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY)
-            || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
-            || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_OLD_KEY)
-        {
+        if is_unity_table_id_key(key) {
             if existing_table_id.is_none_or(|expected| !value.eq_ignore_ascii_case(expected)) {
                 return plan_err!(
                     "Cannot alter managed Delta coordination property '{key}' during REPLACE"
@@ -2996,14 +2983,7 @@ fn delta_replace_configuration(
         // ones of the statement, matching Delta Spark `CreateDeltaTableCommand`.
         for (key, value) in snapshot.metadata().configuration() {
             if is_delta_replace_retained_property(key) {
-                let existing_keys: Vec<String> = configuration
-                    .keys()
-                    .filter(|existing_key| existing_key.eq_ignore_ascii_case(key))
-                    .cloned()
-                    .collect();
-                for existing_key in existing_keys {
-                    configuration.remove(&existing_key);
-                }
+                configuration.retain(|existing_key, _| !existing_key.eq_ignore_ascii_case(key));
                 configuration.insert(key.clone(), value.clone());
             }
         }
@@ -3379,11 +3359,7 @@ fn ensure_non_catalog_managed_replace_keeps_schema(
             catalog.partition_by.as_slice(),
         ),
     };
-    let same_partitioning = existing_partitions.len() == new_partition_columns.len()
-        && existing_partitions
-            .iter()
-            .zip(new_partition_columns)
-            .all(|(existing, new)| spark_case_insensitive_name_eq(existing, new));
+    let same_partitioning = partition_columns_match(existing_partitions, new_partition_columns);
     let same_columns = match existing_schema.as_ref() {
         None => true,
         Some(existing) => {
@@ -3458,6 +3434,14 @@ fn extract_table_comment(configuration: &mut HashMap<String, String>) -> Option<
     description
 }
 
+fn partition_columns_match(left: &[String], right: &[String]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| spark_case_insensitive_name_eq(a, b))
+}
+
 /// The table definition that a write gives an existing table that it replaces, from the
 /// properties of the statement, with the property rules of REPLACE.
 fn delta_write_replacement_from_layers(
@@ -3466,16 +3450,9 @@ fn delta_write_replacement_from_layers(
     option_properties: &[(String, String)],
     explicit_properties: &[(String, String)],
 ) -> Result<DeltaTableReplacement> {
-    let configuration = canonicalize_write_table_properties(option_properties, explicit_properties)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    delta_write_replacement_from_configuration(ctx, snapshot, configuration)
-}
-
-fn delta_write_replacement_from_configuration(
-    ctx: &dyn Session,
-    snapshot: &crate::table::DeltaSnapshot,
-    mut configuration: HashMap<String, String>,
-) -> Result<DeltaTableReplacement> {
+    let mut configuration =
+        canonicalize_write_table_properties(option_properties, explicit_properties)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
     validate_delta_retention_properties(ctx.config(), &configuration)?;
     let description = extract_table_comment(&mut configuration);
     let is_catalog_managed = snapshot.protocol().is_catalog_managed();

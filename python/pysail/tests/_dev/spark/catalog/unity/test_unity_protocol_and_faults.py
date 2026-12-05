@@ -16,7 +16,7 @@ import shutil
 import threading
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
 
 import pytest
@@ -31,6 +31,7 @@ from pysail.tests._dev.spark.catalog.unity.conftest import (
     _delta_commit_file,
     _location_to_path,
     _published_versions,
+    _rows,
     _staged_delta_commit_files,
     _table_location,
     _unity_table_info,
@@ -69,10 +70,10 @@ class _RecordedRequest:
 class UnityFaultProxy:
     """Thin HTTP reverse proxy over real OSS Unity Catalog with deterministic fault injection."""
 
-    _API_PREFIX = "/api/2.1/unity-catalog"
+    API_PREFIX = "/api/2.1/unity-catalog"
 
     def __init__(self, upstream_rest_url: str) -> None:
-        self._upstream = upstream_rest_url.rstrip("/")
+        self.upstream = upstream_rest_url.rstrip("/")
         self._lock = threading.Lock()
         self._rules: list[_FaultRule] = []
         self._records: list[_RecordedRequest] = []
@@ -110,7 +111,7 @@ class UnityFaultProxy:
                 }
                 return requests.request(
                     method=method,
-                    url=f"{proxy._upstream}{rel_path}",
+                    url=f"{proxy.upstream}{rel_path}",
                     headers=forward_headers,
                     data=req_body if req_body else None,
                     timeout=30,
@@ -135,7 +136,7 @@ class UnityFaultProxy:
                 parsed = urlsplit(self.path)
                 raw_path = parsed.path
                 query = f"?{parsed.query}" if parsed.query else ""
-                marker = proxy._API_PREFIX
+                marker = proxy.API_PREFIX
                 idx = raw_path.find(marker)
                 if idx < 0:
                     self._send_synthetic(404, b'{"error":"invalid proxy prefix"}', {})
@@ -144,7 +145,7 @@ class UnityFaultProxy:
                 raw_rel_path = raw_path[idx + len(marker) :] + query
                 rel_path = unquote(raw_path[idx + len(marker) :]) + query
 
-                rule = proxy._record_and_pop_rule(
+                rule = proxy.record_and_pop_rule(
                     _RecordedRequest(
                         route_tag=route_tag,
                         method=method,
@@ -178,19 +179,19 @@ class UnityFaultProxy:
                     return
                 self._write_upstream_response(self._forward(method, raw_rel_path, req_body))
 
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 self._handle("GET")
 
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 self._handle("POST")
 
-            def do_PUT(self) -> None:  # noqa: N802
+            def do_PUT(self) -> None:
                 self._handle("PUT")
 
-            def do_PATCH(self) -> None:  # noqa: N802
+            def do_PATCH(self) -> None:
                 self._handle("PATCH")
 
-            def do_DELETE(self) -> None:  # noqa: N802
+            def do_DELETE(self) -> None:
                 self._handle("DELETE")
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -203,9 +204,9 @@ class UnityFaultProxy:
         return int(self._server.server_address[1])
 
     def url_for(self, route_tag: str) -> str:
-        return f"http://127.0.0.1:{self.port}/{route_tag}{self._API_PREFIX}"
+        return f"http://127.0.0.1:{self.port}/{route_tag}{self.API_PREFIX}"
 
-    def _record_and_pop_rule(self, record: _RecordedRequest) -> _FaultRule | None:
+    def record_and_pop_rule(self, record: _RecordedRequest) -> _FaultRule | None:
         with self._lock:
             self._records.append(record)
             for idx, rule in enumerate(self._rules):
@@ -283,10 +284,6 @@ def remote(unity_fault_proxy: UnityFaultProxy) -> Generator[str, None, None]:
         },
     ) as server:
         yield server.remote
-
-
-def _rows(spark: SparkSession, query: str) -> list[tuple[Any, ...]]:
-    return [tuple(row) for row in spark.sql(query).collect()]
 
 
 def test_delta_api_probe_fallback_transient_and_user_agent_headers(

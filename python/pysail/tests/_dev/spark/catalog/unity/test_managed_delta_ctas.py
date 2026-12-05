@@ -298,11 +298,13 @@ def test_staged_managed_create_and_ctas_reject_conflicting_sail_property_aliases
     ]:
         table = f"{database}.t_{statement_kind}_{clause_name}_{alias_key}"
         files_before = _files_under(unity_storage_root)
+        sql = (
+            f"CREATE TABLE {table} (id INT) USING delta {clause}"
+            if statement_kind == "create"
+            else f"CREATE TABLE {table} USING delta {clause} AS SELECT 1 AS id"
+        )
         with pytest.raises(Exception, match=expected_error):
-            if statement_kind == "create":
-                spark.sql(f"CREATE TABLE {table} (id INT) USING delta {clause}")
-            else:
-                spark.sql(f"CREATE TABLE {table} USING delta {clause} AS SELECT 1 AS id")
+            spark.sql(sql)
         _assert_not_registered(spark, unity_rest_url, table)
         assert _files_under(unity_storage_root) == files_before
 

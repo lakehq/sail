@@ -262,9 +262,7 @@ impl DeltaTableReplacement {
             .collect();
         Ok(())
     }
-}
 
-impl DeltaTableReplacement {
     /// Gives the replaced table the column mapping mode of the statement, and writes the
     /// data with it. As in REPLACE without a query, the columns get new physical names, and
     /// column IDs after the IDs that the table has used.

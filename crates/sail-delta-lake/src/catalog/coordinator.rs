@@ -1113,7 +1113,6 @@ mod tests {
     }
 
     fn log_file(name: &str) -> Path {
-        let name = name.trim_end_matches('!');
         match name.split_once('.') {
             Some((version, id)) => Path::from(format!(
                 "_delta_log/_staged_commits/{:020}.{id}.json",

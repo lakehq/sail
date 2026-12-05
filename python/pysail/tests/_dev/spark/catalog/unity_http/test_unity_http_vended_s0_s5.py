@@ -696,8 +696,7 @@ def test_unity_vended_rejects_all_32_whatwg_traversal_prefixes(
 def test_unity_case_insensitive_owner_eviction_on_drop_table(
     local_vended_env: tuple[CloudHttpHarness, UnityCatalogHttpHarness, UnityCatalogHttpHarness, str],
 ) -> None:
-    """Covers `remove_table_storage_credentials_is_case_insensitive_on_owner_name`:
-    installing credentials via `MixedSchema.MixedCaseItems` and dropping via `mixedschema.mixedcaseitems`
+    """Installing credentials via `MixedSchema.MixedCaseItems` and dropping via `mixedschema.mixedcaseitems`
     evicts the vended store immediately."""
     cloud, uc, _, remote = local_vended_env
     cloud.reset(clear_objects=True)

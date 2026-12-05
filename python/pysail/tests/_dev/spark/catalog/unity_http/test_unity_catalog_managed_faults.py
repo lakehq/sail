@@ -127,10 +127,8 @@ def _register_cm_table(
     location: str,
     *,
     catalog: str = "main",
-    rows: dict[str, list[Any]] | None = None,
     extra_config: dict[str, str] | None = None,
     latest_table_version: int = 0,
-    omit_latest_table_version: bool = False,
     max_unbackfilled_commits: int | None = None,
     preview_commits_page_size: int | None = None,
 ) -> str:
@@ -141,7 +139,7 @@ def _register_cm_table(
         catalog_managed=True,
         table_id=tid,
         extra_config=extra_config,
-        initial_rows=rows or {"id": [1], "val": ["v0"]},
+        initial_rows={"id": [1], "val": ["v0"]},
         data_schema=_SCHEMA_ID_VAL,
     )
     uc.put_table(
@@ -158,7 +156,6 @@ def _register_cm_table(
             **(extra_config or {}),
         },
         latest_table_version=latest_table_version,
-        omit_latest_table_version=omit_latest_table_version,
         max_unbackfilled_commits=max_unbackfilled_commits,
         preview_commits_page_size=preview_commits_page_size,
     )

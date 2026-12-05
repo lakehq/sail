@@ -217,7 +217,7 @@ where
 }
 
 impl UnityCatalogProvider {
-    pub(super) fn delta_commit_api_cell(
+    fn delta_commit_api_cell(
         &self,
         catalog_name: &str,
     ) -> CatalogResult<Arc<OnceCell<DeltaCommitApi>>> {
@@ -260,36 +260,39 @@ impl UnityCatalogProvider {
         schema_name: &str,
         table: &str,
     ) -> CatalogResult<ResolvedDeltaCommitApi> {
-        if let Some(api) = self.fixed_delta_commit_api {
-            return match api {
-                DeltaCommitApi::V1 => Ok(ResolvedDeltaCommitApi::V1 {
-                    client: self.get_delta_client().await?,
-                    probed_table: None,
-                }),
-                DeltaCommitApi::Preview => Ok(ResolvedDeltaCommitApi::Preview),
-            };
-        }
-        let cell = self.delta_commit_api_cell(catalog_name)?;
-        if let Some(api) = cell.get().copied() {
-            return match api {
-                DeltaCommitApi::V1 => Ok(ResolvedDeltaCommitApi::V1 {
-                    client: self.get_delta_client().await?,
-                    probed_table: None,
-                }),
-                DeltaCommitApi::Preview => Ok(ResolvedDeltaCommitApi::Preview),
-            };
-        }
-        let client = self.get_delta_client().await?;
-        let (api, probed_table) = self
-            .init_delta_commit_api_with_probe(&cell, &client, catalog_name, schema_name, table)
-            .await?;
-        match api {
-            DeltaCommitApi::V1 => Ok(ResolvedDeltaCommitApi::V1 {
-                client,
-                probed_table: probed_table.map(Box::new),
-            }),
-            DeltaCommitApi::Preview => Ok(ResolvedDeltaCommitApi::Preview),
-        }
+        let api = if let Some(api) = self.fixed_delta_commit_api {
+            api
+        } else {
+            let cell = self.delta_commit_api_cell(catalog_name)?;
+            if let Some(api) = cell.get().copied() {
+                api
+            } else {
+                let client = self.get_delta_client().await?;
+                let (api, probed_table) = self
+                    .init_delta_commit_api_with_probe(
+                        &cell,
+                        &client,
+                        catalog_name,
+                        schema_name,
+                        table,
+                    )
+                    .await?;
+                return Ok(match api {
+                    DeltaCommitApi::V1 => ResolvedDeltaCommitApi::V1 {
+                        client,
+                        probed_table: probed_table.map(Box::new),
+                    },
+                    DeltaCommitApi::Preview => ResolvedDeltaCommitApi::Preview,
+                });
+            }
+        };
+        Ok(match api {
+            DeltaCommitApi::V1 => ResolvedDeltaCommitApi::V1 {
+                client: self.get_delta_client().await?,
+                probed_table: None,
+            },
+            DeltaCommitApi::Preview => ResolvedDeltaCommitApi::Preview,
+        })
     }
 
     /// Determines which API the catalog has for Delta tables with per-catalog single-flight
@@ -501,7 +504,7 @@ impl UnityCatalogProvider {
 }
 
 /// Whether the table properties state that the table is catalog-managed.
-pub(super) fn is_catalog_managed_property(key: &str, value: Option<&str>) -> bool {
+fn is_catalog_managed_property(key: &str, value: Option<&str>) -> bool {
     key.eq_ignore_ascii_case("delta.feature.catalogManaged")
         && value.is_some_and(|value| value.eq_ignore_ascii_case("supported"))
 }
@@ -509,7 +512,7 @@ pub(super) fn is_catalog_managed_property(key: &str, value: Option<&str>) -> boo
 /// Whether the table loaded via the Delta REST API is catalog-managed, which it is if and
 /// only if its properties have the `delta.feature.catalogManaged` property with the
 /// `supported` value.
-pub(super) fn is_catalog_managed_load_table(response: &delta_gen::DeltaLoadTableResponse) -> bool {
+fn is_catalog_managed_load_table(response: &delta_gen::DeltaLoadTableResponse) -> bool {
     response
         .metadata
         .properties

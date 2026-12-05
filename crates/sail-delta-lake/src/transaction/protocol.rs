@@ -200,7 +200,7 @@ impl ProtocolChecker {
         Ok(())
     }
 
-    fn unsupported_reader_features(
+    pub(crate) fn unsupported_reader_features(
         &self,
         protocol: &Protocol,
     ) -> Result<Vec<TableFeature>, TransactionError> {
@@ -213,7 +213,7 @@ impl ProtocolChecker {
             .collect::<Vec<_>>())
     }
 
-    fn unsupported_writer_features(
+    pub(crate) fn unsupported_writer_features(
         &self,
         protocol: &Protocol,
     ) -> Result<Vec<TableFeature>, TransactionError> {

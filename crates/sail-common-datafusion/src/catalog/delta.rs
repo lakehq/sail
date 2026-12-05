@@ -160,11 +160,16 @@ pub struct DeltaCatalogState {
     pub registered_before_log: bool,
 }
 
-/// Properties that bind a Delta log to a catalog or commit coordinator.
-pub fn is_delta_coordinated_property(key: &str) -> bool {
+/// Properties that carry the Unity Catalog table UUID in Delta table metadata.
+pub fn is_unity_table_id_key(key: &str) -> bool {
     key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY)
         || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
         || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_OLD_KEY)
+}
+
+/// Properties that bind a Delta log to a catalog or commit coordinator.
+pub fn is_delta_coordinated_property(key: &str) -> bool {
+    is_unity_table_id_key(key)
         || key
             .to_ascii_lowercase()
             .starts_with("delta.coordinatedcommits.")

@@ -220,6 +220,12 @@ impl TableProperties {
     }
 }
 
+fn starts_with_ascii_ignore_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 pub fn canonicalize_and_validate_table_properties<K, V, I>(
     properties: I,
 ) -> DeltaResult<HashMap<String, String>>
@@ -233,11 +239,7 @@ where
         let raw_key = key.as_ref();
         let key = if let Some(canonical) = canonicalize_table_property_key(raw_key) {
             canonical.to_string()
-        } else if raw_key
-            .as_bytes()
-            .get(..14)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"delta.feature."))
-        {
+        } else if starts_with_ascii_ignore_case(raw_key, "delta.feature.") {
             raw_key.to_ascii_lowercase()
         } else {
             raw_key.to_string()
@@ -415,23 +417,17 @@ pub fn route_table_property_key(key: &str) -> Option<String> {
         return Some(canonical.to_string());
     }
 
-    if key
-        .as_bytes()
-        .get(..14)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"delta.feature."))
-    {
+    if starts_with_ascii_ignore_case(key, "delta.feature.") {
         return Some(key.to_ascii_lowercase());
     }
 
-    if key
-        .as_bytes()
-        .get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"delta."))
-    {
+    if starts_with_ascii_ignore_case(key, "delta.") {
         if key.starts_with("delta.") {
             return Some(key.to_string());
         }
-        return key.get(6..).map(|rest| format!("delta.{rest}"));
+        return key
+            .get("delta.".len()..)
+            .map(|rest| format!("delta.{rest}"));
     }
 
     None

@@ -283,7 +283,7 @@ fn spark_data_type_json(
 /// Converts the data type to the type of a column in Unity Catalog.
 /// The variant type is the struct of its storage fields unless the server is known
 /// to have the variant type.
-pub(crate) fn data_type_to_unity_type(
+fn data_type_to_unity_type(
     data_type: &DataType,
     variant_type: bool,
 ) -> CatalogResult<UnityColumnType> {

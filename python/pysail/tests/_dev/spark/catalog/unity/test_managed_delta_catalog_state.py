@@ -18,6 +18,7 @@ from pysail.tests._dev.spark.catalog.unity.conftest import (
     _delta_commit_actions,
     _location_to_path,
     _published_versions,
+    _rows,
     _table_location,
     _unity_table_info,
 )
@@ -31,10 +32,6 @@ if TYPE_CHECKING:
 def _in_commit_timestamp(location: Path, version: int) -> int:
     (commit_info,) = _actions(_delta_commit_actions(location, version), "commitInfo")
     return commit_info["inCommitTimestamp"]
-
-
-def _rows(spark: SparkSession, query: str) -> list[tuple]:
-    return [tuple(row) for row in spark.sql(query).collect()]
 
 
 def test_metadata_changes_are_in_unity_catalog(

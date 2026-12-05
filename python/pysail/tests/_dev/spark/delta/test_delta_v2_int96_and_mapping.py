@@ -127,7 +127,7 @@ def _create_v2_checkpoint_table_with_int96_sidecar(
         sidecar_rows.append((fname, min_ts, max_ts, data_file.stat().st_size))
 
     _write_int96_sidecar(sidecars[0], sidecar_rows, footer_kv=footer_kv)
-    # Remove v0/v1 JSON commits before checkpoint v1 so replay MUST rely on the v2 checkpoint + INT96 sidecar.
+    # Verify the v2 checkpoint manifest exists so replay reads the rewritten INT96 sidecar.
     ckpt_files = sorted((table_dir / "_delta_log").glob("*.checkpoint.*"))
     assert ckpt_files, "expected v2 checkpoint manifest file"
 

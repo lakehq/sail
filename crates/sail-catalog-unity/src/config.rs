@@ -287,7 +287,7 @@ pub(crate) fn user_agent_header_or_default(
 /// The value is a list of products as in RFC 9110, such as `MyEngine/1.2 MyConnector/0.4`.
 /// It is sent as it is, so only an empty value and a value that cannot be a header value
 /// are refused.
-pub(crate) fn user_agent_header(value: &str) -> CatalogResult<reqwest::header::HeaderValue> {
+fn user_agent_header(value: &str) -> CatalogResult<reqwest::header::HeaderValue> {
     if value.trim().is_empty() {
         return Err(CatalogError::InvalidArgument(
             "The Unity Catalog option `user_agent` must not be empty".to_string(),

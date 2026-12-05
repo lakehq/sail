@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use sail_common_datafusion::catalog::delta::{
-    DELTA_TABLE_TYPE_VALUE, DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY,
-    DELTA_UNITY_TABLE_ID_OLD_KEY, unity_table_id_value,
+    DELTA_TABLE_TYPE_VALUE, DELTA_UNITY_TABLE_ID_KEY, is_unity_table_id_key, unity_table_id_value,
 };
 use sail_common_datafusion::catalog::{CatalogPartitionField, TableColumnStatus, TableKind};
 
@@ -72,9 +71,7 @@ pub(crate) fn is_unity_catalog_response_property(key: &str) -> bool {
             | "table_type"
             | "updated_at"
             | "updated_by"
-    ) || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY)
-        || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
-        || key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_OLD_KEY)
+    ) || is_unity_table_id_key(key)
 }
 
 pub(crate) fn protocol_with_catalog_managed(protocol: &Protocol) -> Protocol {

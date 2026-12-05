@@ -440,6 +440,7 @@ impl PlanResolver<'_> {
                     }
                     mode => mode,
                 };
+                let is_replace = matches!(mode, WriteMode::Replace { .. });
 
                 // Return early if the target exists and the mode says to skip
                 if matches!(mode, WriteMode::IgnoreIfExists) && info.is_some() {
@@ -615,7 +616,7 @@ impl PlanResolver<'_> {
                         });
                     if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
                         if write_format.eq_ignore_ascii_case("iceberg")
-                            && matches!(mode, WriteMode::Replace { .. })
+                            && is_replace
                             && let Some(requested) = requested_location.as_deref()
                             && requested != location.as_str()
                         {
@@ -751,7 +752,6 @@ impl PlanResolver<'_> {
                         .ctx
                         .extension::<DataSourceRegistry>()?
                         .get_data_source_if_registered(&write_format)?;
-                    let is_replace = matches!(mode, WriteMode::Replace { .. });
                     if let Some(data_source) = data_source.as_ref() {
                         data_source.validate_write_options(
                             &self.ctx.state(),
@@ -761,7 +761,7 @@ impl PlanResolver<'_> {
                     }
                     let manager = self.ctx.extension::<CatalogManager>()?;
                     if write_format.eq_ignore_ascii_case("delta")
-                        && matches!(mode, WriteMode::Replace { .. })
+                        && is_replace
                         && info.is_some()
                         && let Ok(lookup) =
                             Self::lookup_catalog_table(&manager, &catalog_table, state).await
@@ -882,7 +882,9 @@ impl PlanResolver<'_> {
                                         .as_ref()
                                         .and_then(|binding| {
                                             manager
-                                                .catalog_capabilities(&binding.catalog_provider_id.0)
+                                                .catalog_capabilities(
+                                                    &binding.catalog_provider_id.0,
+                                                )
                                                 .ok()
                                         })
                                         .is_some_and(|capabilities| {
@@ -1007,7 +1009,7 @@ impl PlanResolver<'_> {
                             // preserve the existing catalog entry as well as the data.
                             skip_preconditions_on_empty_exec = info.is_some()
                                 && write_format.eq_ignore_ascii_case("delta")
-                                && matches!(mode, WriteMode::Replace { .. });
+                                && is_replace;
                             let command = CatalogCommand::CreateTable {
                                 table: catalog_table,
                                 options: create_options,

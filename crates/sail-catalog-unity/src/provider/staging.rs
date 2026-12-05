@@ -16,8 +16,8 @@ use sail_catalog::provider::{
 };
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
-    DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY, DELTA_UNITY_TABLE_ID_OLD_KEY,
-    DeltaCatalogManaged, DeltaCreatedVersion, DeltaProtocolInfo, unity_table_id_value,
+    DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY, DeltaCatalogManaged,
+    DeltaCreatedVersion, DeltaProtocolInfo, is_unity_table_id_key, unity_table_id_value,
 };
 use sail_common_datafusion::catalog::{
     CommitAuthority, ExistingCatalogSchema, LakehouseFormat, LakehouseOperation,
@@ -49,7 +49,7 @@ struct StagedCreateTableContext<'a> {
 }
 
 /// The staged table metadata returned by `POST /delta/v1/.../staging-tables`.
-pub(super) struct DeltaStagedTable {
+struct DeltaStagedTable {
     pub table_id: String,
     pub location: String,
     pub properties: Vec<(String, String)>,
@@ -336,12 +336,10 @@ impl UnityCatalogProvider {
         );
         if is_catalog_managed
             && let Some(expected_id) = existing_table_id
-            && let Some((key, _)) = definition.properties.iter().find(|(k, v)| {
-                (k.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY)
-                    || k.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
-                    || k.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_OLD_KEY))
-                    && !v.eq_ignore_ascii_case(expected_id)
-            })
+            && let Some((key, _)) = definition
+                .properties
+                .iter()
+                .find(|(k, v)| is_unity_table_id_key(k) && !v.eq_ignore_ascii_case(expected_id))
         {
             return Err(CatalogError::InvalidArgument(format!(
                 "Unity Catalog cannot change table property {key} during REPLACE"
@@ -512,11 +510,7 @@ impl UnityCatalogProvider {
         } = response;
         let mut properties = properties
             .into_iter()
-            .filter(|(key, _)| {
-                !key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY)
-                    && !key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
-                    && !key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_OLD_KEY)
-            })
+            .filter(|(key, _)| !is_unity_table_id_key(key))
             .collect::<Vec<_>>();
         // Collect non-null server-required properties (excluding Unity table ID keys)
         // verbatim for `sail-delta-lake`, which canonicalizes Delta property aliases and
@@ -526,12 +520,10 @@ impl UnityCatalogProvider {
             .unwrap_or_default()
             .into_iter()
             .filter_map(|(key, required)| {
-                (!key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_KEY)
-                    && !key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_LEGACY_KEY)
-                    && !key.eq_ignore_ascii_case(DELTA_UNITY_TABLE_ID_OLD_KEY))
-                .then_some(required)
-                .flatten()
-                .map(|value| (key, value))
+                (!is_unity_table_id_key(&key))
+                    .then_some(required)
+                    .flatten()
+                    .map(|value| (key, value))
             })
             .collect();
         let initial_credentials =
@@ -738,7 +730,7 @@ impl UnityCatalogProvider {
 
 /// Builds the create table request of the Delta REST API for a staged managed Delta table
 /// from version 0 of the table.
-pub(super) fn delta_create_table_request(
+fn delta_create_table_request(
     table: &str,
     location: String,
     comment: Option<String>,
@@ -797,7 +789,7 @@ pub(super) fn delta_create_table_request(
 /// Whether the two locations refer to the same storage directory, normalizing equivalent
 /// cloud schemes (`s3a`/`s3`, `gcs`/`gs`, `abfss`/`abfs`, `wasbs`/`wasb`), trailing slashes,
 /// and local paths with or without the `file` scheme.
-pub(super) fn is_same_location(left: &str, right: &str) -> bool {
+fn is_same_location(left: &str, right: &str) -> bool {
     let normalize = |location: &str| {
         let trimmed = location.trim();
         if trimmed.starts_with('/') {

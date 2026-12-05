@@ -9,7 +9,7 @@ import json
 import time
 import uuid
 from typing import TYPE_CHECKING
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
 import pyarrow.parquet as pq
 import pytest
@@ -21,13 +21,13 @@ from pysail.tests._dev.spark.catalog.unity.conftest import (
     _actions,
     _columns,
     _create_table_with_table_api,
+    _create_unity_managed_delta_table,
     _delta_api_table,
     _location_to_path,
     _table_location,
     _unity_column,
     _unity_table_info,
     _unity_table_parts,
-    _write_seed_delta_log,
 )
 from pysail.tests._dev.spark.delta.utils import _commits
 
@@ -798,91 +798,18 @@ def _register_seeded_cm_table_with_ict_enablement(
     delta_api: bool,
 ) -> tuple[Path, str, str]:
     """Register a catalog-managed Delta table carrying ICT enablement properties at v0."""
-    catalog_name, schema_name, name = _unity_table_parts(table_name)
     columns = [_unity_column("id", "INT", 0), _unity_column("name", "STRING", 1)]
     enablement_ts = str(int(time.time() * 1000) - 5_000)
-
-    if delta_api:
-        schema_url = (
-            f"{unity_rest_url}/delta/v1/catalogs/{quote(catalog_name, safe='')}/schemas/{quote(schema_name, safe='')}"
-        )
-        staging = requests.post(f"{schema_url}/staging-tables", json={"name": name}, timeout=10)
-        staging.raise_for_status()
-        staged = staging.json()
-        table_id = staged["table-id"]
-        staging_location = staged["location"]
-        required_protocol = staged["required-protocol"]
-        reader_features = sorted(required_protocol.get("reader-features") or [])
-        writer_features = sorted(required_protocol.get("writer-features") or [])
-        properties = {k: v for k, v in (staged.get("required-properties") or {}).items() if v is not None}
-        properties["io.unitycatalog.tableId"] = table_id
-        properties["delta.inCommitTimestampEnablementVersion"] = "0"
-        properties["delta.inCommitTimestampEnablementTimestamp"] = enablement_ts
-        path = _location_to_path(staging_location)
-        timestamp = _write_seed_delta_log(
-            path,
-            table_id,
-            protocol={
-                "minReaderVersion": required_protocol["min-reader-version"],
-                "minWriterVersion": required_protocol["min-writer-version"],
-                "readerFeatures": reader_features,
-                "writerFeatures": writer_features,
-            },
-            configuration=properties,
-        )
-        created = requests.post(
-            f"{schema_url}/tables",
-            json={
-                "name": name,
-                "location": staging_location,
-                "table-type": "MANAGED",
-                "columns": {
-                    "type": "struct",
-                    "fields": [
-                        {
-                            "name": column["name"],
-                            "type": json.loads(column["type_json"]),
-                            "nullable": column["nullable"],
-                            "metadata": {},
-                        }
-                        for column in columns
-                    ],
-                },
-                "protocol": {
-                    "min-reader-version": required_protocol["min-reader-version"],
-                    "min-writer-version": required_protocol["min-writer-version"],
-                    "reader-features": reader_features,
-                    "writer-features": writer_features,
-                },
-                "properties": properties,
-                "last-commit-timestamp-ms": timestamp,
-            },
-            timeout=10,
-        )
-        created.raise_for_status()
-        return path, table_id, enablement_ts
-
-    staging = requests.post(
-        f"{unity_rest_url}/staging-tables",
-        json={"name": name, "catalog_name": catalog_name, "schema_name": schema_name},
-        timeout=10,
+    path, table_id = _create_unity_managed_delta_table(
+        table_name,
+        unity_rest_url,
+        columns,
+        delta_api=delta_api,
+        extra_properties={
+            "delta.inCommitTimestampEnablementVersion": "0",
+            "delta.inCommitTimestampEnablementTimestamp": enablement_ts,
+        },
     )
-    staging.raise_for_status()
-    staged = staging.json()
-    table_id = staged["id"]
-    staging_location = staged["staging_location"]
-    path = _location_to_path(staging_location)
-    configuration = {
-        "delta.feature.catalogManaged": "supported",
-        "delta.enableInCommitTimestamps": "true",
-        "delta.inCommitTimestampEnablementVersion": "0",
-        "delta.inCommitTimestampEnablementTimestamp": enablement_ts,
-        "io.unitycatalog.tableId": table_id,
-    }
-    _write_seed_delta_log(path, table_id, configuration=configuration)
-    _create_table_with_table_api(
-        unity_rest_url, table_name, staging_location, columns, configuration
-    ).raise_for_status()
     return path, table_id, enablement_ts
 
 
@@ -926,7 +853,7 @@ def test_overwrite_and_replace_empty_external_partitioned_table_catalog_fallback
     unity_storage_root: Path,
     database: str,
 ) -> None:
-    """CR-A5-2: External partitioned UC tables with no `_delta_log` enforce CatalogFallback accurately."""
+    """External partitioned UC tables with no `_delta_log` enforce CatalogFallback accurately."""
     part_columns = [
         _table_api_column("id", "INT", 0),
         _table_api_column("p", "STRING", 1, partition_index=0),
@@ -1123,7 +1050,7 @@ def test_catalog_managed_replace_rejects_ict_enablement_and_feature_overrides(
     unity_uses_delta_api: bool,  # noqa: FBT001
     database: str,
 ) -> None:
-    """Sweep-1F-1: CM REPLACE rejects overrides of ICT enablement, catalogManaged, and tableId properties."""
+    """CM REPLACE rejects overrides of ICT enablement, catalogManaged, and tableId properties."""
     # 1. Natural catalog-managed table created via SQL.
     natural = f"{database}.cm_natural_guard"
     spark.sql(f"CREATE TABLE {natural} (id INT, name STRING) USING delta")
@@ -1209,7 +1136,7 @@ def test_empty_replace_preserves_metadata_id_column_metadata_and_strips_protocol
     unity_rest_url: str,
     database: str,
 ) -> None:
-    """Sweep-1F-2 + Sweep-1C-2 + Sweep-1F-3: Empty & query REPLACE preserve metaData.id, strip delta.feature.*, keep comments."""
+    """Empty & query REPLACE preserve metaData.id, strip delta.feature.*, and keep comments."""
     table = f"{database}.cm_meta_id_and_strip"
     spark.sql(
         f"CREATE TABLE {table} (id INT COMMENT 'orig id', name STRING) USING delta "
@@ -1268,7 +1195,7 @@ def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
     unity_rest_url: str,
     database: str,
 ) -> None:
-    """Dup-PR3-H2 + ADD CONSTRAINT + non-CM managed REPLACE schema preservation."""
+    """Non-CM managed UC table ALTER, ADD CONSTRAINT, and schema-preserving REPLACE."""
     # 1. Non-CM managed UC table: ALTER ICT & ADD CONSTRAINT succeed, schema-changing REPLACE is rejected.
     non_cm = f"{database}.non_cm_managed"
     non_cm_loc, _ = _register_non_cm_managed_delta_table(unity_rest_url, non_cm)

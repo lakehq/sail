@@ -308,7 +308,7 @@ fn legacy_delta_commit(commit: DeltaCatalogCommit) -> CatalogResult<r#gen::Delta
 /// Converts a Delta commit to an update table request of the Delta REST API.
 /// The changes of the commit to the metadata and the protocol of the table are sent with
 /// the commit, so that the table in the catalog stays consistent with the Delta log.
-pub(super) fn delta_update_table_request(
+fn delta_update_table_request(
     commit: DeltaCatalogCommit,
 ) -> CatalogResult<delta_gen::DeltaUpdateTableRequest> {
     let DeltaCatalogCommit {
@@ -365,7 +365,7 @@ pub(super) fn delta_update_table_request(
 
 /// Adds the updates of the Delta REST API for the differences between two metadata actions
 /// of the Delta log.
-pub(super) fn delta_metadata_updates(
+fn delta_metadata_updates(
     base: &DeltaMetadataInfo,
     metadata: &DeltaMetadataInfo,
     updates: &mut Vec<delta_gen::DeltaTableUpdate>,

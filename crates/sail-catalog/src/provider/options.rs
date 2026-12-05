@@ -94,13 +94,39 @@ impl fmt::Debug for StagedTableCreate {
     }
 }
 
+#[derive(PartialEq, Eq, Hash, PartialOrd)]
+struct StagedTableCreateStructuralFields<'a> {
+    staging_table_id: &'a Option<String>,
+    properties: &'a Vec<(String, String)>,
+    required_properties: &'a BTreeMap<String, String>,
+    required_protocol: &'a Option<DeltaProtocolInfo>,
+    created_metadata: &'a Option<DeltaCreatedVersion>,
+}
+
+impl StagedTableCreate {
+    #[inline]
+    fn structural_fields(&self) -> StagedTableCreateStructuralFields<'_> {
+        let Self {
+            staging_table_id,
+            properties,
+            required_properties,
+            required_protocol,
+            created_metadata,
+            initial_credentials: _,
+        } = self;
+        StagedTableCreateStructuralFields {
+            staging_table_id,
+            properties,
+            required_properties,
+            required_protocol,
+            created_metadata,
+        }
+    }
+}
+
 impl PartialEq for StagedTableCreate {
     fn eq(&self, other: &Self) -> bool {
-        self.staging_table_id == other.staging_table_id
-            && self.properties == other.properties
-            && self.required_properties == other.required_properties
-            && self.required_protocol == other.required_protocol
-            && self.created_metadata == other.created_metadata
+        self.structural_fields() == other.structural_fields()
     }
 }
 
@@ -108,30 +134,14 @@ impl Eq for StagedTableCreate {}
 
 impl Hash for StagedTableCreate {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.staging_table_id.hash(state);
-        self.properties.hash(state);
-        self.required_properties.hash(state);
-        self.required_protocol.hash(state);
-        self.created_metadata.hash(state);
+        self.structural_fields().hash(state);
     }
 }
 
 impl PartialOrd for StagedTableCreate {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (
-            &self.staging_table_id,
-            &self.properties,
-            &self.required_properties,
-            &self.required_protocol,
-            &self.created_metadata,
-        )
-            .partial_cmp(&(
-                &other.staging_table_id,
-                &other.properties,
-                &other.required_properties,
-                &other.required_protocol,
-                &other.created_metadata,
-            ))
+        self.structural_fields()
+            .partial_cmp(&other.structural_fields())
     }
 }
 

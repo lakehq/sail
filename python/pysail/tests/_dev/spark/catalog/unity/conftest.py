@@ -11,7 +11,7 @@ import json
 import time
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote, urlparse
 
 import pyarrow.parquet as pq
@@ -239,16 +239,22 @@ def _unity_column(name: str, type_name: str, position: int) -> dict:
     }
 
 
+def _rows(spark: SparkSession, query: str) -> list[tuple[Any, ...]]:
+    return [tuple(row) for row in spark.sql(query).collect()]
+
+
 def _create_unity_managed_delta_table(
     table_name: str,
     unity_rest_url: str,
     columns: list[dict],
     *,
     delta_api: bool,
-) -> None:
+    extra_properties: dict[str, str] | None = None,
+) -> tuple[Path, str]:
     if delta_api:
-        _create_unity_managed_delta_table_with_delta_api(table_name, unity_rest_url, columns)
-        return
+        return _create_unity_managed_delta_table_with_delta_api(
+            table_name, unity_rest_url, columns, extra_properties=extra_properties
+        )
     catalog_name, schema_name, name = _unity_table_parts(table_name)
     staging_response = requests.post(
         f"{unity_rest_url}/staging-tables",
@@ -263,9 +269,23 @@ def _create_unity_managed_delta_table(
     staging_table = staging_response.json()
     table_id = staging_table["id"]
     staging_location = staging_table["staging_location"]
-    _write_seed_delta_log(_location_to_path(staging_location), table_id)
+    path = _location_to_path(staging_location)
+    configuration = (
+        {
+            "delta.feature.catalogManaged": "supported",
+            "delta.enableInCommitTimestamps": "true",
+            "io.unitycatalog.tableId": table_id,
+            **extra_properties,
+        }
+        if extra_properties is not None
+        else None
+    )
+    _write_seed_delta_log(path, table_id, configuration=configuration)
 
-    _create_table_with_table_api(unity_rest_url, table_name, staging_location, columns).raise_for_status()
+    _create_table_with_table_api(
+        unity_rest_url, table_name, staging_location, columns, configuration
+    ).raise_for_status()
+    return path, table_id
 
 
 def _create_table_with_table_api(
@@ -295,7 +315,9 @@ def _create_unity_managed_delta_table_with_delta_api(
     table_name: str,
     unity_rest_url: str,
     columns: list[dict],
-) -> None:
+    *,
+    extra_properties: dict[str, str] | None = None,
+) -> tuple[Path, str]:
     """Create the table the way the servers with the Delta REST API expect.
 
     The server names the protocol and the properties of the table when the table is staged,
@@ -317,8 +339,11 @@ def _create_unity_managed_delta_table_with_delta_api(
         key: value for key, value in (staging_table.get("required-properties") or {}).items() if value is not None
     }
     properties["io.unitycatalog.tableId"] = table_id
+    if extra_properties:
+        properties.update(extra_properties)
+    path = _location_to_path(staging_location)
     timestamp = _write_seed_delta_log(
-        _location_to_path(staging_location),
+        path,
         table_id,
         protocol={
             "minReaderVersion": required_protocol["min-reader-version"],
@@ -364,6 +389,7 @@ def _create_unity_managed_delta_table_with_delta_api(
         # of the same server does when the table has the table ID as a property.
         create_response = _create_table_with_table_api(unity_rest_url, table_name, staging_location, [], properties)
     create_response.raise_for_status()
+    return path, table_id
 
 
 @given(parsers.parse("Unity Catalog managed Delta table {table_name} exists with id and name columns"))
@@ -496,7 +522,6 @@ def _commit_field(commit: dict, snake_name: str, camel_name: str) -> object:
 
 
 @given(parsers.parse("variable {name} for table {table_name}"), target_fixture="variables")
-@given(parsers.parse("variable {name} for location of table {table_name}"), target_fixture="variables")
 def variable_for_table_location(name: str, table_name: str, spark: SparkSession, variables: dict) -> dict:
     """Defines a variable for the storage location of a catalog table."""
     variables[name] = PathWrapper(_location_to_path(_table_location(spark, table_name)))

@@ -646,10 +646,8 @@ impl IcebergRestCatalogProvider {
                 reqwest::StatusCode::NOT_IMPLEMENTED | reqwest::StatusCode::METHOD_NOT_ALLOWED,
             ) => true,
             Some(reqwest::StatusCode::BAD_REQUEST) => {
-                let body = match error {
-                    ApiError::Response(response) => response.body.as_str(),
-                    ApiError::Unknown(response) => response.body.as_str(),
-                    ApiError::Sign(_) | ApiError::Request(_) => return false,
+                let Some(body) = error.body() else {
+                    return false;
                 };
                 let lower = if let Ok(parsed) =
                     serde_json::from_str::<crate::r#gen::IcebergErrorResponse>(body)

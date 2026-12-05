@@ -1395,7 +1395,6 @@ class UnityCatalogHttpHarness(BaseHttpCatalogServer):
             self.required_properties = copy.deepcopy(DEFAULT_UC_REQUIRED_PROPERTIES)
             self._faults.clear()
             self._requests.clear()
-            self._before_response = None
             if not keep_mode:
                 self.legacy_mode = False
 
@@ -1411,10 +1410,6 @@ class UnityCatalogHttpHarness(BaseHttpCatalogServer):
         with self._lock:
             self._schema_pages.clear()
             self._table_pages.clear()
-
-    def set_config_body(self, body: dict[str, Any]) -> None:
-        with self._lock:
-            self._config_body = copy.deepcopy(body)
 
     def set_location_resolver(self, resolver: Callable[[str, str, str], str] | None) -> None:
         with self._lock:

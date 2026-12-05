@@ -138,14 +138,15 @@ pub(crate) async fn resolve_version_timestamp(
     metadata: &Metadata,
     catalog_managed_commits: Option<&CatalogManagedCommitSet>,
 ) -> DeltaResult<i64> {
+    if let Some(timestamp) = cached_timestamp {
+        return Ok(timestamp);
+    }
+
     let staged_commit_path = catalog_managed_commits
         .and_then(|commits| commits.commit_path(version))
         .filter(|path| *path != commit_path(version));
 
     if !version_uses_in_commit_timestamps(version, protocol, metadata) {
-        if let Some(timestamp) = cached_timestamp {
-            return Ok(timestamp);
-        }
         let store = log_store.object_store(None);
         if let Some(staged_path) = staged_commit_path {
             match store.head(&staged_path).await {
@@ -159,9 +160,6 @@ pub(crate) async fn resolve_version_timestamp(
         return Ok(meta.last_modified.timestamp_millis());
     }
 
-    if let Some(timestamp) = cached_timestamp {
-        return Ok(timestamp);
-    }
     if let Some(staged_path) = staged_commit_path {
         match read_in_commit_timestamp_from_path(log_store, version, &staged_path).await? {
             CommitJsonLookup::Found(Some(timestamp)) => return Ok(timestamp),

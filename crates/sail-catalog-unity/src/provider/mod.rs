@@ -63,7 +63,7 @@ const MAX_LIST_PAGES: usize = 10_000;
 
 /// The page tokens of a list request, which stops a listing that the server never ends.
 #[derive(Default)]
-pub(super) struct PageTokens {
+struct PageTokens {
     seen: HashSet<String>,
 }
 
@@ -90,10 +90,10 @@ impl PageTokens {
 
 /// Provider for Unity Catalog.
 pub struct UnityCatalogProvider {
-    pub(super) name: String,
-    pub(super) options: UnityCatalogOptions,
-    pub(super) http_client: reqwest::Client,
-    pub(super) user_agent: reqwest::header::HeaderValue,
+    name: String,
+    options: UnityCatalogOptions,
+    http_client: reqwest::Client,
+    user_agent: reqwest::header::HeaderValue,
     /// Optional fixed Delta commit API mode (used by Unity-compatible endpoints such as
     /// OneLake that only expose the legacy `/api/2.1/unity-catalog` surface).
     fixed_delta_commit_api: Option<DeltaCommitApi>,
@@ -192,7 +192,7 @@ impl UnityCatalogProvider {
     ///
     /// Names are joined without SQL quoting. Unity Catalog does not parse backticks in
     /// full names, so `` main.`a-b` `` would refer to a schema named `` `a-b` `` instead of `a-b`.
-    pub(super) fn full_name(names: &[&str]) -> String {
+    fn full_name(names: &[&str]) -> String {
         names.join(".")
     }
 
@@ -254,7 +254,7 @@ impl UnityCatalogProvider {
         }
     }
 
-    pub(super) fn table_info_to_table_status(
+    fn table_info_to_table_status(
         &self,
         table_info: r#gen::TableInfo,
         catalog_name: &str,
@@ -1158,13 +1158,13 @@ fn contains_variant_type<'a>(
 }
 
 fn contains_variant_in_field(field: &Field) -> bool {
-    is_variant_type_with_metadata(
+    contains_variant_type(
         field.data_type(),
         field
             .metadata()
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str())),
-    ) || contains_variant_in_data_type(field.data_type())
+    )
 }
 
 fn contains_variant_in_data_type(data_type: &DataType) -> bool {
