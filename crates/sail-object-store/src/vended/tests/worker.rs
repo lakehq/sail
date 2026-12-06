@@ -1006,3 +1006,185 @@ async fn driver_on_change_storage_changed_and_worker_cold_bypass_lifecycle() {
         RouteCachePolicy::Bypass
     );
 }
+
+#[tokio::test]
+async fn worker_not_issued_read_cache_policy_stays_bypass_after_draining_failure_report() {
+    let location = Url::parse("memory:///warehouse/not_issued_worker").unwrap();
+    let route_prefix = Path::from("warehouse/not_issued_worker");
+    let parent_prefix = Path::from("warehouse");
+    let file_path = Path::from("warehouse/not_issued_worker/part-0.parquet");
+
+    let driver = provider_stores();
+    let driver_registry = registry();
+    driver_registry.register_store(&location, Arc::new(DeniedStore));
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &location,
+            "table",
+            StorageAccess::Read,
+            "read declined",
+        )
+        .unwrap();
+    let v1 = driver.routes().unwrap();
+
+    let worker = provider_stores();
+    let worker_registry = registry();
+    worker_registry.register_store(&location, Arc::new(DeniedStore));
+    let fetch = session_fetch(&driver);
+    worker.apply_routes(&worker_registry, &v1, &fetch).unwrap();
+
+    // Before any ambient failure, the worker `NotIssued(Read)` route is scoped (epoch 0).
+    assert_route_epoch(&worker.read_route_cache_policy(&location, &file_path), 0);
+    assert_route_epoch(
+        &worker.listing_route_cache_policy(&location, &route_prefix),
+        0,
+    );
+    assert!(matches!(
+        worker.listing_route_cache_policy(&location, &parent_prefix),
+        RouteCachePolicy::Scoped(RouteCacheScope::Subtree { .. })
+    ));
+    assert!(worker.take_failed_not_issued_routes().is_empty());
+
+    // An ambient access error trips both sticky `failed` and drainable `unreported`.
+    let worker_store = worker_registry.get_store(&location).unwrap();
+    let err = worker_store.get(&file_path).await.unwrap_err().to_string();
+    assert!(err.contains("read declined"), "{err}");
+    assert_eq!(
+        worker.read_route_cache_policy(&location, &file_path),
+        RouteCachePolicy::Bypass
+    );
+    assert_eq!(
+        worker.listing_route_cache_policy(&location, &route_prefix),
+        RouteCachePolicy::Bypass
+    );
+    assert_eq!(
+        worker.listing_route_cache_policy(&location, &parent_prefix),
+        RouteCachePolicy::Bypass
+    );
+
+    // Draining returns the failed route once, and empty on a second drain.
+    let failed = worker.take_failed_not_issued_routes();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].owner, "table");
+    assert_eq!(failed[0].location, location.to_string());
+    assert_eq!(failed[0].access, StorageAccess::Read);
+    assert_eq!(failed[0].version, v1.version);
+    assert!(worker.take_failed_not_issued_routes().is_empty());
+
+    // After draining, BOTH read and listing cache policies on the worker MUST remain `Bypass`,
+    // matching driver/local mode until a new route version replaces this route.
+    assert_eq!(
+        worker.read_route_cache_policy(&location, &file_path),
+        RouteCachePolicy::Bypass
+    );
+    assert_eq!(
+        worker.listing_route_cache_policy(&location, &route_prefix),
+        RouteCachePolicy::Bypass
+    );
+    assert_eq!(
+        worker.listing_route_cache_policy(&location, &parent_prefix),
+        RouteCachePolicy::Bypass
+    );
+
+    assert!(driver.invalidate_not_issued_routes(&failed));
+    assert_eq!(
+        driver.read_route_cache_policy(&location, &file_path),
+        RouteCachePolicy::Bypass
+    );
+    assert_eq!(
+        driver.listing_route_cache_policy(&location, &route_prefix),
+        RouteCachePolicy::Bypass
+    );
+
+    // Another ambient access error on the same route re-arms reporting while staying `Bypass`.
+    assert!(worker_store.get(&file_path).await.is_err());
+    assert_eq!(worker.take_failed_not_issued_routes(), failed);
+    assert!(worker.take_failed_not_issued_routes().is_empty());
+    assert_eq!(
+        worker.read_route_cache_policy(&location, &file_path),
+        RouteCachePolicy::Bypass
+    );
+    assert_eq!(
+        worker.listing_route_cache_policy(&location, &route_prefix),
+        RouteCachePolicy::Bypass
+    );
+
+    // Replacing the route with a newer version resets the worker route back to `Scoped(epoch 0)`.
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &location,
+            "table",
+            StorageAccess::Read,
+            "read declined v2",
+        )
+        .unwrap();
+    let v2 = driver.routes().unwrap();
+    assert!(v2.version > v1.version);
+    worker.apply_routes(&worker_registry, &v2, &fetch).unwrap();
+    assert_route_epoch(&worker.read_route_cache_policy(&location, &file_path), 0);
+    assert_route_epoch(
+        &worker.listing_route_cache_policy(&location, &route_prefix),
+        0,
+    );
+    assert!(matches!(
+        worker.listing_route_cache_policy(&location, &parent_prefix),
+        RouteCachePolicy::Scoped(RouteCacheScope::Subtree { .. })
+    ));
+
+    // A write failure on the same cold single-direction `NotIssued(Read)` worker route also
+    // drains once via `Read` while keeping read and listing policies in sticky `Bypass`.
+    assert!(worker_store.put(&file_path, "x".into()).await.is_err());
+    let write_tripped = worker.take_failed_not_issued_routes();
+    assert_eq!(write_tripped.len(), 1);
+    assert_eq!(write_tripped[0].access, StorageAccess::Read);
+    assert_eq!(write_tripped[0].version, v2.version);
+    assert!(worker.take_failed_not_issued_routes().is_empty());
+    assert_eq!(
+        worker.read_route_cache_policy(&location, &file_path),
+        RouteCachePolicy::Bypass
+    );
+    assert_eq!(
+        worker.listing_route_cache_policy(&location, &route_prefix),
+        RouteCachePolicy::Bypass
+    );
+    assert_eq!(
+        worker.listing_route_cache_policy(&location, &parent_prefix),
+        RouteCachePolicy::Bypass
+    );
+
+    // Overlaying `ReadWrite` `NotIssued` produces a split `NotIssued` route on the worker;
+    // draining a read failure must likewise keep read and listing cache policies in `Bypass`.
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &location,
+            "table",
+            StorageAccess::ReadWrite,
+            "write declined",
+        )
+        .unwrap();
+    let v3 = driver.routes().unwrap();
+    assert!(v3.version > v2.version);
+    worker.apply_routes(&worker_registry, &v3, &fetch).unwrap();
+    assert_route_epoch(&worker.read_route_cache_policy(&location, &file_path), 0);
+    assert!(worker_store.get(&file_path).await.is_err());
+    let split_failed = worker.take_failed_not_issued_routes();
+    assert_eq!(split_failed.len(), 1);
+    assert_eq!(split_failed[0].access, StorageAccess::Read);
+    assert_eq!(split_failed[0].version, v3.version);
+    assert!(worker.take_failed_not_issued_routes().is_empty());
+    assert_eq!(
+        worker.read_route_cache_policy(&location, &file_path),
+        RouteCachePolicy::Bypass
+    );
+    assert_eq!(
+        worker.listing_route_cache_policy(&location, &route_prefix),
+        RouteCachePolicy::Bypass
+    );
+    assert_eq!(
+        worker.listing_route_cache_policy(&location, &parent_prefix),
+        RouteCachePolicy::Bypass
+    );
+}

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Metadata};
 use datafusion::catalog::Session;
-use datafusion::datasource::listing::helpers::{filter_partitioned_file, pruned_partition_list};
+use datafusion::datasource::listing::helpers::filter_partitioned_file;
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
 use datafusion::execution::cache::cache_manager::CachedFileMetadata;
 use datafusion::execution::cache::{SchemaFingerprint, TableScopedPath};
@@ -38,7 +38,7 @@ use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use object_store::ObjectStore;
-use sail_cache::scope::{is_vended_bypass_table_ref, scoped_listing_url, try_scoped_path};
+use sail_cache::scope::try_scoped_path;
 use sail_common_datafusion::datasource::create_sort_order;
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
@@ -49,6 +49,7 @@ use uuid::Uuid;
 use crate::listing::delete::FileDeleteExec;
 use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
+use crate::listing::pruned_partition_list::pruned_partition_list;
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
 use crate::listing::source::{ListingScanInput, ListingSinkInput};
 use crate::listing::table::ListingTableSource;
@@ -434,12 +435,7 @@ async fn list_files_for_scan<'a>(
     let store_ref = store.as_ref();
     let partition_cols_ref = partition_cols.as_slice();
     let path_glob_filter = source.config().path_glob_filter.as_ref();
-    let table_paths = source
-        .config()
-        .table_paths
-        .iter()
-        .map(|(url, values)| (scoped_listing_url(url, ctx), values.as_ref()))
-        .collect::<Vec<_>>();
+    let table_paths = &source.config().table_paths;
     let partition_fields = source.config().schema.table_partition_cols();
     let base_path = source
         .config()
@@ -611,7 +607,7 @@ async fn do_collect_statistics_and_ordering(
     let file_schema = source.config().schema.file_schema();
     let schema_fingerprint = Arc::new(SchemaFingerprint::from_schema(file_schema.as_ref()));
     let file_statistic_cache = ctx.runtime_env().cache_manager.get_file_statistic_cache();
-    let stats_table = file_statistic_cache.as_ref().and_then(|_| {
+    let stats_table = file_statistic_cache.as_ref().map(|_| {
         statistics_cache_table_ref(
             part_file.table_reference.as_ref(),
             file_schema.as_ref(),
@@ -624,8 +620,7 @@ async fn do_collect_statistics_and_ordering(
     {
         let pre_key = TableScopedPath {
             table: Some(table.clone()),
-            // Scope the path explicitly, since the store in the table reference above depends on
-            // DataFusion's `pruned_partition_list` copying it from the scoped listing URL.
+            // Scope the path by object store and active vended read route.
             path,
         };
         if let Some(cached) = cache.get(&pre_key) {
@@ -677,10 +672,7 @@ fn statistics_cache_table_ref(
     table: Option<&datafusion_common::TableReference>,
     schema: &arrow::datatypes::Schema,
     matching: StructFieldMatching,
-) -> Option<datafusion_common::TableReference> {
-    if is_vended_bypass_table_ref(table) {
-        return None;
-    }
+) -> datafusion_common::TableReference {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
 
     std::hash::Hash::hash(&matching, &mut hasher);
@@ -694,10 +686,10 @@ fn statistics_cache_table_ref(
         .map(ToString::to_string)
         .unwrap_or_else(|| "listing".to_string());
 
-    Some(datafusion_common::TableReference::bare(format!(
+    datafusion_common::TableReference::bare(format!(
         "{table}_{:016x}",
         std::hash::Hasher::finish(&hasher)
-    )))
+    ))
 }
 
 async fn get_files_with_limit(
