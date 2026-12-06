@@ -43,7 +43,11 @@ pub(crate) fn retain_for_replace(
         MATERIALIZED_ROW_ID_COLUMN_NAME_KEY,
         MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
     ] {
-        if let Some(name) = existing_configuration.get(key) {
+        if !configuration
+            .keys()
+            .any(|existing_key| existing_key.eq_ignore_ascii_case(key))
+            && let Some(name) = existing_configuration.get(key)
+        {
             configuration.insert(key.to_string(), name.clone());
         }
     }
@@ -215,9 +219,10 @@ pub(super) fn assign_row_tracking(
             CommitAction::CommitInfo(info) => Some(info),
             _ => None,
         }) {
-            info.tags
-                .get_or_insert_with(HashMap::new)
-                .insert(ROW_TRACKING_PRESERVED_TAG.to_string(), (!copies_rows).to_string());
+            info.tags.get_or_insert_with(HashMap::new).insert(
+                ROW_TRACKING_PRESERVED_TAG.to_string(),
+                (!copies_rows).to_string(),
+            );
         }
     }
     Ok(())

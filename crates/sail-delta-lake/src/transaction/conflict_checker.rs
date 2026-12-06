@@ -425,26 +425,32 @@ impl<'a> ConflictChecker<'a> {
         };
         let existing_schema = read_snapshot.metadata().parse_schema().ok();
         let existing_mode = read_snapshot.effective_column_mapping_mode();
+        let check_plan = |ctx: &ExistingClusteringContext<'_>| {
+            if matches!(
+                clustering::plan_clustering_commit(
+                    Some(ctx),
+                    self.txn_info.actions,
+                    protocol,
+                    metadata,
+                    &schema,
+                    operation,
+                ),
+                Ok(ClusteringCommitPlan::KeepExisting)
+            ) {
+                Ok(())
+            } else {
+                Err(CommitConflictError::ConcurrentDomainMetadata(
+                    CLUSTERING_DOMAIN_NAME.to_string(),
+                ))
+            }
+        };
+
         let read_ctx = ExistingClusteringContext {
             protocol: read_snapshot.protocol(),
             domain_metadata: read_snapshot.domain_metadata(),
             schema: existing_schema.as_ref().map(|s| (s, existing_mode)),
         };
-        if !matches!(
-            clustering::plan_clustering_commit(
-                Some(&read_ctx),
-                self.txn_info.actions,
-                protocol,
-                metadata,
-                &schema,
-                operation,
-            ),
-            Ok(ClusteringCommitPlan::KeepExisting)
-        ) {
-            return Err(CommitConflictError::ConcurrentDomainMetadata(
-                CLUSTERING_DOMAIN_NAME.to_string(),
-            ));
-        }
+        check_plan(&read_ctx)?;
 
         let mut post_winning_domains = read_snapshot.domain_metadata().clone();
         for action in &self.winning_commit_summary.actions {
@@ -467,23 +473,7 @@ impl<'a> ConflictChecker<'a> {
             domain_metadata: &post_winning_domains,
             schema: existing_schema.as_ref().map(|s| (s, existing_mode)),
         };
-        if !matches!(
-            clustering::plan_clustering_commit(
-                Some(&winning_ctx),
-                self.txn_info.actions,
-                protocol,
-                metadata,
-                &schema,
-                operation,
-            ),
-            Ok(ClusteringCommitPlan::KeepExisting)
-        ) {
-            return Err(CommitConflictError::ConcurrentDomainMetadata(
-                CLUSTERING_DOMAIN_NAME.to_string(),
-            ));
-        }
-
-        Ok(())
+        check_plan(&winning_ctx)
     }
 
     /// Check if the new files added by the already committed transactions

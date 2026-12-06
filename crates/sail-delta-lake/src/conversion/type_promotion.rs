@@ -22,6 +22,14 @@ impl DeltaTypeConverter {
         }
 
         let merged_type = match (table_type, input_type) {
+            (DataType::Dictionary(_, table_value), _) => {
+                let unwrapped_table = table_field.clone().with_data_type((**table_value).clone());
+                return Self::promote_field_types(&unwrapped_table, input_field);
+            }
+            (_, DataType::Dictionary(_, input_value)) => {
+                let unwrapped_input = input_field.clone().with_data_type((**input_value).clone());
+                return Self::promote_field_types(table_field, &unwrapped_input);
+            }
             (DataType::Struct(table_fields), DataType::Struct(input_fields)) => {
                 let mut merged_fields: IndexMap<&str, Field> = table_fields
                     .iter()
@@ -150,10 +158,10 @@ impl DeltaTypeConverter {
                             table_type
                         )));
                     }
-                } else if can_cast_types(table_dt, input_dt) {
-                    Some(input_type.clone())
-                } else if can_cast_types(input_dt, table_dt) {
+                } else if is_safe_primitive_cast(input_dt, table_dt) {
                     Some(table_type.clone())
+                } else if is_safe_primitive_cast(table_dt, input_dt) {
+                    Some(input_type.clone())
                 } else {
                     None
                 }
@@ -183,6 +191,15 @@ impl DeltaTypeConverter {
         }
 
         match (from_type, to_type) {
+            (DataType::Dictionary(_, source_value), DataType::Dictionary(_, target_value)) => {
+                return Self::validate_cast_safety(source_value, target_value, field_name);
+            }
+            (DataType::Dictionary(_, source_value), _) => {
+                return Self::validate_cast_safety(source_value, to_type, field_name);
+            }
+            (_, DataType::Dictionary(_, target_value)) => {
+                return Self::validate_cast_safety(from_type, target_value, field_name);
+            }
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
                 for source_field in source_fields {
                     let Some(target_field) = target_fields
@@ -234,9 +251,8 @@ impl DeltaTypeConverter {
         if let (Some(from_elem), Some(to_elem)) =
             (arrow_list_element(from_type), arrow_list_element(to_type))
         {
-            if let (DataType::FixedSizeList(_, from_len), DataType::FixedSizeList(_, to_len)) =
-                (from_type, to_type)
-                && from_len != to_len
+            if let DataType::FixedSizeList(_, to_len) = to_type
+                && !matches!(from_type, DataType::FixedSizeList(_, from_len) if from_len == to_len)
             {
                 return Err(DataFusionError::Plan(format!(
                     "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
@@ -249,23 +265,104 @@ impl DeltaTypeConverter {
             );
         }
 
-        if !can_cast_types(from_type, to_type) {
+        if let (Some((from_precision, from_scale)), Some((to_precision, to_scale))) = (
+            decimal_precision_scale(from_type),
+            decimal_precision_scale(to_type),
+        ) {
+            if !decimal_widening_supported(from_precision, from_scale, to_precision, to_scale) {
+                return Err(DataFusionError::Plan(format!(
+                    "Potential precision loss in decimal cast for field '{field_name}': from Decimal({from_precision},{from_scale}) to Decimal({to_precision},{to_scale})"
+                )));
+            }
+            return Ok(());
+        }
+
+        if !can_cast_types(from_type, to_type) || !is_safe_primitive_cast(from_type, to_type) {
             return Err(DataFusionError::Plan(format!(
                 "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
             )));
         }
 
-        if let (Some((from_precision, from_scale)), Some((to_precision, to_scale))) = (
-            decimal_precision_scale(from_type),
-            decimal_precision_scale(to_type),
-        ) && !decimal_widening_supported(from_precision, from_scale, to_precision, to_scale)
-        {
-            return Err(DataFusionError::Plan(format!(
-                "Potential precision loss in decimal cast for field '{field_name}': from Decimal({from_precision},{from_scale}) to Decimal({to_precision},{to_scale})"
-            )));
-        }
-
         Ok(())
+    }
+}
+
+fn is_safe_primitive_cast(from_type: &DataType, to_type: &DataType) -> bool {
+    if from_type == to_type {
+        return true;
+    }
+
+    match (from_type, to_type) {
+        (DataType::Null, _) => true,
+        // Signed integer widening.
+        (DataType::Int8, DataType::Int16 | DataType::Int32 | DataType::Int64)
+        | (DataType::Int16, DataType::Int32 | DataType::Int64)
+        | (DataType::Int32, DataType::Int64) => true,
+        // Unsigned integer widening and mapping to same-width or wider signed integers
+        // (matching Delta's Arrow unsigned-to-signed logical type mapping).
+        (
+            DataType::UInt8,
+            DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64,
+        )
+        | (
+            DataType::UInt16,
+            DataType::UInt32
+            | DataType::UInt64
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64,
+        )
+        | (DataType::UInt32, DataType::UInt64 | DataType::Int32 | DataType::Int64)
+        | (DataType::UInt64, DataType::Int64) => true,
+        // Exact integer-to-float and float widening.
+        (
+            DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16,
+            DataType::Float32 | DataType::Float64,
+        )
+        | (DataType::Int32 | DataType::UInt32, DataType::Float64)
+        | (DataType::Float16, DataType::Float32 | DataType::Float64)
+        | (DataType::Float32, DataType::Float64) => true,
+        // String representation variants.
+        (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        ) => true,
+        // Binary representation variants (variable-length targets only).
+        (
+            DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_),
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+        ) => true,
+        // Date representation variants and Delta Date -> TimestampNTZ widening.
+        (DataType::Date32 | DataType::Date64, DataType::Date32 | DataType::Date64)
+        | (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, None)) => true,
+        // Timestamp timezone and unit adaptations handled by DeltaWriterExec.
+        (DataType::Timestamp(_, _), DataType::Timestamp(_, _)) => true,
+        // Exact integer-to-decimal widening.
+        (from_dt, to_dt) => {
+            let Some((to_precision, to_scale)) = decimal_precision_scale(to_dt) else {
+                return false;
+            };
+            let max_digits = match from_dt {
+                DataType::Int8 | DataType::UInt8 => Some(3i16),
+                DataType::Int16 | DataType::UInt16 => Some(5i16),
+                DataType::Int32 | DataType::UInt32 => Some(10i16),
+                DataType::Int64 => Some(19i16),
+                DataType::UInt64 => Some(20i16),
+                _ => None,
+            };
+            max_digits.is_some_and(|digits| {
+                to_scale >= 0 && i16::from(to_precision) - i16::from(to_scale) >= digits
+            })
+        }
     }
 }
 
@@ -421,12 +518,21 @@ mod tests {
         }
 
         // FixedSizeList length mismatch falls back to Delta's canonical List on merge,
-        // while direct FixedSizeList -> FixedSizeList cast safety rejects mismatched lengths.
+        // while direct cast safety to FixedSizeList rejects mismatched lengths and
+        // variable-length source lists.
         let elem_i32 = Arc::new(Field::new("element", DataType::Int32, true));
         let elem_i64 = Arc::new(Field::new("element", DataType::Int64, true));
         let merged_fixed = DeltaTypeConverter::promote_field_types(
-            &Field::new("xs", DataType::FixedSizeList(Arc::clone(&elem_i32), 2), true),
-            &Field::new("xs", DataType::FixedSizeList(Arc::clone(&elem_i64), 3), true),
+            &Field::new(
+                "xs",
+                DataType::FixedSizeList(Arc::clone(&elem_i32), 2),
+                true,
+            ),
+            &Field::new(
+                "xs",
+                DataType::FixedSizeList(Arc::clone(&elem_i64), 3),
+                true,
+            ),
         )?;
         assert_eq!(
             merged_fixed.data_type(),
@@ -440,6 +546,27 @@ mod tests {
             )
             .is_err()
         );
+        for from in [
+            DataType::List(Arc::clone(&elem_i32)),
+            DataType::LargeList(Arc::clone(&elem_i32)),
+            DataType::ListView(Arc::clone(&elem_i32)),
+            DataType::LargeListView(Arc::clone(&elem_i32)),
+        ] {
+            assert!(
+                DeltaTypeConverter::validate_cast_safety(
+                    &from,
+                    &DataType::FixedSizeList(Arc::clone(&elem_i32), 2),
+                    "xs",
+                )
+                .is_err(),
+                "expected variable-length list -> FixedSizeList rejection for {from}"
+            );
+        }
+        DeltaTypeConverter::validate_cast_safety(
+            &DataType::FixedSizeList(Arc::clone(&elem_i32), 2),
+            &DataType::FixedSizeList(Arc::clone(&elem_i64), 2),
+            "xs",
+        )?;
         Ok(())
     }
 }

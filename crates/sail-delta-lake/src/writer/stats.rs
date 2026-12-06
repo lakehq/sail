@@ -32,7 +32,6 @@ use crate::spec::{
 pub(crate) struct StatsSelection<'a> {
     pub num_indexed_cols: DataSkippingNumIndexedCols,
     pub stats_columns: &'a Option<Vec<ColumnName>>,
-    pub required_stats_columns: &'a [ColumnName],
     pub selected_stats_columns: Option<&'a [SelectedStatsColumn]>,
     pub stats_excluded_columns: &'a HashSet<String>,
 }
@@ -189,56 +188,33 @@ fn stats_from_metadata(
                 handle_column(idx, col.collect_min_max && !col.is_repeated_container)?;
             }
         }
-    } else {
+    } else if let Some(stats_cols) = selection.stats_columns {
         // Fallback for callers without a Delta kernel schema:
         // `delta.dataSkippingStatsColumns` overrides `delta.dataSkippingNumIndexedCols` using
-        // case-insensitive prefix matching, while `required_stats_columns` (e.g. clustering
-        // columns) match exact physical paths case-insensitively.
-        let is_required = |parts: &[String]| {
-            selection
-                .required_stats_columns
-                .iter()
-                .any(|required| physical_path_eq(parts, required.path()))
-        };
-        if let Some(stats_cols) = selection.stats_columns {
-            if !stats_cols.is_empty() || !selection.required_stats_columns.is_empty() {
-                for idx in 0..num_columns {
-                    let selected = {
-                        let column_descr = schema_descriptor.column(idx);
-                        let parts = column_descr.path().parts();
-                        stats_cols
-                            .iter()
-                            .any(|configured| column_path_starts_with(parts, configured.path(), true))
-                            || is_required(parts)
-                    };
-                    if selected {
-                        handle_column(idx, true)?;
-                    }
-                }
-            }
-        } else {
-            let limit = match selection.num_indexed_cols.limit() {
-                None => num_columns,
-                Some(count) => {
-                    usize::try_from(count).map_or(num_columns, |limit| min(limit, num_columns))
-                }
-            };
-            if selection.required_stats_columns.is_empty() || limit == num_columns {
-                for idx in 0..limit {
+        // case-insensitive prefix matching.
+        if !stats_cols.is_empty() {
+            for idx in 0..num_columns {
+                let selected = {
+                    let column_descr = schema_descriptor.column(idx);
+                    let parts = column_descr.path().parts();
+                    stats_cols
+                        .iter()
+                        .any(|configured| column_path_starts_with(parts, configured.path(), true))
+                };
+                if selected {
                     handle_column(idx, true)?;
                 }
-            } else {
-                for idx in 0..num_columns {
-                    let selected = idx < limit || {
-                        let column_descr = schema_descriptor.column(idx);
-                        let parts = column_descr.path().parts();
-                        is_required(parts)
-                    };
-                    if selected {
-                        handle_column(idx, true)?;
-                    }
-                }
             }
+        }
+    } else {
+        let limit = match selection.num_indexed_cols.limit() {
+            None => num_columns,
+            Some(count) => {
+                usize::try_from(count).map_or(num_columns, |limit| min(limit, num_columns))
+            }
+        };
+        for idx in 0..limit {
+            handle_column(idx, true)?;
         }
     }
 
@@ -609,9 +585,7 @@ impl StatsScalar {
                 } else {
                     v.max_bytes_opt()
                 }
-                .ok_or_else(|| {
-                    DeltaTableError::generic("Missing UUID column statistic bound")
-                })?;
+                .ok_or_else(|| DeltaTableError::generic("Missing UUID column statistic bound"))?;
 
                 let bytes: [u8; 16] = val.try_into().map_err(|_| {
                     DeltaTableError::generic(format!(
@@ -655,7 +629,11 @@ fn sign_extend_be<const N: usize>(b: &[u8]) -> Option<[u8; N]> {
     let (&first, _) = b.split_first()?;
     let offset = N.checked_sub(b.len())?;
     let is_negative = (first & 0x80) != 0;
-    let mut result = if is_negative { [0xffu8; N] } else { [0x00u8; N] };
+    let mut result = if is_negative {
+        [0xffu8; N]
+    } else {
+        [0x00u8; N]
+    };
     result.get_mut(offset..)?.copy_from_slice(b);
     Some(result)
 }
