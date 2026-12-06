@@ -170,12 +170,15 @@ def test_lakekeeper_location_already_taken(
     owner_name = "location_conflict_owner"
     owner = f"sail.{NAMESPACE}.{owner_name}"
     targets = [
-        ("location_conflict_ddl", "CREATE TABLE {target} (id BIGINT) USING iceberg LOCATION '{loc}'"),
-        ("location_conflict_ddl_ine", "CREATE TABLE IF NOT EXISTS {target} (id BIGINT) USING iceberg LOCATION '{loc}'"),
-        ("location_conflict_ctas", "CREATE TABLE {target} USING iceberg LOCATION '{loc}' AS SELECT 2 AS id"),
+        ("location_conflict_ddl", "CREATE TABLE {target} (id BIGINT) USING iceberg LOCATION '{owner_loc}'"),
+        (
+            "location_conflict_ddl_ine",
+            "CREATE TABLE IF NOT EXISTS {target} (id BIGINT) USING iceberg LOCATION '{owner_loc}'",
+        ),
+        ("location_conflict_ctas", "CREATE TABLE {target} USING iceberg LOCATION '{child_loc}' AS SELECT 2 AS id"),
         (
             "location_conflict_ctas_ine",
-            "CREATE TABLE IF NOT EXISTS {target} USING iceberg LOCATION '{loc}' AS SELECT 2 AS id",
+            "CREATE TABLE IF NOT EXISTS {target} USING iceberg LOCATION '{child_loc}' AS SELECT 2 AS id",
         ),
     ]
 
@@ -188,11 +191,12 @@ def test_lakekeeper_location_already_taken(
         owner_loc = _load_lakekeeper_table(lakekeeper_endpoint, lakekeeper_warehouse_id, owner)["metadata"]["location"]
         assert isinstance(owner_loc, str)
         assert owner_loc
+        child_loc = f"{owner_loc.rstrip('/')}/child"
 
         for target_name, sql_template in targets:
             target = f"sail.{NAMESPACE}.{target_name}"
             with pytest.raises(Exception) as exc_info:  # noqa: PT011
-                spark.sql(sql_template.format(target=target, loc=owner_loc)).collect()
+                spark.sql(sql_template.format(target=target, owner_loc=owner_loc, child_loc=child_loc)).collect()
             err = str(exc_info.value)
             lower = err.lower()
             assert "locationalreadytaken" in lower or "already taken" in lower, err
