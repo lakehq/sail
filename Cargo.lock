@@ -7047,7 +7047,6 @@ dependencies = [
  "futures",
  "libloading",
  "sail-catalog",
- "sail-common",
  "sail-common-datafusion",
  "sail-common-hms",
  "sail-thrift",
@@ -7203,9 +7202,11 @@ dependencies = [
  "arrow",
  "arrow-buffer",
  "arrow-schema",
+ "async-stream",
  "axum",
  "fastrace",
  "figment",
+ "futures",
  "glob",
  "half",
  "iana-time-zone",
@@ -7302,6 +7303,7 @@ dependencies = [
  "arrow",
  "arrow-pyarrow",
  "arrow-schema",
+ "async-stream",
  "async-trait",
  "bigdecimal",
  "bytes",
@@ -8040,6 +8042,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tonic",
+ "url",
 ]
 
 [[package]]

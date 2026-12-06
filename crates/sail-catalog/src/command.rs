@@ -1204,8 +1204,8 @@ impl CatalogCommand {
     }
 }
 
-async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
-    ctx: &C,
+async fn prepare_create_table_storage_metadata(
+    ctx: &TaskContext,
     manager: &CatalogManager,
     table: &[String],
     mut options: CreateTableOptions,
@@ -1279,8 +1279,8 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
     Ok(Some((options, create_plan)))
 }
 
-async fn prepare_created_table_storage_metadata<C: SessionExtensionAccessor>(
-    ctx: &C,
+async fn prepare_created_table_storage_metadata(
+    ctx: &TaskContext,
     manager: &CatalogManager,
     table: &[String],
     status: &sail_common_datafusion::catalog::TableStatus,
@@ -1342,8 +1342,8 @@ async fn prepare_created_table_storage_metadata<C: SessionExtensionAccessor>(
 }
 
 #[expect(clippy::too_many_arguments)]
-async fn materialize_lake_source_create_metadata<C: SessionExtensionAccessor>(
-    ctx: &C,
+async fn materialize_lake_source_create_metadata(
+    ctx: &TaskContext,
     format: &str,
     location: String,
     columns: &[impl CreateTableColumnView],
@@ -1365,8 +1365,7 @@ async fn materialize_lake_source_create_metadata<C: SessionExtensionAccessor>(
     })?;
     lake_source
         .create_table_metadata(
-            ctx.runtime_env(),
-            &ctx.session_config(),
+            ctx,
             LakeSourceCreateTableInfo {
                 path: location,
                 columns: columns

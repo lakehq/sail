@@ -30,9 +30,13 @@ use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use sail_cache::scope::ListingCacheInvalidation;
+use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
-use sail_common_datafusion::extension::{EagerShuffleRead, task_context_with_extension};
+use sail_common_datafusion::extension::{
+    EagerShuffleRead, SessionExtensionAccessor, task_context_with_extension,
+};
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::listing::staging::{
@@ -442,8 +446,11 @@ async fn delete_files(store: &Arc<dyn ObjectStore>, files: Vec<Path>) -> Result<
 /// Runs the work that makes a write visible in a task of its own, which is
 /// not canceled when the caller is. The state of the write is unknown if
 /// the task does not end.
-async fn run_to_end(work: impl Future<Output = Result<()>> + Send + 'static) -> Result<()> {
-    match tokio::spawn(work).await {
+async fn run_to_end(
+    runtime: &RuntimeHandle,
+    work: impl Future<Output = Result<()>> + Send + 'static,
+) -> Result<()> {
+    match runtime.primary().spawn_detached(work).await {
         Ok(result) => result,
         Err(e) => Err(commit_state_unknown(
             "the task that publishes the files of the write has not ended",
@@ -499,6 +506,7 @@ struct WriteCommit {
     local_fs_root: bool,
     /// Listing cache invalidation scope when a listing cache is configured on the runtime.
     cache_invalidation: Option<ListingCacheInvalidation>,
+    runtime: RuntimeHandle,
 }
 
 impl WriteCommit {
@@ -518,9 +526,13 @@ impl WriteCommit {
         let table_path = self.table_path.clone();
         let write_id = self.write_id;
         // The files are removed whether or not the task is awaited.
-        let _ =
-            tokio::spawn(async move { publisher.abort_all(&table_path, &write_id, &files).await })
-                .await;
+        let _ = self
+            .runtime
+            .primary()
+            .spawn_detached(
+                async move { publisher.abort_all(&table_path, &write_id, &files).await },
+            )
+            .await;
     }
 
     /// Lists the content of the table directory that an overwrite replaces.
@@ -614,13 +626,23 @@ impl WriteCommit {
         }
         dirs.sort_by_key(|d| (std::cmp::Reverse(d.len()), *d));
         dirs.dedup();
-        for dir in dirs {
-            if let Ok(obj_path) = Path::parse(dir)
-                && let Ok(fs_path) = local.path_to_filesystem(&obj_path)
-            {
-                let _ = tokio::fs::remove_dir(fs_path).await;
-            }
+        let fs_paths: Vec<_> = dirs
+            .into_iter()
+            .filter_map(|dir| {
+                Path::parse(dir)
+                    .ok()
+                    .and_then(|obj_path| local.path_to_filesystem(&obj_path).ok())
+            })
+            .collect();
+        if fs_paths.is_empty() {
+            return;
         }
+        let work = move || {
+            for fs_path in fs_paths {
+                let _ = std::fs::remove_dir(fs_path);
+            }
+        };
+        let _ = self.runtime.primary().spawn_blocking(work).await;
     }
 
     /// Restores old files that were moved aside before `publish_files`.
@@ -897,7 +919,7 @@ impl WriteCommit {
 
     async fn commit_files(&self, files: Vec<StagedFile>, any_retried: bool) -> Result<()> {
         let commit = self.clone();
-        run_to_end(async move {
+        run_to_end(&self.runtime, async move {
             let _invalidate = commit
                 .cache_invalidation
                 .clone()
@@ -1193,6 +1215,7 @@ pub struct AbortedWriteCleanup {
     table_path: Path,
     write_id: Uuid,
     gate: Arc<WriteCommitGate>,
+    runtime: RuntimeHandle,
 }
 
 impl AbortedWriteCleanup {
@@ -1204,6 +1227,7 @@ impl AbortedWriteCleanup {
     ) -> Result<(Arc<TaskContext>, Vec<Self>)> {
         let mut cleanups = Vec::new();
         let mut gates = HashMap::new();
+        let runtime = context.runtime_handle();
         for (write, persisted_input) in writes {
             let publisher = Publisher::try_new(context, &write.object_store_url)?;
             let gate = gates
@@ -1215,6 +1239,7 @@ impl AbortedWriteCleanup {
                 table_path: write.table_path.clone(),
                 write_id: write.write_id,
                 gate,
+                runtime: runtime.clone(),
             });
         }
         let context = if cleanups.is_empty() {
@@ -1315,35 +1340,39 @@ impl AbortedWriteCleanup {
         }
     }
 
-    /// Schedules a detached cleanup task on the current Tokio runtime without
-    /// awaiting completion. Overlapping calls for the same rename-store write
-    /// coalesce into at most one running sweep plus one pending rerun.
-    pub fn schedule(&self) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            log::warn!(
-                "skipping aborted-write cleanup for write {} to {}: no active Tokio runtime",
-                self.write_id,
-                self.table_path
-            );
-            return;
-        };
+    fn dispatch_cleanup(&self, wait: bool) -> CleanupWait {
         let table_path = self.table_path.clone();
         let write_id = self.write_id;
-        match self.begin_cleanup(false) {
-            CleanupWork::None | CleanupWork::Wait(_) => {}
-            CleanupWork::RenameSweep { store, guard, .. } => {
-                runtime.spawn(drive_rename_sweep(store, table_path, write_id, guard));
+        match self.begin_cleanup(wait) {
+            CleanupWork::None => CleanupWait::None,
+            CleanupWork::Wait(rx) => CleanupWait::Signal(rx),
+            CleanupWork::RenameSweep { store, guard, rx } => {
+                self.runtime
+                    .primary()
+                    .spawn_detached(drive_rename_sweep(store, table_path, write_id, guard));
+                match rx {
+                    Some(rx) => CleanupWait::Signal(rx),
+                    None => CleanupWait::None,
+                }
             }
             CleanupWork::MultipartAbort { publisher, files } => {
-                runtime.spawn(async move {
+                let handle = self.runtime.primary().spawn_detached(async move {
                     log::warn!(
                         "removing {} staged files of the write {write_id} to {table_path}, which are not published",
                         files.len()
                     );
                     publisher.abort_all(&table_path, &write_id, &files).await;
                 });
+                CleanupWait::Task(handle)
             }
         }
+    }
+
+    /// Schedules a detached cleanup task on the primary runtime without awaiting
+    /// completion. Overlapping calls for the same rename-store write coalesce into
+    /// at most one running sweep plus one pending rerun.
+    pub fn schedule(&self) {
+        let _ = self.dispatch_cleanup(false);
     }
 
     /// Runs cleanup of leftover staged objects or deferred multipart uploads
@@ -1353,40 +1382,29 @@ impl AbortedWriteCleanup {
     pub fn run(&self) -> BoxFuture<'static, ()> {
         let cleanup = self.clone();
         async move {
-            let table_path = cleanup.table_path.clone();
-            let write_id = cleanup.write_id;
-            match cleanup.begin_cleanup(true) {
-                CleanupWork::None => {}
-                CleanupWork::Wait(rx) => {
-                    let _ = rx.await;
-                }
-                CleanupWork::RenameSweep { store, guard, rx } => {
-                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                        runtime.spawn(drive_rename_sweep(store, table_path, write_id, guard));
-                        if let Some(rx) = rx {
-                            let _ = rx.await;
-                        }
-                    } else {
-                        drive_rename_sweep(store, table_path, write_id, guard).await;
-                    }
-                }
-                CleanupWork::MultipartAbort { publisher, files } => {
-                    let abort = async move {
-                        log::warn!(
-                            "removing {} staged files of the write {write_id} to {table_path}, which are not published",
-                            files.len()
-                        );
-                        publisher.abort_all(&table_path, &write_id, &files).await;
-                    };
-                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                        let _ = runtime.spawn(abort).await;
-                    } else {
-                        abort.await;
-                    }
-                }
-            }
+            cleanup.dispatch_cleanup(true).wait().await;
         }
         .boxed()
+    }
+}
+
+enum CleanupWait {
+    None,
+    Signal(oneshot::Receiver<()>),
+    Task(JoinHandle<()>),
+}
+
+impl CleanupWait {
+    async fn wait(self) {
+        match self {
+            Self::None => {}
+            Self::Signal(rx) => {
+                let _ = rx.await;
+            }
+            Self::Task(handle) => {
+                let _ = handle.await;
+            }
+        }
     }
 }
 
@@ -1448,19 +1466,9 @@ impl Drop for CommitAbandonGuard {
             return;
         }
         let commit = self.commit.clone();
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    commit.remove(files).await;
-                });
-            }
-            Err(e) => log::warn!(
-                "{} staged files of the write {} to {} are not removed: {e}",
-                files.len(),
-                commit.write_id,
-                commit.table_path
-            ),
-        }
+        self.commit.runtime.primary().spawn_detached(async move {
+            commit.remove(files).await;
+        });
     }
 }
 
@@ -1566,6 +1574,7 @@ impl FileWriteCommitExec {
             write_success_file: self.write_success_file,
             local_fs_root: self.object_store_url.as_str() == "file:///",
             cache_invalidation,
+            runtime: context.runtime_handle(),
         })
     }
 }
@@ -1821,6 +1830,7 @@ mod tests {
                 write_success_file: self.success_file,
                 local_fs_root: false,
                 cache_invalidation: None,
+                runtime: RuntimeHandle::current(),
             }
         }
 
@@ -2563,6 +2573,7 @@ mod tests {
                     write.publisher = Publisher::Multipart {
                         store: Arc::clone(&write.store) as Arc<dyn ObjectStore>,
                         multipart: Arc::new(OkAbortMultipart(Arc::clone(&write.store))),
+                        runtime: RuntimeHandle::try_current().ok(),
                     };
                     let old = ["table/_SUCCESS", "table/old.parquet"];
                     for path in old {
@@ -2701,6 +2712,7 @@ mod tests {
                     write_success_file: true,
                     local_fs_root: true,
                     cache_invalidation: None,
+                    runtime: RuntimeHandle::current(),
                 };
                 let assert_intact = || {
                     assert!(dir.path().join("_SUCCESS").is_file());
@@ -2821,6 +2833,7 @@ mod tests {
             write_success_file: true,
             local_fs_root: true,
             cache_invalidation: None,
+            runtime: RuntimeHandle::current(),
         };
 
         // 1. Append fails cleanly, deletes published siblings, and keeps `k=1` and `_SUCCESS`.
@@ -4324,6 +4337,7 @@ mod tests {
             write_success_file: false,
             local_fs_root: false,
             cache_invalidation: ListingCacheInvalidation::from_task_context(&panic_ctx, memory_url),
+            runtime: RuntimeHandle::current(),
         };
         assert!(commit.commit_files(vec![], true).await.is_err());
         assert!(!panic_cache.contains_key(&panic_key));

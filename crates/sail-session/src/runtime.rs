@@ -48,6 +48,10 @@ impl RuntimeEnvFactory {
         }
     }
 
+    pub fn runtime(&self) -> &RuntimeHandle {
+        &self.runtime
+    }
+
     /// Creates the runtime environment of a session, the session extension
     /// that gives the multipart upload interface of the object stores of
     /// the runtime environment, and the concrete file listing cache extension

@@ -697,4 +697,18 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn create_job_context_preserves_worker_runtime_handle() -> Result<()> {
+        let runtime = sail_common::runtime::RuntimeHandle::current();
+        let expected_id = runtime.primary().id();
+        let worker_config = SessionConfig::new().with_extension(Arc::new(runtime));
+        let worker = SessionContext::new_with_config(worker_config).task_ctx();
+        let (_, driver_options) = round_trip(&ConfigOptions::default())?;
+
+        let job = create_job_context(&worker, driver_options);
+        let preserved = job.extension::<sail_common::runtime::RuntimeHandle>()?;
+        assert_eq!(preserved.primary().id(), expected_id);
+        Ok(())
+    }
 }

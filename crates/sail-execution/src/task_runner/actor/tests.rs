@@ -337,12 +337,15 @@ fn worker_components_with_driver_port(
             flight_connection_count: std::num::NonZeroUsize::MIN,
             flight_initial_stream_window_size: None,
             flight_initial_connection_window_size: None,
+            runtime: worker_options.runtime.clone(),
         },
     );
+    let runtime = worker_options.runtime.clone();
     let peers = Box::new(PeerTracker::new(PeerTrackerOptions::from(&worker_options)));
     let retry_strategy = worker_options.rpc_retry_strategy.clone();
     let worker = system.spawn::<WorkerActor>(worker_options);
     Ok(TaskRunnerComponents {
+        runtime,
         session_id: name.to_string(),
         extensions: TaskRunnerExtensions {
             local_streams,

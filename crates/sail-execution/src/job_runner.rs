@@ -13,11 +13,11 @@ use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::SessionContext;
 use futures::{StreamExt, TryStreamExt, stream};
 use sail_common::actor::ActorSystem;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::{JobRunner, QueryCancellation};
 use sail_physical_plan::range_repartition::{RangeRepartitionExec, resolve_range_partitions};
 use sail_telemetry::telemetry::global_metrics;
 use sail_telemetry::{TracingExecOptions, trace_execution_plan};
-use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use crate::driver::{DriverActor, DriverComponents, DriverHandle, DriverMessage, DriverOptions};
@@ -102,11 +102,13 @@ impl JobRunner for LocalJobRunner {
         };
 
         let schema = input.schema();
-        // Start the producer lazily on the runtime that created the stream. The
-        // consumer can observe shutdown while the producer finishes a batch.
-        let runtime = Handle::try_current().ok();
+        // Start the producer lazily on the compute runtime with a 1-batch buffer.
+        // Keeping a dedicated producer task lets direct stream consumers observe
+        // shutdown while a batch is in flight (server RPCs also wrap streams at
+        // the protocol boundary for encoding and heartbeats).
+        let runtime = ctx.try_runtime_handle();
         let output = stream::once(async move {
-            let _guard = runtime.as_ref().map(Handle::enter);
+            let _guard = runtime.as_ref().map(|r| r.compute().enter());
             spawn_buffered(input, 1)
         })
         .flatten();
@@ -478,9 +480,7 @@ mod tests {
             config.cluster.task_stream_creation_timeout_secs = timeout_secs;
             config.cluster.task_max_attempts = max_attempts;
             config.catalog.system.store = SystemCatalogStore::Memory;
-            config.telemetry.export_traces = false;
-            config.telemetry.export_metrics = false;
-            config.telemetry.export_logs = false;
+            config.telemetry.disable();
             Ok(config)
         }
 
@@ -882,6 +882,7 @@ mod tests {
                         flight_initial_connection_window_size: worker_options
                             .shuffle_backend
                             .flight_initial_connection_window_size(),
+                        runtime: worker_options.runtime.clone(),
                     },
                 );
                 let session_id = worker_options.session_id.clone();
@@ -889,12 +890,14 @@ mod tests {
                 let peers = Box::new(PeerTracker::new(PeerTrackerOptions::from(&worker_options)));
                 let retry_strategy = worker_options.rpc_retry_strategy.clone();
                 let compression = worker_options.shuffle_backend.flight_compression();
+                let runtime = worker_options.runtime.clone();
                 let worker = match inert_worker_handle(worker_options) {
                     Ok(handle) => handle,
                     Err(error) => return Box::pin(async move { Err(error) }),
                 };
                 let task_runner = system.spawn::<TaskRunnerActor>(TaskRunnerComponents {
                     session_id,
+                    runtime: runtime.clone(),
                     extensions: TaskRunnerExtensions {
                         local_streams,
                         storage_streams: None,
@@ -930,6 +933,7 @@ mod tests {
                         FlightServiceServer::new(TaskStreamFlightServer::<TaskStreamKeySet>::new(
                             Box::new(LocalTaskStreamFetcher { task_runner, mode }),
                             compression,
+                            runtime,
                         ))
                         .max_decoding_message_size(GRPC_MAX_MESSAGE_LENGTH_DEFAULT)
                         .accept_compressed(CompressionEncoding::Gzip)
@@ -971,9 +975,9 @@ mod tests {
             worker_manager: Box<dyn WorkerManager>,
         ) -> Result<(ActorSystem, DriverGateway, ClusterJobRunner, SessionContext), TestError>
         {
-            let handle = tokio::runtime::Handle::current();
-            let runtime = RuntimeHandle::new(handle.clone(), handle);
-            let mut gateway = DriverGateway::try_new(DriverGatewayOptions::new(config)).await?;
+            let runtime = RuntimeHandle::current();
+            let mut gateway =
+                DriverGateway::try_new(DriverGatewayOptions::new(config, runtime.clone())).await?;
             let registry = Arc::new(SingleDriverRegistry::default());
             let driver_id = DriverId::from(1);
             let options = DriverOptions::try_new(
@@ -1001,8 +1005,7 @@ mod tests {
         -> Result<(), TestError> {
             run_cluster_test(1, || async {
                 let config = cluster_config(1, 1, 1, 4)?;
-                let handle = tokio::runtime::Handle::current();
-                let rt_handle = RuntimeHandle::new(handle.clone(), handle);
+                let rt_handle = RuntimeHandle::current();
                 let worker_manager =
                     Box::new(LocalWorkerManager::new(rt_handle, cluster_session(&config)));
                 let (_system, mut gateway, runner, session) =
@@ -1041,8 +1044,7 @@ mod tests {
         -> Result<(), TestError> {
             run_cluster_test(1, || async {
                 let config = cluster_config(1, 1, 2, 1)?;
-                let handle = tokio::runtime::Handle::current();
-                let rt_handle = RuntimeHandle::new(handle.clone(), handle);
+                let rt_handle = RuntimeHandle::current();
                 let tracker = WorkerRegistrationTracker::new(2);
                 let stage0_flight_fetched = Arc::new(AtomicBool::new(false));
                 let mode = Arc::new(FaultMode::SlowProducerAfterConsumerFetch {
@@ -1089,8 +1091,7 @@ mod tests {
         -> Result<(), TestError> {
             run_cluster_test(2, || async {
                 let config = cluster_config(1, 2, 1, 4)?;
-                let handle = tokio::runtime::Handle::current();
-                let rt_handle = RuntimeHandle::new(handle.clone(), handle);
+                let rt_handle = RuntimeHandle::current();
                 let tracker = WorkerRegistrationTracker::new(1);
                 let mode = Arc::new(FaultMode::FinalStageRetryAfterPrepFailure {
                     target_job_id: JobId::from(1),
@@ -1125,8 +1126,7 @@ mod tests {
         -> Result<(), TestError> {
             run_cluster_test(1, || async {
                 let config = cluster_config(5, 1, 3, 1)?;
-                let handle = tokio::runtime::Handle::current();
-                let rt_handle = RuntimeHandle::new(handle.clone(), handle);
+                let rt_handle = RuntimeHandle::current();
                 let tracker = WorkerRegistrationTracker::new(3);
                 let gate = Arc::new(Mutex::new(None));
                 let mode = Arc::new(FaultMode::CancelPendingUpstreamOnSiblingFailure {

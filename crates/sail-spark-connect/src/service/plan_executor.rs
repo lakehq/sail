@@ -155,6 +155,7 @@ async fn handle_execute_plan(
         stream,
         spark.options().execution_heartbeat_interval,
         mode,
+        ctx.runtime_handle(),
     );
     let rx = executor.start()?;
     spark.add_executor(executor)?;
@@ -312,7 +313,8 @@ pub(crate) async fn handle_execute_write_stream_operation_start(
     let plan = spec::Plan::Command(spec::CommandPlan::new(start.try_into()?));
     let (plan, info) = resolve_and_execute_plan(ctx, spark.plan_config()?, plan).await?;
     let stream = service.runner().execute(ctx, plan).await?;
-    let id = spark.start_streaming_query(query_name.clone(), info, stream)?;
+    let id =
+        spark.start_streaming_query(query_name.clone(), info, stream, &ctx.runtime_handle())?;
     let result = WriteStreamOperationStartResult {
         query_id: Some(id.into()),
         name: query_name,

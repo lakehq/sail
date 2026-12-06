@@ -82,10 +82,12 @@ pub struct DynamicObjectStoreRegistry {
 impl DynamicObjectStoreRegistry {
     pub fn new(runtime: RuntimeHandle) -> Self {
         let stores: DashMap<ObjectStoreKey, StoreEntry> = DashMap::new();
+        // LocalFileSystem uses blocking file descriptors rather than async network sockets,
+        // so it skips RuntimeAwareObjectStore and preserves GetResultPayload::File directly.
         stores.insert(
             ObjectStoreKey {
                 scheme: "file".to_string(),
-                authority: "".to_string(),
+                authority: String::new(),
                 session_fingerprint: None,
             },
             StoreEntry::new(Arc::new(LoggingObjectStore::new(Arc::new(
@@ -93,6 +95,22 @@ impl DynamicObjectStoreRegistry {
             )))),
         );
         Self { stores, runtime }
+    }
+
+    fn insert(
+        &self,
+        key: ObjectStoreKey,
+        store: Arc<dyn ObjectStore>,
+    ) -> Option<Arc<dyn ObjectStore>> {
+        self.stores
+            .insert(
+                key,
+                StoreEntry::new(Arc::new(RuntimeAwareObjectStore::new(
+                    store,
+                    self.runtime.primary().clone(),
+                ))),
+            )
+            .map(|x| x.store)
     }
 
     /// Returns the multipart upload interface of the object store for the URL,
@@ -114,7 +132,7 @@ impl DynamicObjectStoreRegistry {
             .stores
             .entry(key)
             .or_try_insert_with(|| -> object_store::Result<StoreEntry> {
-                let io = self.runtime.io();
+                let primary = self.runtime.primary();
                 let mut multipart = None;
                 let store = RuntimeAwareObjectStore::try_new(
                     || {
@@ -122,12 +140,12 @@ impl DynamicObjectStoreRegistry {
                         multipart = store_multipart;
                         Ok(store)
                     },
-                    io.clone(),
+                    primary.clone(),
                 )?;
                 Ok(StoreEntry {
                     store: Arc::new(store),
                     multipart: multipart.map(|x| {
-                        Arc::new(RuntimeAwareMultipartStore::new(x, io.clone()))
+                        Arc::new(RuntimeAwareMultipartStore::new(x, primary.clone()))
                             as Arc<dyn MultipartStore>
                     }),
                 })
@@ -144,9 +162,7 @@ impl DynamicObjectStoreRegistry {
         store: Arc<dyn ObjectStore>,
     ) -> Option<Arc<dyn ObjectStore>> {
         let key = ObjectStoreKey::new(url, Some(session_fingerprint));
-        self.stores
-            .insert(key, StoreEntry::new(store))
-            .map(|x| x.store)
+        self.insert(key, store)
     }
 
     pub fn get_store_with_session(
@@ -171,9 +187,7 @@ impl ObjectStoreRegistry for DynamicObjectStoreRegistry {
         store: Arc<dyn ObjectStore>,
     ) -> Option<Arc<dyn ObjectStore>> {
         let key = ObjectStoreKey::new(url, None);
-        self.stores
-            .insert(key, StoreEntry::new(store))
-            .map(|x| x.store)
+        self.insert(key, store)
     }
 
     fn get_store(&self, url: &Url) -> Result<Arc<dyn ObjectStore>> {
@@ -332,14 +346,12 @@ mod tests {
     use object_store::path::Path;
     use object_store::{ObjectStore, ObjectStoreExt};
     use sail_common::runtime::RuntimeHandle;
-    use tokio::runtime::Handle;
     use url::Url;
 
     use super::{DynamicObjectStoreRegistry, ObjectStoreKey, is_aliyun_oss_url};
 
     fn test_registry() -> DynamicObjectStoreRegistry {
-        let handle = Handle::current();
-        DynamicObjectStoreRegistry::new(RuntimeHandle::new(handle.clone(), handle))
+        DynamicObjectStoreRegistry::new(RuntimeHandle::current())
     }
 
     #[test]
@@ -371,8 +383,16 @@ mod tests {
             .get_store_with_session(&url, Some("session-b"))
             .unwrap();
 
-        assert!(Arc::ptr_eq(&resolved_a, &store_a));
-        assert!(Arc::ptr_eq(&resolved_b, &store_b));
+        let key = Path::from("marker");
+        store_a.put(&key, "session a".into()).await.unwrap();
+        assert_eq!(
+            resolved_a.get(&key).await.unwrap().bytes().await.unwrap(),
+            "session a"
+        );
+        assert!(matches!(
+            resolved_b.get(&key).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
 
         let fallback = registry
             .get_store_with_session(&url, Some("unknown"))
