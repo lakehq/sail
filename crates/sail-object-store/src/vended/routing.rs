@@ -347,12 +347,14 @@ fn not_issued_error(
 fn explain_not_issued(
     reason: &Arc<str>,
     failed: &AtomicBool,
+    unreported: &AtomicBool,
     error: object_store::Error,
 ) -> object_store::Error {
     use object_store::Error;
 
     let explain = |source| {
         failed.store(true, Ordering::Release);
+        unreported.store(true, Ordering::Release);
         not_issued_error(source, reason)
     };
     match error {
@@ -381,14 +383,17 @@ fn explain_not_issued(
 struct NotIssued<S> {
     inner: S,
     reason: Arc<str>,
-    /// Whether an access-related error occurred, after which the catalog is asked for
-    /// credentials again when the table is next used.
+    /// Sticky flag recording that an access-related error occurred, used to invalidate
+    /// the negative cache and keep cache bypass active until the route is replaced.
     failed: Arc<AtomicBool>,
+    /// Edge-triggered flag drained by worker failure reporting (`take_not_issued_failed`)
+    /// without clearing the sticky `failed` flag.
+    unreported: Arc<AtomicBool>,
 }
 
 impl<S> NotIssued<S> {
     fn explained<T>(&self, result: Result<T>) -> Result<T> {
-        result.map_err(|e| explain_not_issued(&self.reason, &self.failed, e))
+        result.map_err(|e| explain_not_issued(&self.reason, &self.failed, &self.unreported, e))
     }
 }
 
@@ -399,8 +404,11 @@ impl NotIssued<Arc<dyn ObjectStore>> {
     ) -> BoxStream<'static, Result<T>> {
         let reason = Arc::clone(&self.reason);
         let failed = Arc::clone(&self.failed);
+        let unreported = Arc::clone(&self.unreported);
         stream
-            .map(move |result| result.map_err(|e| explain_not_issued(&reason, &failed, e)))
+            .map(move |result| {
+                result.map_err(|e| explain_not_issued(&reason, &failed, &unreported, e))
+            })
             .boxed()
     }
 }
@@ -433,6 +441,7 @@ impl ObjectStore for NotIssued<Arc<dyn ObjectStore>> {
             inner,
             reason: Arc::clone(&self.reason),
             failed: Arc::clone(&self.failed),
+            unreported: Arc::clone(&self.unreported),
         }))
     }
 
@@ -483,9 +492,10 @@ impl MultipartUpload for NotIssued<Box<dyn MultipartUpload>> {
         let part = self.inner.put_part(data);
         let reason = Arc::clone(&self.reason);
         let failed = Arc::clone(&self.failed);
+        let unreported = Arc::clone(&self.unreported);
         Box::pin(async move {
             part.await
-                .map_err(|e| explain_not_issued(&reason, &failed, e))
+                .map_err(|e| explain_not_issued(&reason, &failed, &unreported, e))
         })
     }
 
@@ -548,6 +558,7 @@ enum ReadRouteSide {
     NotIssued {
         store: Arc<dyn ObjectStore>,
         failed: Arc<AtomicBool>,
+        unreported: Arc<AtomicBool>,
         /// `true` when `StorageAccess::Read` itself was declined; `false` when this is
         /// only a cold fallback installed because `StorageAccess::ReadWrite` was declined.
         for_read_access: bool,
@@ -577,11 +588,13 @@ impl fmt::Debug for ReadRouteSide {
             Self::NotIssued {
                 store,
                 failed,
+                unreported,
                 for_read_access,
             } => f
                 .debug_struct("NotIssued")
                 .field("store", store)
                 .field("failed", failed)
+                .field("unreported", unreported)
                 .field("for_read_access", for_read_access)
                 .finish(),
         }
@@ -598,6 +611,7 @@ enum WriteRouteSide {
         store: Arc<dyn ObjectStore>,
         multipart: Option<Arc<dyn MultipartStore>>,
         failed: Arc<AtomicBool>,
+        unreported: Arc<AtomicBool>,
         /// `true` when `StorageAccess::ReadWrite` itself was declined; `false` when this is
         /// only a cold fallback installed because `StorageAccess::Read` was declined.
         for_write_access: bool,
@@ -636,12 +650,14 @@ impl fmt::Debug for WriteRouteSide {
                 store,
                 multipart,
                 failed,
+                unreported,
                 for_write_access,
             } => f
                 .debug_struct("NotIssued")
                 .field("store", store)
                 .field("multipart", &multipart.is_some())
                 .field("failed", failed)
+                .field("unreported", unreported)
                 .field("for_write_access", for_write_access)
                 .finish(),
         }
@@ -894,6 +910,7 @@ impl PrefixRoutingObjectStore {
         &self,
         reason: &str,
         failed: Arc<AtomicBool>,
+        unreported: Arc<AtomicBool>,
         for_read_access: bool,
     ) -> ReadRouteSide {
         let reason: Arc<str> = Arc::from(reason);
@@ -901,10 +918,12 @@ impl PrefixRoutingObjectStore {
             inner: Arc::clone(&self.default),
             reason,
             failed: Arc::clone(&failed),
+            unreported: Arc::clone(&unreported),
         });
         ReadRouteSide::NotIssued {
             store,
             failed,
+            unreported,
             for_read_access,
         }
     }
@@ -913,6 +932,7 @@ impl PrefixRoutingObjectStore {
         &self,
         reason: &str,
         failed: Arc<AtomicBool>,
+        unreported: Arc<AtomicBool>,
         for_write_access: bool,
     ) -> WriteRouteSide {
         let reason: Arc<str> = Arc::from(reason);
@@ -920,18 +940,21 @@ impl PrefixRoutingObjectStore {
             inner: Arc::clone(&self.default),
             reason: Arc::clone(&reason),
             failed: Arc::clone(&failed),
+            unreported: Arc::clone(&unreported),
         });
         let multipart = self.default_multipart.as_ref().map(|inner| {
             Arc::new(NotIssued {
                 inner: Arc::clone(inner),
                 reason,
                 failed: Arc::clone(&failed),
+                unreported: Arc::clone(&unreported),
             }) as Arc<dyn MultipartStore>
         });
         WriteRouteSide::NotIssued {
             store,
             multipart,
             failed,
+            unreported,
             for_write_access,
         }
     }
@@ -992,7 +1015,12 @@ impl PrefixRoutingObjectStore {
     ) {
         let prefix_len = prefix.parts().count();
         let seq = self.next_sequence();
-        let write = self.make_not_issued_write_side(write_reason, write_failed, true);
+        let write = self.make_not_issued_write_side(
+            write_reason,
+            write_failed,
+            Arc::new(AtomicBool::new(false)),
+            true,
+        );
         self.push_route(Route {
             prefix,
             prefix_len,
@@ -1023,8 +1051,14 @@ impl PrefixRoutingObjectStore {
             StorageAccess::Read => (true, false),
             StorageAccess::ReadWrite => (false, true),
         };
-        let read = self.make_not_issued_read_side(reason, Arc::clone(&failed), for_read);
-        let write = self.make_not_issued_write_side(reason, failed, for_write);
+        let unreported = Arc::new(AtomicBool::new(false));
+        let read = self.make_not_issued_read_side(
+            reason,
+            Arc::clone(&failed),
+            Arc::clone(&unreported),
+            for_read,
+        );
+        let write = self.make_not_issued_write_side(reason, failed, unreported, for_write);
         self.push_route(Route {
             prefix,
             prefix_len,
@@ -1049,8 +1083,18 @@ impl PrefixRoutingObjectStore {
     ) {
         let prefix_len = prefix.parts().count();
         let seq = self.next_sequence();
-        let read = self.make_not_issued_read_side(read_reason, read_failed, true);
-        let write = self.make_not_issued_write_side(write_reason, write_failed, true);
+        let read = self.make_not_issued_read_side(
+            read_reason,
+            read_failed,
+            Arc::new(AtomicBool::new(false)),
+            true,
+        );
+        let write = self.make_not_issued_write_side(
+            write_reason,
+            write_failed,
+            Arc::new(AtomicBool::new(false)),
+            true,
+        );
         self.push_route(Route {
             prefix,
             prefix_len,
@@ -1090,7 +1134,12 @@ impl PrefixRoutingObjectStore {
         failed: Arc<AtomicBool>,
     ) -> bool {
         self.update_route(prefix, owner, |route| {
-            route.write = self.make_not_issued_write_side(reason, failed, true);
+            route.write = self.make_not_issued_write_side(
+                reason,
+                failed,
+                Arc::new(AtomicBool::new(false)),
+                true,
+            );
             route.write_seq = self.next_sequence();
         })
     }
@@ -1105,7 +1154,12 @@ impl PrefixRoutingObjectStore {
         failed: Arc<AtomicBool>,
     ) -> bool {
         self.update_route(prefix, owner, |route| {
-            route.read = self.make_not_issued_read_side(reason, failed, true);
+            route.read = self.make_not_issued_read_side(
+                reason,
+                failed,
+                Arc::new(AtomicBool::new(false)),
+                true,
+            );
             route.read_seq = self.next_sequence();
         })
     }
@@ -1248,8 +1302,9 @@ impl PrefixRoutingObjectStore {
         }
     }
 
-    /// Atomically drains the failure flag for an exact `(prefix, owner, access)` route on a
-    /// worker, returning `true` iff it had tripped since the last drain.
+    /// Atomically drains the unreported failure flag for an exact `(prefix, owner, access)`
+    /// route on a worker, returning `true` iff it had tripped since the last drain while
+    /// keeping the sticky `failed` state intact for cache bypass.
     pub(super) fn take_not_issued_failed(
         &self,
         prefix: &Path,
@@ -1264,11 +1319,11 @@ impl PrefixRoutingObjectStore {
                     if &route.prefix == prefix
                         && route.owner == owner
                         && let ReadRouteSide::NotIssued {
-                            failed,
+                            unreported,
                             for_read_access: true,
                             ..
                         } = &route.read
-                        && failed.swap(false, Ordering::AcqRel)
+                        && unreported.swap(false, Ordering::AcqRel)
                     {
                         drained = true;
                     }
@@ -1279,11 +1334,11 @@ impl PrefixRoutingObjectStore {
                     if &route.prefix == prefix
                         && route.owner == owner
                         && let WriteRouteSide::NotIssued {
-                            failed,
+                            unreported,
                             for_write_access: true,
                             ..
                         } = &route.write
-                        && failed.swap(false, Ordering::AcqRel)
+                        && unreported.swap(false, Ordering::AcqRel)
                     {
                         drained = true;
                     }

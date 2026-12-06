@@ -374,7 +374,10 @@ impl<C: VendedCredential> VendedCredentialProvider<C> {
     ) -> Self {
         let (epoch, expires_at_ms) = match current.as_ref() {
             Some(cur) => (1, encode_expiry(cur)),
-            None => (0, NO_EXPIRY_MS),
+            // Initialize cold `expires_at_ms` to `0` (already expired) rather than
+            // `NO_EXPIRY_MS`, so a reader racing between `set_current`'s `epoch` and
+            // `expires_at_ms` stores conservatively bypasses instead of skipping expiry.
+            None => (0, 0),
         };
         Self {
             source: Arc::new(CredentialSource {
