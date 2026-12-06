@@ -697,11 +697,7 @@ impl CatalogProvider for UnityCatalogProvider {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                let mut unwrapped_type = &col.data_type;
-                while let DataType::Dictionary(_, value_type) = unwrapped_type {
-                    unwrapped_type = value_type.as_ref();
-                }
-                let (type_precision, type_scale) = match unwrapped_type {
+                let (type_precision, type_scale) = match &col.data_type {
                     DataType::Decimal32(precision, scale)
                     | DataType::Decimal64(precision, scale)
                     | DataType::Decimal128(precision, scale)
@@ -710,7 +706,7 @@ impl CatalogProvider for UnityCatalogProvider {
                     }
                     _ => (None, None),
                 };
-                let type_interval_type = match unwrapped_type {
+                let type_interval_type = match &col.data_type {
                     DataType::Interval(arrow::datatypes::IntervalUnit::YearMonth) => {
                         Some("YearMonth".to_string())
                     }
@@ -1131,16 +1127,20 @@ pub(super) fn request_error(status: Option<reqwest::StatusCode>, message: String
 }
 
 /// Whether the error of creating an object says that the object exists.
-/// Some servers report it as a bad request with an error code for the kind of object,
-/// such as `SCHEMA_ALREADY_EXISTS`, instead of a conflict.
+/// Some servers report it as a conflict with `ALREADY_EXISTS` or an object-specific
+/// error code (such as `SCHEMA_ALREADY_EXISTS` or `TABLE_ALREADY_EXISTS`), while others
+/// report the object-specific error code as a bad request. Other 409 conflicts are not
+/// treated as already-exists.
 pub(super) fn is_already_exists_error<E>(error: &r#gen::ApiError<E>, error_code: &str) -> bool {
-    match error.status() {
+    let allow_generic_code = match error.status() {
         Some(reqwest::StatusCode::CONFLICT) => true,
-        Some(reqwest::StatusCode::BAD_REQUEST) => {
-            legacy_error_code(error).as_deref() == Some(error_code)
-        }
-        _ => false,
-    }
+        Some(reqwest::StatusCode::BAD_REQUEST) => false,
+        _ => return false,
+    };
+    legacy_error_code(error).as_deref().is_some_and(|code| {
+        code.eq_ignore_ascii_case(error_code)
+            || (allow_generic_code && code.eq_ignore_ascii_case("ALREADY_EXISTS"))
+    })
 }
 
 /// Returns the error code in the error response of the legacy API.
@@ -1173,14 +1173,10 @@ fn contains_variant_in_data_type(data_type: &DataType) -> bool {
         | DataType::LargeList(field)
         | DataType::ListView(field)
         | DataType::LargeListView(field)
-        | DataType::FixedSizeList(field, _)
         | DataType::Map(field, _) => contains_variant_in_field(field.as_ref()),
         DataType::Struct(fields) => fields
             .iter()
             .any(|field| contains_variant_in_field(field.as_ref())),
-        DataType::Dictionary(_, value_type) => {
-            contains_variant_type(value_type, std::iter::empty())
-        }
         _ => false,
     }
 }

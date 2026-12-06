@@ -521,20 +521,10 @@ fn is_catalog_managed_load_table(response: &delta_gen::DeltaLoadTableResponse) -
         .any(|(key, value)| is_catalog_managed_property(key, value.as_str()))
 }
 
-/// Returns the error message that the server reports in the error response of a Delta
-/// REST API request.
+/// Returns the sanitized error message that the server reports in the error response of a
+/// Delta REST API request.
 pub(super) fn delta_error_message<E>(error: &delta_gen::ApiError<E>) -> Option<String> {
-    let body: serde_json::Value = serde_json::from_str(error.body()?).ok()?;
-    // An error that is not answered by the Delta REST API itself, such as a token that
-    // the server does not accept, has the message at the top level, and a gateway that
-    // gives up has an error code only.
-    let message = body
-        .get("error")
-        .and_then(|error| error.get("message"))
-        .or_else(|| body.get("message"))
-        .or_else(|| body.get("error_code"))?
-        .as_str()?;
-    Some(message.to_string())
+    error.message().map(str::to_string)
 }
 
 /// Returns the error type in the error response of the Delta REST API.
@@ -543,16 +533,28 @@ pub(super) fn delta_error_type<E>(error: &delta_gen::ApiError<E>) -> Option<Stri
     body.get("error")?.get("type")?.as_str().map(str::to_string)
 }
 
+fn is_delta_already_exists_type(error_type: &str, allow_generic_code: bool) -> bool {
+    let error_type = error_type.trim();
+    error_type.eq_ignore_ascii_case("AlreadyExistsException")
+        || error_type.eq_ignore_ascii_case("TableAlreadyExistsException")
+        || error_type.eq_ignore_ascii_case("TABLE_ALREADY_EXISTS")
+        || (allow_generic_code && error_type.eq_ignore_ascii_case("ALREADY_EXISTS"))
+}
+
 /// Whether an error from a Delta REST API create/stage call indicates the table already exists.
 pub(super) fn is_delta_already_exists_error<E>(error: &delta_gen::ApiError<E>) -> bool {
-    match error.status() {
+    let allow_generic_code = match error.status() {
         Some(reqwest::StatusCode::CONFLICT) => true,
-        Some(reqwest::StatusCode::BAD_REQUEST) => matches!(
-            delta_error_type(error).as_deref(),
-            Some("AlreadyExistsException" | "TableAlreadyExistsException")
-        ),
-        _ => false,
-    }
+        Some(reqwest::StatusCode::BAD_REQUEST) => false,
+        _ => return false,
+    };
+    delta_error_type(error)
+        .or_else(|| {
+            let body = serde_json::from_str::<serde_json::Value>(error.body()?).ok()?;
+            body.get("error_code")?.as_str().map(str::to_string)
+        })
+        .as_deref()
+        .is_some_and(|t| is_delta_already_exists_type(t, allow_generic_code))
 }
 
 /// Returns the protocol of a Delta table in the form of the Delta REST API.

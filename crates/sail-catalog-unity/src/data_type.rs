@@ -186,12 +186,10 @@ fn spark_data_type_json(
     match data_type {
         DataType::Null => Ok(serde_json::Value::String("void".to_string())),
         DataType::Boolean => Ok(serde_json::Value::String("boolean".to_string())),
-        // Align unsigned integer mapping with Delta Lake (`arrow_conversions.rs`) and HMS so
-        // legacy Unity Catalog, Delta REST API, and `_delta_log` agree on column types.
-        DataType::Int8 | DataType::UInt8 => Ok(serde_json::Value::String("byte".to_string())),
-        DataType::Int16 | DataType::UInt16 => Ok(serde_json::Value::String("short".to_string())),
-        DataType::Int32 | DataType::UInt32 => Ok(serde_json::Value::String("integer".to_string())),
-        DataType::Int64 | DataType::UInt64 => Ok(serde_json::Value::String("long".to_string())),
+        DataType::Int8 => Ok(serde_json::Value::String("byte".to_string())),
+        DataType::Int16 | DataType::UInt8 => Ok(serde_json::Value::String("short".to_string())),
+        DataType::Int32 | DataType::UInt16 => Ok(serde_json::Value::String("integer".to_string())),
+        DataType::Int64 | DataType::UInt32 => Ok(serde_json::Value::String("long".to_string())),
         DataType::Float32 => Ok(serde_json::Value::String("float".to_string())),
         DataType::Float64 => Ok(serde_json::Value::String("double".to_string())),
         DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => {
@@ -200,7 +198,7 @@ fn spark_data_type_json(
         DataType::Timestamp(TimeUnit::Microsecond, None) => {
             Ok(serde_json::Value::String("timestamp_ntz".to_string()))
         }
-        DataType::Date32 | DataType::Date64 => Ok(serde_json::Value::String("date".to_string())),
+        DataType::Date32 => Ok(serde_json::Value::String("date".to_string())),
         DataType::Binary
         | DataType::FixedSizeBinary(_)
         | DataType::LargeBinary
@@ -231,8 +229,7 @@ fn spark_data_type_json(
         DataType::List(field)
         | DataType::ListView(field)
         | DataType::LargeList(field)
-        | DataType::LargeListView(field)
-        | DataType::FixedSizeList(field, _) => Ok(serde_json::json!({
+        | DataType::LargeListView(field) => Ok(serde_json::json!({
             "type": "array",
             "elementType": spark_field_data_type_json(field.as_ref(), variant_type)?,
             "containsNull": field.is_nullable(),
@@ -265,37 +262,27 @@ fn spark_data_type_json(
                 "fields": fields,
             }))
         }
-        DataType::Dictionary(_, value_type) => spark_data_type_json(value_type, variant_type),
-        DataType::Float16
+        DataType::UInt64
+        | DataType::Float16
         | DataType::Timestamp(TimeUnit::Second, _)
         | DataType::Timestamp(TimeUnit::Millisecond, _)
         | DataType::Timestamp(TimeUnit::Nanosecond, _)
+        | DataType::Date64
         | DataType::Time32(_)
         | DataType::Time64(_)
         | DataType::Duration(TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Nanosecond)
+        | DataType::FixedSizeList(_, _)
         | DataType::Union(_, _)
+        | DataType::Dictionary(_, _)
         | DataType::RunEndEncoded(_, _) => Err(CatalogError::NotSupported(format!(
             "{data_type:?} type is not supported in Unity Catalog",
         ))),
     }
 }
 
-/// Converts the data type to the type of a column in Unity Catalog.
-/// The variant type is the struct of its storage fields unless the server is known
-/// to have the variant type.
-fn data_type_to_unity_type(
-    data_type: &DataType,
-    variant_type: bool,
-) -> CatalogResult<UnityColumnType> {
-    data_type_to_unity_type_inner(
-        data_type,
-        variant_type && is_marked_variant_storage_type(data_type),
-        variant_type,
-    )
-}
-
 /// Converts the data type and optional Arrow field metadata to the type of a column in
-/// Unity Catalog.
+/// Unity Catalog. The variant type is the struct of its storage fields unless the server
+/// is known to have the variant type.
 pub(crate) fn data_type_to_unity_type_with_metadata<'a>(
     data_type: &DataType,
     metadata: impl Iterator<Item = (&'a str, &'a str)>,
@@ -349,28 +336,28 @@ fn data_type_to_unity_type_inner(
             ),
             type_name: r#gen::ColumnTypeName::Boolean,
         }),
-        DataType::Int8 | DataType::UInt8 => Ok(UnityColumnType {
+        DataType::Int8 => Ok(UnityColumnType {
             type_text: r#gen::ColumnTypeName::Byte.to_string().to_lowercase(),
             type_json: serde_json::Value::String(
                 r#gen::ColumnTypeName::Byte.to_string().to_lowercase(),
             ),
             type_name: r#gen::ColumnTypeName::Byte,
         }),
-        DataType::Int16 | DataType::UInt16 => Ok(UnityColumnType {
+        DataType::Int16 | DataType::UInt8 => Ok(UnityColumnType {
             type_text: r#gen::ColumnTypeName::Short.to_string().to_lowercase(),
             type_json: serde_json::Value::String(
                 r#gen::ColumnTypeName::Short.to_string().to_lowercase(),
             ),
             type_name: r#gen::ColumnTypeName::Short,
         }),
-        DataType::Int32 | DataType::UInt32 => Ok(UnityColumnType {
+        DataType::Int32 | DataType::UInt16 => Ok(UnityColumnType {
             type_text: r#gen::ColumnTypeName::Int.to_string().to_lowercase(),
             type_json: serde_json::Value::String(
                 r#gen::ColumnTypeName::Int.to_string().to_lowercase(),
             ),
             type_name: r#gen::ColumnTypeName::Int,
         }),
-        DataType::Int64 | DataType::UInt64 => Ok(UnityColumnType {
+        DataType::Int64 | DataType::UInt32 => Ok(UnityColumnType {
             type_text: r#gen::ColumnTypeName::Long.to_string().to_lowercase(),
             type_json: serde_json::Value::String(
                 r#gen::ColumnTypeName::Long.to_string().to_lowercase(),
@@ -409,7 +396,7 @@ fn data_type_to_unity_type_inner(
             ),
             type_name: r#gen::ColumnTypeName::TimestampNtz,
         }),
-        DataType::Date32 | DataType::Date64 => Ok(UnityColumnType {
+        DataType::Date32 => Ok(UnityColumnType {
             type_text: r#gen::ColumnTypeName::Date.to_string().to_lowercase(),
             type_json: serde_json::Value::String(
                 r#gen::ColumnTypeName::Date.to_string().to_lowercase(),
@@ -492,8 +479,7 @@ fn data_type_to_unity_type_inner(
         DataType::List(field)
         | DataType::ListView(field)
         | DataType::LargeList(field)
-        | DataType::LargeListView(field)
-        | DataType::FixedSizeList(field, _) => {
+        | DataType::LargeListView(field) => {
             let field_type = data_type_to_unity_type_for_field(field.as_ref(), variant_type)?;
             let is_variant_element = matches!(field_type.type_name, r#gen::ColumnTypeName::Variant);
             let type_text = format!("array<{}>", field_type.type_text);
@@ -590,15 +576,18 @@ fn data_type_to_unity_type_inner(
                 type_name: r#gen::ColumnTypeName::Struct,
             })
         }
-        DataType::Dictionary(_, value_type) => data_type_to_unity_type(value_type, variant_type),
-        DataType::Float16
+        DataType::UInt64
+        | DataType::Float16
         | DataType::Timestamp(TimeUnit::Second, _)
         | DataType::Timestamp(TimeUnit::Millisecond, _)
         | DataType::Timestamp(TimeUnit::Nanosecond, _)
+        | DataType::Date64
         | DataType::Time32(_)
         | DataType::Time64(_)
         | DataType::Duration(TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Nanosecond)
+        | DataType::FixedSizeList(_, _)
         | DataType::Union(_, _)
+        | DataType::Dictionary(_, _)
         | DataType::RunEndEncoded(_, _) => Err(CatalogError::NotSupported(format!(
             "{data_type:?} type is not supported in Unity Catalog",
         ))),

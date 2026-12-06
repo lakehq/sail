@@ -351,11 +351,14 @@ impl OperationDefinition {
         let error_body = if self.error_responses.is_empty() {
             quote! {
                 let body = read_error_body(response).await;
+                let (error_body, error_message) =
+                    error_body_and_message(&body, self.signer.is_some(), &self.headers);
                 Err(ApiError::Unknown(Box::new(ErrorResponse {
                     inner: (),
                     status,
                     headers,
-                    body: error_body_text(&body, self.signer.is_some()),
+                    body: error_body,
+                    message: error_message,
                 })))
             }
         } else {
@@ -366,6 +369,8 @@ impl OperationDefinition {
                 .collect::<BuildResult<Vec<_>>>()?;
             quote! {
                 let body = read_error_body(response).await;
+                let (error_body, error_message) =
+                    error_body_and_message(&body, self.signer.is_some(), &self.headers);
                 let inner = match status.as_u16() {
                     #(#arms)*
                     _ => {
@@ -373,7 +378,8 @@ impl OperationDefinition {
                             inner: (),
                             status,
                             headers,
-                            body: error_body_text(&body, self.signer.is_some()),
+                            body: error_body,
+                            message: error_message,
                         })));
                     }
                 };
@@ -381,7 +387,8 @@ impl OperationDefinition {
                     inner,
                     status,
                     headers,
-                    body: error_body_text(&body, self.signer.is_some()),
+                    body: error_body,
+                    message: error_message,
                 })))
             }
         };
@@ -643,19 +650,15 @@ fn generate_response_body_expression(rust_type: &RustType) -> TokenStream {
                 let body = response.bytes().await?;
                 match serde_json::from_slice::<#rust_type>(&body) {
                     Ok(value) => value,
-                    Err(error) => {
-                        // The parsing error may quote the response body, which is not kept
-                        // for signed requests.
-                        let body = if self.signer.is_some() {
-                            "invalid response body".to_string()
-                        } else {
-                            format!("invalid response body: {error}")
-                        };
+                    Err(_) => {
+                        // Do not include `serde_json::Error`, since it may quote response
+                        // body fragments that contain credentials or other sensitive fields.
                         return Err(ApiError::Unknown(Box::new(ErrorResponse {
                             inner: (),
                             status,
                             headers,
-                            body,
+                            body: "invalid response body".to_string(),
+                            message: Some("invalid response body".to_string()),
                         })));
                     }
                 }
@@ -677,7 +680,8 @@ fn generate_error_body_expression(rust_type: &RustType) -> TokenStream {
                         inner: (),
                         status,
                         headers,
-                        body: error_body_text(&body, self.signer.is_some()),
+                        body: error_body,
+                        message: error_message,
                     })));
                 }
             }

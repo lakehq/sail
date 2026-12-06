@@ -1606,6 +1606,38 @@ def test_legacy_preview_api_fallback_payloads_and_retries(
         )
         spark.sql(f"CREATE TABLE IF NOT EXISTS {race_tbl} (id INT, name STRING) USING delta")
         assert _rows(spark, f"SELECT id, name FROM {race_tbl}") == []
+
+        # 6. Legacy non-already-exists 409 (LOCATION_OVERLAP) on POST /staging-tables and POST /tables
+        #    must surface the real 409 message for both CREATE TABLE and CREATE TABLE IF NOT EXISTS.
+        overlap_msg = "Location overlaps existing table"
+        overlap_body = json.dumps({"error_code": "LOCATION_OVERLAP", "message": overlap_msg}).encode("utf-8")
+        for endpoint_tag, endpoint_path in [
+            ("stg", "/staging-tables"),
+            ("tbl", "/tables"),
+        ]:
+            for stmt_tag, sql_template in [
+                ("create", "CREATE TABLE {tbl} (id INT) USING delta"),
+                ("ine", "CREATE TABLE IF NOT EXISTS {tbl} (id INT) USING delta"),
+                ("ine_ctas", "CREATE TABLE IF NOT EXISTS {tbl} USING delta AS SELECT 1 AS id"),
+            ]:
+                tbl_409 = f"{database}.leg_409_{endpoint_tag}_{stmt_tag}"
+                unity_fault_proxy.add_rule(
+                    FaultRule(
+                        route_tag="main",
+                        method="POST",
+                        path_predicate=lambda p, ep=endpoint_path: urlsplit(p).path == ep,
+                        action="respond",
+                        status=409,
+                        body=overlap_body,
+                        remaining=1,
+                    )
+                )
+                with pytest.raises(Exception, match=overlap_msg) as exc_409:
+                    spark.sql(sql_template.format(tbl=tbl_409)).collect()
+                err_text = str(exc_409.value)
+                assert overlap_msg in err_text, err_text
+                assert "already exists" not in err_text.lower(), err_text
+                assert "not found" not in err_text.lower(), err_text
     finally:
         unity_fault_proxy.reset()
 
@@ -1798,6 +1830,212 @@ def test_pagination_loop_guard_large_404_bearer_redaction_and_commit_errors(
         unity_fault_proxy.reset()
 
 
+def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_storage_root: Path,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+) -> None:
+    """Non-sanitized Unity Catalog endpoints (GET /delta/v1/config, GET /tables/..., and
+    GET /delta/v1/.../tables/...) scrub echoed Bearer tokens (including JSON-escaped tokens),
+    drop raw plain-text 500s and extra JSON fields, and redact malformed HTTP 200 bodies."""
+    _require_v1(unity_uses_delta_api)
+    unity_fault_proxy.reset()
+    redact_cat = f"redactcat_{uuid.uuid4().hex[:6]}"
+    create_uc_catalog(unity_rest_url, redact_cat, unity_storage_root / redact_cat)
+    try:
+        create_uc_schema(unity_rest_url, redact_cat, "db")
+        seed_delta_v1_table_with_rows(unity_rest_url, redact_cat, "db", "t1", {"id": [1], "val": ["ok"]})
+
+        fqn = f"bearer_cat.{redact_cat}.db.t1"
+        escaped_bearer = _BEARER_SECRET.replace("-", r"\u002d")
+        canary_plain_500 = "CANARY_UC_PLAIN_500_LEAK"
+        canary_extra_500 = "CANARY_UC_EXTRA_SECRET_500"
+        canary_table_200 = "CANARY_UC_GET_TABLE_200"
+        canary_delta_200 = "CANARY_UC_DELTA_LOAD_200"
+        forbidden = [
+            _BEARER_SECRET,
+            escaped_bearer,
+            canary_plain_500,
+            canary_extra_500,
+            canary_table_200,
+            canary_delta_200,
+        ]
+
+        def _assert_clean(text: str) -> None:
+            for item in forbidden:
+                assert item not in text, f"leaked {item!r} in error message: {text}"
+
+        def _is_config(p: str) -> bool:
+            return p.startswith("/delta/v1/config") and redact_cat in p
+
+        def _is_legacy_get_table(p: str) -> bool:
+            return urlsplit(p).path == f"/tables/{redact_cat}.db.t1"
+
+        def _is_delta_load_table(p: str) -> bool:
+            return urlsplit(p).path == f"/delta/v1/catalogs/{redact_cat}/schemas/db/tables/t1"
+
+        structured_500_body = (
+            '{"error":{"message":"upstream rejected bearer '
+            + escaped_bearer
+            + " and Bearer "
+            + _BEARER_SECRET
+            + '","type":"InternalServerError","code":500},"secret":"'
+            + canary_extra_500
+            + '"}'
+        ).encode("utf-8")
+        plain_500_body = f"plain crash echoing Bearer {_BEARER_SECRET} {canary_plain_500}".encode()
+
+        # 1. GET /delta/v1/config (uncached fresh catalog): plain-text 500 & structured DeltaErrorResponse 500.
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="bearer_cat",
+                method="GET",
+                path_predicate=_is_config,
+                action="respond",
+                status=500,
+                headers={"Content-Type": "text/plain"},
+                body=plain_500_body,
+                remaining=None,
+            )
+        )
+        with pytest.raises(Exception, match=r"500") as exc_cfg_plain:
+            spark.sql(f"SELECT id, val FROM {fqn}").collect()
+        _assert_clean(str(exc_cfg_plain.value))
+        unity_fault_proxy.reset()
+
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="bearer_cat",
+                method="GET",
+                path_predicate=_is_config,
+                action="respond",
+                status=500,
+                body=structured_500_body,
+                remaining=None,
+            )
+        )
+        with pytest.raises(Exception, match=r"500") as exc_cfg_json:
+            spark.sql(f"SELECT id, val FROM {fqn}").collect()
+        cfg_json_msg = str(exc_cfg_json.value)
+        assert "[REDACTED]" in cfg_json_msg, cfg_json_msg
+        _assert_clean(cfg_json_msg)
+        unity_fault_proxy.reset()
+
+        # Warm the V1 capability cache for `redact_cat` against the real uc-0.7.0 container.
+        assert _rows(spark, f"SELECT id, val FROM {fqn}") == [(1, "ok")]
+
+        # 2. GET /tables/{catalog}.{schema}.{table}: plain-text 500, structured 500, and malformed 200 JSON.
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="bearer_cat",
+                method="GET",
+                path_predicate=_is_legacy_get_table,
+                action="respond",
+                status=500,
+                headers={"Content-Type": "text/plain"},
+                body=plain_500_body,
+                remaining=1,
+            )
+        )
+        with pytest.raises(Exception, match=r"500") as exc_tbl_plain:
+            spark.sql(f"SELECT id, val FROM {fqn}").collect()
+        _assert_clean(str(exc_tbl_plain.value))
+
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="bearer_cat",
+                method="GET",
+                path_predicate=_is_legacy_get_table,
+                action="respond",
+                status=500,
+                body=structured_500_body,
+                remaining=1,
+            )
+        )
+        with pytest.raises(Exception, match=r"500") as exc_tbl_json:
+            spark.sql(f"SELECT id, val FROM {fqn}").collect()
+        tbl_json_msg = str(exc_tbl_json.value)
+        assert "[REDACTED]" in tbl_json_msg, tbl_json_msg
+        _assert_clean(tbl_json_msg)
+
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="bearer_cat",
+                method="GET",
+                path_predicate=_is_legacy_get_table,
+                action="respond",
+                status=200,
+                body=json.dumps({"name": "t1", "columns": canary_table_200}).encode("utf-8"),
+                remaining=1,
+            )
+        )
+        with pytest.raises(Exception, match=r"(?i)invalid response body") as exc_tbl_200:
+            spark.sql(f"SELECT id, val FROM {fqn}").collect()
+        _assert_clean(str(exc_tbl_200.value))
+
+        # 3. GET /delta/v1/.../tables/t1: plain-text 500, structured DeltaErrorResponse 500, and malformed 200 JSON.
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="bearer_cat",
+                method="GET",
+                path_predicate=_is_delta_load_table,
+                action="respond",
+                status=500,
+                headers={"Content-Type": "text/plain"},
+                body=plain_500_body,
+                remaining=None,
+            )
+        )
+        with pytest.raises(Exception, match=r"500") as exc_delta_plain:
+            spark.sql(f"SELECT id, val FROM {fqn}").collect()
+        _assert_clean(str(exc_delta_plain.value))
+        unity_fault_proxy.reset()
+
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="bearer_cat",
+                method="GET",
+                path_predicate=_is_delta_load_table,
+                action="respond",
+                status=500,
+                body=structured_500_body,
+                remaining=None,
+            )
+        )
+        with pytest.raises(Exception, match=r"500") as exc_delta_json:
+            spark.sql(f"SELECT id, val FROM {fqn}").collect()
+        delta_json_msg = str(exc_delta_json.value)
+        assert "[REDACTED]" in delta_json_msg, delta_json_msg
+        _assert_clean(delta_json_msg)
+        unity_fault_proxy.reset()
+
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="bearer_cat",
+                method="GET",
+                path_predicate=_is_delta_load_table,
+                action="respond",
+                status=200,
+                body=json.dumps({"metadata": canary_delta_200}).encode("utf-8"),
+                remaining=1,
+            )
+        )
+        with pytest.raises(Exception, match=r"(?i)invalid response body") as exc_delta_200:
+            spark.sql(f"SELECT id, val FROM {fqn}").collect()
+        _assert_clean(str(exc_delta_200.value))
+
+        # Confirm bearer Authorization header was sent and the table remains healthy afterward.
+        assert _rows(spark, f"SELECT id, val FROM {fqn}") == [(1, "ok")]
+        bearer_reqs = unity_fault_proxy.records("bearer_cat")
+        assert bearer_reqs
+        assert all(r.authorization == f"Bearer {_BEARER_SECRET}" for r in bearer_reqs), bearer_reqs
+    finally:
+        unity_fault_proxy.reset()
+        delete_uc_catalog(unity_rest_url, redact_cat)
+
+
 def test_staging_errors_redaction_recovery_required_protocol_and_properties(
     spark: SparkSession,
     unity_rest_url: str,
@@ -1874,9 +2112,47 @@ def test_staging_errors_redaction_recovery_required_protocol_and_properties(
             for r in race_reqs[post_create_idx + 1 :]
         ), f"expected fallback GET /tables after 409 race, got {race_reqs}"
 
-        # Invalid/future required-protocol and required-properties conflict on real staging response.
+        # Non-already-exists 409s (LocationAlreadyTaken, CommitVersionConflictException) on
+        # /delta/v1 POST /staging-tables and POST /tables must fail with the server's real 409
+        # message for both CREATE TABLE and CREATE TABLE IF NOT EXISTS ... AS SELECT.
         def _is_staging(p: str) -> bool:
             return "/delta/v1/" in p and urlsplit(p).path.endswith("/staging-tables")
+
+        def _is_v1_create_table(p: str) -> bool:
+            return "/delta/v1/" in p and urlsplit(p).path.endswith(f"/schemas/{database}/tables")
+
+        for ep_tag, ep_pred in [
+            ("stg", _is_staging),
+            ("tbl", _is_v1_create_table),
+        ]:
+            for err_tag, err_type, err_msg in [
+                ("loc", "LocationAlreadyTaken", "Location is already claimed by another table"),
+                ("ver", "CommitVersionConflictException", "Commit version conflict during table registration"),
+            ]:
+                for stmt_tag, sql_template in [
+                    ("create", "CREATE TABLE {tbl} (id INT) USING delta"),
+                    ("ine_ctas", "CREATE TABLE IF NOT EXISTS {tbl} USING delta AS SELECT 1 AS id"),
+                ]:
+                    tbl_409 = f"{database}.v1_409_{ep_tag}_{err_tag}_{stmt_tag}"
+                    unity_fault_proxy.add_rule(
+                        FaultRule(
+                            route_tag="main",
+                            method="POST",
+                            path_predicate=ep_pred,
+                            action="respond",
+                            status=409,
+                            body=delta_error_bytes(err_type, 409, err_msg),
+                            remaining=1,
+                        )
+                    )
+                    with pytest.raises(Exception, match=err_msg) as exc_409:
+                        spark.sql(sql_template.format(tbl=tbl_409)).collect()
+                    msg_409 = str(exc_409.value)
+                    assert err_msg in msg_409, msg_409
+                    assert "already exists" not in msg_409.lower(), msg_409
+                    assert "not found" not in msg_409.lower(), msg_409
+
+        # Invalid/future required-protocol and required-properties conflict on real staging response.
 
         def _bad_proto_ver(
             _r: RecordedRequest, status: int, headers: dict[str, str], body: bytes

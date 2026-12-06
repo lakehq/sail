@@ -99,35 +99,6 @@ impl IcebergErrorDetail for crate::r#gen::RegisterTableError {
     }
 }
 
-impl IcebergErrorDetail for crate::r#gen::LoadTableError {
-    fn error_model(&self) -> Option<&crate::r#gen::ErrorModel> {
-        match self {
-            Self::NotModified => None,
-            Self::BadRequest(err)
-            | Self::Unauthorized(err)
-            | Self::Forbidden(err)
-            | Self::NotFound(err)
-            | Self::AuthenticationTimeout(err)
-            | Self::ServiceUnavailable(err)
-            | Self::ServerError(err) => Some(err.error.as_ref()),
-        }
-    }
-}
-
-impl IcebergErrorDetail for crate::r#gen::LoadCredentialsError {
-    fn error_model(&self) -> Option<&crate::r#gen::ErrorModel> {
-        match self {
-            Self::BadRequest(err)
-            | Self::Unauthorized(err)
-            | Self::Forbidden(err)
-            | Self::NotFound(err)
-            | Self::AuthenticationTimeout(err)
-            | Self::ServiceUnavailable(err)
-            | Self::ServerError(err) => Some(err.error.as_ref()),
-        }
-    }
-}
-
 fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
     if value.len() <= max_bytes {
         return value;
@@ -139,14 +110,24 @@ fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
     value.get(..end).unwrap_or("")
 }
 
-fn format_error_model(model: &crate::r#gen::ErrorModel) -> Option<String> {
-    let error_type = model.r#type.trim();
-    let message = model.message.trim();
-    let detail = match (error_type.is_empty(), message.is_empty()) {
-        (true, true) => return None,
-        (false, true) => error_type.to_string(),
-        (true, false) => message.to_string(),
-        (false, false) => format!("{error_type}: {message}"),
+fn format_sanitized_error_detail(body: &str, message: Option<&str>) -> Option<String> {
+    let error_type = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|error| error.get("type"))
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty());
+    let message = message.map(str::trim).filter(|s| !s.is_empty());
+    let detail = match (error_type.as_deref(), message) {
+        (None, None) => return None,
+        (Some(error_type), None) => error_type.to_string(),
+        (None, Some(message)) => message.to_string(),
+        (Some(error_type), Some(message)) if error_type == message => message.to_string(),
+        (Some(error_type), Some(message)) => format!("{error_type}: {message}"),
     };
     if detail.len() <= MAX_ERROR_DETAIL_BYTES {
         Some(detail)
@@ -731,39 +712,41 @@ impl IcebergRestCatalogProvider {
         }
     }
 
-    fn is_stage_create_unsupported<E>(error: &ApiError<E>) -> bool {
+    fn is_stage_create_unsupported(error: &ApiError<crate::r#gen::CreateTableError>) -> bool {
+        let matches_stage_create_message = |text: &str| {
+            let lower = text.to_ascii_lowercase();
+            (lower.contains("stage-create")
+                || lower.contains("stage_create")
+                || lower.contains("staged"))
+                && (lower.contains("unsupported")
+                    || lower.contains("not supported")
+                    || lower.contains("not implemented"))
+        };
+        let is_unsupported_error_model = |model: &crate::r#gen::ErrorModel| {
+            let error_type = model.r#type.trim();
+            error_type.eq_ignore_ascii_case("UnsupportedOperationException")
+                || error_type.eq_ignore_ascii_case("NotImplementedException")
+                || matches_stage_create_message(&model.message)
+        };
         match error.status() {
             Some(
                 reqwest::StatusCode::NOT_IMPLEMENTED | reqwest::StatusCode::METHOD_NOT_ALLOWED,
             ) => true,
             Some(reqwest::StatusCode::BAD_REQUEST) => {
+                if let ApiError::Response(response) = error
+                    && let crate::r#gen::CreateTableError::BadRequest(parsed) = &response.inner
+                {
+                    return is_unsupported_error_model(&parsed.error);
+                }
                 let Some(body) = error.body() else {
                     return false;
                 };
-                let lower = if let Ok(parsed) =
-                    serde_json::from_str::<crate::r#gen::IcebergErrorResponse>(body)
+                if let Ok(parsed) = serde_json::from_str::<crate::r#gen::IcebergErrorResponse>(body)
                 {
-                    if parsed
-                        .error
-                        .r#type
-                        .eq_ignore_ascii_case("UnsupportedOperationException")
-                        || parsed
-                            .error
-                            .r#type
-                            .eq_ignore_ascii_case("NotImplementedException")
-                    {
-                        return true;
-                    }
-                    parsed.error.message.to_ascii_lowercase()
+                    is_unsupported_error_model(&parsed.error)
                 } else {
-                    body.to_ascii_lowercase()
-                };
-                (lower.contains("stage-create")
-                    || lower.contains("stage_create")
-                    || lower.contains("staged"))
-                    && (lower.contains("unsupported")
-                        || lower.contains("not supported")
-                        || lower.contains("not implemented"))
+                    matches_stage_create_message(body)
+                }
             }
             _ => false,
         }
@@ -793,32 +776,33 @@ impl IcebergRestCatalogProvider {
     /// Formats an API error from a credential-returning endpoint without leaking raw response
     /// bodies or `serde_json` parse values that may contain vended secrets.
     ///
-    /// For parsed non-2xx Iceberg `ErrorModel` responses on non-SigV4 catalogs, appends the
-    /// trimmed error type and message (bounded to `MAX_ERROR_DETAIL_BYTES`) so catalog errors
-    /// such as `LocationAlreadyTaken` remain actionable while preserving SigV4 redaction.
-    fn sanitized_api_error<E: IcebergErrorDetail>(&self, error: &ApiError<E>) -> String {
-        let format_status = |status: reqwest::StatusCode| {
-            if status.is_success() {
-                format!("HTTP {status}: invalid response body")
-            } else {
-                format!("HTTP {status}")
-            }
-        };
+    /// For non-2xx responses on non-SigV4 catalogs, appends only the credential-scrubbed error
+    /// type (extracted from scrubbed `response.body`) and structured `response.message` (bounded
+    /// to `MAX_ERROR_DETAIL_BYTES`), never unscrubbed `response.inner`, so catalog errors such as
+    /// `LocationAlreadyTaken` remain actionable while preserving SigV4 and credential redaction.
+    fn sanitized_api_error<E>(&self, error: &ApiError<E>) -> String {
+        let format_response =
+            |status: reqwest::StatusCode, body: &str, message: Option<&str>| -> String {
+                if status.is_success() {
+                    return format!("HTTP {status}: invalid response body");
+                }
+                if self.options.sigv4.is_none()
+                    && let Some(detail) = format_sanitized_error_detail(body, message)
+                {
+                    format!("HTTP {status}: {detail}")
+                } else {
+                    format!("HTTP {status}")
+                }
+            };
         match error {
             ApiError::Sign(error) => format!("request signing error: {error}"),
             ApiError::Request(error) => format!("request error: {error}"),
             ApiError::Response(response) => {
-                if response.status.is_success() {
-                    format_status(response.status)
-                } else if self.options.sigv4.is_none()
-                    && let Some(detail) = response.inner.error_model().and_then(format_error_model)
-                {
-                    format!("HTTP {}: {detail}", response.status)
-                } else {
-                    format_status(response.status)
-                }
+                format_response(response.status, &response.body, response.message.as_deref())
             }
-            ApiError::Unknown(response) => format_status(response.status),
+            ApiError::Unknown(response) => {
+                format_response(response.status, &response.body, response.message.as_deref())
+            }
         }
     }
 
@@ -7137,6 +7121,7 @@ mod tests {
             status,
             headers: reqwest::header::HeaderMap::new(),
             body: String::new(),
+            message: None,
         }))
     }
 
@@ -7970,20 +7955,32 @@ mod tests {
     #[test]
     fn sanitized_api_error_redacts_sigv4_and_bounds_utf8_detail() {
         let make_conflict = |error_type: &str, message: &str| {
+            let payload = crate::r#gen::IcebergErrorResponse {
+                error: Box::new(crate::r#gen::ErrorModel {
+                    code: 409,
+                    message: message.to_string(),
+                    stack: None,
+                    r#type: error_type.to_string(),
+                }),
+            };
+            let body = serde_json::to_string(&payload).unwrap();
+            let trimmed_message = message.trim();
+            let sanitized_message = (!trimmed_message.is_empty()).then(|| {
+                if trimmed_message.len() <= MAX_ERROR_DETAIL_BYTES {
+                    trimmed_message.to_string()
+                } else {
+                    format!(
+                        "{}...",
+                        truncate_utf8_bytes(trimmed_message, MAX_ERROR_DETAIL_BYTES)
+                    )
+                }
+            });
             ApiError::Response(Box::new(crate::r#gen::ErrorResponse {
-                inner: crate::r#gen::CreateTableError::Conflict(
-                    crate::r#gen::IcebergErrorResponse {
-                        error: Box::new(crate::r#gen::ErrorModel {
-                            code: 409,
-                            message: message.to_string(),
-                            stack: None,
-                            r#type: error_type.to_string(),
-                        }),
-                    },
-                ),
+                inner: crate::r#gen::CreateTableError::Conflict(payload),
                 status: reqwest::StatusCode::CONFLICT,
                 headers: reqwest::header::HeaderMap::new(),
-                body: String::new(),
+                body,
+                message: sanitized_message,
             }))
         };
 
@@ -8022,6 +8019,37 @@ mod tests {
             "HTTP 409 Conflict"
         );
 
+        // `sanitized_api_error` uses scrubbed `body` and `message`, never unscrubbed `inner`.
+        let scrubbed_err = ApiError::Response(Box::new(crate::r#gen::ErrorResponse {
+            inner: crate::r#gen::CreateTableError::ServerError(
+                crate::r#gen::IcebergErrorResponse {
+                    error: Box::new(crate::r#gen::ErrorModel {
+                        code: 500,
+                        message: "rejected Bearer RAW-SECRET-TOKEN".to_string(),
+                        stack: None,
+                        r#type: "Type RAW-SECRET-TOKEN".to_string(),
+                    }),
+                },
+            ),
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            headers: reqwest::header::HeaderMap::new(),
+            body: serde_json::json!({
+                "error": {
+                    "code": 500,
+                    "message": "rejected [REDACTED]",
+                    "type": "Type [REDACTED]"
+                }
+            })
+            .to_string(),
+            message: Some("rejected [REDACTED]".to_string()),
+        }));
+        let scrubbed_formatted = plain_catalog.sanitized_api_error(&scrubbed_err);
+        assert_eq!(
+            scrubbed_formatted,
+            "HTTP 500 Internal Server Error: Type [REDACTED]: rejected [REDACTED]"
+        );
+        assert!(!scrubbed_formatted.contains("RAW-SECRET-TOKEN"));
+
         let empty_err = make_conflict("   ", "  ");
         assert!(!IcebergRestCatalogProvider::is_table_already_exists_conflict(&empty_err));
         assert_eq!(
@@ -8043,12 +8071,61 @@ mod tests {
                 inner: (),
                 status: reqwest::StatusCode::OK,
                 headers: reqwest::header::HeaderMap::new(),
-                body: String::new(),
+                body: "invalid response body".to_string(),
+                message: Some("invalid response body".to_string()),
             }));
         assert_eq!(
             plain_catalog.sanitized_api_error(&malformed_200),
             "HTTP 200 OK: invalid response body"
         );
+
+        // Unstructured plain-text 500 does not expose raw body text.
+        let plain_text_500: ApiError<crate::r#gen::LoadTableError> =
+            ApiError::Unknown(Box::new(crate::r#gen::ErrorResponse {
+                inner: (),
+                status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                headers: reqwest::header::HeaderMap::new(),
+                body: "raw proxy crash body".to_string(),
+                message: None,
+            }));
+        assert_eq!(
+            plain_catalog.sanitized_api_error(&plain_text_500),
+            "HTTP 500 Internal Server Error"
+        );
+
+        // Structured non-Iceberg 500 surfaces only the sanitized message.
+        let gateway_500: ApiError<crate::r#gen::LoadTableError> =
+            ApiError::Unknown(Box::new(crate::r#gen::ErrorResponse {
+                inner: (),
+                status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                headers: reqwest::header::HeaderMap::new(),
+                body: r#"{"message":"gateway timeout","secret":"CANARY"}"#.to_string(),
+                message: Some("gateway timeout".to_string()),
+            }));
+        assert_eq!(
+            plain_catalog.sanitized_api_error(&gateway_500),
+            "HTTP 500 Internal Server Error: gateway timeout"
+        );
+
+        // SigV4 HTTP 400 `UnsupportedOperationException` with redacted empty body still detects
+        // unsupported stage-create via `CreateTableError::BadRequest`.
+        let sigv4_stage_unsupported = ApiError::Response(Box::new(crate::r#gen::ErrorResponse {
+            inner: crate::r#gen::CreateTableError::BadRequest(crate::r#gen::IcebergErrorResponse {
+                error: Box::new(crate::r#gen::ErrorModel {
+                    code: 400,
+                    message: "stage-create unsupported".to_string(),
+                    stack: None,
+                    r#type: "UnsupportedOperationException".to_string(),
+                }),
+            }),
+            status: reqwest::StatusCode::BAD_REQUEST,
+            headers: reqwest::header::HeaderMap::new(),
+            body: String::new(),
+            message: None,
+        }));
+        assert!(IcebergRestCatalogProvider::is_stage_create_unsupported(
+            &sigv4_stage_unsupported
+        ));
 
         // Unstructured 409 and non-already-exists conflict types do not classify as AlreadyExists.
         let unknown_409: ApiError<crate::r#gen::CreateTableError> =
@@ -8057,6 +8134,7 @@ mod tests {
                 status: reqwest::StatusCode::CONFLICT,
                 headers: reqwest::header::HeaderMap::new(),
                 body: String::new(),
+                message: None,
             }));
         assert!(!IcebergRestCatalogProvider::is_table_already_exists_conflict(&unknown_409));
         let commit_err = make_conflict("CommitFailedException", "commit conflict");
@@ -8087,6 +8165,7 @@ mod tests {
                 status: reqwest::StatusCode::CONFLICT,
                 headers: reqwest::header::HeaderMap::new(),
                 body: String::new(),
+                message: None,
             }));
             assert!(
                 IcebergRestCatalogProvider::is_table_already_exists_conflict(&reg_err),

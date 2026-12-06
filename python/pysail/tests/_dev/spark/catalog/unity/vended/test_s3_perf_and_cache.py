@@ -12,12 +12,17 @@ and deterministic concurrent S3 `If-None-Match: *` -> real HTTP `412 Preconditio
 from __future__ import annotations
 
 import json
+import re
+import threading
+import time
 import uuid
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+import boto3
 import pytest
 import requests
+from botocore.exceptions import ClientError
 from pyspark.sql import Row
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
@@ -43,6 +48,7 @@ from pysail.tests._dev.spark.catalog.unity.vended.conftest import (
     REGION,
     STORE_PASSWORD,
     STORE_USER,
+    UnityRbacProxy,
     VendedStorage,
     _wait_for,
     unity_rbac_proxy,
@@ -53,12 +59,28 @@ if TYPE_CHECKING:
     from collections.abc import Generator
     from pathlib import Path
 
+    from pysail.testing._dev.containers.cloud_storage import S3PassthroughProxy
     from pysail.testing._dev.isolated_server import SailMode
 
 pytestmark = pytest.mark.timeout(600)
 
 _LEGACY_UNITY_IMAGE = "unitycatalog/unitycatalog:v0.4.0"
 _HOST = "host.docker.internal"
+_SHORT_TTL_MS = 1_500
+# Strictly within Sail's 300s REFRESH_MARGIN so proactive background refresh triggers after
+# REFRESH_INTERVAL (30s) while the credential is still minutes away from TTL expiry.
+_BG_REFRESH_TTL_MS = 240_000
+_REFRESH_INTERVAL_SECS = 31.0
+_S3_DENIED_RE = r"(?i)403|AccessDenied|Access Denied|Forbidden|PermissionDenied"
+_EXPIRED_CRED_RE = r"(?i)403|forbidden|revoked|credential|expired|access denied|denied|missing|did not issue"
+_GLOBAL_CACHE_ENVS: dict[str, str] = {
+    "SAIL_EXECUTION__FILE_LISTING_CACHE__TYPE": "global",
+    "SAIL_EXECUTION__FILE_LISTING_CACHE__TTL": "300",
+    "SAIL_PARQUET__FILE_STATISTICS_CACHE__TYPE": "global",
+    "SAIL_PARQUET__FILE_STATISTICS_CACHE__TTL": "300",
+    "SAIL_PARQUET__FILE_METADATA_CACHE__TYPE": "global",
+    "SAIL_PARQUET__FILE_METADATA_CACHE__TTL": "300",
+}
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -102,11 +124,144 @@ def legacy_unity_url(
         yield url
 
 
-def _table_prefix(unity_url: str, schema: str, table: str) -> str:
+def _table_location_and_prefix(unity_url: str, schema: str, table: str) -> tuple[str, str]:
     resp = requests.get(f"{unity_url}/tables/{DEFAULT_CATALOG}.{schema}.{table}", timeout=30)
     resp.raise_for_status()
-    _, prefix = parse_bucket_prefix(resp.json()["storage_location"])
-    return prefix
+    location = resp.json()["storage_location"].rstrip("/")
+    _, prefix = parse_bucket_prefix(location)
+    return location, prefix
+
+
+def _table_prefix(unity_url: str, schema: str, table: str) -> str:
+    return _table_location_and_prefix(unity_url, schema, table)[1]
+
+
+def _assume_table_sts(
+    vended_storage: VendedStorage,
+    prefix: str,
+    *,
+    log_only: bool = False,
+    session_name: str = "sail-uc-cache-test",
+) -> dict[str, Any]:
+    """Issue real Silo STS credentials scoped to ``prefix`` (full table access or ``_delta_log/*`` only)."""
+    norm = prefix.strip("/")
+    if log_only:
+        object_actions = ["s3:GetObject"]
+        object_resources = [f"arn:aws:s3:::unity/{norm}/_delta_log/*"]
+    else:
+        object_actions = [
+            "s3:GetObject",
+            "s3:PutObject",
+            "s3:DeleteObject",
+            "s3:AbortMultipartUpload",
+            "s3:ListMultipartUploadParts",
+        ]
+        object_resources = [f"arn:aws:s3:::unity/{norm}", f"arn:aws:s3:::unity/{norm}/*"]
+    policy = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Action": ["s3:GetBucketLocation"], "Resource": "arn:aws:s3:::unity"},
+            {
+                "Effect": "Allow",
+                "Action": ["s3:ListBucket"],
+                "Resource": "arn:aws:s3:::unity",
+                "Condition": {"StringLike": {"s3:prefix": [norm, f"{norm}/*"]}},
+            },
+            {"Effect": "Allow", "Action": object_actions, "Resource": object_resources},
+        ],
+    }
+    creds = vended_storage.client("sts").assume_role(
+        RoleArn="arn:aws:iam::000000000000:role/sail-vended-cache-test",
+        RoleSessionName=session_name,
+        Policy=json.dumps(policy),
+        DurationSeconds=900,
+    )["Credentials"]
+    return {
+        "access_key_id": creds["AccessKeyId"],
+        "secret_access_key": creds["SecretAccessKey"],
+        "session_token": creds["SessionToken"],
+        "expiration_ms": int(creds["Expiration"].timestamp() * 1000),
+    }
+
+
+def _uc_sts_payload(location: str, sts: dict[str, Any], *, op: str, expires_at_ms: int) -> bytes:
+    return json.dumps(
+        {
+            "storage-credentials": [
+                {
+                    "prefix": location,
+                    "operation": op or "READ",
+                    "expiration-time-ms": expires_at_ms,
+                    "config": {
+                        "s3.access-key-id": sts["access_key_id"],
+                        "s3.secret-access-key": sts["secret_access_key"],
+                        "s3.session-token": sts["session_token"],
+                    },
+                }
+            ]
+        }
+    ).encode("utf-8")
+
+
+def _wait_past_ms(deadline_ms: int) -> None:
+    remaining = (deadline_ms + 300 - int(time.time() * 1000)) / 1000.0
+    if remaining > 0:
+        time.sleep(remaining)
+
+
+def _parquet_gets(s3_proxy: S3PassthroughProxy, prefix: str, *, status: int | None = None) -> int:
+    return sum(
+        1
+        for method, _bucket, key, resp_status in s3_proxy.records()
+        if method == "GET"
+        and key.startswith(f"{prefix}/")
+        and key.endswith(".parquet")
+        and "/_delta_log/" not in key
+        and (status is None or resp_status == status)
+    )
+
+
+def _cred_call_count(uc_proxy: UnityRbacProxy, table: str, *, status: int | None = None) -> int:
+    return sum(
+        1
+        for path, _op, resp_status in uc_proxy.snapshot_credential_requests()
+        if f"/{table}/" in path and (status is None or resp_status == status)
+    )
+
+
+def _audit_mark(vended_storage: VendedStorage) -> int:
+    _, sent = vended_storage.settled()
+    return len(sent)
+
+
+def _read_mad_miss(session: Any, table: str) -> list[Row]:
+    return session.read.option("metadataAsDataRead", "true").table(table).filter("id = 999").collect()
+
+
+def _verify_log_only_sts_policy(
+    vended_storage: VendedStorage,
+    s3_admin: Any,
+    prefix: str,
+    log_only_sts: dict[str, Any],
+) -> None:
+    """Confirm directly on real Silo (bypassing s3_proxy) that ``log_only`` allows ``_delta_log/*``
+    and denies data ``.parquet`` objects with a genuine HTTP 403."""
+    objects = s3_admin.list_objects_v2(Bucket="unity", Prefix=f"{prefix}/").get("Contents", [])
+    parquet_key = next(
+        obj["Key"] for obj in objects if obj["Key"].endswith(".parquet") and "/_delta_log/" not in obj["Key"]
+    )
+    client = boto3.client(
+        "s3",
+        endpoint_url=vended_storage.endpoint,
+        aws_access_key_id=log_only_sts["access_key_id"],
+        aws_secret_access_key=log_only_sts["secret_access_key"],
+        aws_session_token=log_only_sts["session_token"],
+        region_name=REGION,
+    )
+    client.head_object(Bucket="unity", Key=f"{prefix}/_delta_log/00000000000000000000.json")
+    with pytest.raises(ClientError) as denied:
+        client.get_object(Bucket="unity", Key=parquet_key)
+    assert denied.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
 
 
 def _delta_load_table(unity_url: str, schema: str, table: str) -> dict[str, Any]:
@@ -553,14 +708,7 @@ def test_uc_vended_cache_isolation_multi_endpoint_and_cross_session(
                 mode=sail_mode,
                 aws_endpoint=ep_a,
                 ambient_credentials=("INVALID-AMBIENT-KEY", "invalid-secret"),
-                extra_envs={
-                    "SAIL_EXECUTION__FILE_LISTING_CACHE__TYPE": "global",
-                    "SAIL_EXECUTION__FILE_LISTING_CACHE__TTL": "300",
-                    "SAIL_PARQUET__FILE_STATISTICS_CACHE__TYPE": "global",
-                    "SAIL_PARQUET__FILE_STATISTICS_CACHE__TTL": "300",
-                    "SAIL_PARQUET__FILE_METADATA_CACHE__TYPE": "global",
-                    "SAIL_PARQUET__FILE_METADATA_CACHE__TTL": "300",
-                },
+                extra_envs=_GLOBAL_CACHE_ENVS,
             ) as remote_ciso,
             spark_session_factory(remote_ciso) as sessions,
         ):
@@ -591,3 +739,339 @@ def test_uc_vended_cache_isolation_multi_endpoint_and_cross_session(
                 unauth_sess.read.format("delta").load(shared_loc).collect()
             with pytest.raises(Exception, match=r"(?i)403|AccessDenied|Forbidden|Unauthorized"):
                 unauth_sess.read.parquet(shared_loc).collect()
+
+
+@pytest.mark.parametrize("sail_mode", ["local", "local-cluster"])
+def test_uc_vended_cache_ttl_expiry_revocation_and_bg_refresh(
+    vended_storage: VendedStorage,
+    vended_unity_url: str,
+    sail_mode: SailMode,
+) -> None:
+    """Verify UC vended Delta cache invalidation across TTL expiry, revocation, and proactive refresh:
+    - Positive hit-rate preservation: repeated queries under an unchanged unexpired vended key hit
+      FileMetadataCache (0 extra Parquet GetObject footer reads) and DeltaTableCache.
+    - TTL-expiry in-place refresh (`rw_short` -> real Silo `log_only`): `WHERE id = 999` fails with
+      real Silo S3 403 instead of serving `[]` from stale FileMetadataCache in both local & local-cluster.
+    - Expired-credential DeltaTableCache + FileMetadataCache bypass (`rw_short` -> `/credentials` 403):
+      re-querying COUNT(*), SELECT *, and `metadataAsDataRead=true` fails closed past expiry.
+    - Driver proactive/background refresh propagation to cluster workers (`local-cluster`): rotating
+      credentials inside REFRESH_MARGIN propagates to workers well before TTL expiry, invalidating
+      worker caches for both key rotation (`rw_bg_1` -> `rw_bg_2`) and revocation (`rw_bg_1` -> `log_only`).
+    """
+    uid = uuid.uuid4().hex[:8]
+    db = f"uc_cttl_{uid}"
+    create_unity_schema(vended_unity_url, db)
+    s3_admin = vended_storage.client("s3")
+
+    state_lock = threading.Lock()
+    cred_modes: dict[str, tuple[Any, ...]] = {}
+    table_locs: dict[str, str] = {}
+    table_prefixes: dict[str, str] = {}
+    last_exp_ms: dict[str, int] = {}
+    last_issued_mono: dict[str, float] = {}
+
+    def _cred_tx(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
+        with state_lock:
+            matched = next(((name, mode) for name, mode in cred_modes.items() if f"/{name}/" in path), None)
+            loc = table_locs.get(matched[0]) if matched is not None else None
+        if matched is None:
+            return status, body
+        tname, mode = matched
+        kind = mode[0]
+        if kind == "status":
+            return int(mode[1]), json.dumps(mode[2]).encode("utf-8")
+        assert loc is not None
+        sts = mode[1]
+        exp_ms = int(time.time() * 1000) + int(mode[2]) if kind == "sts_ttl" else future_ms()
+        with state_lock:
+            last_exp_ms[tname] = exp_ms
+            last_issued_mono[tname] = time.monotonic()
+        return 200, _uc_sts_payload(loc, sts, op=op, expires_at_ms=exp_ms)
+
+    table_names = ["t_hit", "t_ttl", "t_exp"]
+    if sail_mode == "local-cluster":
+        table_names.extend(["t_bg_rot", "t_bg_revoke"])
+
+    with (
+        s3_passthrough_proxy(vended_storage.endpoint) as s3_proxy,
+        unity_rbac_proxy(vended_unity_url, credentials_response_transform=_cred_tx) as uc_proxy,
+        unity_vended_server(
+            uc_proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint=s3_proxy.endpoint,
+            extra_envs={
+                **_GLOBAL_CACHE_ENVS,
+                "SAIL_CLUSTER__WORKER_INITIAL_COUNT": "1",
+                "SAIL_CLUSTER__WORKER_MAX_COUNT": "1",
+                "SAIL_EXECUTION__DEFAULT_PARALLELISM": "2",
+            },
+        ) as remote_cttl,
+        spark_session_factory(remote_cttl) as sessions,
+    ):
+        setup_sess = sessions.create()
+        for tname in table_names:
+            setup_sess.sql(
+                f"CREATE TABLE {db}.{tname} (id INT, val STRING) USING DELTA "
+                "TBLPROPERTIES ('delta.dataSkippingNumIndexedCols' = '0')"
+            ).collect()
+            setup_sess.sql(f"INSERT INTO {db}.{tname} VALUES (10, 'a'), (20, 'b')").collect()
+            loc, prefix = _table_location_and_prefix(vended_unity_url, db, tname)
+            with state_lock:
+                table_locs[tname] = loc
+                table_prefixes[tname] = prefix
+
+        hit_prefix = table_prefixes["t_hit"]
+        ttl_prefix = table_prefixes["t_ttl"]
+        exp_prefix = table_prefixes["t_exp"]
+
+        rw_long_hit = _assume_table_sts(vended_storage, hit_prefix, session_name=f"hit-{uid}")
+        rw_short_ttl = _assume_table_sts(vended_storage, ttl_prefix, session_name=f"ttl-rw-{uid}")
+        log_only_ttl = _assume_table_sts(vended_storage, ttl_prefix, log_only=True, session_name=f"ttl-log-{uid}")
+        rw_short_exp = _assume_table_sts(vended_storage, exp_prefix, session_name=f"exp-rw-{uid}")
+        _verify_log_only_sts_policy(vended_storage, s3_admin, ttl_prefix, log_only_ttl)
+
+        # Start the REFRESH_INTERVAL (30s) clock for cluster background-refresh tables first so it
+        # overlaps with the other scenarios. Keep `cred_modes` on key #1 until after the staggered
+        # worker warm-up succeeds so a slow host can never trigger key #2 during warm-up.
+        bg_sess = None
+        bg_driver_warmed_at = 0.0
+        rw_bg_rot_2: dict[str, Any] | None = None
+        log_only_bg_rev: dict[str, Any] | None = None
+        if sail_mode == "local-cluster":
+            bg_rot_prefix = table_prefixes["t_bg_rot"]
+            bg_rev_prefix = table_prefixes["t_bg_revoke"]
+            rw_bg_rot_1 = _assume_table_sts(vended_storage, bg_rot_prefix, session_name=f"bg-rot1-{uid}")
+            rw_bg_rot_2 = _assume_table_sts(vended_storage, bg_rot_prefix, session_name=f"bg-rot2-{uid}")
+            rw_bg_rev_1 = _assume_table_sts(vended_storage, bg_rev_prefix, session_name=f"bg-rev1-{uid}")
+            log_only_bg_rev = _assume_table_sts(
+                vended_storage, bg_rev_prefix, log_only=True, session_name=f"bg-revlog-{uid}"
+            )
+            assert rw_bg_rot_1["access_key_id"] != rw_bg_rot_2["access_key_id"]
+            assert rw_bg_rev_1["access_key_id"] != log_only_bg_rev["access_key_id"]
+
+            with state_lock:
+                cred_modes["t_bg_rot"] = ("sts_ttl", rw_bg_rot_1, _BG_REFRESH_TTL_MS)
+                cred_modes["t_bg_revoke"] = ("sts_ttl", rw_bg_rev_1, _BG_REFRESH_TTL_MS)
+            bg_sess = sessions.create()
+            rot_creds_init = _cred_call_count(uc_proxy, "t_bg_rot")
+            rev_creds_init = _cred_call_count(uc_proxy, "t_bg_revoke")
+            assert bg_sess.sql(f"EXPLAIN SELECT * FROM {db}.t_bg_rot WHERE id = 999").collect()
+            assert bg_sess.sql(f"EXPLAIN SELECT * FROM {db}.t_bg_revoke WHERE id = 999").collect()
+            assert _cred_call_count(uc_proxy, "t_bg_rot") == rot_creds_init + 1, uc_proxy.snapshot_credential_requests()
+            assert _cred_call_count(uc_proxy, "t_bg_revoke") == rev_creds_init + 1, (
+                uc_proxy.snapshot_credential_requests()
+            )
+            with state_lock:
+                bg_driver_warmed_at = max(last_issued_mono["t_bg_rot"], last_issued_mono["t_bg_revoke"])
+
+        # 4. Positive hit-rate preservation: repeated queries under an unchanged unexpired vended
+        #    credential hit FileMetadataCache (0 extra Parquet footer GETs) and DeltaTableCache.
+        with state_lock:
+            cred_modes["t_hit"] = ("sts_long", rw_long_hit)
+        hit_sess = sessions.create()
+        s3_proxy.clear()
+        assert hit_sess.sql(f"SELECT * FROM {db}.t_hit WHERE id = 999").collect() == []
+        assert _parquet_gets(s3_proxy, hit_prefix) >= 1, s3_proxy.records()
+
+        hit_creds_before = _cred_call_count(uc_proxy, "t_hit")
+        s3_proxy.clear()
+        assert hit_sess.sql(f"SELECT * FROM {db}.t_hit WHERE id = 999").collect() == []
+        assert _parquet_gets(s3_proxy, hit_prefix) == 0, s3_proxy.records()
+        assert _cred_call_count(uc_proxy, "t_hit") == hit_creds_before, uc_proxy.snapshot_credential_requests()
+
+        hit_v0_key = f"{hit_prefix}/_delta_log/00000000000000000000.json"
+        s3_proxy.clear()
+        assert _read_mad_miss(hit_sess, f"{db}.t_hit") == []
+        cold_hit_v0_gets = s3_proxy.count(method="GET", key=hit_v0_key)
+        assert cold_hit_v0_gets >= 2, s3_proxy.records()
+        assert _parquet_gets(s3_proxy, hit_prefix) == 0, s3_proxy.records()
+
+        s3_proxy.clear()
+        assert _read_mad_miss(hit_sess, f"{db}.t_hit") == []
+        warm_hit_v0_gets = s3_proxy.count(method="GET", key=hit_v0_key)
+        assert warm_hit_v0_gets == cold_hit_v0_gets - 1, (
+            f"expected DeltaTableCache hit ({cold_hit_v0_gets - 1} GETs), got {warm_hit_v0_gets}"
+        )
+        assert _parquet_gets(s3_proxy, hit_prefix) == 0, s3_proxy.records()
+
+        # In `local-cluster`, stagger worker warm-up by >=8s after driver warm-up so the worker's
+        # own REFRESH_INTERVAL (30s) has not elapsed when the driver triggers proactive refresh,
+        # then switch `/credentials` to key #2 (`rw_bg_rot_2` / `log_only_bg_rev`).
+        if sail_mode == "local-cluster":
+            assert bg_sess is not None
+            assert rw_bg_rot_2 is not None
+            assert log_only_bg_rev is not None
+            bg_rot_prefix = table_prefixes["t_bg_rot"]
+            bg_rev_prefix = table_prefixes["t_bg_revoke"]
+            stagger = 8.0 - (time.monotonic() - bg_driver_warmed_at)
+            if stagger > 0:
+                time.sleep(stagger)
+            s3_proxy.clear()
+            assert _read_mad_miss(bg_sess, f"{db}.t_bg_rot") == []
+            assert _read_mad_miss(bg_sess, f"{db}.t_bg_revoke") == []
+            assert _parquet_gets(s3_proxy, bg_rot_prefix) >= 1, s3_proxy.records()
+            assert _parquet_gets(s3_proxy, bg_rev_prefix) >= 1, s3_proxy.records()
+
+            # Confirm worker FileMetadataCache is warm (0 Parquet GETs) before rotating `/credentials`.
+            s3_proxy.clear()
+            assert _read_mad_miss(bg_sess, f"{db}.t_bg_rot") == []
+            assert _read_mad_miss(bg_sess, f"{db}.t_bg_revoke") == []
+            assert _parquet_gets(s3_proxy, bg_rot_prefix) == 0, s3_proxy.records()
+            assert _parquet_gets(s3_proxy, bg_rev_prefix) == 0, s3_proxy.records()
+
+            with state_lock:
+                bg_driver_warmed_at = max(last_issued_mono["t_bg_rot"], last_issued_mono["t_bg_revoke"])
+                cred_modes["t_bg_rot"] = ("sts_long", rw_bg_rot_2)
+                cred_modes["t_bg_revoke"] = ("sts_long", log_only_bg_rev)
+
+        # 1. UC Managed Delta TTL-expiry in-place refresh (`rw_short` -> `log_only`):
+        #    Warm `WHERE id = 999` (`[]`) under short-TTL full-access STS, switch `/credentials`
+        #    to `log_only`, wait past expiry, and re-query -> MUST fail with real Silo S3 403.
+        with state_lock:
+            cred_modes["t_ttl"] = ("sts_ttl", rw_short_ttl, _SHORT_TTL_MS)
+        ttl_sess = sessions.create()
+        s3_proxy.clear()
+        assert ttl_sess.sql(f"SELECT * FROM {db}.t_ttl WHERE id = 999").collect() == []
+        assert _parquet_gets(s3_proxy, ttl_prefix) >= 1, s3_proxy.records()
+        assert _read_mad_miss(ttl_sess, f"{db}.t_ttl") == []
+        with state_lock:
+            ttl_exp_ms = last_exp_ms["t_ttl"]
+            cred_modes["t_ttl"] = ("sts_long", log_only_ttl)
+        ttl_creds_before = _cred_call_count(uc_proxy, "t_ttl")
+        ttl_audit_mark = _audit_mark(vended_storage)
+        _wait_past_ms(ttl_exp_ms)
+
+        s3_proxy.clear()
+        with pytest.raises(Exception, match=_S3_DENIED_RE):
+            ttl_sess.sql(f"SELECT * FROM {db}.t_ttl WHERE id = 999").collect()
+        assert _cred_call_count(uc_proxy, "t_ttl") > ttl_creds_before, uc_proxy.snapshot_credential_requests()
+        assert _parquet_gets(s3_proxy, ttl_prefix, status=403) >= 1, s3_proxy.records()
+
+        # Also exercise `metadataAsDataRead=true`: driver planning only touches `_delta_log/*`
+        # (allowed by `log_only`), so worker DeltaTableCache + FileMetadataCache must invalidate
+        # and fail with real Silo S3 403 on `.parquet`.
+        s3_proxy.clear()
+        with pytest.raises(Exception, match=_S3_DENIED_RE):
+            _read_mad_miss(ttl_sess, f"{db}.t_ttl")
+        assert _parquet_gets(s3_proxy, ttl_prefix, status=403) >= 1, s3_proxy.records()
+
+        _, ttl_sent = vended_storage.settled()
+        ttl_keys_after = {key for _op, obj, _st, key in ttl_sent[ttl_audit_mark:] if obj.startswith(f"{ttl_prefix}/")}
+        assert log_only_ttl["access_key_id"] in ttl_keys_after, (ttl_keys_after, ttl_sent[ttl_audit_mark:])
+
+        # 2. UC Managed Delta expired-credential DeltaTableCache + FileMetadataCache bypass
+        #    (`rw_short` -> `/credentials` 403): re-queries MUST fail closed past expiry.
+        with state_lock:
+            cred_modes["t_exp"] = ("sts_ttl", rw_short_exp, _SHORT_TTL_MS)
+        exp_sess = sessions.create()
+        assert exp_sess.sql(f"SELECT id, val FROM {db}.t_exp ORDER BY id").collect() == [
+            Row(id=10, val="a"),
+            Row(id=20, val="b"),
+        ]
+        assert exp_sess.sql(f"SELECT COUNT(*) AS cnt FROM {db}.t_exp").collect() == [Row(cnt=2)]
+        assert exp_sess.read.option("metadataAsDataRead", "true").table(f"{db}.t_exp").orderBy("id").collect() == [
+            Row(id=10, val="a"),
+            Row(id=20, val="b"),
+        ]
+        assert _read_mad_miss(exp_sess, f"{db}.t_exp") == []
+        with state_lock:
+            exp_deadline_ms = last_exp_ms["t_exp"]
+            cred_modes["t_exp"] = (
+                "status",
+                403,
+                {"error": {"message": "vended credentials revoked", "type": "ForbiddenException", "code": 403}},
+            )
+        exp_403_before = _cred_call_count(uc_proxy, "t_exp", status=403)
+        _wait_past_ms(exp_deadline_ms)
+
+        with pytest.raises(Exception, match=_EXPIRED_CRED_RE):
+            exp_sess.sql(f"SELECT COUNT(*) FROM {db}.t_exp").collect()
+        with pytest.raises(Exception, match=_EXPIRED_CRED_RE):
+            exp_sess.read.option("metadataAsDataRead", "true").table(f"{db}.t_exp").collect()
+        with pytest.raises(Exception, match=_EXPIRED_CRED_RE):
+            _read_mad_miss(exp_sess, f"{db}.t_exp")
+        with pytest.raises(Exception, match=_EXPIRED_CRED_RE):
+            exp_sess.sql(f"SELECT * FROM {db}.t_exp").collect()
+        assert _cred_call_count(uc_proxy, "t_exp", status=403) > exp_403_before, uc_proxy.snapshot_credential_requests()
+
+        # 3. Driver proactive/background refresh propagation to cluster workers (`local-cluster`):
+        #    Wait for the driver's REFRESH_INTERVAL (30s) while ~3.5 minutes remain on the 240s TTL,
+        #    then verify both rotation (`rw_bg_1` -> `rw_bg_2`) and revocation (`rw_bg_1` -> `log_only`)
+        #    propagate to the worker and invalidate worker caches.
+        if sail_mode == "local-cluster":
+            assert bg_sess is not None
+            assert rw_bg_rot_2 is not None
+            assert log_only_bg_rev is not None
+            bg_rot_prefix = table_prefixes["t_bg_rot"]
+            bg_rev_prefix = table_prefixes["t_bg_revoke"]
+
+            remaining_refresh = _REFRESH_INTERVAL_SECS - (time.monotonic() - bg_driver_warmed_at)
+            if remaining_refresh > 0:
+                time.sleep(remaining_refresh)
+
+            # 3a. Key rotation (`rw_bg_rot_1` -> `rw_bg_rot_2`): driver background refresh propagates
+            #     to worker, invalidating worker FileMetadataCache and reading footer with `rw_bg_rot_2`.
+            rot_creds_before = _cred_call_count(uc_proxy, "t_bg_rot")
+            rot_audit_mark = _audit_mark(vended_storage)
+            s3_proxy.clear()
+            rot_deadline = time.monotonic() + 15.0
+            while True:
+                assert _read_mad_miss(bg_sess, f"{db}.t_bg_rot") == []
+                if _parquet_gets(s3_proxy, bg_rot_prefix) >= 1:
+                    break
+                if time.monotonic() >= rot_deadline:
+                    pytest.fail(
+                        "driver proactive background refresh did not propagate to cluster worker and "
+                        f"invalidate FileMetadataCache for t_bg_rot "
+                        f"(cred_calls={uc_proxy.snapshot_credential_requests()}, s3_records={s3_proxy.records()})"
+                    )
+                time.sleep(0.25)
+
+            assert time.monotonic() - bg_driver_warmed_at < 120.0
+            assert _cred_call_count(uc_proxy, "t_bg_rot") > rot_creds_before, uc_proxy.snapshot_credential_requests()
+            _, rot_sent = vended_storage.settled()
+            rot_pq_keys = {
+                key
+                for op, obj, _st, key in rot_sent[rot_audit_mark:]
+                if op == "GetObject"
+                and obj.startswith(f"{bg_rot_prefix}/")
+                and obj.endswith(".parquet")
+                and "/_delta_log/" not in obj
+            }
+            assert rot_pq_keys == {rw_bg_rot_2["access_key_id"]}, (rot_pq_keys, rot_sent[rot_audit_mark:])
+
+            # Repeated query under the rotated unexpired `rw_bg_rot_2` hits worker FileMetadataCache again.
+            s3_proxy.clear()
+            assert _read_mad_miss(bg_sess, f"{db}.t_bg_rot") == []
+            assert _parquet_gets(s3_proxy, bg_rot_prefix) == 0, s3_proxy.records()
+
+            # 3b. Revocation (`rw_bg_rev_1` -> `log_only_bg_rev`): driver background refresh propagates
+            #     `log_only` to worker, invalidating worker caches so worker fails with real Silo S3 403.
+            rev_creds_before = _cred_call_count(uc_proxy, "t_bg_revoke")
+            rev_audit_mark = _audit_mark(vended_storage)
+            s3_proxy.clear()
+            rev_deadline = time.monotonic() + 15.0
+            revoked_error: Exception | None = None
+            while True:
+                try:
+                    rows = _read_mad_miss(bg_sess, f"{db}.t_bg_revoke")
+                except Exception as exc:  # noqa: BLE001
+                    revoked_error = exc
+                    break
+                assert rows == []
+                if time.monotonic() >= rev_deadline:
+                    pytest.fail(
+                        "driver proactive background refresh revocation did not propagate to cluster worker "
+                        f"for t_bg_revoke (cred_calls={uc_proxy.snapshot_credential_requests()}, "
+                        f"s3_records={s3_proxy.records()})"
+                    )
+                time.sleep(0.25)
+
+            assert revoked_error is not None
+            assert re.search(_S3_DENIED_RE, str(revoked_error)), revoked_error
+            assert time.monotonic() - bg_driver_warmed_at < 120.0
+            assert _cred_call_count(uc_proxy, "t_bg_revoke") > rev_creds_before, uc_proxy.snapshot_credential_requests()
+            assert _parquet_gets(s3_proxy, bg_rev_prefix, status=403) >= 1, s3_proxy.records()
+            _, rev_sent = vended_storage.settled()
+            rev_keys = {key for _op, obj, _st, key in rev_sent[rev_audit_mark:] if obj.startswith(f"{bg_rev_prefix}/")}
+            assert log_only_bg_rev["access_key_id"] in rev_keys, (rev_keys, rev_sent[rev_audit_mark:])
