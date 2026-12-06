@@ -626,8 +626,9 @@ impl Default for RouteTable {
 /// Selects the highest-priority route matching `location`.
 ///
 /// `routes` is pre-sorted by descending `prefix_len`, then vended routes before
-/// `not_issued` routes, then descending insertion sequence for the corresponding
-/// direction, so the first match is guaranteed to be the highest-priority route.
+/// non-vended (`NotIssued` / `DefaultStore`) routes, then descending insertion
+/// sequence for the corresponding direction, so the first match is guaranteed to
+/// be the highest-priority route.
 fn select_route<'a>(routes: &'a [Route], location: &Path) -> Option<&'a Route> {
     routes
         .iter()
@@ -1138,8 +1139,8 @@ impl PrefixRoutingObjectStore {
     /// Resolves the writer for two-path operations (`copy_opts` / `rename_opts`),
     /// rejecting operations that cross between different vended write credential routes
     /// or between a vended write route and the default store, while allowing operations
-    /// between `NotIssued` routes and the default store (all of which execute against
-    /// `self.default`).
+    /// between `NotIssued` / `DefaultStore` routes and the default store (all of which execute
+    /// against `self.default`).
     fn same_route_writer(
         &self,
         from: &Path,
