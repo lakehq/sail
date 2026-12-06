@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Listing cache invalidation on listing-table writes and catalog DDL."""
+"""Listing cache invalidation on Parquet writes and catalog DDL."""
 
 from __future__ import annotations
 
@@ -29,9 +29,6 @@ pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Sail file listing cache
 
 _CACHE_MODES = ("global", "session", "local_cluster")
 _DDL_FORMATS = ("parquet", "csv", "json")
-_NON_PARQUET_FORMATS = ("csv", "json", "text", "arrow", "avro")
-# AvroSink is not yet serialized by Sail's distributed physical-plan codec (`local-cluster`).
-_LOCAL_CLUSTER_NON_PARQUET_FORMATS = ("csv", "json", "text", "arrow")
 
 
 @pytest.fixture(scope="module")
@@ -150,80 +147,15 @@ def _sorted_ids(spark: SparkSession, location: str, *, schema: str | None = None
     return sorted(row.id for row in reader.parquet(location).collect())
 
 
-def _write_format_rows(
-    spark: SparkSession,
-    fmt: str,
-    location: str,
-    ids: list[int],
-    *,
-    mode: str,
-) -> None:
-    if fmt == "text":
-        df = spark.createDataFrame([(f"v{i}",) for i in ids], schema="value STRING")
-    else:
-        df = spark.createDataFrame([(i, f"v{i}") for i in ids], schema="id INT, label STRING")
-    df.coalesce(1).write.mode(mode).format(fmt).save(location)
-
-
-def _read_format_df(spark: SparkSession, fmt: str, location: str, *, partitioned: bool = False) -> DataFrame:
-    if fmt == "text":
-        schema = "value STRING, p INT" if partitioned else "value STRING"
-        return spark.read.schema(schema).format("text").load(location)
+def _read_format_df(spark: SparkSession, fmt: str, location: str) -> DataFrame:
     if fmt == "csv":
-        schema = "id INT, label STRING, p INT" if partitioned else "id INT, label STRING"
-        return spark.read.schema(schema).format("csv").load(location)
+        return spark.read.schema("id INT, label STRING").format("csv").load(location)
     return spark.read.format(fmt).load(location)
 
 
-def _read_format_values(spark: SparkSession, fmt: str, location: str) -> list[tuple[int, str] | str]:
+def _read_format_values(spark: SparkSession, fmt: str, location: str) -> list[tuple[int, str]]:
     df = _read_format_df(spark, fmt, location)
-    if fmt == "text":
-        return sorted(row.value for row in df.collect())
     return sorted((int(row.id), row.label) for row in df.collect())
-
-
-def _expected_format_values(fmt: str, ids: list[int]) -> list[tuple[int, str] | str]:
-    if fmt == "text":
-        return sorted(f"v{i}" for i in ids)
-    return sorted((i, f"v{i}") for i in ids)
-
-
-def _write_format_partitioned(
-    spark: SparkSession,
-    fmt: str,
-    location: str,
-    pairs: list[tuple[int, int]],
-    *,
-    mode: str,
-) -> None:
-    if fmt == "text":
-        df = spark.createDataFrame([(f"v{i}", p) for i, p in pairs], schema="value STRING, p INT")
-    else:
-        df = spark.createDataFrame([(i, f"v{i}", p) for i, p in pairs], schema="id INT, label STRING, p INT")
-    df.write.mode(mode).partitionBy("p").format(fmt).save(location)
-
-
-def _read_format_partitioned_values(
-    spark: SparkSession,
-    fmt: str,
-    location: str,
-    *,
-    filter_expr: str | None = None,
-) -> list[tuple[int, str, int] | tuple[str, int]]:
-    df = _read_format_df(spark, fmt, location, partitioned=True)
-    if filter_expr is not None:
-        df = df.filter(filter_expr)
-    if fmt == "text":
-        return sorted((row.value, int(row.p)) for row in df.collect())
-    return sorted((int(row.id), row.label, int(row.p)) for row in df.collect())
-
-
-def _expected_format_partitioned_values(
-    fmt: str, pairs: list[tuple[int, int]]
-) -> list[tuple[int, str, int] | tuple[str, int]]:
-    if fmt == "text":
-        return sorted((f"v{i}", p) for i, p in pairs)
-    return sorted((i, f"v{i}", p) for i, p in pairs)
 
 
 # ---------------------------------------------------------------------------
@@ -449,8 +381,9 @@ def test_truncate_table_managed_formats(cache_sessions: _SparkSessionFactory, tm
         assert spark.table(table).count() == 0
         assert spark.table(table).inputFiles() == []
 
-        spark.sql(f"INSERT INTO {table} VALUES (10, 'x')")  # noqa: S608
-        assert sorted((row.id, row.label) for row in spark.table(table).collect()) == [(10, "x")]
+        if fmt == "parquet":
+            spark.sql(f"INSERT INTO {table} VALUES (10, 'x')")  # noqa: S608
+            assert sorted((row.id, row.label) for row in spark.table(table).collect()) == [(10, "x")]
 
 
 def test_truncate_table_partitioned(cache_sessions: _SparkSessionFactory, tmp_path: Path) -> None:
@@ -679,8 +612,9 @@ def test_drop_table_managed_disk_clear_and_recreate(
         assert spark.table(table).count() == 0
         assert spark.table(table).inputFiles() == []
 
-        spark.sql(f"INSERT INTO {table} VALUES (42)")  # noqa: S608
-        assert sorted(row.id for row in spark.table(table).collect()) == [42]
+        if fmt == "parquet":
+            spark.sql(f"INSERT INTO {table} VALUES (42)")  # noqa: S608
+            assert sorted(row.id for row in spark.table(table).collect()) == [42]
 
 
 def test_drop_table_cross_session_global_cache(global_cache_sessions: _SparkSessionFactory, tmp_path: Path) -> None:
@@ -881,158 +815,3 @@ def test_drop_database_if_exists_cascade_missing(global_cache_sessions: _SparkSe
 
         spark.sql(f"DROP DATABASE IF EXISTS {_unique_name('missing_db')} CASCADE")
         assert sorted(row.id for row in spark.table(keep_table).collect()) == [1, 2]
-
-
-# ---------------------------------------------------------------------------
-# Non-Parquet listing formats (csv, json, text, arrow, avro)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("cache_mode", ["global", "session"])
-@pytest.mark.parametrize("fmt", _NON_PARQUET_FORMATS)
-def test_non_parquet_overwrite_after_read(
-    cache_mode: str,
-    fmt: str,
-    global_cache_spark: SparkSession,
-    session_cache_spark: SparkSession,
-    tmp_path: Path,
-) -> None:
-    spark = global_cache_spark if cache_mode == "global" else session_cache_spark
-    location = str(tmp_path / f"{cache_mode}_{fmt}_overwrite")
-
-    _write_format_rows(spark, fmt, location, [1, 2], mode="overwrite")
-    assert _read_format_values(spark, fmt, location) == _expected_format_values(fmt, [1, 2])
-    files_v1 = set(_read_format_df(spark, fmt, location).inputFiles())
-    assert len(files_v1) >= 1
-
-    _write_format_rows(spark, fmt, location, [10, 20, 30], mode="overwrite")
-    assert _read_format_values(spark, fmt, location) == _expected_format_values(fmt, [10, 20, 30])
-    files_v2 = set(_read_format_df(spark, fmt, location).inputFiles())
-    assert len(files_v2) >= 1
-    assert files_v2.isdisjoint(files_v1)
-
-
-@pytest.mark.parametrize("cache_mode", ["global", "session"])
-@pytest.mark.parametrize("fmt", _NON_PARQUET_FORMATS)
-def test_non_parquet_append_after_read(
-    cache_mode: str,
-    fmt: str,
-    global_cache_spark: SparkSession,
-    session_cache_spark: SparkSession,
-    tmp_path: Path,
-) -> None:
-    spark = global_cache_spark if cache_mode == "global" else session_cache_spark
-    location = str(tmp_path / f"{cache_mode}_{fmt}_append")
-
-    _write_format_rows(spark, fmt, location, [1, 2], mode="overwrite")
-    assert _read_format_values(spark, fmt, location) == _expected_format_values(fmt, [1, 2])
-    files_v1 = set(_read_format_df(spark, fmt, location).inputFiles())
-    assert len(files_v1) >= 1
-
-    _write_format_rows(spark, fmt, location, [3, 4], mode="append")
-    assert _read_format_values(spark, fmt, location) == _expected_format_values(fmt, [1, 2, 3, 4])
-    files_v2 = set(_read_format_df(spark, fmt, location).inputFiles())
-    assert files_v1 < files_v2
-
-
-@pytest.mark.parametrize("fmt", _NON_PARQUET_FORMATS)
-def test_non_parquet_partitioned_overwrite_and_child_writes(
-    global_cache_spark: SparkSession, tmp_path: Path, fmt: str
-) -> None:
-    table_dir = tmp_path / f"{fmt}_partitioned"
-    location = str(table_dir)
-    part1_location = str(table_dir / "p=1")
-
-    # (a) Full partitioned overwrite after pruned & direct child-partition reads.
-    _write_format_partitioned(global_cache_spark, fmt, location, [(1, 1), (2, 1), (3, 2)], mode="overwrite")
-    assert _read_format_partitioned_values(
-        global_cache_spark, fmt, location, filter_expr="p = 1"
-    ) == _expected_format_partitioned_values(fmt, [(1, 1), (2, 1)])
-    assert _read_format_values(global_cache_spark, fmt, part1_location) == _expected_format_values(fmt, [1, 2])
-
-    _write_format_partitioned(global_cache_spark, fmt, location, [(10, 1), (20, 2)], mode="overwrite")
-    assert _read_format_partitioned_values(
-        global_cache_spark, fmt, location, filter_expr="p = 1"
-    ) == _expected_format_partitioned_values(fmt, [(10, 1)])
-    assert _read_format_values(global_cache_spark, fmt, part1_location) == _expected_format_values(fmt, [10])
-    assert _read_format_partitioned_values(global_cache_spark, fmt, location) == _expected_format_partitioned_values(
-        fmt, [(10, 1), (20, 2)]
-    )
-
-    # (b) Direct child-partition overwrite & append while parent listing is cached.
-    _write_format_rows(global_cache_spark, fmt, part1_location, [100], mode="overwrite")
-    assert _read_format_partitioned_values(global_cache_spark, fmt, location) == _expected_format_partitioned_values(
-        fmt, [(20, 2), (100, 1)]
-    )
-
-    _write_format_rows(global_cache_spark, fmt, part1_location, [101], mode="append")
-    assert _read_format_partitioned_values(global_cache_spark, fmt, location) == _expected_format_partitioned_values(
-        fmt, [(20, 2), (100, 1), (101, 1)]
-    )
-
-
-@pytest.mark.parametrize("fmt", _NON_PARQUET_FORMATS)
-def test_non_parquet_cross_session_global_cache(
-    global_cache_sessions: _SparkSessionFactory, tmp_path: Path, fmt: str
-) -> None:
-    location = str(tmp_path / f"{fmt}_cross_session")
-
-    with _new_session(global_cache_sessions) as session_a, _new_session(global_cache_sessions) as session_b:
-        _write_format_rows(session_a, fmt, location, [1, 2], mode="overwrite")
-        assert _read_format_values(session_a, fmt, location) == _expected_format_values(fmt, [1, 2])
-
-        _write_format_rows(session_b, fmt, location, [10, 20], mode="overwrite")
-        assert _read_format_values(session_a, fmt, location) == _expected_format_values(fmt, [10, 20])
-
-        _write_format_rows(session_b, fmt, location, [30], mode="append")
-        assert _read_format_values(session_a, fmt, location) == _expected_format_values(fmt, [10, 20, 30])
-
-
-@pytest.mark.parametrize("fmt", _LOCAL_CLUSTER_NON_PARQUET_FORMATS)
-def test_non_parquet_local_cluster_global_cache(
-    local_cluster_global_cache_spark: SparkSession, tmp_path: Path, fmt: str
-) -> None:
-    location = str(tmp_path / f"{fmt}_local_cluster")
-
-    _write_format_rows(local_cluster_global_cache_spark, fmt, location, [1, 2], mode="overwrite")
-    assert _read_format_values(local_cluster_global_cache_spark, fmt, location) == _expected_format_values(fmt, [1, 2])
-
-    # Worker DataSinkExec writes new files; driver-stage ListingCacheInvalidationExec invalidates driver cache.
-    _write_format_rows(local_cluster_global_cache_spark, fmt, location, [10, 20], mode="overwrite")
-    assert _read_format_values(local_cluster_global_cache_spark, fmt, location) == _expected_format_values(
-        fmt, [10, 20]
-    )
-
-    _write_format_rows(local_cluster_global_cache_spark, fmt, location, [30], mode="append")
-    assert _read_format_values(local_cluster_global_cache_spark, fmt, location) == _expected_format_values(
-        fmt, [10, 20, 30]
-    )
-
-
-@pytest.mark.parametrize("fmt", ["csv", "json"])
-def test_non_parquet_empty_overwrite_and_sql_dml(global_cache_spark: SparkSession, tmp_path: Path, fmt: str) -> None:
-    table = _unique_name(f"listing_cache_{fmt}_dml")
-    location = str(tmp_path / table)
-
-    try:
-        global_cache_spark.sql(
-            f"CREATE TABLE {table} (id INT, label STRING) USING {fmt} LOCATION {_sql_literal(location)}"
-        )
-        global_cache_spark.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')")  # noqa: S608
-        assert sorted((row.id, row.label) for row in global_cache_spark.table(table).collect()) == [(1, "a"), (2, "b")]
-
-        global_cache_spark.sql(f"INSERT INTO {table} VALUES (3, 'c')")  # noqa: S608
-        assert sorted((row.id, row.label) for row in global_cache_spark.table(table).collect()) == [
-            (1, "a"),
-            (2, "b"),
-            (3, "c"),
-        ]
-
-        global_cache_spark.sql(f"INSERT OVERWRITE {table} VALUES (10, 'x')")  # noqa: S608
-        assert sorted((row.id, row.label) for row in global_cache_spark.table(table).collect()) == [(10, "x")]
-
-        empty = global_cache_spark.createDataFrame([], schema="id INT, label STRING")
-        empty.write.mode("overwrite").format(fmt).save(location)
-        assert global_cache_spark.read.schema("id INT, label STRING").format(fmt).load(location).collect() == []
-    finally:
-        global_cache_spark.sql(f"DROP TABLE IF EXISTS {table}")

@@ -4,8 +4,6 @@ use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlanProperties;
-use object_store::path::Path;
-use sail_cache::scope::ListingCacheInvalidation;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_data_source::listing::commit::AbortedWriteCleanup;
 
@@ -38,7 +36,6 @@ pub struct JobDescriptor {
     pub range_shuffles: Vec<RangeShuffleState>,
     pub state: JobState,
     pub abort_cleanups: Vec<JobAbortCleanup>,
-    pub abort_cache_invalidations: Vec<(ListingCacheInvalidation, Path)>,
     pub aborted: bool,
 }
 
@@ -117,7 +114,6 @@ impl JobDescriptor {
             range_shuffles,
             state,
             abort_cleanups: vec![],
-            abort_cache_invalidations: vec![],
             aborted: false,
         })
     }

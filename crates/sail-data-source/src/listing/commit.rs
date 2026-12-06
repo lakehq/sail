@@ -1732,11 +1732,16 @@ mod tests {
     use bytes::Bytes;
     use datafusion::arrow::array::StringArray;
     use datafusion::datasource::listing::ListingTableUrl;
-    use datafusion::execution::cache::Cache;
+    use datafusion::execution::cache::cache_manager::{
+        CacheManagerConfig, CachedFileList, ListFilesCache,
+    };
+    use datafusion::execution::cache::{Cache, TableScopedPath};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionConfig;
     use futures::stream::BoxStream;
     use object_store::multipart::MultipartStore;
     use sail_cache::file_listing_cache::MokaFileListingCache;
+    use sail_cache::scope::listing_table_ref;
     use sail_common_datafusion::error::{
         CommonErrorCause, PythonErrorCause, PythonErrorCauseExtractor,
     };
@@ -1744,9 +1749,7 @@ mod tests {
 
     use super::*;
     use crate::listing::staging::Publish;
-    use crate::listing::testing::{
-        FaultStore, Mode, put_listing_cache_entry, task_context_with_listing_cache,
-    };
+    use crate::listing::testing::{FaultStore, Mode};
 
     const WRITE_ID: Uuid = Uuid::from_u128(1);
     const OTHER_WRITE_ID: Uuid = Uuid::from_u128(2);
@@ -4130,6 +4133,53 @@ mod tests {
         assert_eq!(store.max_concurrent_ops(), 1);
         assert_eq!(store.objects().await?, Vec::<String>::new());
         Ok(())
+    }
+
+    fn task_context_with_listing_cache(
+        session_id: &str,
+        object_store: Option<(&ObjectStoreUrl, Arc<dyn ObjectStore>)>,
+        runtime_cache: Option<Arc<MokaFileListingCache>>,
+        extension_cache: Option<Arc<MokaFileListingCache>>,
+    ) -> Result<Arc<TaskContext>> {
+        let cache_config = match runtime_cache {
+            Some(cache) => CacheManagerConfig::default()
+                .with_list_files_cache(Some(cache as Arc<ListFilesCache>)),
+            None => CacheManagerConfig::default().with_list_files_cache_limit(0),
+        };
+        let runtime_env = RuntimeEnvBuilder::new()
+            .with_cache_manager(cache_config)
+            .build_arc()?;
+        if let Some((url, store)) = object_store {
+            runtime_env.register_object_store(url.as_ref(), store);
+        }
+        let mut session_config = SessionConfig::new();
+        if let Some(ext) = extension_cache {
+            session_config = session_config.with_extension(ext);
+        }
+        Ok(Arc::new(TaskContext::new(
+            None,
+            session_id.to_string(),
+            session_config,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            runtime_env,
+        )))
+    }
+
+    fn put_listing_cache_entry(
+        cache: &MokaFileListingCache,
+        listing_url: &ListingTableUrl,
+        session_id: &str,
+        path: &str,
+    ) -> TableScopedPath {
+        let key = TableScopedPath {
+            table: Some(listing_table_ref(listing_url, session_id)),
+            path: Path::from(path),
+        };
+        cache.put(&key, CachedFileList::new(vec![]));
+        key
     }
 
     #[tokio::test]

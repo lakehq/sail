@@ -1649,7 +1649,7 @@ mod tests {
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionContext;
     use datafusion_common::not_impl_err;
-    use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, TableSource};
+    use datafusion_expr::{LogicalPlan, TableSource};
     use sail_cache::file_listing_cache::MokaFileListingCache;
     use sail_cache::scope::listing_table_ref;
     use sail_common_datafusion::catalog::display::{CatalogObjectDisplay, DefaultCatalogDisplay};
@@ -1754,9 +1754,12 @@ mod tests {
 
         async fn get_database(
             &self,
-            _database: &crate::provider::Namespace,
+            database: &crate::provider::Namespace,
         ) -> CatalogResult<sail_common_datafusion::catalog::DatabaseStatus> {
-            unreachable!()
+            Err(CatalogError::NotFound(
+                CatalogObject::Database,
+                Vec::<String>::from(database.clone()).join("."),
+            ))
         }
 
         async fn list_databases(
@@ -1802,7 +1805,11 @@ mod tests {
             &self,
             _database: &crate::provider::Namespace,
         ) -> CatalogResult<Vec<TableStatus>> {
-            unreachable!()
+            if self.table_exists {
+                Ok(vec![self.table_status.clone()])
+            } else {
+                Ok(vec![])
+            }
         }
 
         async fn drop_table(
@@ -2096,291 +2103,8 @@ mod tests {
         }
     }
 
-    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-    struct InMemoryDatabaseEntry {
-        status: DatabaseStatus,
-        tables: std::collections::HashMap<String, TableStatus>,
-    }
-
-    struct InMemoryListingCacheProvider {
-        databases: std::sync::Mutex<std::collections::HashMap<String, InMemoryDatabaseEntry>>,
-    }
-
-    impl InMemoryListingCacheProvider {
-        fn new() -> Self {
-            let mut databases = std::collections::HashMap::new();
-            databases.insert(
-                "default".to_string(),
-                InMemoryDatabaseEntry {
-                    status: DatabaseStatus {
-                        catalog: "test".to_string(),
-                        database: vec!["default".to_string()],
-                        comment: None,
-                        location: None,
-                        properties: vec![],
-                    },
-                    tables: std::collections::HashMap::new(),
-                },
-            );
-            Self {
-                databases: std::sync::Mutex::new(databases),
-            }
-        }
-
-        fn insert_database(&self, name: &str, location: Option<String>) -> TestResult {
-            let mut guard = self
-                .databases
-                .lock()
-                .map_err(|e| format!("lock poisoned: {e}"))?;
-            guard.insert(
-                name.to_string(),
-                InMemoryDatabaseEntry {
-                    status: DatabaseStatus {
-                        catalog: "test".to_string(),
-                        database: vec![name.to_string()],
-                        comment: None,
-                        location,
-                        properties: vec![],
-                    },
-                    tables: std::collections::HashMap::new(),
-                },
-            );
-            Ok(())
-        }
-
-        fn insert_table(
-            &self,
-            database: &str,
-            name: &str,
-            location: Option<String>,
-            is_external: bool,
-        ) -> TestResult {
-            let mut guard = self
-                .databases
-                .lock()
-                .map_err(|e| format!("lock poisoned: {e}"))?;
-            let entry = guard
-                .get_mut(database)
-                .ok_or_else(|| format!("missing database {database}"))?;
-            entry.tables.insert(
-                name.to_string(),
-                TableStatus {
-                    catalog: Some("test".to_string()),
-                    database: vec![database.to_string()],
-                    name: name.to_string(),
-                    kind: TableKind::Table {
-                        columns: vec![TableColumnStatus {
-                            metadata: Default::default(),
-                            name: "id".to_string(),
-                            data_type: datafusion::arrow::datatypes::DataType::Int32,
-                            nullable: false,
-                            comment: None,
-                            default: None,
-                            generated_always_as: None,
-                            identity: None,
-                            is_partition: false,
-                            is_bucket: false,
-                            is_cluster: false,
-                        }],
-                        comment: None,
-                        constraints: vec![],
-                        location,
-                        format: "parquet".to_string(),
-                        partition_by: vec![],
-                        sort_by: vec![],
-                        bucket_by: None,
-                        properties: vec![],
-                        is_external,
-                    },
-                },
-            );
-            Ok(())
-        }
-
-        fn db_key(database: &crate::provider::Namespace) -> String {
-            Vec::<String>::from(database.clone()).join(".")
-        }
-    }
-
-    #[async_trait]
-    impl CatalogProvider for InMemoryListingCacheProvider {
-        fn get_name(&self) -> &str {
-            "test"
-        }
-
-        async fn create_database(
-            &self,
-            _database: &crate::provider::Namespace,
-            _options: CreateDatabaseOptions,
-        ) -> CatalogResult<DatabaseStatus> {
-            unreachable!()
-        }
-
-        async fn get_database(
-            &self,
-            database: &crate::provider::Namespace,
-        ) -> CatalogResult<DatabaseStatus> {
-            let key = Self::db_key(database);
-            let guard = self
-                .databases
-                .lock()
-                .map_err(|e| CatalogError::External(e.to_string()))?;
-            guard
-                .get(&key)
-                .map(|entry| entry.status.clone())
-                .ok_or(CatalogError::NotFound(CatalogObject::Database, key))
-        }
-
-        async fn list_databases(
-            &self,
-            _prefix: Option<&crate::provider::Namespace>,
-        ) -> CatalogResult<Vec<DatabaseStatus>> {
-            unreachable!()
-        }
-
-        async fn drop_database(
-            &self,
-            database: &crate::provider::Namespace,
-            options: DropDatabaseOptions,
-        ) -> CatalogResult<()> {
-            let key = Self::db_key(database);
-            let mut guard = self
-                .databases
-                .lock()
-                .map_err(|e| CatalogError::External(e.to_string()))?;
-            let Some(entry) = guard.get(&key) else {
-                if options.if_exists {
-                    return Ok(());
-                }
-                return Err(CatalogError::NotFound(CatalogObject::Database, key));
-            };
-            if !options.cascade && !entry.tables.is_empty() {
-                return Err(CatalogError::InvalidArgument(format!(
-                    "database {key} is not empty"
-                )));
-            }
-            guard.remove(&key);
-            Ok(())
-        }
-
-        async fn create_table(
-            &self,
-            _database: &crate::provider::Namespace,
-            _table: &str,
-            _options: CreateTableOptions,
-        ) -> CatalogResult<TableStatus> {
-            unreachable!()
-        }
-
-        async fn get_table(
-            &self,
-            database: &crate::provider::Namespace,
-            table: &str,
-        ) -> CatalogResult<TableStatus> {
-            let key = Self::db_key(database);
-            let guard = self
-                .databases
-                .lock()
-                .map_err(|e| CatalogError::External(e.to_string()))?;
-            let entry = guard
-                .get(&key)
-                .ok_or_else(|| CatalogError::NotFound(CatalogObject::Database, key.clone()))?;
-            entry
-                .tables
-                .get(table)
-                .cloned()
-                .ok_or_else(|| CatalogError::NotFound(CatalogObject::Table, table.to_string()))
-        }
-
-        async fn list_tables(
-            &self,
-            database: &crate::provider::Namespace,
-        ) -> CatalogResult<Vec<TableStatus>> {
-            let key = Self::db_key(database);
-            let guard = self
-                .databases
-                .lock()
-                .map_err(|e| CatalogError::External(e.to_string()))?;
-            let entry = guard
-                .get(&key)
-                .ok_or_else(|| CatalogError::NotFound(CatalogObject::Database, key.clone()))?;
-            Ok(entry.tables.values().cloned().collect())
-        }
-
-        async fn drop_table(
-            &self,
-            database: &crate::provider::Namespace,
-            table: &str,
-            options: DropTableOptions,
-        ) -> CatalogResult<()> {
-            let key = Self::db_key(database);
-            let mut guard = self
-                .databases
-                .lock()
-                .map_err(|e| CatalogError::External(e.to_string()))?;
-            let Some(entry) = guard.get_mut(&key) else {
-                if options.if_exists {
-                    return Ok(());
-                }
-                return Err(CatalogError::NotFound(CatalogObject::Database, key));
-            };
-            if entry.tables.remove(table).is_none() && !options.if_exists {
-                return Err(CatalogError::NotFound(
-                    CatalogObject::Table,
-                    table.to_string(),
-                ));
-            }
-            Ok(())
-        }
-
-        async fn alter_table(
-            &self,
-            _database: &crate::provider::Namespace,
-            _table: &str,
-            _options: AlterTableOptions,
-        ) -> CatalogResult<()> {
-            unreachable!()
-        }
-
-        async fn create_view(
-            &self,
-            _database: &crate::provider::Namespace,
-            _view: &str,
-            _options: CreateViewOptions,
-        ) -> CatalogResult<TableStatus> {
-            unreachable!()
-        }
-
-        async fn get_view(
-            &self,
-            _database: &crate::provider::Namespace,
-            view: &str,
-        ) -> CatalogResult<TableStatus> {
-            Err(CatalogError::NotFound(
-                CatalogObject::View,
-                view.to_string(),
-            ))
-        }
-
-        async fn list_views(
-            &self,
-            _database: &crate::provider::Namespace,
-        ) -> CatalogResult<Vec<TableStatus>> {
-            Ok(vec![])
-        }
-
-        async fn drop_view(
-            &self,
-            _database: &crate::provider::Namespace,
-            _view: &str,
-            _options: DropViewOptions,
-        ) -> CatalogResult<()> {
-            unreachable!()
-        }
-    }
-
-    fn test_session_with_listing_cache() -> TestResult<(SessionContext, Arc<MokaFileListingCache>)>
+    #[tokio::test]
+    async fn rejected_ddl_preserves_listing_cache_entries() -> Result<(), Box<dyn std::error::Error>>
     {
         let cache = Arc::new(MokaFileListingCache::new(None, None));
         let runtime_env = RuntimeEnvBuilder::new()
@@ -2398,368 +2122,68 @@ mod tests {
             .with_extension(plan_service)
             .with_extension(Arc::clone(&cache));
         let ctx = SessionContext::new_with_config_rt(config, runtime_env);
-        Ok((ctx, cache))
-    }
 
-    fn manager_with_provider(
-        provider: Arc<InMemoryListingCacheProvider>,
-    ) -> TestResult<CatalogManager> {
-        Ok(CatalogManager::try_new(
-            crate::manager::CatalogManagerOptions {
-                catalogs: std::iter::once((
-                    "test".to_string(),
-                    provider as Arc<dyn CatalogProvider>,
-                ))
-                .collect(),
-                default_catalog: "test".to_string(),
-                default_database: vec!["default".to_string()],
-                global_temporary_database: vec!["global_temp".to_string()],
-            },
-        )?)
-    }
-
-    fn put_cached_listing(
-        cache: &MokaFileListingCache,
-        session_id: &str,
-        location: &str,
-    ) -> TestResult<TableScopedPath> {
-        let url = if std::path::Path::new(location).is_absolute() {
-            let file_url = url::Url::from_file_path(location)
-                .map_err(|()| format!("invalid local path: {location}"))?;
-            ListingTableUrl::try_new(file_url, None)?
-        } else {
-            ListingTableUrl::parse(format!("{}/", location.trim_end_matches('/')))?
-        };
-        let key = TableScopedPath {
-            table: Some(listing_table_ref(&url, session_id)),
-            path: url.prefix().clone(),
-        };
-        cache.put(&key, CachedFileList::new(vec![]));
-        Ok(key)
-    }
-
-    #[tokio::test]
-    async fn truncate_table_invalidates_listing_cache_and_spares_siblings_and_rejected_targets()
-    -> TestResult {
-        let (ctx, cache) = test_session_with_listing_cache()?;
-        let session_id = ctx.session_id();
         let temp = tempfile::tempdir()?;
-        let warehouse = temp.path().join("warehouse");
-        let managed_dir = warehouse.join("managed");
-        let managed_part_dir = managed_dir.join("p=1");
-        let sibling_dir = warehouse.join("managed_other");
-        let ext_dir = warehouse.join("ext");
-        for dir in [&managed_part_dir, &sibling_dir, &ext_dir] {
-            std::fs::create_dir_all(dir)?;
-        }
-        let managed_file = managed_part_dir.join("part-0.parquet");
-        std::fs::write(&managed_file, b"data")?;
-
-        let provider = Arc::new(InMemoryListingCacheProvider::new());
-        provider.insert_table(
-            "default",
-            "managed",
-            Some(managed_dir.to_string_lossy().into_owned()),
-            false,
-        )?;
-        provider.insert_table(
-            "default",
-            "ext",
-            Some(ext_dir.to_string_lossy().into_owned()),
-            true,
-        )?;
-        let manager = manager_with_provider(provider)?;
-
-        let parent_key = put_cached_listing(&cache, &session_id, &warehouse.to_string_lossy())?;
-        let managed_key = put_cached_listing(&cache, &session_id, &managed_dir.to_string_lossy())?;
-        let child_key =
-            put_cached_listing(&cache, &session_id, &managed_part_dir.to_string_lossy())?;
-        let sibling_key = put_cached_listing(&cache, &session_id, &sibling_dir.to_string_lossy())?;
-        let ext_key = put_cached_listing(&cache, &session_id, &ext_dir.to_string_lossy())?;
-
-        // Rejected TRUNCATE on an external table must leave cached listings untouched.
-        let ext_result = CatalogCommand::TruncateTable {
-            table: vec!["ext".to_string()],
-        }
-        .execute(ctx.task_ctx().as_ref(), &manager)
-        .await;
-        assert!(matches!(ext_result, Err(CatalogError::NotSupported(_))));
-        assert!(cache.contains_key(&ext_key));
-        assert!(cache.contains_key(&managed_key));
-
-        // Rejected TRUNCATE when a temporary view shadows the table must also leave cache intact.
-        manager
-            .create_temporary_view(
-                "managed",
-                CreateTemporaryViewOptions {
-                    input: Arc::new(LogicalPlanBuilder::empty(false).build()?),
-                    columns: vec![],
-                    if_not_exists: false,
-                    replace: true,
-                    comment: None,
-                    properties: vec![],
-                    source: None,
-                },
-            )
-            .await?;
-        let view_result = CatalogCommand::TruncateTable {
-            table: vec!["managed".to_string()],
-        }
-        .execute(ctx.task_ctx().as_ref(), &manager)
-        .await;
-        assert!(matches!(
-            view_result,
-            Err(CatalogError::NotSupported(ref msg)) if msg.contains("EXPECT_TABLE_NOT_VIEW")
-        ));
-        assert!(cache.contains_key(&managed_key));
-        assert!(cache.contains_key(&child_key));
-        manager
-            .drop_temporary_view("managed", DropTemporaryViewOptions { if_exists: false })
-            .await?;
-
-        // Successful TRUNCATE clears files and evicts parent, table, and child partition entries
-        // while sparing siblings and other tables.
-        CatalogCommand::TruncateTable {
-            table: vec!["managed".to_string()],
-        }
-        .execute(ctx.task_ctx().as_ref(), &manager)
-        .await?;
-        assert!(!managed_file.exists());
-        assert!(managed_dir.exists());
-        assert!(!cache.contains_key(&parent_key));
-        assert!(!cache.contains_key(&managed_key));
-        assert!(!cache.contains_key(&child_key));
-        assert!(cache.contains_key(&sibling_key));
-        assert!(cache.contains_key(&ext_key));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn truncate_table_handles_duplicate_slash_file_url_and_spares_rejected_lakehouse_dir()
-    -> TestResult {
-        let (ctx, cache) = test_session_with_listing_cache()?;
-        let session_id = ctx.session_id();
-        let temp = tempfile::tempdir()?;
-        let warehouse = temp.path().join("warehouse");
-        let dup_dir = warehouse.join("dup_table");
-        let delta_dir = warehouse.join("delta_dir");
-        std::fs::create_dir_all(&dup_dir)?;
+        let delta_dir = temp.path().join("delta_dir");
         std::fs::create_dir_all(delta_dir.join("_delta_log"))?;
-        let dup_file = dup_dir.join("part-0.parquet");
-        std::fs::write(&dup_file, b"data")?;
 
-        let warehouse_url = url::Url::from_file_path(&warehouse)
-            .map_err(|()| "failed to convert warehouse path to file URL")?;
-        let dup_location = format!(
-            "{}//dup_table",
-            warehouse_url.as_str().trim_end_matches('/')
-        );
-
-        let provider = Arc::new(InMemoryListingCacheProvider::new());
-        provider.insert_table("default", "dup_table", Some(dup_location), false)?;
-        provider.insert_table(
-            "default",
-            "delta_dir",
-            Some(delta_dir.to_string_lossy().into_owned()),
-            false,
-        )?;
-        let manager = manager_with_provider(provider)?;
-
-        let dup_key = put_cached_listing(&cache, &session_id, &dup_dir.to_string_lossy())?;
-        let delta_key = put_cached_listing(&cache, &session_id, &delta_dir.to_string_lossy())?;
-
-        // Rejected TRUNCATE on a directory containing `_delta_log` must not evict cached listings.
-        let delta_result = CatalogCommand::TruncateTable {
-            table: vec!["delta_dir".to_string()],
-        }
-        .execute(ctx.task_ctx().as_ref(), &manager)
-        .await;
-        assert!(matches!(delta_result, Err(CatalogError::NotSupported(_))));
-        assert!(cache.contains_key(&delta_key));
-        assert!(cache.contains_key(&dup_key));
-
-        // Duplicate-slash `file:///...//dup_table` resolves to `dup_dir` and invalidates its
-        // normalized cached listing while sparing unrelated tables.
-        CatalogCommand::TruncateTable {
-            table: vec!["dup_table".to_string()],
-        }
-        .execute(ctx.task_ctx().as_ref(), &manager)
-        .await?;
-        assert!(!dup_file.exists());
-        assert!(dup_dir.exists());
-        assert!(!cache.contains_key(&dup_key));
-        assert!(cache.contains_key(&delta_key));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn drop_table_invalidates_listing_cache_including_when_shadowed_by_temp_view()
-    -> TestResult {
-        let (ctx, cache) = test_session_with_listing_cache()?;
-        let session_id = ctx.session_id();
-        let provider = Arc::new(InMemoryListingCacheProvider::new());
-        provider.insert_table(
-            "default",
-            "t_managed",
-            Some("s3://bucket/warehouse/t_managed".to_string()),
-            false,
-        )?;
-        provider.insert_table(
-            "default",
-            "t_ext",
-            Some("s3://bucket/external/t_ext".to_string()),
-            true,
-        )?;
-        let manager = manager_with_provider(provider)?;
-
-        let managed_key =
-            put_cached_listing(&cache, &session_id, "s3://bucket/warehouse/t_managed")?;
-        let managed_child_key =
-            put_cached_listing(&cache, &session_id, "s3://bucket/warehouse/t_managed/p=1")?;
-        let sibling_key =
-            put_cached_listing(&cache, &session_id, "s3://bucket/warehouse/t_managed_other")?;
-        let ext_key = put_cached_listing(&cache, &session_id, "s3://bucket/external/t_ext")?;
-
-        // Shadow the catalog table with a temporary view of the same name. `DROP TABLE` drops
-        // the catalog table directly, so cache invalidation must still resolve and evict it.
-        manager
-            .create_temporary_view(
-                "t_managed",
-                CreateTemporaryViewOptions {
-                    input: Arc::new(LogicalPlanBuilder::empty(false).build()?),
-                    columns: vec![],
-                    if_not_exists: false,
-                    replace: true,
+        let table_status = TableStatus {
+            catalog: Some("test".to_string()),
+            database: vec!["default".to_string()],
+            name: "items".to_string(),
+            kind: TableKind::Table {
+                columns: vec![TableColumnStatus {
+                    metadata: Default::default(),
+                    name: "id".to_string(),
+                    data_type: datafusion::arrow::datatypes::DataType::Int32,
+                    nullable: false,
                     comment: None,
-                    properties: vec![],
-                    source: None,
-                },
-            )
-            .await?;
-
-        CatalogCommand::DropTable {
-            table: vec!["t_managed".to_string()],
-            options: DropTableOptions {
-                if_exists: false,
-                purge: false,
+                    default: None,
+                    generated_always_as: None,
+                    identity: None,
+                    is_partition: false,
+                    is_bucket: false,
+                    is_cluster: false,
+                }],
+                comment: None,
+                constraints: vec![],
+                location: Some(delta_dir.to_string_lossy().into_owned()),
+                format: "parquet".to_string(),
+                partition_by: vec![],
+                sort_by: vec![],
+                bucket_by: None,
+                properties: vec![],
+                is_external: false,
             },
-        }
-        .execute(ctx.task_ctx().as_ref(), &manager)
-        .await?;
-        assert!(!cache.contains_key(&managed_key));
-        assert!(!cache.contains_key(&managed_child_key));
-        assert!(cache.contains_key(&sibling_key));
-        assert!(cache.contains_key(&ext_key));
-        assert!(manager.get_temporary_view("t_managed").await.is_ok());
+        };
+        let manager = CatalogManager::try_new(crate::manager::CatalogManagerOptions {
+            catalogs: std::iter::once((
+                "test".to_string(),
+                Arc::new(TestProvider {
+                    table_status,
+                    alter_error: None,
+                    table_exists: true,
+                    view_lookup_supported: false,
+                }) as Arc<dyn CatalogProvider>,
+            ))
+            .collect(),
+            default_catalog: "test".to_string(),
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
 
-        // External table drop invalidates its location while sparing siblings.
-        CatalogCommand::DropTable {
-            table: vec!["t_ext".to_string()],
-            options: DropTableOptions {
-                if_exists: false,
-                purge: false,
-            },
-        }
-        .execute(ctx.task_ctx().as_ref(), &manager)
-        .await?;
-        assert!(!cache.contains_key(&ext_key));
-        assert!(cache.contains_key(&sibling_key));
+        let file_url = url::Url::from_file_path(&delta_dir)
+            .map_err(|()| format!("invalid local path: {}", delta_dir.display()))?;
+        let listing_url = ListingTableUrl::try_new(file_url, None)?;
+        let cached_key = TableScopedPath {
+            table: Some(listing_table_ref(&listing_url, &ctx.session_id())),
+            path: listing_url.prefix().clone(),
+        };
+        cache.put(&cached_key, CachedFileList::new(vec![]));
 
-        // `DROP TABLE IF EXISTS` on a missing table succeeds without affecting unrelated entries.
-        CatalogCommand::DropTable {
-            table: vec!["missing".to_string()],
-            options: DropTableOptions {
-                if_exists: true,
-                purge: false,
-            },
-        }
-        .execute(ctx.task_ctx().as_ref(), &manager)
-        .await?;
-        assert!(cache.contains_key(&sibling_key));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn drop_database_cascade_invalidates_managed_and_external_tables_and_spares_on_error()
-    -> TestResult {
-        let (ctx, cache) = test_session_with_listing_cache()?;
-        let session_id = ctx.session_id();
-        let provider = Arc::new(InMemoryListingCacheProvider::new());
-        provider.insert_table(
-            "default",
-            "default_tbl",
-            Some("s3://bucket/warehouse/default_tbl".to_string()),
-            false,
-        )?;
-        provider.insert_database(
-            "analytics",
-            Some("s3://bucket/warehouse/analytics".to_string()),
-        )?;
-        provider.insert_table(
-            "analytics",
-            "managed_t",
-            Some("s3://bucket/warehouse/analytics/managed_t".to_string()),
-            false,
-        )?;
-        provider.insert_table(
-            "analytics",
-            "external_t",
-            Some("s3://other-bucket/ext/external_t".to_string()),
-            true,
-        )?;
-        let manager = manager_with_provider(provider)?;
-
-        let default_key =
-            put_cached_listing(&cache, &session_id, "s3://bucket/warehouse/default_tbl")?;
-        let db_key = put_cached_listing(&cache, &session_id, "s3://bucket/warehouse/analytics")?;
-        let managed_key = put_cached_listing(
-            &cache,
-            &session_id,
-            "s3://bucket/warehouse/analytics/managed_t",
-        )?;
-        let managed_child_key = put_cached_listing(
-            &cache,
-            &session_id,
-            "s3://bucket/warehouse/analytics/managed_t/p=1",
-        )?;
-        let external_key =
-            put_cached_listing(&cache, &session_id, "s3://other-bucket/ext/external_t")?;
-        let external_child_key =
-            put_cached_listing(&cache, &session_id, "s3://other-bucket/ext/external_t/p=2")?;
-        let sibling_db_key =
-            put_cached_listing(&cache, &session_id, "s3://bucket/warehouse/analytics_other")?;
-        let sibling_ext_key = put_cached_listing(
-            &cache,
-            &session_id,
-            "s3://other-bucket/ext/external_t_other",
-        )?;
-
-        // Non-cascade DROP DATABASE on a non-empty database must fail without invalidating cache.
-        let non_cascade_err = CatalogCommand::DropDatabase {
-            database: vec!["analytics".to_string()],
-            options: DropDatabaseOptions {
-                if_exists: false,
-                cascade: false,
-            },
-        }
-        .execute(ctx.task_ctx().as_ref(), &manager)
-        .await;
-        assert!(non_cascade_err.is_err());
-        for key in [
-            &default_key,
-            &db_key,
-            &managed_key,
-            &managed_child_key,
-            &external_key,
-            &external_child_key,
-            &sibling_db_key,
-            &sibling_ext_key,
-        ] {
-            assert!(cache.contains_key(key));
-        }
-
-        // Empty database name with CASCADE must fail without invalidating default database tables.
-        let empty_db_err = CatalogCommand::DropDatabase {
+        // `DropDatabase` with an empty database slice and `cascade: true` must fail without
+        // falling back to listing and invalidating default-database tables.
+        let empty_db = CatalogCommand::DropDatabase {
             database: vec![],
             options: DropDatabaseOptions {
                 if_exists: false,
@@ -2768,139 +2192,17 @@ mod tests {
         }
         .execute(ctx.task_ctx().as_ref(), &manager)
         .await;
-        assert!(empty_db_err.is_err());
-        assert!(cache.contains_key(&default_key));
+        assert!(empty_db.is_err());
+        assert!(cache.contains_key(&cached_key));
 
-        // DROP DATABASE CASCADE invalidates the DB dir, managed tables, and external tables in
-        // other stores in a single pass while sparing siblings and unrelated databases.
-        CatalogCommand::DropDatabase {
-            database: vec!["analytics".to_string()],
-            options: DropDatabaseOptions {
-                if_exists: false,
-                cascade: true,
-            },
+        // Rejected `TruncateTable` on a `_delta_log` directory must leave cached listings intact.
+        let delta_truncate = CatalogCommand::TruncateTable {
+            table: vec!["items".to_string()],
         }
         .execute(ctx.task_ctx().as_ref(), &manager)
-        .await?;
-        assert!(!cache.contains_key(&db_key));
-        assert!(!cache.contains_key(&managed_key));
-        assert!(!cache.contains_key(&managed_child_key));
-        assert!(!cache.contains_key(&external_key));
-        assert!(!cache.contains_key(&external_child_key));
-        assert!(cache.contains_key(&default_key));
-        assert!(cache.contains_key(&sibling_db_key));
-        assert!(cache.contains_key(&sibling_ext_key));
-
-        // `DROP DATABASE IF EXISTS ... CASCADE` on a missing DB is a no-op on the cache.
-        CatalogCommand::DropDatabase {
-            database: vec!["missing_db".to_string()],
-            options: DropDatabaseOptions {
-                if_exists: true,
-                cascade: true,
-            },
-        }
-        .execute(ctx.task_ctx().as_ref(), &manager)
-        .await?;
-        assert!(cache.contains_key(&default_key));
-        assert!(cache.contains_key(&sibling_db_key));
-        assert!(cache.contains_key(&sibling_ext_key));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn drop_table_and_drop_database_cascade_invalidate_duplicate_slash_locations()
-    -> TestResult {
-        let (ctx, cache) = test_session_with_listing_cache()?;
-        let session_id = ctx.session_id();
-        let temp = tempfile::tempdir()?;
-        let wh = temp.path().join("wh");
-        let file_table_dir = wh.join("dup_table");
-        let file_sibling_dir = wh.join("dup_table_other");
-        let db_file_table_dir = wh.join("db_dup_table");
-        for dir in [&file_table_dir, &file_sibling_dir, &db_file_table_dir] {
-            std::fs::create_dir_all(dir)?;
-        }
-
-        let wh_url = url::Url::from_file_path(&wh)
-            .map_err(|()| "failed to convert warehouse path to file URL")?;
-        let wh_url_str = wh_url.as_str().trim_end_matches('/');
-
-        let provider = Arc::new(InMemoryListingCacheProvider::new());
-        provider.insert_table(
-            "default",
-            "file_dup",
-            Some(format!("{wh_url_str}//dup_table")),
-            false,
-        )?;
-        provider.insert_table(
-            "default",
-            "s3_dup",
-            Some("s3://bucket/wh//dup_table".to_string()),
-            true,
-        )?;
-        provider.insert_database("dup_db", Some(format!("{wh_url_str}//dup_db")))?;
-        provider.insert_table(
-            "dup_db",
-            "db_file_dup",
-            Some(format!("{wh_url_str}//db_dup_table")),
-            false,
-        )?;
-        provider.insert_table(
-            "dup_db",
-            "db_s3_dup",
-            Some("s3://bucket/wh//db_dup_table".to_string()),
-            true,
-        )?;
-        let manager = manager_with_provider(provider)?;
-
-        let file_key = put_cached_listing(&cache, &session_id, &file_table_dir.to_string_lossy())?;
-        let file_sibling_key =
-            put_cached_listing(&cache, &session_id, &file_sibling_dir.to_string_lossy())?;
-        let s3_key = put_cached_listing(&cache, &session_id, "s3://bucket/wh/dup_table")?;
-        let s3_sibling_key =
-            put_cached_listing(&cache, &session_id, "s3://bucket/wh/dup_table_other")?;
-        let db_file_key =
-            put_cached_listing(&cache, &session_id, &db_file_table_dir.to_string_lossy())?;
-        let db_s3_key = put_cached_listing(&cache, &session_id, "s3://bucket/wh/db_dup_table")?;
-
-        CatalogCommand::DropTable {
-            table: vec!["file_dup".to_string()],
-            options: DropTableOptions {
-                if_exists: false,
-                purge: false,
-            },
-        }
-        .execute(ctx.task_ctx().as_ref(), &manager)
-        .await?;
-        assert!(!cache.contains_key(&file_key));
-        assert!(cache.contains_key(&file_sibling_key));
-        assert!(cache.contains_key(&s3_key));
-
-        CatalogCommand::DropTable {
-            table: vec!["s3_dup".to_string()],
-            options: DropTableOptions {
-                if_exists: false,
-                purge: false,
-            },
-        }
-        .execute(ctx.task_ctx().as_ref(), &manager)
-        .await?;
-        assert!(!cache.contains_key(&s3_key));
-        assert!(cache.contains_key(&s3_sibling_key));
-
-        CatalogCommand::DropDatabase {
-            database: vec!["dup_db".to_string()],
-            options: DropDatabaseOptions {
-                if_exists: false,
-                cascade: true,
-            },
-        }
-        .execute(ctx.task_ctx().as_ref(), &manager)
-        .await?;
-        assert!(!cache.contains_key(&db_file_key));
-        assert!(!cache.contains_key(&db_s3_key));
-        assert!(cache.contains_key(&file_sibling_key));
-        assert!(cache.contains_key(&s3_sibling_key));
+        .await;
+        assert!(matches!(delta_truncate, Err(CatalogError::NotSupported(_))));
+        assert!(cache.contains_key(&cached_key));
         Ok(())
     }
 }

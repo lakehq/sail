@@ -33,7 +33,7 @@ pub struct RuntimeEnvFactory {
     config: Arc<AppConfig>,
     runtime: RuntimeHandle,
     global_file_listing_cache: Option<Arc<MokaFileListingCache>>,
-    global_file_statistics_cache: Option<Arc<FileStatisticsCache>>,
+    global_file_statistics_cache: Option<Arc<MokaFileStatisticsCache>>,
     global_file_metadata_cache: Option<Arc<MokaFileMetadataCache>>,
 }
 
@@ -145,7 +145,6 @@ impl RuntimeEnvFactory {
                     self.global_file_statistics_cache
                         .get_or_insert_with(|| {
                             Arc::new(MokaFileStatisticsCache::new(ttl, max_entries))
-                                as Arc<FileStatisticsCache>
                         })
                         .clone(),
                 )

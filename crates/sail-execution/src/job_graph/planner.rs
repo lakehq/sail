@@ -38,7 +38,6 @@ use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::listing::commit::FileWriteCommitExec;
 use sail_data_source::listing::delete::FileDeleteExec;
-use sail_data_source::listing::invalidation::ListingCacheInvalidationExec;
 use sail_delta_lake::physical_plan::DeltaCommitExec;
 use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergProcedureExec};
 use sail_physical_plan::barrier::BarrierExec;
@@ -319,11 +318,9 @@ fn ensure_worker_input_for_driver_commit(
                 plan.downcast_ref::<sail_delta_lake::physical_plan::DeltaMaintenanceExec>()
             {
                 procedure.input()
-            } else if let Some(commit) = plan.downcast_ref::<FileWriteCommitExec>() {
-                Some(commit.input())
             } else {
-                plan.downcast_ref::<ListingCacheInvalidationExec>()
-                    .map(|invalidation| invalidation.input())
+                plan.downcast_ref::<FileWriteCommitExec>()
+                    .map(|commit| commit.input())
             };
             let Some(input) = input else {
                 return Ok(Transformed::no(plan));
@@ -1351,7 +1348,6 @@ fn is_driver_stage_node(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<IcebergCommitExec>()
         || plan.is::<RemoteCheckpointCommitExec>()
         || plan.is::<FileWriteCommitExec>()
-        || plan.is::<ListingCacheInvalidationExec>()
 }
 
 fn is_coordinator_lake_procedure(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -1760,8 +1756,6 @@ mod tests {
     use sail_celeborn::common::PartitionSplitMode;
     use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
     use sail_data_source::listing::commit::FileWriteCommitExec;
-    use sail_data_source::listing::delete::FileDeleteExec;
-    use sail_data_source::listing::invalidation::ListingCacheInvalidationExec;
     use sail_physical_plan::barrier::BarrierExec;
     use sail_physical_plan::catalog_command::CatalogCommandExec;
     use sail_physical_plan::coalesce::CoalesceExec;
@@ -3774,88 +3768,6 @@ mod tests {
             ));
             assert_eq!(storage_graph.stages()[2].placement, TaskPlacement::Driver);
             assert!(storage_graph.stages()[2].plan.is::<FileWriteCommitExec>());
-        }
-    }
-
-    #[test]
-    fn test_job_graph_places_listing_cache_invalidation_on_driver() {
-        use datafusion::common::config::CsvOptions;
-        use datafusion::common::file_options::csv_writer::CsvWriterOptions;
-        use datafusion::common::tree_node::TreeNode;
-        use datafusion::datasource::file_format::csv::CsvSink;
-        use datafusion::datasource::listing::ListingTableUrl;
-        use datafusion::datasource::object_store::ObjectStoreUrl;
-        use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
-        use datafusion::datasource::sink::DataSinkExec;
-        use datafusion::logical_expr::dml::InsertOp;
-
-        let url = ObjectStoreUrl::parse("memory://").unwrap();
-        let table_url = ListingTableUrl::parse("memory:///table/").unwrap();
-        let path = object_store::path::Path::from("table");
-        let make_sink = || -> Arc<dyn ExecutionPlan> {
-            let conf = FileSinkConfig {
-                original_url: "memory:///table/".to_string(),
-                object_store_url: url.clone(),
-                file_group: Default::default(),
-                table_paths: vec![table_url.clone()],
-                output_schema: schema(),
-                table_partition_cols: vec![],
-                insert_op: InsertOp::Append,
-                keep_partition_by_columns: false,
-                file_extension: "csv".to_string(),
-                file_output_mode: FileOutputMode::Automatic,
-            };
-            let writer_options = CsvWriterOptions::try_from(&CsvOptions::default()).unwrap();
-            let sink = Arc::new(CsvSink::new(conf, writer_options));
-            Arc::new(DataSinkExec::new(empty_plan(), sink, None))
-        };
-
-        // Append: DataSinkExec runs on Worker, ListingCacheInvalidationExec runs on Driver root.
-        let append_plan = Arc::new(ListingCacheInvalidationExec::new(
-            make_sink(),
-            url.clone(),
-            path.clone(),
-        ));
-        for options in [flight_shuffle_options(), blocking_shuffle_options()] {
-            let graph = JobGraph::try_new(append_plan.clone(), options).unwrap();
-            let root = graph.stages().last().unwrap();
-            assert_eq!(root.placement, TaskPlacement::Driver);
-            assert!(root.plan.is::<ListingCacheInvalidationExec>());
-            let sink_stages: Vec<_> = graph
-                .stages()
-                .iter()
-                .filter(|stage| stage.plan.exists(|n| Ok(n.is::<DataSinkExec>())).unwrap())
-                .collect();
-            assert_eq!(sink_stages.len(), 1);
-            assert_eq!(sink_stages[0].placement, TaskPlacement::Worker);
-        }
-
-        // Overwrite: FileDeleteExec on Driver, BarrierExec([..], DataSinkExec) on Worker,
-        // and ListingCacheInvalidationExec on Driver root.
-        let delete = Arc::new(FileDeleteExec::new(url.clone(), path.clone()));
-        let barrier = Arc::new(BarrierExec::new(vec![delete], make_sink()));
-        let overwrite_plan = Arc::new(ListingCacheInvalidationExec::new(barrier, url, path));
-        for options in [flight_shuffle_options(), blocking_shuffle_options()] {
-            let graph = JobGraph::try_new(overwrite_plan.clone(), options).unwrap();
-            let root = graph.stages().last().unwrap();
-            assert_eq!(root.placement, TaskPlacement::Driver);
-            assert!(root.plan.is::<ListingCacheInvalidationExec>());
-
-            let delete_stages: Vec<_> = graph
-                .stages()
-                .iter()
-                .filter(|stage| stage.plan.exists(|n| Ok(n.is::<FileDeleteExec>())).unwrap())
-                .collect();
-            assert_eq!(delete_stages.len(), 1);
-            assert_eq!(delete_stages[0].placement, TaskPlacement::Driver);
-
-            let sink_stages: Vec<_> = graph
-                .stages()
-                .iter()
-                .filter(|stage| stage.plan.exists(|n| Ok(n.is::<DataSinkExec>())).unwrap())
-                .collect();
-            assert_eq!(sink_stages.len(), 1);
-            assert_eq!(sink_stages[0].placement, TaskPlacement::Worker);
         }
     }
 

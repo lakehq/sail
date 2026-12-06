@@ -14,7 +14,6 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use datafusion_common::{Result, exec_err, internal_err};
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
-use sail_cache::scope::ListingCacheInvalidation;
 
 /// Deletes all object-store files under a listing table output path.
 #[derive(Debug, Clone)]
@@ -110,9 +109,6 @@ impl ExecutionPlan for FileDeleteExec {
         let path = self.path.clone();
         let stream = futures::stream::once(async move {
             let store = context.runtime_env().object_store(&object_store_url)?;
-            let _cache_guard =
-                ListingCacheInvalidation::from_task_context(&context, object_store_url)
-                    .map(|inv| inv.guard(path.clone()));
             let files = store.list(Some(&path)).map_ok(|meta| meta.location).boxed();
             store
                 .delete_stream(files)
@@ -124,71 +120,5 @@ impl ExecutionPlan for FileDeleteExec {
             self.schema(),
             stream,
         )))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use datafusion::datasource::listing::ListingTableUrl;
-    use datafusion::execution::cache::Cache;
-    use object_store::memory::InMemory;
-    use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
-    use sail_cache::file_listing_cache::MokaFileListingCache;
-
-    use super::*;
-    use crate::listing::testing::{put_listing_cache_entry, task_context_with_listing_cache};
-
-    #[tokio::test]
-    async fn test_file_delete_exec_invalidates_overlapping_listing_cache_entries() -> Result<()> {
-        let store = Arc::new(InMemory::new());
-        store
-            .put(&Path::from("table/part-0.csv"), PutPayload::from("a\n1\n"))
-            .await?;
-        store
-            .put(
-                &Path::from("table_other/part-0.csv"),
-                PutPayload::from("a\n2\n"),
-            )
-            .await?;
-
-        let memory_url = ObjectStoreUrl::parse("memory://")?;
-        let memory_listing = ListingTableUrl::parse("memory:///")?;
-        let s3_listing = ListingTableUrl::parse("s3://bucket-a/")?;
-        let session_id = "sess-1";
-
-        let cache = Arc::new(MokaFileListingCache::new(None, None));
-        let parent_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "");
-        let exact_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "table");
-        let child_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "table/p=1");
-        let sibling_key =
-            put_listing_cache_entry(&cache, &memory_listing, session_id, "table_other");
-        let other_sess_key = put_listing_cache_entry(&cache, &memory_listing, "sess-2", "table");
-        let other_store_key = put_listing_cache_entry(&cache, &s3_listing, session_id, "table");
-
-        let ctx = task_context_with_listing_cache(
-            session_id,
-            Some((&memory_url, Arc::clone(&store) as Arc<dyn ObjectStore>)),
-            Some(Arc::clone(&cache)),
-            Some(Arc::clone(&cache)),
-        )?;
-
-        let exec = FileDeleteExec::new(memory_url, Path::from("table"));
-        let batches: Vec<RecordBatch> = exec.execute(0, ctx)?.try_collect().await?;
-        assert_eq!(batches.len(), 1);
-        assert!(store.get(&Path::from("table/part-0.csv")).await.is_err());
-        assert!(
-            store
-                .get(&Path::from("table_other/part-0.csv"))
-                .await
-                .is_ok()
-        );
-
-        assert!(!cache.contains_key(&parent_key));
-        assert!(!cache.contains_key(&exact_key));
-        assert!(!cache.contains_key(&child_key));
-        assert!(cache.contains_key(&sibling_key));
-        assert!(cache.contains_key(&other_sess_key));
-        assert!(cache.contains_key(&other_store_key));
-        Ok(())
     }
 }

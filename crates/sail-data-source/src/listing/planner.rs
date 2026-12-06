@@ -47,7 +47,6 @@ use sail_physical_plan::barrier::BarrierExec;
 use uuid::Uuid;
 
 use crate::listing::delete::FileDeleteExec;
-use crate::listing::invalidation::ListingCacheInvalidationExec;
 use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
@@ -330,29 +329,12 @@ async fn plan_file_write(
     } else {
         Arc::new(HivePartitionWriteExec::new(plan))
     };
-    if writes_table_directory {
-        return Ok(plan);
-    }
-    let plan: Arc<dyn ExecutionPlan> = if *overwrite {
+    if *overwrite && !writes_table_directory {
         let delete = Arc::new(FileDeleteExec::new(
-            object_store_url.clone(),
-            table_path.prefix().clone(),
-        ));
-        Arc::new(BarrierExec::new(vec![delete], plan))
-    } else {
-        plan
-    };
-    if session
-        .runtime_env()
-        .cache_manager
-        .get_list_files_cache()
-        .is_some()
-    {
-        Ok(Arc::new(ListingCacheInvalidationExec::new(
-            plan,
             object_store_url,
             table_path.prefix().clone(),
-        )))
+        ));
+        Ok(Arc::new(BarrierExec::new(vec![delete], plan)))
     } else {
         Ok(plan)
     }

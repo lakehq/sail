@@ -12,13 +12,10 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use indexmap::{IndexMap, IndexSet};
 use log::{debug, warn};
-use object_store::path::Path;
-use sail_cache::scope::ListingCacheInvalidation;
 use sail_common::actor::ActorContext;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::listing::commit::{AbortedWriteCleanup, FileWriteCommitExec};
-use sail_data_source::listing::invalidation::ListingCacheInvalidationExec;
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
 use sail_telemetry::events::SystemEventReporter;
@@ -51,12 +48,6 @@ use crate::task::scheduling::{
 };
 use crate::worker::r#gen::JobSession;
 
-struct RegisteredAbortCleanups {
-    context: Arc<TaskContext>,
-    abort_cleanups: Vec<JobAbortCleanup>,
-    abort_cache_invalidations: Vec<(ListingCacheInvalidation, Path)>,
-}
-
 impl JobScheduler {
     fn next_job_id(&mut self) -> ExecutionResult<JobId> {
         self.job_id_generator.generate()
@@ -81,17 +72,12 @@ impl JobScheduler {
             },
         )?;
         debug!("job {job_id} job graph \n{graph}");
-        let RegisteredAbortCleanups {
-            context,
-            abort_cleanups,
-            abort_cache_invalidations,
-        } = Self::register_abort_cleanups(&graph, &context)?;
+        let (context, abort_cleanups) = Self::register_abort_cleanups(&graph, &context)?;
 
         let (output, stream) =
             build_job_output(ctx, job_id, graph.schema().clone(), self.shutdown.clone());
         let mut descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
         descriptor.abort_cleanups = abort_cleanups;
-        descriptor.abort_cache_invalidations = abort_cache_invalidations;
         self.jobs.insert(job_id, descriptor);
 
         if let Some(job) = self.jobs.get(&job_id) {
@@ -148,10 +134,9 @@ impl JobScheduler {
     fn register_abort_cleanups(
         graph: &JobGraph,
         context: &Arc<TaskContext>,
-    ) -> ExecutionResult<RegisteredAbortCleanups> {
+    ) -> ExecutionResult<(Arc<TaskContext>, Vec<JobAbortCleanup>)> {
         let mut writes = Vec::new();
         let mut writer_stages: HashMap<Uuid, Vec<usize>> = HashMap::new();
-        let mut abort_cache_invalidations = Vec::new();
         for (s, stage) in graph.stages().iter().enumerate() {
             stage.plan.apply(|node| {
                 if let Some(write) = node.downcast_ref::<FileWriteCommitExec>() {
@@ -161,14 +146,6 @@ impl JobScheduler {
                     if !stages.contains(&s) {
                         stages.push(s);
                     }
-                } else if let Some(invalidation) =
-                    node.downcast_ref::<ListingCacheInvalidationExec>()
-                    && let Some(handle) = ListingCacheInvalidation::from_task_context(
-                        context,
-                        invalidation.object_store_url().clone(),
-                    )
-                {
-                    abort_cache_invalidations.push((handle, invalidation.path().clone()));
                 }
                 Ok(TreeNodeRecursion::Continue)
             })?;
@@ -187,11 +164,7 @@ impl JobScheduler {
                 }
             })
             .collect();
-        Ok(RegisteredAbortCleanups {
-            context,
-            abort_cleanups,
-            abort_cache_invalidations,
-        })
+        Ok((context, abort_cleanups))
     }
 
     pub fn update_task(
@@ -879,16 +852,12 @@ impl JobScheduler {
         };
         let abort_cleanups = if outcome != JobOutputOutcome::Completed {
             job.aborted = true;
-            for (invalidation, path) in job.abort_cache_invalidations.drain(..) {
-                invalidation.invalidate(&path);
-            }
             job.abort_cleanups
                 .iter()
                 .filter(|entry| entry.cleanup.mark_aborted())
                 .map(|entry| entry.cleanup.clone())
                 .collect()
         } else {
-            job.abort_cache_invalidations.clear();
             job.abort_cleanups.clear();
             vec![]
         };
@@ -1016,9 +985,6 @@ impl JobScheduler {
             if matches!(job.state, JobState::Running { .. } | JobState::Draining) {
                 if !job.aborted {
                     job.aborted = true;
-                    for (invalidation, path) in job.abort_cache_invalidations.drain(..) {
-                        invalidation.invalidate(&path);
-                    }
                     for entry in &job.abort_cleanups {
                         if entry.cleanup.mark_aborted() {
                             entry.cleanup.schedule();
@@ -2958,112 +2924,6 @@ pub(super) mod tests {
             }
             assert_eq!(found, vec![expected], "{label}");
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn aborted_listing_write_job_invalidates_driver_listing_cache()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::Arc;
-
-        use datafusion::arrow::datatypes::Schema;
-        use datafusion::datasource::listing::ListingTableUrl;
-        use datafusion::datasource::memory::MemorySourceConfig;
-        use datafusion::datasource::object_store::ObjectStoreUrl;
-        use datafusion::execution::TaskContext;
-        use datafusion::execution::cache::cache_manager::{
-            CacheManagerConfig, CachedFileList, ListFilesCache,
-        };
-        use datafusion::execution::cache::{Cache, TableScopedPath};
-        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-        use datafusion::physical_plan::ExecutionPlan;
-        use datafusion::prelude::SessionConfig;
-        use object_store::path::Path as ObjectPath;
-        use sail_cache::file_listing_cache::MokaFileListingCache;
-        use sail_cache::scope::listing_table_ref;
-        use sail_common::actor::{ActorContext, ActorSystem};
-        use sail_data_source::listing::invalidation::ListingCacheInvalidationExec;
-
-        use super::JobScheduler;
-        use crate::driver::DriverActor;
-        use crate::driver::job_scheduler::JobSchedulerOptions;
-        use crate::driver::output::JobOutputOutcome;
-
-        let (options, components) = test_driver_args("aborted-listing-cache-invalidation")?;
-        let mut scheduler = JobScheduler::new(
-            JobSchedulerOptions::from(&options),
-            components.event_reporter.clone(),
-        );
-        let mut system = ActorSystem::new();
-        let driver = system.spawn::<DriverActor>((options, components));
-        let mut ctx = ActorContext::new(&driver);
-
-        let store_url = ObjectStoreUrl::parse("memory://test/")?;
-        let listing_url = ListingTableUrl::parse("memory://test/")?;
-        let session_id = "sess-abort";
-        let cache = Arc::new(MokaFileListingCache::new(None, None));
-        let cache_config = CacheManagerConfig::default()
-            .with_list_files_cache(Some(Arc::clone(&cache) as Arc<ListFilesCache>));
-        let runtime_env = RuntimeEnvBuilder::new()
-            .with_cache_manager(cache_config)
-            .build_arc()?;
-        let session_config = SessionConfig::new().with_extension(Arc::clone(&cache));
-        let task_ctx = Arc::new(TaskContext::new(
-            None,
-            session_id.to_string(),
-            session_config,
-            std::collections::HashMap::new(),
-            std::collections::HashMap::new(),
-            std::collections::HashMap::new(),
-            std::collections::HashMap::new(),
-            runtime_env,
-        ));
-
-        let put_entry = |path: &str| {
-            let key = TableScopedPath {
-                table: Some(listing_table_ref(&listing_url, session_id)),
-                path: ObjectPath::from(path),
-            };
-            cache.put(&key, CachedFileList::new(vec![]));
-            key
-        };
-
-        let make_plan = || -> Result<Arc<dyn ExecutionPlan>, Box<dyn std::error::Error>> {
-            let input =
-                MemorySourceConfig::try_new_exec(&[vec![]], Arc::new(Schema::empty()), None)?;
-            Ok(Arc::new(ListingCacheInvalidationExec::new(
-                input,
-                store_url.clone(),
-                ObjectPath::from("tbl"),
-            )))
-        };
-
-        // 1. Completed job clears abort invalidations without re-invalidating.
-        let target_key = put_entry("tbl");
-        let sibling_key = put_entry("tbl_other");
-        let (completed_job, _out) =
-            scheduler.accept_job(&mut ctx, make_plan()?, Arc::clone(&task_ctx))?;
-        let _ = scheduler.clean_up_job(completed_job, JobOutputOutcome::Completed);
-        assert!(cache.contains_key(&target_key));
-        assert!(cache.contains_key(&sibling_key));
-
-        // 2. Failed job invalidates overlapping entries on the driver cache while sparing siblings.
-        let parent_key = put_entry("");
-        let child_key = put_entry("tbl/p=1");
-        let (failed_job, _out) =
-            scheduler.accept_job(&mut ctx, make_plan()?, Arc::clone(&task_ctx))?;
-        let _ = scheduler.clean_up_job(failed_job, JobOutputOutcome::Failed);
-        assert!(!cache.contains_key(&parent_key));
-        assert!(!cache.contains_key(&target_key));
-        assert!(!cache.contains_key(&child_key));
-        assert!(cache.contains_key(&sibling_key));
-
-        // 3. Canceled job also invalidates overlapping entries.
-        let target_key = put_entry("tbl");
-        let (canceled_job, _out) = scheduler.accept_job(&mut ctx, make_plan()?, task_ctx)?;
-        let _ = scheduler.clean_up_job(canceled_job, JobOutputOutcome::Canceled);
-        assert!(!cache.contains_key(&target_key));
-        assert!(cache.contains_key(&sibling_key));
         Ok(())
     }
 }

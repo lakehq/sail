@@ -10,15 +10,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use datafusion::datasource::listing::ListingTableUrl;
-use datafusion::execution::TaskContext;
-use datafusion::execution::cache::cache_manager::{
-    CacheManagerConfig, CachedFileList, ListFilesCache,
-};
-use datafusion::execution::cache::{Cache, TableScopedPath};
-use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::prelude::SessionConfig;
 use datafusion_common::{Result, internal_err};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -29,59 +20,9 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartId, MultipartUpload, ObjectMeta,
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
 };
-use sail_cache::file_listing_cache::MokaFileListingCache;
-use sail_cache::scope::listing_table_ref;
 use tokio::sync::Semaphore;
 
 use crate::listing::staging::Publisher;
-
-pub(crate) fn task_context_with_listing_cache(
-    session_id: &str,
-    object_store: Option<(&ObjectStoreUrl, Arc<dyn ObjectStore>)>,
-    runtime_cache: Option<Arc<MokaFileListingCache>>,
-    extension_cache: Option<Arc<MokaFileListingCache>>,
-) -> Result<Arc<TaskContext>> {
-    let cache_config = match runtime_cache {
-        Some(cache) => {
-            CacheManagerConfig::default().with_list_files_cache(Some(cache as Arc<ListFilesCache>))
-        }
-        None => CacheManagerConfig::default().with_list_files_cache_limit(0),
-    };
-    let runtime_env = RuntimeEnvBuilder::new()
-        .with_cache_manager(cache_config)
-        .build_arc()?;
-    if let Some((url, store)) = object_store {
-        runtime_env.register_object_store(url.as_ref(), store);
-    }
-    let mut session_config = SessionConfig::new();
-    if let Some(ext) = extension_cache {
-        session_config = session_config.with_extension(ext);
-    }
-    Ok(Arc::new(TaskContext::new(
-        None,
-        session_id.to_string(),
-        session_config,
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-        runtime_env,
-    )))
-}
-
-pub(crate) fn put_listing_cache_entry(
-    cache: &MokaFileListingCache,
-    listing_url: &ListingTableUrl,
-    session_id: &str,
-    path: &str,
-) -> TableScopedPath {
-    let key = TableScopedPath {
-        table: Some(listing_table_ref(listing_url, session_id)),
-        path: Path::from(path),
-    };
-    cache.put(&key, CachedFileList::new(vec![]));
-    key
-}
 
 /// The way in which the files of a write are published in a test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
