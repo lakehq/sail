@@ -151,10 +151,14 @@ struct SessionRoute {
     read_not_issued: Option<String>,
     /// Driver route version when `read_not_issued` was installed (`0` when unset or on workers).
     read_not_issued_version: u64,
+    /// Driver-side TTL deadline when `set_not_issued(..., Read, ...)` recorded a TTL for this route.
+    read_not_issued_expires_at: Option<tokio::time::Instant>,
     /// Set when `StorageAccess::ReadWrite` was declined (or on workers, wire `route.write_not_issued`).
     write_not_issued: Option<String>,
     /// Driver route version when `write_not_issued` was installed (`0` when unset or on workers).
     write_not_issued_version: u64,
+    /// Driver-side TTL deadline when `set_not_issued(..., ReadWrite, ...)` recorded a TTL for this route.
+    write_not_issued_expires_at: Option<tokio::time::Instant>,
     /// The storage credential kind this route's object stores were created for,
     /// used to refresh credentials in place without rebuilding object stores.
     kind: Option<StorageCredential>,
@@ -563,7 +567,8 @@ static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 /// The object stores are registered in the object store registry of the session,
 /// so the credentials are not visible to other sessions.
 ///
-/// Lock ordering: always acquire `session` before `stores` when both locks are held.
+/// Lock ordering: always acquire `session` -> `stores` -> single leaf lock
+/// (`not_issued`, `storage_changed`, `reported_refused`).
 pub struct VendedObjectStores {
     instance_id: u64,
     factory: Arc<StoreFactory>,
@@ -702,10 +707,6 @@ impl VendedObjectStores {
         (scheme, authority, path)
     }
 
-    fn not_issued_key(location: &Url, owner: &str, access: StorageAccess) -> NotIssuedKey {
-        ((owner.to_string(), Self::canonical_place(location)), access)
-    }
-
     /// Whether the storage location is accessed with vended read credentials issued for `owner`.
     pub fn contains(&self, location: &Url, owner: &str) -> bool {
         let Ok(prefix) = Self::prefix(location) else {
@@ -767,10 +768,30 @@ impl VendedObjectStores {
         duration: Duration,
     ) {
         let now = tokio::time::Instant::now();
+        let until = now.checked_add(duration);
+        let place = Self::canonical_place(location);
+        // Canonical lock order: acquire `session` before leaf lock `not_issued`.
+        let mut session = self.session();
+        if let Some(until) = until {
+            for ((route_owner, _), route) in &mut session.routes {
+                if route_owner != owner {
+                    continue;
+                }
+                match access {
+                    StorageAccess::Read if route.read_not_issued.is_some() => {
+                        route.read_not_issued_expires_at = Some(until);
+                    }
+                    StorageAccess::ReadWrite if route.write_not_issued.is_some() => {
+                        route.write_not_issued_expires_at = Some(until);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut not_issued = lock_unpoisoned(&self.not_issued);
         not_issued.retain(|_, until| *until > now);
-        if let Some(until) = now.checked_add(duration) {
-            not_issued.insert(Self::not_issued_key(location, owner, access), until);
+        if let Some(until) = until {
+            not_issued.insert(((owner.to_string(), place), access), until);
         }
     }
 
@@ -785,24 +806,31 @@ impl VendedObjectStores {
         let session = self.session();
         let stores = lock_unpoisoned(&self.stores);
         let now = tokio::time::Instant::now();
-        let place = Self::canonical_place(location);
-        let split_not_issued = access == StorageAccess::ReadWrite
-            && session
-                .routes
-                .get(&(owner.to_string(), place))
-                .is_some_and(|route| {
-                    route.credentials.is_none() && route.read_not_issued.is_some()
-                });
         let remembered = {
             let not_issued = lock_unpoisoned(&self.not_issued);
+            if not_issued.is_empty() {
+                return false;
+            }
+            let route_key = (owner.to_string(), Self::canonical_place(location));
             let access_remembered = not_issued
-                .get(&Self::not_issued_key(location, owner, access))
+                .get(&(route_key.clone(), access))
                 .is_some_and(|until| *until > now);
-            access_remembered
-                && (!split_not_issued
-                    || not_issued
-                        .get(&Self::not_issued_key(location, owner, StorageAccess::Read))
-                        .is_some_and(|until| *until > now))
+            if !access_remembered {
+                false
+            } else if access == StorageAccess::ReadWrite
+                && let Some(route) = session.routes.get(&route_key)
+                && route.credentials.is_none()
+                && route.read_not_issued.is_some()
+            {
+                route
+                    .read_not_issued_expires_at
+                    .is_none_or(|until| until > now)
+                    && not_issued
+                        .get(&(route_key, StorageAccess::Read))
+                        .is_some_and(|until| *until > now)
+            } else {
+                true
+            }
         };
         if !remembered {
             return false;
@@ -874,9 +902,11 @@ impl VendedObjectStores {
             return false;
         }
         // Canonical lock order: `session` -> `stores` -> single leaf lock at a time.
-        let session = self.session();
+        let mut session = self.session();
         let stores = lock_unpoisoned(&self.stores);
+        let now = tokio::time::Instant::now();
         let mut resolved = Vec::with_capacity(routes.len());
+        let mut invalidated_write_owners: Vec<(String, u64)> = Vec::new();
         let mut invalidated = false;
 
         for failed in routes {
@@ -890,7 +920,7 @@ impl VendedObjectStores {
             let req_place = Self::canonical_place(&url);
             let session_key = (failed.owner.clone(), req_place.clone());
 
-            let Some(route) = session.routes.get(&session_key) else {
+            let Some(route) = session.routes.get_mut(&session_key) else {
                 continue;
             };
 
@@ -926,6 +956,15 @@ impl VendedObjectStores {
                 if expected_version == 0 || failed.version < expected_version {
                     continue;
                 }
+                match effective_access {
+                    StorageAccess::Read => {
+                        route.read_not_issued_expires_at = Some(now);
+                    }
+                    StorageAccess::ReadWrite => {
+                        route.write_not_issued_expires_at = Some(now);
+                        invalidated_write_owners.push((failed.owner.clone(), failed.version));
+                    }
+                }
 
                 if let Some(store) = stores.get(&req_key)
                     && store.mark_not_issued_failed(&req_prefix, &failed.owner, effective_access)
@@ -944,6 +983,17 @@ impl VendedObjectStores {
 
         if resolved.is_empty() {
             return invalidated;
+        }
+
+        for (owner, failed_version) in invalidated_write_owners {
+            for ((route_owner, _), route) in &mut session.routes {
+                if route_owner == &owner
+                    && route.write_not_issued_version != 0
+                    && failed_version >= route.write_not_issued_version
+                {
+                    route.write_not_issued_expires_at = Some(now);
+                }
+            }
         }
 
         let mut not_issued = lock_unpoisoned(&self.not_issued);
@@ -1041,6 +1091,7 @@ impl VendedObjectStores {
                     ) {
                         route.write_not_issued = None;
                         route.write_not_issued_version = 0;
+                        route.write_not_issued_expires_at = None;
                         route.version = version;
                         reverted_any = true;
                     }
@@ -1191,13 +1242,17 @@ impl VendedObjectStores {
         prefix: &Path,
         owner: &str,
         access: StorageAccess,
+        expires_at: Option<tokio::time::Instant>,
         now: tokio::time::Instant,
     ) -> bool {
         if store.not_issued_failed(prefix, owner, access) {
             return false;
         }
-        // Scan owner-wide negative-cache entries for `access` so multi-prefix or
-        // out-of-root sub-prefix routes observe an expired table-root TTL.
+        if let Some(until) = expires_at {
+            return until > now;
+        }
+        // Fallback for TTL-less routes (e.g. direct `install_not_issued` without `set_not_issued`):
+        // scan owner-wide negative-cache entries for `access`.
         let not_issued = lock_unpoisoned(&self.not_issued);
         let mut found = false;
         for (((entry_owner, _), entry_access), until) in not_issued.iter() {
@@ -1286,6 +1341,7 @@ impl VendedObjectStores {
                         &entry.prefix,
                         owner,
                         StorageAccess::ReadWrite,
+                        route.write_not_issued_expires_at,
                         now,
                     );
                 if should_restore_write {
@@ -1299,6 +1355,7 @@ impl VendedObjectStores {
                     }
                     route.write_not_issued = None;
                     route.write_not_issued_version = 0;
+                    route.write_not_issued_expires_at = None;
                     // Always bump `routes_version` when clearing a `write_not_issued` overlay
                     // so workers drop it, even if the credential key material matches.
                     changed_keys.push(key);
@@ -1485,9 +1542,23 @@ impl VendedObjectStores {
         // sharing that write overlay across all routes of `owner` (including out-of-root
         // locations such as `write.data.path` on another bucket).
         let now = tokio::time::Instant::now();
-        let preserved_write: Option<(String, Arc<AtomicBool>, u64)> =
+        let preserved_write: Option<(String, Arc<AtomicBool>, u64, Option<tokio::time::Instant>)> =
             if let Some(reason) = explicit_write_not_issued {
-                Some((reason.to_string(), Arc::new(AtomicBool::new(false)), 0))
+                let pre_recorded_until = lock_unpoisoned(&self.not_issued)
+                    .iter()
+                    .filter(|(((entry_owner, _), entry_access), until)| {
+                        entry_owner == owner
+                            && *entry_access == StorageAccess::ReadWrite
+                            && **until > now
+                    })
+                    .map(|(_, until)| *until)
+                    .max();
+                Some((
+                    reason.to_string(),
+                    Arc::new(AtomicBool::new(false)),
+                    0,
+                    pre_recorded_until,
+                ))
             } else if !had_storage_changed && all_read_only {
                 resolved.iter().find_map(|(item, routing_store)| {
                     let key = (owner.to_string(), item.place.clone());
@@ -1500,6 +1571,7 @@ impl VendedObjectStores {
                                     item.prefix.clone(),
                                     reason.clone(),
                                     route.write_not_issued_version,
+                                    route.write_not_issued_expires_at,
                                 )
                             })
                         })
@@ -1521,6 +1593,7 @@ impl VendedObjectStores {
                                                 route_prefix,
                                                 reason.clone(),
                                                 route.write_not_issued_version,
+                                                route.write_not_issued_expires_at,
                                             )
                                         })
                                     } else {
@@ -1528,12 +1601,14 @@ impl VendedObjectStores {
                                     }
                                 })
                         });
-                    let (matched_prefix, existing_reason, existing_version) = matched?;
+                    let (matched_prefix, existing_reason, existing_version, existing_expires_at) =
+                        matched?;
                     if !self.is_not_issued_active(
                         routing_store,
                         &matched_prefix,
                         owner,
                         StorageAccess::ReadWrite,
+                        existing_expires_at,
                         now,
                     ) {
                         return None;
@@ -1541,7 +1616,12 @@ impl VendedObjectStores {
                     let failed = routing_store
                         .write_not_issued_failed_handle(&matched_prefix, owner)
                         .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-                    Some((existing_reason, failed, existing_version))
+                    Some((
+                        existing_reason,
+                        failed,
+                        existing_version,
+                        existing_expires_at,
+                    ))
                 })
             } else {
                 None
@@ -1553,35 +1633,38 @@ impl VendedObjectStores {
         let mut session_routes = Vec::with_capacity(resolved.len());
         for (item, routing_store) in resolved {
             let vended_write = Some((Arc::clone(&item.write), item.write_multipart.clone()));
-            let (write_not_issued, write_not_issued_version) = match &preserved_write {
-                Some((reason, failed, write_version)) => {
-                    routing_store.set_route_with_write_not_issued(
-                        item.prefix,
-                        owner,
-                        item.read,
-                        reason,
-                        Arc::clone(failed),
-                    );
-                    (Some(reason.clone()), *write_version)
-                }
-                None => {
-                    routing_store.set_route_with_multipart(
-                        item.prefix,
-                        owner,
-                        item.read,
-                        item.write,
-                        item.write_multipart,
-                    );
-                    (None, 0)
-                }
-            };
+            let (write_not_issued, write_not_issued_version, write_not_issued_expires_at) =
+                match &preserved_write {
+                    Some((reason, failed, write_version, write_expires_at)) => {
+                        routing_store.set_route_with_write_not_issued(
+                            item.prefix,
+                            owner,
+                            item.read,
+                            reason,
+                            Arc::clone(failed),
+                        );
+                        (Some(reason.clone()), *write_version, *write_expires_at)
+                    }
+                    None => {
+                        routing_store.set_route_with_multipart(
+                            item.prefix,
+                            owner,
+                            item.read,
+                            item.write,
+                            item.write_multipart,
+                        );
+                        (None, 0, None)
+                    }
+                };
             session_routes.push(SessionRoute {
                 location: item.location,
                 version: 0,
                 read_not_issued: None,
                 read_not_issued_version: 0,
+                read_not_issued_expires_at: None,
                 write_not_issued,
                 write_not_issued_version,
+                write_not_issued_expires_at,
                 kind: Some(item.kind),
                 credentials: Some(item.credentials),
                 vended_write,
@@ -1615,6 +1698,7 @@ impl VendedObjectStores {
         let mut stores = lock_unpoisoned(&self.stores);
         let had_storage_changed = lock_unpoisoned(&self.storage_changed).contains(owner);
 
+        let now = tokio::time::Instant::now();
         if !had_storage_changed {
             match access {
                 StorageAccess::ReadWrite => {
@@ -1639,6 +1723,10 @@ impl VendedObjectStores {
                         // Overlay `Write` `NotIssued` onto all active vended routes of `owner`,
                         // sharing one `failed` atomic without touching warm vended `Read` stores
                         // or `storage_changed`.
+                        let pre_recorded_until = lock_unpoisoned(&self.not_issued)
+                            .get(&(session_key.clone(), StorageAccess::ReadWrite))
+                            .copied()
+                            .filter(|until| *until > now);
                         let write_failed = Arc::new(AtomicBool::new(false));
                         let version = session.version.saturating_add(1);
                         let mut overlaid_any = false;
@@ -1657,6 +1745,7 @@ impl VendedObjectStores {
                             ) {
                                 route.write_not_issued = Some(reason.to_string());
                                 route.write_not_issued_version = version;
+                                route.write_not_issued_expires_at = pre_recorded_until;
                                 route.version = version;
                                 overlaid_any = true;
                             }
@@ -1672,7 +1761,6 @@ impl VendedObjectStores {
 
                     // Preserve active `Read` `NotIssued` on the same location by overlaying
                     // `Write` `NotIssued` in place into a split `NotIssued` route.
-                    let now = tokio::time::Instant::now();
                     let next_version = session.version.saturating_add(1);
                     if let Some(route) = session.routes.get_mut(&session_key)
                         && route.credentials.is_none()
@@ -1683,6 +1771,7 @@ impl VendedObjectStores {
                             &prefix,
                             owner,
                             StorageAccess::Read,
+                            route.read_not_issued_expires_at,
                             now,
                         )
                         && store.overlay_write_not_issued(
@@ -1692,8 +1781,13 @@ impl VendedObjectStores {
                             Arc::new(AtomicBool::new(false)),
                         )
                     {
+                        let pre_recorded_until = lock_unpoisoned(&self.not_issued)
+                            .get(&(session_key, StorageAccess::ReadWrite))
+                            .copied()
+                            .filter(|until| *until > now);
                         route.write_not_issued = Some(reason.to_string());
                         route.write_not_issued_version = next_version;
+                        route.write_not_issued_expires_at = pre_recorded_until;
                         route.version = next_version;
                         session.version = next_version;
                         session.snapshot = None;
@@ -1706,7 +1800,6 @@ impl VendedObjectStores {
                 StorageAccess::Read => {
                     // Preserve active `Write` `NotIssued` on the same location by overlaying
                     // `Read` `NotIssued` in place into a split `NotIssued` route.
-                    let now = tokio::time::Instant::now();
                     let next_version = session.version.saturating_add(1);
                     if let Some(route) = session.routes.get_mut(&session_key)
                         && route.credentials.is_none()
@@ -1717,6 +1810,7 @@ impl VendedObjectStores {
                             &prefix,
                             owner,
                             StorageAccess::ReadWrite,
+                            route.write_not_issued_expires_at,
                             now,
                         )
                         && store.overlay_read_not_issued(
@@ -1726,8 +1820,13 @@ impl VendedObjectStores {
                             Arc::new(AtomicBool::new(false)),
                         )
                     {
+                        let pre_recorded_until = lock_unpoisoned(&self.not_issued)
+                            .get(&(session_key, StorageAccess::Read))
+                            .copied()
+                            .filter(|until| *until > now);
                         route.read_not_issued = Some(reason.to_string());
                         route.read_not_issued_version = next_version;
+                        route.read_not_issued_expires_at = pre_recorded_until;
                         route.version = next_version;
                         session.version = next_version;
                         session.snapshot = None;
@@ -1754,9 +1853,22 @@ impl VendedObjectStores {
             reason,
             Arc::new(AtomicBool::new(false)),
         );
-        let (read_not_issued, write_not_issued) = match access {
-            StorageAccess::Read => (Some(reason.to_string()), None),
-            StorageAccess::ReadWrite => (None, Some(reason.to_string())),
+        // Clear any stale opposite-direction, old-location, or expired negative-cache entries
+        // for `owner` while preserving a live pre-recorded `(session_key, access)` entry.
+        let keep_key = (session_key, access);
+        let pre_recorded_until = {
+            let mut not_issued = lock_unpoisoned(&self.not_issued);
+            not_issued.retain(|key, until| key.0.0 != owner || (key == &keep_key && *until > now));
+            not_issued.get(&keep_key).copied()
+        };
+        let (
+            read_not_issued,
+            read_not_issued_expires_at,
+            write_not_issued,
+            write_not_issued_expires_at,
+        ) = match access {
+            StorageAccess::Read => (Some(reason.to_string()), pre_recorded_until, None, None),
+            StorageAccess::ReadWrite => (None, None, Some(reason.to_string()), pre_recorded_until),
         };
         Self::record_owner_routes_locked(
             &mut session,
@@ -1767,18 +1879,16 @@ impl VendedObjectStores {
                 version: 0,
                 read_not_issued,
                 read_not_issued_version: 0,
+                read_not_issued_expires_at,
                 write_not_issued,
                 write_not_issued_version: 0,
+                write_not_issued_expires_at,
                 kind: None,
                 credentials: None,
                 vended_write: None,
             }],
         );
         session.bump_owner_generation(owner, false);
-        // Clear any stale opposite-direction or old-location negative-cache entries for
-        // `owner` while preserving a pre-recorded `(session_key, access)` entry.
-        let keep_key = (session_key, access);
-        lock_unpoisoned(&self.not_issued).retain(|key, _| key.0.0 != owner || key == &keep_key);
         Ok(())
     }
 
@@ -2216,8 +2326,10 @@ impl VendedObjectStores {
                     version: item.version,
                     read_not_issued: item.read_not_issued,
                     read_not_issued_version: 0,
+                    read_not_issued_expires_at: None,
                     write_not_issued: item.write_not_issued,
                     write_not_issued_version: 0,
+                    write_not_issued_expires_at: None,
                     kind: None,
                     credentials: None,
                     vended_write: None,
