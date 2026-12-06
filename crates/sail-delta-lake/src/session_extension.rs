@@ -5,6 +5,7 @@ use std::sync::Arc;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result};
 use moka::future::Cache as FutureCache;
+use sail_cache::scope::{TableCacheScope, vended_table_cache_scope};
 use url::Url;
 
 use crate::delta_log::{LogStoreRef, StorageConfig};
@@ -79,26 +80,59 @@ impl DeltaTableCache {
         catalog_managed_commits: Option<&CatalogManagedCommitSet>,
     ) -> Result<Arc<CachedTable>> {
         if table_id.is_empty() {
-            let log_store = create_task_log_store(context, table_url)?;
-            return load_table_with_log_store(log_store, version, catalog_managed_commits.cloned())
-                .await;
+            return load_table_uncached(
+                context,
+                table_url,
+                version,
+                catalog_managed_commits.cloned(),
+            )
+            .await;
         }
-        let vended_scope = sail_cache::scope::vended_table_cache_scope(context, table_url);
-        let key = TableCacheKey::new(
-            table_url,
-            table_id,
-            version,
-            catalog_managed_commits,
-            vended_scope,
-        );
-        self.cache
-            .try_get_with(key, async {
-                let log_store = create_task_log_store(context, table_url)?;
-                load_table_with_log_store(log_store, version, catalog_managed_commits.cloned())
+        let cache_scope = || match vended_table_cache_scope(context, table_url) {
+            TableCacheScope::Ambient => Some(None),
+            TableCacheScope::Scoped(scope) => Some(Some(scope)),
+            TableCacheScope::Bypass => None,
+        };
+        if let Some(vended_scope) = cache_scope() {
+            let key = TableCacheKey::new(
+                table_url,
+                table_id,
+                version,
+                catalog_managed_commits,
+                vended_scope,
+            );
+            return self
+                .cache
+                .try_get_with(key, async {
+                    load_table_uncached(
+                        context,
+                        table_url,
+                        version,
+                        catalog_managed_commits.cloned(),
+                    )
                     .await
-            })
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))
+                })
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)));
+        }
+        let loaded = load_table_uncached(
+            context,
+            table_url,
+            version,
+            catalog_managed_commits.cloned(),
+        )
+        .await?;
+        if let Some(vended_scope) = cache_scope() {
+            let key = TableCacheKey::new(
+                table_url,
+                table_id,
+                version,
+                catalog_managed_commits,
+                vended_scope,
+            );
+            self.cache.insert(key, Arc::clone(&loaded)).await;
+        }
+        Ok(loaded)
     }
 }
 
