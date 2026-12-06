@@ -1469,8 +1469,7 @@ pub(super) mod tests {
         config.telemetry.export_metrics = false;
         config.telemetry.export_logs = false;
         let reporter = event_reporter(&config)?;
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
+        let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
             &config,
             runtime.clone(),
@@ -1540,8 +1539,7 @@ pub(super) mod tests {
         config.telemetry.export_metrics = false;
         config.telemetry.export_logs = false;
         let reporter = event_reporter(&config)?;
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
+        let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
             &config,
             runtime.clone(),
@@ -1672,8 +1670,7 @@ pub(super) mod tests {
         config.telemetry.export_metrics = false;
         config.telemetry.export_logs = false;
         let reporter = event_reporter(&config)?;
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
+        let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
             &config,
             runtime.clone(),
@@ -1795,8 +1792,7 @@ pub(super) mod tests {
         config.telemetry.export_metrics = false;
         config.telemetry.export_logs = false;
         let reporter = event_reporter(&config)?;
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
+        let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
             &config,
             runtime.clone(),
@@ -2295,8 +2291,7 @@ pub(super) mod tests {
         config.telemetry.export_metrics = false;
         config.telemetry.export_logs = false;
         let reporter = event_reporter(&config)?;
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
+        let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
             &config,
             runtime.clone(),
@@ -2759,8 +2754,7 @@ pub(super) mod tests {
             config.telemetry.export_logs = false;
             config.cluster.shuffle_backend = shuffle_backend;
             let reporter = event_reporter(&config)?;
-            let handle = tokio::runtime::Handle::current();
-            let runtime = RuntimeHandle::new(handle.clone(), handle);
+            let runtime = RuntimeHandle::current();
             let options = DriverOptions::try_new(
                 &config,
                 runtime.clone(),

@@ -121,6 +121,7 @@ impl ServerSessionFactory {
             ExecutionMode::LocalCluster | ExecutionMode::KubernetesCluster
         );
         let mut config = SessionConfig::new()
+            .with_extension(Arc::new(self.runtime.clone()))
             // We do not use the DataFusion catalog and schema since we manage catalogs ourselves.
             .with_create_default_catalog_and_schema(false)
             .with_information_schema(false)
