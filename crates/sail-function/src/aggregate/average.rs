@@ -32,14 +32,12 @@ use datafusion_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, Coercion, EmitTo, GroupSelection,
     GroupsAccumulator, ReversedUDAF, Signature, TypeSignature, TypeSignatureClass, Volatility,
 };
-use datafusion_functions_aggregate_common::aggregate::avg_distinct::{
-    DecimalDistinctAvgAccumulator, Float64DistinctAvgAccumulator,
-};
+use datafusion_functions_aggregate_common::aggregate::avg_distinct::Float64DistinctAvgAccumulator;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::accumulate::NullState;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::{
     filtered_null_mask, set_nulls,
 };
-use datafusion_functions_aggregate_common::utils::DecimalAverager;
+use datafusion_functions_aggregate_common::utils::GenericDistinctBuffer;
 use log::debug;
 
 pub fn avg_udaf() -> Arc<AggregateUDF> {
@@ -438,6 +436,171 @@ fn decimal_parts(data_type: &DataType) -> Result<(u8, i8)> {
         | DataType::Decimal128(precision, scale)
         | DataType::Decimal256(precision, scale) => Ok((*precision, *scale)),
         data_type => internal_err!("expected a decimal type, got {data_type}"),
+    }
+}
+
+// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate-common/src/utils.rs#L78-L164
+/// Computes averages for decimal values using Spark-compatible `HALF_UP`
+/// rounding, checking for overflow against the target precision.
+struct DecimalAverager<T: DecimalType> {
+    /// Scale multiplier `10^(target_scale - sum_scale)`.
+    scale_factor: T::Native,
+    /// Output precision.
+    target_precision: u8,
+    /// Output scale.
+    target_scale: i8,
+}
+
+impl<T: DecimalType> DecimalAverager<T> {
+    fn try_new(sum_scale: i8, target_precision: u8, target_scale: i8) -> Result<Self> {
+        let scale_diff = i32::from(target_scale) - i32::from(sum_scale);
+        let Ok(scale_exp) = u32::try_from(scale_diff) else {
+            return exec_err!("Arithmetic Overflow in AvgAccumulator");
+        };
+        let ten = T::Native::from_usize(10_usize).ok_or_else(|| {
+            internal_datafusion_err!("Failed to compute scale_factor in DecimalAverager")
+        })?;
+        let scale_factor = ten
+            .pow_checked(scale_exp)
+            .map_err(|_| exec_datafusion_err!("Arithmetic Overflow in AvgAccumulator"))?;
+        Ok(Self {
+            scale_factor,
+            target_precision,
+            target_scale,
+        })
+    }
+
+    #[inline(always)]
+    fn avg(&self, sum: T::Native, count: T::Native) -> Result<T::Native> {
+        let zero = T::Native::ZERO;
+        if count.is_le(zero) {
+            return internal_err!("Invalid count in DecimalAverager: {count:?}");
+        }
+        let value = sum
+            .mul_checked(self.scale_factor)
+            .map_err(|_| exec_datafusion_err!("Arithmetic Overflow in AvgAccumulator"))?;
+        let (quot, rem) = value.div_rem_wrapping(count);
+        let abs_rem = if rem.is_lt(zero) {
+            zero.sub_wrapping(rem)
+        } else {
+            rem
+        };
+        // Overflow-safe `HALF_UP`: `2 * |rem| >= count` iff `|rem| >= count - |rem|`.
+        // Check `rem > 0` (not `quot >= 0`) so `-1 / 2` (`quot == 0, rem == -1`)
+        // rounds away from zero to `-1`.
+        let rounded = if abs_rem.is_ge(count.sub_wrapping(abs_rem)) {
+            if rem.is_gt(zero) {
+                quot.add_checked(T::Native::ONE)
+            } else {
+                quot.sub_checked(T::Native::ONE)
+            }
+        } else {
+            Ok(quot)
+        }
+        .map_err(|_| exec_datafusion_err!("Arithmetic Overflow in AvgAccumulator"))?;
+
+        T::validate_decimal_precision(rounded, self.target_precision, self.target_scale)
+            .map_err(|_| exec_datafusion_err!("Arithmetic Overflow in AvgAccumulator"))?;
+        Ok(rounded)
+    }
+}
+
+// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/functions-aggregate-common/src/aggregate/avg_distinct/decimal.rs#L19-L140
+/// Generic implementation of `AVG DISTINCT` for Decimal types using
+/// [`DecimalAverager`] (`HALF_UP` rounding).
+#[derive(Debug)]
+struct DecimalDistinctAvgAccumulator<
+    I: DecimalType + Debug,
+    S: DecimalType + Debug = I,
+    O: DecimalType + Debug = I,
+> {
+    values: GenericDistinctBuffer<I>,
+    sum_scale: i8,
+    target_precision: u8,
+    target_scale: i8,
+    _types: PhantomData<(S, O)>,
+}
+
+impl<I, S, O> DecimalDistinctAvgAccumulator<I, S, O>
+where
+    I: DecimalType + Debug,
+    S: DecimalType + Debug,
+    O: DecimalType + Debug,
+{
+    fn with_decimal_params(sum_scale: i8, target_precision: u8, target_scale: i8) -> Self {
+        let data_type = I::TYPE_CONSTRUCTOR(I::MAX_PRECISION, sum_scale);
+
+        Self {
+            values: GenericDistinctBuffer::new(data_type),
+            sum_scale,
+            target_precision,
+            target_scale,
+            _types: PhantomData,
+        }
+    }
+}
+
+impl<I, S, O> Accumulator for DecimalDistinctAvgAccumulator<I, S, O>
+where
+    I: DecimalType + ArrowNumericType + Debug,
+    S: DecimalType + ArrowNumericType + Debug,
+    O: DecimalType + ArrowNumericType + Debug,
+    I::Native: Into<S::Native> + DecimalCast,
+    S::Native: DecimalCast,
+    O::Native: DecimalCast,
+{
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        self.values.state()
+    }
+
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        self.values.update_batch(values)
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        self.values.merge_batch(states)
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let out_type = O::TYPE_CONSTRUCTOR(self.target_precision, self.target_scale);
+        let count = self.values.values.len();
+        if count == 0 {
+            return ScalarValue::new_primitive::<O>(None, &out_type);
+        }
+
+        // Sum the distinct input values in the wider `S` so the total cannot
+        // overflow the input's native width (mirrors the non-distinct path).
+        let mut sum = S::Native::usize_as(0);
+        for value in &self.values.values {
+            sum = add_avg_sum::<I, S>(sum, value.0);
+        }
+
+        let Some(count) = S::Native::from_usize(count) else {
+            return exec_err!(
+                "Arithmetic overflow in avg: the distinct count {count} cannot \
+                 be represented in the sum type"
+            );
+        };
+
+        let averager = DecimalAverager::<S>::try_new(
+            self.sum_scale,
+            self.target_precision,
+            self.target_scale,
+        )?;
+        // Converting the average to the output type cannot fail in practice:
+        // `DecimalAverager::avg` validates it against the output precision,
+        // whose bound fits the output's native type by construction.
+        let avg = O::Native::from_decimal(averager.avg(sum, count)?).ok_or_else(|| {
+            exec_datafusion_err!(
+                "Arithmetic overflow in avg: the computed average does not fit \
+                 the output type"
+            )
+        })?;
+        ScalarValue::new_primitive::<O>(Some(avg), &out_type)
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self) + self.values.size()
     }
 }
 
@@ -1747,6 +1910,107 @@ mod tests {
 
         acc.retract_batch(&[batch])?;
         assert_eq!(acc.evaluate()?, ScalarValue::Decimal128(None, 38, 6));
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_averager_half_up_rounding_and_edge_cases() -> Result<()> {
+        // Basic HALF_UP rounding on Decimal128 (scale_diff = 0).
+        let avg = DecimalAverager::<Decimal128Type>::try_new(0, 10, 0)?;
+        assert_eq!(avg.avg(3, 2)?, 2); // +1.5 -> +2
+        assert_eq!(avg.avg(-3, 2)?, -2); // -1.5 -> -2
+        assert_eq!(avg.avg(1, 2)?, 1); // +0.5 -> +1 (quot == 0)
+        assert_eq!(avg.avg(-1, 2)?, -1); // -0.5 -> -1 (quot == 0)
+        assert_eq!(avg.avg(4, 3)?, 1); // +1.333... -> +1
+        assert_eq!(avg.avg(-4, 3)?, -1); // -1.333... -> -1
+        assert_eq!(avg.avg(5, 3)?, 2); // +1.666... -> +2
+        assert_eq!(avg.avg(-5, 3)?, -2); // -1.666... -> -2
+        assert_eq!(avg.avg(0, 2)?, 0); // exact zero
+        assert!(avg.avg(1, 0).is_err());
+        assert!(avg.avg(1, -2).is_err());
+
+        // Negative scale support: sum_scale = -5, target_scale = -1 (scale_diff = 4).
+        let neg_scale = DecimalAverager::<Decimal128Type>::try_new(-5, 10, -1)?;
+        assert_eq!(neg_scale.avg(3, 2)?, 15_000);
+
+        // Negative scale_diff is rejected.
+        assert!(DecimalAverager::<Decimal128Type>::try_new(4, 10, 2).is_err());
+
+        // Large counts near MAX prove `2 * |rem|` cannot overflow.
+        let avg32 = DecimalAverager::<Decimal32Type>::try_new(0, 9, 0)?;
+        assert_eq!(avg32.avg(i32::MAX / 2, i32::MAX)?, 0); // < 0.5
+        assert_eq!(avg32.avg(i32::MAX / 2 + 1, i32::MAX)?, 1); // > 0.5
+        assert_eq!(avg32.avg(-(i32::MAX / 2), i32::MAX)?, 0); // > -0.5
+        assert_eq!(avg32.avg(-(i32::MAX / 2 + 1), i32::MAX)?, -1); // < -0.5
+
+        let avg64 = DecimalAverager::<Decimal64Type>::try_new(0, 18, 0)?;
+        assert_eq!(avg64.avg(i64::MAX / 2, i64::MAX)?, 0);
+        assert_eq!(avg64.avg(i64::MAX / 2 + 1, i64::MAX)?, 1);
+        assert_eq!(avg64.avg(-(i64::MAX / 2 + 1), i64::MAX)?, -1);
+
+        let avg128 = DecimalAverager::<Decimal128Type>::try_new(0, 38, 0)?;
+        assert_eq!(avg128.avg(i128::MAX / 2, i128::MAX)?, 0);
+        assert_eq!(avg128.avg(i128::MAX / 2 + 1, i128::MAX)?, 1);
+        assert_eq!(avg128.avg(-(i128::MAX / 2 + 1), i128::MAX)?, -1);
+
+        // Decimal256 half-tie (positive and negative).
+        let avg256 = DecimalAverager::<Decimal256Type>::try_new(38, 38, 38)?;
+        assert_eq!(
+            avg256.avg(i256::from_i128(3), i256::from_i128(2))?,
+            i256::from_i128(2)
+        );
+        assert_eq!(
+            avg256.avg(i256::from_i128(-1), i256::from_i128(2))?,
+            i256::from_i128(-1)
+        );
+
+        // Rounding-induced precision overflow: 99999.5 -> 100000 exceeds Decimal32(5, 0).
+        let bounded32 = DecimalAverager::<Decimal64Type>::try_new(0, 5, 0)?;
+        assert_eq!(bounded32.avg(199_998, 2)?, 99_999);
+        assert!(bounded32.avg(199_999, 2).is_err());
+        assert!(bounded32.avg(-199_999, 2).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn avg_decimal_distinct_and_non_distinct_half_up_rounding() -> Result<()> {
+        // Decimal128(38, 38): 1e-38 and 2e-38 -> 2e-38; 0 and -1e-38 -> -1e-38.
+        let pos: ArrayRef =
+            Arc::new(Decimal128Array::from(vec![1, 2, 2]).with_precision_and_scale(38, 38)?);
+        let neg_zero: ArrayRef =
+            Arc::new(Decimal128Array::from(vec![0, -1, -1]).with_precision_and_scale(38, 38)?);
+        let return_type = DataType::Decimal128(38, 38);
+
+        let mut distinct_pos = avg_distinct_accumulator(pos.data_type(), &return_type)?;
+        distinct_pos.update_batch(std::slice::from_ref(&pos))?;
+        assert_eq!(
+            distinct_pos.evaluate()?,
+            ScalarValue::Decimal128(Some(2), 38, 38)
+        );
+
+        let mut distinct_neg = avg_distinct_accumulator(neg_zero.data_type(), &return_type)?;
+        distinct_neg.update_batch(std::slice::from_ref(&neg_zero))?;
+        assert_eq!(
+            distinct_neg.evaluate()?,
+            ScalarValue::Decimal128(Some(-1), 38, 38)
+        );
+
+        // Non-distinct: (1 + 2 + 2) / 3 = 1.666... -> 2 (HALF_UP), (-1 - 1 + 0) / 3 = -0.666... -> -1.
+        let mut acc_pos = avg_accumulator(pos.data_type(), &return_type)?;
+        acc_pos.update_batch(&[pos])?;
+        assert_eq!(
+            acc_pos.evaluate()?,
+            ScalarValue::Decimal128(Some(2), 38, 38)
+        );
+
+        let mut acc_neg = avg_accumulator(neg_zero.data_type(), &return_type)?;
+        acc_neg.update_batch(&[neg_zero])?;
+        assert_eq!(
+            acc_neg.evaluate()?,
+            ScalarValue::Decimal128(Some(-1), 38, 38)
+        );
+
         Ok(())
     }
 }
