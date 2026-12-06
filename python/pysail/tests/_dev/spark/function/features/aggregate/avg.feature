@@ -4,29 +4,7 @@ Feature: avg
 
   Rule: Decimal return type is bounded to Decimal(38, 38)
 
-    Scenario Outline: avg and mean bound high-precision decimal return types (<case>)
-      When query
-        """
-        SELECT
-          avg(CAST(<v1> AS DECIMAL(<p>, <s>))) AS a,
-          mean(CAST(<v2> AS DECIMAL(<p>, <s>))) AS m
-        FROM VALUES (1), (2) AS t(id)
-        """
-      Then query schema
-        """
-        root
-         |-- a: decimal(<rp>,<rs>) (nullable = true)
-         |-- m: decimal(<rp>,<rs>) (nullable = true)
-        """
-
-      Examples:
-        | case  | p  | s  | v1      | v2      | rp | rs |
-        | 35_2  | 35 | 2  | 1.00    | 2.00    | 38 | 6  |
-        | 38_2  | 38 | 2  | 1.00    | 2.00    | 38 | 6  |
-        | 38_35 | 38 | 35 | 0.12345 | 0.23455 | 38 | 38 |
-        | 38_38 | 38 | 38 | 0.10    | 0.20    | 38 | 38 |
-
-    Scenario Outline: avg and mean compute bounded high-precision decimal values (<case>)
+    Scenario Outline: avg and mean bound high-precision decimal return types and values (<case>)
       When query
         """
         SELECT avg(v) AS a, mean(v) AS m
@@ -35,16 +13,22 @@ Feature: avg
           (CAST(<v2> AS DECIMAL(<p>, <s>)))
           AS t(v)
         """
+      Then query schema
+        """
+        root
+         |-- a: decimal(<rp>,<rs>) (nullable = true)
+         |-- m: decimal(<rp>,<rs>) (nullable = true)
+        """
       Then query result
         | a        | m        |
         | <result> | <result> |
 
       Examples:
-        | case  | p  | s  | v1   | v2   | result                                   |
-        | 35_2  | 35 | 2  | 1.00 | 2.00 | 1.500000                                 |
-        | 38_2  | 38 | 2  | 1.00 | 2.00 | 1.500000                                 |
-        | 38_35 | 38 | 35 | 0.10 | 0.20 | 0.15000000000000000000000000000000000000 |
-        | 38_38 | 38 | 38 | 0.10 | 0.20 | 0.15000000000000000000000000000000000000 |
+        | case  | p  | s  | v1   | v2   | rp | rs | result                                   |
+        | 35_2  | 35 | 2  | 1.00 | 2.00 | 38 | 6  | 1.500000                                 |
+        | 38_2  | 38 | 2  | 1.00 | 2.00 | 38 | 6  | 1.500000                                 |
+        | 38_35 | 38 | 35 | 0.10 | 0.20 | 38 | 38 | 0.15000000000000000000000000000000000000 |
+        | 38_38 | 38 | 38 | 0.10 | 0.20 | 38 | 38 | 0.15000000000000000000000000000000000000 |
 
     Scenario: avg DISTINCT on DECIMAL(38, 2) keeps bounded DECIMAL(38, 6) schema and value
       When query
@@ -112,3 +96,37 @@ Feature: avg
       Then query result
         | bucket   |
         | 2.000000 |
+
+    Scenario: sliding window avg retracts values, handles negative decimals, and yields NULL for empty frames
+      When query
+        """
+        SELECT
+          id,
+          avg(v) OVER (
+            ORDER BY id
+            ROWS BETWEEN 1 PRECEDING AND CURRENT ROW
+          ) AS rolling_avg
+        FROM VALUES
+          (1, CAST(10.00 AS DECIMAL(38, 2))),
+          (2, CAST(-4.00 AS DECIMAL(38, 2))),
+          (3, CAST(NULL AS DECIMAL(38, 2))),
+          (4, CAST(NULL AS DECIMAL(38, 2))),
+          (5, CAST(-6.00 AS DECIMAL(38, 2))),
+          (6, CAST(2.00 AS DECIMAL(38, 2)))
+          AS t(id, v)
+        ORDER BY id
+        """
+      Then query schema
+        """
+        root
+         |-- id: integer (nullable = false)
+         |-- rolling_avg: decimal(38,6) (nullable = true)
+        """
+      Then query result ordered
+        | id | rolling_avg |
+        | 1  | 10.000000   |
+        | 2  | 3.000000    |
+        | 3  | -4.000000   |
+        | 4  | NULL        |
+        | 5  | -6.000000   |
+        | 6  | -2.000000   |

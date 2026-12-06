@@ -164,9 +164,10 @@ macro_rules! decimal_avg_dispatch {
 
 /// Returns `Decimal(precision + 4, scale + 4)`, widening `Decimal32` and
 /// `Decimal64` when necessary and never narrowing. `Decimal128` is bounded at
-/// `(DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE)` to match Spark's
-/// `DecimalType.bounded(p + 4, s + 4)` without widening to `Decimal256`.
-/// `Decimal256` is bounded at `(DECIMAL256_MAX_PRECISION, DECIMAL256_MAX_SCALE)`.
+/// `(DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE)` to match
+/// [Spark's average type derivation] (`DecimalType.bounded(p + 4, s + 4)`)
+/// without widening to `Decimal256`. `Decimal256` is bounded at
+/// `(DECIMAL256_MAX_PRECISION, DECIMAL256_MAX_SCALE)`.
 ///
 /// [Spark's average type derivation]: https://github.com/apache/spark/blob/fcf636d9eb8d645c24be3db2d599aba2d7e2955a/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/Average.scala#L66
 fn avg_decimal_return_type(data_type: &DataType) -> Result<DataType> {

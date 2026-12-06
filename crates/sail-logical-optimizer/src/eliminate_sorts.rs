@@ -491,6 +491,7 @@ mod tests {
     use datafusion_expr::{
         AggregateUDF, Extension, LogicalPlanBuilder, cast, col, exists, lit, scalar_subquery,
     };
+    use sail_function::aggregate::average::avg_udaf;
 
     use super::*;
 
@@ -723,10 +724,7 @@ mod tests {
     fn sorts_below_averages_of_integers_are_removed() -> Result<()> {
         let plan = optimize(sorted("t")?.aggregate(
             Vec::<Expr>::new(),
-            vec![
-                sail_function::aggregate::average::avg_udaf()
-                    .call(vec![cast(col("v"), DataType::Float64)]),
-            ],
+            vec![avg_udaf().call(vec![cast(col("v"), DataType::Float64)])],
         )?)?;
         assert_eq!(sorts(&plan), 0, "{plan}");
         Ok(())

@@ -11,10 +11,16 @@ from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
+import pyarrow as pa
 import pytest
 from jinja2 import Template
 from pyspark.sql import functions as F  # noqa: N812
 from pytest_bdd import given, parsers, then, when
+
+try:
+    from pyspark.sql.types import VariantVal
+except ImportError:
+    VariantVal = None
 
 from pysail.testing.spark.utils.sql import escape_sql_string_literal, parse_show_string
 
@@ -318,9 +324,29 @@ def dataframe_is_empty(dataframe):
     assert dataframe.collect() == []
 
 
-def _format_arrow_value(value) -> str:
+def _is_variant_arrow_type(arrow_type: pa.DataType) -> bool:
+    return (
+        pa.types.is_struct(arrow_type)
+        and any(
+            field.name == "metadata" and field.metadata is not None and field.metadata.get(b"variant") == b"true"
+            for field in arrow_type
+        )
+        and any(field.name == "value" for field in arrow_type)
+    )
+
+
+def _format_arrow_type(arrow_type: pa.DataType) -> str:
+    if _is_variant_arrow_type(arrow_type):
+        return f"{arrow_type} [variant]"
+    return str(arrow_type)
+
+
+def _format_arrow_value(value, arrow_type: pa.DataType | None = None) -> str:
     if value is None:
         return "NULL"
+    if arrow_type is not None and _is_variant_arrow_type(arrow_type):
+        assert VariantVal is not None, "VariantVal is required to format Arrow Variant values"
+        return VariantVal(value["value"], value["metadata"]).toJson()
     if isinstance(value, bool):
         return str(value).lower()
     if isinstance(value, Decimal):
@@ -328,32 +354,49 @@ def _format_arrow_value(value) -> str:
     if isinstance(value, bytes):
         return f"0x{value.hex()}"
     if isinstance(value, list):
+        if arrow_type is not None and (pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type)):
+            return "[" + ", ".join(_format_arrow_value(v, arrow_type.value_type) for v in value) + "]"
+        if arrow_type is not None and pa.types.is_map(arrow_type):
+            return (
+                "["
+                + ", ".join(
+                    f"({_format_arrow_value(k, arrow_type.key_type)}, {_format_arrow_value(v, arrow_type.item_type)})"
+                    for k, v in value
+                )
+                + "]"
+            )
         return "[" + ", ".join(_format_arrow_value(v) for v in value) + "]"
     if isinstance(value, tuple):
         return "(" + ", ".join(_format_arrow_value(v) for v in value) + ")"
     if isinstance(value, dict):
+        if arrow_type is not None and pa.types.is_struct(arrow_type):
+            return (
+                "{"
+                + ", ".join(f"{k}: {_format_arrow_value(v, arrow_type.field(k).type)}" for k, v in value.items())
+                + "}"
+            )
         return "{" + ", ".join(f"{k}: {_format_arrow_value(v)}" for k, v in value.items()) + "}"
     return str(value)
 
 
 def _assert_arrow_column_types(table, datatable) -> None:
-    import pyarrow as pa  # noqa: PLC0415
-
     assert isinstance(table, pa.Table)
     header, *columns = datatable
     assert header == ["column", "type"]
-    actual = [[field.name, str(field.type)] for field in table.schema]
+    actual = [[field.name, _format_arrow_type(field.type)] for field in table.schema]
     assert actual == columns
 
 
 def _assert_arrow_result(table, datatable, *, ordered: bool) -> None:
-    import pyarrow as pa  # noqa: PLC0415
-
     assert isinstance(table, pa.Table)
     expected_header, *expected_rows = datatable
     assert expected_header == table.column_names
     columns = [table.column(i).to_pylist() for i in range(table.num_columns)]
-    actual = [[_format_arrow_value(value) for value in row] for row in zip(*columns, strict=True)]
+    field_types = [field.type for field in table.schema]
+    actual = [
+        [_format_arrow_value(value, field_type) for value, field_type in zip(row, field_types, strict=True)]
+        for row in zip(*columns, strict=True)
+    ]
     if ordered:
         assert actual == expected_rows
     else:
@@ -375,8 +418,6 @@ def dataframe_arrow_result(datatable, ordered, dataframe):
 @then("dataframe arrow is empty")
 def dataframe_arrow_is_empty(dataframe):
     """Convert the DataFrame with toArrow() and require zero columns and zero rows."""
-    import pyarrow as pa  # noqa: PLC0415
-
     table = dataframe.toArrow()
     assert isinstance(table, pa.Table)
     assert table.num_columns == 0

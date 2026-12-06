@@ -163,6 +163,96 @@ Feature: DataFrame.toArrow() datatype coverage
         | 3  | 0     | 0.00      | 0.0000               | 0                                       | 0.00                                     | 0.00000000000000000000000000000000000000  |
         | 4  | NULL  | NULL      | NULL                 | NULL                                    | NULL                                     | NULL                                      |
 
+    Scenario Outline: avg and mean on high-precision decimals stay bounded to decimal128(38, s) (<label>)
+      When query
+        """
+        SELECT avg(v) AS a, mean(v) AS m
+        FROM VALUES
+          (CAST(<v1> AS DECIMAL(<p>, <s>))),
+          (CAST(<v2> AS DECIMAL(<p>, <s>)))
+        AS t(v)
+        """
+      Then query arrow column types
+        | column | type                 |
+        | a      | decimal128(38, <rs>) |
+        | m      | decimal128(38, <rs>) |
+      Then query arrow result ordered
+        | a        | m        |
+        | <result> | <result> |
+
+      Examples:
+        | label | p  | s  | v1   | v2   | rs | result                                   |
+        | 35_2  | 35 | 2  | 1.00 | 2.00 | 6  | 1.500000                                 |
+        | 38_2  | 38 | 2  | 1.00 | 2.00 | 6  | 1.500000                                 |
+        | 38_35 | 38 | 35 | 0.10 | 0.20 | 38 | 0.15000000000000000000000000000000000000 |
+        | 38_38 | 38 | 38 | 0.10 | 0.20 | 38 | 0.15000000000000000000000000000000000000 |
+
+    Scenario: avg DISTINCT on DECIMAL(38, 2) converts cleanly to decimal128(38, 6)
+      When query
+        """
+        SELECT avg(DISTINCT v) AS c
+        FROM VALUES
+          (CAST(1.00 AS DECIMAL(38, 2))),
+          (CAST(2.00 AS DECIMAL(38, 2))),
+          (CAST(2.00 AS DECIMAL(38, 2))),
+          (CAST(NULL AS DECIMAL(38, 2)))
+        AS t(v)
+        """
+      Then query arrow column types
+        | column | type              |
+        | c      | decimal128(38, 6) |
+      Then query arrow result ordered
+        | c        |
+        | 1.500000 |
+
+    Scenario: CASE WHEN with scalar avg subqueries on DECIMAL(38, 2) converts cleanly to decimal128(38, 6)
+      When query
+        """
+        SELECT
+          CASE
+            WHEN (SELECT count(*) FROM VALUES (1), (2) AS c(x)) > 1
+              THEN (SELECT avg(v) FROM VALUES (CAST(1.00 AS DECIMAL(38, 2))), (CAST(3.00 AS DECIMAL(38, 2))) AS t1(v))
+            ELSE (SELECT avg(v) FROM VALUES (CAST(10.00 AS DECIMAL(38, 2))), (CAST(20.00 AS DECIMAL(38, 2))) AS t2(v))
+          END AS c
+        """
+      Then query arrow column types
+        | column | type              |
+        | c      | decimal128(38, 6) |
+      Then query arrow result ordered
+        | c        |
+        | 2.000000 |
+
+    Scenario Outline: Window avg over sum of high-precision decimals converts cleanly to decimal128(38, 6) (DECIMAL(<p>, 2))
+      When query
+        """
+        SELECT
+          k,
+          avg(sum_v) OVER (PARTITION BY p) AS avg_sum
+        FROM (
+          SELECT p, k, sum(v) AS sum_v
+          FROM VALUES
+            ('p1', 'k1', CAST(1.00 AS DECIMAL(<p>, 2))),
+            ('p1', 'k1', CAST(2.00 AS DECIMAL(<p>, 2))),
+            ('p1', 'k2', CAST(5.00 AS DECIMAL(<p>, 2)))
+          AS t(p, k, v)
+          GROUP BY p, k
+        ) s
+        ORDER BY k
+        """
+      Then query arrow column types
+        | column  | type              |
+        | k       | string            |
+        | avg_sum | decimal128(38, 6) |
+      Then query arrow result ordered
+        | k  | avg_sum  |
+        | k1 | 4.000000 |
+        | k2 | 4.000000 |
+
+      Examples:
+        | p  |
+        | 28 |
+        | 38 |
+
   Rule: Temporal and interval types
 
     Scenario: Date, timestamp, and timestamp_ntz values including pre-epoch and nulls
@@ -351,13 +441,13 @@ Feature: DataFrame.toArrow() datatype coverage
         | id        | int     |
         | c_variant | variant |
       Then query arrow column types
-        | column    | type                                                   |
-        | id        | int32                                                  |
-        | c_variant | struct<value: binary not null, metadata: binary not null> |
+        | column    | type                                                                |
+        | id        | int32                                                               |
+        | c_variant | struct<value: binary not null, metadata: binary not null> [variant] |
       Then query arrow result ordered
-        | id | c_variant                                                 |
-        | 1  | {value: 0x02010000020c01, metadata: 0x1101000161}         |
-        | 2  | NULL                                                      |
+        | id | c_variant |
+        | 1  | {"a":1}   |
+        | 2  | NULL      |
 
     Scenario: Empty variant DataFrame preserves Arrow variant struct schema
       When query
@@ -365,8 +455,8 @@ Feature: DataFrame.toArrow() datatype coverage
         SELECT parse_json('{"a": 1}') AS c_variant WHERE false
         """
       Then query arrow column types
-        | column    | type                                                   |
-        | c_variant | struct<value: binary not null, metadata: binary not null> |
+        | column    | type                                                                |
+        | c_variant | struct<value: binary not null, metadata: binary not null> [variant] |
       Then query arrow result ordered
         | c_variant |
 
