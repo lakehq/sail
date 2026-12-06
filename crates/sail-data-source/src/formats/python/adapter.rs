@@ -356,7 +356,10 @@ impl ExtensionPlanner for PythonPhysicalPlanner {
         };
         let overwrite = matches!(
             node.mode,
-            SinkMode::Overwrite | SinkMode::OverwriteIf { .. } | SinkMode::OverwritePartitions
+            SinkMode::Overwrite
+                | SinkMode::OverwriteIf { .. }
+                | SinkMode::OverwritePartitions
+                | SinkMode::ReplaceTableDefinition(_)
         );
         let opaque_options: Vec<HashMap<String, String>> = node
             .options

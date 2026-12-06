@@ -24,7 +24,7 @@ use crate::physical_plan::{
     DeltaCommitExec, DeltaDiscoveryExec, DeltaRemoveActionsExec, DeltaScanByAddsExec,
     DeltaWriterExec, DeltaWriterExecOptions,
 };
-use crate::spec::{DeltaOperation, SaveMode};
+use crate::spec::{DeltaOperation, SaveMode, WriteOverwriteScope};
 use crate::table::DeltaSnapshot;
 
 pub async fn build_write_plan(
@@ -164,12 +164,7 @@ async fn build_overwrite_if_plan(
     let physical_condition = ctx
         .session()
         .create_physical_expr(condition_expr.clone().is_not_true(), &table_df_schema)?;
-    // The overwrite may copy the rows of the removed files that do not match the condition,
-    // so the operation has a predicate even when the condition has no SQL text, such as
-    // the condition of `DataFrameWriterV2.overwrite`.
-    let predicate_source = source
-        .or(condition.source)
-        .or_else(|| Some(condition.expr.to_string()));
+    let predicate_source = source.or(condition.source);
 
     let old_data_plan = build_old_data_plan(
         ctx,
@@ -219,26 +214,22 @@ async fn build_overwrite_if_plan(
             Some(ctx.partition_columns().to_vec())
         },
         predicate: predicate_source.clone(),
+        overwrite_scope: Some(WriteOverwriteScope::Partial),
     });
     let mut writer_options = DeltaWriterExecOptions::from(ctx.options().clone())
         .with_generation_expressions(ctx.generation_expressions().clone())
         .with_identity_columns(ctx.identity_columns().clone());
     writer_options.change_data_row_tags = single_stream_cdf;
-    let mut write_context = crate::physical_plan::prepare_delta_write_context(
-        ctx.table_url(),
-        Some(snapshot_state.as_ref()),
-        &writer_options,
-        ctx.metadata_configuration(),
-        ctx.partition_columns(),
+    let write_context = ctx.prepare_write_context_for_snapshot(
+        Some(&snapshot_state),
+        &union_plan.schema(),
         &PhysicalSinkMode::OverwriteIf {
             condition: None,
             source: predicate_source.clone(),
         },
-        ctx.table_exists(),
-        &union_plan.schema(),
         operation_override,
+        single_stream_cdf,
     )?;
-    ctx.configure_write_commit(&mut write_context.commit_context);
     let change_data_writer = if crate::change_data_feed::enabled(snapshot_state.metadata())
         && !single_stream_cdf
     {
