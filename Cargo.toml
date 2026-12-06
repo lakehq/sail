@@ -103,7 +103,7 @@ fastrace-opentelemetry = "0.19.0"
 fastrace-futures = "0.7.18"
 opentelemetry = "0.33.1"
 opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
-opentelemetry-otlp = { version = "0.33.1", features = ["tls-ring", "tls-roots", "grpc-tonic", "http-json"] }
+opentelemetry-otlp = { version = "0.33.1", features = ["tls-ring", "tls-roots", "grpc-tonic", "http-json", "reqwest-rustls"] }
 opentelemetry-appender-log = "0.33.1"
 opentelemetry-proto = { version = "0.33.1", features = ["gen-tonic-messages", "metrics"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }

@@ -1465,9 +1465,7 @@ pub(super) mod tests {
 
         let mut config = AppConfig::load()?;
         config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
+        config.telemetry.disable();
         let reporter = event_reporter(&config)?;
         let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
@@ -1535,9 +1533,7 @@ pub(super) mod tests {
         config.cluster.worker_task_slots = 1;
         config.cluster.worker_max_count = 1;
         config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
+        config.telemetry.disable();
         let reporter = event_reporter(&config)?;
         let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
@@ -1666,9 +1662,7 @@ pub(super) mod tests {
         let mut config = AppConfig::load()?;
         config.cluster.task_max_attempts = 4;
         config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
+        config.telemetry.disable();
         let reporter = event_reporter(&config)?;
         let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
@@ -1788,9 +1782,7 @@ pub(super) mod tests {
 
         let mut config = AppConfig::load()?;
         config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
+        config.telemetry.disable();
         let reporter = event_reporter(&config)?;
         let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
@@ -2287,9 +2279,7 @@ pub(super) mod tests {
 
         let mut config = AppConfig::load()?;
         config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
+        config.telemetry.disable();
         let reporter = event_reporter(&config)?;
         let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
@@ -2749,9 +2739,7 @@ pub(super) mod tests {
         for (label, shuffle_backend) in backends {
             let mut config = AppConfig::load()?;
             config.catalog.system.store = SystemCatalogStore::Memory;
-            config.telemetry.export_traces = false;
-            config.telemetry.export_metrics = false;
-            config.telemetry.export_logs = false;
+            config.telemetry.disable();
             config.cluster.shuffle_backend = shuffle_backend;
             let reporter = event_reporter(&config)?;
             let runtime = RuntimeHandle::current();

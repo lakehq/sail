@@ -480,9 +480,7 @@ mod tests {
             config.cluster.task_stream_creation_timeout_secs = timeout_secs;
             config.cluster.task_max_attempts = max_attempts;
             config.catalog.system.store = SystemCatalogStore::Memory;
-            config.telemetry.export_traces = false;
-            config.telemetry.export_metrics = false;
-            config.telemetry.export_logs = false;
+            config.telemetry.disable();
             Ok(config)
         }
 

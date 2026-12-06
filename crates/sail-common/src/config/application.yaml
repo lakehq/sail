@@ -1125,22 +1125,13 @@
   description: The existing directory used by the disk-backed system catalog store.
   experimental: true
 
-- key: telemetry.export_traces
-  type: boolean
-  default: "false"
-  description: Whether to export traces to an OpenTelemetry collector.
-  experimental: true
-
-- key: telemetry.export_metrics
-  type: boolean
-  default: "false"
-  description: Whether to export metrics to an OpenTelemetry collector.
-  experimental: true
-
-- key: telemetry.export_logs
-  type: boolean
-  default: "false"
-  description: Whether to export logs to an OpenTelemetry collector.
+- key: telemetry.exporter.otlp.signals
+  type: array
+  default: "[]"
+  description: |
+    The list of telemetry signals to export via OTLP.
+    Valid values are `traces`, `metrics`, and `logs`.
+    The OTLP exporter is disabled when this list is empty.
   experimental: true
 
 - key: telemetry.exporter.otlp.endpoint
@@ -1148,7 +1139,9 @@
   default: ""
   description: |
     The OTLP endpoint for telemetry data export.
-    The OTLP exporter is disabled unless this option is set.
+    This option is required when `telemetry.exporter.otlp.signals` is non-empty.
+    For HTTP protocols, the signal-specific path (`/v1/traces`, `/v1/metrics`, or `/v1/logs`)
+    is appended to this base endpoint.
   experimental: true
 
 - key: telemetry.exporter.otlp.protocol
@@ -1156,43 +1149,57 @@
   default: "grpc"
   description: |
     The OTLP protocol for telemetry data export.
-    Valid values are `grpc`, `http-binary`, and `http-json`.
+    Valid values are `grpc`, `http/protobuf`, and `http/json`.
+    Aliases `http_protobuf`, `http-protobuf`, `http_binary`, `http-binary`, `http_json`, and `http-json` are also accepted.
   experimental: true
 
 - key: telemetry.exporter.otlp.timeout_secs
   type: number
   default: "10"
-  description: The timeout in seconds for OTLP telemetry data export.
+  description: |
+    The timeout in seconds for OTLP telemetry data export.
+    The value must be greater than `0`.
   experimental: true
 
-- key: telemetry.exporter.system.enabled
-  type: boolean
-  default: "false"
-  description: Whether metrics are written to the system catalog store.
+- key: telemetry.exporter.system.signals
+  type: array
+  default: "[]"
+  description: |
+    The list of telemetry signals to export to the system catalog store.
+    Valid values are `metrics`.
+    The system exporter is disabled when this list is empty.
   experimental: true
 
 - key: telemetry.traces_export_interval_secs
   type: number
   default: "5"
-  description: The interval in seconds for exporting traces.
+  description: |
+    The interval in seconds for exporting traces.
+    The value must be greater than `0`.
   experimental: true
 
 - key: telemetry.metrics_export_interval_secs
   type: number
   default: "5"
-  description: The interval in seconds for exporting metrics.
+  description: |
+    The interval in seconds for exporting metrics.
+    The value must be greater than `0`.
   experimental: true
 
 - key: telemetry.metrics_collection_interval_secs
   type: number
   default: "5"
-  description: The interval in seconds for collecting metrics.
+  description: |
+    The interval in seconds for collecting metrics.
+    The value must be greater than `0`.
   experimental: true
 
 - key: telemetry.logs_export_interval_secs
   type: number
   default: "1"
-  description: The interval in seconds for exporting logs.
+  description: |
+    The interval in seconds for exporting logs.
+    The value must be greater than `0`.
   experimental: true
 
 - key: telemetry.logs_export_max_queue_size
@@ -1201,6 +1208,7 @@
   description: |
     The maximum number of log records to queue for exporting.
     The log record will be dropped if the queue gets full between export intervals.
+    The value must be greater than `0`.
   experimental: true
 
 - key: telemetry.logs_export_batch_size
@@ -1209,6 +1217,7 @@
   description: |
     The batch size for exporting logs. Multiple batches may be sent in each export interval
     if the number of queued log records exceeds the batch size.
+    The value must be greater than `0` and must not exceed `telemetry.logs_export_max_queue_size`.
   experimental: true
 
 - key: python.data_source_write_channel_capacity
