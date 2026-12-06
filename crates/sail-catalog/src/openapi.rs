@@ -370,6 +370,16 @@ pub fn extend_request_secrets(request: &reqwest::Request, secrets: &mut Vec<Sens
     finalize_secrets(secrets);
 }
 
+/// Extends an existing secret list with any secrets parsed from a raw URL string (such as URL
+/// userinfo that `reqwest::Client::request` strips into `Authorization: Basic` before explicit
+/// client headers can overwrite it) and normalizes ordering/deduplication.
+pub fn extend_url_secrets(raw_url: &str, secrets: &mut Vec<SensitiveSecret>) {
+    if let Ok(url) = Url::parse(raw_url) {
+        collect_url_secrets_into(&url, secrets);
+        finalize_secrets(secrets);
+    }
+}
+
 /// Collects outbound secrets from a [`Url`] (userinfo and sensitive query parameter values).
 pub fn collect_url_secrets(url: &Url) -> Vec<SensitiveSecret> {
     let mut secrets = Vec::new();

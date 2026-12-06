@@ -4113,6 +4113,52 @@ def test_vended_s3_endpoint_isolation_and_ambient_fallback(
             assert any("/data/" in key for _, _, key, status in s3_proxy.records() if status in {200, 206}), (
                 s3_proxy.records()
             )
+
+        # (c) When the catalog omits `s3.endpoint` and explicitly sets `s3.path-style-access = "true"`
+        # while ambient `AWS_ENDPOINT_URL` is paired with `AWS_VIRTUAL_HOSTED_STYLE_REQUEST=true`,
+        # explicit catalog path-style precedence must win over ambient virtual-hosted-style.
+        with (
+            s3_passthrough_proxy(seaweedfs_host_endpoint) as s3_proxy,
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
+            _vended_server(
+                proxy.url,
+                mode=sail_mode,
+                invalid_env=False,
+                extra_envs={
+                    "AWS_ENDPOINT_URL": s3_proxy.endpoint,
+                    "AWS_REGION": _REGION,
+                    "AWS_ALLOW_HTTP": "true",
+                    "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "true",
+                    "AWS_ACCESS_KEY_ID": _INVALID_ACCESS_KEY,
+                    "AWS_SECRET_ACCESS_KEY": _INVALID_SECRET_KEY,
+                    "AWS_SESSION_TOKEN": "poison-session-token",
+                },
+            ) as server_remote,
+            spark_session_factory(server_remote) as sessions,
+        ):
+            proxy.set_policy(
+                table_name,
+                _TableVendPolicy(
+                    mode="storage_credentials",
+                    raw_storage_credentials=[
+                        {
+                            "prefix": "{location}",
+                            "config": {
+                                "s3.access-key-id": _VALID_ACCESS_KEY,
+                                "s3.secret-access-key": _VALID_SECRET_KEY,
+                                "s3.path-style-access": "true",
+                                "client.region": _REGION,
+                            },
+                        }
+                    ],
+                ),
+            )
+            session = sessions.create()
+            s3_proxy.clear()
+            assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {table}").collect()] == [(1, "isolated")]
+            assert any("/data/" in key for _, _, key, status in s3_proxy.records() if status in {200, 206}), (
+                s3_proxy.records()
+            )
     finally:
         with (
             _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as cleanup_proxy,

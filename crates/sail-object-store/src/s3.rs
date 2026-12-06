@@ -420,18 +420,23 @@ impl EnvS3Config {
     /// only when `AWS_VIRTUAL_HOSTED_STYLE_REQUEST=true`, and [`EndpointAddressing::Service`]
     /// otherwise.
     fn endpoint_spec(&self) -> object_store::Result<Option<EndpointSpec>> {
-        let Some(url) = self.effective_endpoint() else {
-            return Ok(None);
-        };
-        let addressing = if self.virtual_hosted_style()?.unwrap_or(false) {
+        let env_vh = self.virtual_hosted_style()?.unwrap_or(false);
+        Ok(self.endpoint_spec_with_virtual_hosted(env_vh))
+    }
+
+    /// Classifies the active environment endpoint as [`EndpointAddressing::BucketAddressed`]
+    /// when `virtual_hosted` is `true`, and [`EndpointAddressing::Service`] otherwise.
+    fn endpoint_spec_with_virtual_hosted(&self, virtual_hosted: bool) -> Option<EndpointSpec> {
+        let url = self.effective_endpoint()?;
+        let addressing = if virtual_hosted {
             EndpointAddressing::BucketAddressed
         } else {
             EndpointAddressing::Service
         };
-        Ok(Some(EndpointSpec {
+        Some(EndpointSpec {
             url: url.to_string(),
             addressing,
-        }))
+        })
     }
 }
 
@@ -670,14 +675,19 @@ pub(crate) async fn get_s3_object_store_with_vended_credentials(
         .build();
     }
 
-    let env_endpoint = env.endpoint_spec()?;
-    let active_endpoint = parsed_url.endpoint.as_ref().or(env_endpoint.as_ref());
+    let env_vh = env.virtual_hosted_style()?;
     let requested_vh = endpoint
         .and_then(|e| e.path_style_access)
         .map(|path_style| !path_style)
         .or(parsed_url.virtual_hosted_style)
-        .or(env.virtual_hosted_style()?)
+        .or(env_vh)
         .unwrap_or(false);
+    // Only treat the environment endpoint as already bucket-addressed when both the
+    // environment paired it with `AWS_VIRTUAL_HOSTED_STYLE_REQUEST=true` and virtual-hosted
+    // addressing remains active after applying explicit catalog `s3.path-style-access`.
+    let env_endpoint =
+        env.endpoint_spec_with_virtual_hosted(env_vh.unwrap_or(false) && requested_vh);
+    let active_endpoint = parsed_url.endpoint.as_ref().or(env_endpoint.as_ref());
     let (mut builder, effective_vh) =
         apply_endpoint_and_addressing(builder, bucket, active_endpoint, requested_vh)?;
 
@@ -1887,6 +1897,13 @@ mod tests {
             Some(EndpointSpec {
                 url: "http://s3-specific:9000".to_string(),
                 addressing: EndpointAddressing::BucketAddressed,
+            })
+        );
+        assert_eq!(
+            cfg.endpoint_spec_with_virtual_hosted(false),
+            Some(EndpointSpec {
+                url: "http://s3-specific:9000".to_string(),
+                addressing: EndpointAddressing::Service,
             })
         );
 
