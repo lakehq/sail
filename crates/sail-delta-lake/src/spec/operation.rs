@@ -389,19 +389,6 @@ impl DeltaOperation {
         )
     }
 
-    /// Whether this operation partially overwrites the table
-    /// (e.g., `replaceWhere` or `DataFrameWriterV2.overwrite(condition)`).
-    pub fn is_partial_overwrite(&self) -> bool {
-        matches!(
-            self,
-            Self::Write {
-                mode: SaveMode::Overwrite,
-                overwrite_scope: Some(WriteOverwriteScope::Partial),
-                ..
-            }
-        )
-    }
-
     pub fn changes_data(&self) -> bool {
         !matches!(self, Self::FileSystemCheck {})
     }

@@ -366,13 +366,13 @@ pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str>
         "delta.randomizefileprefixes" => Some("delta.randomizeFilePrefixes"),
         "delta.enabledeletionvectors" => Some("delta.enableDeletionVectors"),
         "delta.enablechangedatafeed" => Some("delta.enableChangeDataFeed"),
-        "delta.enablerowtracking" => Some("delta.enableRowTracking"),
-        "delta.rowtrackingsuspended" => Some("delta.rowTrackingSuspended"),
+        "delta.enablerowtracking" => Some(ENABLE_ROW_TRACKING_KEY),
+        "delta.rowtrackingsuspended" => Some(ROW_TRACKING_SUSPENDED_KEY),
         "delta.rowtracking.materializedrowidcolumnname" => {
-            Some("delta.rowTracking.materializedRowIdColumnName")
+            Some(MATERIALIZED_ROW_ID_COLUMN_NAME_KEY)
         }
         "delta.rowtracking.materializedrowcommitversioncolumnname" => {
-            Some("delta.rowTracking.materializedRowCommitVersionColumnName")
+            Some(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY)
         }
         "delta.checkpointinterval" | "checkpoint_interval" | "checkpointinterval" => {
             Some("delta.checkpointInterval")
@@ -473,8 +473,8 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
         | "delta.enableExpiredLogCleanup"
         | "delta.enableDeletionVectors"
         | "delta.enableChangeDataFeed"
-        | "delta.enableRowTracking"
-        | "delta.rowTrackingSuspended"
+        | ENABLE_ROW_TRACKING_KEY
+        | ROW_TRACKING_SUSPENDED_KEY
         | "delta.randomizeFilePrefixes" => parse_bool(value).map(|_| ()).ok_or_else(|| {
             DeltaTableError::generic(format!("invalid boolean value for {key}: {value}"))
         }),

@@ -2289,7 +2289,8 @@ pub(crate) fn build_delta_table_definition(
         );
     }
 
-    let (metadata_schema, annotated_schema) = if !matches!(effective_mode, ColumnMappingMode::None) {
+    let (metadata_schema, annotated_schema) = if !matches!(effective_mode, ColumnMappingMode::None)
+    {
         let annotated = annotate_for_column_mapping(&input.kernel_schema);
         configuration.insert(
             "delta.columnMapping.mode".to_string(),

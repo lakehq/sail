@@ -1629,9 +1629,10 @@ impl std::future::IntoFuture for PreparedCommit {
                                 .into());
                             }
 
-                            let metadata_compatible = creation_metadata.as_ref().is_none_or(
-                                |txn| create_metadata_matches(snapshot.metadata(), txn),
-                            );
+                            let metadata_compatible =
+                                creation_metadata.as_ref().is_none_or(|txn| {
+                                    create_metadata_matches(snapshot.metadata(), txn)
+                                });
                             if !metadata_compatible {
                                 return Err(TransactionError::CommitConflict(
                                     CommitConflictError::MetadataChanged,

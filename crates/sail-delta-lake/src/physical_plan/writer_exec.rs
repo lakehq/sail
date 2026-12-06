@@ -696,17 +696,18 @@ impl DeltaWriterExec {
                     );
                     Some((schema, mode))
                 });
-            let existing_clustering = write_context
-                .commit_context
-                .base_snapshot
-                .as_ref()
-                .map(|snapshot| ExistingClusteringContext {
-                    protocol: &snapshot.protocol,
-                    domain_metadata: &snapshot.domain_metadata,
-                    schema: existing_schema
-                        .as_ref()
-                        .map(|(schema, mode)| (schema, *mode)),
-                });
+            let existing_clustering =
+                write_context
+                    .commit_context
+                    .base_snapshot
+                    .as_ref()
+                    .map(|snapshot| ExistingClusteringContext {
+                        protocol: &snapshot.protocol,
+                        domain_metadata: &snapshot.domain_metadata,
+                        schema: existing_schema
+                            .as_ref()
+                            .map(|(schema, mode)| (schema, *mode)),
+                    });
             let schema_updated = schema_actions
                 .iter()
                 .any(|action| matches!(action, Action::Metadata(_)));
@@ -753,7 +754,6 @@ impl DeltaWriterExec {
                 stats_excluded_columns,
                 variant_shredding,
             )
-            .with_required_stats_columns(required_stats_columns)
             .with_selected_stats_columns(selected_stats_columns);
 
             let writer_path = object_store::path::Path::from_url_path(table_url.path())?;

@@ -16,11 +16,11 @@ use sail_logical_plan::row_level::{RowLevelEffectPlans, RowLevelWriteNode};
 use crate::lake_source::{DeltaLakeSource, split_delta_write_options_and_table_properties};
 use crate::logical::table_source::DeltaTableSource;
 use crate::options::r#gen::DeltaWriteOptions;
-use crate::physical_plan::{DeletionVectorRowOperationMode, DeltaWriteContext};
 use crate::physical_plan::planner::{
     DeltaPlannerConfig, PlannerContext, RowLevelWriteInfo, plan_delete, plan_delete_mor,
     plan_merge, plan_merge_mor, plan_update, plan_update_mor,
 };
+use crate::physical_plan::{DeletionVectorRowOperationMode, DeltaWriteContext};
 use crate::spec::{DeltaOperation, MergePredicate};
 use crate::table::DeltaSnapshot;
 
@@ -185,32 +185,9 @@ async fn create_delta_row_level_writer(
     output: CommandOutput,
     identity_columns_to_track: Vec<String>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let validation_operation = match info.command {
-        RowLevelCommand::Truncate => DeltaOperation::Truncate {},
-        RowLevelCommand::Delete => DeltaOperation::Delete {
-            predicate: info.condition.as_ref().and_then(|c| c.source.clone()),
-        },
-        RowLevelCommand::Update => info.operation.clone().unwrap_or(DeltaOperation::Update {
-            predicate: info.condition.as_ref().and_then(|c| c.source.clone()),
-        }),
-        RowLevelCommand::Merge => info.operation.clone().unwrap_or(DeltaOperation::Merge {
-            predicate: None,
-            merge_predicate: None,
-            matched_predicates: Vec::new(),
-            not_matched_predicates: Vec::new(),
-            not_matched_by_source_predicates: Vec::new(),
-        }),
-    };
-    let target_schema = target_snapshot
-        .metadata()
-        .parse_schema()
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    DeltaWriteContext::validate_write_target(
-        Some(&target_snapshot),
-        target_snapshot.protocol(),
-        target_snapshot.metadata(),
-        &target_schema,
-        &validation_operation,
+    DeltaWriteContext::validate_snapshot_write_target(
+        &target_snapshot,
+        &super::op_merge::fallback_row_level_operation(&info),
     )?;
 
     let (target_options, _) =
