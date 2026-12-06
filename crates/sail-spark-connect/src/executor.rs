@@ -311,6 +311,7 @@ impl Executor {
                     None => return Ok(()),
                 },
                 _ = &mut heartbeat => {
+                    // FIXME: non-reattachable clients cannot refresh session activity by releasing heartbeat responses
                     ExecutorOutput::new(ExecutorBatch::Heartbeat)
                 }
             };
