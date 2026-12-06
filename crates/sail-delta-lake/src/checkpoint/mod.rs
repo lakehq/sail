@@ -580,13 +580,12 @@ impl<'a> CheckpointManager<'a> {
         });
 
         if use_v2
-            && !state
-                .protocol
-                .as_ref()
-                .is_some_and(|protocol| protocol.has_writer_feature(&TableFeature::V2Checkpoint))
+            && !state.protocol.as_ref().is_some_and(|protocol| {
+                protocol.supports_reader_writer_feature(&TableFeature::V2Checkpoint)
+            })
         {
             return Err(DeltaTableError::generic(
-                "delta.checkpointPolicy=v2 requires the v2Checkpoint writer feature",
+                "delta.checkpointPolicy=v2 requires the v2Checkpoint reader and writer table features",
             ));
         }
 

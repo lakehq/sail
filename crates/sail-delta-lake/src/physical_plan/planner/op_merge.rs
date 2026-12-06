@@ -32,7 +32,7 @@ use super::utils::{LogReplayOptions, prepare_delta_writer_input};
 use crate::datasource::PATH_COLUMN;
 use crate::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeltaCommitExec,
-    DeltaDecodePath, DeltaWriterExec, prepare_delta_write_context,
+    DeltaDecodePath, DeltaWriteContext, DeltaWriterExec, prepare_delta_write_context,
 };
 use crate::spec::DeltaOperation;
 
@@ -75,6 +75,25 @@ pub async fn build_merge_plan(
     build_row_level_rewrite_plan(ctx, merge_info).await
 }
 
+fn fallback_row_level_operation(info: &RowLevelWriteInfo) -> DeltaOperation {
+    info.operation.clone().unwrap_or_else(|| match info.command {
+        RowLevelCommand::Truncate => DeltaOperation::Truncate {},
+        RowLevelCommand::Delete => DeltaOperation::Delete {
+            predicate: info.condition.as_ref().and_then(|c| c.source.clone()),
+        },
+        RowLevelCommand::Update => DeltaOperation::Update {
+            predicate: info.condition.as_ref().and_then(|c| c.source.clone()),
+        },
+        RowLevelCommand::Merge => DeltaOperation::Merge {
+            predicate: None,
+            merge_predicate: None,
+            matched_predicates: Vec::new(),
+            not_matched_predicates: Vec::new(),
+            not_matched_by_source_predicates: Vec::new(),
+        },
+    })
+}
+
 /// Copy-on-Write assembly for a pre-expanded row-level operation.
 pub(crate) async fn build_row_level_rewrite_plan(
     ctx: &PlannerContext<'_>,
@@ -85,6 +104,17 @@ pub(crate) async fn build_row_level_rewrite_plan(
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .clone();
+    let target_schema = snapshot_state
+        .metadata()
+        .parse_schema()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    DeltaWriteContext::validate_write_target(
+        Some(&snapshot_state),
+        snapshot_state.protocol(),
+        snapshot_state.metadata(),
+        &target_schema,
+        &fallback_row_level_operation(&row_level_info),
+    )?;
     let version = snapshot_state.version();
     let table_schema = snapshot_state
         .input_schema()
@@ -154,7 +184,7 @@ pub(crate) async fn build_row_level_rewrite_plan(
 
     let mut write_context = prepare_delta_write_context(
         ctx.table_url(),
-        Some(snapshot_state.as_ref()),
+        Some(&snapshot_state),
         &options,
         ctx.metadata_configuration(),
         &partition_columns,
@@ -162,6 +192,7 @@ pub(crate) async fn build_row_level_rewrite_plan(
         true,
         &writer_input.schema(),
         operation.clone(),
+        None,
     )?;
     write_context.commit_context.identity_columns_to_track =
         ctx.config().identity_columns_to_track.clone();
@@ -238,6 +269,17 @@ pub(crate) async fn assemble_row_level_mor_plan(
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .clone();
+    let target_schema = snapshot_state
+        .metadata()
+        .parse_schema()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    DeltaWriteContext::validate_write_target(
+        Some(&snapshot_state),
+        snapshot_state.protocol(),
+        snapshot_state.metadata(),
+        &target_schema,
+        &fallback_row_level_operation(&row_level_info),
+    )?;
     let version = snapshot_state.version();
     snapshot_state
         .verify_deletion_vectors()
@@ -267,7 +309,7 @@ pub(crate) async fn assemble_row_level_mor_plan(
     let writer_schema = writer_input.schema();
     let mut write_context = prepare_delta_write_context(
         ctx.table_url(),
-        Some(snapshot_state.as_ref()),
+        Some(&snapshot_state),
         &options,
         ctx.metadata_configuration(),
         &partition_columns,
@@ -275,6 +317,7 @@ pub(crate) async fn assemble_row_level_mor_plan(
         true,
         &writer_schema,
         operation.clone(),
+        None,
     )?;
     write_context.commit_context.identity_columns_to_track =
         ctx.config().identity_columns_to_track.clone();
