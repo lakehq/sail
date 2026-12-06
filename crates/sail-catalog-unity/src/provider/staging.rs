@@ -532,7 +532,7 @@ impl UnityCatalogProvider {
                 Err(CatalogError::CredentialUnavailable(reason)) => {
                     log::warn!(
                         "Unity Catalog staging-tables returned unusable inline storage credentials \
-                     for {location}: {reason}; falling back to ambient credentials"
+                         for {location}: {reason}; falling back to ambient credentials"
                     );
                     None
                 }

@@ -11,24 +11,18 @@ and deterministic concurrent S3 `If-None-Match: *` -> real HTTP `412 Preconditio
 
 from __future__ import annotations
 
-import contextlib
 import json
-import urllib.parse
 import uuid
-from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import pytest
 import requests
-from botocore.auth import S3SigV4Auth
-from botocore.awsrequest import AWSRequest
-from botocore.credentials import Credentials
 from pyspark.sql import Row
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
-from pysail.testing._dev.containers.cloud_storage import s3_passthrough_proxy, serve_local_http
+from pysail.testing._dev.containers.cloud_storage import namespaced_s3_proxy, s3_passthrough_proxy
 from pysail.testing._dev.containers.unity import pull_image
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
 from pysail.testing.spark.session import spark_session_factory
@@ -56,7 +50,7 @@ from pysail.tests._dev.spark.catalog.unity.vended.conftest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterator
+    from collections.abc import Generator
     from pathlib import Path
 
     from pysail.testing._dev.isolated_server import SailMode
@@ -437,100 +431,6 @@ def test_v1_ctas_column_mapping_mismatch_on_concurrent_s3_412(vended_storage: Ve
         assert s3_proxy.count(method="PUT", status=412) == 1, s3_proxy.records()
 
 
-@contextlib.contextmanager
-def _namespaced_silo_proxy(
-    silo_endpoint: str,
-    virtual_bucket: str,
-    backend_prefix: str,
-    required_access_key: str,
-) -> Iterator[str]:
-    """Thin S3 path-style proxy mapping ``/{virtual_bucket}/...`` onto ``/unity/{backend_prefix}/...`` on Silo."""
-    prefix_with_slash = f"{backend_prefix.strip('/')}/"
-    v_prefix = f"/{virtual_bucket}"
-
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, *_args: object) -> None:
-            pass
-
-        def _handle(self) -> None:
-            auth = self.headers.get("Authorization", "")
-            if f"Credential={required_access_key}/" not in auth:
-                err = b"<Error><Code>AccessDenied</Code><Message>Unauthorized key</Message></Error>"
-                self.send_response(403)
-                self.send_header("Content-Type", "application/xml")
-                self.send_header("Content-Length", str(len(err)))
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(err)
-                return
-
-            split = urllib.parse.urlsplit(self.path)
-            raw_path = split.path
-            query_params = urllib.parse.parse_qsl(split.query, keep_blank_values=True)
-            if raw_path in {v_prefix, f"{v_prefix}/"}:
-                upstream_path = "/unity"
-                rewritten = []
-                saw_prefix = False
-                for k, v in query_params:
-                    if k == "prefix":
-                        rewritten.append((k, f"{prefix_with_slash}{v.lstrip('/')}"))
-                        saw_prefix = True
-                    else:
-                        rewritten.append((k, v))
-                if not saw_prefix:
-                    rewritten.append(("prefix", prefix_with_slash))
-                upstream_query = urllib.parse.urlencode(rewritten)
-            elif raw_path.startswith(f"{v_prefix}/"):
-                upstream_path = f"/unity/{prefix_with_slash}{raw_path[len(v_prefix) + 1 :]}"
-                upstream_query = split.query
-            else:
-                upstream_path = raw_path
-                upstream_query = split.query
-
-            upstream_url = f"{silo_endpoint.rstrip('/')}{upstream_path}"
-            if upstream_query:
-                upstream_url = f"{upstream_url}?{upstream_query}"
-
-            length = int(self.headers.get("Content-Length") or 0)
-            req_body = self.rfile.read(length) if length else None
-            fwd_headers = {
-                k: self.headers[k] for k in ("Content-Type", "Range", "If-Match", "If-None-Match") if k in self.headers
-            }
-            aws_req = AWSRequest(method=self.command, url=upstream_url, data=req_body or b"", headers=fwd_headers)
-            S3SigV4Auth(Credentials(STORE_USER, STORE_PASSWORD), "s3", REGION).add_auth(aws_req)
-            resp = requests.request(
-                self.command,
-                upstream_url,
-                data=req_body,
-                headers=dict(aws_req.headers.items()),
-                timeout=30,
-            )
-            content = resp.content
-            if self.command == "GET" and resp.status_code == 200 and raw_path in {v_prefix, f"{v_prefix}/"}:
-                content = content.replace(f"<Key>{prefix_with_slash}".encode(), b"<Key>").replace(
-                    f"<Prefix>{prefix_with_slash}".encode(), b"<Prefix>"
-                )
-            self.send_response(resp.status_code)
-            for k, v in resp.headers.items():
-                if k.lower() not in {"transfer-encoding", "connection", "content-length"}:
-                    self.send_header(k, v)
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            if self.command != "HEAD" and content:
-                self.wfile.write(content)
-
-        do_GET = _handle  # noqa: N815
-        do_PUT = _handle  # noqa: N815
-        do_POST = _handle  # noqa: N815
-        do_DELETE = _handle  # noqa: N815
-        do_HEAD = _handle  # noqa: N815
-
-    with serve_local_http(Handler) as endpoint:
-        yield endpoint
-
-
 @pytest.mark.parametrize("sail_mode", ["local", "local-cluster"])
 def test_uc_vended_cache_isolation_multi_endpoint_and_cross_session(
     vended_storage: VendedStorage,
@@ -583,8 +483,26 @@ def test_uc_vended_cache_isolation_multi_endpoint_and_cross_session(
         return data
 
     with (
-        _namespaced_silo_proxy(vended_storage.endpoint, virtual_bucket, f"uc_ciso_{uid}/ep_a", "VENDED-KEY-A") as ep_a,
-        _namespaced_silo_proxy(vended_storage.endpoint, virtual_bucket, f"uc_ciso_{uid}/ep_b", "VENDED-KEY-B") as ep_b,
+        namespaced_s3_proxy(
+            vended_storage.endpoint,
+            "unity",
+            virtual_bucket,
+            f"uc_ciso_{uid}/ep_a",
+            "VENDED-KEY-A",
+            upstream_access_key=STORE_USER,
+            upstream_secret_key=STORE_PASSWORD,
+            region=REGION,
+        ) as ep_a,
+        namespaced_s3_proxy(
+            vended_storage.endpoint,
+            "unity",
+            virtual_bucket,
+            f"uc_ciso_{uid}/ep_b",
+            "VENDED-KEY-B",
+            upstream_access_key=STORE_USER,
+            upstream_secret_key=STORE_PASSWORD,
+            region=REGION,
+        ) as ep_b,
     ):
 
         def _cred_tx(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:

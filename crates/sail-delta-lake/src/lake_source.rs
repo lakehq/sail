@@ -1643,10 +1643,10 @@ impl DeltaLakeSource {
             .snapshot()
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .clone();
-        if catalog_managed_commit_context(lakehouse_table).is_none() {
+        let has_managed_catalog_context = catalog_managed_commit_context(lakehouse_table).is_some();
+        if !has_managed_catalog_context {
             ensure_not_catalog_managed_delta(&snapshot, "ALTER TABLE SET/UNSET TBLPROPERTIES")?;
         }
-        let has_managed_catalog_context = catalog_managed_commit_context(lakehouse_table).is_some();
         let is_catalog_managed =
             has_managed_catalog_context && snapshot.protocol().is_catalog_managed();
         if has_managed_catalog_context
