@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use prost::Message;
-use sail_common::runtime::RuntimeHandle;
 
 use crate::error::ExecutionResult;
 use crate::id::{JobId, TaskAttempt, TaskKey};
@@ -24,10 +23,10 @@ pub struct WorkerClientSet {
 }
 
 impl WorkerClientSet {
-    pub fn new(options: ClientOptions, runtime: RuntimeHandle) -> Self {
+    pub fn new(options: ClientOptions) -> Self {
         Self {
             core: WorkerClient::new(options.clone()),
-            flight: TaskStreamFlightClient::new(options, TaskStreamOwner::Worker, runtime),
+            flight: TaskStreamFlightClient::new(options, TaskStreamOwner::Worker),
         }
     }
 }

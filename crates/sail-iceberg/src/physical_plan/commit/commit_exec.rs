@@ -23,6 +23,7 @@ use futures::stream::once;
 use object_store::ObjectStoreExt;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::command::CommandOutput;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use url::Url;
 
 use crate::catalog_support::commit::{
@@ -785,7 +786,7 @@ impl ExecutionPlan for IcebergCommitExec {
         let future = async move {
             let object_store = get_object_store_from_context(&context, &table_url)?;
             let store_ctx = StoreContext::new(object_store.clone(), &table_url)?
-                .with_session_config(context.session_config());
+                .with_runtime(context.try_runtime_handle());
 
             // Read writer result as Arrow-native action batches (may be empty for IgnoreIfExists).
             let mut data = input_stream;

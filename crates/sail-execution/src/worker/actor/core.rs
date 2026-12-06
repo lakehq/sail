@@ -44,8 +44,8 @@ impl Actor for WorkerActor {
                 flight_initial_connection_window_size: options
                     .shuffle_backend
                     .flight_initial_connection_window_size(),
+                runtime: options.runtime.clone(),
             },
-            options.runtime.clone(),
         );
         let metrics_client = driver_client_set.core.clone();
         set_metric_sender(move |metrics| {

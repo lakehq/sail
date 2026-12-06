@@ -52,8 +52,9 @@ impl PeerTracker {
                 flight_initial_connection_window_size: self
                     .options
                     .flight_initial_connection_window_size,
+                runtime: self.options.runtime.clone(),
             };
-            WorkerClientSet::new(options, self.options.runtime.clone())
+            WorkerClientSet::new(options)
         });
         Ok(client.clone())
     }

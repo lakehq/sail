@@ -1251,7 +1251,7 @@ pub(crate) async fn commit_empty_replacement(
                     .object_store_registry
                     .get_store(&table_url)?;
                 let store = StoreContext::new(object_store, &table_url)?
-                    .with_session_config(context.session_config());
+                    .with_runtime(context.try_runtime_handle());
                 return publish_rest_replacement_snapshot(
                     context,
                     &table_url,

@@ -487,7 +487,7 @@ impl WorkerPool {
                 host, port, client, ..
             } => {
                 let client = client.get_or_insert_with(|| {
-                    let client_options = ClientOptions {
+                    let options = ClientOptions {
                         enable_tls: options.enable_tls,
                         host: host.clone(),
                         port: *port,
@@ -498,8 +498,9 @@ impl WorkerPool {
                         flight_initial_connection_window_size: options
                             .shuffle_backend
                             .flight_initial_connection_window_size(),
+                        runtime: options.runtime.clone(),
                     };
-                    WorkerClientSet::new(client_options, options.runtime.clone())
+                    WorkerClientSet::new(options)
                 });
                 Ok(client.clone())
             }

@@ -4,6 +4,7 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
 use object_store::path::Path;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use super::operation::{PreparedSnapshotOperation, SnapshotOperation};
 use crate::catalog_support::commit::{
@@ -100,8 +101,8 @@ pub(crate) async fn commit_snapshot_operation(
         .object_store_registry
         .get_store(table_url)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let store_context = StoreContext::new(object_store.clone(), table_url)?
-        .with_session_config(ctx.session_config());
+    let store_context =
+        StoreContext::new(object_store.clone(), table_url)?.with_runtime(ctx.try_runtime_handle());
     let catalog_table = lakehouse_table.map(|context| context.catalog_table().to_vec());
 
     let mut initial_catalog = None;

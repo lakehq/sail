@@ -416,7 +416,7 @@ async fn prepare_import(
     output_schema: datafusion::arrow::datatypes::SchemaRef,
 ) -> Result<(StoreContext, PreparedSnapshotOperation)> {
     let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?
-        .with_session_config(ctx.session_config());
+        .with_runtime(ctx.try_runtime_handle());
     let prepared = AddFiles::for_migration(source.to_vec(), parallelism as usize, ignore_missing)
         .prepare(
             ctx,

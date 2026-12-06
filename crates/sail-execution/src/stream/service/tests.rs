@@ -471,8 +471,9 @@ async fn worker_server_keeps_connection_with_many_unread_tickets() -> Result<(),
         flight_connection_count: NonZeroUsize::MIN,
         flight_initial_stream_window_size: None,
         flight_initial_connection_window_size: None,
+        runtime,
     };
-    let client = TaskStreamFlightClient::new(options, TaskStreamOwner::Worker, runtime);
+    let client = TaskStreamFlightClient::new(options, TaskStreamOwner::Worker);
     // With 1,000 partitions on 4 workers, the ticket of a reader has the 250 tasks of a
     // worker. The server receives 1,000 such tickets before it reads the first one.
     let mut keys = TaskStreamKeySet::from(TaskStreamKey {
@@ -551,9 +552,10 @@ async fn spawn_flight_client_on(
         flight_connection_count: NonZeroUsize::MIN,
         flight_initial_stream_window_size: None,
         flight_initial_connection_window_size: None,
+        runtime,
     };
     Ok((
-        TaskStreamFlightClient::new(options, TaskStreamOwner::Worker, runtime),
+        TaskStreamFlightClient::new(options, TaskStreamOwner::Worker),
         handle,
     ))
 }

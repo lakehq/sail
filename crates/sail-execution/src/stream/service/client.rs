@@ -35,17 +35,15 @@ struct TaskStreamFlightClientInner {
     options: ClientOptions,
     client: OnceCell<FlightClient>,
     owner: TaskStreamOwner,
-    runtime: RuntimeHandle,
 }
 
 impl TaskStreamFlightClient {
-    pub fn new(options: ClientOptions, owner: TaskStreamOwner, runtime: RuntimeHandle) -> Self {
+    pub fn new(options: ClientOptions, owner: TaskStreamOwner) -> Self {
         Self {
             inner: Arc::new(TaskStreamFlightClientInner {
                 options,
                 client: OnceCell::new(),
                 owner,
-                runtime,
             }),
         }
     }
@@ -83,6 +81,7 @@ impl TaskStreamFlightClient {
         let inner = Arc::clone(&self.inner);
         let response = self
             .inner
+            .options
             .runtime
             .primary()
             .run(async move {
@@ -102,7 +101,7 @@ impl TaskStreamFlightClient {
         Ok(decode_task_stream(
             response.into_inner(),
             schema,
-            &self.inner.runtime,
+            &self.inner.options.runtime,
         ))
     }
 }

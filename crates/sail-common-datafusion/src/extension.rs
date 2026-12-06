@@ -40,15 +40,6 @@ pub trait SessionExtensionAccessor {
     }
 }
 
-/// Returns the [`RuntimeHandle`] extension from `config`, falling back to the current Tokio runtime
-/// when one is active.
-pub fn runtime_handle_from_config(config: &SessionConfig) -> Option<RuntimeHandle> {
-    config
-        .get_extension::<RuntimeHandle>()
-        .map(|runtime| (*runtime).clone())
-        .or_else(|| RuntimeHandle::try_current().ok())
-}
-
 impl SessionExtensionAccessor for SessionContext {
     fn extension<T: SessionExtension>(&self) -> Result<Arc<T>> {
         self.state_ref()

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::error::CommonErrorCause;
 use tonic::Request;
 
@@ -29,15 +28,11 @@ pub struct DriverClientSet {
 }
 
 impl DriverClientSet {
-    pub fn new(driver_id: DriverId, options: ClientOptions, runtime: RuntimeHandle) -> Self {
+    pub fn new(driver_id: DriverId, options: ClientOptions) -> Self {
         Self {
             core: DriverClient::new(driver_id, options.clone()),
             celeborn: CelebornLifecycleManagerClient::new(driver_id, options.clone()),
-            flight: TaskStreamFlightClient::new(
-                options,
-                TaskStreamOwner::Driver { driver_id },
-                runtime,
-            ),
+            flight: TaskStreamFlightClient::new(options, TaskStreamOwner::Driver { driver_id }),
         }
     }
 }

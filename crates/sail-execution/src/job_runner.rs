@@ -884,8 +884,8 @@ mod tests {
                         flight_initial_connection_window_size: worker_options
                             .shuffle_backend
                             .flight_initial_connection_window_size(),
+                        runtime: worker_options.runtime.clone(),
                     },
-                    worker_options.runtime.clone(),
                 );
                 let session_id = worker_options.session_id.clone();
                 let local_streams = LocalStreamManager::new((&worker_options).into());

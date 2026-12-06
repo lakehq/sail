@@ -3,11 +3,9 @@
 use std::sync::Arc;
 
 use datafusion::common::DataFusionError;
-use datafusion::prelude::SessionConfig;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use sail_common::runtime::RuntimeHandle;
-use sail_common_datafusion::extension::runtime_handle_from_config;
 use tokio::runtime::TryCurrentError;
 use url::Url;
 
@@ -47,8 +45,8 @@ impl StoreContext {
         })
     }
 
-    pub fn with_session_config(mut self, config: &SessionConfig) -> Self {
-        self.runtime = runtime_handle_from_config(config);
+    pub fn with_runtime(mut self, runtime: Option<RuntimeHandle>) -> Self {
+        self.runtime = runtime;
         self
     }
 
