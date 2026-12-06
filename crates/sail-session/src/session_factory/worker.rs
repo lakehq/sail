@@ -73,6 +73,7 @@ impl WorkerSessionFactory {
         // since we need built-in functions to be available for the codec
         // when decoding the execution plan.
         let mut config = SessionConfig::default()
+            .with_extension(Arc::new(runtime.clone()))
             .with_extension(Arc::new(DeltaTableCache::default()))
             .with_extension(Arc::new(RepartitionBufferConfig::new(
                 app_config.cluster.task_stream_buffer,
@@ -130,9 +131,7 @@ mod tests {
     use super::*;
 
     fn worker_session(config: AppConfig) -> Result<SessionContext> {
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
-        WorkerSessionFactory::new(Arc::new(config), runtime).create(())
+        WorkerSessionFactory::new(Arc::new(config), RuntimeHandle::current()).create(())
     }
 
     #[tokio::test]

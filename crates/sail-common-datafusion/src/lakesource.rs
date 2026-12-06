@@ -8,7 +8,6 @@ use datafusion::catalog::Session;
 use datafusion::execution::TaskContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::prelude::SessionConfig;
 use datafusion_common::{Result, not_impl_err};
 
 use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
@@ -237,11 +236,10 @@ pub trait LakeSource: DataSource {
     /// at DDL time can keep the default no-op.
     async fn create_table_metadata(
         &self,
-        runtime_env: Arc<RuntimeEnv>,
-        config: &SessionConfig,
+        ctx: &TaskContext,
         info: LakeSourceCreateTableInfo,
     ) -> Result<LakeSourceCreateTableResult> {
-        let _ = (runtime_env, config, info);
+        let _ = (ctx, info);
         Ok(LakeSourceCreateTableResult::default())
     }
 

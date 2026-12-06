@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use datafusion_common::{Result as DataFusionResult, plan_datafusion_err};
 use object_store::ObjectStore;
 use object_store::multipart::MultipartStore;
+use sail_common::runtime::HandleExt;
 use sail_common_datafusion::catalog::{StorageAccess, TableStorageCredentials};
 
 use super::builders::{
@@ -247,6 +248,7 @@ impl VendedObjectStores {
                 let credentials = Arc::new(SessionCredentials::new_worker(
                     cred_fetch,
                     Some(self.policy_change_callback()),
+                    self.factory.primary_handle(),
                 ));
                 let read_cache_state = credentials.read.cache_state();
                 let store_location = target_store_location(&route.target);
@@ -258,7 +260,8 @@ impl VendedObjectStores {
                         let factory = Arc::clone(&factory);
                         let location = location.clone();
                         let credentials = Arc::clone(&credentials);
-                        async move {
+                        let primary = factory.primary_handle();
+                        let init = async move {
                             let initial = credentials
                                 .get_for_store(access)
                                 .await
@@ -285,6 +288,13 @@ impl VendedObjectStores {
                                 }
                             };
                             Ok(StorePairObjectStore::new(store, multipart))
+                        };
+                        async move {
+                            if let Some(primary) = primary {
+                                primary.run(init).await.map_err(object_store::Error::from)?
+                            } else {
+                                init.await
+                            }
                         }
                     }))
                 };

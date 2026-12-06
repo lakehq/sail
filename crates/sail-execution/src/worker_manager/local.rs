@@ -49,6 +49,7 @@ impl LocalWorkerManager {
                 .with_object_store_registry(registry)
                 .build_arc()?;
             let mut config = state.config().clone();
+            config.set_extension(Arc::new(worker_runtime.clone()));
             config.set_extension(multipart);
             config.set_extension(vended);
             if config.get_extension::<DeltaTableCache>().is_some() {

@@ -949,6 +949,7 @@ impl VendedObjectStores {
                 Some(on_change),
                 Some(policy_change),
                 Some(on_storage_mismatch),
+                self.factory.primary_handle(),
             )
         });
 

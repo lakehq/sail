@@ -6,6 +6,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
+use sail_common::runtime::HandleExt;
 use serde::{Deserialize, Serialize};
 
 use super::{ActionCommit, Transaction};
@@ -522,9 +523,9 @@ impl Drop for CreatedPathCleanup {
         let store_ctx = self.store_ctx.clone();
         let paths = std::mem::take(&mut self.created_paths);
         let external = std::mem::take(&mut self.external_paths);
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                handle.spawn(async move {
+        match store_ctx.runtime_handle() {
+            Ok(runtime) => {
+                runtime.primary().spawn_detached(async move {
                     cleanup_created_paths(&store_ctx, &paths, external).await;
                 });
             }

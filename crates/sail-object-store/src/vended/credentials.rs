@@ -12,7 +12,9 @@ use object_store::azure::AzureCredential;
 use object_store::gcp::GcpCredential;
 use object_store::{CredentialProvider, Result};
 use percent_encoding::percent_decode_str;
+use sail_common::runtime::HandleExt;
 use sail_common_datafusion::catalog::{StorageAccess, StorageCredential, TableStorageCredentials};
+use tokio::runtime::Handle;
 
 use super::lock_unpoisoned;
 use super::types::{StorageCredentialFetch, StorageKind};
@@ -463,6 +465,7 @@ struct ProviderHooks {
     on_policy_change: Option<PolicyChangeCallback>,
     on_storage_mismatch: Option<CredentialChangeCallback>,
     mismatch_cache_state: Option<Arc<CredentialCacheState>>,
+    primary: Option<Handle>,
 }
 
 enum FetchValidationError {
@@ -481,6 +484,7 @@ pub(super) struct CredentialSource {
     mismatch_cache_state: Option<Arc<CredentialCacheState>>,
     on_change: Option<CredentialChangeCallback>,
     on_storage_mismatch: Option<CredentialChangeCallback>,
+    primary: Option<Handle>,
     /// Held while the credential is fetched, so that it is fetched once at a time.
     pub(super) refresh: Arc<tokio::sync::Mutex<()>>,
 }
@@ -632,6 +636,7 @@ impl VendedCredentialProvider {
                 mismatch_cache_state: hooks.mismatch_cache_state,
                 on_change: hooks.on_change,
                 on_storage_mismatch: hooks.on_storage_mismatch,
+                primary: hooks.primary,
                 refresh: Arc::new(tokio::sync::Mutex::new(())),
             }),
         }
@@ -655,6 +660,7 @@ impl VendedCredentialProvider {
                 on_policy_change,
                 on_storage_mismatch: None,
                 mismatch_cache_state: None,
+                primary: None,
             },
         )
     }
@@ -679,9 +685,15 @@ impl VendedCredentialProvider {
                 let refresh = current.needs_refresh(now) && state.may_refresh(now);
                 let credential = (Arc::clone(&current.credential), current.expires_at_ms);
                 drop(state);
-                if refresh && let Ok(guard) = Arc::clone(&source.refresh).try_lock_owned() {
+                if refresh
+                    && let Some(handle) = source
+                        .primary
+                        .clone()
+                        .or_else(|| Handle::try_current().ok())
+                    && let Ok(guard) = Arc::clone(&source.refresh).try_lock_owned()
+                {
                     let source = Arc::clone(source);
-                    tokio::spawn(async move {
+                    handle.spawn_detached(async move {
                         let _guard = guard;
                         if let Err(e) = source.fetch().await {
                             warn!("failed to replace a storage credential before it expires: {e}");
@@ -850,6 +862,7 @@ impl SessionCredentials {
         on_change: Option<CredentialChangeCallback>,
         on_policy_change: Option<PolicyChangeCallback>,
         on_storage_mismatch: Option<CredentialChangeCallback>,
+        primary: Option<Handle>,
     ) -> Self {
         let expected_kind = Arc::new(OnceLock::new());
         let _ = expected_kind.set(StorageKind::from_credential(&initial.credential));
@@ -864,6 +877,7 @@ impl SessionCredentials {
                 on_policy_change: on_policy_change.clone(),
                 on_storage_mismatch: on_storage_mismatch.clone(),
                 mismatch_cache_state: None,
+                primary: primary.clone(),
             },
         );
         let read_cache_state = read.cache_state();
@@ -877,6 +891,7 @@ impl SessionCredentials {
                 on_policy_change,
                 on_storage_mismatch,
                 mismatch_cache_state: Some(read_cache_state),
+                primary,
             },
         );
         Self { read, write }
@@ -887,6 +902,7 @@ impl SessionCredentials {
     pub(super) fn new_worker(
         fetch: StorageCredentialFetch,
         on_policy_change: Option<PolicyChangeCallback>,
+        primary: Option<Handle>,
     ) -> Self {
         let expected_kind = Arc::new(OnceLock::new());
         let read = VendedCredentialProvider::build(
@@ -899,6 +915,7 @@ impl SessionCredentials {
                 on_policy_change: on_policy_change.clone(),
                 on_storage_mismatch: None,
                 mismatch_cache_state: None,
+                primary: primary.clone(),
             },
         );
         let read_cache_state = read.cache_state();
@@ -912,6 +929,7 @@ impl SessionCredentials {
                 on_policy_change,
                 on_storage_mismatch: None,
                 mismatch_cache_state: Some(read_cache_state),
+                primary,
             },
         );
         Self { read, write }

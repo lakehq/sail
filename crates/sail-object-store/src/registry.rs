@@ -45,6 +45,10 @@ impl ObjectStoreKey {
         debug!("ObjectStoreKey::new({url}) = {key:?}");
         key
     }
+
+    fn is_local_file(&self) -> bool {
+        self.scheme == "file" && self.authority.is_empty()
+    }
 }
 
 /// How the multipart upload interface of a registered store is resolved.
@@ -108,10 +112,12 @@ pub struct DynamicObjectStoreRegistry {
 impl DynamicObjectStoreRegistry {
     pub fn new(runtime: RuntimeHandle) -> Self {
         let stores: DashMap<ObjectStoreKey, StoreEntry> = DashMap::new();
+        // LocalFileSystem uses blocking file descriptors rather than async network sockets,
+        // so it skips RuntimeAwareObjectStore and preserves GetResultPayload::File directly.
         stores.insert(
             ObjectStoreKey {
                 scheme: "file".to_string(),
-                authority: "".to_string(),
+                authority: String::new(),
             },
             StoreEntry::new(Arc::new(LoggingObjectStore::new(Arc::new(
                 LocalFileSystem::new(),
@@ -165,7 +171,7 @@ impl DynamicObjectStoreRegistry {
             self.stores
                 .entry(key)
                 .or_try_insert_with(|| -> object_store::Result<StoreEntry> {
-                    let io = self.runtime.io();
+                    let primary = self.runtime.primary();
                     let mut multipart = None;
                     let store = RuntimeAwareObjectStore::try_new(
                         || {
@@ -173,13 +179,13 @@ impl DynamicObjectStoreRegistry {
                             multipart = store_multipart;
                             Ok(store)
                         },
-                        io.clone(),
+                        primary.clone(),
                     )?;
                     Ok(StoreEntry {
                         store: Arc::new(store),
                         multipart: match multipart {
                             Some(x) => StoreMultipart::Fixed(Arc::new(
-                                RuntimeAwareMultipartStore::new(x, io.clone()),
+                                RuntimeAwareMultipartStore::new(x, primary.clone()),
                             )),
                             None => StoreMultipart::None,
                         },
@@ -199,18 +205,34 @@ impl DynamicObjectStoreRegistry {
         multipart: Option<Arc<dyn MultipartStore>>,
     ) -> Option<Arc<dyn ObjectStore>> {
         let key = ObjectStoreKey::new(url);
-        let entry = StoreEntry {
-            store,
-            multipart: match multipart {
-                Some(multipart) => StoreMultipart::Fixed(multipart),
-                None => StoreMultipart::None,
-            },
+        let entry = if key.is_local_file() {
+            StoreEntry {
+                store,
+                multipart: match multipart {
+                    Some(multipart) => StoreMultipart::Fixed(multipart),
+                    None => StoreMultipart::None,
+                },
+            }
+        } else {
+            let primary = self.runtime.primary();
+            StoreEntry {
+                store: Arc::new(RuntimeAwareObjectStore::new(store, primary.clone())),
+                multipart: match multipart {
+                    Some(multipart) => StoreMultipart::Fixed(Arc::new(
+                        RuntimeAwareMultipartStore::new(multipart, primary.clone()),
+                    )),
+                    None => StoreMultipart::None,
+                },
+            }
         };
         self.stores.insert(key, entry).map(|x| x.store)
     }
 
     /// Registers a prefix-routing object store so both object operations and
     /// per-path multipart upload resolution dispatch through it.
+    ///
+    /// Intentionally skips [`RuntimeAwareObjectStore`] because its default store
+    /// and every vended route store are already wrapped on `primary`.
     pub(crate) fn register_routing_store(
         &self,
         url: &Url,
@@ -441,14 +463,12 @@ mod tests {
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use sail_common::runtime::RuntimeHandle;
-    use tokio::runtime::Handle;
     use url::Url;
 
     use super::{DynamicObjectStoreRegistry, is_aliyun_oss_url};
 
     fn test_registry() -> DynamicObjectStoreRegistry {
-        let handle = Handle::current();
-        DynamicObjectStoreRegistry::new(RuntimeHandle::new(handle.clone(), handle))
+        DynamicObjectStoreRegistry::new(RuntimeHandle::current())
     }
 
     #[tokio::test]

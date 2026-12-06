@@ -18,7 +18,7 @@ use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion_proto::generated::datafusion_common as gen_datafusion_common;
 use log::warn;
 use prost::Message;
-use sail_common::runtime::RuntimeHandle;
+use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::session::config::builtin_config_entries;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_common_datafusion::session::time_zone::{
@@ -175,50 +175,63 @@ fn format_credential_fetch_error(error: ExecutionError) -> String {
 /// Builds the callback that fetches temporary storage credentials from the driver,
 /// retrying transient transport/gRPC errors within [`CREDENTIAL_FETCH_BUDGET`] while
 /// never retrying `PermissionDenied` or `FailedPrecondition`.
-fn storage_credential_fetch(driver: DriverClient) -> SessionStorageCredentialFetch {
+fn storage_credential_fetch(
+    runtime: RuntimeHandle,
+    driver: DriverClient,
+) -> SessionStorageCredentialFetch {
     Arc::new(move |request| {
+        let runtime = runtime.clone();
         let driver = driver.clone();
         Box::pin(async move {
-            let deadline = Instant::now() + CREDENTIAL_FETCH_BUDGET;
-            let mut backoff = CREDENTIAL_FETCH_INITIAL_BACKOFF;
-            let mut attempt = 0usize;
-            loop {
-                attempt = attempt.saturating_add(1);
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(
-                        "failed to get storage credentials from the driver: timed out".to_string(),
-                    );
-                }
-                let result = match tokio::time::timeout(
-                    remaining,
-                    driver.get_storage_credentials(request.clone()),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => {
+            let fetch = async move {
+                let deadline = Instant::now() + CREDENTIAL_FETCH_BUDGET;
+                let mut backoff = CREDENTIAL_FETCH_INITIAL_BACKOFF;
+                let mut attempt = 0usize;
+                loop {
+                    attempt = attempt.saturating_add(1);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
                         return Err(
                             "failed to get storage credentials from the driver: timed out"
                                 .to_string(),
                         );
                     }
-                };
-                match result {
-                    Ok(credentials) => return Ok(credentials),
-                    Err(error)
-                        if attempt < CREDENTIAL_FETCH_MAX_ATTEMPTS
-                            && is_transient_driver_rpc_error(&error) =>
+                    let result = match tokio::time::timeout(
+                        remaining,
+                        driver.get_storage_credentials(request.clone()),
+                    )
+                    .await
                     {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return Err(format_credential_fetch_error(error));
+                        Ok(result) => result,
+                        Err(_) => {
+                            return Err(
+                                "failed to get storage credentials from the driver: timed out"
+                                    .to_string(),
+                            );
                         }
-                        tokio::time::sleep(backoff.min(remaining)).await;
-                        backoff = backoff.saturating_mul(2).min(CREDENTIAL_FETCH_MAX_BACKOFF);
+                    };
+                    match result {
+                        Ok(credentials) => return Ok(credentials),
+                        Err(error)
+                            if attempt < CREDENTIAL_FETCH_MAX_ATTEMPTS
+                                && is_transient_driver_rpc_error(&error) =>
+                        {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                return Err(format_credential_fetch_error(error));
+                            }
+                            tokio::time::sleep(backoff.min(remaining)).await;
+                            backoff = backoff.saturating_mul(2).min(CREDENTIAL_FETCH_MAX_BACKOFF);
+                        }
+                        Err(error) => return Err(format_credential_fetch_error(error)),
                     }
-                    Err(error) => return Err(format_credential_fetch_error(error)),
                 }
+            };
+            match runtime.primary().run(fetch).await {
+                Ok(result) => result,
+                Err(error) => Err(format!(
+                    "failed to get storage credentials from the driver: {error}"
+                )),
             }
         })
     })
@@ -234,6 +247,7 @@ struct PendingFailedRoutes {
 /// [`FailedNotIssuedRoute`] entries (preserving each route's original `version`) across
 /// transient RPC failures.
 struct FailedStorageRoutesFlusher {
+    runtime: RuntimeHandle,
     driver: DriverClient,
     pending: Mutex<PendingFailedRoutes>,
     rpc_lock: AsyncMutex<()>,
@@ -271,8 +285,9 @@ fn merge_failed_routes(
 }
 
 impl FailedStorageRoutesFlusher {
-    fn new(driver: DriverClient) -> Self {
+    fn new(runtime: RuntimeHandle, driver: DriverClient) -> Self {
         Self {
+            runtime,
             driver,
             pending: Mutex::new(PendingFailedRoutes {
                 token: None,
@@ -306,7 +321,7 @@ impl FailedStorageRoutesFlusher {
         }
         let (tx, rx) = watch::channel(false);
         let flusher = Arc::clone(self);
-        tokio::spawn(async move {
+        self.runtime.primary().spawn_detached(async move {
             {
                 let _guard = InFlightGuard {
                     flusher: Arc::clone(&flusher),
@@ -439,8 +454,8 @@ pub(crate) struct WorkerStorageState {
 
 impl WorkerStorageState {
     pub(crate) fn new(runtime: RuntimeHandle, driver: DriverClient) -> Self {
-        let storage_credentials = storage_credential_fetch(driver.clone());
-        let flusher = Arc::new(FailedStorageRoutesFlusher::new(driver));
+        let storage_credentials = storage_credential_fetch(runtime.clone(), driver.clone());
+        let flusher = Arc::new(FailedStorageRoutesFlusher::new(runtime.clone(), driver));
         Self {
             session: None,
             runtime,
@@ -1109,6 +1124,20 @@ mod tests {
             constrained.extension::<ShuffleWriteConfig>()?.buffer_size(),
             2048
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_job_context_preserves_worker_runtime_handle() -> Result<()> {
+        let runtime = sail_common::runtime::RuntimeHandle::current();
+        let expected_id = runtime.primary().id();
+        let worker_config = SessionConfig::new().with_extension(Arc::new(runtime));
+        let worker = SessionContext::new_with_config(worker_config).task_ctx();
+        let (_, driver_options) = round_trip(&ConfigOptions::default())?;
+
+        let job = create_job_context(&worker, driver_options);
+        let preserved = job.extension::<sail_common::runtime::RuntimeHandle>()?;
+        assert_eq!(preserved.primary().id(), expected_id);
         Ok(())
     }
 }

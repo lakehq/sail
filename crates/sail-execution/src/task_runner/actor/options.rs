@@ -44,13 +44,13 @@ pub enum TaskRunnerPlacement {
         worker: ActorHandle<WorkerActor>,
         peers: Box<PeerTracker>,
         retry_strategy: RetryStrategy,
-        runtime: RuntimeHandle,
         context: Arc<TaskContext>,
     },
 }
 
 pub struct TaskRunnerComponents {
     pub session_id: String,
+    pub runtime: RuntimeHandle,
     pub extensions: TaskRunnerExtensions,
     pub placement: TaskRunnerPlacement,
 }

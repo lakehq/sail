@@ -18,6 +18,7 @@ use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::{
     StorageAccess, TableStorageCredentials, canonical_storage_key, canonical_storage_scheme,
 };
+use tokio::runtime::Handle;
 use url::Url;
 
 use super::VendedObjectStores;
@@ -56,6 +57,13 @@ pub(super) enum StoreFactory {
 }
 
 impl StoreFactory {
+    pub(super) fn primary_handle(&self) -> Option<Handle> {
+        match self {
+            Self::Default { runtime, .. } => Some(runtime.primary().clone()),
+            Self::Custom(_) => None,
+        }
+    }
+
     pub(super) fn supports_multipart(&self) -> bool {
         matches!(self, Self::Default { .. })
     }
@@ -238,7 +246,7 @@ pub(super) fn create_vended_store(
     kind: &StorageKind,
     provider: VendedCredentialProvider,
 ) -> Result<StoreWithMultipart> {
-    let io = runtime.io();
+    let primary = runtime.primary();
     let mut multipart = None;
     let store = RuntimeAwareObjectStore::try_new(
         || {
@@ -303,10 +311,10 @@ pub(super) fn create_vended_store(
             multipart = store_multipart;
             Ok(Arc::new(LoggingObjectStore::new(store)) as Arc<dyn ObjectStore>)
         },
-        io.clone(),
+        primary.clone(),
     )?;
     let multipart = multipart.map(|x| {
-        Arc::new(RuntimeAwareMultipartStore::new(x, io.clone())) as Arc<dyn MultipartStore>
+        Arc::new(RuntimeAwareMultipartStore::new(x, primary.clone())) as Arc<dyn MultipartStore>
     });
     Ok((Arc::new(store), multipart))
 }

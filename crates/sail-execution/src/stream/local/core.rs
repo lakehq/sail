@@ -495,8 +495,7 @@ mod tests {
     fn manager_with_memory_limit(
         limit: usize,
     ) -> Result<LocalStreamManager, Box<dyn std::error::Error>> {
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
+        let runtime = RuntimeHandle::current();
         let mut config = AppConfig::load()?;
         config.cluster.shuffle_write_buffer_size = 1;
         config.cluster.task_stream_memory_limit = limit;
@@ -629,8 +628,7 @@ mod tests {
     /// Returns how long a sink waits for a reader that takes nothing while another
     /// reader waits for data, with the given stall timeout in the configuration.
     async fn stall_time(configured: u64) -> Result<Duration, Box<dyn std::error::Error>> {
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
+        let runtime = RuntimeHandle::current();
         let mut config = AppConfig::load()?;
         config.cluster.shuffle_write_buffer_size = 1;
         config.cluster.task_stream_memory_limit = 1;

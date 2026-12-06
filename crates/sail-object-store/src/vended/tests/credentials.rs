@@ -207,6 +207,7 @@ async fn vended_credential_adapter_shares_single_provider_without_double_wrappin
         None,
         Some(on_policy),
         Some(on_mismatch),
+        None,
     );
     let write_adapter = VendedCredentialAdapter::<AwsCredential>::new(
         session_creds.provider(StorageAccess::ReadWrite),

@@ -18,20 +18,20 @@ impl Actor for TaskRunnerActor {
     fn new(options: Self::Options) -> Self {
         let TaskRunnerComponents {
             session_id,
+            runtime,
             extensions,
             placement,
         } = options;
         let storage_session = match &placement {
             TaskRunnerPlacement::Driver { .. } => None,
-            TaskRunnerPlacement::Worker {
-                driver, runtime, ..
-            } => Some(WorkerStorageState::new(
+            TaskRunnerPlacement::Worker { driver, .. } => Some(WorkerStorageState::new(
                 runtime.clone(),
                 driver.core.clone(),
             )),
         };
         Self {
             session_id,
+            runtime,
             signals: Default::default(),
             deferred_running: Default::default(),
             tasks: Default::default(),
