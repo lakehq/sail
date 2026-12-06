@@ -38,7 +38,6 @@ use crate::datasource::{DeltaScanConfig, df_logical_schema};
 pub mod features;
 pub use features::{
     ChangeDataFeedSupport, ChangeDataFeedToken, ColumnMappingToken, DeletionVectorToken,
-    EnabledRowTrackingToken, RowTrackingToken, SupportedRowTrackingToken,
 };
 
 use crate::delta_log::{LogStoreRef, StorageConfig, default_logstore, resolve_version_timestamp};
@@ -57,7 +56,7 @@ use crate::snapshot::{
 use crate::spec::{
     ColumnMappingMode, CommitAction, DeltaError, DeltaError as DeltaTableError, DeltaOperation,
     DeltaResult, Protocol, SaveMode, StructType, TableFeature, contains_timestampntz_arrow,
-    contains_variant_arrow,
+    contains_variant_arrow, update_materialized_row_tracking_column_names,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 
@@ -545,7 +544,7 @@ fn catalog_managed_bootstrap_actions(
             Ok(field.column)
         })
         .collect::<Result<Vec<_>>>()?;
-    let configuration = delta_bootstrap_configuration(properties);
+    let mut configuration = delta_bootstrap_configuration(properties);
     let protocol = protocol_for_create(
         false,
         contains_timestampntz_arrow(normalized_schema.as_ref()),
@@ -558,6 +557,7 @@ fn catalog_managed_bootstrap_actions(
     )
     .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let protocol = protocol_with_catalog_managed(&protocol);
+    update_materialized_row_tracking_column_names(&protocol, None, &mut configuration);
     let mut metadata = metadata_for_create_with_struct_type(
         kernel_schema,
         partition_columns,
