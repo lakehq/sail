@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use object_store::CredentialProvider;
 use object_store::aws::AwsCredential;
-use sail_common_datafusion::catalog::{S3Endpoint, StorageAccess, StorageCredential};
+use sail_common_datafusion::catalog::{
+    S3Endpoint, StorageAccess, StorageCredential, TableStorageCredentials,
+};
 
 use super::{age, counting_fetch, key_id, now_ms, s3_credentials, stalled_fetch, wait_for_refresh};
 use crate::vended::credentials::{
@@ -181,4 +185,124 @@ async fn vended_credential_adapter_shares_single_provider_without_double_wrappin
     let mismatched = VendedCredentialAdapter::<AwsCredential>::new(shared, Some(expected));
     let err = mismatched.get_credential().await.unwrap_err().to_string();
     assert!(err.contains("another storage"), "{err}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn credential_cache_state_tracks_epoch_expiry_invalidation_and_on_change() {
+    // 1. Cold provider (`initial: None`) starts in bypass (`epoch == 0`) and advances to
+    //    `epoch == 1` on first fetch WITHOUT firing `on_change` (`prev_was_some == false`).
+    let changes = Arc::new(AtomicUsize::new(0));
+    let on_change = {
+        let changes = Arc::clone(&changes);
+        Arc::new(move || {
+            changes.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let (fetch, _) = counting_fetch(Some(now_ms() + 3_600_000));
+    let cold = VendedCredentialProvider::<AwsCredential>::try_new_with_on_change(
+        StorageAccess::Read,
+        None,
+        fetch,
+        Some(on_change),
+    )
+    .unwrap();
+    let cold_state = cold.cache_state();
+    assert_eq!(cold_state.live_epoch(&mut None), None);
+    assert_eq!(key_id(&cold).await, "Read-1");
+    assert_eq!(cold_state.live_epoch(&mut None), Some(1));
+    assert_eq!(changes.load(Ordering::SeqCst), 0);
+
+    // 2. `update_if_newer`:
+    //    - Same unexpired credential with fresher TTL -> false, epoch stays 1 (zero thrash).
+    //    - Different unexpired credential with SHORTER TTL -> true, epoch advances to 2.
+    //    - Already-expired incoming credential -> false, preserving the live refreshed credential.
+    assert!(!cold.update_if_newer(s3_credentials("Read-1", Some(now_ms() + 7_200_000))));
+    assert_eq!(cold_state.live_epoch(&mut None), Some(1));
+
+    assert!(cold.update_if_newer(s3_credentials("rotated-short", Some(now_ms() + 900_000))));
+    assert_eq!(cold_state.live_epoch(&mut None), Some(2));
+    assert_eq!(key_id(&cold).await, "rotated-short");
+
+    assert!(!cold.update_if_newer(s3_credentials("already-expired", Some(now_ms() - 1))));
+    assert_eq!(cold_state.live_epoch(&mut None), Some(2));
+    assert_eq!(key_id(&cold).await, "rotated-short");
+
+    // 3. `mark_invalidated` forces bypass immediately even when credential is unexpired.
+    cold_state.mark_invalidated();
+    assert!(cold_state.is_invalidated());
+    assert_eq!(cold_state.live_epoch(&mut None), None);
+
+    // 4. Expired initial credential bypasses until `fetch()` replaces it, bumping epoch 1 -> 2
+    //    and firing `on_change` (`prev_was_some == true`).
+    let refresh_changes = Arc::new(AtomicUsize::new(0));
+    let on_refresh_change = {
+        let refresh_changes = Arc::clone(&refresh_changes);
+        Arc::new(move || {
+            refresh_changes.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let (fetch, _) = counting_fetch(Some(now_ms() + 3_600_000));
+    let expired = VendedCredentialProvider::<AwsCredential>::try_new_with_on_change(
+        StorageAccess::Read,
+        Some(s3_credentials("expired-initial", Some(now_ms() - 1))),
+        fetch,
+        Some(on_refresh_change),
+    )
+    .unwrap();
+    let expired_state = expired.cache_state();
+    assert_eq!(expired_state.live_epoch(&mut None), None);
+    // Expired incoming credential against an already-expired credential returns false and keeps
+    // `live_epoch() == None` (Bypass) so the next I/O triggers refresh.
+    assert!(!expired.update_if_newer(s3_credentials("still-expired", Some(now_ms() - 1))));
+    assert_eq!(expired_state.live_epoch(&mut None), None);
+    assert_eq!(key_id(&expired).await, "Read-1");
+    assert_eq!(expired_state.live_epoch(&mut None), Some(2));
+    assert_eq!(refresh_changes.load(Ordering::SeqCst), 1);
+
+    // 5. Background refresh returning the SAME unexpired credential does NOT bump epoch or
+    //    fire `on_change` (zero cache thrash).
+    let same_changes = Arc::new(AtomicUsize::new(0));
+    let on_same_change = {
+        let same_changes = Arc::clone(&same_changes);
+        Arc::new(move || {
+            same_changes.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let same_fetch: crate::vended::StorageCredentialFetch = Arc::new(|_| {
+        Box::pin(async move { Ok(s3_credentials("same-key", Some(now_ms() + 3_600_000))) })
+    });
+    let same = VendedCredentialProvider::<AwsCredential>::try_new_with_on_change(
+        StorageAccess::Read,
+        Some(s3_credentials("same-key", Some(now_ms() + 60_000))),
+        same_fetch,
+        Some(on_same_change),
+    )
+    .unwrap();
+    let same_state = same.cache_state();
+    assert_eq!(same_state.live_epoch(&mut None), Some(1));
+    age(REFRESH_INTERVAL).await;
+    assert_eq!(key_id(&same).await, "same-key");
+    wait_for_refresh(&same).await;
+    assert_eq!(same_state.live_epoch(&mut None), Some(1));
+    assert_eq!(same_changes.load(Ordering::SeqCst), 0);
+
+    // 6. `StorageCredential::S3Environment` never enters permanent expired-bypass state.
+    let (env_fetch, _) = counting_fetch(None);
+    let env_provider = VendedCredentialProvider::<StorageCredential>::new_storage(
+        StorageAccess::Read,
+        Some(TableStorageCredentials {
+            credential: StorageCredential::S3Environment {
+                endpoint: S3Endpoint {
+                    url: "http://127.0.0.1:9000".to_string(),
+                    region: Some("us-east-1".to_string()),
+                    path_style_access: Some(true),
+                },
+            },
+            expires_at_ms: Some(now_ms() - 10_000),
+            access: StorageAccess::Read,
+        }),
+        env_fetch,
+        None,
+    );
+    assert_eq!(env_provider.cache_state().live_epoch(&mut None), Some(1));
 }

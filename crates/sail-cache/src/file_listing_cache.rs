@@ -10,6 +10,8 @@ use datafusion::execution::cache::{
 use log::debug;
 use moka::sync::Cache;
 
+use crate::scope::is_vended_bypass_table_ref;
+
 pub struct MokaFileListingCache {
     objects: Cache<TableScopedPath, CachedFileList>,
     ttl: Option<Duration>,
@@ -45,20 +47,32 @@ impl MokaFileListingCache {
 
 impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
     fn get(&self, k: &TableScopedPath) -> Option<CachedFileList> {
+        if is_vended_bypass_table_ref(k.table.as_ref()) {
+            return None;
+        }
         self.objects.get(k)
     }
 
     fn put(&self, key: &TableScopedPath, value: CachedFileList) -> Option<CachedFileList> {
+        if is_vended_bypass_table_ref(key.table.as_ref()) {
+            return None;
+        }
         let previous = self.objects.get(key);
         self.objects.insert(key.clone(), value);
         previous
     }
 
     fn remove(&self, k: &TableScopedPath) -> Option<CachedFileList> {
+        if is_vended_bypass_table_ref(k.table.as_ref()) {
+            return None;
+        }
         self.objects.remove(k)
     }
 
     fn contains_key(&self, k: &TableScopedPath) -> bool {
+        if is_vended_bypass_table_ref(k.table.as_ref()) {
+            return false;
+        }
         self.objects.contains_key(k)
     }
 
@@ -158,5 +172,25 @@ mod tests {
             cache.get(&key).unwrap().files.first().unwrap().clone(),
             meta.clone()
         );
+
+        // Vended bypass table references short-circuit without polluting Moka.
+        let bypass_cache = MokaFileListingCache::new(None, None);
+        let bypass_key = TableScopedPath {
+            table: Some(TableReference::bare(format!(
+                "{}1",
+                crate::scope::VENDED_BYPASS_TABLE_PREFIX
+            ))),
+            path: meta.location.clone(),
+        };
+        assert!(
+            bypass_cache
+                .put(&bypass_key, CachedFileList::new(vec![meta]))
+                .is_none()
+        );
+        assert!(bypass_cache.get(&bypass_key).is_none());
+        assert!(!bypass_cache.contains_key(&bypass_key));
+        assert!(bypass_cache.remove(&bypass_key).is_none());
+        assert_eq!(bypass_cache.len(), 0);
+        assert!(bypass_cache.list_entries().is_empty());
     }
 }

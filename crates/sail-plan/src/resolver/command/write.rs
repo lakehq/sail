@@ -834,10 +834,14 @@ impl PlanResolver<'_> {
                             .await
                         {
                             Ok(replacement) => Some(replacement),
-                            Err(CatalogError::AlreadyExists(_, _))
+                            Err(err @ CatalogError::AlreadyExists(_, _))
                                 if matches!(mode, WriteMode::IgnoreIfExists) =>
                             {
-                                return Ok(LogicalPlanBuilder::empty(false).build()?);
+                                match manager.get_table(&catalog_table).await {
+                                    Ok(_) => return Ok(LogicalPlanBuilder::empty(false).build()?),
+                                    Err(CatalogError::NotFound(_, _)) => return Err(err.into()),
+                                    Err(e) => return Err(e.into()),
+                                }
                             }
                             Err(CatalogError::AlreadyExists(_, _))
                                 if matches!(

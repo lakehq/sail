@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+# ruff: noqa: S608
+
 """End-to-end Iceberg REST vended credentials tests against real Lakekeeper + Silo STS.
 
 Lakekeeper v0.15.1 is configured with ``sts-enabled: true`` and
@@ -44,6 +46,7 @@ from pysail.tests._dev.spark.catalog.iceberg._vended_helpers import (
     exercise_vended_crud_lifecycle,
     fetch_raw_credentials,
     fetch_raw_table,
+    unique_name,
 )
 from pysail.tests._dev.spark.catalog.iceberg.conftest import (
     LAKEKEEPER_PROJECT_ID,
@@ -244,3 +247,111 @@ def test_lakekeeper_sts_cross_table_isolation_and_drop_eviction(
         lakekeeper_vended_stack.silo,
         prefix="lk_iso",
     )
+
+
+def _assert_location_already_taken(exc_info: pytest.ExceptionInfo[BaseException]) -> None:
+    err = str(exc_info.value)
+    lower = err.lower()
+    assert "locationalreadytaken" in lower or "already taken" in lower, err
+    assert "table already exists" not in lower, err
+
+
+def test_lakekeeper_location_already_taken_and_if_not_exists_conflict(
+    spark: SparkSession,
+    lakekeeper_vended_stack: _LakekeeperVendedStack,
+) -> None:
+    """Verify Lakekeeper HTTP 409 LocationAlreadyTaken never misclassifies as AlreadyExists."""
+    ns = unique_name("lk_loc")
+    owner_name = unique_name("owner")
+    owner = f"sail.{ns}.{owner_name}"
+
+    spark.sql(f"CREATE NAMESPACE sail.{ns}").collect()
+    try:
+        spark.sql(f"CREATE TABLE {owner} USING iceberg AS SELECT CAST(1 AS BIGINT) AS id, 'keep' AS label").collect()
+        assert [(r.id, r.label) for r in spark.sql(f"SELECT id, label FROM {owner}").collect()] == [(1, "keep")]
+
+        owner_meta = lakekeeper_vended_stack.load_raw_table(ns, owner_name)
+        owner_loc = owner_meta["metadata"]["location"]
+        assert isinstance(owner_loc, str) and owner_loc
+        child_loc = f"{owner_loc.rstrip('/')}/child"
+
+        conflict_df = spark.sql("SELECT CAST(2 AS BIGINT) AS id, 'bad' AS label")
+
+        conflict_ops = [
+            (
+                unique_name("ctas_ine_owner"),
+                lambda target: spark.sql(
+                    f"CREATE TABLE IF NOT EXISTS {target} USING iceberg LOCATION '{owner_loc}' "
+                    "AS SELECT CAST(2 AS BIGINT) AS id, 'bad' AS label"
+                ).collect(),
+            ),
+            (
+                unique_name("ctas_ine_child"),
+                lambda target: spark.sql(
+                    f"CREATE TABLE IF NOT EXISTS {target} USING iceberg LOCATION '{child_loc}' "
+                    "AS SELECT CAST(2 AS BIGINT) AS id, 'bad' AS label"
+                ).collect(),
+            ),
+            (
+                unique_name("save_ignore_owner"),
+                lambda target: (
+                    conflict_df.write.format("iceberg").mode("ignore").option("path", owner_loc).saveAsTable(target)
+                ),
+            ),
+            (
+                unique_name("save_append_owner"),
+                lambda target: (
+                    conflict_df.write.format("iceberg").mode("append").option("path", owner_loc).saveAsTable(target)
+                ),
+            ),
+            (
+                unique_name("ctas_plain_owner"),
+                lambda target: spark.sql(
+                    f"CREATE TABLE {target} USING iceberg LOCATION '{owner_loc}' "
+                    "AS SELECT CAST(2 AS BIGINT) AS id, 'bad' AS label"
+                ).collect(),
+            ),
+            (
+                unique_name("ddl_plain_owner"),
+                lambda target: spark.sql(
+                    f"CREATE TABLE {target} (id BIGINT) USING iceberg LOCATION '{owner_loc}'"
+                ).collect(),
+            ),
+            (
+                unique_name("ddl_ine_owner"),
+                lambda target: spark.sql(
+                    f"CREATE TABLE IF NOT EXISTS {target} (id BIGINT) USING iceberg LOCATION '{owner_loc}'"
+                ).collect(),
+            ),
+        ]
+
+        for target_name, op in conflict_ops:
+            target = f"sail.{ns}.{target_name}"
+            with pytest.raises(Exception) as exc_info:  # noqa: PT011
+                op(target)
+            _assert_location_already_taken(exc_info)
+
+            listed = [row.tableName for row in spark.sql(f"SHOW TABLES IN sail.{ns}").collect()]
+            assert listed == [owner_name], f"{target_name} leaked into SHOW TABLES: {listed}"
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql(f"SELECT * FROM {target}").collect()
+            assert [(r.id, r.label) for r in spark.sql(f"SELECT id, label FROM {owner}").collect()] == [(1, "keep")]
+
+        # Genuine existing-table IF NOT EXISTS / mode="ignore" succeed as no-ops preserving rows.
+        spark.sql(
+            f"CREATE TABLE IF NOT EXISTS {owner} USING iceberg AS SELECT CAST(99 AS BIGINT) AS id, 'noop' AS label"
+        ).collect()
+        spark.sql("SELECT CAST(99 AS BIGINT) AS id, 'noop' AS label").write.format("iceberg").mode(
+            "ignore"
+        ).saveAsTable(owner)
+        assert [(r.id, r.label) for r in spark.sql(f"SELECT id, label FROM {owner}").collect()] == [(1, "keep")]
+
+        # Duplicate CREATE TABLE / CTAS on an existing table still fails with AlreadyExists.
+        with pytest.raises(Exception, match=r"(?i)already exists"):
+            spark.sql(f"CREATE TABLE {owner} (id BIGINT, label STRING) USING iceberg").collect()
+        with pytest.raises(Exception, match=r"(?i)already exists"):
+            spark.sql(
+                f"CREATE TABLE {owner} USING iceberg AS SELECT CAST(99 AS BIGINT) AS id, 'dup' AS label"
+            ).collect()
+    finally:
+        spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns} CASCADE").collect()

@@ -160,3 +160,50 @@ def test_empty_replacement_publishes_current_snapshot(spark, lakekeeper_endpoint
         assert spark.table(table).select("value").collect() == [(2,)]
     finally:
         spark.sql(f"DROP TABLE {table}")
+
+
+def test_lakekeeper_location_already_taken(
+    spark: SparkSession,
+    lakekeeper_endpoint: str,
+    lakekeeper_warehouse_id: str,
+) -> None:
+    owner_name = "location_conflict_owner"
+    owner = f"sail.{NAMESPACE}.{owner_name}"
+    targets = [
+        ("location_conflict_ddl", "CREATE TABLE {target} (id BIGINT) USING iceberg LOCATION '{loc}'"),
+        ("location_conflict_ddl_ine", "CREATE TABLE IF NOT EXISTS {target} (id BIGINT) USING iceberg LOCATION '{loc}'"),
+        ("location_conflict_ctas", "CREATE TABLE {target} USING iceberg LOCATION '{loc}' AS SELECT 2 AS id"),
+        (
+            "location_conflict_ctas_ine",
+            "CREATE TABLE IF NOT EXISTS {target} USING iceberg LOCATION '{loc}' AS SELECT 2 AS id",
+        ),
+    ]
+
+    spark.sql(f"DROP TABLE IF EXISTS {owner}")
+    for target_name, _ in targets:
+        spark.sql(f"DROP TABLE IF EXISTS sail.{NAMESPACE}.{target_name}")
+
+    try:
+        spark.sql(f"CREATE TABLE {owner} USING iceberg AS SELECT 1 AS id")  # noqa: S608
+        owner_loc = _load_lakekeeper_table(lakekeeper_endpoint, lakekeeper_warehouse_id, owner)["metadata"]["location"]
+        assert isinstance(owner_loc, str) and owner_loc
+
+        for target_name, sql_template in targets:
+            target = f"sail.{NAMESPACE}.{target_name}"
+            with pytest.raises(Exception) as exc_info:  # noqa: PT011
+                spark.sql(sql_template.format(target=target, loc=owner_loc)).collect()
+            err = str(exc_info.value)
+            lower = err.lower()
+            assert "locationalreadytaken" in lower or "already taken" in lower, err
+            assert "table already exists" not in lower, err
+
+            listed = {row.tableName for row in spark.sql(f"SHOW TABLES IN sail.{NAMESPACE}").collect()}
+            assert target_name not in listed, f"{target_name} leaked into SHOW TABLES: {listed}"
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql(f"SELECT * FROM {target}").collect()  # noqa: S608
+
+        assert spark.table(owner).select("id").collect() == [(1,)]
+    finally:
+        for target_name, _ in targets:
+            spark.sql(f"DROP TABLE IF EXISTS sail.{NAMESPACE}.{target_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {owner}")

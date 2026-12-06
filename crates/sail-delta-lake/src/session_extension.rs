@@ -5,6 +5,7 @@ use std::sync::Arc;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result};
 use moka::future::Cache as FutureCache;
+use sail_cache::scope::{TableCacheScope, vended_table_cache_scope};
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use url::Url;
 
@@ -64,16 +65,35 @@ impl DeltaTableCache {
         lakehouse_table: Option<&LakehouseExecutionContext>,
     ) -> Result<Arc<CachedTable>> {
         let lakehouse_table = catalog_managed_commit_context(lakehouse_table);
-        let vended_scope = sail_cache::scope::vended_table_cache_scope(context, table_url);
-        let key = TableCacheKey::new(table_url, version, lakehouse_table, vended_scope);
-        let table_url = table_url.clone();
-        let lakehouse_table = lakehouse_table.cloned();
-        self.cache
-            .try_get_with(key, async move {
-                load_table_uncached(context, &table_url, version, lakehouse_table.as_ref()).await
-            })
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))
+        let pre_scope = match vended_table_cache_scope(context, table_url) {
+            TableCacheScope::Ambient => Some(None),
+            TableCacheScope::Scoped(scope) => Some(Some(scope)),
+            TableCacheScope::Bypass => None,
+        };
+        if let Some(vended_scope) = pre_scope {
+            let key = TableCacheKey::new(table_url, version, lakehouse_table, vended_scope);
+            let table_url = table_url.clone();
+            let lakehouse_table = lakehouse_table.cloned();
+            return self
+                .cache
+                .try_get_with(key, async move {
+                    load_table_uncached(context, &table_url, version, lakehouse_table.as_ref())
+                        .await
+                })
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)));
+        }
+        let loaded = load_table_uncached(context, table_url, version, lakehouse_table).await?;
+        let post_scope = match vended_table_cache_scope(context, table_url) {
+            TableCacheScope::Ambient => Some(None),
+            TableCacheScope::Scoped(scope) => Some(Some(scope)),
+            TableCacheScope::Bypass => None,
+        };
+        if let Some(vended_scope) = post_scope {
+            let key = TableCacheKey::new(table_url, version, lakehouse_table, vended_scope);
+            self.cache.insert(key, Arc::clone(&loaded)).await;
+        }
+        Ok(loaded)
     }
 }
 

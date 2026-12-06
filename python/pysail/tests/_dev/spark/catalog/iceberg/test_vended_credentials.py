@@ -142,6 +142,10 @@ class _TableVendPolicy:
     refresh_endpoint_override: str | None = None
     # Inject an error status on table commit (POST /tables/{table} or POST /transactions/commit).
     fail_commit_status: int | None = None
+    # Simulate a concurrent-create race: return 404 on GET /tables/{table} until the first
+    # `stage-create: true` POST /tables arrives, then clear the flag and forward to upstream
+    # so the real Iceberg REST catalog returns 409 AlreadyExistsException.
+    hide_table_until_stage_create: bool = False
     # Internal state protected by proxy lock.
     stamped_expiry_ms: int | None = None
     delegated_loads: int = 0
@@ -208,6 +212,19 @@ class _VendingProxy:
             if policy is not None:
                 return policy
         return _TableVendPolicy(mode=self.default_vend_mode)
+
+    def should_hide_table_for_race(self, table: str) -> bool:
+        with self._lock:
+            policy = self._policies.get(table)
+            return bool(policy is not None and policy.hide_table_until_stage_create)
+
+    def consume_hide_table_for_race(self, table: str) -> bool:
+        with self._lock:
+            policy = self._policies.get(table)
+            if policy is not None and policy.hide_table_until_stage_create:
+                policy.hide_table_until_stage_create = False
+                return True
+            return False
 
     def stamped_expiry_ms(self, table: str) -> int | None:
         with self._lock:
@@ -660,6 +677,15 @@ def _vending_proxy(
                 and parts[1] == "namespaces"
                 and parts[3] == "tables"
             ):
+                if proxy.should_hide_table_for_race(parts[4]):
+                    err_obj = {
+                        "error": {
+                            "message": f"Table does not exist: {parts[2]}.{parts[4]}",
+                            "type": "NoSuchTableException",
+                            "code": 404,
+                        }
+                    }
+                    return 404, json.dumps(err_obj).encode()
                 policy = proxy.get_policy(parts[4])
                 if policy.load_table_malformed_200_body is not None:
                     return 200, policy.load_table_malformed_200_body
@@ -691,6 +717,8 @@ def _vending_proxy(
                 and parsed_body.get("stage-create") is True
                 and isinstance(parsed_body.get("name"), str)
             ):
+                if proxy.consume_hide_table_for_race(parsed_body["name"]):
+                    return None
                 policy = proxy.get_policy(parsed_body["name"])
                 if policy.fail_stage_create_error is not None:
                     code, err_type, msg = policy.fail_stage_create_error
@@ -3059,4 +3087,120 @@ def test_clamping_remote_signing_eviction_and_raw_paths(
         for name in all_names:
             vending_catalog.clear_policy(name)
         for tbl in all_tables:
+            spark.sql(f"DROP TABLE IF EXISTS {tbl}").collect()
+
+
+def test_stage_create_409_classification_and_ignore_if_exists_race(
+    spark: SparkSession,
+    vending_catalog: _VendingProxy,
+) -> None:
+    """Verify staged CTAS HTTP 409 classification and IgnoreIfExists race verification."""
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {NAMESPACE}").collect()
+    race_name = _unique_name("stage_race")
+    ghost_name = _unique_name("stage_ghost_409")
+    loc_name = _unique_name("stage_loc_409")
+
+    race_tbl = f"{NAMESPACE}.{race_name}"
+    ghost_tbl = f"{NAMESPACE}.{ghost_name}"
+    loc_tbl = f"{NAMESPACE}.{loc_name}"
+
+    try:
+        # 1. Genuine concurrent 409 AlreadyExistsException race on `stage-create: true`:
+        # pre-race GET returns 404, real iceberg-rest-fixture returns 409 AlreadyExistsException
+        # on stage-create, then follow-up GET confirms the winner table exists -> no-op.
+        spark.sql(f"CREATE TABLE {race_tbl} (id BIGINT) USING iceberg").collect()
+        spark.sql(f"INSERT INTO {race_tbl} VALUES (7)").collect()
+        assert [r.id for r in spark.sql(f"SELECT id FROM {race_tbl}").collect()] == [7]
+
+        vending_catalog.set_policy(race_name, _TableVendPolicy(hide_table_until_stage_create=True))
+        start = vending_catalog.mark()
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {race_tbl} USING iceberg AS SELECT CAST(99 AS BIGINT) AS id").collect()
+        assert (f"{NAMESPACE}/tables", race_name, True, 409, DELEGATION_VALUE) in _create_table_requests(
+            vending_catalog, start
+        )
+        assert any(
+            req_path == f"{NAMESPACE}/tables/{race_name}" and status == 200
+            for req_path, status, _ in _load_table_requests(vending_catalog, start)
+        )
+        assert [r.id for r in spark.sql(f"SELECT id FROM {race_tbl}").collect()] == [7]
+
+        vending_catalog.set_policy(race_name, _TableVendPolicy(hide_table_until_stage_create=True))
+        start = vending_catalog.mark()
+        spark.sql("SELECT CAST(88 AS BIGINT) AS id").write.format("iceberg").mode("ignore").saveAsTable(race_tbl)
+        assert (f"{NAMESPACE}/tables", race_name, True, 409, DELEGATION_VALUE) in _create_table_requests(
+            vending_catalog, start
+        )
+        assert any(
+            req_path == f"{NAMESPACE}/tables/{race_name}" and status == 200
+            for req_path, status, _ in _load_table_requests(vending_catalog, start)
+        )
+        assert [r.id for r in spark.sql(f"SELECT id FROM {race_tbl}").collect()] == [7]
+        vending_catalog.clear_policy(race_name)
+
+        # 2. Defense-in-depth: 409 AlreadyExistsException when the target table does not exist
+        # must fail (never silently succeed) and leave no table.
+        vending_catalog.set_policy(
+            ghost_name,
+            _TableVendPolicy(fail_stage_create_error=(409, "AlreadyExistsException", "spurious already exists")),
+        )
+        start = vending_catalog.mark()
+        with pytest.raises(Exception, match=r"(?i)already exists"):
+            spark.sql(
+                f"CREATE TABLE IF NOT EXISTS {ghost_tbl} USING iceberg AS SELECT CAST(1 AS BIGINT) AS id"
+            ).collect()
+        assert (f"{NAMESPACE}/tables", ghost_name, True, 409, DELEGATION_VALUE) in _create_table_requests(
+            vending_catalog, start
+        )
+
+        start = vending_catalog.mark()
+        with pytest.raises(Exception, match=r"(?i)already exists"):
+            spark.sql("SELECT CAST(1 AS BIGINT) AS id").write.format("iceberg").mode("ignore").saveAsTable(ghost_tbl)
+        assert (f"{NAMESPACE}/tables", ghost_name, True, 409, DELEGATION_VALUE) in _create_table_requests(
+            vending_catalog, start
+        )
+        vending_catalog.clear_policy(ghost_name)
+
+        listed = {row.tableName for row in spark.sql(f"SHOW TABLES IN {NAMESPACE}").collect()}
+        assert ghost_name not in listed, listed
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql(f"SELECT * FROM {ghost_tbl}").collect()
+
+        # 3. Non-already-exists 409 LocationAlreadyTaken fails both plain and IF NOT EXISTS CTAS
+        # (and mode="ignore") with LocationAlreadyTaken, never "Table already exists".
+        vending_catalog.set_policy(
+            loc_name,
+            _TableVendPolicy(
+                fail_stage_create_error=(
+                    409,
+                    "LocationAlreadyTaken",
+                    "Location s3://icebergdata/taken is already taken",
+                )
+            ),
+        )
+        for op in (
+            lambda: spark.sql(f"CREATE TABLE {loc_tbl} USING iceberg AS SELECT CAST(1 AS BIGINT) AS id").collect(),
+            lambda: spark.sql(
+                f"CREATE TABLE IF NOT EXISTS {loc_tbl} USING iceberg AS SELECT CAST(1 AS BIGINT) AS id"
+            ).collect(),
+            lambda: spark.sql("SELECT CAST(1 AS BIGINT) AS id")
+            .write.format("iceberg")
+            .mode("ignore")
+            .saveAsTable(loc_tbl),
+        ):
+            with pytest.raises(Exception) as exc_info:  # noqa: PT011
+                op()
+            err = str(exc_info.value)
+            lower = err.lower()
+            assert "locationalreadytaken" in lower or "already taken" in lower, err
+            assert "table already exists" not in lower, err
+        vending_catalog.clear_policy(loc_name)
+
+        listed = {row.tableName for row in spark.sql(f"SHOW TABLES IN {NAMESPACE}").collect()}
+        assert loc_name not in listed, listed
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql(f"SELECT * FROM {loc_tbl}").collect()
+    finally:
+        for name in (race_name, ghost_name, loc_name):
+            vending_catalog.clear_policy(name)
+        for tbl in (race_tbl, ghost_tbl, loc_tbl):
             spark.sql(f"DROP TABLE IF EXISTS {tbl}").collect()
