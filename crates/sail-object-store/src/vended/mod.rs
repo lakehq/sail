@@ -1296,19 +1296,18 @@ impl VendedObjectStores {
                 return;
             };
             let mut session = lock_unpoisoned(&session_lock);
-            let is_current_route = session.routes.get(&session_key).is_some_and(|route| {
-                route
-                    .credentials
-                    .as_ref()
-                    .is_some_and(|creds| Arc::ptr_eq(creds, &expected_creds))
-            });
-            if !is_current_route {
+            let version = session.version.saturating_add(1);
+            let Some(route) = session.routes.get_mut(&session_key) else {
+                return;
+            };
+            if !route
+                .credentials
+                .as_ref()
+                .is_some_and(|creds| Arc::ptr_eq(creds, &expected_creds))
+            {
                 return;
             }
-            let version = session.version.saturating_add(1);
-            if let Some(route) = session.routes.get_mut(&session_key) {
-                route.version = version;
-            }
+            route.version = version;
             session.version = version;
             session.snapshot = None;
             routes_version.store(version, Ordering::Release);
@@ -1365,19 +1364,15 @@ impl VendedObjectStores {
             let Some(route) = session.routes.get(&key) else {
                 return false;
             };
+            let Some(creds) = route.credentials.as_ref() else {
+                return false;
+            };
             if route.read_not_issued.is_some()
-                || route.credentials.is_none()
+                || creds.read.cache_state().is_invalidated()
                 || !route
                     .kind
                     .as_ref()
                     .is_some_and(|k| k.is_for_storage_of(&entry.initial.credential))
-            {
-                return false;
-            }
-            if route
-                .credentials
-                .as_ref()
-                .is_some_and(|creds| creds.read.cache_state().is_invalidated())
             {
                 return false;
             }
@@ -1397,14 +1392,20 @@ impl VendedObjectStores {
             return false;
         }
 
-        let mut updated_entries = Vec::with_capacity(prepared.len());
+        let now = tokio::time::Instant::now();
+        let mut changed_keys = Vec::new();
+        let mut any_write_not_issued_remaining = false;
+
         for entry in prepared {
             let key = (owner_key.clone(), entry.place.clone());
-            let Some(route) = session.routes.get(&key) else {
-                return false;
+            let Some(store) = stores.get_by_url(&entry.location) else {
+                continue;
+            };
+            let Some(route) = session.routes.get_mut(&key) else {
+                continue;
             };
             let Some(credentials) = route.credentials.as_ref() else {
-                return false;
+                continue;
             };
             let cred_changed = credentials.update_initial(entry.initial.clone());
             let wrapped_fetch = self.wrap_storage_changed_fetch(
@@ -1414,20 +1415,6 @@ impl VendedObjectStores {
                 Arc::downgrade(credentials),
             );
             credentials.set_fetch(wrapped_fetch);
-            updated_entries.push((key, cred_changed));
-        }
-
-        let now = tokio::time::Instant::now();
-        let mut changed_keys = Vec::new();
-        let mut any_write_not_issued_remaining = false;
-
-        for (entry, (key, cred_changed)) in prepared.iter().zip(updated_entries) {
-            let Some(store) = stores.get_by_url(&entry.location) else {
-                continue;
-            };
-            let Some(route) = session.routes.get_mut(&key) else {
-                continue;
-            };
 
             if route.write_not_issued.is_some() {
                 let should_restore_write = entry.initial.access == StorageAccess::ReadWrite
@@ -1851,7 +1838,7 @@ impl VendedObjectStores {
                                 continue;
                             }
                             if let (Some(store), Ok(route_prefix)) = (
-                                stores.get(&Self::key(&route.location)),
+                                stores.get_by_url(&route.location),
                                 Self::prefix(&route.location),
                             ) && store.overlay_write_not_issued(
                                 &route_prefix,
@@ -1881,7 +1868,7 @@ impl VendedObjectStores {
                     if let Some(route) = session.routes.get_mut(&session_key)
                         && route.credentials.is_none()
                         && route.read_not_issued.is_some()
-                        && let Some(store) = stores.get(&Self::key(&route.location))
+                        && let Some(store) = stores.get_by_url(&route.location)
                         && self.is_not_issued_active(
                             store,
                             &prefix,
@@ -1920,7 +1907,7 @@ impl VendedObjectStores {
                     if let Some(route) = session.routes.get_mut(&session_key)
                         && route.credentials.is_none()
                         && route.write_not_issued.is_some()
-                        && let Some(store) = stores.get(&Self::key(&route.location))
+                        && let Some(store) = stores.get_by_url(&route.location)
                         && self.is_not_issued_active(
                             store,
                             &prefix,
@@ -2394,7 +2381,7 @@ impl VendedObjectStores {
             if let Some(removed) = session.routes.remove(&key) {
                 let (owner, _) = key;
                 if let (Some(store), Ok(prefix)) = (
-                    stores.get(&Self::key(&removed.location)),
+                    stores.get_by_url(&removed.location),
                     Self::prefix(&removed.location),
                 ) {
                     store.remove_route(&prefix, &owner);

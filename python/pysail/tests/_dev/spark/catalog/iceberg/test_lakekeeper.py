@@ -184,9 +184,10 @@ def test_lakekeeper_location_already_taken(
         spark.sql(f"DROP TABLE IF EXISTS sail.{NAMESPACE}.{target_name}")
 
     try:
-        spark.sql(f"CREATE TABLE {owner} USING iceberg AS SELECT 1 AS id")  # noqa: S608
+        spark.sql(f"CREATE TABLE {owner} USING iceberg AS SELECT 1 AS id")
         owner_loc = _load_lakekeeper_table(lakekeeper_endpoint, lakekeeper_warehouse_id, owner)["metadata"]["location"]
-        assert isinstance(owner_loc, str) and owner_loc
+        assert isinstance(owner_loc, str)
+        assert owner_loc
 
         for target_name, sql_template in targets:
             target = f"sail.{NAMESPACE}.{target_name}"

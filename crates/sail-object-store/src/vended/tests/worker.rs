@@ -773,6 +773,23 @@ async fn global_not_issued_pruning_does_not_preserve_expired_write_overlay_on_re
     assert_eq!(route_for(&driver, "table_a").write_not_issued, None);
 }
 
+#[track_caller]
+fn assert_route_epoch(policy: &RouteCachePolicy, expected_epoch: u64) {
+    assert!(
+        matches!(
+            policy,
+            RouteCachePolicy::Scoped(RouteCacheScope::Route {
+                token: RouteReadToken {
+                    credential_epoch,
+                    ..
+                },
+                ..
+            }) if *credential_epoch == expected_epoch
+        ),
+        "expected route epoch {expected_epoch}, got {policy:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn driver_on_change_storage_changed_and_worker_cold_bypass_lifecycle() {
     let location = Url::parse("memory:///warehouse/cache_iso").unwrap();
@@ -794,20 +811,7 @@ async fn driver_on_change_storage_changed_and_worker_cold_bypass_lifecycle() {
     let v1 = driver.routes().unwrap();
     assert_eq!(v1.version, 1);
 
-    let driver_policy_1 = driver.read_route_cache_policy(&location, &file_path);
-    assert!(
-        matches!(
-            driver_policy_1,
-            RouteCachePolicy::Scoped(RouteCacheScope::Route {
-                token: RouteReadToken {
-                    credential_epoch: 1,
-                    ..
-                },
-                ..
-            })
-        ),
-        "expected driver epoch 1, got {driver_policy_1:?}"
-    );
+    assert_route_epoch(&driver.read_route_cache_policy(&location, &file_path), 1);
 
     // 1. Worker starts cold (`Bypass`) before first I/O, then moves to `Scoped(epoch 1)` after I/O.
     let worker = provider_stores();
@@ -821,19 +825,7 @@ async fn driver_on_change_storage_changed_and_worker_cold_bypass_lifecycle() {
     let worker_store = worker_registry.get_store(&location).unwrap();
     let _ = worker_store.get(&file_path).await;
     let worker_policy_1 = worker.read_route_cache_policy(&location, &file_path);
-    assert!(
-        matches!(
-            worker_policy_1,
-            RouteCachePolicy::Scoped(RouteCacheScope::Route {
-                token: RouteReadToken {
-                    credential_epoch: 1,
-                    ..
-                },
-                ..
-            })
-        ),
-        "expected worker epoch 1 after first I/O, got {worker_policy_1:?}"
-    );
+    assert_route_epoch(&worker_policy_1, 1);
 
     // 2. Driver `fetch()` rotating k1 -> Read-1 fires `on_change`, bumping driver epoch 1 -> 2
     //    AND bumping `routes_version` so workers replace the route on the next `apply_routes`.
@@ -847,20 +839,7 @@ async fn driver_on_change_storage_changed_and_worker_cold_bypass_lifecycle() {
     let refreshed = driver.credentials(&req).await.unwrap();
     assert_eq!(refreshed, s3_credentials("Read-1", Some(long_expiry)));
     assert_eq!(driver.routes_version(), 2);
-    let driver_policy_2 = driver.read_route_cache_policy(&location, &file_path);
-    assert!(
-        matches!(
-            driver_policy_2,
-            RouteCachePolicy::Scoped(RouteCacheScope::Route {
-                token: RouteReadToken {
-                    credential_epoch: 2,
-                    ..
-                },
-                ..
-            })
-        ),
-        "expected driver epoch 2 after fetch rotation, got {driver_policy_2:?}"
-    );
+    assert_route_epoch(&driver.read_route_cache_policy(&location, &file_path), 2);
 
     let v2 = driver.routes().unwrap();
     assert_eq!(v2.version, 2);
@@ -890,16 +869,7 @@ async fn driver_on_change_storage_changed_and_worker_cold_bypass_lifecycle() {
         )
         .unwrap();
     assert_eq!(driver.routes_version(), 3);
-    assert!(matches!(
-        driver.read_route_cache_policy(&location, &file_path),
-        RouteCachePolicy::Scoped(RouteCacheScope::Route {
-            token: RouteReadToken {
-                credential_epoch: 3,
-                ..
-            },
-            ..
-        })
-    ));
+    assert_route_epoch(&driver.read_route_cache_policy(&location, &file_path), 3);
 
     driver
         .install_all(
@@ -926,16 +896,7 @@ async fn driver_on_change_storage_changed_and_worker_cold_bypass_lifecycle() {
         )
         .unwrap();
     assert_eq!(driver.routes_version(), 3);
-    assert!(matches!(
-        driver.read_route_cache_policy(&location, &file_path),
-        RouteCachePolicy::Scoped(RouteCacheScope::Route {
-            token: RouteReadToken {
-                credential_epoch: 3,
-                ..
-            },
-            ..
-        })
-    ));
+    assert_route_epoch(&driver.read_route_cache_policy(&location, &file_path), 3);
 
     driver
         .install(

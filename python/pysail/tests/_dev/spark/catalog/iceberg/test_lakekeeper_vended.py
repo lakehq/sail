@@ -272,7 +272,8 @@ def test_lakekeeper_location_already_taken_and_if_not_exists_conflict(
 
         owner_meta = lakekeeper_vended_stack.load_raw_table(ns, owner_name)
         owner_loc = owner_meta["metadata"]["location"]
-        assert isinstance(owner_loc, str) and owner_loc
+        assert isinstance(owner_loc, str)
+        assert owner_loc
         child_loc = f"{owner_loc.rstrip('/')}/child"
 
         conflict_df = spark.sql("SELECT CAST(2 AS BIGINT) AS id, 'bad' AS label")

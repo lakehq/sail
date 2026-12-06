@@ -12,8 +12,8 @@ use sail_common_datafusion::catalog::{
 
 use super::{age, counting_fetch, key_id, now_ms, s3_credentials, stalled_fetch, wait_for_refresh};
 use crate::vended::credentials::{
-    DEFAULT_LIFETIME, FAILURE_BACKOFF, REFRESH_INTERVAL, VendedCredentialAdapter,
-    VendedCredentialProvider,
+    CredentialChangeCallback, DEFAULT_LIFETIME, FAILURE_BACKOFF, REFRESH_INTERVAL,
+    VendedCredentialAdapter, VendedCredentialProvider,
 };
 
 #[tokio::test(start_paused = true)]
@@ -187,17 +187,22 @@ async fn vended_credential_adapter_shares_single_provider_without_double_wrappin
     assert!(err.contains("another storage"), "{err}");
 }
 
-#[tokio::test(start_paused = true)]
-async fn credential_cache_state_tracks_epoch_expiry_invalidation_and_on_change() {
-    // 1. Cold provider (`initial: None`) starts in bypass (`epoch == 0`) and advances to
-    //    `epoch == 1` on first fetch WITHOUT firing `on_change` (`prev_was_some == false`).
+fn counting_on_change() -> (CredentialChangeCallback, Arc<AtomicUsize>) {
     let changes = Arc::new(AtomicUsize::new(0));
-    let on_change = {
+    let on_change: CredentialChangeCallback = {
         let changes = Arc::clone(&changes);
         Arc::new(move || {
             changes.fetch_add(1, Ordering::SeqCst);
         })
     };
+    (on_change, changes)
+}
+
+#[tokio::test(start_paused = true)]
+async fn credential_cache_state_tracks_epoch_expiry_invalidation_and_on_change() {
+    // 1. Cold provider (`initial: None`) starts in bypass (`epoch == 0`) and advances to
+    //    `epoch == 1` on first fetch WITHOUT firing `on_change` (`prev_was_some == false`).
+    let (on_change, changes) = counting_on_change();
     let (fetch, _) = counting_fetch(Some(now_ms() + 3_600_000));
     let cold = VendedCredentialProvider::<AwsCredential>::try_new_with_on_change(
         StorageAccess::Read,
@@ -234,13 +239,7 @@ async fn credential_cache_state_tracks_epoch_expiry_invalidation_and_on_change()
 
     // 4. Expired initial credential bypasses until `fetch()` replaces it, bumping epoch 1 -> 2
     //    and firing `on_change` (`prev_was_some == true`).
-    let refresh_changes = Arc::new(AtomicUsize::new(0));
-    let on_refresh_change = {
-        let refresh_changes = Arc::clone(&refresh_changes);
-        Arc::new(move || {
-            refresh_changes.fetch_add(1, Ordering::SeqCst);
-        })
-    };
+    let (on_refresh_change, refresh_changes) = counting_on_change();
     let (fetch, _) = counting_fetch(Some(now_ms() + 3_600_000));
     let expired = VendedCredentialProvider::<AwsCredential>::try_new_with_on_change(
         StorageAccess::Read,
@@ -261,13 +260,7 @@ async fn credential_cache_state_tracks_epoch_expiry_invalidation_and_on_change()
 
     // 5. Background refresh returning the SAME unexpired credential does NOT bump epoch or
     //    fire `on_change` (zero cache thrash).
-    let same_changes = Arc::new(AtomicUsize::new(0));
-    let on_same_change = {
-        let same_changes = Arc::clone(&same_changes);
-        Arc::new(move || {
-            same_changes.fetch_add(1, Ordering::SeqCst);
-        })
-    };
+    let (on_same_change, same_changes) = counting_on_change();
     let same_fetch: crate::vended::StorageCredentialFetch = Arc::new(|_| {
         Box::pin(async move { Ok(s3_credentials("same-key", Some(now_ms() + 3_600_000))) })
     });

@@ -137,6 +137,22 @@ fn base_cache_scope<'a, C: CacheScopeContext + ?Sized>(
     }
 }
 
+#[inline]
+fn resolve_cache_scope<'a, C: CacheScopeContext + ?Sized>(
+    object_store_url: &'a ObjectStoreUrl,
+    ctx: &C,
+    policy: RouteCachePolicy,
+) -> Option<Cow<'a, str>> {
+    match policy {
+        RouteCachePolicy::Ambient => Some(base_cache_scope(object_store_url, ctx)),
+        RouteCachePolicy::Scoped(route) => {
+            let base = base_cache_scope(object_store_url, ctx);
+            Some(Cow::Owned(format!("{base} {route}")))
+        }
+        RouteCachePolicy::Bypass => None,
+    }
+}
+
 /// Returns a cache key for `path` in the object store at `object_store_url` in `ctx`,
 /// isolated by any active vended read route covering `path`, or `None` when the cache
 /// must be bypassed.
@@ -152,14 +168,7 @@ pub fn try_scoped_path<C: CacheScopeContext + ?Sized>(
         .map_or(RouteCachePolicy::Ambient, |stores| {
             stores.read_route_cache_policy(object_store_url.as_ref(), path)
         });
-    let scope = match policy {
-        RouteCachePolicy::Ambient => base_cache_scope(object_store_url, ctx),
-        RouteCachePolicy::Scoped(route) => {
-            let base = base_cache_scope(object_store_url, ctx);
-            Cow::Owned(format!("{base} {route}"))
-        }
-        RouteCachePolicy::Bypass => return None,
-    };
+    let scope = resolve_cache_scope(object_store_url, ctx, policy)?;
     Some(prefixed(PathPart::from(scope.as_ref()), path))
 }
 
@@ -185,14 +194,7 @@ pub fn try_listing_table_ref<C: CacheScopeContext + ?Sized>(
         .map_or(RouteCachePolicy::Ambient, |stores| {
             stores.listing_route_cache_policy(object_store_url.as_ref(), url.prefix())
         });
-    let scope = match policy {
-        RouteCachePolicy::Ambient => base_cache_scope(&object_store_url, ctx),
-        RouteCachePolicy::Scoped(route) => {
-            let base = base_cache_scope(&object_store_url, ctx);
-            Cow::Owned(format!("{base} {route}"))
-        }
-        RouteCachePolicy::Bypass => return None,
-    };
+    let scope = resolve_cache_scope(&object_store_url, ctx, policy)?;
     Some(TableReference::bare(scope.as_ref()))
 }
 
@@ -443,6 +445,36 @@ mod tests {
         )
     }
 
+    fn s3_creds_and_fetch(
+        key: &str,
+        secret: &str,
+        endpoint_url: &str,
+        expires_at_ms: Option<i64>,
+    ) -> (TableStorageCredentials, StorageCredentialFetch) {
+        let creds = TableStorageCredentials {
+            credential: StorageCredential::S3 {
+                access_key_id: key.to_string(),
+                secret_access_key: secret.to_string(),
+                session_token: None,
+                endpoint: Some(S3Endpoint {
+                    url: endpoint_url.to_string(),
+                    region: Some("us-east-1".to_string()),
+                    path_style_access: Some(true),
+                }),
+            },
+            expires_at_ms,
+            access: StorageAccess::Read,
+        };
+        let fetch: StorageCredentialFetch = Arc::new({
+            let creds = creds.clone();
+            move |_| {
+                let creds = creds.clone();
+                Box::pin(async move { Ok(creds) })
+            }
+        });
+        (creds, fetch)
+    }
+
     fn vended_stores_with_route(
         bucket_url: &Url,
         route_url: &Url,
@@ -454,25 +486,7 @@ mod tests {
         let factory: VendedStoreFactory =
             Arc::new(|_| Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>));
         let stores = Arc::new(VendedObjectStores::with_factory(factory));
-        let creds = TableStorageCredentials {
-            credential: StorageCredential::S3 {
-                access_key_id: "key".to_string(),
-                secret_access_key: "secret".to_string(),
-                session_token: None,
-                endpoint: Some(S3Endpoint {
-                    url: endpoint_url.to_string(),
-                    region: Some("us-east-1".to_string()),
-                    path_style_access: Some(true),
-                }),
-            },
-            expires_at_ms: None,
-            access: StorageAccess::Read,
-        };
-        let initial = creds.clone();
-        let fetch: StorageCredentialFetch = Arc::new(move |_| {
-            let creds = creds.clone();
-            Box::pin(async move { Ok(creds) })
-        });
+        let (initial, fetch) = s3_creds_and_fetch("key", "secret", endpoint_url, None);
         stores
             .install(&registry, route_url, owner, initial, fetch)
             .unwrap();
@@ -682,27 +696,8 @@ mod tests {
 
         // Same-endpoint reload with IDENTICAL unexpired credential preserves epoch and cache hits.
         let before_same_scope = vended_table_cache_scope(&scope_a, &table_url);
-        let same_creds = TableStorageCredentials {
-            credential: StorageCredential::S3 {
-                access_key_id: "key".to_string(),
-                secret_access_key: "secret".to_string(),
-                session_token: None,
-                endpoint: Some(S3Endpoint {
-                    url: "http://127.0.0.1:9001".to_string(),
-                    region: Some("us-east-1".to_string()),
-                    path_style_access: Some(true),
-                }),
-            },
-            expires_at_ms: None,
-            access: StorageAccess::Read,
-        };
-        let same_fetch: StorageCredentialFetch = Arc::new({
-            let same_creds = same_creds.clone();
-            move |_| {
-                let same_creds = same_creds.clone();
-                Box::pin(async move { Ok(same_creds) })
-            }
-        });
+        let (same_creds, same_fetch) =
+            s3_creds_and_fetch("key", "secret", "http://127.0.0.1:9001", None);
         vended_a
             .install_all(
                 &registry_a,
@@ -719,27 +714,12 @@ mod tests {
         // Same-endpoint rotation to DIFFERENT credential via `install_all` reuse bumps
         // `credential_epoch` and immediately invalidates FileMetadataCache, statistics, listing,
         // and Delta table scopes even without changing the endpoint or `read_seq`.
-        let rotated_creds = TableStorageCredentials {
-            credential: StorageCredential::S3 {
-                access_key_id: "rotated-key".to_string(),
-                secret_access_key: "rotated-secret".to_string(),
-                session_token: None,
-                endpoint: Some(S3Endpoint {
-                    url: "http://127.0.0.1:9001".to_string(),
-                    region: Some("us-east-1".to_string()),
-                    path_style_access: Some(true),
-                }),
-            },
-            expires_at_ms: None,
-            access: StorageAccess::Read,
-        };
-        let rotated_fetch: StorageCredentialFetch = Arc::new({
-            let rotated_creds = rotated_creds.clone();
-            move |_| {
-                let rotated_creds = rotated_creds.clone();
-                Box::pin(async move { Ok(rotated_creds) })
-            }
-        });
+        let (rotated_creds, rotated_fetch) = s3_creds_and_fetch(
+            "rotated-key",
+            "rotated-secret",
+            "http://127.0.0.1:9001",
+            None,
+        );
         vended_a
             .install_all(
                 &registry_a,
@@ -756,27 +736,8 @@ mod tests {
         // Replacing the route on session A (e.g. different endpoint) changes its read_seq and
         // immediately stops seeing the prior endpoint's cached footer and table scope.
         let before_scope = vended_table_cache_scope(&scope_a, &table_url);
-        let new_creds = TableStorageCredentials {
-            credential: StorageCredential::S3 {
-                access_key_id: "key2".to_string(),
-                secret_access_key: "secret2".to_string(),
-                session_token: None,
-                endpoint: Some(S3Endpoint {
-                    url: "http://127.0.0.1:9003".to_string(),
-                    region: Some("us-east-1".to_string()),
-                    path_style_access: Some(true),
-                }),
-            },
-            expires_at_ms: None,
-            access: StorageAccess::Read,
-        };
-        let fetch: StorageCredentialFetch = Arc::new({
-            let new_creds = new_creds.clone();
-            move |_| {
-                let new_creds = new_creds.clone();
-                Box::pin(async move { Ok(new_creds) })
-            }
-        });
+        let (new_creds, fetch) =
+            s3_creds_and_fetch("key2", "secret2", "http://127.0.0.1:9003", None);
         vended_a
             .install(&registry_a, &table_url, "cat.db.tbl", new_creds, fetch)
             .unwrap();
@@ -793,27 +754,12 @@ mod tests {
 
         // Installing an already-expired credential on top of an active live route on the same
         // endpoint preserves the live route instead of downgrading it to Bypass.
-        let expired_creds = TableStorageCredentials {
-            credential: StorageCredential::S3 {
-                access_key_id: "expired-key".to_string(),
-                secret_access_key: "expired-secret".to_string(),
-                session_token: None,
-                endpoint: Some(S3Endpoint {
-                    url: "http://127.0.0.1:9003".to_string(),
-                    region: Some("us-east-1".to_string()),
-                    path_style_access: Some(true),
-                }),
-            },
-            expires_at_ms: Some(1),
-            access: StorageAccess::Read,
-        };
-        let expired_fetch: StorageCredentialFetch = Arc::new({
-            let expired_creds = expired_creds.clone();
-            move |_| {
-                let expired_creds = expired_creds.clone();
-                Box::pin(async move { Ok(expired_creds) })
-            }
-        });
+        let (expired_creds, expired_fetch) = s3_creds_and_fetch(
+            "expired-key",
+            "expired-secret",
+            "http://127.0.0.1:9003",
+            Some(1),
+        );
         vended_a
             .install_all(
                 &registry_a,

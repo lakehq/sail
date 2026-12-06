@@ -1409,7 +1409,8 @@ def _assert_two_row_group_gap_parquet(admin_s3: Any, bucket: str, data_prefix: s
     rg_bounds: list[tuple[int, int]] = []
     for idx in range(pf.num_row_groups):
         stats = pf.metadata.row_group(idx).column(0).statistics
-        assert stats is not None and stats.has_min_max, f"missing id stats on row group {idx}"
+        assert stats is not None, f"missing id stats on row group {idx}"
+        assert stats.has_min_max, f"missing id stats on row group {idx}"
         rg_bounds.append((int(stats.min), int(stats.max)))
     overall_min = min(lo for lo, _ in rg_bounds)
     overall_max = max(hi for _, hi in rg_bounds)

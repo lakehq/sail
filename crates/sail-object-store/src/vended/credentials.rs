@@ -59,12 +59,12 @@ fn credential_error_message(error: object_store::Error) -> String {
 }
 
 /// Sentinel `expires_at_ms` value indicating no expiry enforcement in [`CredentialCacheState`].
-pub(super) const NO_EXPIRY_MS: i64 = i64::MAX;
+const NO_EXPIRY_MS: i64 = i64::MAX;
 
 /// Callback invoked when a [`VendedCredentialProvider`] replaces an existing credential during `fetch`.
 pub(super) type CredentialChangeCallback = Arc<dyn Fn() + Send + Sync>;
 
-pub(super) fn now_unix_ms() -> i64 {
+fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -123,9 +123,8 @@ impl CredentialCacheState {
 }
 
 /// A credential of an object store that is created from a storage credential.
-pub(super) trait VendedCredential: Sized + Send + Sync + 'static {
+pub(super) trait VendedCredential: Sized + PartialEq + Send + Sync + 'static {
     fn try_from_credential(credential: StorageCredential) -> Option<Self>;
-    fn same_credential(&self, other: &Self) -> bool;
     /// Whether this credential carries a vended secret refreshed via [`VendedCredentialProvider`].
     /// Ambient endpoint-only routes (such as `StorageCredential::S3Environment`) return `false`
     /// so they never enter a permanent expired-bypass state.
@@ -149,10 +148,6 @@ impl VendedCredential for AwsCredential {
             }),
             _ => None,
         }
-    }
-
-    fn same_credential(&self, other: &Self) -> bool {
-        self == other
     }
 }
 
@@ -181,10 +176,6 @@ impl VendedCredential for AzureCredential {
         }
         Some(AzureCredential::SASToken(pairs))
     }
-
-    fn same_credential(&self, other: &Self) -> bool {
-        self == other
-    }
 }
 
 impl VendedCredential for GcpCredential {
@@ -194,19 +185,11 @@ impl VendedCredential for GcpCredential {
             _ => None,
         }
     }
-
-    fn same_credential(&self, other: &Self) -> bool {
-        self == other
-    }
 }
 
 impl VendedCredential for StorageCredential {
     fn try_from_credential(credential: StorageCredential) -> Option<Self> {
         Some(credential)
-    }
-
-    fn same_credential(&self, other: &Self) -> bool {
-        self == other
     }
 
     fn has_vended_secret(&self) -> bool {
@@ -287,7 +270,7 @@ impl<C: VendedCredential> CredentialState<C> {
         let changed = match self.current.as_ref() {
             None => true,
             Some(existing) if existing.is_expired() => true,
-            Some(existing) => !existing.credential.same_credential(&new_current.credential),
+            Some(existing) => existing.credential.as_ref() != new_current.credential.as_ref(),
         };
         if changed {
             self.epoch = self.epoch.saturating_add(1);
@@ -561,7 +544,9 @@ impl<C: VendedCredential> VendedCredentialProvider<C> {
         let should_replace = match state.current.as_ref() {
             None => true,
             Some(existing) if existing.is_expired() => true,
-            Some(existing) if !existing.credential.same_credential(&new_current.credential) => true,
+            Some(existing) if existing.credential.as_ref() != new_current.credential.as_ref() => {
+                true
+            }
             Some(existing) => match (new_current.expires_at_ms, existing.expires_at_ms) {
                 (Some(new_exp), Some(old_exp)) => new_exp >= old_exp,
                 (Some(_), None) | (None, None) => true,
@@ -723,13 +708,12 @@ impl SessionCredentials {
     /// Updates cached initial credentials in place and returns `true` when any active
     /// credential changed (advancing its cache epoch).
     pub(super) fn update_initial(&self, initial: TableStorageCredentials) -> bool {
-        let is_read_write = initial.access == StorageAccess::ReadWrite;
-        let read_changed = self.read.update_if_newer(initial.clone());
-        let write_changed = if is_read_write {
-            self.write.update_if_newer(initial)
+        if initial.access == StorageAccess::ReadWrite {
+            let read_changed = self.read.update_if_newer(initial.clone());
+            let write_changed = self.write.update_if_newer(initial);
+            read_changed || write_changed
         } else {
-            false
-        };
-        read_changed || write_changed
+            self.read.update_if_newer(initial)
+        }
     }
 }
