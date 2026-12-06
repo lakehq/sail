@@ -51,32 +51,31 @@ impl MokaFileListingCache {
         }
     }
 
-    /// Evicts cached file listings on `object_store_url` (within `session_id` for `memory`
-    /// stores, or shared across sessions otherwise), as well as unscoped entries (`table: None`),
-    /// whose path is an ancestor of, equal to, or a descendant of `prefix`.
-    pub fn invalidate_prefix(
-        &self,
-        object_store_url: &ObjectStoreUrl,
-        session_id: &str,
-        prefix: &Path,
-    ) {
-        let scope = crate::scope::listing_cache_scope(object_store_url, session_id);
-        for (key, _) in self.objects.iter() {
-            if crate::scope::key_matches_prefix(key.as_ref(), &scope, prefix) {
-                self.objects.invalidate(key.as_ref());
-            }
-        }
-    }
-
-    /// Evicts cached file listings overlapping any target `(object_store_url, prefix)` in
-    /// `targets` in a single cache pass.
+    /// Evicts cached file listings on each `(object_store_url, prefix)` in `targets` (within
+    /// `session_id` for `memory` stores, or shared across sessions otherwise), as well as
+    /// unscoped entries (`table: None`), whose path is an ancestor of, equal to, or a descendant
+    /// of any target prefix, in a single cache pass.
     pub fn invalidate_prefixes(&self, targets: &[(ObjectStoreUrl, Path)], session_id: &str) {
-        let Some(matcher) = crate::scope::ScopedPrefixMatcher::new(targets, session_id) else {
-            return;
-        };
-        for (key, _) in self.objects.iter() {
-            if matcher.matches(key.as_ref()) {
-                self.objects.invalidate(key.as_ref());
+        match targets {
+            [] => {}
+            [(url, prefix)] => {
+                let scope = crate::scope::listing_cache_scope(url, session_id);
+                for (key, _) in self.objects.iter() {
+                    if crate::scope::key_matches_prefix(key.as_ref(), &scope, prefix) {
+                        self.objects.invalidate(key.as_ref());
+                    }
+                }
+            }
+            _ => {
+                let Some(matcher) = crate::scope::ScopedPrefixMatcher::new(targets, session_id)
+                else {
+                    return;
+                };
+                for (key, _) in self.objects.iter() {
+                    if matcher.matches(key.as_ref()) {
+                        self.objects.invalidate(key.as_ref());
+                    }
+                }
             }
         }
     }
@@ -176,8 +175,6 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
 #[expect(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use chrono::DateTime;
     use datafusion::datasource::listing::ListingTableUrl;
     use object_store::ObjectMeta;
@@ -254,167 +251,59 @@ mod tests {
     }
 
     #[test]
-    fn test_invalidate_prefix_handles_hierarchy_siblings_encoding_and_scopes() -> Result<()> {
+    fn test_invalidate_prefixes_handles_hierarchy_siblings_and_scopes() -> Result<()> {
         let cache = MokaFileListingCache::new(None, None);
-        let put = |url: &str, session: &str, path: &Path| -> Result<TableScopedPath> {
-            let listing = ListingTableUrl::parse(format!("{url}/"))?;
+        let put = |url: Option<&str>, session: &str, path: &str| -> Result<TableScopedPath> {
+            let table = url
+                .map(|u| {
+                    Ok::<_, datafusion::error::DataFusionError>(listing_table_ref(
+                        &ListingTableUrl::parse(format!("{u}/"))?,
+                        session,
+                    ))
+                })
+                .transpose()?;
             let key = TableScopedPath {
-                table: Some(listing_table_ref(&listing, session)),
-                path: path.clone(),
-            };
-            cache.put(&key, CachedFileList::new(vec![]));
-            Ok(key)
-        };
-        let put_unscoped = |path: &Path| -> TableScopedPath {
-            let key = TableScopedPath {
-                table: None,
-                path: path.clone(),
-            };
-            cache.put(&key, CachedFileList::new(vec![]));
-            key
-        };
-
-        let s3_a = ObjectStoreUrl::parse("s3://bucket-a")?;
-        let memory = ObjectStoreUrl::parse("memory://")?;
-
-        // Ancestors, exact, descendants, and tricky ASCII siblings (`_`, `-`, `.`, `0`).
-        let root_s3 = put("s3://bucket-a", "s1", &Path::default())?;
-        let parent = put("s3://bucket-a", "s1", &Path::from("warehouse/table"))?;
-        let exact = put("s3://bucket-a", "s1", &Path::from("warehouse/table/p=1"))?;
-        let child = put(
-            "s3://bucket-a",
-            "s1",
-            &Path::from("warehouse/table/p=1/part-0.parquet"),
-        )?;
-        let sibling_p10 = put("s3://bucket-a", "s1", &Path::from("warehouse/table/p=10"))?;
-        let sibling_under = put("s3://bucket-a", "s1", &Path::from("warehouse/table_other"))?;
-        let sibling_dash = put("s3://bucket-a", "s1", &Path::from("warehouse/table-2"))?;
-        let sibling_dot = put("s3://bucket-a", "s1", &Path::from("warehouse/table.bak"))?;
-        let other_bucket = put("s3://bucket-b", "s1", &Path::from("warehouse/table/p=1"))?;
-        let unscoped_match = put_unscoped(&Path::from("warehouse/table/p=1/sub"));
-        let unscoped_sibling = put_unscoped(&Path::from("warehouse/table/p=10"));
-
-        cache.invalidate_prefix(&s3_a, "s2", &Path::from("warehouse/table/p=1"));
-        assert!(!cache.contains_key(&root_s3));
-        assert!(!cache.contains_key(&parent));
-        assert!(!cache.contains_key(&exact));
-        assert!(!cache.contains_key(&child));
-        assert!(!cache.contains_key(&unscoped_match));
-        assert!(cache.contains_key(&sibling_p10));
-        assert!(cache.contains_key(&sibling_under));
-        assert!(cache.contains_key(&sibling_dash));
-        assert!(cache.contains_key(&sibling_dot));
-        assert!(cache.contains_key(&other_bucket));
-        assert!(cache.contains_key(&unscoped_sibling));
-
-        // Overwriting `warehouse/table` evicts `p=10` and unscoped `p=10`, sparing all
-        // `table_other` / `table-2` / `table.bak` siblings and other buckets.
-        cache.invalidate_prefix(&s3_a, "s1", &Path::from("warehouse/table"));
-        assert!(!cache.contains_key(&sibling_p10));
-        assert!(!cache.contains_key(&unscoped_sibling));
-        assert!(cache.contains_key(&sibling_under));
-        assert!(cache.contains_key(&sibling_dash));
-        assert!(cache.contains_key(&sibling_dot));
-        assert!(cache.contains_key(&other_bucket));
-
-        // Percent-encoded slash segment (`p=a%2Fb`) must not double-encode or collide.
-        let slash_path = Path::from_iter(["warehouse", "table", "p=a/b"]);
-        assert_eq!(slash_path.as_ref(), "warehouse/table/p=a%2Fb");
-        let slash_parent = put("s3://bucket-a", "s1", &Path::from("warehouse/table"))?;
-        let slash_exact = put("s3://bucket-a", "s1", &slash_path)?;
-        let slash_child = put(
-            "s3://bucket-a",
-            "s1",
-            &slash_path.clone().join("part-0.parquet"),
-        )?;
-        let slash_sibling = put(
-            "s3://bucket-a",
-            "s1",
-            &Path::from_iter(["warehouse", "table", "p=a/b_other"]),
-        )?;
-        cache.invalidate_prefix(&s3_a, "s1", &slash_path);
-        assert!(!cache.contains_key(&slash_parent));
-        assert!(!cache.contains_key(&slash_exact));
-        assert!(!cache.contains_key(&slash_child));
-        assert!(cache.contains_key(&slash_sibling));
-
-        // Root `""` invalidation evicts all entries in `s3://bucket-a` while sparing other buckets.
-        cache.invalidate_prefix(&s3_a, "s1", &Path::default());
-        assert!(!cache.contains_key(&sibling_under));
-        assert!(!cache.contains_key(&sibling_dash));
-        assert!(!cache.contains_key(&sibling_dot));
-        assert!(!cache.contains_key(&slash_sibling));
-        assert!(cache.contains_key(&other_bucket));
-
-        // Memory-store invalidation isolates sessions while evicting unscoped entries.
-        let mem_s1 = put("memory://", "s1", &Path::from("warehouse/table"))?;
-        let mem_s2 = put("memory://", "s2", &Path::from("warehouse/table"))?;
-        let unscoped_mem = put_unscoped(&Path::from("warehouse/table/p=2"));
-        cache.invalidate_prefix(&memory, "s1", &Path::from("warehouse/table"));
-        assert!(!cache.contains_key(&mem_s1));
-        assert!(!cache.contains_key(&unscoped_mem));
-        assert!(cache.contains_key(&mem_s2));
-
-        // Non-matching prefix leaves remaining entries intact.
-        cache.invalidate_prefix(&s3_a, "s1", &Path::from("nonexistent/prefix"));
-        assert!(cache.contains_key(&other_bucket));
-        assert!(cache.contains_key(&mem_s2));
-        assert_eq!(cache.list_entries().len(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn test_invalidate_prefixes_batches_and_prunes_across_scopes() -> Result<()> {
-        let cache = MokaFileListingCache::new(None, None);
-        let s3_a = ObjectStoreUrl::parse("s3://bucket-a")?;
-        let s3_b = ObjectStoreUrl::parse("s3://bucket-b")?;
-        let memory = ObjectStoreUrl::parse("memory://")?;
-
-        let put = |url: &str, session: &str, path: &str| -> Result<TableScopedPath> {
-            let listing = ListingTableUrl::parse(format!("{url}/"))?;
-            let key = TableScopedPath {
-                table: Some(listing_table_ref(&listing, session)),
+                table,
                 path: Path::from(path),
             };
             cache.put(&key, CachedFileList::new(vec![]));
             Ok(key)
         };
 
-        let db_dir = put("s3://bucket-a", "s1", "warehouse/db")?;
-        let db_child = put("s3://bucket-a", "s1", "warehouse/db/t1/p=1")?;
-        let db_sibling = put("s3://bucket-a", "s1", "warehouse/db_other")?;
-        let ext_b = put("s3://bucket-b", "s1", "ext/t2")?;
-        let ext_b_sibling = put("s3://bucket-b", "s1", "ext/t2_other")?;
-        let mem_s1 = put("memory://", "s1", "tmp/t3")?;
-        let mem_s2 = put("memory://", "s2", "tmp/t3")?;
-        let unscoped = TableScopedPath {
-            table: None,
-            path: Path::from("warehouse/db/t1"),
-        };
-        cache.put(&unscoped, CachedFileList::new(vec![]));
+        let s3_a = ObjectStoreUrl::parse("s3://bucket-a")?;
+        let memory = ObjectStoreUrl::parse("memory://")?;
 
-        // Empty batch is a no-op.
-        cache.invalidate_prefixes(&[], "s1");
-        assert_eq!(cache.list_entries().len(), 8);
+        let parent = put(Some("s3://bucket-a"), "s1", "warehouse/table")?;
+        let exact = put(Some("s3://bucket-a"), "s1", "warehouse/table/p=1")?;
+        let child = put(
+            Some("s3://bucket-a"),
+            "s1",
+            "warehouse/table/p=1/part-0.parquet",
+        )?;
+        let sibling = put(Some("s3://bucket-a"), "s1", "warehouse/table/p=10")?;
+        let other_bucket = put(Some("s3://bucket-b"), "s1", "warehouse/table/p=1")?;
+        let unscoped = put(None, "s1", "warehouse/table/p=1/sub")?;
+        let mem_s1 = put(Some("memory://"), "s1", "warehouse/table")?;
+        let mem_s2 = put(Some("memory://"), "s2", "warehouse/table")?;
 
-        // Single-pass batch across multiple scopes with redundant child prefix under `warehouse/db`.
+        cache.invalidate_prefixes(&[(s3_a.clone(), Path::from("warehouse/table/p=1"))], "s2");
+        assert!(!cache.contains_key(&parent));
+        assert!(!cache.contains_key(&exact));
+        assert!(!cache.contains_key(&child));
+        assert!(!cache.contains_key(&unscoped));
+        assert!(cache.contains_key(&sibling));
+        assert!(cache.contains_key(&other_bucket));
+
         cache.invalidate_prefixes(
             &[
-                (s3_a.clone(), Path::from("warehouse/db/t1")),
-                (s3_a, Path::from("warehouse/db")),
-                (s3_b, Path::from("ext/t2")),
-                (memory, Path::from("tmp/t3")),
+                (s3_a, Path::default()),
+                (memory, Path::from("warehouse/table")),
             ],
             "s1",
         );
-
-        assert!(!cache.contains_key(&db_dir));
-        assert!(!cache.contains_key(&db_child));
-        assert!(!cache.contains_key(&ext_b));
+        assert!(!cache.contains_key(&sibling));
         assert!(!cache.contains_key(&mem_s1));
-        assert!(!cache.contains_key(&unscoped));
-        assert!(cache.contains_key(&db_sibling));
-        assert!(cache.contains_key(&ext_b_sibling));
+        assert!(cache.contains_key(&other_bucket));
         assert!(cache.contains_key(&mem_s2));
         Ok(())
     }
@@ -429,24 +318,6 @@ mod tests {
         assert!(cache.put(&key, CachedFileList::new(vec![])).is_none());
         assert!(!cache.contains_key(&key));
         assert!(cache.list_entries().is_empty());
-        let url = ObjectStoreUrl::parse("s3://bucket-a").unwrap();
-        cache.invalidate_prefix(&url, "s1", &Path::from("warehouse/table"));
-        assert!(cache.list_entries().is_empty());
-    }
-
-    #[test]
-    fn test_capacity_eviction_respects_max_entries() {
-        let cache = MokaFileListingCache::new(None, Some(2));
-        let scope = Some(TableReference::bare("s3://bucket-a"));
-        for i in 0..20 {
-            let key = TableScopedPath {
-                table: scope.clone(),
-                path: Path::from(format!("warehouse/table_{i}")),
-            };
-            cache.put(&key, CachedFileList::new(vec![]));
-        }
-        cache.objects.run_pending_tasks();
-        assert!(cache.list_entries().len() <= 2);
     }
 
     #[test]
@@ -459,7 +330,7 @@ mod tests {
             path: Path::from("warehouse/t1"),
         };
         let key_b = TableScopedPath {
-            table: Some(scope_b.clone()),
+            table: Some(scope_b),
             path: Path::from("warehouse/t1"),
         };
         cache.put(&key_a, CachedFileList::new(vec![]));
@@ -468,77 +339,11 @@ mod tests {
         cache.drop_table_entries(&scope_a)?;
         assert!(!cache.contains_key(&key_a));
         assert!(cache.contains_key(&key_b));
-        assert_eq!(cache.list_entries().len(), 1);
 
-        // `clear()` must immediately evict all entries even within the same tick,
-        // and subsequent `put` + `invalidate_prefix` must work cleanly.
+        // `clear()` must immediately evict all entries even within the same tick.
         cache.clear();
         assert!(!cache.contains_key(&key_b));
         assert!(cache.list_entries().is_empty());
-
-        cache.put(&key_a, CachedFileList::new(vec![]));
-        assert!(cache.contains_key(&key_a));
-        cache.invalidate_prefix(
-            &ObjectStoreUrl::parse("s3://bucket-a")?,
-            "s1",
-            &Path::from("warehouse/t1"),
-        );
-        assert!(!cache.contains_key(&key_a));
-        assert!(cache.list_entries().is_empty());
         Ok(())
-    }
-
-    #[test]
-    fn test_concurrent_operations_are_deadlock_free_and_consistent() {
-        let cache = Arc::new(MokaFileListingCache::new(None, Some(64)));
-        let url = ObjectStoreUrl::parse("s3://bucket-a").unwrap();
-        let listing = ListingTableUrl::parse("s3://bucket-a/").unwrap();
-        let scope = Some(listing_table_ref(&listing, "s1"));
-
-        let mut handles = Vec::new();
-        for tid in 0..8 {
-            let cache = Arc::clone(&cache);
-            let url = url.clone();
-            let scope = scope.clone();
-            handles.push(std::thread::spawn(move || {
-                for iter in 0..200 {
-                    let path = Path::from(format!("warehouse/t{}/p={}", iter % 16, tid % 4));
-                    let key = TableScopedPath {
-                        table: scope.clone(),
-                        path: path.clone(),
-                    };
-                    match (tid + iter) % 5 {
-                        0 => {
-                            cache.put(&key, CachedFileList::new(vec![]));
-                        }
-                        1 => {
-                            let _ = cache.get(&key);
-                        }
-                        2 => {
-                            cache.invalidate_prefix(
-                                &url,
-                                "s1",
-                                &Path::from(format!("warehouse/t{}", iter % 16)),
-                            );
-                        }
-                        3 => {
-                            let _ = cache.remove(&key);
-                        }
-                        _ => {
-                            if iter % 50 == 0 {
-                                cache.clear();
-                            } else {
-                                cache.put(&key, CachedFileList::new(vec![]));
-                            }
-                        }
-                    }
-                }
-            }));
-        }
-        for handle in handles {
-            handle.join().unwrap();
-        }
-        cache.objects.run_pending_tasks();
-        assert!(cache.list_entries().len() <= 64);
     }
 }

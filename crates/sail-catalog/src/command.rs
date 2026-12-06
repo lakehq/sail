@@ -1103,13 +1103,14 @@ impl CatalogCommand {
                             dir.display()
                         )));
                     }
-                    let cache_target = ListingCacheInvalidation::from_local_path(ctx, &dir);
+                    let cache_invalidation = ListingCacheInvalidation::from_local_path(ctx, &dir);
                     tokio::task::spawn_blocking(move || -> CatalogResult<()> {
                         // Like Spark, recreate the directory if it is gone.
                         if !dir.exists() {
                             // Arm the guard right before filesystem mutation so invalidation runs
                             // on every exit path (including error, panic, or async cancellation).
-                            let _cache_guard = cache_target.map(|(inv, prefix)| inv.guard(prefix));
+                            let _cache_guard =
+                                cache_invalidation.map(ListingCacheInvalidation::guard);
                             return std::fs::create_dir_all(&dir).map_err(|e| {
                                 CatalogError::External(format!(
                                     "failed to create table directory at {}: {e}",
@@ -1135,7 +1136,7 @@ impl CatalogCommand {
                         // Arm the guard right before filesystem mutation (after all rejection
                         // checks) so rejected lakehouse dirs do not evict cached listings, while
                         // any actual mutation invalidates on every exit path.
-                        let _cache_guard = cache_target.map(|(inv, prefix)| inv.guard(prefix));
+                        let _cache_guard = cache_invalidation.map(ListingCacheInvalidation::guard);
                         // Like Spark's `TruncateTableCommand`, a partitioned table only
                         // loses its partition directories; otherwise the table
                         // directory is replaced by an empty one with the same
