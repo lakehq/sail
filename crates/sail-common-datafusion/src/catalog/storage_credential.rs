@@ -460,7 +460,7 @@ pub struct S3Endpoint {
     pub region: Option<String>,
     /// Whether to use path-style addressing (`Some(true)`) or virtual-hosted-style
     /// addressing (`Some(false)`). When `None`, custom endpoints default to path-style
-    /// addressing and AWS S3 defaults to path-style addressing unless specified by the URL.
+    /// addressing and AWS S3 keeps the default of the environment/client.
     pub path_style_access: Option<bool>,
 }
 

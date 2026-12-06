@@ -3991,7 +3991,7 @@ def test_vended_s3_ignores_ambient_endpoint_and_virtual_hosted_env(
     seaweedfs_host_endpoint: str,
     sail_mode: SailMode,
 ) -> None:
-    """Verify vended S3 credentials omitting s3.endpoint never inherit ambient endpoint or virtual-hosted env vars."""
+    """Verify vended S3 endpoint/env-isolation contract with and without catalog s3.endpoint."""
     ns = f"{NAMESPACE}_env_isolation"
     table_name = _unique_name("no_ep_vended")
     table = f"{ns}.{table_name}"
@@ -4041,6 +4041,8 @@ def test_vended_s3_ignores_ambient_endpoint_and_virtual_hosted_env(
             setup.sql(f"CREATE TABLE {table} (id BIGINT, v STRING) USING iceberg").collect()
             setup.sql(f"INSERT INTO {table} VALUES (1, 'isolated')").collect()
 
+        # (a) When the catalog supplies an explicit `s3.endpoint`, poisoned ambient endpoint,
+        # virtual-hosted-style, and credential env vars are all ignored (`trap_hits == 0`).
         with (
             serve_local_http(TrapHandler) as trap_endpoint,
             _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
@@ -4054,15 +4056,41 @@ def test_vended_s3_ignores_ambient_endpoint_and_virtual_hosted_env(
                     "AWS_ENDPOINT": trap_endpoint,
                     "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "true",
                     "AWS_ALLOW_HTTP": "true",
-                    "AWS_ACCESS_KEY_ID": "poison-akid",
-                    "AWS_SECRET_ACCESS_KEY": "poison-secret",
-                    "AWS_TIMEOUT": "2s",
-                    "AWS_CONNECT_TIMEOUT": "1s",
+                    "AWS_ACCESS_KEY_ID": _INVALID_ACCESS_KEY,
+                    "AWS_SECRET_ACCESS_KEY": _INVALID_SECRET_KEY,
+                    "AWS_SESSION_TOKEN": "poison-session-token",
                 },
             ) as server_remote,
             spark_session_factory(server_remote) as sessions,
         ):
-            # Serve vended AWS STS credentials omitting `s3.endpoint` and `s3.path-style-access`.
+            proxy.set_policy(table_name, _TableVendPolicy(mode="storage_credentials"))
+            session = sessions.create()
+            assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {table}").collect()] == [(1, "isolated")]
+            with trap_lock:
+                assert trap_requests == [], trap_requests
+
+        # (b) When the catalog omits `s3.endpoint` (e.g. catalogs whose credential schema has no
+        # endpoint field) while ambient `AWS_ENDPOINT` points to S3-compatible storage with poisoned
+        # ambient credentials, Sail routes to `AWS_ENDPOINT` using ONLY the vended credentials.
+        with (
+            s3_passthrough_proxy(seaweedfs_host_endpoint) as s3_proxy,
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
+            _vended_server(
+                proxy.url,
+                mode=sail_mode,
+                invalid_env=False,
+                extra_envs={
+                    "AWS_ENDPOINT": s3_proxy.endpoint,
+                    "AWS_REGION": _REGION,
+                    "AWS_ALLOW_HTTP": "true",
+                    "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
+                    "AWS_ACCESS_KEY_ID": _INVALID_ACCESS_KEY,
+                    "AWS_SECRET_ACCESS_KEY": _INVALID_SECRET_KEY,
+                    "AWS_SESSION_TOKEN": "poison-session-token",
+                },
+            ) as server_remote,
+            spark_session_factory(server_remote) as sessions,
+        ):
             proxy.set_policy(
                 table_name,
                 _TableVendPolicy(
@@ -4071,9 +4099,8 @@ def test_vended_s3_ignores_ambient_endpoint_and_virtual_hosted_env(
                         {
                             "prefix": "{location}",
                             "config": {
-                                "s3.access-key-id": "VENDED_STS_AKID_ISOLATED",
-                                "s3.secret-access-key": "VENDED_STS_SECRET_ISOLATED",
-                                "s3.session-token": "VENDED_STS_TOKEN_ISOLATED",
+                                "s3.access-key-id": _VALID_ACCESS_KEY,
+                                "s3.secret-access-key": _VALID_SECRET_KEY,
                                 "client.region": _REGION,
                             },
                         }
@@ -4081,16 +4108,11 @@ def test_vended_s3_ignores_ambient_endpoint_and_virtual_hosted_env(
                 ),
             )
             session = sessions.create()
-            with pytest.raises(Exception):  # noqa: B017, PT011
-                session.sql(f"SELECT id, v FROM {table}").collect()
-            with trap_lock:
-                assert trap_requests == [], trap_requests
-
-            # Positive control on the same poisoned server: explicit `s3.endpoint` succeeds.
-            proxy.set_policy(table_name, _TableVendPolicy(mode="storage_credentials"))
+            s3_proxy.clear()
             assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {table}").collect()] == [(1, "isolated")]
-            with trap_lock:
-                assert trap_requests == [], trap_requests
+            assert any("/data/" in key for _, _, key, status in s3_proxy.records() if status in {200, 206}), (
+                s3_proxy.records()
+            )
     finally:
         with (
             _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as cleanup_proxy,
