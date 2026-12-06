@@ -143,6 +143,24 @@ impl DeltaWriteContext {
         Ok(())
     }
 
+    /// Validates an existing Delta snapshot as a write target before planning or writing files.
+    pub(crate) fn validate_snapshot_write_target(
+        snapshot: &Arc<DeltaSnapshot>,
+        operation: &DeltaOperation,
+    ) -> Result<()> {
+        let target_schema = snapshot
+            .metadata()
+            .parse_schema()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Self::validate_write_target(
+            Some(snapshot),
+            snapshot.protocol(),
+            snapshot.metadata(),
+            &target_schema,
+            operation,
+        )
+    }
+
     pub fn effective_protocol_and_metadata(&self) -> (Option<&Protocol>, Option<&Metadata>) {
         let protocol = self
             .schema_actions
@@ -252,11 +270,8 @@ pub fn prepare_delta_write_context(
             let final_schema = normalize_delta_schema(&input_schema);
             let mut kernel_schema = StructType::try_from(final_schema.as_ref())
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            kernel_schema = apply_column_features_for_create(
-                kernel_schema,
-                options,
-                table_definition_replace,
-            )?;
+            kernel_schema =
+                apply_column_features_for_create(kernel_schema, options, table_definition_replace)?;
             let catalog_managed_table_id = existing_snapshot
                 .filter(|snapshot| {
                     snapshot

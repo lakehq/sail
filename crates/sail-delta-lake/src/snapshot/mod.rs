@@ -448,7 +448,10 @@ impl DeltaSnapshot {
     }
 
     pub fn effective_column_mapping_mode(&self) -> ColumnMappingMode {
-        effective_column_mapping_mode_arrow(self.schema(), self.table_properties.column_mapping_mode)
+        effective_column_mapping_mode_arrow(
+            self.schema(),
+            self.table_properties.column_mapping_mode,
+        )
     }
 
     pub fn logical_arrow_schema(&self) -> DeltaResult<ArrowSchemaRef> {

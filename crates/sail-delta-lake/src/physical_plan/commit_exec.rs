@@ -783,7 +783,7 @@ impl ExecutionPlan for DeltaCommitExec {
                     let normalized_sink = normalize_delta_schema(&sink_schema);
                     let kernel_schema = StructType::try_from(normalized_sink.as_ref())
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let mut metadata = metadata_for_create_with_struct_type(
+                    let metadata = metadata_for_create_with_struct_type(
                         kernel_schema,
                         partition_columns.to_vec(),
                         Utc::now().timestamp_millis(),
@@ -792,13 +792,6 @@ impl ExecutionPlan for DeltaCommitExec {
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     let protocol = protocol_for_metadata(&metadata)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let mut configuration = metadata.configuration().clone();
-                    update_materialized_row_tracking_column_names(
-                        &protocol,
-                        None,
-                        &mut configuration,
-                    );
-                    metadata = metadata.with_configuration(configuration);
 
                     // Insert in order: Protocol, then Metadata
                     create_actions.insert(0, CommitAction::Metadata(metadata));
@@ -821,11 +814,10 @@ impl ExecutionPlan for DeltaCommitExec {
                     })?;
                 for action in &mut create_actions {
                     if let CommitAction::Metadata(metadata) = action {
-                        let existing = metadata.configuration().clone();
-                        let mut configuration = existing.clone();
+                        let mut configuration = metadata.configuration().clone();
                         update_materialized_row_tracking_column_names(
                             &protocol,
-                            Some(&existing),
+                            Some(metadata.configuration()),
                             &mut configuration,
                         );
                         *metadata = metadata.clone().with_configuration(configuration);
