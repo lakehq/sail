@@ -36,7 +36,7 @@ def remote() -> Generator[str, None, None]:
     ) as stack:
         catalog_list = (
             f'[{{name="sail", type="iceberg-rest", uri="{stack.catalog_proxy.url}", '
-            f'access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
+            f'vended_credentials=true, access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
         )
         envs = {
             "SAIL_CATALOG__DEFAULT_CATALOG": "sail",

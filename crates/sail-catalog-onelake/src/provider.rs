@@ -67,6 +67,7 @@ impl OneLakeCatalogProvider {
         item_type: Option<String>,
         api: OneLakeApiKind,
         bearer_token: Option<String>,
+        vended_credentials: bool,
     ) -> CatalogResult<Self> {
         let credentials = match bearer_token {
             Some(bearer_token) => OneLakeCredentials::Static { bearer_token },
@@ -92,6 +93,7 @@ impl OneLakeCatalogProvider {
                         default_catalog: catalog_name,
                         uri,
                         credentials,
+                        vended_credentials,
                     },
                 )?)
             }
@@ -106,6 +108,7 @@ impl OneLakeCatalogProvider {
                         credentials,
                         properties,
                         sigv4: None,
+                        vended_credentials,
                     },
                 )?)
             }
@@ -245,6 +248,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
 
     fn case_insensitive_identifiers(&self) -> bool {
         self.inner.case_insensitive_identifiers()
+    }
+
+    fn vended_credentials_enabled(&self) -> bool {
+        self.inner.vended_credentials_enabled()
     }
 
     async fn create_database(
@@ -822,5 +829,24 @@ mod tests {
         // Degenerate inputs -> no conversion.
         assert_eq!(normalize_onelake_location("single-segment"), None);
         assert_eq!(normalize_onelake_location("ws/"), None);
+    }
+
+    #[test]
+    fn vended_credentials_enabled_forwards_from_inner() {
+        for api in [OneLakeApiKind::Delta, OneLakeApiKind::Iceberg] {
+            for enabled in [false, true] {
+                let provider = OneLakeCatalogProvider::new(
+                    "onelake".into(),
+                    "workspace".into(),
+                    "item".into(),
+                    Some("Lakehouse".into()),
+                    api,
+                    Some("token".into()),
+                    enabled,
+                )
+                .unwrap();
+                assert_eq!(provider.vended_credentials_enabled(), enabled);
+            }
+        }
     }
 }

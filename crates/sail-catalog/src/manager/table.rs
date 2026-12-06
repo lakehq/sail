@@ -341,6 +341,9 @@ impl CatalogManager {
         request: TableStorageCredentialsRequest,
     ) -> CatalogResult<Option<TableStorageCredentials>> {
         let (provider, database, name) = self.resolve_object(table)?;
+        if !provider.vended_credentials_enabled() {
+            return Ok(None);
+        }
         provider
             .get_table_storage_credentials(&database, &name, request)
             .await

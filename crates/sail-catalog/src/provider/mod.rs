@@ -76,6 +76,12 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
+    /// Whether vended storage credentials are enabled for this catalog.
+    /// Defaults to `false` so ambient environment credentials are used unless explicitly enabled.
+    fn vended_credentials_enabled(&self) -> bool {
+        false
+    }
+
     /// Creates a new database in the catalog.
     async fn create_database(
         &self,

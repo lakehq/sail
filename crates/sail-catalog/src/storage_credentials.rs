@@ -194,8 +194,8 @@ impl CredentialSource {
 /// Accesses the storage location of the table with the storage credentials that the
 /// catalog issues for the table, for the rest of the session.
 ///
-/// Nothing changes if the catalog does not advertise
-/// [`LakehouseCapability::CredentialVending`], does not issue storage credentials for
+/// Nothing changes if vended credentials are disabled on the catalog, the catalog does not
+/// advertise [`LakehouseCapability::CredentialVending`], does not issue storage credentials for
 /// the table, refuses to issue them, or fails to issue them, in which case the storage
 /// is accessed with the credentials of the environment as before.
 pub async fn install_table_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
@@ -296,9 +296,10 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             CredentialSource::Manager { manager, table },
         )
     };
-    if !provider
-        .lakehouse_capabilities()
-        .contains(&LakehouseCapability::CredentialVending)
+    if !provider.vended_credentials_enabled()
+        || !provider
+            .lakehouse_capabilities()
+            .contains(&LakehouseCapability::CredentialVending)
     {
         return Ok(None);
     }
@@ -648,7 +649,8 @@ mod tests {
     use sail_common_datafusion::catalog::{
         CatalogProviderId, CatalogTableIdentity, CommitAuthority, DatabaseStatus,
         LakehouseAuthority, LakehouseExecutionContext, LakehouseOperation, LakehouseStatusHints,
-        MetadataPointerAuthority, ScanAuthority, TableKind, TableLifecycle, TableStatus,
+        MetadataPointerAuthority, ScanAuthority, StorageCredential, TableKind, TableLifecycle,
+        TableStatus,
     };
     use sail_object_store::{VendedRegistryTarget, VendedStoreFactory};
 
@@ -668,12 +670,17 @@ mod tests {
     struct TtlCatalog {
         response: fn() -> CatalogResult<Option<TableStorageCredentials>>,
         requests: Mutex<Vec<StorageAccess>>,
+        vended_credentials: bool,
     }
 
     #[async_trait]
     impl CatalogProvider for TtlCatalog {
         fn get_name(&self) -> &str {
             "iceberg"
+        }
+
+        fn vended_credentials_enabled(&self) -> bool {
+            self.vended_credentials
         }
 
         fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
@@ -786,9 +793,8 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn storage_credentials_are_requested_again_sooner_after_a_failure() {
-        let resolved = LakehouseResolvedTable {
+    fn test_resolved_table() -> LakehouseResolvedTable {
+        LakehouseResolvedTable {
             registered_file_table: None,
             status: LakehouseStatusHints {
                 lifecycle: TableLifecycle::Managed,
@@ -815,7 +821,45 @@ mod tests {
             ),
             runtime: None,
             initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
-        };
+        }
+    }
+
+    fn test_session(
+        provider: Arc<TtlCatalog>,
+    ) -> (SessionContext, Arc<CatalogManager>, Arc<VendedObjectStores>) {
+        let manager = Arc::new(
+            CatalogManager::try_new(CatalogManagerOptions {
+                catalogs: std::iter::once((
+                    "iceberg".to_string(),
+                    provider as Arc<dyn CatalogProvider>,
+                ))
+                .collect(),
+                default_catalog: "iceberg".to_string(),
+                default_database: vec!["default".to_string()],
+                global_temporary_database: vec!["global_temp".to_string()],
+            })
+            .unwrap(),
+        );
+        let factory: VendedStoreFactory =
+            Arc::new(|_| Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>));
+        let runtime = Arc::new(RuntimeEnv::default());
+        runtime.register_object_store(&Url::parse(LOCATION).unwrap(), Arc::new(InMemory::new()));
+        let vended = Arc::new(VendedObjectStores::with_factory(
+            VendedRegistryTarget::Generic(Arc::clone(&runtime.object_store_registry)),
+            factory,
+        ));
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new()
+                .with_extension(Arc::clone(&manager))
+                .with_extension(Arc::clone(&vended)),
+            runtime,
+        );
+        (ctx, manager, vended)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn storage_credentials_are_requested_again_sooner_after_a_failure() {
+        let resolved = test_resolved_table();
         let reference = vec!["default".to_string(), "items".to_string()];
 
         for (response, ttl) in [
@@ -840,33 +884,9 @@ mod tests {
             let provider = Arc::new(TtlCatalog {
                 response,
                 requests: Mutex::new(Vec::new()),
+                vended_credentials: true,
             });
-            let manager = CatalogManager::try_new(CatalogManagerOptions {
-                catalogs: std::iter::once((
-                    "iceberg".to_string(),
-                    provider.clone() as Arc<dyn CatalogProvider>,
-                ))
-                .collect(),
-                default_catalog: "iceberg".to_string(),
-                default_database: vec!["default".to_string()],
-                global_temporary_database: vec!["global_temp".to_string()],
-            })
-            .unwrap();
-            let factory: VendedStoreFactory =
-                Arc::new(|_| Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>));
-            let runtime = Arc::new(RuntimeEnv::default());
-            runtime
-                .register_object_store(&Url::parse(LOCATION).unwrap(), Arc::new(InMemory::new()));
-            let vended = Arc::new(VendedObjectStores::with_factory(
-                VendedRegistryTarget::Generic(Arc::clone(&runtime.object_store_registry)),
-                factory,
-            ));
-            let ctx = SessionContext::new_with_config_rt(
-                SessionConfig::new()
-                    .with_extension(Arc::new(manager))
-                    .with_extension(vended),
-                runtime,
-            );
+            let (ctx, _, _) = test_session(Arc::clone(&provider));
 
             let install = || {
                 install_table_storage_credentials(
@@ -892,5 +912,68 @@ mod tests {
                 "{ttl:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_vended_credentials_skips_fetch_and_route_install() {
+        let resolved = test_resolved_table();
+        let reference = vec!["default".to_string(), "items".to_string()];
+
+        let provider = Arc::new(TtlCatalog {
+            response: || {
+                Ok(Some(TableStorageCredentials {
+                    credential: StorageCredential::GcsOauth {
+                        token: "unused".to_string(),
+                    },
+                    expires_at_ms: None,
+                    access: StorageAccess::Read,
+                }))
+            },
+            requests: Mutex::new(Vec::new()),
+            vended_credentials: false,
+        });
+        let (ctx, manager, vended) = test_session(Arc::clone(&provider));
+
+        let entry = ScopedTableStorageCredentials {
+            location: LOCATION.to_string(),
+            credentials: TableStorageCredentials {
+                credential: StorageCredential::GcsOauth {
+                    token: "unused".to_string(),
+                },
+                expires_at_ms: None,
+                access: StorageAccess::Read,
+            },
+        };
+        install_table_storage_credentials(
+            &ctx,
+            &reference,
+            &resolved,
+            TableStorageCredentialsUpdate::Provided(vec![entry]),
+        )
+        .await
+        .unwrap();
+        install_table_storage_credentials(
+            &ctx,
+            &reference,
+            &resolved,
+            TableStorageCredentialsUpdate::FetchOnDemand,
+        )
+        .await
+        .unwrap();
+        assert!(
+            manager
+                .get_table_storage_credentials(
+                    &reference,
+                    TableStorageCredentialsRequest {
+                        location: LOCATION.to_string(),
+                        access: StorageAccess::Read,
+                    },
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(provider.requests.lock().unwrap().is_empty());
+        assert_eq!(vended.routes_version(), 0);
     }
 }

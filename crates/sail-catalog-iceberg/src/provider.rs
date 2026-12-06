@@ -61,6 +61,7 @@ pub const REST_CATALOG_PROP_PAGE_SIZE: &str = "rest-page-size";
 const REST_CATALOG_DEFAULT_NAMESPACE_SEPARATOR: &str = "\x1F";
 const REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION: &str = "header.X-Iceberg-Access-Delegation";
 const REST_ACCESS_DELEGATION_NONE: &str = "none";
+const REST_ACCESS_DELEGATION_VENDED_CREDENTIALS: &str = "vended-credentials";
 const REST_TABLE_SCAN_PLANNING_MODE_KEY: &str = "scan-planning-mode";
 const LOAD_CREDENTIALS_ENDPOINT: &str =
     "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials";
@@ -190,10 +191,12 @@ fn normalize_catalog_endpoint(raw: &str) -> Option<String> {
 /// and case-insensitive `header.X-Iceberg-Access-Delegation` into canonical
 /// `access-delegation` within the layer so strict `defaults -> client -> overrides`
 /// precedence (`ConfigResponse.java`) applies uniformly across both keys.
+/// When `skip_access_delegation` is `true`, both access-delegation keys are ignored.
 fn merge_config_layer(
     target: &mut HashMap<String, String>,
     layer: HashMap<String, String>,
     skip_uri: bool,
+    skip_access_delegation: bool,
 ) {
     let mut layer_direct_delegation: Option<String> = None;
     let mut layer_header_delegation: Option<(String, String)> = None;
@@ -203,20 +206,24 @@ fn merge_config_layer(
             continue;
         }
         if key == REST_CATALOG_PROP_ACCESS_DELEGATION {
-            layer_direct_delegation = Some(value);
+            if !skip_access_delegation {
+                layer_direct_delegation = Some(value);
+            }
             continue;
         }
         if key.eq_ignore_ascii_case(REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION) {
-            let prefer = match &layer_header_delegation {
-                None => true,
-                Some((existing_key, _)) => {
-                    key == REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION
-                        || (existing_key != REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION
-                            && key < *existing_key)
+            if !skip_access_delegation {
+                let prefer = match &layer_header_delegation {
+                    None => true,
+                    Some((existing_key, _)) => {
+                        key == REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION
+                            || (existing_key != REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION
+                                && key < *existing_key)
+                    }
+                };
+                if prefer {
+                    layer_header_delegation = Some((key, value));
                 }
-            };
-            if prefer {
-                layer_header_delegation = Some((key, value));
             }
             continue;
         }
@@ -375,6 +382,7 @@ pub struct IcebergRestCatalogOptions {
     pub credentials: Arc<dyn CatalogCredentials>,
     pub properties: HashMap<String, String>,
     pub sigv4: Option<SigV4Options>,
+    pub vended_credentials: bool,
 }
 
 impl fmt::Debug for IcebergRestCatalogOptions {
@@ -383,6 +391,7 @@ impl fmt::Debug for IcebergRestCatalogOptions {
             .field("credentials", &REDACTED)
             .field("properties", &RedactedProperties(&self.properties))
             .field("sigv4", &self.sigv4)
+            .field("vended_credentials", &self.vended_credentials)
             .finish()
     }
 }
@@ -705,9 +714,31 @@ impl IcebergRestCatalogProvider {
                     })?;
 
                 let mut properties = HashMap::new();
-                merge_config_layer(&mut properties, config.defaults, true);
-                merge_config_layer(&mut properties, self.options.properties.clone(), false);
-                merge_config_layer(&mut properties, config.overrides, false);
+                if self.options.vended_credentials {
+                    properties.insert(
+                        REST_CATALOG_PROP_ACCESS_DELEGATION.to_string(),
+                        REST_ACCESS_DELEGATION_VENDED_CREDENTIALS.to_string(),
+                    );
+                }
+                let skip_server_access_delegation = !self.options.vended_credentials;
+                merge_config_layer(
+                    &mut properties,
+                    config.defaults,
+                    true,
+                    skip_server_access_delegation,
+                );
+                merge_config_layer(
+                    &mut properties,
+                    self.options.properties.clone(),
+                    false,
+                    false,
+                );
+                merge_config_layer(
+                    &mut properties,
+                    config.overrides,
+                    false,
+                    skip_server_access_delegation,
+                );
 
                 let endpoints = config
                     .endpoints
@@ -768,8 +799,10 @@ impl IcebergRestCatalogProvider {
                 );
                 Self::map_http_status_error(error.status(), message)
             })?;
-        self.table_s3_defaults
-            .record(database, table, result.config.as_ref());
+        if self.options.vended_credentials {
+            self.table_s3_defaults
+                .record(database, table, result.config.as_ref());
+        }
         Ok(result)
     }
 
@@ -1066,9 +1099,13 @@ impl IcebergRestCatalogProvider {
     }
 
     fn extract_initial_credentials(
+        &self,
         catalog_config: &CatalogConfig<'_>,
         result: &crate::r#gen::LoadTableResult,
     ) -> CatalogResult<TableStorageCredentialsUpdate> {
+        if !self.options.vended_credentials {
+            return Ok(TableStorageCredentialsUpdate::NotLoaded);
+        }
         let Some(table_location) = result.metadata.location.as_deref() else {
             return Ok(TableStorageCredentialsUpdate::NoneIssued);
         };
@@ -1167,8 +1204,10 @@ impl IcebergRestCatalogProvider {
         match response {
             Ok(response) => {
                 let result = response.inner;
-                self.table_s3_defaults
-                    .record(database, table, result.config.as_ref());
+                if self.options.vended_credentials {
+                    self.table_s3_defaults
+                        .record(database, table, result.config.as_ref());
+                }
                 Ok(result)
             }
             Err(error) => {
@@ -1689,6 +1728,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         &self.name
     }
 
+    fn vended_credentials_enabled(&self) -> bool {
+        self.options.vended_credentials
+    }
+
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         let mut capabilities = vec![
             LakehouseCapability::TableAccessSessions,
@@ -1716,7 +1759,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             Ok(result) => {
                 let session =
                     Self::rest_table_session_ref(&self.name, database, table, config, &result);
-                let initial_credentials = Self::extract_initial_credentials(config, &result)?;
+                let initial_credentials = self.extract_initial_credentials(config, &result)?;
                 (result, Some(session), initial_credentials)
             }
             Err(error @ CatalogError::NotFound(_, _)) => return Err(error),
@@ -2173,7 +2216,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             let result = self
                 .register_metadata_file(database, table, metadata_location)
                 .await?;
-            let initial_credentials = Self::extract_initial_credentials(catalog_config, &result)?;
+            let initial_credentials = self.extract_initial_credentials(catalog_config, &result)?;
             let status = Self::load_table_result_to_status(&self.name, database, table, result)?;
             return Ok((status, initial_credentials));
         }
@@ -2229,7 +2272,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
         let prefix = catalog_config.prefix().map(ToOwned::to_owned);
         let namespace = catalog_config.namespace_string(database)?;
-        let access_delegation = catalog_config.access_delegation().map(ToOwned::to_owned);
+        let access_delegation = if self.options.vended_credentials {
+            catalog_config.access_delegation().map(ToOwned::to_owned)
+        } else {
+            None
+        };
         let response = self
             .with_auth_retry(|client| {
                 let prefix = prefix.clone();
@@ -2246,8 +2293,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let result = match response {
             Ok(response) => {
                 let result = response.inner;
-                self.table_s3_defaults
-                    .record(database, table, result.config.as_ref());
+                if self.options.vended_credentials {
+                    self.table_s3_defaults
+                        .record(database, table, result.config.as_ref());
+                }
                 result
             }
             Err(error) => {
@@ -2280,7 +2329,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 &result,
             )?;
         }
-        let initial_credentials = Self::extract_initial_credentials(catalog_config, &result)?;
+        let initial_credentials = self.extract_initial_credentials(catalog_config, &result)?;
         let status = Self::load_table_result_to_status(&self.name, database, table, result)?;
         Ok((status, initial_credentials))
     }
@@ -2379,7 +2428,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 };
                 let prefix = config.prefix().map(ToOwned::to_owned);
                 let namespace = config.namespace_string(database)?;
-                let access_delegation = config.access_delegation().map(ToOwned::to_owned);
+                let access_delegation = if self.options.vended_credentials {
+                    config.access_delegation().map(ToOwned::to_owned)
+                } else {
+                    None
+                };
                 let response = self
                     .with_auth_retry(|client| {
                         let prefix = prefix.clone();
@@ -2396,8 +2449,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 let staged_result = match response {
                     Ok(response) => {
                         let result = response.inner;
-                        self.table_s3_defaults
-                            .record(database, table, result.config.as_ref());
+                        if self.options.vended_credentials {
+                            self.table_s3_defaults
+                                .record(database, table, result.config.as_ref());
+                        }
                         result
                     }
                     Err(error) => {
@@ -2462,7 +2517,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         catalog_table.extend(Vec::<String>::from(database.clone()));
         catalog_table.push(table.to_string());
         let metadata_location = result.metadata_location.clone();
-        let initial_credentials = Self::extract_initial_credentials(config, &result)?;
+        let initial_credentials = self.extract_initial_credentials(config, &result)?;
         let status = Self::load_table_result_to_status(&self.name, database, table, result)?;
         let execution = sail_catalog::lakehouse::resolve_lakehouse_table_status(
             self.name.clone(),
@@ -2879,7 +2934,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     &result,
                 );
                 let initial_credentials =
-                    Self::extract_initial_credentials(catalog_config, &result)?;
+                    self.extract_initial_credentials(catalog_config, &result)?;
                 (rest_session, initial_credentials)
             }
         };
@@ -2924,6 +2979,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         table: &str,
         request: TableStorageCredentialsRequest,
     ) -> CatalogResult<Option<TableStorageCredentials>> {
+        if !self.options.vended_credentials {
+            return Ok(None);
+        }
         let catalog_config = self.resolved_catalog_config().await?;
         let use_load_credentials = !self.load_credentials_unsupported.load(Ordering::Relaxed)
             && catalog_config.supports_load_credentials().unwrap_or(true);
@@ -3898,6 +3956,14 @@ mod tests {
             name: Option<&str>,
             properties: HashMap<String, String>,
         ) -> Self {
+            Self::new_with_vended_credentials(name, properties, false).await
+        }
+
+        async fn new_with_vended_credentials(
+            name: Option<&str>,
+            properties: HashMap<String, String>,
+            vended_credentials: bool,
+        ) -> Self {
             let server = MockServer::start().await;
 
             Mock::given(method("GET"))
@@ -3914,8 +3980,11 @@ mod tests {
             let name_str = name.unwrap_or("");
             let mut props = properties;
             props.insert(REST_CATALOG_PROP_URI.to_string(), server.uri());
-            let catalog =
-                IcebergRestCatalogProvider::new(name_str.to_string(), test_options(props)).unwrap();
+            let catalog = IcebergRestCatalogProvider::new(
+                name_str.to_string(),
+                test_options_with_vended_credentials(props, vended_credentials),
+            )
+            .unwrap();
 
             Self {
                 name: name_str.to_string(),
@@ -4054,10 +4123,18 @@ mod tests {
     }
 
     fn test_options(properties: HashMap<String, String>) -> IcebergRestCatalogOptions {
+        test_options_with_vended_credentials(properties, false)
+    }
+
+    fn test_options_with_vended_credentials(
+        properties: HashMap<String, String>,
+        vended_credentials: bool,
+    ) -> IcebergRestCatalogOptions {
         IcebergRestCatalogOptions {
             credentials: Arc::new(EmptyCatalogCredentials),
             properties,
             sigv4: None,
+            vended_credentials,
         }
     }
 
@@ -4205,9 +4282,26 @@ mod tests {
 
     async fn load_merged_test_config(
         defaults: HashMap<String, String>,
+        client_props: HashMap<String, String>,
+        overrides: HashMap<String, String>,
+        expected_config_warehouse: Option<&str>,
+    ) -> CatalogConfig<'static> {
+        load_merged_test_config_with_vended_credentials(
+            defaults,
+            client_props,
+            overrides,
+            expected_config_warehouse,
+            false,
+        )
+        .await
+    }
+
+    async fn load_merged_test_config_with_vended_credentials(
+        defaults: HashMap<String, String>,
         mut client_props: HashMap<String, String>,
         overrides: HashMap<String, String>,
         expected_config_warehouse: Option<&str>,
+        vended_credentials: bool,
     ) -> CatalogConfig<'static> {
         let server = MockServer::start().await;
         let response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -4237,9 +4331,11 @@ mod tests {
             .entry(REST_CATALOG_PROP_URI.to_string())
             .or_insert_with(|| server.uri());
 
-        let catalog =
-            IcebergRestCatalogProvider::new("test".to_string(), test_options(client_props))
-                .unwrap();
+        let catalog = IcebergRestCatalogProvider::new(
+            "test".to_string(),
+            test_options_with_vended_credentials(client_props, vended_credentials),
+        )
+        .unwrap();
 
         let config = catalog.resolved_catalog_config().await.unwrap();
         config.clone()
@@ -7324,6 +7420,7 @@ mod tests {
                 credentials: Arc::new(FileCatalogCredentials::new(&token_path)),
                 properties,
                 sigv4: None,
+                vended_credentials: false,
             },
         )
         .unwrap();
@@ -7364,6 +7461,7 @@ mod tests {
                 credentials: Arc::new(BasicCatalogCredentials::new("user", "pass")),
                 properties,
                 sigv4: None,
+                vended_credentials: false,
             },
         )
         .unwrap();
@@ -7404,6 +7502,7 @@ mod tests {
                 credentials: Arc::new(EmptyCatalogCredentials),
                 properties,
                 sigv4: Some(sigv4.clone()),
+                vended_credentials: false,
             },
         )
         .unwrap();
@@ -7448,6 +7547,7 @@ mod tests {
                 credentials: Arc::new(BasicCatalogCredentials::new("user", "pass")),
                 properties,
                 sigv4: Some(sigv4.clone()),
+                vended_credentials: false,
             },
         )
         .unwrap();
@@ -7488,6 +7588,7 @@ mod tests {
                 credentials: Arc::new(EmptyCatalogCredentials),
                 properties,
                 sigv4: Some(sigv4.clone()),
+                vended_credentials: false,
             },
         )
         .unwrap();
@@ -7644,6 +7745,7 @@ mod tests {
             credentials: Arc::new(FileCatalogCredentials::new(&token_path)),
             properties: props,
             sigv4: None,
+            vended_credentials: false,
         };
         let catalog = IcebergRestCatalogProvider::new(String::new(), options).unwrap();
 
@@ -7823,6 +7925,7 @@ mod tests {
             credentials: Arc::new(FileCatalogCredentials::new(&token_path)),
             properties: props,
             sigv4: None,
+            vended_credentials: false,
         };
         let catalog = IcebergRestCatalogProvider::new("rest".to_string(), options).unwrap();
 
@@ -7834,12 +7937,13 @@ mod tests {
 
     #[tokio::test]
     async fn vended_credentials_never_leak_in_debug_or_serde() {
-        let ctx = TestContext::new_with_properties(
+        let ctx = TestContext::new_with_vended_credentials(
             Some("rest"),
             HashMap::from([(
                 REST_CATALOG_PROP_ACCESS_DELEGATION.to_string(),
                 "vended-credentials".to_string(),
             )]),
+            true,
         )
         .await;
         let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
@@ -7954,6 +8058,7 @@ mod tests {
             credentials: Arc::new(BasicCatalogCredentials::new("user", secret_key)),
             properties: sensitive_props.clone(),
             sigv4: None,
+            vended_credentials: true,
         };
         let debug_config = CatalogConfig::from_single_layer(Cow::Borrowed(&sensitive_props));
 
@@ -8135,5 +8240,170 @@ mod tests {
             !debug_headers.contains("Basic ") && !debug_headers.contains("super-secret-pass"),
             "Authorization header leaked in Debug: {debug_headers}"
         );
+    }
+
+    #[tokio::test]
+    async fn vended_credentials_disabled_by_default_ignores_config_delegation_and_unsolicited_credentials()
+     {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "defaults": {
+                    "access-delegation": "vended-credentials",
+                    "header.x-iceberg-access-delegation": "vended-credentials"
+                },
+                "overrides": {
+                    "access-delegation": "remote-signing",
+                    "header.X-Iceberg-Access-Delegation": "vended-credentials"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut payload = create_table_response_with_access_session_hints();
+        payload["config"] = serde_json::json!({
+            "s3.access-key-id": "LEGACY-AK",
+            "s3.secret-access-key": "LEGACY-SK",
+            "s3.endpoint": "not-a-valid-url"
+        });
+        payload["storage-credentials"] = serde_json::json!([{
+            "prefix": "s3://bucket/table",
+            "config": {
+                "s3.access-key-id": "UNSOLICITED-AK",
+                "s3.secret-access-key": "UNSOLICITED-SK",
+                "s3.endpoint": "not-a-valid-url"
+            }
+        }]);
+
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/db1/tables/t1"))
+            .and(|request: &Request| !request.headers.contains_key("X-Iceberg-Access-Delegation"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(payload.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/tables"))
+            .and(|request: &Request| !request.headers.contains_key("X-Iceberg-Access-Delegation"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(payload))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let props = HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.uri())]);
+        let catalog =
+            IcebergRestCatalogProvider::new("rest".to_string(), test_options(props)).unwrap();
+
+        assert!(!catalog.vended_credentials_enabled());
+        assert_eq!(
+            catalog
+                .resolved_catalog_config()
+                .await
+                .unwrap()
+                .access_delegation(),
+            None
+        );
+
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let (_, resolved) = catalog
+            .get_lakehouse_table(
+                &namespace,
+                "t1",
+                sail_catalog::lakehouse::ResolveLakehouseTableRequest {
+                    catalog_table: vec!["rest".into(), "db1".into(), "t1".into()],
+                    operation: LakehouseOperation::Read,
+                    requested_format: Some(LakehouseFormat::Iceberg),
+                    options: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            resolved.initial_credentials,
+            TableStorageCredentialsUpdate::NotLoaded
+        ));
+
+        let (_, created_credentials) = catalog
+            .create_table_with_credentials(&namespace, "t2", simple_create_table_options())
+            .await
+            .unwrap();
+        assert!(matches!(
+            created_credentials,
+            TableStorageCredentialsUpdate::NotLoaded
+        ));
+
+        let unused_props = HashMap::from([(
+            REST_CATALOG_PROP_URI.to_string(),
+            "http://127.0.0.1:1".to_string(),
+        )]);
+        let unused_catalog =
+            IcebergRestCatalogProvider::new("rest".to_string(), test_options(unused_props))
+                .unwrap();
+        let credentials = unused_catalog
+            .get_table_storage_credentials(
+                &namespace,
+                "t1",
+                TableStorageCredentialsRequest {
+                    location: "s3://bucket/table".to_string(),
+                    access: sail_common_datafusion::catalog::StorageAccess::Read,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(credentials.is_none());
+    }
+
+    #[tokio::test]
+    async fn vended_credentials_enabled_defaults_access_delegation_unless_overridden() {
+        let catalog = IcebergRestCatalogProvider::new(
+            "rest".to_string(),
+            test_options_with_vended_credentials(HashMap::new(), true),
+        )
+        .unwrap();
+        assert!(catalog.vended_credentials_enabled());
+        assert!(
+            catalog
+                .lakehouse_capabilities()
+                .contains(&LakehouseCapability::CredentialVending)
+        );
+
+        let prop = |k: &str, v: &str| HashMap::from([(k.to_string(), v.to_string())]);
+        let empty = HashMap::new;
+        let key = REST_CATALOG_PROP_ACCESS_DELEGATION;
+        let hdr = REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION;
+        let vended = REST_ACCESS_DELEGATION_VENDED_CREDENTIALS;
+        let none = REST_ACCESS_DELEGATION_NONE;
+        for (defaults, client, overrides, expected) in [
+            (empty(), empty(), empty(), Some(vended)),
+            (empty(), prop(key, ""), empty(), None),
+            (empty(), prop(key, none), empty(), None),
+            (
+                empty(),
+                prop(key, "remote-signing"),
+                empty(),
+                Some("remote-signing"),
+            ),
+            (
+                prop(key, "remote-signing"),
+                empty(),
+                empty(),
+                Some("remote-signing"),
+            ),
+            (prop(key, none), empty(), empty(), None),
+            (
+                prop(key, vended),
+                prop(key, vended),
+                prop(hdr, "remote-signing"),
+                Some("remote-signing"),
+            ),
+        ] {
+            let cfg = load_merged_test_config_with_vended_credentials(
+                defaults, client, overrides, None, true,
+            )
+            .await;
+            assert_eq!(cfg.access_delegation(), expected);
+        }
     }
 }

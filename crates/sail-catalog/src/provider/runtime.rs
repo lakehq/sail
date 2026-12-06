@@ -101,6 +101,10 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.inner.case_insensitive_identifiers()
     }
 
+    fn vended_credentials_enabled(&self) -> bool {
+        self.inner.vended_credentials_enabled()
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,
@@ -505,7 +509,10 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
 mod tests {
     use super::*;
 
-    struct DummySessionLocalCatalog(bool);
+    struct DummySessionLocalCatalog {
+        session_local: bool,
+        vended_credentials: bool,
+    }
 
     #[async_trait::async_trait]
     impl CatalogProvider for DummySessionLocalCatalog {
@@ -514,7 +521,11 @@ mod tests {
         }
 
         fn is_session_local(&self) -> bool {
-            self.0
+            self.session_local
+        }
+
+        fn vended_credentials_enabled(&self) -> bool {
+            self.vended_credentials
         }
 
         async fn create_database(
@@ -614,13 +625,27 @@ mod tests {
     async fn test_runtime_aware_catalog_provider_forwards_is_session_local() -> CatalogResult<()> {
         let handle = Handle::current();
         let local = RuntimeAwareCatalogProvider::try_new(
-            || Ok(DummySessionLocalCatalog(true)),
+            || {
+                Ok(DummySessionLocalCatalog {
+                    session_local: true,
+                    vended_credentials: false,
+                })
+            },
             handle.clone(),
         )?;
         assert!(local.is_session_local());
-        let shared =
-            RuntimeAwareCatalogProvider::try_new(|| Ok(DummySessionLocalCatalog(false)), handle)?;
+        assert!(!local.vended_credentials_enabled());
+        let shared = RuntimeAwareCatalogProvider::try_new(
+            || {
+                Ok(DummySessionLocalCatalog {
+                    session_local: false,
+                    vended_credentials: true,
+                })
+            },
+            handle,
+        )?;
         assert!(!shared.is_session_local());
+        assert!(shared.vended_credentials_enabled());
         Ok(())
     }
 }

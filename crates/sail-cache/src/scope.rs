@@ -335,6 +335,9 @@ fn vended_table_cache_scope_for_stores(
     if policy_version & 1 == 1 {
         return (policy_version, RouteCachePolicy::Bypass);
     }
+    if vended.routes_version() == 0 {
+        return (policy_version, RouteCachePolicy::Ambient);
+    }
     let Ok(prefix) = Path::from_url_path(table_url.path()) else {
         return (policy_version, RouteCachePolicy::Bypass);
     };
@@ -345,7 +348,8 @@ fn vended_table_cache_scope_for_stores(
 /// Returns the `(policy_version, RouteCachePolicy)` snapshot for a table root URL in `config`,
 /// sampling `policy_version()` before `listing_route_cache_policy`.
 ///
-/// Unparseable URL paths fail closed to [`RouteCachePolicy::Bypass`].
+/// When no vended routes are installed, returns [`RouteCachePolicy::Ambient`] directly.
+/// Otherwise, unparseable URL paths fail closed to [`RouteCachePolicy::Bypass`].
 pub fn vended_table_cache_scope_with_version(
     config: &SessionConfig,
     table_url: &Url,
@@ -1156,6 +1160,19 @@ mod tests {
         assert_eq!(
             vended_table_cache_scope_with_version(&config_a, &malformed_url).1,
             RouteCachePolicy::Bypass
+        );
+        // Without any vended routes installed, ambient caching applies without path parsing.
+        let empty_registry = Arc::new(DefaultObjectStoreRegistry::new());
+        let empty_factory: VendedStoreFactory =
+            Arc::new(|_| Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>));
+        let empty_vended = Arc::new(VendedObjectStores::with_factory(
+            VendedRegistryTarget::Generic(empty_registry as Arc<dyn ObjectStoreRegistry>),
+            empty_factory,
+        ));
+        let empty_config = SessionConfig::new().with_extension(empty_vended);
+        assert_eq!(
+            vended_table_cache_scope_with_version(&empty_config, &malformed_url),
+            (0, RouteCachePolicy::Ambient)
         );
 
         // Shared FileMetadataCache isolates entries across sessions.

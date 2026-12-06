@@ -41,7 +41,7 @@ The next few pages describe the different catalog providers supported by Sail an
 
 ## Common Options
 
-All remote catalog providers (excluding the [Memory catalog](./memory)) support the following common options for caching database and table listings. This is particularly useful for reducing the number of requests to external services.
+All remote catalog providers (excluding the [Memory catalog](./memory)) support the following common options for caching catalog listings and enabling vended storage credentials.
 
 - `database_cache_type` (optional): The scope of the database listing cache. Valid values are `none`, `global`, which shares the cache across sessions, and `session`, which keeps the cache private to one session. The default is `none`.
 - `database_cache_size` (optional): The maximum number of entries in the database listing cache. Set this option to `0` for an unbounded cache.
@@ -52,8 +52,9 @@ All remote catalog providers (excluding the [Memory catalog](./memory)) support 
 - `view_cache_type` (optional): The scope of the view listing cache. Valid values are `none`, `global`, and `session`. The default is `none`.
 - `view_cache_size` (optional): The maximum number of entries in the view listing cache. Set this option to `0` for an unbounded cache.
 - `view_cache_ttl_secs` (optional): The time-to-live for cached view listings. Set this option in seconds. Set it to `0` to disable expiration.
+- `vended_credentials` (optional): Whether to request and use temporary storage credentials vended by the catalog server for table reads and writes (for catalog providers that support credential vending). When set to `false`, Sail ignores vended storage credentials and accesses storage using Sail's configured or ambient storage credentials. Catalog providers that do not vend storage credentials ignore this option. The default is `false`.
 
-The cache is automatically invalidated when a write operation (like `CREATE TABLE` or `DROP DATABASE`) is performed through Sail.
+The listing cache is automatically invalidated when a write operation (like `CREATE TABLE` or `DROP DATABASE`) is performed through Sail.
 
 ## Support Matrix
 

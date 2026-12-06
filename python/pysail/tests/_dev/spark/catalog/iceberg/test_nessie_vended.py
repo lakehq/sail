@@ -135,7 +135,7 @@ def remote(
     """Start an isolated Sail server pointing at Nessie with zero ambient AWS credentials."""
     catalog_config = (
         f'[{{name="sail", type="iceberg-rest", uri="{nessie_vended_stack.catalog_uri}", '
-        f'access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
+        f'vended_credentials=true, access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
     )
     with isolated_spark_connect_server(
         mode=sail_mode,

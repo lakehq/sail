@@ -370,6 +370,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.case_insensitive_identifiers()
     }
 
+    fn vended_credentials_enabled(&self) -> bool {
+        self.inner.vended_credentials_enabled()
+    }
+
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         self.inner.lakehouse_capabilities()
     }
@@ -651,6 +655,7 @@ mod tests {
         commit_calls: AtomicUsize,
         delta_commit_calls: AtomicUsize,
         last_commit_format: Mutex<Option<String>>,
+        vended_credentials: bool,
     }
 
     impl MockProvider {
@@ -664,6 +669,7 @@ mod tests {
                 commit_calls: AtomicUsize::new(0),
                 delta_commit_calls: AtomicUsize::new(0),
                 last_commit_format: Mutex::new(None),
+                vended_credentials: false,
             }
         }
     }
@@ -672,6 +678,10 @@ mod tests {
     impl CatalogProvider for MockProvider {
         fn get_name(&self) -> &str {
             "mock"
+        }
+
+        fn vended_credentials_enabled(&self) -> bool {
+            self.vended_credentials
         }
 
         fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
@@ -1172,6 +1182,16 @@ mod tests {
             ..Default::default()
         };
         let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        assert!(!provider.vended_credentials_enabled());
+        let enabled_provider = CachingCatalogProvider::new(
+            Arc::new(MockProvider {
+                vended_credentials: true,
+                ..MockProvider::new()
+            }),
+            CatalogCacheConfig::default(),
+            None,
+        );
+        assert!(enabled_provider.vended_credentials_enabled());
         let ns = Namespace::try_from(vec!["db1"]).unwrap();
         let context = test_lakehouse_context();
 

@@ -244,7 +244,7 @@ def test_drop_namespace(iceberg_rest_catalog: _native._catalog._iceberg.IcebergR
     iceberg_rest_catalog.drop_database(namespace)
     with pytest.raises(_native._catalog.DatabaseNotFoundError):  # noqa: SLF001
         iceberg_rest_catalog.get_database(namespace)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(_native._catalog.DatabaseNotFoundError):  # noqa: SLF001
         iceberg_rest_catalog.drop_database(namespace)
 
     iceberg_rest_catalog.drop_database(namespace, if_exists=True)

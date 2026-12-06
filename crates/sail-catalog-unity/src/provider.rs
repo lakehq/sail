@@ -45,6 +45,7 @@ pub struct UnityCatalogOptions {
     pub default_catalog: String,
     pub uri: String,
     pub credentials: Arc<dyn CatalogCredentials>,
+    pub vended_credentials: bool,
 }
 
 impl UnityCatalogProvider {
@@ -341,6 +342,10 @@ impl UnityCatalogProvider {
 impl CatalogProvider for UnityCatalogProvider {
     fn get_name(&self) -> &str {
         &self.name
+    }
+
+    fn vended_credentials_enabled(&self) -> bool {
+        self.options.vended_credentials
     }
 
     async fn create_database(
@@ -1110,6 +1115,7 @@ mod tests {
             default_catalog: default_catalog.into(),
             uri: config.uri,
             credentials,
+            vended_credentials: false,
         }
     }
 
@@ -1118,6 +1124,7 @@ mod tests {
             default_catalog: default_catalog.into(),
             uri: DEFAULT_URI.to_string(),
             credentials: Arc::new(EmptyCatalogCredentials),
+            vended_credentials: false,
         }
     }
 
@@ -1237,6 +1244,17 @@ mod tests {
         assert_eq!(provider.name, "test");
         assert_eq!(provider.options.default_catalog, "test_catalog");
         assert_eq!(provider.options.uri, "https://test.databricks.com");
+        assert!(!provider.vended_credentials_enabled());
+
+        let enabled = UnityCatalogProvider::new(
+            "test".to_string(),
+            UnityCatalogOptions {
+                vended_credentials: true,
+                ..empty_options("test_catalog")
+            },
+        )
+        .unwrap();
+        assert!(enabled.vended_credentials_enabled());
     }
 
     fn mock_provider(server: &MockServer, default_catalog: &str) -> UnityCatalogProvider {

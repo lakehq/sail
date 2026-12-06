@@ -165,6 +165,8 @@ class _VendingProxy:
         *,
         endpoints_mode: EndpointsMode = "advertised",
         default_vend_mode: VendMode = "storage_credentials",
+        default_root_valid: bool = True,
+        always_vend: bool = False,
         config_defaults: Mapping[str, str] | None = None,
         config_overrides: Mapping[str, str] | None = None,
         namespace_prefix: str = "",
@@ -174,6 +176,8 @@ class _VendingProxy:
         self.s3_endpoint = s3_endpoint
         self.endpoints_mode: EndpointsMode = endpoints_mode
         self.default_vend_mode: VendMode = default_vend_mode
+        self.default_root_valid = default_root_valid
+        self.always_vend = always_vend
         self.config_defaults: dict[str, str] = dict(config_defaults or {})
         self.config_overrides: dict[str, str] = dict(config_overrides or {})
         self.namespace_prefix = namespace_prefix
@@ -240,7 +244,7 @@ class _VendingProxy:
             policy = self._policies.get(table)
             if policy is not None:
                 return policy
-        return _TableVendPolicy(mode=self.default_vend_mode)
+        return _TableVendPolicy(mode=self.default_vend_mode, root_valid=self.default_root_valid)
 
     def should_hide_table_for_race(self, table: str) -> bool:
         with self._lock:
@@ -382,14 +386,17 @@ class _VendingProxy:
         if isinstance(payload.get("config"), dict):
             payload["config"].pop("s3.endpoint", None)
 
-        if access_delegation != DELEGATION_VALUE or not isinstance(location, str):
+        has_vended_delegation = access_delegation is not None and DELEGATION_VALUE in {
+            token.strip() for token in access_delegation.split(",")
+        }
+        if (not self.always_vend and not has_vended_delegation) or not isinstance(location, str):
             payload.pop("storage-credentials", None)
             return payload, False
 
         with self._lock:
             policy = self._policies.get(table)
             if policy is None:
-                policy = _TableVendPolicy(mode=self.default_vend_mode)
+                policy = _TableVendPolicy(mode=self.default_vend_mode, root_valid=self.default_root_valid)
             if policy.mode == "none":
                 payload.pop("storage-credentials", None)
                 return payload, False
@@ -675,6 +682,8 @@ def _vending_proxy(
     *,
     endpoints_mode: EndpointsMode = "advertised",
     default_vend_mode: VendMode = "storage_credentials",
+    default_root_valid: bool = True,
+    always_vend: bool = False,
     config_defaults: Mapping[str, str] | None = None,
     config_overrides: Mapping[str, str] | None = None,
     namespace_prefix: str = "",
@@ -949,6 +958,8 @@ def _vending_proxy(
             s3_endpoint,
             endpoints_mode=endpoints_mode,
             default_vend_mode=default_vend_mode,
+            default_root_valid=default_root_valid,
+            always_vend=always_vend,
             config_defaults=config_defaults,
             config_overrides=config_overrides,
             namespace_prefix=namespace_prefix,
@@ -1114,19 +1125,36 @@ def _with_start_after_prefix(upstream_endpoint: str, virtual_bucket: str, backen
         yield endpoint
 
 
+def _ambient_s3_envs(s3_endpoint: str, *, valid: bool = True) -> dict[str, str]:
+    return {
+        "AWS_ACCESS_KEY_ID": _VALID_ACCESS_KEY if valid else _INVALID_ACCESS_KEY,
+        "AWS_SECRET_ACCESS_KEY": _VALID_SECRET_KEY if valid else _INVALID_SECRET_KEY,
+        "AWS_ENDPOINT": s3_endpoint,
+        "AWS_REGION": _REGION,
+        "AWS_ALLOW_HTTP": "true",
+        "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
+    }
+
+
 @contextmanager
 def _vended_server(
     uri: str,
     *,
     mode: SailMode,
     invalid_env: bool = True,
+    vended_credentials: bool = True,
     access_delegation: str | None = DELEGATION_VALUE,
     extra_envs: Mapping[str, str] | None = None,
     catalogs_toml: str | None = None,
 ) -> Iterator[str]:
     """Start an isolated Sail server with configurable Iceberg REST catalog and AWS env."""
     if catalogs_toml is None:
-        options = f', access_delegation="{access_delegation}"' if access_delegation else ""
+        options = ""
+        # `vended_credentials=False` omits the option to exercise the default.
+        if vended_credentials:
+            options += ", vended_credentials=true"
+        if access_delegation:
+            options += f', access_delegation="{access_delegation}"'
         catalogs_toml = f'[{{name="sail", type="iceberg-rest", uri="{uri}"{options}}}]'
     envs: dict[str, str] = {"SAIL_CATALOG__LIST": catalogs_toml}
     if invalid_env:
@@ -1532,8 +1560,10 @@ def test_cross_catalog_relative_rename_and_cascade_eviction(
             mode=sail_mode,
             invalid_env=True,
             catalogs_toml=(
-                f'[{{name="sail", type="iceberg-rest", uri="{sail_proxy.url}", access_delegation="{DELEGATION_VALUE}"}},'
-                f' {{name="ice", type="iceberg-rest", uri="{ice_proxy.url}", access_delegation="{DELEGATION_VALUE}"}}]'
+                f'[{{name="sail", type="iceberg-rest", uri="{sail_proxy.url}", '
+                f'vended_credentials=true, access_delegation="{DELEGATION_VALUE}"}}, '
+                f'{{name="ice", type="iceberg-rest", uri="{ice_proxy.url}", '
+                f'vended_credentials=true, access_delegation="{DELEGATION_VALUE}"}}]'
             ),
             extra_envs={"SAIL_CATALOG__DEFAULT_CATALOG": "sail"},
         ) as server_remote,
@@ -2308,14 +2338,7 @@ def test_vended_decline_and_ambient_fallback(
     with _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy:
         # Case A: invalid ambient S3 keys pointing at real SeaweedFS + proxy declines vending ->
         # fails with 403 InvalidAccessKeyId, and re-enabling vending succeeds immediately in the SAME session.
-        invalid_key_envs = {
-            "AWS_ACCESS_KEY_ID": _INVALID_ACCESS_KEY,
-            "AWS_SECRET_ACCESS_KEY": _INVALID_SECRET_KEY,
-            "AWS_ENDPOINT": seaweedfs_host_endpoint,
-            "AWS_REGION": _REGION,
-            "AWS_ALLOW_HTTP": "true",
-            "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
-        }
+        invalid_key_envs = _ambient_s3_envs(seaweedfs_host_endpoint, valid=False)
         with (
             _vended_server(proxy.url, mode=sail_mode, invalid_env=False, extra_envs=invalid_key_envs) as server_remote,
             spark_session_factory(server_remote) as sessions,
@@ -2338,14 +2361,7 @@ def test_vended_decline_and_ambient_fallback(
 
         # Case B: valid ambient SeaweedFS creds -> declined table falls back cleanly to ambient
         # for both SELECT and INSERT while vended sibling table continues using vended credentials.
-        ambient_envs = {
-            "AWS_ACCESS_KEY_ID": _VALID_ACCESS_KEY,
-            "AWS_SECRET_ACCESS_KEY": _VALID_SECRET_KEY,
-            "AWS_ENDPOINT": seaweedfs_host_endpoint,
-            "AWS_REGION": _REGION,
-            "AWS_ALLOW_HTTP": "true",
-            "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
-        }
+        ambient_envs = _ambient_s3_envs(seaweedfs_host_endpoint)
         with (
             _vended_server(proxy.url, mode=sail_mode, invalid_env=False, extra_envs=ambient_envs) as server_remote,
             spark_session_factory(server_remote) as sessions,
@@ -2388,13 +2404,15 @@ def test_access_delegation_layer_precedence(
         setup.sql(f"INSERT INTO {table} VALUES (77)").collect()
 
     try:
-        # 1. Server `defaults` sets `header.X-Iceberg-Access-Delegation=vended-credentials` while
-        # client leaves `access_delegation` unset -> Sail sends header and reads succeed.
+        # 1. Server `defaults` sets a distinct `header.X-Iceberg-Access-Delegation` value while
+        # client leaves `access_delegation` unset -> server `defaults` overrides Sail's
+        # `vended_credentials=true` seed, Sail sends that header, and reads succeed.
+        server_default_delegation = f"{DELEGATION_VALUE},remote-signing"
         with (
             _vending_proxy(
                 iceberg_rest_endpoint,
                 seaweedfs_host_endpoint,
-                config_defaults={"header.X-Iceberg-Access-Delegation": DELEGATION_VALUE},
+                config_defaults={"header.X-Iceberg-Access-Delegation": server_default_delegation},
             ) as proxy,
             _vended_server(proxy.url, mode=sail_mode, invalid_env=True, access_delegation=None) as server_remote,
             spark_session_factory(server_remote) as sessions,
@@ -2402,7 +2420,7 @@ def test_access_delegation_layer_precedence(
             session = sessions.create()
             start = proxy.mark()
             assert [r.id for r in session.sql(f"SELECT id FROM {table}").collect()] == [77]
-            assert any(hdr == DELEGATION_VALUE for _, _, hdr in _load_table_requests(proxy, start))
+            assert any(hdr == server_default_delegation for _, _, hdr in _load_table_requests(proxy, start))
 
         # 2. Client `access_delegation=vended-credentials` beats server `defaults` `header.X-Iceberg-Access-Delegation=none`.
         with (
@@ -3724,3 +3742,137 @@ def test_vended_subpartition_listing_cache_isolation(
         finally:
             proxy.clear_policy(sub_tbl_name)
             seeder_sub.sql(f"DROP TABLE IF EXISTS {sub_tbl}").collect()
+
+
+def test_vended_credentials_disabled_by_default_ignores_unsolicited_credentials(
+    iceberg_rest_endpoint: str,
+    seaweedfs_host_endpoint: str,
+    sail_mode: SailMode,
+) -> None:
+    """Verify default `vended_credentials=false` ignores unsolicited credentials and `/v1/config` delegation."""
+    ns = f"{NAMESPACE}_disabled_default"
+    table_name = _unique_name("default_off")
+    ctas_name = _unique_name("default_off_ctas")
+    table = f"{ns}.{table_name}"
+    ctas = f"{ns}.{ctas_name}"
+    load_path = f"{ns}/tables/{table_name}"
+
+    ambient_envs = _ambient_s3_envs(seaweedfs_host_endpoint)
+    advertised_delegation_defaults = {
+        "access-delegation": DELEGATION_VALUE,
+        "header.X-Iceberg-Access-Delegation": DELEGATION_VALUE,
+    }
+    advertised_delegation_overrides = {
+        "header.X-ICEBERG-ACCESS-DELEGATION": DELEGATION_VALUE,
+    }
+
+    try:
+        # 1. Default `vended_credentials` omitted (`false`) with valid ambient SeaweedFS creds,
+        # `/v1/config` advertising delegation defaults and overrides, and proxy unconditionally
+        # returning poisoned `storage-credentials` (invalid key + unreachable endpoint) on
+        # loadTable and createTable: full DDL/DML lifecycle succeeds via ambient credentials
+        # with zero `X-Iceberg-Access-Delegation` headers and zero `/credentials` calls.
+        with (
+            _vending_proxy(
+                iceberg_rest_endpoint,
+                "http://127.0.0.1:1",
+                always_vend=True,
+                default_root_valid=False,
+                config_defaults=advertised_delegation_defaults,
+                config_overrides=advertised_delegation_overrides,
+            ) as proxy,
+            _vended_server(
+                proxy.url,
+                mode=sail_mode,
+                invalid_env=False,
+                vended_credentials=False,
+                access_delegation=None,
+                extra_envs=ambient_envs,
+            ) as server_remote,
+            spark_session_factory(server_remote) as sessions,
+        ):
+            session = sessions.create()
+            start = proxy.mark()
+            session.sql(f"CREATE NAMESPACE IF NOT EXISTS {ns}").collect()
+            session.sql(f"CREATE TABLE {table} (id BIGINT, v STRING) USING iceberg").collect()
+            session.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')").collect()
+            assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {table} ORDER BY id").collect()] == [
+                (1, "a"),
+                (2, "b"),
+            ]
+            session.sql(f"CREATE TABLE {ctas} USING iceberg AS SELECT id, v FROM {table}").collect()
+            assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {ctas} ORDER BY id").collect()] == [
+                (1, "a"),
+                (2, "b"),
+            ]
+            session.sql(f"REPLACE TABLE {table} USING iceberg AS SELECT CAST(3 AS BIGINT) AS id, 'c' AS v").collect()
+            assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {table}").collect()] == [(3, "c")]
+            session.sql(f"DROP TABLE {ctas}").collect()
+
+            loads = _load_table_requests(proxy, start)
+            creates = _create_table_requests(proxy, start)
+            assert loads
+            assert creates
+            assert all(hdr is None for _, _, hdr in loads), loads
+            assert all(hdr is None for _, _, _, _, hdr in creates), creates
+            assert _load_credentials_requests(proxy, start) == []
+            assert any(r.vended for r in proxy.records_since(start))
+
+        # 2. Negative control: default `vended_credentials` omitted (`false`) with poisoned ambient
+        # creds (`invalid_env=True`) while proxy unconditionally returns VALID `storage-credentials`
+        # -> SELECT must fail because unsolicited credentials are never installed when disabled.
+        with (
+            _vending_proxy(
+                iceberg_rest_endpoint,
+                seaweedfs_host_endpoint,
+                always_vend=True,
+                default_root_valid=True,
+                config_defaults=advertised_delegation_defaults,
+                config_overrides=advertised_delegation_overrides,
+            ) as proxy,
+            _vended_server(
+                proxy.url,
+                mode=sail_mode,
+                invalid_env=True,
+                vended_credentials=False,
+                access_delegation=None,
+            ) as server_remote,
+            spark_session_factory(server_remote) as sessions,
+        ):
+            session = sessions.create()
+            start = proxy.mark()
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                session.sql(f"SELECT id, v FROM {table}").collect()
+            loads = _load_table_requests(proxy, start)
+            assert loads
+            assert all(hdr is None for _, _, hdr in loads), loads
+            assert _load_credentials_requests(proxy, start) == []
+            assert any(r.vended for r in proxy.records_since(start))
+
+        # 3. Positive default-header check: `vended_credentials=true` with `access_delegation=None`
+        # and NO `/v1/config` delegation defaults + `invalid_env=True` -> Sail sends
+        # `X-Iceberg-Access-Delegation: vended-credentials` automatically and SELECT succeeds.
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
+            _vended_server(
+                proxy.url,
+                mode=sail_mode,
+                invalid_env=True,
+                vended_credentials=True,
+                access_delegation=None,
+            ) as server_remote,
+            spark_session_factory(server_remote) as sessions,
+        ):
+            session = sessions.create()
+            start = proxy.mark()
+            assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {table}").collect()] == [(3, "c")]
+            assert _load_table_requests(proxy, start) == [(load_path, 200, DELEGATION_VALUE)]
+    finally:
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as cleanup_proxy,
+            _vended_server(cleanup_proxy.url, mode="local", invalid_env=True) as cleanup_remote,
+            spark_session_factory(cleanup_remote) as sessions,
+        ):
+            cleanup = sessions.create()
+            cleanup.sql(f"DROP TABLE IF EXISTS {ctas}").collect()
+            cleanup.sql(f"DROP TABLE IF EXISTS {table}").collect()

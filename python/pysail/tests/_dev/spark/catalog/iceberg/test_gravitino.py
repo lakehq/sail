@@ -131,7 +131,7 @@ def remote(
     """Start an isolated Sail server pointing at Gravitino with zero ambient AWS credentials."""
     catalog_config = (
         f'[{{name="sail", type="iceberg-rest", uri="{gravitino_vended_stack.catalog_url}", '
-        f'access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
+        f'vended_credentials=true, access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
     )
     with isolated_spark_connect_server(
         mode=sail_mode,

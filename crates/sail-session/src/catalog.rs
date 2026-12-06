@@ -63,6 +63,7 @@ pub fn create_catalog_manager(
                     sigv4_enabled,
                     signing_region,
                     signing_name,
+                    vended_credentials,
                     cache,
                 } => {
                     let mut properties = HashMap::new();
@@ -112,6 +113,7 @@ pub fn create_catalog_manager(
                                     credentials,
                                     properties,
                                     sigv4,
+                                    vended_credentials: *vended_credentials,
                                 },
                             )
                         },
@@ -122,6 +124,7 @@ pub fn create_catalog_manager(
                     uri,
                     default_catalog,
                     token,
+                    vended_credentials,
                     cache,
                 } => wrap_remote_catalog_provider(
                     name,
@@ -145,6 +148,7 @@ pub fn create_catalog_manager(
                                 default_catalog,
                                 uri: config.uri,
                                 credentials,
+                                vended_credentials: *vended_credentials,
                             },
                         )
                     },
@@ -154,6 +158,7 @@ pub fn create_catalog_manager(
                     url,
                     api,
                     bearer_token,
+                    vended_credentials,
                     cache,
                 } => {
                     // Parse URL format:
@@ -193,6 +198,7 @@ pub fn create_catalog_manager(
                                 item_type,
                                 api,
                                 token.clone(),
+                                *vended_credentials,
                             )
                         },
                     )
@@ -202,6 +208,7 @@ pub fn create_catalog_manager(
                     catalog_id,
                     region,
                     endpoint_url,
+                    vended_credentials: _,
                     cache,
                 } => {
                     let config = GlueCatalogConfig {
@@ -221,6 +228,7 @@ pub fn create_catalog_manager(
                     kerberos_service_principal,
                     min_sasl_qop,
                     connect_timeout_secs,
+                    vended_credentials: _,
                     cache,
                 } => {
                     let config = HmsCatalogConfig {
@@ -400,6 +408,7 @@ mod tests {
             kerberos_service_principal: None,
             min_sasl_qop: None,
             connect_timeout_secs: None,
+            vended_credentials: false,
             cache: CatalogCacheConfig {
                 database_cache_type: CacheType::Session,
                 ..Default::default()
@@ -419,6 +428,7 @@ mod tests {
             catalog_id: None,
             region: None,
             endpoint_url: None,
+            vended_credentials: false,
             cache: CatalogCacheConfig {
                 database_cache_type: CacheType::Global,
                 ..Default::default()
@@ -454,6 +464,7 @@ mod tests {
             catalog_id: None,
             region: None,
             endpoint_url: None,
+            vended_credentials: false,
             cache: CatalogCacheConfig {
                 database_cache_type: CacheType::Session,
                 ..Default::default()
