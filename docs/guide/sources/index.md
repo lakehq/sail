@@ -30,3 +30,6 @@ There are also features that are planned in our roadmap (:construction:).
 | [Vortex](./vortex/)    | :white_check_mark: | :construction:     |
 | Hudi                   | :construction:     | :construction:     |
 | Files (ORC)            | :construction:     | :construction:     |
+
+File-based sources also expose a hidden `_metadata` column with the file path, name, size, and modification time.
+See the [File Metadata](./file-metadata/) guide for details.

@@ -200,7 +200,9 @@ mod tests {
     use datafusion::logical_expr::{JoinType, LogicalPlanBuilder, ScalarUDF, col, exists};
     use datafusion::prelude::SessionContext;
     use datafusion_datasource::TableSchema;
-    use sail_common_datafusion::input_file::{InputFileBlockLengthFunc, InputFileBlockStartFunc};
+    use sail_common_datafusion::input_file::{
+        FileMetadataFunc, InputFileBlockLengthFunc, InputFileBlockStartFunc,
+    };
     use sail_data_source::formats::parquet::ParquetFormatFactory;
     use sail_data_source::listing::source::FormatFactory;
     use sail_data_source::listing::table::ListingTableSourceConfig;
@@ -235,6 +237,8 @@ mod tests {
             input_file_name(),
             ScalarUDF::from(InputFileBlockStartFunc::new()).call(vec![]),
             ScalarUDF::from(InputFileBlockLengthFunc::new()).call(vec![]),
+            ScalarUDF::from(FileMetadataFunc::new())
+                .call(vec![datafusion::logical_expr::lit("UTC")]),
         ]
     }
 

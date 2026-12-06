@@ -374,6 +374,7 @@ impl PlanResolver<'_> {
                     )));
                 }
                 let has_temporal = temporal.is_some();
+                let lake_relation_is_none = lake_relation.is_none();
                 let temporal_options = self
                     .resolve_time_travel_options(format, temporal, state)
                     .await?;
@@ -438,7 +439,17 @@ impl PlanResolver<'_> {
                     state,
                 ))
                 .await?;
-                self.resolve_catalog_table_scans(sources, table_reference, origin, state)?
+                let file_metadata = lake_relation_is_none
+                    && data_source_registry
+                        .get_data_source_if_registered(format)?
+                        .is_some_and(|source| source.exposes_file_metadata());
+                self.resolve_catalog_table_scans(
+                    sources,
+                    table_reference,
+                    origin,
+                    file_metadata,
+                    state,
+                )?
             }
             TableKind::View {
                 definition,
@@ -994,6 +1005,9 @@ impl PlanResolver<'_> {
             None => None,
         };
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
+        let file_metadata = registry
+            .get_data_source_if_registered(&format)?
+            .is_some_and(|source| source.exposes_file_metadata());
         let lake_source = registry.get_lake_source_if_supported(&format)?;
         let is_lake = lake_source.is_some();
         let record_lake_origin = lake_source.as_ref().is_some_and(|source| {
@@ -1015,6 +1029,7 @@ impl PlanResolver<'_> {
             vec![],
             None,
             record_origin,
+            file_metadata,
             state,
         )
     }
@@ -1096,10 +1111,14 @@ impl PlanResolver<'_> {
             filters,
             fetch,
             None,
+            false,
             state,
         )
     }
 
+    /// Resolves a table scan with renamed fields.
+    /// If `file_metadata` is set, the scan is extended with Spark's hidden `_metadata` field.
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn resolve_table_source_with_rename(
         &self,
         table_source: Arc<dyn TableSource>,
@@ -1108,6 +1127,7 @@ impl PlanResolver<'_> {
         filters: Vec<datafusion_expr::expr::Expr>,
         fetch: Option<usize>,
         origin: Option<TableOrigin>,
+        file_metadata: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let schema = table_source.schema();
@@ -1143,10 +1163,11 @@ impl PlanResolver<'_> {
             let plan = rename_logical_plan(table_scan, &names)?;
             // Physical column names (including names such as "#0") are not
             // resolver field IDs. Only the renamed output is a resolution input.
+            let plan = self.append_file_metadata_field(plan, file_metadata, state)?;
             state.register_missing_input_boundary(&plan);
             Ok(plan)
         } else {
-            Ok(table_scan)
+            self.append_file_metadata_field(table_scan, file_metadata, state)
         }
     }
 }

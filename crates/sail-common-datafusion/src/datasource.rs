@@ -546,6 +546,12 @@ pub trait DataSource: Send + Sync {
         None
     }
 
+    /// Whether reads of this data source expose Spark's hidden `_metadata` column
+    /// (the path, name, size, block and modification time of the file being read).
+    fn exposes_file_metadata(&self) -> bool {
+        false
+    }
+
     /// Creates a logical [`TableSource`] for read.
     async fn create_source(
         &self,

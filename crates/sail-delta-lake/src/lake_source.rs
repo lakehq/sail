@@ -86,6 +86,10 @@ impl DataSource for DeltaLakeSource {
         "delta"
     }
 
+    fn exposes_file_metadata(&self) -> bool {
+        true
+    }
+
     fn as_lake_source(self: Arc<Self>) -> Option<Arc<dyn LakeSource>> {
         Some(self)
     }
