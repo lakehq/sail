@@ -3,6 +3,7 @@
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::TaskContext;
+use sail_cache::scope::ListingCacheInvalidation;
 use sail_common_datafusion::array::serde::ArrowSerializer;
 use sail_common_datafusion::catalog::{FunctionStatus, LakehouseOperation, TableKind};
 use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
@@ -379,6 +380,43 @@ impl CatalogCommand {
                 display.databases().to_record_batch(rows)?
             }
             CatalogCommand::DropDatabase { database, options } => {
+                // Gate pre-drop lookups on both `cascade` and an active listing cache so default
+                // (`file_listing_cache = none`) sessions and non-cascade drops make zero extra
+                // catalog RPCs. Also require `!database.is_empty()` because `list_tables` treats
+                // an empty database slice as the default database while `drop_database` rejects it.
+                let _cache_guard = if options.cascade
+                    && !database.is_empty()
+                    && ctx
+                        .runtime_env()
+                        .cache_manager
+                        .get_list_files_cache()
+                        .is_some()
+                {
+                    let (db_result, tables_result) = tokio::join!(
+                        manager.get_database(&database),
+                        manager.list_tables(&database, None),
+                    );
+                    let mut locations = Vec::new();
+                    if let Ok(db) = db_result
+                        && let Some(loc) = db.location
+                    {
+                        locations.push(loc);
+                    }
+                    if let Ok(tables) = tables_result {
+                        for status in tables {
+                            if let TableKind::Table {
+                                location: Some(loc),
+                                ..
+                            } = status.kind
+                            {
+                                locations.push(loc);
+                            }
+                        }
+                    }
+                    ListingCacheInvalidation::for_locations(ctx, &locations)
+                } else {
+                    None
+                };
                 manager.drop_database(&database, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
@@ -582,6 +620,29 @@ impl CatalogCommand {
                 display.tables().to_record_batch(rows)?
             }
             CatalogCommand::DropTable { table, options } => {
+                // Gate the pre-drop lookup on an active listing cache so default
+                // (`file_listing_cache = none`) sessions make zero extra catalog RPCs.
+                // Use `get_table` (not `get_table_or_view`) so a temporary view of the same name
+                // does not shadow the catalog table that `drop_table` actually drops.
+                let _cache_guard = if ctx
+                    .runtime_env()
+                    .cache_manager
+                    .get_list_files_cache()
+                    .is_some()
+                {
+                    match manager.get_table(&table).await {
+                        Ok(status) => match status.kind {
+                            TableKind::Table {
+                                location: Some(loc),
+                                ..
+                            } => ListingCacheInvalidation::for_location(ctx, &loc),
+                            _ => None,
+                        },
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
                 manager.drop_table(&table, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
@@ -1042,9 +1103,13 @@ impl CatalogCommand {
                             dir.display()
                         )));
                     }
+                    let cache_target = ListingCacheInvalidation::from_local_path(ctx, &dir);
                     tokio::task::spawn_blocking(move || -> CatalogResult<()> {
                         // Like Spark, recreate the directory if it is gone.
                         if !dir.exists() {
+                            // Arm the guard right before filesystem mutation so invalidation runs
+                            // on every exit path (including error, panic, or async cancellation).
+                            let _cache_guard = cache_target.map(|(inv, prefix)| inv.guard(prefix));
                             return std::fs::create_dir_all(&dir).map_err(|e| {
                                 CatalogError::External(format!(
                                     "failed to create table directory at {}: {e}",
@@ -1067,6 +1132,10 @@ impl CatalogCommand {
                                     .to_string(),
                             ));
                         }
+                        // Arm the guard right before filesystem mutation (after all rejection
+                        // checks) so rejected lakehouse dirs do not evict cached listings, while
+                        // any actual mutation invalidates on every exit path.
+                        let _cache_guard = cache_target.map(|(inv, prefix)| inv.guard(prefix));
                         // Like Spark's `TruncateTableCommand`, a partitioned table only
                         // loses its partition directories; otherwise the table
                         // directory is replaced by an empty one with the same
@@ -1571,10 +1640,18 @@ mod tests {
 
     use async_trait::async_trait;
     use datafusion::catalog::Session;
+    use datafusion::datasource::listing::ListingTableUrl;
+    use datafusion::execution::cache::cache_manager::{
+        CacheManagerConfig, CachedFileList, ListFilesCache,
+    };
+    use datafusion::execution::cache::{Cache, TableScopedPath};
     use datafusion::execution::context::SessionConfig;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionContext;
     use datafusion_common::not_impl_err;
     use datafusion_expr::{LogicalPlan, TableSource};
+    use sail_cache::file_listing_cache::MokaFileListingCache;
+    use sail_cache::scope::listing_table_ref;
     use sail_common_datafusion::catalog::display::{CatalogObjectDisplay, DefaultCatalogDisplay};
     use sail_common_datafusion::catalog::{
         DatabaseStatus, FunctionStatus, TableColumnStatus, TableKind, TableStatus,
@@ -1677,9 +1754,12 @@ mod tests {
 
         async fn get_database(
             &self,
-            _database: &crate::provider::Namespace,
+            database: &crate::provider::Namespace,
         ) -> CatalogResult<sail_common_datafusion::catalog::DatabaseStatus> {
-            unreachable!()
+            Err(CatalogError::NotFound(
+                CatalogObject::Database,
+                Vec::<String>::from(database.clone()).join("."),
+            ))
         }
 
         async fn list_databases(
@@ -1725,7 +1805,11 @@ mod tests {
             &self,
             _database: &crate::provider::Namespace,
         ) -> CatalogResult<Vec<TableStatus>> {
-            unreachable!()
+            if self.table_exists {
+                Ok(vec![self.table_status.clone()])
+            } else {
+                Ok(vec![])
+            }
         }
 
         async fn drop_table(
@@ -2017,5 +2101,108 @@ mod tests {
         for location in ["", "file://otherhost/tmp/t"] {
             assert!(local_table_dir(location).is_err(), "{location}");
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_ddl_preserves_listing_cache_entries() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cache = Arc::new(MokaFileListingCache::new(None, None));
+        let runtime_env = RuntimeEnvBuilder::new()
+            .with_cache_manager(
+                CacheManagerConfig::default()
+                    .with_list_files_cache(Some(Arc::clone(&cache) as Arc<ListFilesCache>)),
+            )
+            .build_arc()?;
+        let plan_service = Arc::new(PlanService::new(
+            Box::new(DefaultCatalogDisplay::<TestCatalogObjectDisplay>::default()),
+            Box::new(TestPlanFormatter),
+        ));
+        let config = SessionConfig::new()
+            .with_extension(Arc::new(DataSourceRegistry::new()))
+            .with_extension(plan_service)
+            .with_extension(Arc::clone(&cache));
+        let ctx = SessionContext::new_with_config_rt(config, runtime_env);
+
+        let temp = tempfile::tempdir()?;
+        let delta_dir = temp.path().join("delta_dir");
+        std::fs::create_dir_all(delta_dir.join("_delta_log"))?;
+
+        let table_status = TableStatus {
+            catalog: Some("test".to_string()),
+            database: vec!["default".to_string()],
+            name: "items".to_string(),
+            kind: TableKind::Table {
+                columns: vec![TableColumnStatus {
+                    metadata: Default::default(),
+                    name: "id".to_string(),
+                    data_type: datafusion::arrow::datatypes::DataType::Int32,
+                    nullable: false,
+                    comment: None,
+                    default: None,
+                    generated_always_as: None,
+                    identity: None,
+                    is_partition: false,
+                    is_bucket: false,
+                    is_cluster: false,
+                }],
+                comment: None,
+                constraints: vec![],
+                location: Some(delta_dir.to_string_lossy().into_owned()),
+                format: "parquet".to_string(),
+                partition_by: vec![],
+                sort_by: vec![],
+                bucket_by: None,
+                properties: vec![],
+                is_external: false,
+            },
+        };
+        let manager = CatalogManager::try_new(crate::manager::CatalogManagerOptions {
+            catalogs: std::iter::once((
+                "test".to_string(),
+                Arc::new(TestProvider {
+                    table_status,
+                    alter_error: None,
+                    table_exists: true,
+                    view_lookup_supported: false,
+                }) as Arc<dyn CatalogProvider>,
+            ))
+            .collect(),
+            default_catalog: "test".to_string(),
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+
+        let file_url = url::Url::from_file_path(&delta_dir)
+            .map_err(|()| format!("invalid local path: {}", delta_dir.display()))?;
+        let listing_url = ListingTableUrl::try_new(file_url, None)?;
+        let cached_key = TableScopedPath {
+            table: Some(listing_table_ref(&listing_url, &ctx.session_id())),
+            path: listing_url.prefix().clone(),
+        };
+        cache.put(&cached_key, CachedFileList::new(vec![]));
+
+        // `DropDatabase` with an empty database slice and `cascade: true` must fail without
+        // falling back to listing and invalidating default-database tables.
+        let empty_db = CatalogCommand::DropDatabase {
+            database: vec![],
+            options: DropDatabaseOptions {
+                if_exists: false,
+                cascade: true,
+            },
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(empty_db.is_err());
+        assert!(cache.contains_key(&cached_key));
+
+        // Rejected `TruncateTable` on a `_delta_log` directory must leave cached listings intact.
+        let delta_truncate = CatalogCommand::TruncateTable {
+            table: vec!["items".to_string()],
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(delta_truncate, Err(CatalogError::NotSupported(_))));
+        assert!(cache.contains_key(&cached_key));
+        Ok(())
     }
 }
