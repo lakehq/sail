@@ -10,7 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Metadata};
 use datafusion::catalog::Session;
-use datafusion::datasource::listing::helpers::{filter_partitioned_file, pruned_partition_list};
+use datafusion::datasource::listing::helpers::filter_partitioned_file;
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
 use datafusion::execution::cache::cache_manager::CachedFileMetadata;
 use datafusion::execution::cache::{SchemaFingerprint, TableScopedPath};
@@ -38,7 +38,9 @@ use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use object_store::ObjectStore;
-use sail_cache::scope::{scoped_listing_url, scoped_path};
+use sail_cache::scope::{
+    can_cache_after_policy_check, read_route_cache_policy_with_version, try_scoped_path_with_policy,
+};
 use sail_common_datafusion::datasource::create_sort_order;
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
@@ -49,6 +51,7 @@ use uuid::Uuid;
 use crate::listing::delete::FileDeleteExec;
 use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
+use crate::listing::pruned_partition_list::pruned_partition_list;
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
 use crate::listing::source::{ListingScanInput, ListingSinkInput};
 use crate::listing::table::ListingTableSource;
@@ -442,12 +445,7 @@ async fn list_files_for_scan<'a>(
     let store_ref = store.as_ref();
     let partition_cols_ref = partition_cols.as_slice();
     let path_glob_filter = source.config().path_glob_filter.as_ref();
-    let table_paths = source
-        .config()
-        .table_paths
-        .iter()
-        .map(|(url, values)| (scoped_listing_url(url, ctx.session_id()), values.as_ref()))
-        .collect::<Vec<_>>();
+    let table_paths = &source.config().table_paths;
     let partition_fields = source.config().schema.table_partition_cols();
     let base_path = source
         .config()
@@ -619,28 +617,37 @@ async fn do_collect_statistics_and_ordering(
     let file_schema = source.config().schema.file_schema();
     let schema_fingerprint = Arc::new(SchemaFingerprint::from_schema(file_schema.as_ref()));
     let file_statistic_cache = ctx.runtime_env().cache_manager.get_file_statistic_cache();
-    let cache_key = TableScopedPath {
-        table: Some(statistics_cache_table_ref(
+    let stats_table = file_statistic_cache.as_ref().map(|_| {
+        statistics_cache_table_ref(
             part_file.table_reference.as_ref(),
             file_schema.as_ref(),
             source.config().read_format.statistics_field_matching(),
-        )),
-        // Scope the path explicitly, since the store in the table reference above depends on
-        // DataFusion's `pruned_partition_list` copying it from the scoped listing URL.
-        path: scoped_path(object_store_url, ctx.session_id(), &meta.location),
-    };
+        )
+    });
 
-    if let Some(cached) = file_statistic_cache
-        .as_ref()
-        .and_then(|x| x.get(&cache_key))
-    {
-        // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
-        if cached.is_valid_for(meta, &schema_fingerprint)
-            && cached.statistics.column_statistics.len() == file_schema.fields().len()
-        {
-            return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
-        }
-    }
+    let pre_cache_state =
+        if let (Some(cache), Some(table)) = (file_statistic_cache.as_ref(), stats_table.as_ref()) {
+            let (pre_version, pre_policy, pre_path) =
+                try_scoped_path_with_policy(object_store_url, ctx, &meta.location);
+            if let Some(path) = pre_path.as_ref() {
+                let pre_key = TableScopedPath {
+                    table: Some(table.clone()),
+                    // Scope the path by object store and active vended read route.
+                    path: path.clone(),
+                };
+                if let Some(cached) = cache.get(&pre_key) {
+                    // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
+                    if cached.is_valid_for(meta, &schema_fingerprint)
+                        && cached.statistics.column_statistics.len() == file_schema.fields().len()
+                    {
+                        return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
+                    }
+                }
+            }
+            Some((pre_version, pre_policy, pre_path))
+        } else {
+            None
+        };
 
     let file_meta = source
         .config()
@@ -656,17 +663,27 @@ async fn do_collect_statistics_and_ordering(
         .await?;
     let statistics = Arc::new(file_meta.statistics);
 
-    file_statistic_cache.as_ref().map(|x| {
-        x.put(
-            &cache_key,
-            CachedFileMetadata::new(
-                meta.clone(),
-                schema_fingerprint,
-                Arc::clone(&statistics),
-                file_meta.ordering.clone(),
-            ),
-        )
-    });
+    if let (Some(cache), Some(table), Some((pre_version, pre_policy, Some(pre_path)))) =
+        (file_statistic_cache.as_ref(), stats_table, pre_cache_state)
+    {
+        let (post_version, post_policy) =
+            read_route_cache_policy_with_version(object_store_url, ctx, &meta.location);
+        if can_cache_after_policy_check(pre_version, &pre_policy, post_version, &post_policy) {
+            let post_key = TableScopedPath {
+                table: Some(table),
+                path: pre_path,
+            };
+            cache.put(
+                &post_key,
+                CachedFileMetadata::new(
+                    meta.clone(),
+                    schema_fingerprint,
+                    Arc::clone(&statistics),
+                    file_meta.ordering.clone(),
+                ),
+            );
+        }
+    }
 
     Ok((statistics, file_meta.ordering))
 }

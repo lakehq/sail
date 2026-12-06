@@ -576,6 +576,16 @@ pub trait DataSource: Send + Sync {
         Ok(self.create_source(ctx, info).await?.schema())
     }
 
+    /// Validates write options before catalog table creation or replacement staging.
+    fn validate_write_options(
+        &self,
+        _ctx: &dyn Session,
+        _options: &[OptionLayer],
+        _is_replace: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Creates a logical plan for write.
     async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan>;
 }

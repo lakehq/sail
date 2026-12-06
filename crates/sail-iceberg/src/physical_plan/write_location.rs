@@ -43,11 +43,9 @@ pub(crate) fn resolve_data_location_from_property_value(
         })?,
     };
 
-    let schemes_are_compatible = data_url.scheme() == table_url.scheme()
-        || matches!(
-            (table_url.scheme(), data_url.scheme()),
-            ("s3", "s3a") | ("s3a", "s3")
-        );
+    let schemes_are_compatible =
+        sail_common_datafusion::catalog::canonical_storage_scheme(data_url.scheme())
+            == sail_common_datafusion::catalog::canonical_storage_scheme(table_url.scheme());
     if !schemes_are_compatible || data_url.authority() != table_url.authority() {
         return Err(DataFusionError::Plan(format!(
             "Iceberg data path {data_url} must use the same object store as table location \

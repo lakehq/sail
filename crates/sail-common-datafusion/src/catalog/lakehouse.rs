@@ -433,4 +433,38 @@ mod tests {
         assert_eq!(session.storage_credential_count, 0);
         assert!(!session.remote_signing_enabled);
     }
+
+    #[test]
+    fn execution_context_round_trips_serde_equality_and_hash() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let context = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("catalog".to_string()),
+            vec!["catalog".to_string(), "ns".to_string(), "tbl".to_string()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some("s3://bucket/ns/tbl".to_string()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::IcebergRest,
+                commit: CommitAuthority::IcebergRestCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+
+        let json = serde_json::to_string(&context).unwrap();
+        let decoded: LakehouseExecutionContext = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, context);
+
+        let hash_of = |value: &LakehouseExecutionContext| {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash_of(&decoded), hash_of(&context));
+    }
 }

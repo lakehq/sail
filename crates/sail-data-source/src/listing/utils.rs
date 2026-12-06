@@ -4,8 +4,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
-use datafusion::execution::cache::TableScopedPath;
-use datafusion::execution::cache::cache_manager::CachedFileList;
 use datafusion::logical_expr::{Expr, Volatility};
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::tree_node::TreeNode;
@@ -15,14 +13,13 @@ use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_session::Session;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
-use sail_cache::scope::listing_table_ref;
 use sail_common_datafusion::schema_evolution::{StructFieldIndex, StructFieldMatching};
 use sail_common_datafusion::session::config::SessionConfigService;
 
 use crate::listing::partition::{BasePathOptions, PartitionDiscovery};
+use crate::listing::pruned_partition_list::list_with_cache;
 use crate::listing::source::ListingFileSample;
 use crate::url::PathGlobFilter;
 
@@ -618,26 +615,10 @@ pub async fn list_all_files<'a>(
     let ignore_subdirectory = exec_options.listing_table_ignore_subdirectory;
     // If the prefix is a file, use a head request, otherwise use a list request.
     let list = match url.is_collection() {
-        true => match ctx.runtime_env().cache_manager.get_list_files_cache() {
-            None => store.list(Some(url.prefix())),
-            Some(cache) => {
-                // This key must match the one DataFusion uses when listing for a scan.
-                let key = TableScopedPath {
-                    table: Some(listing_table_ref(url, ctx.session_id())),
-                    path: url.prefix().clone(),
-                };
-                if let Some(res) = cache.get(&key) {
-                    debug!("Hit list all files cache");
-                    futures::stream::iter(res.files.as_ref().clone().into_iter().map(Ok)).boxed()
-                } else {
-                    let list_res = store.list(Some(url.prefix()));
-                    let vec = list_res.try_collect::<Vec<ObjectMeta>>().await?;
-                    cache.put(&key, CachedFileList::new(vec.clone()));
-                    futures::stream::iter(vec.into_iter().map(Ok)).boxed()
-                }
-            }
-        },
-        false => futures::stream::once(store.head(url.prefix())).boxed(),
+        true => list_with_cache(ctx, store, &url.object_store(), url.prefix(), None).await?,
+        false => futures::stream::once(store.head(url.prefix()))
+            .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))
+            .boxed(),
     };
     Ok(list
         .try_filter(move |meta| {
@@ -648,7 +629,6 @@ pub async fn list_all_files<'a>(
                 && matches_path_glob_filter(path_glob_filter, path);
             futures::future::ready(included)
         })
-        .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))
         .boxed())
 }
 
@@ -749,15 +729,14 @@ pub fn can_be_evaluated_for_partition_pruning(
 mod tests {
     use std::collections::HashMap;
 
-    use datafusion::datasource::listing::helpers::pruned_partition_list;
     use datafusion::prelude::SessionContext;
     use datafusion_common::internal_datafusion_err;
     use object_store::PutPayload;
     use object_store::memory::InMemory;
-    use sail_cache::scope::scoped_listing_url;
     use sail_common_datafusion::schema_evolution::find_matching_struct_field;
 
     use super::*;
+    use crate::listing::pruned_partition_list::pruned_partition_list;
 
     #[test]
     fn test_partition_pruning_function_volatility() {
@@ -1456,19 +1435,12 @@ mod tests {
                 .try_collect::<Vec<_>>()
                 .await?;
             listed.push(files);
-            // The scan lists through DataFusion, which must reuse the same cache entry.
-            let scanned = pruned_partition_list(
-                &state,
-                &store,
-                &scoped_listing_url(&url, state.session_id()),
-                &[],
-                "",
-                &[],
-            )
-            .await?
-            .map_ok(|file| file.object_meta.location.to_string())
-            .try_collect::<Vec<_>>()
-            .await?;
+            // The scan lists through `pruned_partition_list`, which must reuse the same cache entry.
+            let scanned = pruned_partition_list(&state, &store, &url, &[], "", &[])
+                .await?
+                .map_ok(|file| file.object_meta.location.to_string())
+                .try_collect::<Vec<_>>()
+                .await?;
             listed.push(scanned);
         }
         assert_eq!(

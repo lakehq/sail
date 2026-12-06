@@ -18,7 +18,7 @@ Unity Catalog can be configured using the following options.
 - `default_catalog` (optional): The default catalog name. The default is `unity`.
 - `token` (optional): The authentication token for the Unity Catalog API. The default is an empty value, which disables authentication. See [Unity Catalog Authentication and Authorization](https://docs.unitycatalog.io/server/auth/) for more information.
 
-See [Common Options](./index.md#common-options) for caching configuration.
+See [Common Options](./index.md#common-options) for caching and other common options.
 
 ## Environment Variables
 

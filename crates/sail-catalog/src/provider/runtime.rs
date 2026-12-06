@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use sail_common::runtime::HandleExt;
-use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
+use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 use tokio::runtime::Handle;
 
 use super::{
@@ -18,7 +18,8 @@ use crate::lakehouse::{
     BeginTableAccessRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, TableAccessSession,
+    LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, StagedTableReplacement,
+    TableAccessSession, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 
 pub struct RuntimeAwareCatalogProvider<P: CatalogProvider> {
@@ -88,8 +89,20 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.inner.default_namespace()
     }
 
+    fn canonical_namespace(&self, database: &Namespace) -> Namespace {
+        self.inner.canonical_namespace(database)
+    }
+
     fn is_session_local(&self) -> bool {
         self.inner.is_session_local()
+    }
+
+    fn case_insensitive_identifiers(&self) -> bool {
+        self.inner.case_insensitive_identifiers()
+    }
+
+    fn vended_credentials_enabled(&self) -> bool {
+        self.inner.vended_credentials_enabled()
     }
 
     async fn create_database(
@@ -149,6 +162,22 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
+    async fn create_table_with_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_write("create_table_with_credentials", move |inner| async move {
+            inner
+                .create_table_with_credentials(&database, &table, options)
+                .await
+        })
+        .await
+    }
+
     async fn register_iceberg_table(
         &self,
         database: &Namespace,
@@ -171,7 +200,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         let database = database.clone();
         let table = table.to_string();
         self.run_write("stage_table_replacement", move |inner| async move {
@@ -246,6 +275,22 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let table = table.to_string();
         self.run_write("begin_table_access", move |inner| async move {
             inner.begin_table_access(&database, &table, request).await
+        })
+        .await
+    }
+
+    async fn get_table_storage_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: TableStorageCredentialsRequest,
+    ) -> CatalogResult<Option<TableStorageCredentials>> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_read("get_table_storage_credentials", move |inner| async move {
+            inner
+                .get_table_storage_credentials(&database, &table, request)
+                .await
         })
         .await
     }
@@ -464,7 +509,10 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
 mod tests {
     use super::*;
 
-    struct DummySessionLocalCatalog(bool);
+    struct DummySessionLocalCatalog {
+        session_local: bool,
+        vended_credentials: bool,
+    }
 
     #[async_trait::async_trait]
     impl CatalogProvider for DummySessionLocalCatalog {
@@ -473,7 +521,11 @@ mod tests {
         }
 
         fn is_session_local(&self) -> bool {
-            self.0
+            self.session_local
+        }
+
+        fn vended_credentials_enabled(&self) -> bool {
+            self.vended_credentials
         }
 
         async fn create_database(
@@ -573,13 +625,27 @@ mod tests {
     async fn test_runtime_aware_catalog_provider_forwards_is_session_local() -> CatalogResult<()> {
         let handle = Handle::current();
         let local = RuntimeAwareCatalogProvider::try_new(
-            || Ok(DummySessionLocalCatalog(true)),
+            || {
+                Ok(DummySessionLocalCatalog {
+                    session_local: true,
+                    vended_credentials: false,
+                })
+            },
             handle.clone(),
         )?;
         assert!(local.is_session_local());
-        let shared =
-            RuntimeAwareCatalogProvider::try_new(|| Ok(DummySessionLocalCatalog(false)), handle)?;
+        assert!(!local.vended_credentials_enabled());
+        let shared = RuntimeAwareCatalogProvider::try_new(
+            || {
+                Ok(DummySessionLocalCatalog {
+                    session_local: false,
+                    vended_credentials: true,
+                })
+            },
+            handle,
+        )?;
         assert!(!shared.is_session_local());
+        assert!(shared.vended_credentials_enabled());
         Ok(())
     }
 }

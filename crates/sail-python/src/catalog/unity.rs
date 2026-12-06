@@ -17,12 +17,13 @@ pub(super) struct PyUnityCatalogProvider;
 #[pymethods]
 impl PyUnityCatalogProvider {
     #[new]
-    #[pyo3(signature = (name, uri, default_catalog))]
+    #[pyo3(signature = (name, uri, default_catalog, *, vended_credentials=false))]
     fn new(
         py: Python<'_>,
         name: String,
         uri: String,
         default_catalog: String,
+        vended_credentials: bool,
     ) -> PyResult<PyClassInitializer<Self>> {
         let runtime = GlobalState::instance(py)?.runtime.handle();
         let catalog = RuntimeAwareCatalogProvider::try_new(
@@ -33,6 +34,7 @@ impl PyUnityCatalogProvider {
                         default_catalog,
                         uri,
                         credentials: Arc::new(EmptyCatalogCredentials),
+                        vended_credentials,
                     },
                 )
             },

@@ -8,14 +8,15 @@ use datafusion::arrow::datatypes::SchemaRef;
 use moka::future::Cache;
 use moka::policy::EvictionPolicy;
 use sail_common::config::CatalogCacheConfig;
-use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
+use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
     BeginTableAccessRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, TableAccessSession,
+    LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, StagedTableReplacement,
+    TableAccessSession, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
@@ -214,6 +215,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.default_namespace()
     }
 
+    fn canonical_namespace(&self, database: &Namespace) -> Namespace {
+        self.inner.canonical_namespace(database)
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,
@@ -285,6 +290,23 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         Ok(status)
     }
 
+    async fn create_table_with_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+        let result = self
+            .inner
+            .create_table_with_credentials(database, table, options)
+            .await?;
+        if let Some(c) = self.table_cache.as_ref() {
+            let c: &Cache<Namespace, Vec<TableStatus>> = c;
+            c.invalidate(database).await;
+        }
+        Ok(result)
+    }
+
     async fn register_iceberg_table(
         &self,
         database: &Namespace,
@@ -306,7 +328,7 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         self.inner
             .stage_table_replacement(database, table, options)
             .await
@@ -344,6 +366,14 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.is_session_local()
     }
 
+    fn case_insensitive_identifiers(&self) -> bool {
+        self.inner.case_insensitive_identifiers()
+    }
+
+    fn vended_credentials_enabled(&self) -> bool {
+        self.inner.vended_credentials_enabled()
+    }
+
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         self.inner.lakehouse_capabilities()
     }
@@ -378,6 +408,17 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
     ) -> CatalogResult<TableAccessSession> {
         self.inner
             .begin_table_access(database, table, request)
+            .await
+    }
+
+    async fn get_table_storage_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: TableStorageCredentialsRequest,
+    ) -> CatalogResult<Option<TableStorageCredentials>> {
+        self.inner
+            .get_table_storage_credentials(database, table, request)
             .await
     }
 
@@ -614,6 +655,7 @@ mod tests {
         commit_calls: AtomicUsize,
         delta_commit_calls: AtomicUsize,
         last_commit_format: Mutex<Option<String>>,
+        vended_credentials: bool,
     }
 
     impl MockProvider {
@@ -627,6 +669,7 @@ mod tests {
                 commit_calls: AtomicUsize::new(0),
                 delta_commit_calls: AtomicUsize::new(0),
                 last_commit_format: Mutex::new(None),
+                vended_credentials: false,
             }
         }
     }
@@ -635,6 +678,10 @@ mod tests {
     impl CatalogProvider for MockProvider {
         fn get_name(&self) -> &str {
             "mock"
+        }
+
+        fn vended_credentials_enabled(&self) -> bool {
+            self.vended_credentials
         }
 
         fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
@@ -713,6 +760,7 @@ mod tests {
                     properties: vec![],
                     is_external: false,
                 },
+                catalog_metadata: vec![],
             })
         }
 
@@ -731,6 +779,7 @@ mod tests {
                 context: request.context,
                 expires_at_ms: Some(123),
                 credential_scope: Some("test-scope".to_string()),
+                initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
             })
         }
 
@@ -796,6 +845,7 @@ mod tests {
                     properties: vec![],
                     is_external: false,
                 },
+                catalog_metadata: vec![],
             })
         }
 
@@ -817,6 +867,7 @@ mod tests {
                     properties: vec![],
                     is_external: false,
                 },
+                catalog_metadata: vec![],
             }])
         }
 
@@ -854,6 +905,7 @@ mod tests {
                     comment: None,
                     properties: vec![],
                 },
+                catalog_metadata: vec![],
             })
         }
 
@@ -868,6 +920,7 @@ mod tests {
                     comment: None,
                     properties: vec![],
                 },
+                catalog_metadata: vec![],
             })
         }
 
@@ -883,6 +936,7 @@ mod tests {
                     comment: None,
                     properties: vec![],
                 },
+                catalog_metadata: vec![],
             }])
         }
 
@@ -1128,6 +1182,16 @@ mod tests {
             ..Default::default()
         };
         let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        assert!(!provider.vended_credentials_enabled());
+        let enabled_provider = CachingCatalogProvider::new(
+            Arc::new(MockProvider {
+                vended_credentials: true,
+                ..MockProvider::new()
+            }),
+            CatalogCacheConfig::default(),
+            None,
+        );
+        assert!(enabled_provider.vended_credentials_enabled());
         let ns = Namespace::try_from(vec!["db1"]).unwrap();
         let context = test_lakehouse_context();
 

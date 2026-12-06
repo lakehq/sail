@@ -6982,9 +6982,12 @@ dependencies = [
 name = "sail-cache"
 version = "0.7.3"
 dependencies = [
+ "bytes",
  "chrono",
  "datafusion",
  "datafusion-common",
+ "datafusion-datasource",
+ "futures",
  "log",
  "moka",
  "object_store",
@@ -6992,6 +6995,7 @@ dependencies = [
  "sail-common-datafusion",
  "sail-object-store",
  "thiserror",
+ "url",
 ]
 
 [[package]]
@@ -7007,9 +7011,13 @@ dependencies = [
  "lazy_static",
  "log",
  "moka",
+ "object_store",
+ "percent-encoding",
  "regex",
+ "reqwest 0.12.28",
  "sail-common",
  "sail-common-datafusion",
+ "sail-object-store",
  "serde",
  "serde_arrow",
  "serde_json",
@@ -7257,6 +7265,7 @@ dependencies = [
  "parquet-variant",
  "parquet-variant-compute",
  "parquet-variant-json",
+ "percent-encoding",
  "pin-project-lite",
  "prost",
  "rand 0.10.4",
@@ -7679,10 +7688,12 @@ dependencies = [
  "lazy_static",
  "log",
  "object_store",
+ "percent-encoding",
  "rand 0.10.4",
  "regex",
  "reqwest 0.12.28",
  "sail-common",
+ "sail-common-datafusion",
  "thiserror",
  "tokio",
  "tokio-stream",

@@ -50,6 +50,7 @@ impl WorkerService for WorkerServer {
             definition,
             peers,
             session,
+            storage_routes,
         } = request;
         let session = session.ok_or_else(|| Status::invalid_argument("missing job session"))?;
         let peers = peers
@@ -78,7 +79,10 @@ impl WorkerService for WorkerServer {
                 stage,
                 tasks,
                 definition: Arc::new(TaskDefinition::try_from(definition)?),
-                context: TaskBatchContext::Worker(Arc::new(session)),
+                context: TaskBatchContext::Worker {
+                    session: Arc::new(session),
+                    storage_routes: storage_routes.map(TryInto::try_into).transpose()?,
+                },
                 peers,
                 result,
             })

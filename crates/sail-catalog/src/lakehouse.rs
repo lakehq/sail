@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::fmt;
+
 use sail_common_datafusion::catalog::delta::{
     DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY, unity_table_id_value,
 };
@@ -7,7 +9,8 @@ use sail_common_datafusion::catalog::{
     CapabilityFingerprint, CatalogProviderId, CatalogTableIdentity, CommitAuthority,
     LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
     LakehouseRuntimeAccess, LakehouseStatusHints, MetadataPointerAuthority, ScanAuthority,
-    TableAccessSessionRef, TableKind, TableLifecycle, TableStatus,
+    ScopedTableStorageCredentials, StorageAccess, TableAccessSessionRef, TableKind, TableLifecycle,
+    TableReplacement, TableStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -53,13 +56,107 @@ pub struct RegisteredFileTable {
     pub infer_reader_from_partitions: bool,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+/// Storage-credential update returned alongside a catalog table resolution,
+/// create, access session, or staged replacement.
+///
+/// Never serializable and always redacts secret values in [`fmt::Debug`].
+#[derive(Clone, Default)]
+pub enum TableStorageCredentialsUpdate {
+    /// The catalog call did not load storage credentials.
+    #[default]
+    NotLoaded,
+    /// Existing session routes for the table should be preserved as-is.
+    Unchanged,
+    /// The authoritative catalog response included no usable vended credentials;
+    /// any previously installed session routes for the table should be evicted.
+    NoneIssued,
+    /// The catalog returned scoped temporary credentials to install directly.
+    Provided(Vec<ScopedTableStorageCredentials>),
+    /// Credentials were not returned inline; fetch them on demand via
+    /// `get_table_storage_credentials` if not already installed or cached.
+    FetchOnDemand,
+}
+
+impl fmt::Debug for TableStorageCredentialsUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotLoaded => f.write_str("NotLoaded"),
+            Self::Unchanged => f.write_str("Unchanged"),
+            Self::NoneIssued => f.write_str("NoneIssued"),
+            Self::Provided(_) => f.write_str("Provided(<redacted>)"),
+            Self::FetchOnDemand => f.write_str("FetchOnDemand"),
+        }
+    }
+}
+
+impl TableStorageCredentialsUpdate {
+    /// Converts an authoritative catalog response's optional scoped credentials
+    /// into [`Self::Provided`] when non-empty, or [`Self::NoneIssued`] when absent
+    /// or empty so stale session routes are evicted.
+    pub fn from_authoritative(credentials: Option<Vec<ScopedTableStorageCredentials>>) -> Self {
+        match credentials {
+            Some(entries) if !entries.is_empty() => Self::Provided(entries),
+            _ => Self::NoneIssued,
+        }
+    }
+
+    /// Returns `true` when this update carries at least one scoped credential entry.
+    pub fn has_credentials(&self) -> bool {
+        matches!(self, Self::Provided(entries) if !entries.is_empty())
+    }
+
+    /// Takes this update out, leaving [`Self::NotLoaded`] in its place.
+    pub fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+
+    /// Combines an earlier table-resolution update (`self`) with a subsequent
+    /// access-session update (`newer`).
+    pub fn overlay(self, newer: Self) -> Self {
+        match newer {
+            Self::NotLoaded | Self::Unchanged => self,
+            Self::Provided(entries) if entries.is_empty() => self,
+            Self::NoneIssued | Self::Provided(_) | Self::FetchOnDemand => newer,
+        }
+    }
+}
+
+/// A staged table replacement paired with any initial storage credentials
+/// returned by the catalog staging response.
+#[derive(Debug, Clone)]
+pub struct StagedTableReplacement {
+    pub replacement: TableReplacement,
+    pub initial_credentials: TableStorageCredentialsUpdate,
+}
+
+impl StagedTableReplacement {
+    pub fn new(
+        replacement: TableReplacement,
+        initial_credentials: TableStorageCredentialsUpdate,
+    ) -> Self {
+        Self {
+            replacement,
+            initial_credentials,
+        }
+    }
+
+    pub fn without_credentials(replacement: TableReplacement) -> Self {
+        Self {
+            replacement,
+            initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct LakehouseResolvedTable {
-    #[serde(default)]
     pub registered_file_table: Option<RegisteredFileTable>,
     pub status: LakehouseStatusHints,
     pub execution: LakehouseExecutionContext,
     pub runtime: Option<LakehouseRuntimeAccess>,
+    /// Initial temporary storage credentials returned by the catalog when resolving
+    /// the table. Never serialized and always redacted in `Debug`.
+    pub initial_credentials: TableStorageCredentialsUpdate,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -68,7 +165,7 @@ pub struct LakehouseCreateRequest {
     pub options: CreateTableOptions,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct LakehouseCreatePlan {
     pub table: LakehouseResolvedTable,
     pub materialization: LakehouseCreateMaterialization,
@@ -110,13 +207,24 @@ pub enum TableAccessPurpose {
     ScanPlanning,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct TableAccessSession {
     pub reference: TableAccessSessionRef,
     pub context: LakehouseExecutionContext,
     pub expires_at_ms: Option<i64>,
     pub credential_scope: Option<String>,
     pub capability_fingerprint: CapabilityFingerprint,
+    /// Initial temporary storage credentials returned when beginning table access.
+    /// Never serialized and always redacted in `Debug`.
+    pub initial_credentials: TableStorageCredentialsUpdate,
+}
+
+/// A request for the storage credentials that the catalog issues for a table.
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+pub struct TableStorageCredentialsRequest {
+    /// The storage location of the table.
+    pub location: String,
+    pub access: StorageAccess,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -244,6 +352,7 @@ pub fn resolve_lakehouse_table_status(
         },
         execution,
         runtime: None,
+        initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
     }
 }
 
@@ -320,6 +429,7 @@ pub fn plan_lakehouse_create_from_requirement(
             },
             execution,
             runtime: None,
+            initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
         },
         materialization,
     }

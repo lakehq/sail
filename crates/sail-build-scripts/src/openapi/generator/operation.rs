@@ -20,7 +20,7 @@ impl OpenApiGenerator<'_> {
         let mut output = Vec::new();
         for (path, item) in &self.openapi.paths {
             let item = self.resolve_path_item(item)?;
-            for (method, operation) in Self::collect_operations(item) {
+            for (method, operation) in collect_operations(item) {
                 let operation_id = operation.operation_id.as_deref().ok_or_else(|| {
                     BuildError::InvalidInput(format!(
                         "operation {} {path} is missing operationId",
@@ -67,22 +67,6 @@ impl OpenApiGenerator<'_> {
             parameters,
             body,
         })
-    }
-
-    fn collect_operations(path_item: &PathItem) -> Vec<(HttpMethod, &Operation)> {
-        [
-            (HttpMethod::Get, path_item.get.as_ref()),
-            (HttpMethod::Put, path_item.put.as_ref()),
-            (HttpMethod::Post, path_item.post.as_ref()),
-            (HttpMethod::Delete, path_item.delete.as_ref()),
-            (HttpMethod::Options, path_item.options.as_ref()),
-            (HttpMethod::Head, path_item.head.as_ref()),
-            (HttpMethod::Patch, path_item.patch.as_ref()),
-            (HttpMethod::Trace, path_item.trace.as_ref()),
-        ]
-        .into_iter()
-        .filter_map(|(method, operation)| operation.map(|operation| (method, operation)))
-        .collect()
     }
 
     fn collect_parameters(
@@ -272,6 +256,22 @@ impl OpenApiGenerator<'_> {
     }
 }
 
+pub(super) fn collect_operations(path_item: &PathItem) -> Vec<(HttpMethod, &Operation)> {
+    [
+        (HttpMethod::Get, path_item.get.as_ref()),
+        (HttpMethod::Put, path_item.put.as_ref()),
+        (HttpMethod::Post, path_item.post.as_ref()),
+        (HttpMethod::Delete, path_item.delete.as_ref()),
+        (HttpMethod::Options, path_item.options.as_ref()),
+        (HttpMethod::Head, path_item.head.as_ref()),
+        (HttpMethod::Patch, path_item.patch.as_ref()),
+        (HttpMethod::Trace, path_item.trace.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(method, operation)| operation.map(|operation| (method, operation)))
+    .collect()
+}
+
 pub(super) struct OperationDefinition {
     method: HttpMethod,
     path: String,
@@ -285,12 +285,21 @@ pub(super) struct OperationDefinition {
 }
 
 impl OperationDefinition {
-    pub(super) fn method_tokens(&self) -> BuildResult<TokenStream> {
+    pub(super) fn method_tokens(
+        &self,
+        runtime_path: Option<&syn::Path>,
+    ) -> BuildResult<TokenStream> {
         let method_name = value_name(&self.operation_id);
         let error_type = operation_error_type_name(&self.operation_id);
-        let path = generate_path_expression(&self.path, &self.parameters)?;
+        let path = generate_path_expression(&self.path, &self.parameters, runtime_path)?;
         let method = RustName::new(self.method.name());
         let docs = doc_attrs(self.summary.as_deref(), self.description.as_deref());
+
+        let collect_request_secrets = runtime_call(runtime_path, "collect_request_secrets");
+        let extend_request_secrets = runtime_call(runtime_path, "extend_request_secrets");
+        let filter_response_headers = runtime_call(runtime_path, "filter_response_headers");
+        let read_error_body = runtime_call(runtime_path, "read_error_body");
+        let prepare_error_response = runtime_call(runtime_path, "prepare_error_response");
 
         let arguments = self.parameters.iter().map(|parameter| {
             let ident = &parameter.identifier;
@@ -342,7 +351,7 @@ impl OperationDefinition {
                 ));
             }
         };
-        let success_body = generate_response_body_expression(success_type);
+        let success_body = generate_response_body_expression(success_type, runtime_path);
         let success_status_check = if self.success_response.rust_type.is_unit() {
             quote! { status.is_success() }
         } else {
@@ -350,11 +359,16 @@ impl OperationDefinition {
         };
         let error_body = if self.error_responses.is_empty() {
             quote! {
-                response.error_for_status_ref()?;
-                Err(ApiError::Unknown(Box::new(Response {
+                let headers = #filter_response_headers(&headers);
+                let body = #read_error_body(response).await;
+                let prepared = #prepare_error_response(&body, signed, &secrets);
+                Err(ApiError::Unknown(Box::new(ErrorResponse {
                     inner: (),
                     status,
                     headers,
+                    body: prepared.body,
+                    error_type: prepared.error_type,
+                    message: prepared.message,
                 })))
             }
         } else {
@@ -364,21 +378,29 @@ impl OperationDefinition {
                 .map(|response| generate_error_match_arm(&error_type, response))
                 .collect::<BuildResult<Vec<_>>>()?;
             quote! {
+                let headers = #filter_response_headers(&headers);
+                let body = #read_error_body(response).await;
+                let prepared = #prepare_error_response(&body, signed, &secrets);
                 let inner = match status.as_u16() {
                     #(#arms)*
                     _ => {
-                        response.error_for_status_ref()?;
-                        return Err(ApiError::Unknown(Box::new(Response {
+                        return Err(ApiError::Unknown(Box::new(ErrorResponse {
                             inner: (),
                             status,
                             headers,
+                            body: prepared.body,
+                            error_type: prepared.error_type,
+                            message: prepared.message,
                         })));
                     }
                 };
-                Err(ApiError::Response(Box::new(Response {
+                Err(ApiError::Response(Box::new(ErrorResponse {
                     inner,
                     status,
                     headers,
+                    body: prepared.body,
+                    error_type: prepared.error_type,
+                    message: prepared.message,
                 })))
             }
         };
@@ -398,9 +420,14 @@ impl OperationDefinition {
                 #query_request
                 #body_request
                 let mut request = request.build()?;
-                if let Some(signer) = &self.signer {
+                let mut secrets = #collect_request_secrets(&request);
+                let signed = if let Some(signer) = &self.signer {
                     signer.sign(&mut request).map_err(ApiError::Sign)?;
-                }
+                    #extend_request_secrets(&request, &mut secrets);
+                    true
+                } else {
+                    false
+                };
                 let response = self.client.execute(request).await?;
                 let status = response.status();
                 let headers = response.headers().clone();
@@ -463,10 +490,20 @@ fn json_content_schema(
     Ok(schema)
 }
 
+fn runtime_call(runtime_path: Option<&syn::Path>, name: &str) -> TokenStream {
+    let ident = RustName::new(name);
+    match runtime_path {
+        Some(path) => quote! { #path::#ident },
+        None => quote! { #ident },
+    }
+}
+
 fn generate_path_expression(
     path: &str,
     parameters: &[OperationParameter],
+    runtime_path: Option<&syn::Path>,
 ) -> BuildResult<TokenStream> {
+    let eager_percent_encode = runtime_call(runtime_path, "eager_percent_encode");
     let mut expression = String::new();
     let mut rest = path;
     let mut arguments = Vec::new();
@@ -478,7 +515,10 @@ fn generate_path_expression(
                 "path contains unclosed parameter: {path}"
             )));
         };
-        let name = &after_start[1..end];
+        let name = after_start.get(1..end).ok_or_else(|| {
+            BuildError::InvalidInput(format!("path contains malformed parameter: {path}"))
+        })?;
+        let after_end = after_start.get(end.saturating_add(1)..).unwrap_or("");
         let parameter = parameters
             .iter()
             .find(|parameter| {
@@ -495,11 +535,10 @@ fn generate_path_expression(
             if matches!(parameter.kind, ParameterKind::Path { raw: true, .. }) {
                 value
             } else {
-                quote! { eager_percent_encode(#value) }
+                quote! { #eager_percent_encode(#value) }
             }
         };
-        let optional_segment =
-            !required && expression.ends_with('/') && after_start[end + 1..].starts_with('/');
+        let optional_segment = !required && expression.ends_with('/') && after_end.starts_with('/');
         if optional_segment {
             expression.pop();
         }
@@ -527,7 +566,7 @@ fn generate_path_expression(
             encode(value)
         };
         arguments.push(argument);
-        rest = &after_start[end + 1..];
+        rest = after_end;
     }
     expression.push_str(rest);
     if arguments.is_empty() {
@@ -538,48 +577,61 @@ fn generate_path_expression(
 }
 
 fn generate_query(parameters: &[OperationParameter]) -> Vec<TokenStream> {
-    let mut output = Vec::new();
-    if parameters
+    let query_params = parameters
         .iter()
-        .any(|parameter| matches!(parameter.kind, ParameterKind::Query { .. }))
-    {
-        output.push(quote! { let mut query = Vec::<(String, String)>::new(); });
+        .filter_map(|parameter| match parameter.kind {
+            ParameterKind::Query { required, array } => Some((parameter, required, array)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if query_params.is_empty() {
+        return Vec::new();
     }
-    for parameter in parameters {
-        let ParameterKind::Query { required, array } = parameter.kind else {
-            continue;
-        };
+
+    let mut initial = Vec::new();
+    let mut dynamic = Vec::new();
+    for (parameter, required, array) in query_params {
         let name = &parameter.name;
         let identifier = &parameter.identifier;
-        output.push(match (required, array) {
+        match (required, array) {
             (true, false) => {
-                quote! { query.push((#name.to_owned(), #identifier.to_string())); }
+                initial.push(quote! { (#name.to_owned(), #identifier.to_string()) });
             }
             (false, false) => {
-                quote! {
+                dynamic.push(quote! {
                     if let Some(value) = #identifier.as_ref() {
                         query.push((#name.to_owned(), value.to_string()));
                     }
-                }
+                });
             }
             (true, true) => {
-                quote! {
+                dynamic.push(quote! {
                     for value in &#identifier {
                         query.push((#name.to_owned(), value.to_string()));
                     }
-                }
+                });
             }
             (false, true) => {
-                quote! {
+                dynamic.push(quote! {
                     if let Some(values) = #identifier.as_ref() {
                         for value in values {
                             query.push((#name.to_owned(), value.to_string()));
                         }
                     }
-                }
+                });
             }
-        });
+        }
     }
+
+    let mut output = Vec::new();
+    if dynamic.is_empty() {
+        output.push(quote! { let query: Vec<(String, String)> = vec![#(#initial),*]; });
+    } else if initial.is_empty() {
+        output.push(quote! { let mut query = Vec::<(String, String)>::new(); });
+    } else {
+        output.push(quote! { let mut query: Vec<(String, String)> = vec![#(#initial),*]; });
+    }
+    output.extend(dynamic);
     output
 }
 
@@ -629,20 +681,53 @@ fn generate_headers(parameters: &[OperationParameter]) -> Vec<TokenStream> {
     output
 }
 
-fn generate_response_body_expression(rust_type: &RustType) -> TokenStream {
+fn generate_response_body_expression(
+    rust_type: &RustType,
+    runtime_path: Option<&syn::Path>,
+) -> TokenStream {
+    if rust_type.is_unit() {
+        quote! { () }
+    } else {
+        let filter_response_headers = runtime_call(runtime_path, "filter_response_headers");
+        quote! {
+            {
+                let body = response.bytes().await?;
+                let Ok(value) = serde_json::from_slice::<#rust_type>(&body) else {
+                    return Err(ApiError::Unknown(Box::new(ErrorResponse {
+                        inner: (),
+                        status,
+                        headers: #filter_response_headers(&headers),
+                        body: "invalid response body".to_string(),
+                        error_type: None,
+                        message: Some("invalid response body".to_string()),
+                    })));
+                };
+                value
+            }
+        }
+    }
+}
+
+fn generate_error_body_expression(rust_type: &RustType) -> TokenStream {
     if rust_type.is_unit() {
         quote! { () }
     } else {
         quote! {
-            match response.json::<#rust_type>().await {
-                Ok(value) => value,
-                Err(_) => {
-                    return Err(ApiError::Unknown(Box::new(Response {
+            {
+                let Some(value) = prepared
+                    .sanitized_json
+                    .and_then(|value| serde_json::from_value::<#rust_type>(value).ok())
+                else {
+                    return Err(ApiError::Unknown(Box::new(ErrorResponse {
                         inner: (),
                         status,
                         headers,
+                        body: prepared.body,
+                        error_type: prepared.error_type,
+                        message: prepared.message,
                     })));
-                }
+                };
+                value
             }
         }
     }
@@ -656,7 +741,7 @@ fn generate_error_match_arm(
     let value = if response.rust_type.is_unit() {
         quote! { #error_type::#variant }
     } else {
-        let body = generate_response_body_expression(&response.rust_type);
+        let body = generate_error_body_expression(&response.rust_type);
         quote! { #error_type::#variant(#body) }
     };
     if let Some((start, end)) = response.status.range() {

@@ -159,6 +159,7 @@ pub(crate) fn table_to_status(
             properties,
             is_external,
         },
+        catalog_metadata: vec![],
     })
 }
 
@@ -195,6 +196,7 @@ pub(crate) fn view_to_status(
             comment: extract_property(table.parameters.as_ref(), COMMENT_KEY),
             properties: map_to_vec(table.parameters.as_ref()),
         },
+        catalog_metadata: vec![],
     })
 }
 

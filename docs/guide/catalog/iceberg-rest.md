@@ -17,7 +17,7 @@ An Iceberg REST catalog can be configured using the following options.
 - `warehouse` (optional): The catalog warehouse location.
 - `prefix` (optional): The URL-encoded prefix for catalog API endpoints.
 - `namespace_separator` (optional): The client-side fallback for the Iceberg REST `namespace-separator` catalog property. Use the separator that the REST server expects, such as `::` or `/`. Sail also accepts URL-encoded values returned by REST servers, such as `%3A%3A` for `::`. If this option is not set or is empty, Sail uses the Iceberg REST default unit separator.
-- `access_delegation` (optional): The value of the `X-Iceberg-Access-Delegation` header sent when loading a table, such as `vended-credentials`. By default, Sail does not send the header, since Sail does not use vended credentials yet and some servers reject the header. For example, Apache Polaris can return `403 Forbidden` for a request with the header that would succeed without it. Setting this option to `none` or leaving it empty also omits the header.
+- `access_delegation` (optional): The value of the `X-Iceberg-Access-Delegation` header sent when loading a table (and when creating or staging a table when `vended_credentials=true`), such as `vended-credentials`. Using temporary S3, Azure ADLS SAS, or Google Cloud Storage OAuth 2.0 credentials vended by the catalog server requires setting `vended_credentials=true` (see [Common Options](./index.md#common-options)). When `vended_credentials=true`, Sail automatically uses vended credentials, refreshes them before they expire, and defaults `access_delegation` to `vended-credentials` unless explicitly overridden (or disabled by setting this option to `none` or leaving it empty). When `vended_credentials=false` (the default), Sail ignores unsolicited `storage-credentials` responses and `/v1/config` `access-delegation` defaults and overrides, and omits this header by default because some servers (such as Apache Polaris) reject it with `403 Forbidden` when credential vending is disabled.
 - `oauth_access_token` (optional): The OAuth 2.0 access token.
 - `bearer_access_token` (optional): The bearer token for authentication. This option takes precedence over `oauth_access_token`.
 - `bearer_access_token_file` (optional): The path to a file that holds the bearer token. This option takes precedence over `bearer_access_token` and `oauth_access_token`. Sail reads the token from this file for every request, so it picks up a rotated token, such as a kubelet-projected service account token, without restarting the server. If a request is rejected with `401 Unauthorized`, Sail reloads the file and retries the request once. The file must contain the raw token without the `Bearer ` prefix for the HTTP `Authorization` header. Surrounding whitespace in the file is trimmed. Empty or unreadable files produce an error rather than falling back to other options.
@@ -27,7 +27,7 @@ An Iceberg REST catalog can be configured using the following options.
 - `signing_region` (optional): The AWS region used for signing, such as `us-east-1`. If this option is not set, Sail resolves the region from the AWS default region provider chain, such as the `AWS_REGION` environment variable or the AWS profile.
 - `signing_name` (optional): The service name used for signing. The default is `execute-api`. Use `s3tables` for Amazon S3 Tables and `s3` for RustFS.
 
-See [Common Options](./index.md#common-options) for caching configuration.
+See [Common Options](./index.md#common-options) for caching and other common options.
 
 ## Server Configuration
 
@@ -37,7 +37,7 @@ Sail calls `GET /v1/config` before catalog operations. The final Iceberg REST ca
 2. Sail client configuration.
 3. Server `overrides`.
 
-Server overrides take precedence over matching values configured in Sail. For example, if the REST server returns `namespace-separator` in `overrides`, Sail uses that value to encode multipart namespaces even when `namespace_separator` is configured locally. Configuring `namespace_separator` in Sail does not configure the REST server. The server must already decode the same separator, usually by advertising it from `/v1/config`.
+Server overrides take precedence over matching values configured in Sail (except `access-delegation`, which is ignored from `/v1/config` when `vended_credentials=false`). For example, if the REST server returns `namespace-separator` in `overrides`, Sail uses that value to encode multipart namespaces even when `namespace_separator` is configured locally. Configuring `namespace_separator` in Sail does not configure the REST server. The server must already decode the same separator, usually by advertising it from `/v1/config`.
 
 ## Examples
 
@@ -92,10 +92,10 @@ This example configures a client-side namespace separator fallback.
 export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://catalog.example.com", namespace_separator="::"}]'
 ```
 
-This example sends the access delegation header.
+This example enables vended storage credentials (which defaults `access_delegation` to `vended-credentials`).
 
 ```bash
-export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://catalog.example.com", access_delegation="vended-credentials"}]'
+export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://catalog.example.com", vended_credentials=true}]'
 ```
 
 ## Table DDL

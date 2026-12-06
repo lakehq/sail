@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use lazy_static::lazy_static;
 use regex::Regex;
 
+use crate::error::{CatalogError, CatalogResult};
 use crate::provider::Namespace;
 
 lazy_static! {
@@ -73,6 +74,23 @@ pub fn quote_namespace_if_needed(namespace: &Namespace) -> String {
         quoted.push_str(&quote_name_if_needed(part));
     }
     quoted
+}
+
+/// Splits a fully qualified table name (`[catalog, database..., table]`) into its
+/// `(catalog, database, table)` components.
+pub fn split_fqn_table(table: &[String]) -> CatalogResult<(&str, Namespace, &str)> {
+    let [catalog, db @ .., name] = table else {
+        return Err(CatalogError::Internal(format!(
+            "expected fully qualified table name [catalog, database..., table], got: {table:?}"
+        )));
+    };
+    if db.is_empty() {
+        return Err(CatalogError::Internal(format!(
+            "expected fully qualified table name [catalog, database..., table], got: {table:?}"
+        )));
+    }
+    let database = Namespace::try_from(db.to_vec())?;
+    Ok((catalog.as_str(), database, name.as_str()))
 }
 
 pub fn get_property(properties: &HashMap<String, String>, key: &str) -> Option<String> {
