@@ -418,6 +418,10 @@ impl ExecutionPlan for IcebergWriterExec {
         vec![self.sort_order.clone().map(OrderingRequirements::from)]
     }
 
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![false]
     }

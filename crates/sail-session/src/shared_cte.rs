@@ -6,12 +6,29 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_plan::joins::{
+    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PiecewiseMergeJoinExec,
+};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{Result, Statistics, internal_err};
+use datafusion_common::{JoinType, Result, Statistics, internal_err};
 use datafusion_expr::{LogicalPlan, TableScan, UserDefinedLogicalNode};
+use sail_logical_plan::barrier::BarrierNode;
+use sail_logical_plan::identity_generate::IdentityGenerateNode;
+use sail_logical_plan::map_partitions::MapPartitionsNode;
+use sail_logical_plan::monotonic_id::MonotonicIdNode;
+use sail_logical_plan::repartition::ExplicitRepartitionNode;
+use sail_logical_plan::seeded_random::SeededRandomNode;
+use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
+use sail_logical_plan::spark_partition_id::SparkPartitionIdNode;
+use sail_physical_plan::partition_layout::{
+    has_post_rewrite_query_partitions, partition_preserving_child,
+};
 use sail_physical_plan::shared_cte::{SharedCte, SharedCteScanExec, share_ctes};
 use sail_plan::shared_cte::{CteReference, SharedCteBody};
 
@@ -68,14 +85,15 @@ impl SharedCtePlanner {
         body: &Arc<SharedCteBody>,
         name: String,
         plan: Arc<dyn ExecutionPlan>,
-        has_query_partitions: bool,
     ) -> Result<()> {
         let statistics = StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new())?;
+        let explicit = has_post_rewrite_query_partitions(&plan)
+            || has_erased_logical_coalesce(body.plan(), &plan, &self.planned);
         let planned = PlannedCte {
             cte: Arc::new(
                 SharedCte::new(self.ctes.len(), name, plan.output_partitioning().clone())
                     .with_plan(Arc::clone(&plan))
-                    .with_query_partitions(has_query_partitions),
+                    .with_query_partitions(explicit),
             ),
             plan,
             statistics,
@@ -83,6 +101,10 @@ impl SharedCtePlanner {
         self.planned.insert(key(body), planned.clone());
         self.ctes.push(planned);
         Ok(())
+    }
+
+    pub(crate) fn cte(&self, id: usize) -> Option<&Arc<SharedCte>> {
+        self.ctes.get(id).map(|p| &p.cte)
     }
 
     /// Replaces the plan of the shared CTE with the given identifier by a plan that
@@ -99,6 +121,150 @@ impl SharedCtePlanner {
     pub(crate) fn finish(self, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
         let ctes = self.ctes.into_iter().map(|x| (x.cte, x.plan)).collect();
         share_ctes(plan, ctes)
+    }
+}
+
+/// Detects when a CTE body contained a logical `ExplicitRepartitionNode` (`COALESCE(n)`)
+/// on its partition-preserving spine that `RewriteExplicitRepartition` erased as a no-op
+/// (`n >= input_partition_count`), without requiring any `ConfigExtension` probe.
+fn has_erased_logical_coalesce(
+    mut logical: &LogicalPlan,
+    mut physical: &Arc<dyn ExecutionPlan>,
+    planned: &HashMap<usize, PlannedCte>,
+) -> bool {
+    loop {
+        match logical {
+            LogicalPlan::SubqueryAlias(a) => logical = &a.input,
+            LogicalPlan::Projection(p) => logical = &p.input,
+            LogicalPlan::Filter(f) => logical = &f.input,
+            LogicalPlan::Unnest(u) => logical = &u.input,
+            LogicalPlan::Extension(ext) => {
+                let node = ext.node.as_any();
+                if node.is::<ExplicitRepartitionNode>() {
+                    return true;
+                }
+                if node.is::<SeededRandomNode>()
+                    || node.is::<MonotonicIdNode>()
+                    || node.is::<SparkPartitionIdNode>()
+                    || node.is::<IdentityGenerateNode>()
+                    || node.is::<SortWithinPartitionsNode>()
+                    || node
+                        .downcast_ref::<RequiredSortNode>()
+                        .is_some_and(RequiredSortNode::preserve_partitioning)
+                    || node.is::<MapPartitionsNode>()
+                    || node.is::<BarrierNode>()
+                {
+                    let Some(input) = ext.node.inputs().into_iter().last() else {
+                        return false;
+                    };
+                    logical = input;
+                } else {
+                    return false;
+                }
+            }
+            LogicalPlan::TableScan(scan) => {
+                return CteReference::try_from_scan(scan)
+                    .and_then(|r| r.body())
+                    .and_then(|b| planned.get(&key(b)))
+                    .is_some_and(|p| p.cte.has_query_partitions());
+            }
+            LogicalPlan::Union(union) => {
+                while partition_preserving_child(physical) == Some(0) {
+                    let children = physical.children();
+                    let [child] = children.as_slice() else {
+                        break;
+                    };
+                    physical = child;
+                }
+                if let Some(phys_union) = physical.downcast_ref::<UnionExec>()
+                    && phys_union.inputs().len() == union.inputs.len()
+                {
+                    return !union.inputs.is_empty()
+                        && union
+                            .inputs
+                            .iter()
+                            .zip(phys_union.inputs())
+                            .all(|(l, p)| has_erased_logical_coalesce(l, p, planned));
+                }
+                return !union.inputs.is_empty()
+                    && union
+                        .inputs
+                        .iter()
+                        .all(|l| has_erased_logical_coalesce(l, physical, planned));
+            }
+            LogicalPlan::Join(join) => {
+                let mut swapped_via_proj = false;
+                while partition_preserving_child(physical) == Some(0) {
+                    let children = physical.children();
+                    let [child] = children.as_slice() else {
+                        break;
+                    };
+                    if let Some(proj) = physical.downcast_ref::<ProjectionExec>()
+                        && proj.input().is::<CrossJoinExec>()
+                        && let Some(first) = proj.expr().first()
+                        && let Some(col) = first.expr.downcast_ref::<Column>()
+                        && col.index() > 0
+                    {
+                        swapped_via_proj = true;
+                    }
+                    physical = child;
+                }
+                if partition_preserving_child(physical) != Some(1) {
+                    return false;
+                }
+                let children = physical.children();
+                let [phys_left, phys_right] = children.as_slice() else {
+                    return false;
+                };
+                let swapped = if let Some(hj) = physical.downcast_ref::<HashJoinExec>() {
+                    join_inputs_swapped(
+                        join.join_type,
+                        *hj.join_type(),
+                        hj.projection.as_deref(),
+                        hj.left().schema().fields().len(),
+                    )
+                } else if let Some(nlj) = physical.downcast_ref::<NestedLoopJoinExec>() {
+                    join_inputs_swapped(
+                        join.join_type,
+                        *nlj.join_type(),
+                        nlj.projection().as_deref(),
+                        nlj.left().schema().fields().len(),
+                    )
+                } else if let Some(pwmj) = physical.downcast_ref::<PiecewiseMergeJoinExec>() {
+                    join_inputs_swapped(
+                        join.join_type,
+                        pwmj.join_type(),
+                        None,
+                        phys_left.schema().fields().len(),
+                    )
+                } else if physical.is::<CrossJoinExec>() {
+                    swapped_via_proj
+                } else {
+                    return false;
+                };
+                logical = if swapped { &join.left } else { &join.right };
+                physical = phys_right;
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn join_inputs_swapped(
+    logical_type: JoinType,
+    physical_type: JoinType,
+    projection: Option<&[usize]>,
+    phys_left_len: usize,
+) -> bool {
+    match (logical_type, physical_type) {
+        (JoinType::Left, JoinType::Right)
+        | (JoinType::LeftSemi, JoinType::RightSemi)
+        | (JoinType::LeftAnti, JoinType::RightAnti)
+        | (JoinType::LeftMark, JoinType::RightMark) => true,
+        (JoinType::Inner, JoinType::Inner) => projection
+            .and_then(|proj| proj.first())
+            .is_some_and(|&idx| idx >= phys_left_len),
+        _ => false,
     }
 }
 

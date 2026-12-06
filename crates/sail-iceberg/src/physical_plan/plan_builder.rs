@@ -183,7 +183,11 @@ impl<'a> IcebergPlanBuilder<'a> {
         &self,
         input: Arc<dyn ExecutionPlan>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if self.preserve_input_partitions {
+        if self.preserve_input_partitions
+            || sail_physical_plan::partition_layout::has_query_partitions(&input)
+            || (self.table_config.partition_columns.is_empty()
+                && sail_physical_plan::partition_layout::has_layout_or_sort_on_spine(&input))
+        {
             return Ok(input);
         }
         let repartitioning = if self.table_config.partition_columns.is_empty() {

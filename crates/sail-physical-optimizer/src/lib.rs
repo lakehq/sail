@@ -22,7 +22,6 @@ use datafusion::physical_optimizer::update_aggr_exprs::OptimizeAggregateOrder;
 use crate::barrier::EnforceBarrierPartitioning;
 use crate::collect_left::RewriteCollectLeftHashJoin;
 use crate::explicit_repartition::RewriteExplicitRepartition;
-pub use crate::explicit_repartition::SharedCteQueryPartitions;
 use crate::filter_pushdown::PostFilterPushdown;
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
@@ -34,9 +33,9 @@ use crate::key_distribution::RemoveSatisfiedKeyDistribution;
 use crate::offset::OffsetSafeRequirements;
 use crate::partition_sensitive::KeepPartitionSensitiveInputs;
 use crate::projection_pushdown::ContextSafeProjectionPushdown;
+use crate::query_order::PreserveQueryOrder;
 use crate::select_semi_join_build_side::SelectSemiJoinBuildSide;
 use crate::window_topn::WindowTopN;
-use crate::writer_input::ResolveWriterInputs;
 
 mod barrier;
 mod collect_left;
@@ -50,10 +49,10 @@ mod mixed_numeric;
 mod offset;
 mod partition_sensitive;
 mod projection_pushdown;
+mod query_order;
 mod scan_partitions;
 mod select_semi_join_build_side;
 mod window_topn;
-mod writer_input;
 
 #[derive(Debug, Clone, Default)]
 pub struct PhysicalOptimizerOptions {
@@ -83,7 +82,7 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(WindowTopN::new()));
     rules.push(Arc::new(WrapInputFileMetadataSource::new()));
     rules.push(Arc::new(PushDownInputFileMetadata::new()));
-    rules.push(Arc::new(ResolveWriterInputs));
+    rules.push(Arc::new(PreserveQueryOrder));
     rules.push(Arc::new(OffsetSafeRequirements));
     rules.push(Arc::new(scan_partitions::OptimizeScanPartitions));
     rules.push(Arc::new(CombinePartialFinalAggregate::new()));

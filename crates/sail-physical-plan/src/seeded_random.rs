@@ -480,9 +480,8 @@ impl ExecutionPlan for SeededRandomExec {
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
-        // The rows keep their order, but a sort must not be pushed below this node, since the
-        // random values depend on the order of the rows in each partition.
-        vec![false]
+        // Rows keep their order; downward sort pushdown is blocked by `OffsetSafeRequirements`.
+        vec![true]
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {

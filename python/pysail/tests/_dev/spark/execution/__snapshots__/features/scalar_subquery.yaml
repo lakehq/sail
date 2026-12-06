@@ -600,7 +600,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -1213,7 +1213,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -1839,7 +1839,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -2733,7 +2733,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -3475,7 +3475,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -4084,7 +4084,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -4605,7 +4605,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -5180,7 +5180,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -5784,7 +5784,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -6353,7 +6353,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -6876,7 +6876,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -7469,7 +7469,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -8044,7 +8044,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -8611,7 +8611,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -9159,7 +9159,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -9729,7 +9729,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -10350,7 +10350,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -10961,7 +10961,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -11524,7 +11524,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -12082,7 +12082,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -12605,7 +12605,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -13126,7 +13126,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -13664,7 +13664,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
@@ -14228,7 +14228,7 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
-    physical_plan after ResolveWriterInputs:
+    physical_plan after PreserveQueryOrder:
     SAME TEXT AS ABOVE
 
     physical_plan after EnsureRequirements:
