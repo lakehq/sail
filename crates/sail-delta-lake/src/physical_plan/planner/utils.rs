@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::common::{
     Column as LogicalColumn, DataFusionError, Result, ScalarValue, ToDFSchema,
 };
@@ -29,7 +29,6 @@ use super::log_scan::{
     DeltaLogDatasourceScans, LogScanOptions, build_delta_log_datasource_scans_with_options,
 };
 use super::log_segment::{LogSegmentFiles, LogSegmentResolveOptions, resolve_log_segment_files};
-use crate::checkpoint::LEGACY_INT96_CUTOFF_MICROS;
 use crate::datasource::{
     COMMIT_TIMESTAMP_COLUMN, COMMIT_VERSION_COLUMN, PATH_COLUMN, simplify_expr,
 };
@@ -86,78 +85,6 @@ fn concat_utf8(args: Vec<Expr>) -> Expr {
     Expr::ScalarFunction(ScalarFunction::new_udf(
         datafusion::functions::string::concat(),
         args,
-    ))
-}
-
-fn legacy_int96_cutoff_literal(data_type: &DataType) -> Option<Expr> {
-    let scalar = match data_type {
-        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
-            ScalarValue::TimestampMicrosecond(Some(LEGACY_INT96_CUTOFF_MICROS), tz.clone())
-        }
-        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
-            ScalarValue::TimestampMillisecond(Some(LEGACY_INT96_CUTOFF_MICROS / 1_000), tz.clone())
-        }
-        DataType::Timestamp(TimeUnit::Second, tz) => {
-            ScalarValue::TimestampSecond(Some(LEGACY_INT96_CUTOFF_MICROS / 1_000_000), tz.clone())
-        }
-        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
-            let nanos = LEGACY_INT96_CUTOFF_MICROS.checked_mul(1_000)?;
-            ScalarValue::TimestampNanosecond(Some(nanos), tz.clone())
-        }
-        _ => return None,
-    };
-    Some(Expr::Literal(scalar, None))
-}
-
-/// Nulls out legacy-calendar Spark INT96 bounds before 1900-01-02T00:00:00Z in `stats_parsed`
-/// so metadata-as-data log replay matches `checkpoint::legacy_int96::null_legacy_int96_stats`.
-fn null_legacy_int96_stats_expr(expr: Expr, data_type: &DataType, paths: &[&[String]]) -> Expr {
-    if paths.is_empty() {
-        return expr;
-    }
-    if paths.iter().any(|path| path.is_empty()) {
-        let Some(cutoff) = legacy_int96_cutoff_literal(data_type) else {
-            return expr;
-        };
-        return Expr::Case(Case::new(
-            None,
-            vec![(Box::new(expr.clone().gt_eq(cutoff)), Box::new(expr))],
-            None,
-        ));
-    }
-    let DataType::Struct(fields) = data_type else {
-        return expr;
-    };
-    let has_matching_child = fields.iter().any(|field| {
-        paths
-            .iter()
-            .any(|path| path.first().map(String::as_str) == Some(field.name().as_str()))
-    });
-    if !has_matching_child || fields.iter().any(|field| field.name().is_empty()) {
-        return expr;
-    }
-    let mut args = Vec::with_capacity(fields.len().saturating_mul(2));
-    for field in fields {
-        let child_expr = struct_field_expr(expr.clone(), field.name());
-        let child_paths: Vec<&[String]> = paths
-            .iter()
-            .filter_map(|path| match path.split_first() {
-                Some((head, rest)) if head == field.name() => Some(rest),
-                _ => None,
-            })
-            .collect();
-        let rewritten = null_legacy_int96_stats_expr(child_expr, field.data_type(), &child_paths);
-        args.push(utf8_literal(field.name()));
-        args.push(rewritten);
-    }
-    let rebuilt = Expr::ScalarFunction(ScalarFunction::new_udf(
-        datafusion::functions::core::named_struct(),
-        args,
-    ));
-    Expr::Case(Case::new(
-        None,
-        vec![(Box::new(expr.is_not_null()), Box::new(rebuilt))],
-        None,
     ))
 }
 
@@ -403,7 +330,6 @@ pub fn build_standard_write_layers(
         ctx.table_exists(),
         writer_schema,
         write_context.clone(),
-        ctx.lakehouse_table().cloned(),
     )?);
 
     // DeltaCommitExec is single-partition; gather writer partitions first.
@@ -421,7 +347,8 @@ pub fn build_standard_write_layers(
             write_context.commit_context.clone(),
             ctx.lakehouse_table().cloned(),
         )
-        .with_output(ctx.config().output),
+        .with_output(ctx.config().output)
+        .with_staged_create(ctx.config().staged_create.clone()),
     ))
 }
 
@@ -734,32 +661,27 @@ async fn build_log_replay_pipeline_with_files(
     } else {
         None
     };
-    let stats_parsed_expr = if options.include_stats_json
+    let (stats_parsed_expr, relative_legacy_int96_paths) = if options.include_stats_json
         && needs_stats_parsed_fallback
-        && let Some(stats_parsed_field) = add_struct_fields
-            .iter()
-            .find(|field| field.name() == FIELD_NAME_STATS_PARSED)
+        && has_add_field(FIELD_NAME_STATS_PARSED)
     {
-        let relative_legacy_paths: Vec<&[String]> = legacy_int96_stats_paths
-            .iter()
+        let relative_paths: Vec<Vec<String>> = legacy_int96_stats_paths
+            .into_iter()
             .filter_map(|path| match path.as_slice() {
                 [add, stats, rest @ ..]
                     if add == "add" && stats == FIELD_NAME_STATS_PARSED && !rest.is_empty() =>
                 {
-                    Some(rest)
+                    Some(rest.to_vec())
                 }
                 _ => None,
             })
             .collect();
-        let raw_stats_parsed = get_add_field(FIELD_NAME_STATS_PARSED);
-        let sanitized = null_legacy_int96_stats_expr(
-            raw_stats_parsed,
-            stats_parsed_field.data_type(),
-            &relative_legacy_paths,
-        );
-        Some(simplify(guard_add(sanitized))?)
+        (
+            Some(simplify(guard_add(get_add_field(FIELD_NAME_STATS_PARSED)))?),
+            relative_paths,
+        )
     } else {
-        None
+        (None, Vec::new())
     };
 
     let part_values = guard_add(get_add_field(part_values_field));
@@ -907,13 +829,10 @@ async fn build_log_replay_pipeline_with_files(
                 _ => UnionExec::try_new(scans)?,
             };
             let input = build_branch(scan)?;
-            Arc::new(DeltaLogReplayExec::new(
-                input,
-                table_url,
-                version,
-                checkpoint_files,
-                commit_files,
-            ))
+            Arc::new(
+                DeltaLogReplayExec::new(input, table_url, version, checkpoint_files, commit_files)
+                    .with_legacy_int96_stats_paths(relative_legacy_int96_paths),
+            )
         }
         ReplayPipelineMode::Hash => {
             let checkpoint_scan =
@@ -922,26 +841,32 @@ async fn build_log_replay_pipeline_with_files(
                 commit_scan_opt.unwrap_or_else(|| empty_scan(Arc::clone(&input_schema)));
             let checkpoint = build_branch(checkpoint_scan)?;
             let commits = build_branch(commit_scan)?;
-            Arc::new(DeltaLogReplayExec::try_new_hash(
-                checkpoint,
-                commits,
-                table_url,
-                version,
-                checkpoint_files,
-                commit_files,
-            )?)
+            Arc::new(
+                DeltaLogReplayExec::try_new_hash(
+                    checkpoint,
+                    commits,
+                    table_url,
+                    version,
+                    checkpoint_files,
+                    commit_files,
+                )?
+                .with_legacy_int96_stats_paths(relative_legacy_int96_paths),
+            )
         }
         ReplayPipelineMode::HashCommits => {
             let commit_scan =
                 commit_scan_opt.unwrap_or_else(|| empty_scan(Arc::clone(&input_schema)));
             let commits = build_branch(commit_scan)?;
-            Arc::new(DeltaLogReplayExec::new_hash_commits(
-                commits,
-                table_url,
-                version,
-                checkpoint_files,
-                commit_files,
-            ))
+            Arc::new(
+                DeltaLogReplayExec::new_hash_commits(
+                    commits,
+                    table_url,
+                    version,
+                    checkpoint_files,
+                    commit_files,
+                )
+                .with_legacy_int96_stats_paths(relative_legacy_int96_paths),
+            )
         }
     };
 

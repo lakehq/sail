@@ -35,7 +35,7 @@ pub use action_schema::{
     COL_ACTION, ExecCommitMeta, decode_actions_and_meta_from_batch, decode_adds_from_batch,
     delta_action_schema, encode_actions,
 };
-pub use commit_exec::DeltaCommitExec;
+pub use commit_exec::{DeltaCommitExec, DeltaStagedCreate};
 pub use discovery_exec::DeltaDiscoveryExec;
 pub use dv_writer_exec::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,

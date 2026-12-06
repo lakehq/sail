@@ -16,6 +16,7 @@ use datafusion::prelude::SessionConfig;
 use futures::future::BoxFuture;
 use log::*;
 use object_store::{Error as ObjectStoreError, ObjectStoreExt, PutMode, PutOptions};
+use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use uuid::Uuid;
@@ -749,17 +750,20 @@ async fn prepare_commit_or_bytes(
 async fn previous_effective_commit_timestamp(
     log_store: &LogStoreRef,
     snapshot: Option<&Arc<DeltaSnapshot>>,
+    catalog_managed_commits: Option<&CatalogManagedCommitSet>,
 ) -> DeltaResult<Option<i64>> {
     let Some(snapshot) = snapshot else {
         return Ok(None);
     };
+    let catalog_managed_commits =
+        catalog_managed_commits.or(snapshot.load_config().catalog_managed_commits.as_ref());
     resolve_version_timestamp(
         log_store.as_ref(),
         snapshot.version(),
         snapshot.version_timestamp(snapshot.version()),
         snapshot.protocol(),
         snapshot.metadata(),
-        snapshot.load_config().catalog_managed_commits.as_ref(),
+        catalog_managed_commits,
     )
     .await
     .map(Some)
@@ -877,6 +881,7 @@ async fn finalize_attempt(
     log_store: &LogStoreRef,
     actions: &[CommitAction],
     read_snapshot: Option<&Arc<DeltaSnapshot>>,
+    catalog_managed_commits: Option<&CatalogManagedCommitSet>,
     version: i64,
     operation: &DeltaOperation,
 ) -> DeltaResult<Vec<CommitAction>> {
@@ -898,7 +903,8 @@ async fn finalize_attempt(
 
     // Phase 2: action synthesis (timestamps, ICT enablement, row tracking, clustering domain).
     let previous_commit_timestamp =
-        previous_effective_commit_timestamp(log_store, read_snapshot).await?;
+        previous_effective_commit_timestamp(log_store, read_snapshot, catalog_managed_commits)
+            .await?;
     let mut finalized_actions = finalize_attempt_actions(
         actions,
         read_snapshot,
@@ -1336,6 +1342,14 @@ impl CommitProperties {
         self.reads_target_table = reads_target_table;
         self
     }
+
+    pub(crate) fn max_retries(&self) -> usize {
+        self.max_retries
+    }
+
+    pub(crate) fn create_checkpoint(&self) -> bool {
+        self.create_checkpoint
+    }
 }
 
 // impl CommitProperties {
@@ -1559,11 +1573,15 @@ impl PreCommit {
     pub fn into_staged_commit_future_with_catalog_latest_version(
         self,
         latest_catalog_version: i64,
+        catalog_managed_commits: Option<CatalogManagedCommitSet>,
     ) -> BoxFuture<'static, DeltaResult<CatalogManagedStagedCommit>> {
         Box::pin(async move {
             self.into_prepared_commit_future()
                 .await?
-                .into_staged_commit_future_with_catalog_latest_version(latest_catalog_version)
+                .into_staged_commit_future_with_catalog_latest_version(
+                    latest_catalog_version,
+                    catalog_managed_commits,
+                )
                 .await
         })
     }
@@ -1817,6 +1835,7 @@ impl std::future::IntoFuture for PreparedCommit {
                     &this.log_store,
                     &local_actions,
                     read_snapshot.as_ref(),
+                    None,
                     version,
                     &this.data.operation,
                 )
@@ -1886,42 +1905,50 @@ impl PreparedCommit {
     pub fn into_staged_commit_future_with_catalog_latest_version(
         self,
         latest_catalog_version: i64,
+        catalog_managed_commits: Option<CatalogManagedCommitSet>,
     ) -> BoxFuture<'static, DeltaResult<CatalogManagedStagedCommit>> {
-        self.into_staged_commit_future_inner(latest_catalog_version)
+        self.into_staged_commit_future_inner(latest_catalog_version, catalog_managed_commits)
     }
 
     fn into_staged_commit_future_inner(
         self,
         latest_catalog_version: i64,
+        catalog_managed_commits: Option<CatalogManagedCommitSet>,
     ) -> BoxFuture<'static, DeltaResult<CatalogManagedStagedCommit>> {
         let this = self;
 
         Box::pin(async move {
             let local_actions: Vec<_> = this.data.actions.to_vec();
 
-            let read_snapshot: Option<Arc<DeltaSnapshot>> = this.table_data.clone();
-            let latest_version = if latest_catalog_version >= 0 {
-                let Some(snapshot) = &read_snapshot else {
+            let read_snapshot: Arc<DeltaSnapshot> = this.table_data.ok_or_else(|| {
+                DeltaError::generic("catalog-managed Delta commit requires a base snapshot")
+            })?;
+            let base_version = if latest_catalog_version >= 0 {
+                if read_snapshot.version() != latest_catalog_version {
                     return Err(DeltaError::generic(format!(
-                        "catalog-managed Delta commit requires a snapshot at the catalog latest version {latest_catalog_version}"
-                    )));
-                };
-                if snapshot.version() != latest_catalog_version {
-                    return Err(DeltaError::generic(format!(
-                        "catalog-managed Delta commit was prepared from snapshot version {}, but the catalog latest ratified version is {latest_catalog_version}",
-                        snapshot.version()
+                        "catalog-managed Delta commit was prepared from snapshot version {}, \
+                         but the catalog latest ratified version is {latest_catalog_version}",
+                        read_snapshot.version()
                     )));
                 }
-                Some(latest_catalog_version)
+                latest_catalog_version
             } else {
-                read_snapshot.as_ref().map(|snapshot| snapshot.version())
+                read_snapshot.version()
             };
 
-            let version = latest_version.map(|v| v + 1).unwrap_or(0);
+            let version = base_version.checked_add(1).ok_or_else(|| {
+                DeltaError::generic(format!("Delta table version overflow: {base_version}"))
+            })?;
+            if version <= 0 {
+                return Err(DeltaError::generic(format!(
+                    "catalog-managed staged Delta commit requires version >= 1, got {version}"
+                )));
+            }
             let mut finalized_actions = finalize_attempt(
                 &this.log_store,
                 &local_actions,
-                read_snapshot.as_ref(),
+                Some(&read_snapshot),
+                catalog_managed_commits.as_ref(),
                 version,
                 &this.data.operation,
             )
@@ -1950,13 +1977,17 @@ impl PreparedCommit {
                 .unwrap_or(staged_path.as_ref())
                 .to_string();
             let log_bytes = actions_to_log_bytes(&finalized_actions)?;
-            let domain_metadata = finalized_actions
-                .into_iter()
-                .filter_map(|action| match action {
-                    CommitAction::DomainMetadata(domain) => Some(domain),
-                    _ => None,
-                })
-                .collect();
+            let mut metadata = None;
+            let mut protocol = None;
+            let mut domain_metadata = Vec::new();
+            for action in finalized_actions {
+                match action {
+                    CommitAction::Metadata(action) => metadata = Some(action),
+                    CommitAction::Protocol(action) => protocol = Some(action),
+                    CommitAction::DomainMetadata(domain) => domain_metadata.push(domain),
+                    _ => {}
+                }
+            }
             let object_store = this.log_store.object_store(Some(this.operation_id));
             object_store
                 .put_opts(
@@ -1978,6 +2009,8 @@ impl PreparedCommit {
                 in_commit_timestamp,
                 staged_path,
                 log_bytes,
+                metadata,
+                protocol,
                 domain_metadata,
                 metrics: Metrics::default(),
             })
@@ -2018,10 +2051,20 @@ pub(crate) async fn check_catalog_managed_commit_conflicts(
         return Ok(());
     };
     for version in start_version..=latest_version {
-        let path = commits
+        let published_path = commit_path(version);
+        let staged_path = commits
             .and_then(|commits| commits.commit_path(version))
-            .unwrap_or_else(|| commit_path(version));
-        let bytes = store.get(&path).await?.bytes().await?;
+            .filter(|path| *path != published_path);
+        let bytes = match staged_path {
+            Some(path) => match store.get(&path).await {
+                Ok(result) => result.bytes().await?,
+                Err(ObjectStoreError::NotFound { .. }) => {
+                    store.get(&published_path).await?.bytes().await?
+                }
+                Err(err) => return Err(err.into()),
+            },
+            None => store.get(&published_path).await?.bytes().await?,
+        };
         let summary = WinningCommitSummary::try_from_bytes(version, &bytes)?;
         check_winning_commit_conflicts(&transaction_info, operation, summary)?;
     }
@@ -2553,6 +2596,11 @@ pub struct FinalizedCommit {
     /// succeeded regardless.
     pub snapshot: Option<Arc<DeltaSnapshot>>,
 
+    /// The finalized version-0 table state when this commit created version 0 with
+    /// protocol, metadata, and an in-commit timestamp, built directly from the
+    /// committed actions without re-reading version 0 from storage.
+    pub created_commit: Option<DeltaCreatedVersion>,
+
     /// Metrics associated with the commit operation
     pub metrics: Metrics,
 }
@@ -2569,9 +2617,53 @@ pub struct CatalogManagedStagedCommit {
     /// The exact serialized Delta log bytes written to `staged_path`, retained so
     /// post-ratification publishing does not need to re-read them from storage.
     pub log_bytes: Bytes,
+    /// The finalized metadata action of the commit, if any.
+    pub metadata: Option<Metadata>,
+    /// The finalized protocol action of the commit, if any.
+    pub protocol: Option<Protocol>,
     /// The domain metadata actions of the commit, which the catalog tracks as well.
     pub domain_metadata: Vec<crate::spec::DomainMetadata>,
     pub metrics: Metrics,
+}
+
+fn created_commit_from_actions(
+    version: i64,
+    actions: &[CommitAction],
+) -> DeltaResult<Option<DeltaCreatedVersion>> {
+    if version != 0 {
+        return Ok(None);
+    }
+    let (protocol, metadata) = find_last_protocol_and_metadata(actions);
+    let in_commit_timestamp = actions.iter().find_map(|action| match action {
+        CommitAction::CommitInfo(info) => info.in_commit_timestamp,
+        _ => None,
+    });
+    let (Some(protocol), Some(metadata), Some(in_commit_timestamp)) =
+        (protocol, metadata, in_commit_timestamp)
+    else {
+        return Ok(None);
+    };
+    let row_id_high_water_mark = match actions.iter().rev().find_map(|action| match action {
+        CommitAction::DomainMetadata(domain)
+            if domain.domain == row_tracking::ROW_TRACKING_DOMAIN =>
+        {
+            Some(domain)
+        }
+        _ => None,
+    }) {
+        Some(domain) if !domain.removed => {
+            Some(row_tracking::parse_row_id_high_water_mark(&domain.configuration)?)
+        }
+        _ => None,
+    };
+    let clustering_columns = clustering::clustering_columns_from_actions(actions)?;
+    Ok(Some(DeltaCreatedVersion {
+        protocol: crate::lake_source::delta_protocol_info(protocol),
+        metadata: crate::lake_source::delta_metadata_info(metadata),
+        in_commit_timestamp,
+        row_id_high_water_mark,
+        clustering_columns,
+    }))
 }
 impl std::future::IntoFuture for PostCommit {
     type Output = DeltaResult<FinalizedCommit>;
@@ -2746,8 +2838,10 @@ impl std::future::IntoFuture for PostCommit {
                 );
             }
 
+            let created_commit = created_commit_from_actions(this.version, &this.data.actions)?;
             Ok(FinalizedCommit {
                 snapshot: state,
+                created_commit,
                 metrics: Metrics {
                     num_retries: this.metrics.num_retries,
                     new_checkpoint_created: checkpoint_created,

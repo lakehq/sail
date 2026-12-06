@@ -20,21 +20,17 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::stream::{self, StreamExt};
+use sail_catalog::lakehouse::RegisterStagedDeltaTableRequest;
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::provider::{CreateTableMode, CreateTableOptions, StagedTableCreate};
-use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, LakehouseOperation, TableAccessCleanup,
-    TableAccessCleanupGuard,
-};
+use sail_common_datafusion::catalog::delta::{DeltaCatalogManaged, DeltaCreatedVersion};
+use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext};
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use url::Url;
 
-use crate::catalog::coordinator::{
-    DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable, commit_conflict_error,
-};
+use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
 use crate::catalog_managed::{catalog_managed_delta_table, enable_catalog_managed_create_actions};
 use crate::delta_log::{LogStoreRef, StorageConfig, get_object_store_from_context};
 use crate::physical_plan::action_schema::{ExecCommitMeta, IdentityHighWaterMarks};
@@ -45,17 +41,10 @@ use crate::schema::{
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
     ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata, MetadataValue, SaveMode,
-    StructField, StructType, TableFeature, WriteOverwriteScope, commit_path,
-    update_materialized_row_tracking_column_names,
+    StructField, StructType, WriteOverwriteScope, update_materialized_row_tracking_column_names,
 };
-use crate::table::{
-    create_delta_table_with_object_store, load_catalog_managed_commits_for_snapshot,
-    open_catalog_table, open_table_error,
-};
-use crate::transaction::{
-    CatalogManagedStagedCommit, CommitBuilder, CommitProperties, FinalizedCommit,
-    Metrics as CommitFinalMetrics, OperationMetrics,
-};
+use crate::table::{create_delta_table_with_object_store, open_catalog_table, open_table_error};
+use crate::transaction::{CommitBuilder, CommitProperties, FinalizedCommit, OperationMetrics};
 
 const METRIC_NUM_COMMIT_RETRIES: &str = "num_commit_retries";
 const METRIC_CHECKPOINT_CREATED: &str = "checkpoint_created";
@@ -108,6 +97,17 @@ struct IdentityColumnCommitInfo {
     high_water_mark: Option<i64>,
 }
 
+/// Catalog registration payload for a Delta table staged by the catalog before version 0 is
+/// written by [`DeltaCommitExec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaStagedCreate {
+    pub catalog_table: Vec<String>,
+    pub location: String,
+    pub staging_table_id: String,
+    pub comment: Option<String>,
+    pub ignore_if_exists: bool,
+}
+
 /// Physical execution node for Delta Lake commit operations
 #[derive(Debug)]
 pub struct DeltaCommitExec {
@@ -122,6 +122,7 @@ pub struct DeltaCommitExec {
     user_metadata: Option<String>,
     commit_context: DeltaCommitContext,
     lakehouse_table: Option<LakehouseExecutionContext>,
+    staged_create: Option<DeltaStagedCreate>,
     metrics: ExecutionPlanMetricsSet,
     output: CommandOutput,
     cache: Arc<PlanProperties>,
@@ -178,6 +179,7 @@ impl DeltaCommitExec {
             user_metadata,
             commit_context,
             lakehouse_table,
+            staged_create: None,
             metrics: ExecutionPlanMetricsSet::new(),
             output,
             cache,
@@ -190,8 +192,17 @@ impl DeltaCommitExec {
         self
     }
 
+    pub fn with_staged_create(mut self, staged_create: Option<DeltaStagedCreate>) -> Self {
+        self.staged_create = staged_create;
+        self
+    }
+
     pub fn output(&self) -> CommandOutput {
         self.output
+    }
+
+    pub fn staged_create(&self) -> Option<&DeltaStagedCreate> {
+        self.staged_create.as_ref()
     }
 
     fn compute_properties(schema: SchemaRef) -> Arc<PlanProperties> {
@@ -245,12 +256,6 @@ impl DeltaCommitExec {
         self.lakehouse_table.as_ref()
     }
 
-    pub fn access_cleanup(&self) -> Option<&TableAccessCleanup> {
-        self.lakehouse_table
-            .as_ref()
-            .and_then(|execution| execution.access_cleanup.as_ref())
-    }
-
     /// Returns the table of the catalog that the write commits to. The table is the one
     /// that the catalog resolved. A table that the statement itself registers in a catalog
     /// that registers a table before version 0 is written is resolved without its ID, so
@@ -267,7 +272,7 @@ impl DeltaCommitExec {
             .get_table(lakehouse_table.catalog_table())
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let Some(table) = catalog_managed_delta_table(status.kind) else {
+        let Some(table) = catalog_managed_delta_table(status) else {
             return Ok(None);
         };
         let Some(table_uri) = table
@@ -289,56 +294,29 @@ impl DeltaCommitExec {
     /// concurrently, and the staged table is abandoned.
     async fn register_staged_table(
         context: &Arc<TaskContext>,
-        staged_table: &LakehouseExecutionContext,
-        log_store: &LogStoreRef,
-        sink_mode: &PhysicalSinkMode,
+        staged_create: &DeltaStagedCreate,
+        create_commit: Option<DeltaCreatedVersion>,
     ) -> Result<()> {
-        let location = staged_table
-            .table_identity
-            .table_uri
-            .clone()
-            .ok_or_else(|| {
-                DataFusionError::Internal("staged Delta table is missing its location".to_string())
-            })?;
-        let created = crate::lake_source::unity_create_commit(log_store.as_ref()).await?;
-        let staging_table_id = staged_table.table_identity.table_id.clone().or_else(|| {
-            sail_common_datafusion::catalog::delta::unity_table_id_value(
-                created
-                    .metadata
-                    .configuration
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str())),
+        let create_commit = create_commit.ok_or_else(|| {
+            DataFusionError::Internal(
+                "staged Delta table commit did not produce version 0 metadata".to_string(),
             )
-            .map(str::to_string)
-        });
-        let options = CreateTableOptions {
-            columns: vec![],
-            comment: created.metadata.description.clone(),
-            constraints: vec![],
-            location: Some(location),
-            format: "delta".to_string(),
-            partition_by: vec![],
-            sort_by: vec![],
-            bucket_by: None,
-            mode: match sink_mode {
-                PhysicalSinkMode::IgnoreIfExists => CreateTableMode::CreateIfNotExists,
-                _ => CreateTableMode::Create,
-            },
-            properties: vec![],
-            is_external: false,
-            is_write_precondition: false,
-            staged: Some(Box::new(StagedTableCreate {
-                staging_table_id,
-                properties: vec![],
-                required_properties: Default::default(),
-                required_protocol: None,
-                created_metadata: Some(created),
-                initial_credentials: None,
-            })),
+        })?;
+        let comment = staged_create
+            .comment
+            .clone()
+            .or_else(|| create_commit.metadata.description.clone());
+        let request = RegisterStagedDeltaTableRequest {
+            catalog_table: staged_create.catalog_table.clone(),
+            location: staged_create.location.clone(),
+            staging_table_id: staged_create.staging_table_id.clone(),
+            create_commit,
+            comment,
+            if_not_exists: staged_create.ignore_if_exists,
         };
         context
             .extension::<CatalogManager>()?
-            .create_table(staged_table.catalog_table(), options)
+            .register_staged_delta_table(&staged_create.catalog_table, request)
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         Ok(())
@@ -352,21 +330,29 @@ impl DeltaCommitExec {
         require_files: bool,
         use_catalog_managed_replay: bool,
     ) -> Result<Arc<crate::table::DeltaSnapshot>> {
-        if use_catalog_managed_replay
-            && let Some(latest) = stale_catalog_state_version(lakehouse_table, version)
-        {
-            // The write was prepared from a version of the table that is after the one
-            // that the catalog told when it resolved the table for the commit, so another
-            // writer has committed to the table since then.
-            return Err(commit_conflict_error(&format!(
-                "the write was prepared from version {} of the table, but the latest version \
-                 of the table was {latest} when the catalog resolved the table",
-                version.unwrap_or_default()
-            )));
-        }
+        let mut refreshed_lakehouse_table;
+        let lakehouse_table = if use_catalog_managed_replay {
+            if stale_catalog_state_version(lakehouse_table, version).is_some() {
+                // Cached catalog commits predate the version this write was prepared from;
+                // clear them so `open_catalog_table` fetches authoritative commits from the
+                // catalog (matching `DeltaCatalogCommitCoordinator::commit_actions`).
+                refreshed_lakehouse_table = lakehouse_table.cloned();
+                if let Some(delta) = refreshed_lakehouse_table
+                    .as_mut()
+                    .and_then(|table| table.delta.as_mut())
+                {
+                    delta.commits = None;
+                }
+                refreshed_lakehouse_table.as_ref()
+            } else {
+                lakehouse_table
+            }
+        } else {
+            None
+        };
         let table = open_catalog_table(
             context.as_ref(),
-            lakehouse_table.filter(|_| use_catalog_managed_replay),
+            lakehouse_table,
             log_store.clone(),
             DeltaSnapshotConfig {
                 require_files,
@@ -542,13 +528,13 @@ impl ExecutionPlan for DeltaCommitExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if children.len() != 1 {
+        let [child] = children.as_slice() else {
             return internal_err!("DeltaCommitExec requires exactly one child");
-        }
+        };
 
         Ok(Arc::new(
             Self::new(
-                children[0].clone(),
+                Arc::clone(child),
                 self.table_url.clone(),
                 self.partition_columns.clone(),
                 self.table_exists,
@@ -558,7 +544,8 @@ impl ExecutionPlan for DeltaCommitExec {
                 self.commit_context.clone(),
                 self.lakehouse_table.clone(),
             )
-            .with_output(self.output),
+            .with_output(self.output)
+            .with_staged_create(self.staged_create.clone()),
         ))
     }
 
@@ -580,15 +567,8 @@ impl ExecutionPlan for DeltaCommitExec {
         }
 
         // The write creates the table that the catalog staged, and the catalog registers
-        // the table after the commit.
-        let staged_table = self.lakehouse_table.clone().filter(|context| {
-            !self.table_exists && context.operation == LakehouseOperation::Create
-        });
-        let mut staged_cleanup = TableAccessCleanupGuard::new(
-            staged_table
-                .as_ref()
-                .and_then(|table| table.access_cleanup.clone()),
-        );
+        // the table after the version 0 commit succeeds.
+        let staged_create = self.staged_create.clone().filter(|_| !self.table_exists);
 
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
@@ -720,7 +700,11 @@ impl ExecutionPlan for DeltaCommitExec {
             let catalog_managed_table = match lakehouse_table.as_ref() {
                 Some(lakehouse_table)
                     if lakehouse_table.commit == CommitAuthority::DeltaRatifiedCommit
-                        && staged_table.is_none() =>
+                        && staged_create.is_none()
+                        && lakehouse_table
+                            .delta
+                            .as_ref()
+                            .is_none_or(|state| state.catalog_managed != DeltaCatalogManaged::No) =>
                 {
                     Self::load_catalog_managed_table(&context, lakehouse_table).await?
                 }
@@ -832,7 +816,18 @@ impl ExecutionPlan for DeltaCommitExec {
             let log_store = table.log_store();
 
             if !table_exists
-                && staged_table.is_none()
+                && staged_create.is_none()
+                && matches!(sink_mode, PhysicalSinkMode::IgnoreIfExists)
+            {
+                match log_store.get_latest_version(-1).await {
+                    Ok(_) => return output.empty_batch(),
+                    Err(DeltaError::MissingVersion) => {}
+                    Err(err) => return Err(DataFusionError::External(Box::new(err))),
+                }
+            }
+
+            if !table_exists
+                && staged_create.is_none()
                 && is_create_bootstrap_only_commit(&final_actions)
                 && Self::existing_create_bootstrap_commit_matches(
                     &log_store,
@@ -971,7 +966,7 @@ impl ExecutionPlan for DeltaCommitExec {
             // before the table is registered.
             if commit_uses_catalog_managed_protocol
                 && catalog_managed_table.is_none()
-                && staged_table.is_none()
+                && staged_create.is_none()
             {
                 return Err(DataFusionError::Plan(
                     "catalog-managed Delta writes require a managed catalog table reference"
@@ -1030,12 +1025,28 @@ impl ExecutionPlan for DeltaCommitExec {
                                 .build(None, log_store.clone(), operation)
                                 .await
                                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                                let bootstrap_snapshot = match bootstrap_commit.snapshot {
+                                    Some(snapshot) => snapshot,
+                                    None => Arc::new(
+                                        crate::table::DeltaSnapshot::try_new(
+                                            log_store.as_ref(),
+                                            DeltaSnapshotConfig {
+                                                require_files: false,
+                                                ..Default::default()
+                                            },
+                                            Some(0),
+                                            None,
+                                        )
+                                        .await
+                                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                                    ),
+                                };
                                 let operation = Self::write_operation_for_sink_mode(
                                     &partition_columns,
                                     &sink_mode,
                                 );
                                 (
-                                    bootstrap_commit.snapshot,
+                                    Some(bootstrap_snapshot),
                                     commit_actions,
                                     operation,
                                     operation_metrics,
@@ -1073,6 +1084,11 @@ impl ExecutionPlan for DeltaCommitExec {
                     .await
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
                 } else {
+                    let reference = reference.ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "catalog-managed Delta commit requires a base snapshot".to_string(),
+                        )
+                    })?;
                     operation_metrics.finalize_for(&operation);
                     result =
                         commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
@@ -1093,6 +1109,7 @@ impl ExecutionPlan for DeltaCommitExec {
                     FinalizedCommit {
                         snapshot: None,
                         metrics: staged.metrics,
+                        created_commit: None,
                     }
                 }
             } else {
@@ -1110,10 +1127,14 @@ impl ExecutionPlan for DeltaCommitExec {
                     .await
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
             };
-            if let Some(staged_table) = &staged_table {
-                Self::register_staged_table(&context, staged_table, &log_store, &sink_mode)
-                    .await
-                    .map_err(NonRetryableError::wrap)?;
+            if let Some(staged_create) = &staged_create {
+                Self::register_staged_table(
+                    &context,
+                    staged_create,
+                    finalized_commit.created_commit,
+                )
+                .await
+                .map_err(NonRetryableError::wrap)?;
             }
 
             let retries =
@@ -1138,13 +1159,6 @@ impl ExecutionPlan for DeltaCommitExec {
             Ok(result)
         };
 
-        // Evict staging credentials synchronously once the commit finishes (whether it
-        // succeeded, failed, or was cancelled) before yielding to the next statement.
-        let future = async move {
-            let result = future.await;
-            staged_cleanup.run_now();
-            result
-        };
         let stream = stream::once(future);
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),

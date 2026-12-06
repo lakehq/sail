@@ -43,7 +43,7 @@ use crate::datasource::{DeltaScanConfig, PATH_COLUMN, build_file_scan_config};
 use crate::delta_log::LogStoreRef;
 use crate::physical_plan::{COL_ACTION, DeltaDecodePath, decode_adds_from_batch, meta_adds};
 use crate::schema::{arrow_field_physical_name, get_physical_schema, restore_logical_record_batch};
-use crate::session_extension::{CachedTable, DeltaTableCache, load_table_uncached};
+use crate::session_extension::{DeltaTableCache, create_task_log_store, load_table_uncached};
 use crate::snapshot::{CatalogManagedCommitSet, GroupedCountMetadataRow};
 use crate::spec::StructType;
 use crate::table::DeltaSnapshot;
@@ -54,7 +54,7 @@ const FILE_OPEN_COST_BYTES: u64 = 4 * 1024 * 1024;
 type ScanMetrics = Arc<Mutex<Vec<ExecutionPlanMetricsSet>>>;
 
 #[derive(Default, Clone)]
-struct PlanTableCache(Arc<tokio::sync::OnceCell<Arc<CachedTable>>>);
+struct PlanTableCache(Arc<tokio::sync::OnceCell<Arc<DeltaSnapshot>>>);
 
 impl fmt::Debug for PlanTableCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -160,7 +160,7 @@ impl ScanByAddsStreamState {
         // snapshot of the plan was loaded with, so the catalog is not asked here. Share the
         // loaded table across partitions of this plan execution via `plan_table_cache`, and
         // back it with the session-scoped `DeltaTableCache` across queries.
-        let cached = self
+        let snapshot_state = self
             .plan_table_cache
             .0
             .get_or_try_init(|| async {
@@ -181,6 +181,7 @@ impl ScanByAddsStreamState {
                         load_table_uncached(
                             self.context.as_ref(),
                             &self.table_url,
+                            &self.table_id,
                             self.table_version,
                             catalog_managed_commits.cloned(),
                         )
@@ -191,7 +192,6 @@ impl ScanByAddsStreamState {
             .await?
             .clone();
 
-        let snapshot_state = cached.snapshot.clone();
         snapshot_state
             .ensure_data_read_supported()
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -232,7 +232,8 @@ impl ScanByAddsStreamState {
                 .collect::<Vec<_>>(),
         ));
 
-        self.log_store = Some(cached.log_store.clone());
+        let log_store = create_task_log_store(self.context.as_ref(), &self.table_url)?;
+        self.log_store = Some(log_store);
         self.snapshot = Some(snapshot_state);
         self.session_state = Some(session_state);
         self.file_schema = Some(file_schema);

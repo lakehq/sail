@@ -5,6 +5,7 @@ use std::sync::Arc;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
 use crate::delta_log::{LogStoreRef, StorageConfig};
@@ -239,16 +240,11 @@ pub(crate) async fn replace_columns(
         })
         .collect::<Result<Vec<_>>>()?;
     let schema = Arc::new(Schema::try_from(&candidate)?);
-    let desired = crate::schema::protocol_for_metadata(&metadata)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let desired = crate::lake_source::avoid_stable_type_widening_auto_upgrade_for_preview_tables(
-        snapshot.protocol(),
-        &desired,
-        metadata.configuration(),
-    );
-    let protocol = snapshot.protocol().merge_upgrade_requirements(&desired);
+    let (protocol, protocol_upgraded) =
+        crate::schema::manager::protocol_for_existing_table(snapshot.protocol(), &metadata)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let mut actions = Vec::new();
-    if &protocol != snapshot.protocol() {
+    if protocol_upgraded {
         actions.push(CommitAction::Protocol(protocol));
     }
     actions.push(CommitAction::Metadata(metadata));
@@ -564,16 +560,11 @@ pub(crate) async fn alter_columns(
         _ => return plan_err!("Invalid combination of column changes"),
     };
     let schema = Arc::new(Schema::try_from(&candidate)?);
-    let desired = crate::schema::protocol_for_metadata(&metadata)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let desired = crate::lake_source::avoid_stable_type_widening_auto_upgrade_for_preview_tables(
-        snapshot.protocol(),
-        &desired,
-        metadata.configuration(),
-    );
-    let protocol = snapshot.protocol().merge_upgrade_requirements(&desired);
+    let (protocol, protocol_upgraded) =
+        crate::schema::manager::protocol_for_existing_table(snapshot.protocol(), &metadata)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let mut actions = Vec::new();
-    if &protocol != snapshot.protocol() {
+    if protocol_upgraded {
         actions.push(CommitAction::Protocol(protocol));
     }
     actions.push(CommitAction::Metadata(metadata));
@@ -742,29 +733,14 @@ fn validate_unmapped_names(fields: &datafusion::arrow::datatypes::Fields) -> Res
     Ok(())
 }
 
-pub(crate) async fn open_table(
-    ctx: &TaskContext,
+pub(crate) async fn open_table<C>(
+    ctx: &C,
     path: &str,
     lakehouse: Option<&LakehouseExecutionContext>,
-) -> Result<DeltaTable> {
-    open_table_with_config(ctx, path, lakehouse, false).await
-}
-
-/// Opens the table with the files of its snapshot.
-pub(crate) async fn open_table_with_files(
-    ctx: &TaskContext,
-    path: &str,
-    lakehouse: Option<&LakehouseExecutionContext>,
-) -> Result<DeltaTable> {
-    open_table_with_config(ctx, path, lakehouse, true).await
-}
-
-async fn open_table_with_config(
-    ctx: &TaskContext,
-    path: &str,
-    lakehouse: Option<&LakehouseExecutionContext>,
-    require_files: bool,
-) -> Result<DeltaTable> {
+) -> Result<DeltaTable>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
     let url = if lakehouse.is_some() {
         crate::lake_source::parse_location_to_url(path)?
     } else {
@@ -774,7 +750,7 @@ async fn open_table_with_config(
     let log_store = create_logstore_with_object_store(store, url.clone(), StorageConfig)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let config = DeltaSnapshotConfig {
-        require_files,
+        require_files: false,
         ..Default::default()
     };
     open_catalog_table(ctx, lakehouse, log_store, config, None)
@@ -785,16 +761,20 @@ async fn open_table_with_config(
 /// Commits the actions to the table, and returns whether the commit went to the catalog.
 /// Only a commit that uses the catalog-managed protocol goes to the catalog. Any other
 /// commit goes to the file system, which refuses to write a catalog-managed table.
-pub(crate) async fn commit(
-    ctx: &TaskContext,
+pub(crate) async fn commit<C>(
+    ctx: &C,
     lakehouse: Option<&LakehouseExecutionContext>,
     snapshot: Arc<DeltaSnapshot>,
     log_store: LogStoreRef,
     actions: Vec<CommitAction>,
     operation: DeltaOperation,
-) -> Result<bool> {
+) -> Result<bool>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
     crate::table::ensure_not_upgrading_to_catalog_managed(Some(snapshot.as_ref()), &actions)?;
-    let commit_properties = CommitProperties::from_session_config(ctx.session_config())?;
+    let session_config = ctx.session_config();
+    let commit_properties = CommitProperties::from_session_config(&session_config)?;
     let Some(lakehouse) = catalog_managed_commit_context(lakehouse)
         .filter(|_| is_catalog_managed_commit(Some(snapshot.as_ref()), &actions))
     else {
@@ -806,7 +786,7 @@ pub(crate) async fn commit(
             .map_err(|error| DataFusionError::External(Box::new(error)));
     };
     let Some(table) = DeltaCatalogManagedTable::from_context(lakehouse) else {
-        return plan_err!("Missing Unity Catalog identity for managed Delta ALTER TABLE");
+        return plan_err!("Missing catalog table identity for catalog-managed Delta commit");
     };
     // The coordinator deletes the staged file when the catalog rejects the commit. An
     // uncertain catalog response must retain the staged file for reconciliation.

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use crate::schema::effective_column_mapping_mode;
 use crate::spec::{
-    Action, CLUSTERING_DOMAIN_NAME, ClusteringDomain, ColumnMappingMode, CommitAction, DeltaError,
+    CLUSTERING_DOMAIN_NAME, ClusteringDomain, ColumnMappingMode, CommitAction, DeltaError,
     DeltaOperation, DeltaResult, EffectiveClusteringColumns, ExistingClusteringContext, Metadata,
     Protocol, StructType, TableFeature, TransactionError, effective_clustering_columns_for_write,
 };
@@ -31,10 +31,12 @@ fn explicit_column_mapping_mode(
 /// Returns the clustering columns set by the last `delta.clustering` domain metadata action
 /// in `actions`, `Some(vec![])` if removed, or `None` if absent.
 pub(crate) fn clustering_columns_from_actions(
-    actions: &[Action],
+    actions: &[CommitAction],
 ) -> DeltaResult<Option<Vec<Vec<String>>>> {
     let Some(domain) = actions.iter().rev().find_map(|action| match action {
-        Action::DomainMetadata(domain) if domain.domain == CLUSTERING_DOMAIN_NAME => Some(domain),
+        CommitAction::DomainMetadata(domain) if domain.domain == CLUSTERING_DOMAIN_NAME => {
+            Some(domain)
+        }
         _ => None,
     }) else {
         return Ok(None);
@@ -278,7 +280,7 @@ mod tests {
             replace_operation.read_whole_table(),
         )?;
         let err = ConflictChecker::new(
-            replace_txn,
+            &replace_txn,
             winning_clustering_update(),
             Some(&replace_operation),
         )
@@ -308,7 +310,7 @@ mod tests {
             overwrite_operation.read_whole_table(),
         )?;
         let err = ConflictChecker::new(
-            overwrite_txn,
+            &overwrite_txn,
             winning_clustering_update(),
             Some(&overwrite_operation),
         )
@@ -342,7 +344,7 @@ mod tests {
             delete_operation.read_whole_table(),
         )?;
         ConflictChecker::new(
-            delete_txn,
+            &delete_txn,
             winning_clustering_update(),
             Some(&delete_operation),
         )

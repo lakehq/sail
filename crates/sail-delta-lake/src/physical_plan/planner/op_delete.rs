@@ -406,6 +406,7 @@ pub async fn build_delete_plan_mor(
             &table_schema,
             None,
             None,
+            None,
         )?;
         Some(super::change_data::build_change_data_writer(
             ctx,

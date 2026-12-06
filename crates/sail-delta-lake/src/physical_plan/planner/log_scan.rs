@@ -219,21 +219,24 @@ fn promote_rle_to_dictionary_schema(metadata: &ParquetMetaData, schema: Schema) 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/bdd86f1da39949d09e915ca46c95f32a253689db/datafusion/datasource-parquet/src/file_format.rs#L451-L549
-/// Infers the merged schema of Parquet checkpoint files, reading the footers through the given
-/// file metadata cache scoped to `object_store_url` and `state`.
+/// Infers the merged schema of Parquet checkpoint files and optionally inspects `add.stats_parsed`
+/// fallback requirements in a single footer pass through the file metadata cache scoped to
+/// `object_store_url` and `state`.
 ///
 /// This mirrors `ParquetFormat::infer_schema()` at the DataFusion commit credited above, with the
 /// default format options except the session's metadata size hint and coercing INT96 timestamps to
 /// microseconds (matching `checkpoint/mod.rs` so far-dated Spark stats do not overflow nanoseconds).
-/// It reads the footers through [`fetch_scoped_parquet_metadata`] instead of the runtime's unscoped
-/// file metadata cache.
+/// It reads each footer once through [`fetch_scoped_parquet_metadata`] instead of the runtime's
+/// unscoped file metadata cache, skipping page indexes when no Parquet pushdown predicate is set.
 async fn infer_parquet_checkpoint_schema(
     state: &dyn Session,
     store: &Arc<dyn ObjectStore>,
     object_store_url: &ObjectStoreUrl,
     file_metadata_cache: &Arc<FileMetadataCache>,
     objects: &[ObjectMeta],
-) -> Result<SchemaRef> {
+    inspect_stats_parsed: bool,
+    page_index_policy: Option<PageIndexPolicy>,
+) -> Result<(SchemaRef, ParquetCheckpointStatsInfo)> {
     let format = ParquetFormat::default()
         .with_metadata_size_hint(state.config_options().execution.parquet.metadata_size_hint)
         .with_coerce_int96(Some(DFTimeUnit::Microsecond));
@@ -247,7 +250,7 @@ async fn infer_parquet_checkpoint_schema(
     let metadata_size_hint = format.metadata_size_hint();
     let enable_rle_to_dictionary = format.options().global.enable_rle_to_dictionary;
 
-    let mut schemas: Vec<_> = futures::stream::iter(objects)
+    let per_file: Vec<_> = futures::stream::iter(objects)
         .map(|object| {
             let coerce_int96_tz = coerce_int96_tz.clone();
             async move {
@@ -258,7 +261,7 @@ async fn infer_parquet_checkpoint_schema(
                     file_metadata_cache.as_ref(),
                     object,
                     metadata_size_hint,
-                    None,
+                    page_index_policy,
                     None,
                 )
                 .await?;
@@ -280,7 +283,24 @@ async fn infer_parquet_checkpoint_schema(
                 } else {
                     schema
                 };
-                Ok::<_, DataFusionError>((object.location.clone(), schema))
+                let (needs_fallback, legacy_paths) = if inspect_stats_parsed {
+                    let needs_fallback =
+                        parquet_file_needs_stats_parsed_fallback(metadata.as_ref());
+                    let legacy_paths = if needs_fallback {
+                        legacy_int96_stats_paths(metadata.as_ref())
+                    } else {
+                        Vec::new()
+                    };
+                    (needs_fallback, legacy_paths)
+                } else {
+                    (false, Vec::new())
+                };
+                Ok::<_, DataFusionError>((
+                    object.location.clone(),
+                    schema,
+                    needs_fallback,
+                    legacy_paths,
+                ))
             }
         })
         .boxed() // Workaround https://github.com/rust-lang/rust/issues/64552
@@ -294,6 +314,15 @@ async fn infer_parquet_checkpoint_schema(
         )
         .try_collect()
         .await?;
+
+    let mut needs_stats_parsed_fallback = false;
+    let mut legacy_paths = BTreeSet::new();
+    let mut schemas = Vec::with_capacity(per_file.len());
+    for (location, schema, file_needs_fallback, file_legacy_paths) in per_file {
+        needs_stats_parsed_fallback |= file_needs_fallback;
+        legacy_paths.extend(file_legacy_paths);
+        schemas.push((location, schema));
+    }
 
     // Schema inference adds fields based the order they are seen
     // which depends on the order the files are processed. For some
@@ -341,7 +370,13 @@ async fn infer_parquet_checkpoint_schema(
         schema
     };
 
-    Ok(Arc::new(schema))
+    Ok((
+        Arc::new(schema),
+        ParquetCheckpointStatsInfo {
+            needs_stats_parsed_fallback,
+            legacy_int96_stats_paths: legacy_paths.into_iter().collect(),
+        },
+    ))
 }
 // SPDX-SnippetEnd
 
@@ -416,54 +451,6 @@ fn parquet_file_needs_stats_parsed_fallback(metadata: &ParquetMetaData) -> bool 
         }
     }
     false
-}
-
-/// Inspects cached Parquet checkpoint and sidecar footers to determine whether `add.stats_parsed`
-/// fallback is needed and, when needed, collects legacy-calendar Spark INT96 `add.stats_parsed`
-/// min/max column paths.
-async fn inspect_parquet_checkpoint_stats(
-    metadata_size_hint: Option<usize>,
-    concurrency: usize,
-    store: Arc<dyn ObjectStore>,
-    file_metadata_cache: Arc<FileMetadataCache>,
-    objects: Vec<ObjectMeta>,
-) -> Result<ParquetCheckpointStatsInfo> {
-    if objects.is_empty() {
-        return Ok(ParquetCheckpointStatsInfo::default());
-    }
-    let per_file: Vec<(bool, Vec<Vec<String>>)> = stream::iter(objects)
-        .map(move |object| {
-            let store = Arc::clone(&store);
-            let file_metadata_cache = Arc::clone(&file_metadata_cache);
-            async move {
-                let metadata = DFParquetMetadata::new(store.as_ref(), &object)
-                    .with_metadata_size_hint(metadata_size_hint)
-                    .with_file_metadata_cache(Some(file_metadata_cache))
-                    .with_page_index_policy(Some(PageIndexPolicy::Skip))
-                    .fetch_metadata()
-                    .await?;
-                let needs_fallback = parquet_file_needs_stats_parsed_fallback(metadata.as_ref());
-                let legacy_paths = if needs_fallback {
-                    legacy_int96_stats_paths(metadata.as_ref())
-                } else {
-                    Vec::new()
-                };
-                Ok::<_, DataFusionError>((needs_fallback, legacy_paths))
-            }
-        })
-        .buffer_unordered(concurrency)
-        .try_collect()
-        .await?;
-    let mut needs_stats_parsed_fallback = false;
-    let mut paths = BTreeSet::new();
-    for (file_needs_fallback, file_paths) in per_file {
-        needs_stats_parsed_fallback |= file_needs_fallback;
-        paths.extend(file_paths);
-    }
-    Ok(ParquetCheckpointStatsInfo {
-        needs_stats_parsed_fallback,
-        legacy_int96_stats_paths: paths.into_iter().collect(),
-    })
 }
 
 fn to_partitioned_files(metas: Vec<ObjectMeta>) -> Result<Vec<PartitionedFile>> {
@@ -643,46 +630,36 @@ pub(super) async fn build_delta_log_datasource_scans_with_options(
         .chain(sidecar_metas.iter())
         .cloned()
         .collect();
-    let parquet_schema = if all_parquet_metas.is_empty() {
-        None
-    } else {
-        Some(
-            infer_parquet_checkpoint_schema(
-                ctx.session(),
-                &store,
-                &object_store_url,
-                &metadata_cache,
-                &all_parquet_metas,
-            )
-            .await?,
-        )
-    };
     let metadata_size_hint = ctx
         .session()
         .config_options()
         .execution
         .parquet
         .metadata_size_hint;
-    let meta_fetch_concurrency = ctx
-        .session()
-        .config_options()
-        .execution
-        .meta_fetch_concurrency
-        .get();
-    let ParquetCheckpointStatsInfo {
-        needs_stats_parsed_fallback,
-        legacy_int96_stats_paths,
-    } = if options.inspect_stats_parsed {
-        inspect_parquet_checkpoint_stats(
-            metadata_size_hint,
-            meta_fetch_concurrency,
-            Arc::clone(&store),
-            Arc::clone(&metadata_cache),
-            all_parquet_metas,
-        )
-        .await?
+    let page_index_policy = options
+        .parquet_predicate
+        .is_none()
+        .then_some(PageIndexPolicy::Skip);
+    let (
+        parquet_schema,
+        ParquetCheckpointStatsInfo {
+            needs_stats_parsed_fallback,
+            legacy_int96_stats_paths,
+        },
+    ) = if all_parquet_metas.is_empty() {
+        (None, ParquetCheckpointStatsInfo::default())
     } else {
-        ParquetCheckpointStatsInfo::default()
+        let (schema, stats_info) = infer_parquet_checkpoint_schema(
+            ctx.session(),
+            &store,
+            &object_store_url,
+            &metadata_cache,
+            &all_parquet_metas,
+            options.inspect_stats_parsed,
+            page_index_policy,
+        )
+        .await?;
+        (Some(schema), stats_info)
     };
     let has_json_files = !json_checkpoint_metas.is_empty() || !commit_metas.is_empty();
 
@@ -916,8 +893,16 @@ mod tests {
         let shared =
             CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
         let url = ObjectStoreUrl::parse("memory://")?;
-        let actual =
-            infer_parquet_checkpoint_schema(&state, &store, &url, &shared, &objects).await?;
+        let (actual, _) = infer_parquet_checkpoint_schema(
+            &state,
+            &store,
+            &url,
+            &shared,
+            &objects,
+            false,
+            Some(PageIndexPolicy::Skip),
+        )
+        .await?;
 
         assert_eq!(actual, expected);
         for object in &objects {

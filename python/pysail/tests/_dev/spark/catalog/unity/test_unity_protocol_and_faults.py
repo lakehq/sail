@@ -1492,7 +1492,7 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
         )
         assert not [r for r in unity_fault_proxy.records("main") if "/delta/preview/commits" in r.rel_path]
 
-        # Refused /delta/v1/config (403) + 503->200 fallback load_table probe caches V1, and
+        # Unstructured 404 on /delta/v1/config + 503->200 fallback load_table probe caches V1, and
         #     reuse_cat reuses probed load_table with ZERO duplicate requests ([503, 200])!
         refuse_cat = f"refcat_{uuid.uuid4().hex[:6]}"
         create_uc_catalog(unity_rest_url, refuse_cat, unity_storage_root / refuse_cat)
@@ -1506,8 +1506,9 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
                 method="GET",
                 path_predicate=lambda p: p.startswith("/delta/v1/config") and refuse_cat in p,
                 action="respond",
-                status=403,
-                body=delta_error_bytes("ForbiddenException", 403, "config denied"),
+                status=404,
+                body=b"not found",
+                headers={"Content-Type": "text/plain"},
                 remaining=1,
             )
         )
@@ -1550,8 +1551,9 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
                 method="GET",
                 path_predicate=lambda p: p.startswith("/delta/v1/config") and reuse_cat in p,
                 action="respond",
-                status=403,
-                body=delta_error_bytes("ForbiddenException", 403, "config denied"),
+                status=404,
+                body=b"not found",
+                headers={"Content-Type": "text/plain"},
                 remaining=1,
             )
         )
@@ -1575,6 +1577,48 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
             if r.method == "GET" and f"/delta/v1/catalogs/{reuse_cat}/schemas/db/tables/t1" in r.rel_path
         ]
         assert [r.status for r in reuse_load_reqs] == [503, 200]
+
+        # 403 on /delta/v1/config fails immediately without calling load_table and without latching the cache.
+        forbidden_cat = f"forbcat_{uuid.uuid4().hex[:6]}"
+        create_uc_catalog(unity_rest_url, forbidden_cat, unity_storage_root / forbidden_cat)
+        created_catalogs.append(forbidden_cat)
+        create_uc_schema(unity_rest_url, forbidden_cat, "db")
+        seed_delta_v1_table_with_rows(unity_rest_url, forbidden_cat, "db", "t1", {"id": [30], "val": ["forb"]})
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="main",
+                method="GET",
+                path_predicate=lambda p: p.startswith("/delta/v1/config") and forbidden_cat in p,
+                action="respond",
+                status=403,
+                body=delta_error_bytes("ForbiddenException", 403, "config denied"),
+                remaining=1,
+            )
+        )
+        unity_fault_proxy.clear_records()
+        with pytest.raises(Exception, match=r"(?i)403|forbidden|config denied|permission"):
+            spark.sql(f"SELECT id, val FROM {forbidden_cat}.db.t1").collect()
+        forb_config_reqs = [
+            r
+            for r in unity_fault_proxy.records("main")
+            if r.rel_path.startswith("/delta/v1/config") and forbidden_cat in r.rel_path
+        ]
+        assert [r.status for r in forb_config_reqs] == [403]
+        forb_load_reqs = [
+            r
+            for r in unity_fault_proxy.records("main")
+            if r.method == "GET" and f"/delta/v1/catalogs/{forbidden_cat}/schemas/db/tables/t1" in r.rel_path
+        ]
+        assert forb_load_reqs == []
+        unity_fault_proxy.clear_records()
+        assert _rows(spark, f"SELECT id, val FROM {forbidden_cat}.db.t1") == [(30, "forb")]
+        retry_config_reqs = [
+            r
+            for r in unity_fault_proxy.records("main")
+            if r.rel_path.startswith("/delta/v1/config") and forbidden_cat in r.rel_path
+        ]
+        assert [r.status for r in retry_config_reqs] == [200]
+        assert not [r for r in unity_fault_proxy.records("main") if "/delta/preview/commits" in r.rel_path]
 
         # Pre-header TCP drop and mid-body truncated TCP drop (partial_body) on load_table are retried.
         unity_fault_proxy.add_rule(

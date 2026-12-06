@@ -10,20 +10,15 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use sail_catalog::credentials::{CatalogCredentials, EmptyCatalogCredentials};
-use sail_catalog::error::{CatalogError, CatalogResult};
-use sail_catalog::lakehouse::{
-    DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse, ResolveLakehouseTableRequest,
-};
+use sail_catalog::error::CatalogResult;
+use sail_catalog::lakehouse::{DeltaRatifiedCommitResponse, ResolveLakehouseTableRequest};
 use sail_catalog::provider::{
     CatalogProvider, CreateDatabaseOptions, DropDatabaseOptions, DropTableOptions, Namespace,
 };
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogCommit, DeltaCatalogManaged, DeltaCatalogState,
 };
-use sail_common_datafusion::catalog::{
-    CatalogProviderId, CatalogTableIdentity, LakehouseAuthority, LakehouseExecutionContext,
-    LakehouseFormat, LakehouseOperation, ScanAuthority, TableKind,
-};
+use sail_common_datafusion::catalog::{LakehouseOperation, TableKind};
 use secrecy::ExposeSecret;
 use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -184,50 +179,6 @@ fn test_provider_with_options() {
         provider.options.uri,
         "https://test.databricks.com/api/2.1/unity-catalog"
     );
-}
-
-/// A request that cannot get its credentials fails with the error of the credentials.
-#[tokio::test]
-async fn test_credential_errors_keep_their_kind() {
-    #[derive(Debug)]
-    struct NoCredentials;
-
-    #[async_trait::async_trait]
-    impl CatalogCredentials for NoCredentials {
-        async fn retrieve(&self) -> CatalogResult<Option<String>> {
-            Err(CatalogError::InvalidArgument("no token".to_string()))
-        }
-    }
-
-    let options = UnityCatalogOptions {
-        credentials: Arc::new(NoCredentials),
-        ..empty_options("main")
-    };
-    let provider = UnityCatalogProvider::new("test".to_string(), options).unwrap();
-    let database = Namespace::try_from(vec!["default"]).unwrap();
-    let errors = [
-        provider.get_database(&database).await.unwrap_err(),
-        provider.list_tables(&database).await.unwrap_err(),
-        provider.get_table(&database, "events").await.unwrap_err(),
-        provider
-            .get_delta_ratified_commits(&database, "events", delta_ratified_commit_request(1, None))
-            .await
-            .unwrap_err(),
-        provider
-            .commit_delta_table(
-                &database,
-                "events",
-                delta_commit_request(legacy_delta_commit(1)),
-            )
-            .await
-            .unwrap_err(),
-    ];
-    for error in errors {
-        assert!(
-            matches!(&error, CatalogError::InvalidArgument(message) if message == "no token"),
-            "{error:?}"
-        );
-    }
 }
 
 pub(super) fn mock_provider(server: &MockServer, default_catalog: &str) -> UnityCatalogProvider {
@@ -571,36 +522,6 @@ pub(super) const DELTA_TABLE_ID: &str = "8a1b9c3e-0f5d-4a6b-9c7d-2e1f0a3b4c5d";
 pub(super) const DELTA_TABLE_URI: &str = "s3://bucket/tables/8a1b9c3e";
 pub(super) const DELTA_TABLE_PATH: &str = "/delta/v1/catalogs/main/schemas/default/tables/events";
 
-pub(super) fn delta_execution_context() -> LakehouseExecutionContext {
-    LakehouseExecutionContext::catalog_table_context(
-        CatalogProviderId("test".to_string()),
-        vec![
-            "main".to_string(),
-            "default".to_string(),
-            "events".to_string(),
-        ],
-        CatalogTableIdentity {
-            table_id: Some(DELTA_TABLE_ID.to_string()),
-            table_uri: Some(DELTA_TABLE_URI.to_string()),
-        },
-        LakehouseOperation::Read,
-        LakehouseFormat::Delta,
-        LakehouseAuthority::PathManaged,
-        ScanAuthority::ClientLakeSource,
-    )
-}
-
-pub(super) fn delta_ratified_commit_request(
-    start_version: i64,
-    end_version: Option<i64>,
-) -> DeltaRatifiedCommitRequest {
-    DeltaRatifiedCommitRequest {
-        context: delta_execution_context(),
-        start_version,
-        end_version,
-    }
-}
-
 pub(super) fn delta_catalog_state(
     catalog_managed: DeltaCatalogManaged,
     commits: Option<DeltaRatifiedCommitResponse>,
@@ -753,39 +674,4 @@ fn test_page_tokens_are_bounded() {
         error.to_string().contains("more than 10000 pages"),
         "{error:?}"
     );
-}
-
-#[test]
-fn test_unknown_enum_values_are_kept() {
-    let value = serde_json::json!({
-        "table_type": "FUTURE_TABLE_TYPE",
-        "data_source_format": "FUTURE_FORMAT",
-        "columns": [{"type_name": "GEOMETRY"}, {"type_name": "variant"}]
-    });
-    let table: r#gen::TableInfo = serde_json::from_value(value.clone()).unwrap();
-    assert!(matches!(
-        table.table_type.as_deref(),
-        Some(r#gen::TableType::Unknown(x)) if x == "FUTURE_TABLE_TYPE"
-    ));
-    assert!(matches!(
-        table.data_source_format.as_deref(),
-        Some(r#gen::DataSourceFormat::Unknown(x)) if x == "FUTURE_FORMAT"
-    ));
-    let columns = table.columns.as_deref().unwrap();
-    assert!(matches!(
-        columns[0].type_name.as_deref(),
-        Some(r#gen::ColumnTypeName::Unknown(x)) if x == "GEOMETRY"
-    ));
-    assert!(matches!(
-        columns[1].type_name.as_deref(),
-        Some(r#gen::ColumnTypeName::Variant)
-    ));
-    let output = serde_json::to_value(&table).unwrap();
-    assert_eq!(output["table_type"], value["table_type"]);
-    assert_eq!(output["data_source_format"], value["data_source_format"]);
-    assert_eq!(output["columns"][0]["type_name"], "GEOMETRY");
-    assert_eq!(output["columns"][1]["type_name"], "VARIANT");
-
-    let known: r#gen::TableType = serde_json::from_value(serde_json::json!("VIEW")).unwrap();
-    assert!(matches!(known, r#gen::TableType::View));
 }

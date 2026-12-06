@@ -3,24 +3,24 @@
 //! Delta REST API (`/delta/v1`) capability detection, retry helpers, table state
 //! discovery, and wire conversion helpers.
 
-use std::collections::hash_map::RandomState;
 use std::future::Future;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::LakehouseResolvedTable;
+use sail_catalog::openapi::ApiError;
 use sail_catalog::provider::Namespace;
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaCatalogState, DeltaMetadataInfo, DeltaProtocolInfo,
 };
+pub(super) use sail_common_datafusion::utils::retry::parse_retry_after;
 use tokio::sync::OnceCell;
 
 use super::commit::delta_ratified_commits_from_load_table;
 use super::{UnityCatalogProvider, request_error};
-use crate::data_type::flatten_spark_field_metadata;
+use crate::legacy_commit::DeltaStructSchema;
 use crate::{delta_gen, r#gen};
 
 /// The highest version of the Unity Catalog Delta REST API supported by the client.
@@ -51,26 +51,24 @@ pub(super) enum DeltaCommitApi {
     Preview,
 }
 
-/// Resolved Delta commit API along with a lazily constructed Delta REST API client when `V1`.
+/// Result of a fallback `GET /delta/v1/.../tables/{table}` probe performed while
+/// discovering whether a catalog supports the Delta REST API.
+pub(super) enum ProbedTable {
+    Response(Box<delta_gen::DeltaLoadTableResponse>),
+    Error(Box<ApiError<delta_gen::LoadTableError>>),
+}
+
+/// Resolved Delta commit API along with any probed table outcome from fallback discovery.
 pub(super) enum ResolvedDeltaCommitApi {
-    V1 {
-        client: delta_gen::ApiClient,
-        probed_table: Option<Box<delta_gen::DeltaLoadTableResponse>>,
-    },
+    V1 { probed_table: Option<ProbedTable> },
     Preview,
 }
 
-/// Parses an HTTP `Retry-After` header value as either delta-seconds or an HTTP-date.
-pub(super) fn parse_retry_after(value: &str) -> Option<Duration> {
-    let trimmed = value.trim();
-    if let Ok(seconds) = trimmed.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
-    }
-    let target = chrono::DateTime::parse_from_rfc2822(trimmed).ok()?;
-    let now = chrono::Utc::now();
-    let delta_ms = target.signed_duration_since(now).num_milliseconds().max(0);
-    let ms = u64::try_from(delta_ms).unwrap_or(u64::MAX);
-    Some(Duration::from_millis(ms))
+enum ProbeError {
+    /// `/delta/v1/config` returned an unstructured missing-endpoint status while no table
+    /// was available to probe; return `Preview` for this call without latching `OnceCell`.
+    UnlatchedPreview,
+    Catalog(CatalogError),
 }
 
 /// Extracts and parses an HTTP `Retry-After` header value (delta-seconds or HTTP-date).
@@ -82,52 +80,22 @@ pub(super) fn retry_after_header(headers: Option<&reqwest::header::HeaderMap>) -
         .and_then(parse_retry_after)
 }
 
-/// Common error inspection interface for OpenAPI client errors eligible for idempotent
-/// read retries.
-pub(super) trait ApiRetryError {
-    fn status(&self) -> Option<reqwest::StatusCode>;
-    fn headers(&self) -> Option<&reqwest::header::HeaderMap>;
-    fn request_error(&self) -> Option<&reqwest::Error>;
-}
-
-impl<E> ApiRetryError for delta_gen::ApiError<E> {
-    fn status(&self) -> Option<reqwest::StatusCode> {
-        delta_gen::ApiError::status(self)
-    }
-
-    fn headers(&self) -> Option<&reqwest::header::HeaderMap> {
-        delta_gen::ApiError::headers(self)
-    }
-
-    fn request_error(&self) -> Option<&reqwest::Error> {
-        match self {
-            Self::Request(error) => Some(error),
-            Self::Sign(_) | Self::Response(_) | Self::Unknown(_) => None,
-        }
-    }
-}
-
 /// Computes an exponential backoff duration with small jitter (`0.75..=1.0` of the nominal
 /// schedule) so concurrent callers do not synchronize retries.
 pub(super) fn jittered_backoff(resends: u32) -> Duration {
-    let multiplier = 1u128.checked_shl(resends).unwrap_or(u128::MAX);
-    let base_ms = LOAD_TABLE_RESEND_BACKOFF
-        .as_millis()
-        .saturating_mul(multiplier);
-    let sample = RandomState::new().build_hasher().finish();
-    // Spread uniformly across [750, 1000] thousandths (25% jitter below nominal).
-    let factor_thousandths = 750u128.saturating_add(u128::from(sample % 251));
-    let jittered_ms = base_ms.saturating_mul(factor_thousandths) / 1000;
-    let ms = u64::try_from(jittered_ms).unwrap_or(u64::MAX);
-    Duration::from_millis(ms)
+    sail_common_datafusion::utils::retry::jittered_backoff(
+        LOAD_TABLE_RESEND_BACKOFF,
+        resends,
+        MAX_RETRY_AFTER,
+    )
 }
 
 /// The time to wait before a request that failed with the error is sent again, or `None`
 /// when the failure is not transient: timeouts, connection failures, responses whose body
 /// cannot be read to the end, server errors other than 501, and 429, whose `Retry-After`
 /// header is followed.
-fn transient_failure_delay<E: ApiRetryError>(error: &E, resends: u32) -> Option<Duration> {
-    if let Some(req_err) = error.request_error()
+fn transient_failure_delay<E>(error: &ApiError<E>, resends: u32) -> Option<Duration> {
+    if let ApiError::Request(req_err) = error
         && (req_err.is_timeout()
             || req_err.is_connect()
             || req_err.is_request()
@@ -144,38 +112,19 @@ fn transient_failure_delay<E: ApiRetryError>(error: &E, resends: u32) -> Option<
     }
     let retry_after =
         retry_after_header(error.headers()).map(|duration| duration.min(MAX_RETRY_AFTER));
-    Some(retry_after.unwrap_or_else(|| jittered_backoff(resends)))
-}
-
-/// Reuses a `DeltaLoadTableResponse` already fetched during API probing, or loads the
-/// table from the Delta REST API with transient-failure retries.
-pub(super) async fn load_table_or_probed(
-    client: &delta_gen::ApiClient,
-    probed_table: Option<Box<delta_gen::DeltaLoadTableResponse>>,
-    catalog_name: &str,
-    schema_name: &str,
-    table: &str,
-) -> Result<delta_gen::DeltaLoadTableResponse, delta_gen::ApiError<delta_gen::LoadTableError>> {
-    match probed_table {
-        Some(response) => Ok(*response),
-        None => get_with_resends(|| {
-            client.load_table(
-                catalog_name.to_string(),
-                schema_name.to_string(),
-                table.to_string(),
-            )
-        })
-        .await
-        .map(|response| response.inner),
-    }
+    Some(sail_common_datafusion::utils::retry::jittered_retry_delay(
+        LOAD_TABLE_RESEND_BACKOFF,
+        resends,
+        retry_after,
+        MAX_RETRY_AFTER,
+    ))
 }
 
 /// Sends an idempotent read request again after a transient failure.
-pub(super) async fn get_with_resends<T, E, F, Fut>(mut load: F) -> Result<T, E>
+pub(super) async fn get_with_resends<T, E, F, Fut>(mut load: F) -> Result<T, ApiError<E>>
 where
-    E: ApiRetryError,
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, E>>,
+    Fut: Future<Output = Result<T, ApiError<E>>>,
 {
     let mut resends = 0u32;
     let mut timeout_resends = 0u32;
@@ -185,9 +134,7 @@ where
             && resends < MAX_LOAD_TABLE_RESENDS
             && let Some(delay) = transient_failure_delay(error, resends)
         {
-            let timeout = error
-                .request_error()
-                .is_some_and(reqwest::Error::is_timeout);
+            let timeout = matches!(error, ApiError::Request(req) if req.is_timeout());
             if !timeout || timeout_resends < MAX_LOAD_TABLE_TIMEOUT_RESENDS {
                 timeout_resends = timeout_resends.saturating_add(u32::from(timeout));
                 tokio::time::sleep(delay).await;
@@ -199,206 +146,439 @@ where
     }
 }
 
+fn no_endpoint(status: Option<reqwest::StatusCode>) -> bool {
+    matches!(
+        status,
+        Some(
+            reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::NOT_IMPLEMENTED
+        )
+    )
+}
+
+fn is_recognized_config_delta_error(error: &ApiError<delta_gen::GetConfigError>) -> bool {
+    let ApiError::Response(response) = error else {
+        return false;
+    };
+    let delta_response = match &response.inner {
+        delta_gen::GetConfigError::BadRequest(r)
+        | delta_gen::GetConfigError::Unauthorized(r)
+        | delta_gen::GetConfigError::Forbidden(r)
+        | delta_gen::GetConfigError::NotFound(r)
+        | delta_gen::GetConfigError::InternalServerError(r)
+        | delta_gen::GetConfigError::ServiceUnavailable(r) => r,
+    };
+    !matches!(
+        delta_response.error.r#type.as_ref(),
+        delta_gen::DeltaErrorType::Unknown(s) if s.trim().is_empty()
+    )
+}
+
+fn load_table_recognized_delta_error(
+    error: &ApiError<delta_gen::LoadTableError>,
+) -> Option<&delta_gen::DeltaErrorType> {
+    let ApiError::Response(response) = error else {
+        return None;
+    };
+    let delta_response = match &response.inner {
+        delta_gen::LoadTableError::BadRequest(r)
+        | delta_gen::LoadTableError::Unauthorized(r)
+        | delta_gen::LoadTableError::Forbidden(r)
+        | delta_gen::LoadTableError::NotFound(r) => r,
+    };
+    let error_type = delta_response.error.r#type.as_ref();
+    if matches!(error_type, delta_gen::DeltaErrorType::Unknown(s) if s.trim().is_empty()) {
+        return None;
+    }
+    Some(error_type)
+}
+
 impl UnityCatalogProvider {
+    async fn send_with_resends_inner<C, T, E, B, BFut, F, Fut>(
+        &self,
+        mut build_client: B,
+        mut load: F,
+    ) -> CatalogResult<Result<T, ApiError<E>>>
+    where
+        B: FnMut() -> BFut,
+        BFut: Future<Output = CatalogResult<(C, Option<String>)>>,
+        F: FnMut(C) -> Fut,
+        Fut: Future<Output = Result<T, ApiError<E>>>,
+    {
+        let mut resends = 0u32;
+        let mut timeout_resends = 0u32;
+        let mut auth_refreshed = false;
+        let mut next_client: Option<(C, Option<String>)> = None;
+        loop {
+            let (client, token) = match next_client.take() {
+                Some(pair) => pair,
+                None => build_client().await?,
+            };
+            let result = load(client).await;
+            if let Err(error) = &result {
+                if error.status() == Some(reqwest::StatusCode::UNAUTHORIZED)
+                    && !auth_refreshed
+                    && let Some(rejected) = token.as_deref()
+                {
+                    auth_refreshed = true;
+                    self.options.credentials.invalidate(rejected).await;
+                    let (refreshed_client, refreshed_token) = build_client().await?;
+                    if refreshed_token.as_deref() != Some(rejected) {
+                        next_client = Some((refreshed_client, refreshed_token));
+                        continue;
+                    }
+                    return Ok(result);
+                }
+                if resends < MAX_LOAD_TABLE_RESENDS
+                    && let Some(delay) = transient_failure_delay(error, resends)
+                {
+                    let timeout = matches!(error, ApiError::Request(req) if req.is_timeout());
+                    if !timeout || timeout_resends < MAX_LOAD_TABLE_TIMEOUT_RESENDS {
+                        timeout_resends = timeout_resends.saturating_add(u32::from(timeout));
+                        tokio::time::sleep(delay).await;
+                        resends = resends.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+            return Ok(result);
+        }
+    }
+
+    async fn send_with_auth_refresh_inner<C, T, E, B, BFut, F, Fut>(
+        &self,
+        mut build_client: B,
+        mut send: F,
+    ) -> CatalogResult<Result<T, ApiError<E>>>
+    where
+        B: FnMut() -> BFut,
+        BFut: Future<Output = CatalogResult<(C, Option<String>)>>,
+        F: FnMut(C) -> Fut,
+        Fut: Future<Output = Result<T, ApiError<E>>>,
+    {
+        let (client, token) = build_client().await?;
+        let result = send(client).await;
+        if let Err(error) = &result
+            && error.status() == Some(reqwest::StatusCode::UNAUTHORIZED)
+            && let Some(rejected) = token.as_deref()
+        {
+            self.options.credentials.invalidate(rejected).await;
+            let (refreshed_client, refreshed_token) = build_client().await?;
+            if refreshed_token.as_deref() != Some(rejected) {
+                return Ok(send(refreshed_client).await);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Sends an idempotent Delta REST API request with per-attempt bearer capture,
+    /// single-401 credential invalidation/refresh, and transient-failure retries.
+    pub(super) async fn send_delta_with_resends<T, E, F, Fut>(
+        &self,
+        load: F,
+    ) -> CatalogResult<Result<T, ApiError<E>>>
+    where
+        F: FnMut(delta_gen::ApiClient) -> Fut,
+        Fut: Future<Output = Result<T, ApiError<E>>>,
+    {
+        self.send_with_resends_inner(|| self.get_delta_client_with_token(), load)
+            .await
+    }
+
+    /// Sends an idempotent legacy Unity Catalog API request with per-attempt bearer capture,
+    /// single-401 credential invalidation/refresh, and transient-failure retries.
+    pub(super) async fn send_legacy_with_resends<T, E, F, Fut>(
+        &self,
+        load: F,
+    ) -> CatalogResult<Result<T, ApiError<E>>>
+    where
+        F: FnMut(r#gen::ApiClient) -> Fut,
+        Fut: Future<Output = Result<T, ApiError<E>>>,
+    {
+        self.send_with_resends_inner(|| self.get_client_with_token(), load)
+            .await
+    }
+
+    /// Sends a mutating Delta REST API request with single-401 credential refresh (no 5xx retries).
+    pub(super) async fn send_delta_with_auth_refresh<T, E, F, Fut>(
+        &self,
+        send: F,
+    ) -> CatalogResult<Result<T, ApiError<E>>>
+    where
+        F: FnMut(delta_gen::ApiClient) -> Fut,
+        Fut: Future<Output = Result<T, ApiError<E>>>,
+    {
+        self.send_with_auth_refresh_inner(|| self.get_delta_client_with_token(), send)
+            .await
+    }
+
+    /// Sends a legacy Unity Catalog API request with single-401 credential refresh (no 5xx retries).
+    pub(super) async fn send_legacy_with_auth_refresh<T, E, F, Fut>(
+        &self,
+        send: F,
+    ) -> CatalogResult<Result<T, ApiError<E>>>
+    where
+        F: FnMut(r#gen::ApiClient) -> Fut,
+        Fut: Future<Output = Result<T, ApiError<E>>>,
+    {
+        self.send_with_auth_refresh_inner(|| self.get_client_with_token(), send)
+            .await
+    }
+
+    /// Reuses a `ProbedTable` outcome already fetched during API probing, or loads the
+    /// table from the Delta REST API with transient-failure retries and single-401 refresh.
+    pub(super) async fn load_table_or_probed(
+        &self,
+        probed_table: Option<ProbedTable>,
+        catalog_name: &str,
+        schema_name: &str,
+        table: &str,
+    ) -> CatalogResult<Result<delta_gen::DeltaLoadTableResponse, ApiError<delta_gen::LoadTableError>>>
+    {
+        match probed_table {
+            Some(ProbedTable::Response(response)) => Ok(Ok(*response)),
+            Some(ProbedTable::Error(error)) => Ok(Err(*error)),
+            None => self
+                .send_delta_with_resends(|client| {
+                    let catalog_name = catalog_name.to_string();
+                    let schema_name = schema_name.to_string();
+                    let table = table.to_string();
+                    async move { client.load_table(catalog_name, schema_name, table).await }
+                })
+                .await
+                .map(|result| result.map(|response| response.inner)),
+        }
+    }
+
     fn delta_commit_api_cell(
         &self,
         catalog_name: &str,
     ) -> CatalogResult<Arc<OnceCell<DeltaCommitApi>>> {
+        let key = catalog_name.to_ascii_lowercase();
         let mut cache = self.delta_commit_apis.lock().map_err(|e| {
             CatalogError::Internal(format!("Unity Catalog Delta commit API cache: {e}"))
         })?;
         Ok(Arc::clone(
             cache
-                .entry(catalog_name.to_string())
+                .entry(key)
                 .or_insert_with(|| Arc::new(OnceCell::new())),
         ))
     }
 
-    /// Determines which API the catalog has for Delta tables.
-    pub(super) async fn get_delta_commit_api(
+    fn evict_empty_delta_commit_api_cell(
         &self,
         catalog_name: &str,
-        schema_name: &str,
-        table: &str,
-    ) -> CatalogResult<DeltaCommitApi> {
-        if let Some(api) = self.fixed_delta_commit_api {
-            return Ok(api);
+        cell: &Arc<OnceCell<DeltaCommitApi>>,
+    ) {
+        let key = catalog_name.to_ascii_lowercase();
+        if let Ok(mut cache) = self.delta_commit_apis.lock()
+            && let Some(existing) = cache.get(&key)
+            && Arc::ptr_eq(existing, cell)
+            && cell.get().is_none()
+            && Arc::strong_count(cell) == 2
+        {
+            cache.remove(&key);
         }
-        let cell = self.delta_commit_api_cell(catalog_name)?;
-        if let Some(api) = cell.get().copied() {
-            return Ok(api);
-        }
-        let client = self.get_delta_client().await?;
-        let (api, _) = self
-            .init_delta_commit_api_with_probe(&cell, &client, catalog_name, schema_name, table)
-            .await?;
-        Ok(api)
     }
 
-    /// Resolves the Delta commit API and lazily obtains a Delta REST API client only when
-    /// needed (for an uncached capability probe or a confirmed `V1` catalog).
+    /// Resolves the Delta commit API for `catalog_name` using per-catalog single-flight
+    /// caching (`OnceCell`), never latching transient, auth, or unprobed errors.
+    ///
+    /// Pass `probe_table = Some((schema, table))` when an existing table is available for
+    /// fallback probing if `/delta/v1/config` is missing. When `probe_table` is `None` and
+    /// `/delta/v1/config` returns an unstructured `404`/`405`/`501`, returns `Preview` for
+    /// this call without latching the cache so a subsequent existing-table access can probe
+    /// `load_table`.
     pub(super) async fn resolve_delta_commit_api(
         &self,
         catalog_name: &str,
-        schema_name: &str,
-        table: &str,
+        probe_table: Option<(&str, &str)>,
     ) -> CatalogResult<ResolvedDeltaCommitApi> {
-        let api = if let Some(api) = self.fixed_delta_commit_api {
-            api
-        } else {
-            let cell = self.delta_commit_api_cell(catalog_name)?;
-            if let Some(api) = cell.get().copied() {
-                api
-            } else {
-                let client = self.get_delta_client().await?;
-                let (api, probed_table) = self
-                    .init_delta_commit_api_with_probe(
-                        &cell,
-                        &client,
-                        catalog_name,
-                        schema_name,
-                        table,
-                    )
-                    .await?;
-                return Ok(match api {
-                    DeltaCommitApi::V1 => ResolvedDeltaCommitApi::V1 {
-                        client,
-                        probed_table: probed_table.map(Box::new),
-                    },
-                    DeltaCommitApi::Preview => ResolvedDeltaCommitApi::Preview,
-                });
-            }
-        };
-        Ok(match api {
-            DeltaCommitApi::V1 => ResolvedDeltaCommitApi::V1 {
-                client: self.get_delta_client().await?,
-                probed_table: None,
-            },
-            DeltaCommitApi::Preview => ResolvedDeltaCommitApi::Preview,
-        })
-    }
+        if let Some(api) = self.fixed_delta_commit_api {
+            return Ok(match api {
+                DeltaCommitApi::V1 => ResolvedDeltaCommitApi::V1 { probed_table: None },
+                DeltaCommitApi::Preview => ResolvedDeltaCommitApi::Preview,
+            });
+        }
+        let cell = self.delta_commit_api_cell(catalog_name)?;
+        if let Some(api) = cell.get().copied() {
+            return Ok(match api {
+                DeltaCommitApi::V1 => ResolvedDeltaCommitApi::V1 { probed_table: None },
+                DeltaCommitApi::Preview => ResolvedDeltaCommitApi::Preview,
+            });
+        }
 
-    /// Determines which API the catalog has for Delta tables with per-catalog single-flight
-    /// coalescing (`OnceCell`), never caching transient errors.
-    ///
-    /// When `/delta/v1/config` is refused and the fallback probe of `load_table` succeeds for
-    /// this caller, returns the probed `DeltaLoadTableResponse` so the caller can reuse it
-    /// directly without issuing a second `load_table` request.
-    ///
-    /// Decision rules:
-    /// - `2xx` on `/delta/v1/config` -> `DeltaCommitApi::V1`
-    /// - `404` + `NoSuchCatalogException` -> `CatalogError::NotFound(Catalog)` (not cached)
-    /// - Other 4xx (not 429) or 501 on `/delta/v1/config` -> probe `GET /delta/v1/.../tables/{t}`:
-    ///   - `2xx` or Delta REST API error envelope -> `DeltaCommitApi::V1`
-    ///   - Both `/config` (`400`/`404`/`405`/`501`) and `load_table` (`404`/`405`/`501` without
-    ///     Delta error envelope) missing -> `DeltaCommitApi::Preview`
-    ///   - Otherwise (e.g. genuine `401`/`403` auth errors) -> surface error without caching
-    /// - Transient failures (`429`/`5xx`/network) -> surface error without caching
-    async fn init_delta_commit_api_with_probe(
-        &self,
-        cell: &OnceCell<DeltaCommitApi>,
-        client: &delta_gen::ApiClient,
-        catalog_name: &str,
-        schema_name: &str,
-        table: &str,
-    ) -> CatalogResult<(DeltaCommitApi, Option<delta_gen::DeltaLoadTableResponse>)> {
         let mut probed_table = None;
-        let api = *cell
+        let init_result = cell
             .get_or_try_init(|| async {
-                let config = get_with_resends(|| {
-                    client.get_config(
-                        catalog_name.to_string(),
-                        DELTA_API_PROTOCOL_VERSIONS.to_string(),
-                    )
-                })
-                .await;
+                let config = self
+                    .send_delta_with_resends(|client| {
+                        let catalog_name = catalog_name.to_string();
+                        async move {
+                            client
+                                .get_config(catalog_name, DELTA_API_PROTOCOL_VERSIONS.to_string())
+                                .await
+                        }
+                    })
+                    .await
+                    .map_err(ProbeError::Catalog)?;
                 match config {
                     Ok(_) => Ok(DeltaCommitApi::V1),
-                    Err(e) if e.status().is_some_and(|status| status.is_success()) => {
-                        Ok(DeltaCommitApi::V1)
-                    }
                     // The server has the endpoint but not the catalog.
                     Err(e)
                         if e.status() == Some(reqwest::StatusCode::NOT_FOUND)
-                            && delta_error_type(&e).as_deref()
-                                == Some("NoSuchCatalogException") =>
+                            && e.error_type() == Some("NoSuchCatalogException") =>
                     {
-                        Err(CatalogError::NotFound(
+                        Err(ProbeError::Catalog(CatalogError::NotFound(
                             CatalogObject::Catalog,
                             quote_names_if_needed(&[catalog_name]),
-                        ))
+                        )))
                     }
-                    // The server refuses the request, which does not tell whether it has the
-                    // Delta REST API for the table.
-                    Err(config_error)
-                        if config_error.status().is_some_and(|status| {
-                            (status.is_client_error()
-                                && status != reqwest::StatusCode::TOO_MANY_REQUESTS)
-                                || status == reqwest::StatusCode::NOT_IMPLEMENTED
-                        }) =>
+                    // Authentication/authorization failures must surface immediately without
+                    // falling back or poisoning the cache.
+                    Err(e)
+                        if matches!(
+                            e.status(),
+                            Some(
+                                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                            )
+                        ) =>
                     {
-                        let no_endpoint = |status: Option<reqwest::StatusCode>| {
-                            matches!(
-                                status,
-                                Some(
-                                    reqwest::StatusCode::NOT_FOUND
-                                        | reqwest::StatusCode::METHOD_NOT_ALLOWED
-                                        | reqwest::StatusCode::NOT_IMPLEMENTED
-                                )
-                            )
+                        Err(ProbeError::Catalog(request_error(
+                            e.status(),
+                            e.error_type(),
+                            format!(
+                                "Failed to get the Delta API configuration of catalog \
+                                 {catalog_name} from Unity Catalog: {e}"
+                            ),
+                        )))
+                    }
+                    Err(config_error)
+                        if no_endpoint(config_error.status())
+                            || (config_error.status() == Some(reqwest::StatusCode::BAD_REQUEST)
+                                && !is_recognized_config_delta_error(&config_error)
+                                && config_error.error_type().is_none()) =>
+                    {
+                        let unstructured_no_endpoint = no_endpoint(config_error.status())
+                            && !is_recognized_config_delta_error(&config_error)
+                            && config_error.error_type().is_none();
+                        let unstructured_bad_request = config_error.status()
+                            == Some(reqwest::StatusCode::BAD_REQUEST)
+                            && !is_recognized_config_delta_error(&config_error)
+                            && config_error.error_type().is_none();
+                        let no_config = unstructured_no_endpoint || unstructured_bad_request;
+
+                        let Some((schema_name, table)) = probe_table else {
+                            if unstructured_no_endpoint {
+                                return Err(ProbeError::UnlatchedPreview);
+                            }
+                            return Err(ProbeError::Catalog(request_error(
+                                config_error.status(),
+                                config_error.error_type(),
+                                format!(
+                                    "Failed to get the Delta API configuration of catalog \
+                                     {catalog_name} from Unity Catalog: {config_error}"
+                                ),
+                            )));
                         };
-                        let no_config = no_endpoint(config_error.status())
-                            || config_error.status() == Some(reqwest::StatusCode::BAD_REQUEST);
-                        match get_with_resends(|| {
-                            client.load_table(
-                                catalog_name.to_string(),
-                                schema_name.to_string(),
-                                table.to_string(),
-                            )
-                        })
-                        .await
-                        {
+
+                        let load_result = self
+                            .send_delta_with_resends(|client| {
+                                let catalog_name = catalog_name.to_string();
+                                let schema_name = schema_name.to_string();
+                                let table = table.to_string();
+                                async move {
+                                    client.load_table(catalog_name, schema_name, table).await
+                                }
+                            })
+                            .await
+                            .map_err(ProbeError::Catalog)?;
+                        match load_result {
                             Ok(response) => {
-                                probed_table = Some(response.inner);
+                                probed_table = Some(ProbedTable::Response(Box::new(response.inner)));
                                 Ok(DeltaCommitApi::V1)
-                            }
-                            Err(e) if e.status().is_some_and(|status| status.is_success()) => {
-                                Ok(DeltaCommitApi::V1)
-                            }
-                            Err(e) if delta_error_type(&e).is_some() => Ok(DeltaCommitApi::V1),
-                            Err(e) if no_config && no_endpoint(e.status()) => {
-                                Ok(DeltaCommitApi::Preview)
                             }
                             Err(e) => {
-                                // The answer of the Delta REST API for the table is the error,
-                                // unless the server does not have the endpoint.
-                                let status = if no_endpoint(e.status()) {
-                                    config_error.status()
+                                if matches!(
+                                    e.status(),
+                                    Some(
+                                        reqwest::StatusCode::UNAUTHORIZED
+                                            | reqwest::StatusCode::FORBIDDEN
+                                    )
+                                ) {
+                                    Err(ProbeError::Catalog(request_error(
+                                        e.status(),
+                                        e.error_type(),
+                                        format!(
+                                            "Failed to load Delta table {} from Unity Catalog: {e}",
+                                            quote_names_if_needed(&[
+                                                catalog_name,
+                                                schema_name,
+                                                table,
+                                            ])
+                                        ),
+                                    )))
+                                } else if let Some(error_type) =
+                                    load_table_recognized_delta_error(&e)
+                                {
+                                    if matches!(
+                                        error_type,
+                                        delta_gen::DeltaErrorType::NoSuchCatalogException
+                                    ) {
+                                        Err(ProbeError::Catalog(CatalogError::NotFound(
+                                            CatalogObject::Catalog,
+                                            quote_names_if_needed(&[catalog_name]),
+                                        )))
+                                    } else {
+                                        probed_table = Some(ProbedTable::Error(Box::new(e)));
+                                        Ok(DeltaCommitApi::V1)
+                                    }
+                                } else if no_config && no_endpoint(e.status()) {
+                                    Ok(DeltaCommitApi::Preview)
                                 } else {
-                                    e.status()
-                                };
-                                Err(request_error(
-                                    status,
-                                    format!(
-                                        "Failed to determine the Delta API of catalog {catalog_name} \
-                                         from Unity Catalog: configuration: {config_error}; \
-                                         table {table}: {e}"
-                                    ),
-                                ))
+                                    let (status, error_type) = if no_endpoint(e.status()) {
+                                        (config_error.status(), config_error.error_type())
+                                    } else {
+                                        (e.status(), e.error_type())
+                                    };
+                                    Err(ProbeError::Catalog(request_error(
+                                        status,
+                                        error_type,
+                                        format!(
+                                            "Failed to determine the Delta API of catalog \
+                                             {catalog_name} from Unity Catalog: configuration: \
+                                             {config_error}; table {table}: {e}"
+                                        ),
+                                    )))
+                                }
                             }
                         }
                     }
-                    Err(e) => Err(request_error(
+                    Err(e) => Err(ProbeError::Catalog(request_error(
                         e.status(),
+                        e.error_type(),
                         format!(
                             "Failed to get the Delta API configuration of catalog {catalog_name} \
                              from Unity Catalog: {e}"
                         ),
-                    )),
+                    ))),
                 }
             })
-            .await?;
-        Ok((api, probed_table))
+            .await;
+
+        match init_result {
+            Ok(&DeltaCommitApi::V1) => Ok(ResolvedDeltaCommitApi::V1 { probed_table }),
+            Ok(&DeltaCommitApi::Preview) => Ok(ResolvedDeltaCommitApi::Preview),
+            Err(ProbeError::UnlatchedPreview) => {
+                self.evict_empty_delta_commit_api_cell(catalog_name, &cell);
+                Ok(ResolvedDeltaCommitApi::Preview)
+            }
+            Err(ProbeError::Catalog(error)) => {
+                self.evict_empty_delta_commit_api_cell(catalog_name, &cell);
+                Err(error)
+            }
+        }
     }
 
     /// Asks the catalog whether a managed Delta table is catalog-managed.
@@ -431,18 +611,16 @@ impl UnityCatalogProvider {
                 registered_before_log,
             }
         };
-        let ResolvedDeltaCommitApi::V1 {
-            client,
-            probed_table,
-        } = self
-            .resolve_delta_commit_api(&catalog_name, &schema_name, table)
+        let ResolvedDeltaCommitApi::V1 { probed_table } = self
+            .resolve_delta_commit_api(&catalog_name, Some((&schema_name, table)))
             .await?
         else {
             // The legacy API registers a table before version 0 of the table is written.
             return Ok(from_properties(true));
         };
-        let result =
-            load_table_or_probed(&client, probed_table, &catalog_name, &schema_name, table).await;
+        let result = self
+            .load_table_or_probed(probed_table, &catalog_name, &schema_name, table)
+            .await?;
         match result {
             Ok(response) if is_catalog_managed_load_table(&response) => {
                 let table_id = resolved.execution.table_identity.table_id.as_deref();
@@ -464,25 +642,51 @@ impl UnityCatalogProvider {
             }),
             Err(e)
                 if e.status() == Some(reqwest::StatusCode::BAD_REQUEST)
-                    && delta_error_type(&e).as_deref()
-                        == Some("UnsupportedTableFormatException") =>
+                    && e.error_type() == Some("UnsupportedTableFormatException") =>
             {
                 Ok(from_properties(false))
             }
-            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
-                Err(CatalogError::NotFound(
-                    CatalogObject::Table,
-                    quote_names_if_needed(&[&catalog_name, &schema_name, table]),
-                ))
-            }
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => Err(
+                delta_not_found_error(&e, &catalog_name, &schema_name, Some(table)),
+            ),
             Err(e) => Err(request_error(
                 e.status(),
+                e.error_type(),
                 format!(
                     "Failed to load Delta table {} from Unity Catalog: {e}",
                     quote_names_if_needed(&[&catalog_name, &schema_name, table])
                 ),
             )),
         }
+    }
+}
+
+/// Maps a `/delta/v1` HTTP 404 error to the appropriate [`CatalogError::NotFound`] object.
+pub(super) fn delta_not_found_error<E>(
+    error: &ApiError<E>,
+    catalog_name: &str,
+    schema_name: &str,
+    table: Option<&str>,
+) -> CatalogError {
+    match error.error_type() {
+        Some(t) if t.eq_ignore_ascii_case("NoSuchCatalogException") => CatalogError::NotFound(
+            CatalogObject::Catalog,
+            quote_names_if_needed(&[catalog_name]),
+        ),
+        Some(t) if t.eq_ignore_ascii_case("NoSuchSchemaException") => CatalogError::NotFound(
+            CatalogObject::Schema,
+            quote_names_if_needed(&[catalog_name, schema_name]),
+        ),
+        _ => match table {
+            Some(table) => CatalogError::NotFound(
+                CatalogObject::Table,
+                quote_names_if_needed(&[catalog_name, schema_name, table]),
+            ),
+            None => CatalogError::NotFound(
+                CatalogObject::Schema,
+                quote_names_if_needed(&[catalog_name, schema_name]),
+            ),
+        },
     }
 }
 
@@ -504,18 +708,6 @@ fn is_catalog_managed_load_table(response: &delta_gen::DeltaLoadTableResponse) -
         .any(|(key, value)| is_catalog_managed_property(key, value.as_str()))
 }
 
-/// Returns the sanitized error message that the server reports in the error response of a
-/// Delta REST API request.
-pub(super) fn delta_error_message<E>(error: &delta_gen::ApiError<E>) -> Option<String> {
-    error.message().map(str::to_string)
-}
-
-/// Returns the error type in the error response of the Delta REST API.
-pub(super) fn delta_error_type<E>(error: &delta_gen::ApiError<E>) -> Option<String> {
-    let body = serde_json::from_str::<serde_json::Value>(error.body()?).ok()?;
-    body.get("error")?.get("type")?.as_str().map(str::to_string)
-}
-
 fn is_delta_already_exists_type(error_type: &str, allow_generic_code: bool) -> bool {
     let error_type = error_type.trim();
     error_type.eq_ignore_ascii_case("AlreadyExistsException")
@@ -525,22 +717,14 @@ fn is_delta_already_exists_type(error_type: &str, allow_generic_code: bool) -> b
 }
 
 /// Whether an error from a Delta REST API create/stage call indicates the table already exists.
-pub(super) fn is_delta_already_exists_error<E>(error: &delta_gen::ApiError<E>) -> bool {
+pub(super) fn is_delta_already_exists_error<E>(error: &ApiError<E>) -> bool {
     let allow_generic_code = match error.status() {
         Some(reqwest::StatusCode::CONFLICT) => true,
         Some(reqwest::StatusCode::BAD_REQUEST) => false,
         _ => return false,
     };
-    let Some(body) = error
-        .body()
-        .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
-    else {
-        return false;
-    };
-    body.get("error")
-        .and_then(|error| error.get("type"))
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| body.get("error_code").and_then(serde_json::Value::as_str))
+    error
+        .error_type()
         .is_some_and(|t| is_delta_already_exists_type(t, allow_generic_code))
 }
 
@@ -560,66 +744,9 @@ pub(super) fn delta_protocol(protocol: DeltaProtocolInfo) -> delta_gen::DeltaPro
     }
 }
 
-/// Returns the schema of a metadata action of the Delta log.
-pub(super) fn delta_schema(metadata: &DeltaMetadataInfo) -> Result<serde_json::Value, String> {
-    serde_json::from_str(&metadata.schema_string).map_err(|e| format!("invalid schema: {e}"))
-}
-
-/// Converts a data type in the schema of the Delta log to its form in the Delta REST API,
-/// where the properties of array types and map types are named differently, and the
-/// entries of the Spark field metadata are entries of the field metadata rather than the
-/// JSON object under a single key. This is how the field metadata is sent to the servers
-/// without the Delta REST API as well.
-pub(super) fn delta_schema_to_wire_type(
-    data_type: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let Some(object) = data_type.as_object() else {
-        return Ok(data_type.clone());
-    };
-    let get_or_null = |key: &str| object.get(key).unwrap_or(&serde_json::Value::Null);
-    let convert = |key: &str| delta_schema_to_wire_type(get_or_null(key));
-    Ok(
-        match object.get("type").and_then(serde_json::Value::as_str) {
-            Some("struct") => {
-                let fields = object
-                    .get("fields")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|fields| {
-                        fields
-                            .iter()
-                            .map(|field| {
-                                let mut field = field.clone();
-                                if let Some(field) = field.as_object_mut() {
-                                    if let Some(data_type) = field.get_mut("type") {
-                                        *data_type = delta_schema_to_wire_type(data_type)?;
-                                    }
-                                    let metadata = field
-                                        .entry("metadata")
-                                        .or_insert_with(|| serde_json::json!({}));
-                                    if let Some(object) = metadata.as_object_mut() {
-                                        *object = flatten_spark_field_metadata(object)?;
-                                    }
-                                }
-                                Ok(field)
-                            })
-                            .collect::<Result<Vec<_>, String>>()
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
-                serde_json::json!({ "type": "struct", "fields": fields })
-            }
-            Some("array") => serde_json::json!({
-                "type": "array",
-                "element-type": convert("elementType")?,
-                "contains-null": get_or_null("containsNull"),
-            }),
-            Some("map") => serde_json::json!({
-                "type": "map",
-                "key-type": convert("keyType")?,
-                "value-type": convert("valueType")?,
-                "value-contains-null": get_or_null("valueContainsNull"),
-            }),
-            _ => data_type.clone(),
-        },
-    )
+/// Parses and validates a Delta log metadata schema and encodes it for the Delta REST API (`v1`).
+pub(super) fn delta_schema_wire_json(
+    metadata: &DeltaMetadataInfo,
+) -> CatalogResult<serde_json::Value> {
+    Ok(DeltaStructSchema::parse(&metadata.schema_string)?.to_delta_wire_json())
 }

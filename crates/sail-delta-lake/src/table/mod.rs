@@ -17,7 +17,9 @@ use datafusion_common::{DataFusionError, Result};
 use object_store::ObjectStore;
 use sail_catalog::lakehouse::DeltaRatifiedCommitResponse;
 use sail_catalog::manager::CatalogManager;
-use sail_common_datafusion::catalog::delta::{DeltaCatalogManaged, DeltaCatalogState};
+use sail_common_datafusion::catalog::delta::{
+    DeltaCatalogManaged, DeltaCatalogState, is_unity_table_id_key,
+};
 use sail_common_datafusion::catalog::{
     CommitAuthority, LakehouseExecutionContext, LakehouseOperation, TableColumnStatus,
     identity_partition_fields,
@@ -29,7 +31,7 @@ use url::Url;
 
 use crate::catalog::coordinator::DeltaCatalogCommitCoordinator;
 use crate::catalog_managed::{
-    CatalogManagedDeltaTable, catalog_managed_delta_table, is_unity_catalog_response_property,
+    CatalogManagedDeltaTable, catalog_managed_delta_table, is_spark_v2_reserved_table_property,
     metadata_with_catalog_managed, protocol_with_catalog_managed,
 };
 use crate::datasource::{DeltaScanConfig, df_logical_schema};
@@ -434,36 +436,6 @@ fn effective_catalog_commit_end_version(
     )
 }
 
-/// Returns the start version of the next page of ratified commits, or `None` when the page
-/// reaches the end version or has no commits.
-fn next_catalog_commit_start_version(
-    current_start_version: i64,
-    effective_end_version: i64,
-    versions: impl IntoIterator<Item = i64>,
-) -> DeltaResult<Option<i64>> {
-    let Some(page_max_version) = versions.into_iter().max() else {
-        return Ok(None);
-    };
-    if page_max_version < current_start_version {
-        return Err(DeltaTableError::generic(format!(
-            "Catalog-managed Delta commit page ended at version {page_max_version}, before requested start version {current_start_version}"
-        )));
-    }
-    if page_max_version >= effective_end_version {
-        Ok(None)
-    } else {
-        Ok(Some(page_max_version + 1))
-    }
-}
-
-fn is_missing_delta_log_error(error: &DeltaTableError) -> bool {
-    matches!(
-        error,
-        DeltaTableError::InvalidTableLocation(message)
-            if message.contains("No commit files found in _delta_log")
-    )
-}
-
 pub(crate) fn catalog_managed_commit_context(
     lakehouse_table: Option<&LakehouseExecutionContext>,
 ) -> Option<&LakehouseExecutionContext> {
@@ -522,13 +494,13 @@ where
         .get_table(catalog_table)
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    Ok(catalog_managed_delta_table(status.kind))
+    Ok(catalog_managed_delta_table(status))
 }
 
 fn delta_bootstrap_configuration(properties: Vec<(String, String)>) -> HashMap<String, String> {
     properties
         .into_iter()
-        .filter(|(key, _)| !is_unity_catalog_response_property(key))
+        .filter(|(key, _)| !is_spark_v2_reserved_table_property(key) && !is_unity_table_id_key(key))
         .collect()
 }
 
@@ -558,7 +530,8 @@ fn catalog_managed_bootstrap_actions(
         .map(|field| {
             if field.transform.is_some() {
                 return Err(DataFusionError::Plan(
-                    "partition transforms are not supported for Unity Delta bootstrap".to_string(),
+                    "partition transforms are not supported for Catalog Delta bootstrap"
+                        .to_string(),
                 ));
             }
             Ok(field.column)
@@ -684,27 +657,7 @@ where
         });
     };
 
-    // The catalog returns the ratified commits after the latest version that is published and
-    // reported, up to the latest version of the table. A response whose commits end before the
-    // latest version is a page, such as a page of the legacy API, and the rest of the commits
-    // are requested.
-    let mut commits = response.commits;
-    let mut next_start_version = next_catalog_commit_start_version(
-        1,
-        effective_end_version,
-        commits.iter().map(|commit| commit.version),
-    )?;
-    while let Some(start_version) = next_start_version {
-        let page = coordinator
-            .get_ratified_commits(start_version, Some(effective_end_version))
-            .await?;
-        next_start_version = next_catalog_commit_start_version(
-            start_version,
-            effective_end_version,
-            page.commits.iter().map(|commit| commit.version),
-        )?;
-        commits.extend(page.commits);
-    }
+    let commits = response.commits;
 
     // The version in the file name of a commit is the version that the commit was written
     // for, so a commit that the catalog returns for another version is not read.
@@ -734,6 +687,7 @@ where
                     file_name: commit.file_name,
                     file_size: commit.file_size,
                     file_modification_timestamp: commit.file_modification_timestamp,
+                    in_commit_timestamp: (commit.timestamp > 0).then_some(commit.timestamp),
                 },
             )
         })
@@ -801,6 +755,21 @@ where
     open_catalog_table_inner(ctx, lakehouse_table, log_store, config, version, false).await
 }
 
+/// Like [`open_catalog_table`], but returns `Ok(None)` when the Delta log does not exist yet
+/// instead of failing with a missing-log error.
+pub(crate) async fn try_open_catalog_table<C>(
+    ctx: &C,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    log_store: LogStoreRef,
+    config: DeltaSnapshotConfig,
+    version: Option<i64>,
+) -> Result<Option<DeltaTable>>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    try_open_catalog_table_inner(ctx, lakehouse_table, log_store, config, version, false).await
+}
+
 /// Like [`open_catalog_table`], but loads the snapshot authoritatively from the Delta log
 /// (never via `.crc` checksum fast paths) so it can be safely inserted into `LakeSnapshotPins`.
 pub(crate) async fn open_catalog_table_authoritative<C>(
@@ -836,6 +805,41 @@ async fn load_table_snapshot(
     }
 }
 
+async fn try_open_catalog_table_inner<C>(
+    ctx: &C,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    log_store: LogStoreRef,
+    config: DeltaSnapshotConfig,
+    version: Option<i64>,
+    authoritative: bool,
+) -> Result<Option<DeltaTable>>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    let config = DeltaSnapshotConfig {
+        catalog_managed_commits: None,
+        ..config
+    };
+    match catalog_managed_commit_context(lakehouse_table) {
+        Some(lakehouse_table) => {
+            try_open_resolved_table(
+                ctx,
+                lakehouse_table,
+                log_store,
+                config,
+                version,
+                authoritative,
+            )
+            .await
+        }
+        None => match load_table_snapshot(log_store, config, version, authoritative).await {
+            Ok(table) => Ok(Some(table)),
+            Err(DeltaTableError::MissingDeltaLog | DeltaTableError::FileNotFound(_)) => Ok(None),
+            Err(error) => Err(open_table_error(error)),
+        },
+    }
+}
+
 async fn open_catalog_table_inner<C>(
     ctx: &C,
     lakehouse_table: Option<&LakehouseExecutionContext>,
@@ -852,16 +856,38 @@ where
         ..config
     };
     match catalog_managed_commit_context(lakehouse_table) {
-        Some(lakehouse_table) => open_resolved_table(
+        Some(lakehouse_table) => match try_open_resolved_table(
             ctx,
             lakehouse_table,
-            log_store,
+            log_store.clone(),
             config,
             version,
             authoritative,
         )
         .await
-        .map_err(DeltaTableError::from),
+        {
+            Ok(Some(table)) => Ok(table),
+            Ok(None) => {
+                let state = lakehouse_table.delta.as_ref();
+                if state.is_some_and(|state| state.registered_before_log) {
+                    Err(DeltaTableError::MissingDeltaLog)
+                } else {
+                    let kind = if state
+                        .is_some_and(|state| state.catalog_managed == DeltaCatalogManaged::Yes)
+                    {
+                        "catalog-managed table"
+                    } else {
+                        "table"
+                    };
+                    Err(DeltaTableError::from(missing_delta_log_error(
+                        &log_store,
+                        lakehouse_table,
+                        kind,
+                    )))
+                }
+            }
+            Err(error) => Err(DeltaTableError::from(error)),
+        },
         None => load_table_snapshot(log_store, config, version, authoritative).await,
     }
 }
@@ -874,20 +900,20 @@ pub(crate) fn open_table_error(error: DeltaTableError) -> DataFusionError {
     }
 }
 
-async fn open_resolved_table<C>(
+async fn try_open_resolved_table<C>(
     ctx: &C,
     lakehouse_table: &LakehouseExecutionContext,
     log_store: LogStoreRef,
     config: DeltaSnapshotConfig,
     version: Option<i64>,
     authoritative: bool,
-) -> Result<DeltaTable>
+) -> Result<Option<DeltaTable>>
 where
     C: SessionExtensionAccessor + ?Sized,
 {
     let state = lakehouse_table.delta.clone().unwrap_or_default();
     if state.catalog_managed == DeltaCatalogManaged::Yes {
-        return load_catalog_managed_table(
+        return try_load_catalog_managed_table(
             ctx,
             lakehouse_table,
             log_store,
@@ -918,7 +944,7 @@ where
         log_store.clone(),
         detect_config,
         detect_version,
-        authoritative && direct,
+        authoritative,
     )
     .await
     {
@@ -929,7 +955,7 @@ where
                     commits: None,
                     ..state
                 };
-                load_catalog_managed_table(
+                try_load_catalog_managed_table(
                     ctx,
                     lakehouse_table,
                     log_store,
@@ -939,33 +965,20 @@ where
                     authoritative,
                 )
                 .await
-            } else if direct {
-                Ok(table)
+            } else if direct
+                || (version == Some(snapshot.version())
+                    && !config.require_files
+                    && !config.require_transactions)
+            {
+                Ok(Some(table))
             } else {
-                // The log is replayed from the header that is loaded already (or authoritatively
-                // when the snapshot will be pinned).
-                let snapshot = if authoritative {
-                    DeltaSnapshot::try_new_authoritative(
-                        log_store.as_ref(),
-                        config.clone(),
-                        version,
-                    )
-                    .await?
-                } else {
-                    DeltaSnapshot::try_new(
-                        log_store.as_ref(),
-                        config.clone(),
-                        version,
-                        Some(&snapshot.replay_hint()),
-                    )
-                    .await?
-                };
-                let mut table = DeltaTable::new(log_store, config);
-                table.state = Some(Arc::new(snapshot));
-                Ok(table)
+                let table = load_table_snapshot(log_store, config, version, authoritative)
+                    .await
+                    .map_err(open_table_error)?;
+                Ok(Some(table))
             }
         }
-        Err(error) if is_missing_delta_log_error(&error) => {
+        Err(DeltaTableError::MissingDeltaLog | DeltaTableError::FileNotFound(_)) => {
             if !expected
                 && state.registered_before_log
                 && bootstrap_catalog_managed_delta_table(ctx, lakehouse_table, log_store.clone())
@@ -975,7 +988,7 @@ where
                     registered_before_log: false,
                     ..state
                 };
-                load_catalog_managed_table(
+                try_load_catalog_managed_table(
                     ctx,
                     lakehouse_table,
                     log_store,
@@ -985,22 +998,16 @@ where
                     authoritative,
                 )
                 .await
-            } else if state.registered_before_log {
-                Err(DataFusionError::from(error))
             } else {
-                Err(missing_delta_log_error(
-                    &log_store,
-                    lakehouse_table,
-                    "table",
-                ))
+                Ok(None)
             }
         }
         // The ratified commits of a catalog-managed table replace its published commits,
         // so a table whose published log cannot be read may still be read with them when
         // the catalog did not tell whether the table is catalog-managed. The error of the
-        // published log is the one reported when the catalog has no commits for the table.
+        // published log is reported unless the fallback actually loads a catalog-managed table.
         Err(error) if !expected => {
-            match load_catalog_managed_table(
+            match try_load_catalog_managed_table(
                 ctx,
                 lakehouse_table,
                 log_store,
@@ -1011,14 +1018,21 @@ where
             )
             .await
             {
-                Ok(table) => Ok(table),
-                Err(catalog_error) => Err(DataFusionError::from(error).context(format!(
+                Ok(Some(table))
+                    if table
+                        .snapshot()
+                        .is_ok_and(|snapshot| snapshot.protocol().is_catalog_managed()) =>
+                {
+                    Ok(Some(table))
+                }
+                Ok(_) => Err(open_table_error(error)),
+                Err(catalog_error) => Err(open_table_error(error).context(format!(
                     "Failed to load the published Delta log of {}, and the catalog commits are not available: {catalog_error}",
                     lakehouse_table.catalog_table().join(".")
                 ))),
             }
         }
-        Err(error) => Err(DataFusionError::from(error)),
+        Err(error) => Err(open_table_error(error)),
     }
 }
 
@@ -1038,7 +1052,7 @@ fn missing_delta_log_error(
 }
 
 /// Loads the snapshot of a catalog-managed table with the ratified commits of the catalog.
-async fn load_catalog_managed_table<C>(
+async fn try_load_catalog_managed_table<C>(
     ctx: &C,
     lakehouse_table: &LakehouseExecutionContext,
     log_store: LogStoreRef,
@@ -1046,7 +1060,7 @@ async fn load_catalog_managed_table<C>(
     version: Option<i64>,
     state: DeltaCatalogState,
     authoritative: bool,
-) -> Result<DeltaTable>
+) -> Result<Option<DeltaTable>>
 where
     C: SessionExtensionAccessor + ?Sized,
 {
@@ -1064,30 +1078,20 @@ where
     )
     .await
     {
-        Ok(table) => Ok(table),
-        // The table is looked for only when it is not loaded, since the replay of a table
-        // without a Delta log fails in more than one way with catalog commits.
-        Err(_)
-            if matches!(
-                log_store.get_latest_version(-1).await,
-                Err(DeltaError::MissingVersion)
-            ) =>
-        {
+        Ok(table) => Ok(Some(table)),
+        Err(DeltaTableError::MissingDeltaLog | DeltaTableError::FileNotFound(_)) => {
             if state.registered_before_log
                 && bootstrap_catalog_managed_delta_table(ctx, lakehouse_table, log_store.clone())
                     .await?
             {
-                return Ok(
-                    load_table_snapshot(log_store, snapshot_config, version, authoritative).await?,
-                );
+                let table = load_table_snapshot(log_store, snapshot_config, version, authoritative)
+                    .await
+                    .map_err(open_table_error)?;
+                return Ok(Some(table));
             }
-            Err(missing_delta_log_error(
-                &log_store,
-                lakehouse_table,
-                "catalog-managed table",
-            ))
+            Ok(None)
         }
-        Err(error) => Err(DataFusionError::from(error)),
+        Err(error) => Err(open_table_error(error)),
     }
 }
 
@@ -1245,11 +1249,25 @@ pub(crate) async fn load_delta_read_state(
             // from the Delta log (never via `.crc` checksum fast paths) so subsequent
             // `reload_pinned_snapshot` calls always compare authoritative metadata/protocol.
             let will_pin = pin_access.insert_on_miss() && pins.is_some();
+            let timestamp_as_of = options
+                .version_as_of
+                .is_none()
+                .then_some(options.timestamp_as_of.as_deref())
+                .flatten();
+            let original_require_files = table_config.require_files;
+            let initial_config = if timestamp_as_of.is_some() {
+                DeltaSnapshotConfig {
+                    require_files: false,
+                    ..table_config.clone()
+                }
+            } else {
+                table_config
+            };
             let mut deltalake_table = open_catalog_table_inner(
                 &ctx,
                 lakehouse_table.as_ref(),
                 log_store.clone(),
-                table_config,
+                initial_config,
                 options.version_as_of,
                 will_pin,
             )
@@ -1258,10 +1276,13 @@ pub(crate) async fn load_delta_read_state(
 
             // The table is loaded at the version of the timestamp of the read, which is found
             // from the latest snapshot.
-            if options.version_as_of.is_none()
-                && let Some(timestamp) = &options.timestamp_as_of
-            {
-                load_table_as_of_timestamp(&mut deltalake_table, timestamp).await?;
+            if let Some(timestamp) = timestamp_as_of {
+                load_table_as_of_timestamp(
+                    &mut deltalake_table,
+                    timestamp,
+                    original_require_files,
+                )
+                .await?;
             }
 
             let snapshot = deltalake_table.snapshot()?.clone();
@@ -1405,7 +1426,11 @@ fn refresh_catalog_delta_map_entries(catalog_entries: &Field, snapshot_entries: 
 }
 
 /// Loads the latest version of the table that was committed at or before the timestamp.
-async fn load_table_as_of_timestamp(table: &mut DeltaTable, timestamp: &str) -> Result<()> {
+async fn load_table_as_of_timestamp(
+    table: &mut DeltaTable,
+    timestamp: &str,
+    original_require_files: bool,
+) -> Result<()> {
     let datetime = parse_timestamp_as_of(timestamp)?;
     let target_version = find_version_for_timestamp(table, datetime)
         .await
@@ -1418,6 +1443,27 @@ async fn load_table_as_of_timestamp(table: &mut DeltaTable, timestamp: &str) -> 
                 e
             }
         })?;
+    let mut trimmed = false;
+    if let Some(commits) = table.config.catalog_managed_commits.as_mut() {
+        let prev_len = commits.commits.len();
+        commits
+            .commits
+            .retain(|commit| commit.version <= target_version);
+        if commits.commits.len() != prev_len {
+            trimmed = true;
+        }
+        if commits.latest_table_version >= 0 {
+            let capped = commits.latest_table_version.min(target_version);
+            if capped != commits.latest_table_version {
+                commits.latest_table_version = capped;
+                trimmed = true;
+            }
+        }
+    }
+    table.config.require_files = original_require_files;
+    if original_require_files || trimmed {
+        table.state = None;
+    }
     table.load_version(target_version).await?;
     Ok(())
 }
@@ -1522,10 +1568,7 @@ mod tests {
 
     use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
-    use super::{
-        effective_catalog_commit_end_version, next_catalog_commit_start_version,
-        refresh_catalog_delta_schema,
-    };
+    use super::{effective_catalog_commit_end_version, refresh_catalog_delta_schema};
     use crate::schema::attach_column_mapping_metadata;
 
     #[test]
@@ -1758,32 +1801,5 @@ mod tests {
         assert_eq!(effective_catalog_commit_end_version(3, Some(7)), Some(3));
         assert_eq!(effective_catalog_commit_end_version(0, None), None);
         assert_eq!(effective_catalog_commit_end_version(-1, None), None);
-    }
-
-    #[test]
-    fn next_catalog_commit_start_version_advances_from_page_max() {
-        assert!(matches!(
-            next_catalog_commit_start_version(1, 10, [5, 1, 3]),
-            Ok(Some(6))
-        ));
-        assert!(matches!(
-            next_catalog_commit_start_version(6, 10, [10, 8, 6]),
-            Ok(None)
-        ));
-        assert!(matches!(
-            next_catalog_commit_start_version(6, 10, []),
-            Ok(None)
-        ));
-    }
-
-    #[test]
-    fn next_catalog_commit_start_version_rejects_non_progressing_page() {
-        let result = next_catalog_commit_start_version(6, 10, [1, 5]);
-        assert!(result.is_err());
-        let error = result.err().map(|error| error.to_string());
-        assert!(matches!(
-            error.as_deref(),
-            Some(message) if message.contains("before requested start version 6")
-        ));
     }
 }

@@ -273,15 +273,22 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
             (200, f'{{"storage-credentials": "broken-{secret_canary}"}}'.encode()),
         ]
         for idx, (status, body) in enumerate(error_cases):
-            proxy.read_override_once = (status, body)
-            with pytest.raises(
-                Exception,
-                match=r"(?i)http|403|401|404|500|504|200|invalid|access denied|credential|forbidden|missing",
-            ) as exc_info:
-                session.sql(f"SELECT * FROM {db}.t_err_{idx}").collect()
-            assert proxy.read_override_once is None, (
-                f"expected /credentials override to be consumed for status={status}"
+            proxy.clear_requests()
+            proxy.read_override = (status, body)
+            try:
+                with pytest.raises(
+                    Exception,
+                    match=r"(?i)http|403|401|404|500|504|200|invalid|access denied|credential|forbidden|missing",
+                ) as exc_info:
+                    session.sql(f"SELECT * FROM {db}.t_err_{idx}").collect()
+            finally:
+                proxy.read_override = None
+            cred_hits = [s for _, op, s in proxy.snapshot_credential_requests() if op == "READ"]
+            expected_min_hits = 4 if status in (500, 504) else 1
+            assert len(cred_hits) >= expected_min_hits, (
+                f"expected >= {expected_min_hits} /credentials override hits for status={status}, got {cred_hits}"
             )
+            assert all(s == status for s in cred_hits), (status, cred_hits)
             assert secret_canary not in str(exc_info.value), (status, str(exc_info.value))
 
 

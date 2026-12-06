@@ -12,6 +12,16 @@ use crate::spec::{
     StructType,
 };
 
+const COLUMN_MAPPING_METADATA_PREFIX: &str = "delta.columnMapping.";
+const PARQUET_FIELD_NESTED_IDS_METADATA_KEY: &str = "parquet.field.nested.ids";
+
+pub(crate) fn is_column_mapping_metadata_key(key: &str) -> bool {
+    key.starts_with(COLUMN_MAPPING_METADATA_PREFIX)
+        || key == PARQUET_FIELD_ID_META_KEY
+        || key == ColumnMetadataKey::ParquetFieldId.as_ref()
+        || key == PARQUET_FIELD_NESTED_IDS_METADATA_KEY
+}
+
 fn has_column_mapping_annotations(contains_key: impl Fn(&str) -> bool) -> bool {
     contains_key(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
         && contains_key(ColumnMetadataKey::ColumnMappingId.as_ref())
@@ -57,7 +67,7 @@ pub(crate) fn effective_column_mapping_mode_arrow(
 }
 
 /// Annotate a logical kernel schema with column mapping metadata (id + physicalName)
-/// using a sequential id assignment. Intended only for new table creation (name mode).
+/// using a sequential id assignment. Intended for new table creation (name or id mode).
 pub fn annotate_schema_for_column_mapping(schema: &StructType) -> StructType {
     annotate_schema(schema, new_physical_name)
 }
@@ -93,12 +103,7 @@ pub fn column_mapping_metadata_only(schema: &StructType) -> StructType {
 /// Returns the schema without the column mapping metadata of the fields, including the
 /// Parquet field IDs.
 pub fn without_column_mapping_metadata(schema: &StructType) -> StructType {
-    retain_field_metadata(schema, &|key| {
-        !key.starts_with("delta.columnMapping.")
-            && key != PARQUET_FIELD_ID_META_KEY
-            && key != ColumnMetadataKey::ParquetFieldId.as_ref()
-            && key != "parquet.field.nested.ids"
-    })
+    retain_field_metadata(schema, &|key| !is_column_mapping_metadata_key(key))
 }
 
 fn retain_field_metadata(schema: &StructType, keep: &dyn Fn(&str) -> bool) -> StructType {
@@ -222,7 +227,17 @@ pub fn assign_column_mapping(
     base: ColumnMappingBase,
     configuration: &mut HashMap<String, String>,
 ) -> crate::spec::DeltaResult<StructType> {
+    if matches!(mode, ColumnMappingMode::None) {
+        return Err(crate::spec::DeltaError::generic(
+            "Column mapping mode must be 'name' or 'id' to assign column mapping",
+        ));
+    }
     let ColumnMappingBase::After(used) = base;
+    if used < 0 {
+        return Err(crate::spec::DeltaError::generic(format!(
+            "Column mapping base ID must be non-negative, got {used}"
+        )));
+    }
     let start_id = used
         .checked_add(1)
         .ok_or_else(|| crate::spec::DeltaError::generic("Column mapping ID overflow"))?;
@@ -478,8 +493,7 @@ fn merge_struct(existing: &StructType, candidate: &StructType, counter: &AtomicI
 }
 
 fn empty_struct_type() -> StructType {
-    StructType::try_new(Vec::<StructField>::new())
-        .unwrap_or_else(|_| unreachable!("empty struct type is always valid"))
+    StructType::new_unchecked(Vec::<StructField>::new())
 }
 
 #[cfg(test)]

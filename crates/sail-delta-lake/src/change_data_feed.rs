@@ -226,23 +226,35 @@ impl ChangeDataFeedSource {
         let mut changes = Vec::new();
         let store = log_store.object_store(None);
         for version in start..=end {
-            let path = snapshot
+            let published_path = commit_path(version);
+            let staged_path = snapshot
                 .load_config()
                 .catalog_managed_commits
                 .as_ref()
-                .and_then(|commits| {
-                    commits
-                        .commits
-                        .iter()
-                        .find(|commit| commit.version == version)
-                })
-                .map(|commit| catalog_managed_commit_path(&commit.file_name))
-                .unwrap_or_else(|| commit_path(version));
-            let result = store.get(&path).await.map_err(|error| {
-                datafusion::common::DataFusionError::Execution(format!(
-                    "Cannot read change data feed commit {version}: {error}"
-                ))
-            })?;
+                .and_then(|commits| commits.commit_path(version))
+                .filter(|path| *path != published_path);
+            let result = match staged_path {
+                Some(path) => match store.get(&path).await {
+                    Ok(result) => result,
+                    Err(object_store::Error::NotFound { .. }) => {
+                        store.get(&published_path).await.map_err(|error| {
+                            datafusion::common::DataFusionError::Execution(format!(
+                                "Cannot read change data feed commit {version}: {error}"
+                            ))
+                        })?
+                    }
+                    Err(error) => {
+                        return Err(datafusion::common::DataFusionError::Execution(format!(
+                            "Cannot read change data feed commit {version}: {error}"
+                        )));
+                    }
+                },
+                None => store.get(&published_path).await.map_err(|error| {
+                    datafusion::common::DataFusionError::Execution(format!(
+                        "Cannot read change data feed commit {version}: {error}"
+                    ))
+                })?,
+            };
             let meta = result.meta.clone();
             let actions = get_actions(version, &result.bytes().await?)?;
             let mut timestamp = resolve_commit_timestamp_from_actions(
@@ -695,10 +707,15 @@ async fn non_ict_timestamps(
     if let Some(commits) = &snapshot.load_config().catalog_managed_commits {
         for commit in &commits.commits {
             if (start..=end).contains(&commit.version) {
-                let meta = store
-                    .head(&catalog_managed_commit_path(&commit.file_name))
-                    .await?;
-                timestamps.insert(commit.version, meta.last_modified.timestamp_millis());
+                let timestamp = match commit.object_meta() {
+                    Some(meta) => meta.last_modified.timestamp_millis(),
+                    None => store
+                        .head(&catalog_managed_commit_path(&commit.file_name))
+                        .await?
+                        .last_modified
+                        .timestamp_millis(),
+                };
+                timestamps.insert(commit.version, timestamp);
             }
         }
     }

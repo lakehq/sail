@@ -260,7 +260,6 @@ pub(crate) async fn plan(
         true,
         schema,
         write_context,
-        node.lakehouse_table.clone(),
     )?);
     let input = Arc::new(DeltaOptimizeRewriteExec::try_new(writer, assignments)?);
     DeltaMaintenanceExec::try_new(node.call.clone(), node.options.clone(), filter)?

@@ -2,17 +2,18 @@
 
 //! Vended storage credential retrieval and selection for Unity Catalog Delta tables.
 
+use std::cmp::Reverse;
+
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::lakehouse::TableStorageCredentialsRequest;
 use sail_catalog::provider::Namespace;
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::{
-    S3Endpoint, S3EnvironmentEndpoint, StorageAccess, StorageCredential, TableStorageCredentials,
-    canonical_storage_key,
-    canonical_storage_location, is_unsafe_decoded_path_segment,
+    S3Endpoint, S3EnvironmentEndpoint, StorageAccess, StorageCredential, StorageLocationPrefix,
+    TableStorageCredentials,
 };
 
-use super::delta_api::{ResolvedDeltaCommitApi, delta_error_message};
+use super::delta_api::ResolvedDeltaCommitApi;
 use super::{UnityCatalogProvider, request_error};
 use crate::delta_gen;
 
@@ -35,382 +36,287 @@ impl UnityCatalogProvider {
         request: TableStorageCredentialsRequest,
     ) -> CatalogResult<Option<TableStorageCredentials>> {
         let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
+        let probe_table = request
+            .staging_table_id
+            .is_none()
+            .then_some((schema_name.as_str(), table));
         // The legacy API does not issue credentials with the Delta REST API.
-        let ResolvedDeltaCommitApi::V1 { client, .. } = self
-            .resolve_delta_commit_api(&catalog_name, &schema_name, table)
+        let ResolvedDeltaCommitApi::V1 { .. } = self
+            .resolve_delta_commit_api(&catalog_name, probe_table)
             .await?
         else {
             return Ok(None);
         };
-        // The response body and the error are not reported in full, since a response
-        // that is not understood can contain credentials.
-        let result = if let Some(table_id) = request.staging_table_id {
-            client
-                .get_staging_table_credentials(table_id)
-                .await
-                .map_err(|e| (e.status(), delta_error_message(&e)))
+        let (status, error_type, error_detail) = if let Some(table_id) = request.staging_table_id {
+            match self
+                .send_delta_with_resends(|client| {
+                    let table_id = table_id.clone();
+                    async move { client.get_staging_table_credentials(table_id).await }
+                })
+                .await?
+            {
+                Ok(response) => {
+                    return select_storage_credentials(
+                        response.inner,
+                        &request.location,
+                        request.access,
+                    );
+                }
+                Err(e) => (
+                    e.status(),
+                    e.error_type().map(str::to_string),
+                    e.to_string(),
+                ),
+            }
         } else {
             let operation = match request.access {
                 StorageAccess::Read => delta_gen::DeltaCredentialOperation::Read,
                 StorageAccess::ReadWrite => delta_gen::DeltaCredentialOperation::ReadWrite,
             };
-            client
-                .get_table_credentials(
-                    catalog_name.clone(),
-                    schema_name.clone(),
-                    table.to_string(),
-                    operation,
-                )
-                .await
-                .map_err(|e| (e.status(), delta_error_message(&e)))
-        };
-        let (status, message) = match result {
-            Ok(response) => {
-                return select_storage_credentials(
-                    response.inner,
-                    &request.location,
-                    request.access,
-                );
+            match self
+                .send_delta_with_resends(|client| {
+                    let catalog_name = catalog_name.clone();
+                    let schema_name = schema_name.clone();
+                    let table = table.to_string();
+                    let operation = operation.clone();
+                    async move {
+                        client
+                            .get_table_credentials(catalog_name, schema_name, table, operation)
+                            .await
+                    }
+                })
+                .await?
+            {
+                Ok(response) => {
+                    return select_storage_credentials(
+                        response.inner,
+                        &request.location,
+                        request.access,
+                    );
+                }
+                Err(e) => (
+                    e.status(),
+                    e.error_type().map(str::to_string),
+                    e.to_string(),
+                ),
             }
-            Err(error) => error,
         };
         let name = quote_names_if_needed(&[&catalog_name, &schema_name, table]);
-        let message = message.map(|x| format!(": {x}")).unwrap_or_default();
+        let message = format!(
+            "Failed to get storage credentials for table {name} from Unity Catalog: {error_detail}"
+        );
         match status {
-            Some(status) => {
-                let message = format!(
-                    "Failed to get storage credentials for table {name} from Unity Catalog: \
-                     HTTP {status}{message}"
-                );
-                match status {
-                    // The server answers that it issues no credentials for the table. This is
-                    // how a server without credentials for the storage answers, in which case
-                    // the storage is accessed with the credentials of the environment, but
-                    // also how a server refuses the client or the table. The answer does not
-                    // tell which, so the caller always gets the answer of the server.
-                    reqwest::StatusCode::BAD_REQUEST => Err(CatalogError::CredentialUnavailable(
-                        crate::config::bad_request_message(message),
-                    )),
-                    reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::NOT_IMPLEMENTED => {
-                        Err(CatalogError::CredentialUnavailable(message))
-                    }
-                    status => Err(request_error(Some(status), message)),
-                }
+            // The server answers that it issues no credentials for the table. This is
+            // how a server without credentials for the storage answers, in which case
+            // the storage is accessed with the credentials of the environment, but
+            // also how a server refuses the client or the table. The answer does not
+            // tell which, so the caller always gets the answer of the server.
+            Some(reqwest::StatusCode::BAD_REQUEST) => Err(CatalogError::CredentialUnavailable(
+                crate::config::bad_request_message(error_type.as_deref(), message),
+            )),
+            Some(reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::NOT_IMPLEMENTED) => {
+                Err(CatalogError::CredentialUnavailable(message))
             }
-            None => Err(CatalogError::External(format!(
-                "Failed to get storage credentials for table {name} from Unity Catalog"
-            ))),
-        }
-    }
-}
-
-fn is_valid_url_scheme(scheme: &str) -> bool {
-    let mut bytes = scheme.bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-}
-
-fn has_unsafe_path_tail(path_and_tail: &str, is_special_scheme: bool) -> bool {
-    let raw_path = match path_and_tail.find(['?', '#']) {
-        Some(idx) => path_and_tail.get(..idx).unwrap_or(path_and_tail),
-        None => path_and_tail,
-    };
-    if raw_path.starts_with('/') || (is_special_scheme && raw_path.starts_with('\\')) {
-        return true;
-    }
-    let raw_path = raw_path.strip_suffix('/').unwrap_or(raw_path);
-    if raw_path.is_empty() {
-        return false;
-    }
-    raw_path
-        .split(|c| c == '/' || (is_special_scheme && c == '\\'))
-        .any(|segment| {
-            if segment.is_empty() {
-                return true;
-            }
-            let Ok(decoded) = percent_encoding::percent_decode_str(segment).decode_utf8() else {
-                return true;
-            };
-            if is_unsafe_decoded_path_segment(&decoded) {
-                return true;
-            }
-            is_special_scheme
-                && decoded
-                    .split(['/', '\\'])
-                    .any(|part| part.is_empty() || part == "." || part == "..")
-        })
-}
-
-fn is_special_url_scheme(scheme: &str) -> bool {
-    ["file", "http", "https", "ftp", "ws", "wss"]
-        .iter()
-        .any(|s| scheme.eq_ignore_ascii_case(s))
-}
-
-fn strip_two_special_slashes(s: &str) -> Option<&str> {
-    let mut chars = s.chars();
-    let is_slash = |c: char| matches!(c, '/' | '\\');
-    if chars.next().is_some_and(is_slash) && chars.next().is_some_and(is_slash) {
-        Some(chars.as_str())
-    } else {
-        None
-    }
-}
-
-fn authority_path_tail(rest: &str, is_special_scheme: bool) -> Option<&str> {
-    let delim_idx =
-        rest.find(|c| c == '/' || c == '?' || c == '#' || (is_special_scheme && c == '\\'))?;
-    let delim = rest.as_bytes().get(delim_idx).copied()?;
-    if delim != b'/' && !(is_special_scheme && delim == b'\\') {
-        return None;
-    }
-    rest.get(delim_idx.saturating_add(1)..)
-}
-
-/// Returns `true` if `location` contains ASCII control characters or has a hierarchical URL path
-/// containing empty segments (`//`), invalid UTF-8 percent-encoding, decoded control characters,
-/// or dot segments (`.`, `..`, `%2e`, `%2e%2e`, etc.) that WHATWG `Url::parse` would silently
-/// strip or collapse.
-fn has_unsafe_url_path_segments(location: &str) -> bool {
-    if location.bytes().any(|b| b.is_ascii_control()) {
-        return true;
-    }
-    let Some((scheme, after_colon)) = location.split_once(':') else {
-        return false;
-    };
-    if !is_valid_url_scheme(scheme) {
-        return false;
-    }
-    let is_special = is_special_url_scheme(scheme);
-    let path_and_tail = if scheme.eq_ignore_ascii_case("file") {
-        if let Some(rest) = strip_two_special_slashes(after_colon) {
-            let Some(tail) = authority_path_tail(rest, true) else {
-                return false;
-            };
-            tail
-        } else {
-            after_colon.strip_prefix(['/', '\\']).unwrap_or(after_colon)
-        }
-    } else if is_special {
-        let rest = after_colon.trim_start_matches(['/', '\\']);
-        let Some(tail) = authority_path_tail(rest, true) else {
-            return false;
-        };
-        tail
-    } else if let Some(rest) = after_colon.strip_prefix("//") {
-        let Some(tail) = authority_path_tail(rest, false) else {
-            return false;
-        };
-        tail
-    } else if let Some(tail) = after_colon.strip_prefix('/') {
-        tail
-    } else {
-        return false;
-    };
-    has_unsafe_path_tail(path_and_tail, is_special)
-}
-
-/// Normalized representation of a storage location for segment-boundary prefix matching.
-///
-/// Parseable hierarchical URLs are compared by canonical scheme (folding aliases such as
-/// `s3a`/`s3n` -> `s3`, `gcs` -> `gs`, `abfss` -> `abfs`, `wasbs` -> `wasb`), verbatim
-/// authority case, and percent-decoded path segments (matching `Path::from_url_path` in
-/// Delta storage I/O so RFC 3986 percent-encoding hex case and raw UTF-8 match identically).
-/// Locations with unsafe path segments (`.`, `..`, `%2e`, `%2e%2e`, `//`, invalid UTF-8)
-/// are rejected completely before `Url::parse` can collapse them. Unparseable non-URL
-/// locations without unsafe path segments fall back to [`canonical_storage_location`].
-#[derive(Debug, Clone, Eq, PartialEq)]
-enum NormalizedStorageLocation {
-    Parsed {
-        scheme: String,
-        authority: String,
-        segments: Vec<String>,
-    },
-    Raw(String),
-}
-
-impl NormalizedStorageLocation {
-    fn parse(location: &str) -> Option<Self> {
-        if location.bytes().any(|b| b.is_ascii_control()) {
-            return None;
-        }
-        let trimmed = location.trim();
-        if has_unsafe_url_path_segments(trimmed) {
-            return None;
-        }
-        if let Ok(url) = reqwest::Url::parse(trimmed)
-            && !url.cannot_be_a_base()
-        {
-            let Ok(decoded) = percent_encoding::percent_decode_str(url.path()).decode_utf8() else {
-                return None;
-            };
-            if decoded.bytes().any(|b| b.is_ascii_control()) {
-                return None;
-            }
-            let path = decoded.strip_prefix('/').unwrap_or(&decoded);
-            let path = path.strip_suffix('/').unwrap_or(path);
-            let segments: Vec<String> = if path.is_empty() {
-                Vec::new()
-            } else {
-                path.split('/').map(ToOwned::to_owned).collect()
-            };
-            if segments
-                .iter()
-                .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-            {
-                return None;
-            }
-            let (scheme, authority) = canonical_storage_key(&url);
-            return Some(Self::Parsed {
-                scheme,
-                authority,
-                segments,
-            });
-        }
-        Some(Self::Raw(canonical_storage_location(trimmed)))
-    }
-
-    /// Returns a specificity rank if `self` covers `target` on a path segment boundary.
-    fn covers(&self, target: &Self) -> Option<usize> {
-        match (self, target) {
-            (
-                Self::Parsed {
-                    scheme: prefix_scheme,
-                    authority: prefix_authority,
-                    segments: prefix_segments,
-                },
-                Self::Parsed {
-                    scheme: target_scheme,
-                    authority: target_authority,
-                    segments: target_segments,
-                },
-            ) if prefix_scheme == target_scheme
-                && prefix_authority == target_authority
-                && target_segments.starts_with(prefix_segments) =>
-            {
-                Some(prefix_segments.len())
-            }
-            (Self::Raw(prefix), Self::Raw(target))
-                if target
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) =>
-            {
-                Some(prefix.len())
-            }
-            _ => None,
+            status => Err(request_error(status, error_type.as_deref(), message)),
         }
     }
 }
 
 /// Selects the credential with the longest prefix that covers the storage location
 /// among the credentials issued for the access, preferring a credential issued for
-/// exactly the access. A credential for reading and writing can be used for reading,
-/// and a credential without an operation is assumed to be issued for the access.
-/// Returns nothing if no credential that the client can use covers the location.
-/// Fails if the selected credential is for an S3-compatible storage and is not valid, so
-/// that the location is not accessed with other credentials or in AWS S3.
+/// exactly the access, with deterministic tie-breaking by response order.
+///
+/// A credential for reading and writing can be used for reading, and a credential without
+/// an operation is assumed to be issued for the access. Extraction dispatches strictly by
+/// the canonical scheme of the normalized location, trims values, and fails closed on
+/// partial S3 keys (with or without `s3.endpoint`) or invalid `s3.endpoint` URLs.
 pub(super) fn select_storage_credentials(
     response: delta_gen::DeltaCredentialsResponse,
     location: &str,
     access: StorageAccess,
 ) -> CatalogResult<Option<TableStorageCredentials>> {
     let raw_location = location.trim_end_matches('/');
-    let normalized_location = NormalizedStorageLocation::parse(location);
-    // The prefixes of the credentials that are not for the location.
-    let mut other_prefixes = vec![];
-    let selected = response
+    let normalized_location = StorageLocationPrefix::parse_location(location).ok();
+    let mut other_prefixes = Vec::new();
+    let mut insufficient_access_prefixes = Vec::new();
+    let mut best: Option<(
+        (usize, bool, Reverse<usize>),
+        CatalogResult<TableStorageCredentials>,
+    )> = None;
+
+    for (item_index, item) in response
         .storage_credentials
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|item| {
-            let prefix = item.prefix.as_deref()?;
-            let raw_prefix = prefix.trim_end_matches('/');
-            let Some(length) = normalized_location
-                .as_ref()
-                .zip(NormalizedStorageLocation::parse(prefix))
-                .and_then(|(target, normalized_prefix)| normalized_prefix.covers(target))
-            else {
-                other_prefixes.push(raw_prefix.to_string());
-                return None;
-            };
-            let granted_write = item
-                .operation
-                .as_deref()
-                .is_some_and(|x| x.eq_ignore_ascii_case("READ_WRITE"));
-            let exact = match (item.operation.as_deref(), access) {
-                (None, _) => false,
-                (Some(x), StorageAccess::Read) if x.eq_ignore_ascii_case("READ") => true,
-                (Some(x), StorageAccess::ReadWrite) if x.eq_ignore_ascii_case("READ_WRITE") => true,
-                (Some(x), StorageAccess::Read) if x.eq_ignore_ascii_case("READ_WRITE") => false,
-                (Some(_), _) => return None,
-            };
-            let mut config = item.config?;
-            let mut take = |key: &str| config.remove(key).flatten().filter(|x| !x.is_empty());
-            let endpoint =
-                take(S3_ENDPOINT_STORAGE_CREDENTIAL_KEY).map(|url| S3EnvironmentEndpoint {
-                    url,
-                    region: take(S3_REGION_STORAGE_CREDENTIAL_KEY),
-                    path_style_access: None,
-                });
-            let keys = (take("s3.access-key-id"), take("s3.secret-access-key"));
-            let session_token = take("s3.session-token");
-            if let Some(endpoint) = &endpoint {
-                let valid = S3Endpoint::validate_url(&endpoint.url).is_ok();
-                let complete = match keys {
+        .enumerate()
+    {
+        let Some(prefix) = item.prefix.as_deref() else {
+            continue;
+        };
+        let raw_prefix = prefix.trim_end_matches('/');
+        let Some(target) = normalized_location.as_ref() else {
+            other_prefixes.push(raw_prefix.to_string());
+            continue;
+        };
+        let Ok(normalized_prefix) = StorageLocationPrefix::parse_credential_prefix(prefix) else {
+            other_prefixes.push(raw_prefix.to_string());
+            continue;
+        };
+        if !normalized_prefix.covers(target) {
+            other_prefixes.push(raw_prefix.to_string());
+            continue;
+        }
+        let length = normalized_prefix.decoded_segments().len();
+
+        let operation = item.operation.as_deref().map(str::trim);
+        let granted_write = operation.is_some_and(|x| x.eq_ignore_ascii_case("READ_WRITE"));
+        let exact = match (operation, access) {
+            (None | Some(""), _) => false,
+            (Some(x), StorageAccess::Read) if x.eq_ignore_ascii_case("READ") => true,
+            (Some(x), StorageAccess::ReadWrite) if x.eq_ignore_ascii_case("READ_WRITE") => true,
+            (Some(x), StorageAccess::Read) if x.eq_ignore_ascii_case("READ_WRITE") => false,
+            (Some(_), _) => {
+                insufficient_access_prefixes.push(raw_prefix.to_string());
+                continue;
+            }
+        };
+
+        let Some(config) = item.config else {
+            continue;
+        };
+        let get_str = |key: &str| -> Option<String> {
+            config
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+        };
+
+        let candidate = match target.scheme() {
+            "s3" => {
+                let endpoint_url = get_str(S3_ENDPOINT_STORAGE_CREDENTIAL_KEY);
+                let region = get_str(S3_REGION_STORAGE_CREDENTIAL_KEY);
+                let access_key_id = get_str("s3.access-key-id");
+                let secret_access_key = get_str("s3.secret-access-key");
+                let session_token = get_str("s3.session-token");
+
+                let keys_complete = match (&access_key_id, &secret_access_key) {
                     (Some(_), Some(_)) => true,
                     (None, None) => session_token.is_none(),
                     _ => false,
                 };
-                if !valid || !complete {
-                    return Some(((length, exact), None));
+                if !keys_complete {
+                    Err(CatalogError::NotSupported(format!(
+                        "Unity Catalog issued incomplete S3 storage credentials for {raw_location}"
+                    )))
+                } else if let Some(url) = &endpoint_url
+                    && S3Endpoint::validate_url(url).is_err()
+                {
+                    Err(CatalogError::NotSupported(format!(
+                        "Unity Catalog issued a storage credential for {raw_location} with the \
+                         key {S3_ENDPOINT_STORAGE_CREDENTIAL_KEY} for an S3-compatible storage, \
+                         whose endpoint is not a valid HTTP(S) URL"
+                    )))
+                } else {
+                    let mut expires_at_ms = item.expiration_time_ms;
+                    if endpoint_url.is_some() && session_token.is_none() {
+                        // The time is when to ask again, which is done regularly without it.
+                        expires_at_ms = None;
+                    }
+                    let credential = match (access_key_id, secret_access_key, endpoint_url) {
+                        (Some(access_key_id), Some(secret_access_key), endpoint_url) => {
+                            let endpoint = (endpoint_url.is_some() || region.is_some()).then(|| {
+                                S3Endpoint {
+                                    url: endpoint_url,
+                                    region,
+                                    path_style_access: None,
+                                }
+                            });
+                            StorageCredential::S3 {
+                                access_key_id,
+                                secret_access_key,
+                                session_token,
+                                endpoint,
+                            }
+                        }
+                        (None, None, Some(url)) => StorageCredential::S3Environment {
+                            endpoint: S3EnvironmentEndpoint {
+                                url,
+                                region,
+                                path_style_access: None,
+                            },
+                        },
+                        _ => continue,
+                    };
+                    Ok(TableStorageCredentials {
+                        credential,
+                        expires_at_ms,
+                        access: if granted_write {
+                            StorageAccess::ReadWrite
+                        } else {
+                            access
+                        },
+                    })
                 }
             }
-            let mut expires_at_ms = item.expiration_time_ms;
-            if endpoint.is_some() && session_token.is_none() {
-                // The time is when to ask again, which is done regularly without it.
-                expires_at_ms = None;
-            }
-            let credential = if let (Some(access_key_id), Some(secret_access_key)) = keys {
-                StorageCredential::S3 {
-                    access_key_id,
-                    secret_access_key,
-                    session_token,
-                    endpoint: endpoint.map(Into::into),
-                }
-            } else if let Some(endpoint) = endpoint {
-                StorageCredential::S3Environment { endpoint }
-            } else if let Some(token) = take("azure.sas-token") {
-                StorageCredential::AzureSas { token }
-            } else {
-                StorageCredential::GcsOauth {
-                    token: take("gcs.oauth-token")?,
-                }
-            };
-            Some((
-                (length, exact),
-                Some(TableStorageCredentials {
-                    credential,
-                    expires_at_ms,
+            "abfs" | "wasb" | "az" | "adl" => {
+                let Some(token) = get_str("azure.sas-token") else {
+                    continue;
+                };
+                Ok(TableStorageCredentials {
+                    credential: StorageCredential::AzureSas { token },
+                    expires_at_ms: item.expiration_time_ms,
                     access: if granted_write {
                         StorageAccess::ReadWrite
                     } else {
                         access
                     },
-                }),
-            ))
-        })
-        .max_by_key(|(key, _)| *key);
-    match selected {
-        Some((_, None)) => Err(CatalogError::NotSupported(format!(
-            "Unity Catalog issued a storage credential for {raw_location} with the key \
-             {S3_ENDPOINT_STORAGE_CREDENTIAL_KEY} for an S3-compatible storage, whose endpoint \
-             is not an HTTP URL or whose keys are incomplete"
-        ))),
-        Some((_, credentials)) => Ok(credentials),
+                })
+            }
+            "gs" => {
+                let Some(token) = get_str("gcs.oauth-token") else {
+                    continue;
+                };
+                Ok(TableStorageCredentials {
+                    credential: StorageCredential::GcsOauth { token },
+                    expires_at_ms: item.expiration_time_ms,
+                    access: if granted_write {
+                        StorageAccess::ReadWrite
+                    } else {
+                        access
+                    },
+                })
+            }
+            _ => continue,
+        };
+
+        let rank = (length, exact, Reverse(item_index));
+        if best
+            .as_ref()
+            .is_none_or(|(best_rank, _)| rank > *best_rank)
+        {
+            best = Some((rank, candidate));
+        }
+    }
+
+    match best {
+        Some((_, Ok(credentials))) => Ok(Some(credentials)),
+        Some((_, Err(err))) => Err(err),
+        None if !insufficient_access_prefixes.is_empty() => {
+            insufficient_access_prefixes.sort();
+            insufficient_access_prefixes.dedup();
+            Err(CatalogError::CredentialUnavailable(format!(
+                "Unity Catalog issued storage credentials for {} with insufficient access \
+                 (requested {access:?}) for table location {raw_location}",
+                insufficient_access_prefixes.join(", ")
+            )))
+        }
         // The server issued credentials, but not for the location, so the answer is not
         // that the server has no credentials to issue.
         None if !other_prefixes.is_empty() => {
             other_prefixes.sort();
+            other_prefixes.dedup();
             Err(CatalogError::CredentialUnavailable(format!(
                 "Unity Catalog issued storage credentials for {}, which does not cover the \
                  table location {raw_location}",

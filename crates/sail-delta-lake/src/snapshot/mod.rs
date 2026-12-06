@@ -194,9 +194,7 @@ impl DeltaSnapshot {
                     match latest_replayable_version(log_store).await {
                         Ok(v) => v,
                         Err(crate::spec::DeltaError::MissingVersion) => {
-                            return Err(DeltaTableError::invalid_table_location(
-                                "No commit files found in _delta_log",
-                            ));
+                            return Err(DeltaTableError::MissingDeltaLog);
                         }
                         Err(err) => return Err(err),
                     }
@@ -433,11 +431,6 @@ impl DeltaSnapshot {
 
     pub fn load_config(&self) -> &DeltaSnapshotConfig {
         &self.config
-    }
-
-    pub(crate) fn with_catalog_managed_commits(mut self, commits: CatalogManagedCommitSet) -> Self {
-        self.config.catalog_managed_commits = Some(commits);
-        self
     }
 
     pub fn table_properties(&self) -> &TableProperties {

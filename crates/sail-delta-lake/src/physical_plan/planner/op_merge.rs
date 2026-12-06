@@ -335,7 +335,6 @@ pub(crate) async fn assemble_row_level_mor_plan(
         true,
         table_schema.clone(),
         write_context.clone(),
-        ctx.lakehouse_table().cloned(),
     )?);
 
     let commit_input: Arc<dyn ExecutionPlan> = if let Some(deletion_vector_plan) =

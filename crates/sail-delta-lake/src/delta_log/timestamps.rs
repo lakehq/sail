@@ -4,7 +4,9 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStoreExt};
 
 use crate::delta_log::{LogStore, get_actions};
-use crate::snapshot::CatalogManagedCommitSet;
+use crate::snapshot::{
+    CatalogManagedCommitFile, CatalogManagedCommitSet, catalog_managed_commit_path,
+};
 use crate::spec::{
     Action, DeltaError, DeltaResult, Metadata, Protocol, TableProperties, VersionChecksum,
     checksum_path, commit_path,
@@ -142,11 +144,15 @@ pub(crate) async fn resolve_version_timestamp(
         return Ok(timestamp);
     }
 
-    let staged_commit_path = catalog_managed_commits
-        .and_then(|commits| commits.commit_path(version))
+    let catalog_commit = catalog_managed_commits.and_then(|commits| commits.commit_file(version));
+    let staged_commit_path = catalog_commit
+        .map(|commit| catalog_managed_commit_path(&commit.file_name))
         .filter(|path| *path != commit_path(version));
 
     if !version_uses_in_commit_timestamps(version, protocol, metadata) {
+        if let Some(meta) = catalog_commit.and_then(CatalogManagedCommitFile::object_meta) {
+            return Ok(meta.last_modified.timestamp_millis());
+        }
         let store = log_store.object_store(None);
         if let Some(staged_path) = staged_commit_path {
             match store.head(&staged_path).await {
@@ -160,18 +166,35 @@ pub(crate) async fn resolve_version_timestamp(
         return Ok(meta.last_modified.timestamp_millis());
     }
 
+    if let Some(timestamp) = catalog_commit.and_then(|commit| commit.in_commit_timestamp) {
+        return Ok(timestamp);
+    }
+
     if let Some(staged_path) = staged_commit_path {
         match read_in_commit_timestamp_from_path(log_store, version, &staged_path).await? {
             CommitJsonLookup::Found(Some(timestamp)) => return Ok(timestamp),
             CommitJsonLookup::Found(None) => {
                 return Err(DeltaError::generic(format!(
-                    "commit {version} requires inCommitTimestamp, but neither the checksum nor the commit JSON provided one"
+                    "commit {version} requires inCommitTimestamp, but the staged commit JSON `{staged_path}` did not provide one"
                 )));
             }
-            CommitJsonLookup::NotFound => {}
+            CommitJsonLookup::NotFound => {
+                // Staged commit may have been published and cleaned up concurrently; fall back
+                // only to the published commit JSON (never an unratified `.crc` checksum).
+                if let Some(timestamp) =
+                    read_in_commit_timestamp_from_commit_json(log_store, version).await?
+                {
+                    return Ok(timestamp);
+                }
+                return Err(DeltaError::generic(format!(
+                    "commit {version} requires inCommitTimestamp, but neither the staged commit `{staged_path}` nor the published commit JSON provided one"
+                )));
+            }
         }
     }
-    if let Some(timestamp) = read_in_commit_timestamp_from_checksum(log_store, version).await? {
+    if catalog_commit.is_none()
+        && let Some(timestamp) = read_in_commit_timestamp_from_checksum(log_store, version).await?
+    {
         return Ok(timestamp);
     }
     if let Some(timestamp) = read_in_commit_timestamp_from_commit_json(log_store, version).await? {

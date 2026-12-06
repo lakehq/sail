@@ -25,7 +25,7 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr
 use futures::{TryStreamExt, stream};
 use url::Url;
 
-use crate::checkpoint::coalesce_stats_json_from_stats_parsed;
+use crate::checkpoint::{coalesce_stats_json_from_stats_parsed, null_legacy_int96_stats_array};
 use crate::physical_plan::{
     COL_LOG_IS_REMOVE, COL_LOG_STATS_PARSED, COL_LOG_VERSION, COL_REPLAY_PATH,
 };
@@ -76,6 +76,7 @@ fn take_replay_output_batch(
     out_col_slices: &mut [Vec<ArrayRef>],
     out_rows: &mut usize,
     stats_json_fallback_idx: Option<usize>,
+    legacy_int96_stats_paths: &[Vec<String>],
 ) -> Result<RecordBatch> {
     if *out_rows == 0 {
         return internal_err!("DeltaLogReplayExec produced an empty output batch");
@@ -117,8 +118,12 @@ fn take_replay_output_batch(
             .is_some_and(|stats_json| stats_json.null_count() > 0);
         if needs_fallback {
             let parts: Vec<&dyn Array> = stats_parsed_slices.iter().map(|a| a.as_ref()).collect();
-            let stats_parsed =
+            let mut stats_parsed =
                 concat(&parts).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+            if !legacy_int96_stats_paths.is_empty() {
+                stats_parsed =
+                    null_legacy_int96_stats_array(&stats_parsed, legacy_int96_stats_paths)?;
+            }
             if let Some(stats_json) = cols.get_mut(stats_json_idx) {
                 *stats_json = coalesce_stats_json_from_stats_parsed(stats_json, &stats_parsed)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -181,6 +186,9 @@ pub struct DeltaLogReplayExec {
     // purely for observability (EXPLAIN); populated by the planner when available
     checkpoint_files: Vec<String>,
     commit_files: Vec<String>,
+    /// Relative column paths under `add.stats_parsed` (e.g. `["minValues", "ts"]`) whose
+    /// legacy-calendar Spark INT96 bounds before 1900-01-02 must be nulled before JSON encoding.
+    legacy_int96_stats_paths: Vec<Vec<String>>,
     cache: Arc<PlanProperties>,
 }
 
@@ -206,6 +214,7 @@ impl DeltaLogReplayExec {
             version,
             checkpoint_files,
             commit_files,
+            legacy_int96_stats_paths: Vec::new(),
             cache,
         }
     }
@@ -247,6 +256,7 @@ impl DeltaLogReplayExec {
             version,
             checkpoint_files,
             commit_files,
+            legacy_int96_stats_paths: Vec::new(),
             cache,
         })
     }
@@ -272,8 +282,21 @@ impl DeltaLogReplayExec {
             version,
             checkpoint_files,
             commit_files,
+            legacy_int96_stats_paths: Vec::new(),
             cache,
         }
+    }
+
+    pub fn with_legacy_int96_stats_paths(
+        mut self,
+        legacy_int96_stats_paths: Vec<Vec<String>>,
+    ) -> Self {
+        self.legacy_int96_stats_paths = legacy_int96_stats_paths;
+        self
+    }
+
+    pub fn legacy_int96_stats_paths(&self) -> &[Vec<String>] {
+        &self.legacy_int96_stats_paths
     }
 
     pub fn mode(&self) -> DeltaLogReplayMode {
@@ -375,6 +398,7 @@ struct ReplayState {
     output_schema: SchemaRef,
     payload_col_indices: Vec<usize>,
     stats_json_fallback_idx: Option<usize>,
+    legacy_int96_stats_paths: Vec<Vec<String>>,
 
     // current group state (per replay_path)
     current_path: Option<String>,
@@ -388,7 +412,11 @@ struct ReplayState {
 }
 
 impl ReplayState {
-    fn new(input: SendableRecordBatchStream, output_schema: SchemaRef) -> Self {
+    fn new(
+        input: SendableRecordBatchStream,
+        output_schema: SchemaRef,
+        legacy_int96_stats_paths: Vec<Vec<String>>,
+    ) -> Self {
         let input_schema = input.schema();
         let layout =
             ReplayPayloadLayout::from_schemas(input_schema.as_ref(), output_schema.as_ref());
@@ -400,6 +428,7 @@ impl ReplayState {
             out_rows: 0,
             payload_col_indices: layout.payload_col_indices,
             stats_json_fallback_idx: layout.stats_json_fallback_idx,
+            legacy_int96_stats_paths,
             current_path: None,
             current_removed: false,
             current_row: None,
@@ -426,6 +455,7 @@ impl ReplayState {
             &mut self.out_col_slices,
             &mut self.out_rows,
             self.stats_json_fallback_idx,
+            &self.legacy_int96_stats_paths,
         )
     }
 
@@ -522,6 +552,7 @@ struct HashReplayState {
     output_schema: SchemaRef,
     payload_col_indices: Vec<usize>,
     stats_json_fallback_idx: Option<usize>,
+    legacy_int96_stats_paths: Vec<Vec<String>>,
 
     map: HashMap<String, ReplayEntry>,
     reservation: MemoryReservation,
@@ -540,6 +571,7 @@ impl HashReplayState {
         checkpoint: SendableRecordBatchStream,
         output_schema: SchemaRef,
         reservation: MemoryReservation,
+        legacy_int96_stats_paths: Vec<Vec<String>>,
     ) -> Self {
         let input_schema = checkpoint.schema();
         let layout =
@@ -552,6 +584,7 @@ impl HashReplayState {
             output_schema,
             payload_col_indices: layout.payload_col_indices,
             stats_json_fallback_idx: layout.stats_json_fallback_idx,
+            legacy_int96_stats_paths,
             map: HashMap::new(),
             reservation,
             out_rows: 0,
@@ -566,6 +599,7 @@ impl HashReplayState {
             &mut self.out_col_slices,
             &mut self.out_rows,
             self.stats_json_fallback_idx,
+            &self.legacy_int96_stats_paths,
         )
     }
 
@@ -873,29 +907,38 @@ impl ExecutionPlan for DeltaLogReplayExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        match (&self.mode, children.len()) {
-            (ReplayMode::Sort { .. }, 1) => Ok(Arc::new(Self::new(
-                Arc::clone(&children[0]),
-                self.table_url.clone(),
-                self.version,
-                self.checkpoint_files.clone(),
-                self.commit_files.clone(),
-            ))),
-            (ReplayMode::Hash { .. }, 2) => Ok(Arc::new(Self::try_new_hash(
-                Arc::clone(&children[0]),
-                Arc::clone(&children[1]),
-                self.table_url.clone(),
-                self.version,
-                self.checkpoint_files.clone(),
-                self.commit_files.clone(),
-            )?)),
-            (ReplayMode::HashCommits { .. }, 1) => Ok(Arc::new(Self::new_hash_commits(
-                Arc::clone(&children[0]),
-                self.table_url.clone(),
-                self.version,
-                self.checkpoint_files.clone(),
-                self.commit_files.clone(),
-            ))),
+        match (&self.mode, children.as_slice()) {
+            (ReplayMode::Sort { .. }, [input]) => Ok(Arc::new(
+                Self::new(
+                    Arc::clone(input),
+                    self.table_url.clone(),
+                    self.version,
+                    self.checkpoint_files.clone(),
+                    self.commit_files.clone(),
+                )
+                .with_legacy_int96_stats_paths(self.legacy_int96_stats_paths.clone()),
+            )),
+            (ReplayMode::Hash { .. }, [checkpoint, commits]) => Ok(Arc::new(
+                Self::try_new_hash(
+                    Arc::clone(checkpoint),
+                    Arc::clone(commits),
+                    self.table_url.clone(),
+                    self.version,
+                    self.checkpoint_files.clone(),
+                    self.commit_files.clone(),
+                )?
+                .with_legacy_int96_stats_paths(self.legacy_int96_stats_paths.clone()),
+            )),
+            (ReplayMode::HashCommits { .. }, [commits]) => Ok(Arc::new(
+                Self::new_hash_commits(
+                    Arc::clone(commits),
+                    self.table_url.clone(),
+                    self.version,
+                    self.checkpoint_files.clone(),
+                    self.commit_files.clone(),
+                )
+                .with_legacy_int96_stats_paths(self.legacy_int96_stats_paths.clone()),
+            )),
             (ReplayMode::Sort { .. }, _) => {
                 internal_err!("DeltaLogReplayExec (sort) expects exactly one child")
             }
@@ -918,7 +961,11 @@ impl ExecutionPlan for DeltaLogReplayExec {
         match &self.mode {
             ReplayMode::Sort { input } => {
                 let input_stream = input.execute(partition, context)?;
-                let state = ReplayState::new(input_stream, Arc::clone(&output_schema));
+                let state = ReplayState::new(
+                    input_stream,
+                    Arc::clone(&output_schema),
+                    self.legacy_int96_stats_paths.clone(),
+                );
 
                 let s = stream::try_unfold(state, |mut st| async move {
                     loop {
@@ -967,6 +1014,7 @@ impl ExecutionPlan for DeltaLogReplayExec {
                     checkpoint_stream,
                     Arc::clone(&output_schema),
                     reservation,
+                    self.legacy_int96_stats_paths.clone(),
                 );
                 Ok(hash_replay_stream(state, output_schema))
             }
@@ -983,6 +1031,7 @@ impl ExecutionPlan for DeltaLogReplayExec {
                     checkpoint_stream,
                     Arc::clone(&output_schema),
                     reservation,
+                    self.legacy_int96_stats_paths.clone(),
                 );
                 Ok(hash_replay_stream(state, output_schema))
             }
