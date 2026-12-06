@@ -41,15 +41,8 @@ pub async fn build_delete_plan(
     let snapshot_state = table
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let target_schema = snapshot_state
-        .metadata()
-        .parse_schema()
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    DeltaWriteContext::validate_write_target(
-        Some(snapshot_state),
-        snapshot_state.protocol(),
-        snapshot_state.metadata(),
-        &target_schema,
+    DeltaWriteContext::validate_snapshot_write_target(
+        snapshot_state,
         &DeltaOperation::Delete {
             predicate: condition.source.clone(),
         },
@@ -272,15 +265,8 @@ pub async fn build_delete_plan_mor(
     let snapshot_state = table
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let target_schema = snapshot_state
-        .metadata()
-        .parse_schema()
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    DeltaWriteContext::validate_write_target(
-        Some(snapshot_state),
-        snapshot_state.protocol(),
-        snapshot_state.metadata(),
-        &target_schema,
+    DeltaWriteContext::validate_snapshot_write_target(
+        snapshot_state,
         &DeltaOperation::Delete {
             predicate: condition.source.clone(),
         },

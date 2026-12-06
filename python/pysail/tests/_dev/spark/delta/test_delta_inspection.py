@@ -254,8 +254,9 @@ def test_unsupported_writer_features_reject_insert_before_data_files_are_written
     ],
 )
 def test_unsupported_writer_features_reject_row_level_changes(spark, unsupported_writer_table, statement):
-    path, _ = unsupported_writer_table
+    path, data_file = unsupported_writer_table
     _assert_unsupported_writer_features_error(spark, statement)
+    assert sorted(os.listdir(path)) == ["_delta_log", data_file]
     assert sorted(os.listdir(path / "_delta_log")) == [f"{0:020d}.json"]
     assert spark.table("raw_unsupported_writer").collect() == [Row(id=1)]
 
@@ -270,10 +271,9 @@ def test_unsupported_writer_features_reject_row_level_changes(spark, unsupported
         "MERGE INTO raw_unsupported_writer t USING (SELECT 99 AS id) s ON t.id = s.id WHEN MATCHED THEN DELETE",
     ],
 )
-def test_unsupported_writer_features_allow_row_level_no_ops(spark, unsupported_writer_table, statement):
+def test_unsupported_writer_features_reject_row_level_no_ops_at_planning(spark, unsupported_writer_table, statement):
     path, data_file = unsupported_writer_table
-    # Like Delta Spark, a row-level operation that changes nothing skips its commit.
-    spark.sql(statement).collect()
+    _assert_unsupported_writer_features_error(spark, statement)
     assert sorted(os.listdir(path)) == ["_delta_log", data_file]
     assert sorted(os.listdir(path / "_delta_log")) == [f"{0:020d}.json"]
     assert spark.table("raw_unsupported_writer").collect() == [Row(id=1)]

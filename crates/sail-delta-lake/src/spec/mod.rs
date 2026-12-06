@@ -31,16 +31,15 @@ pub use checkpoint::{CheckpointActionRow, LastCheckpointHint, LastCheckpointV2};
 pub use checksum::VersionChecksum;
 pub use datafusion::arrow::datatypes::SchemaRef;
 pub use domain_metadata::{
-    CLUSTERING_DOMAIN_NAME, ClusteringDomain, ENABLE_ROW_TRACKING_KEY,
-    EffectiveClusteringColumns, ExistingClusteringContext,
-    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
+    CLUSTERING_DOMAIN_NAME, ClusteringDomain, ENABLE_ROW_TRACKING_KEY, EffectiveClusteringColumns,
+    ExistingClusteringContext, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PREFIX, MATERIALIZED_ROW_ID_COLUMN_NAME_KEY,
     MATERIALIZED_ROW_ID_COLUMN_NAME_PREFIX, MISSING_ROW_ID_HIGH_WATER_MARK,
     ROW_TRACKING_DOMAIN_NAME, ROW_TRACKING_PRESERVED_TAG, ROW_TRACKING_SUSPENDED_KEY,
-    RowTrackingDomain, clustering_columns, configuration_supports_row_tracking,
-    effective_clustering_columns_for_write, has_skipping_eligible_physical_column,
-    parse_row_id_high_water_mark, physical_path_eq, resolve_logical_path, row_tracking_enabled,
-    row_tracking_suspended, update_materialized_row_tracking_column_names,
+    RowTrackingDomain, clustering_columns, effective_clustering_columns_for_write,
+    has_skipping_eligible_physical_column, parse_row_id_high_water_mark, physical_path_eq,
+    resolve_logical_path, row_tracking_enabled, row_tracking_suspended,
+    update_materialized_row_tracking_column_names,
 };
 pub use error::{CommitConflictError, DeltaError, DeltaResult, TransactionError};
 pub(crate) use log::{CheckpointFileKind, parse_checkpoint_filename};
@@ -65,12 +64,12 @@ pub use schema::{
     ArrayType, ColumnMappingMode, ColumnMetadataKey, ColumnName, DataType, DecimalType, MapType,
     MetadataValue, PrimitiveType, Schema, StructField, StructType,
 };
+pub(crate) use statistics::parse_stats_json_array;
 pub use statistics::{
     ColumnCountStat, ColumnValueStat, MaxStat, MinStat, SelectedStatsColumn, StatValue, Stats,
     all_columns_stats_schema, column_path_starts_with, is_skipping_eligible_datatype,
     is_skipping_eligible_parquet_column, selected_stats_physical_paths, stats_schema,
 };
-pub(crate) use statistics::parse_stats_json_array;
 pub(crate) use utils::{
     contains_timestampntz, contains_timestampntz_arrow, contains_variant, contains_variant_arrow,
 };

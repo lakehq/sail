@@ -80,7 +80,7 @@ impl RowTrackingDomain {
 
     /// Serializes this `RowTrackingDomain` into a [`DomainMetadata`] action after validating the
     /// `row_id_high_water_mark >= -1` invariant.
-    pub fn to_domain_metadata(&self) -> DeltaResult<DomainMetadata> {
+    pub fn to_domain_metadata(self) -> DeltaResult<DomainMetadata> {
         let validated = Self::try_new(self.row_id_high_water_mark)?;
         Ok(DomainMetadata {
             domain: ROW_TRACKING_DOMAIN_NAME.to_string(),
@@ -125,9 +125,8 @@ fn parse_row_id_high_water_mark_value(configuration: &Value) -> DeltaResult<i64>
 /// Parses and validates `rowIdHighWaterMark` (`>= -1`) from an active `delta.rowTracking`
 /// [`DomainMetadata`] action.
 pub fn parse_row_id_high_water_mark(domain_metadata: &DomainMetadata) -> DeltaResult<i64> {
-    let domain = RowTrackingDomain::from_domain_metadata(domain_metadata)?.ok_or_else(|| {
-        DeltaError::generic("delta.rowTracking domain metadata is removed")
-    })?;
+    let domain = RowTrackingDomain::from_domain_metadata(domain_metadata)?
+        .ok_or_else(|| DeltaError::generic("delta.rowTracking domain metadata is removed"))?;
     Ok(domain.row_id_high_water_mark)
 }
 
@@ -147,35 +146,17 @@ pub fn row_tracking_suspended(configuration: &HashMap<String, String>) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
-/// Returns `true` if `configuration` requests the Delta `rowTracking` table feature, either via
-/// `delta.enableRowTracking = true` or via `delta.feature.rowTracking = supported|enabled`.
-pub fn configuration_supports_row_tracking(configuration: &HashMap<String, String>) -> bool {
-    const FEATURE_PREFIX: &str = "delta.feature.";
-    row_tracking_enabled(configuration)
-        || configuration.iter().any(|(key, value)| {
-            key.len() > FEATURE_PREFIX.len()
-                && key
-                    .get(..FEATURE_PREFIX.len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(FEATURE_PREFIX))
-                && key
-                    .get(FEATURE_PREFIX.len()..)
-                    .is_some_and(|feature| {
-                        feature.eq_ignore_ascii_case(TableFeature::RowTracking.as_str())
-                    })
-                && (value.eq_ignore_ascii_case("supported")
-                    || value.eq_ignore_ascii_case("enabled"))
-        })
-}
-
 /// Updates `delta.rowTracking.materializedRowIdColumnName` and
 /// `delta.rowTracking.materializedRowCommitVersionColumnName` in `configuration` after
-/// `final_protocol` has been resolved, matching Delta Spark's
-/// `MaterializedRowTrackingColumn.updateMaterializedColumnName`.
+/// `final_protocol` has been resolved.
 ///
-/// - When `final_protocol` does not support `rowTracking`, both properties are removed.
-/// - When `final_protocol` supports `rowTracking`, each property preserves its value from
-///   `old_config` when present (e.g. across `REPLACE TABLE`) or receives a freshly generated
-///   UUID-suffixed name otherwise.
+/// - When `final_protocol` does not support `rowTracking`, both properties are removed
+///   (matching Delta Spark's `MaterializedRowTrackingColumn.updateMaterializedColumnName`).
+/// - When `final_protocol` supports `rowTracking`, any value explicitly present in
+///   `configuration` is preserved under its canonical key so downstream validation can check it
+///   for collisions, emptiness, duplicates, or immutability violations; otherwise each property
+///   inherits its value from `old_config` when present (e.g. across `REPLACE TABLE`) or receives
+///   a freshly generated UUID-suffixed name.
 pub fn update_materialized_row_tracking_column_names(
     final_protocol: &Protocol,
     old_config: Option<&HashMap<String, String>>,
@@ -199,10 +180,26 @@ pub fn update_materialized_row_tracking_column_names(
             MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PREFIX,
         ),
     ] {
+        let existing_value = configuration.remove(key).or_else(|| {
+            let matching_key = configuration
+                .keys()
+                .find(|existing_key| existing_key.eq_ignore_ascii_case(key))
+                .cloned();
+            matching_key.and_then(|matching_key| configuration.remove(&matching_key))
+        });
         configuration.retain(|existing_key, _| !existing_key.eq_ignore_ascii_case(key));
-        let value = old_config
-            .and_then(|old| old.get(key))
-            .cloned()
+        let value = existing_value
+            .or_else(|| {
+                old_config
+                    .and_then(|old| {
+                        old.get(key).or_else(|| {
+                            old.iter()
+                                .find(|(old_key, _)| old_key.eq_ignore_ascii_case(key))
+                                .map(|(_, value)| value)
+                        })
+                    })
+                    .cloned()
+            })
             .unwrap_or_else(|| format!("{prefix}{}", uuid::Uuid::new_v4()));
         configuration.insert(key.to_string(), value);
     }
@@ -225,19 +222,6 @@ impl ClusteringDomain {
 
     pub fn from_configuration(configuration: &str) -> DeltaResult<Self> {
         Ok(serde_json::from_str(configuration)?)
-    }
-
-    pub fn from_domain_metadata(domain_metadata: &DomainMetadata) -> DeltaResult<Option<Self>> {
-        if domain_metadata.domain != CLUSTERING_DOMAIN_NAME {
-            return Err(DeltaError::generic(format!(
-                "expected {CLUSTERING_DOMAIN_NAME} domain metadata, got `{}`",
-                domain_metadata.domain
-            )));
-        }
-        if domain_metadata.removed {
-            return Ok(None);
-        }
-        Self::from_configuration(&domain_metadata.configuration).map(Some)
     }
 
     pub fn to_domain_metadata(&self) -> DeltaResult<DomainMetadata> {
@@ -369,17 +353,6 @@ impl EffectiveClusteringColumns {
             Self::ResetEmpty => Vec::new(),
         }
     }
-
-    pub fn columns(&self) -> &[ColumnName] {
-        match self {
-            Self::Keep(columns) => columns,
-            Self::ResetEmpty => &[],
-        }
-    }
-
-    pub fn is_reset_empty(&self) -> bool {
-        matches!(self, Self::ResetEmpty)
-    }
 }
 
 fn format_clustering_column_path(
@@ -416,9 +389,10 @@ pub fn effective_clustering_columns_for_write(
     if !target_protocol.supports_writer_feature(&TableFeature::Clustering) {
         return Ok(EffectiveClusteringColumns::Keep(Vec::new()));
     }
-    let Some(existing) =
-        existing.filter(|ctx| ctx.protocol.supports_writer_feature(&TableFeature::Clustering))
-    else {
+    let Some(existing) = existing.filter(|ctx| {
+        ctx.protocol
+            .supports_writer_feature(&TableFeature::Clustering)
+    }) else {
         return Ok(EffectiveClusteringColumns::ResetEmpty);
     };
     if operation.is_table_replace() {

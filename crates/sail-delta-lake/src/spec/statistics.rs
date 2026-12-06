@@ -699,26 +699,30 @@ pub fn is_skipping_eligible_parquet_column(
 ) -> bool {
     use parquet::basic::{LogicalType, Type};
 
-    match (physical_type, logical_type) {
+    matches!(
+        (physical_type, logical_type),
         (
             Type::INT32,
             None | Some(
                 LogicalType::Integer { .. } | LogicalType::Decimal { .. } | LogicalType::Date,
             ),
-        ) => true,
-        (
+        ) | (
             Type::INT64,
             None | Some(
                 LogicalType::Integer { .. }
-                | LogicalType::Decimal { .. }
-                | LogicalType::Timestamp { .. },
+                    | LogicalType::Decimal { .. }
+                    | LogicalType::Timestamp { .. },
             ),
-        ) => true,
-        (Type::FLOAT | Type::DOUBLE, None) => true,
-        (Type::BYTE_ARRAY, Some(LogicalType::String | LogicalType::Decimal { .. })) => true,
-        (Type::FIXED_LEN_BYTE_ARRAY, Some(LogicalType::Decimal { .. })) => true,
-        _ => false,
-    }
+        ) | (Type::FLOAT | Type::DOUBLE, None)
+            | (
+                Type::BYTE_ARRAY,
+                Some(LogicalType::String | LogicalType::Decimal { .. }),
+            )
+            | (
+                Type::FIXED_LEN_BYTE_ARRAY,
+                Some(LogicalType::Decimal { .. })
+            )
+    )
 }
 
 /// Parse a column of `stats` JSON strings into a typed [`StructArray`] that mirrors

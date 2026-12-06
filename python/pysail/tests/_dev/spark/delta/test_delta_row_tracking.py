@@ -1324,8 +1324,7 @@ def test_commit_info_tags_never_serialized_as_null(spark, tmp_path):
             ).collect()
             spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('custom.note' = 'ok')").collect()
             spark.sql(
-                f"REPLACE TABLE {name} USING delta {loc} {props_sql} "
-                "AS SELECT CAST(10 AS BIGINT) AS id, 'z' AS value"
+                f"REPLACE TABLE {name} USING delta {loc} {props_sql} AS SELECT CAST(10 AS BIGINT) AS id, 'z' AS value"
             ).collect()
 
             commits = _commits(path)
