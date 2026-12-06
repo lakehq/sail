@@ -80,9 +80,6 @@ pub struct WriterConfig {
     pub num_indexed_cols: DataSkippingNumIndexedCols,
     /// Specific columns to collect stats from (overrides `num_indexed_cols`)
     pub stats_columns: Option<Vec<ColumnName>>,
-    /// Columns that must always have stats collected (e.g. clustering columns),
-    /// in addition to `stats_columns` or the first `num_indexed_cols` columns.
-    pub required_stats_columns: Vec<ColumnName>,
     /// Pre-computed Delta-schema-level physical stats columns and min/max eligibility.
     pub selected_stats_columns: Option<Vec<SelectedStatsColumn>>,
     /// Top-level data columns that must not appear in Delta stats.
@@ -121,17 +118,10 @@ impl WriterConfig {
             write_batch_size,
             num_indexed_cols,
             stats_columns,
-            required_stats_columns: Vec::new(),
             selected_stats_columns: None,
             stats_excluded_columns,
             variant_shredding,
         }
-    }
-
-    /// Configure columns that must always have statistics collected (such as clustering columns).
-    pub fn with_required_stats_columns(mut self, required_stats_columns: Vec<ColumnName>) -> Self {
-        self.required_stats_columns = required_stats_columns;
-        self
     }
 
     /// Configure pre-computed Delta physical statistics columns and min/max eligibility.
@@ -307,8 +297,7 @@ impl DeltaWriter {
             self.config.num_indexed_cols,
             self.config.stats_columns.clone(),
             self.config.stats_excluded_columns.clone(),
-        )?
-        .with_required_stats_columns(self.config.required_stats_columns.clone());
+        )?;
         if let Some(selected_stats_columns) = self.config.selected_stats_columns.clone() {
             writer = writer.with_selected_stats_columns(selected_stats_columns);
         }
@@ -389,7 +378,6 @@ pub struct PartitionWriter {
     files_written: Vec<Add>,
     num_indexed_cols: DataSkippingNumIndexedCols,
     stats_columns: Option<Vec<ColumnName>>,
-    required_stats_columns: Vec<ColumnName>,
     selected_stats_columns: Option<Vec<SelectedStatsColumn>>,
     stats_excluded_columns: HashSet<String>,
     repeated_null_counts: HashMap<ColumnName, u64>,
@@ -420,7 +408,6 @@ impl PartitionWriter {
             files_written: Vec::new(),
             num_indexed_cols,
             stats_columns,
-            required_stats_columns: Vec::new(),
             selected_stats_columns: None,
             stats_excluded_columns,
             repeated_null_counts: HashMap::new(),
@@ -429,11 +416,6 @@ impl PartitionWriter {
             writer.reset_writer()?;
         }
         Ok(writer)
-    }
-
-    pub fn with_required_stats_columns(mut self, required_stats_columns: Vec<ColumnName>) -> Self {
-        self.required_stats_columns = required_stats_columns;
-        self
     }
 
     pub fn with_selected_stats_columns(
@@ -752,7 +734,6 @@ impl PartitionWriter {
         let selection = StatsSelection {
             num_indexed_cols: self.num_indexed_cols,
             stats_columns: &self.stats_columns,
-            required_stats_columns: &self.required_stats_columns,
             selected_stats_columns: self.selected_stats_columns.as_deref(),
             stats_excluded_columns: &self.stats_excluded_columns,
         };

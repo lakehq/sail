@@ -27,17 +27,7 @@ pub(super) async fn build_truncate_plan(
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     // Validate even empty tables, for which the commit node intentionally skips a commit.
-    let target_schema = snapshot
-        .metadata()
-        .parse_schema()
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    DeltaWriteContext::validate_write_target(
-        Some(snapshot),
-        snapshot.protocol(),
-        snapshot.metadata(),
-        &target_schema,
-        &DeltaOperation::Truncate {},
-    )?;
+    DeltaWriteContext::validate_snapshot_write_target(snapshot, &DeltaOperation::Truncate {})?;
     PROTOCOL
         .check_append_only(snapshot)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
