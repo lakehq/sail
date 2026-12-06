@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use datafusion::arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::plan_datafusion_err;
 use datafusion::logical_expr::LogicalPlan;
@@ -312,7 +312,7 @@ impl SourceInfo {
 
 /// Configuration for synchronizing external catalog table and partition metadata
 /// during a listing file write commit.
-#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct CatalogFileCommit {
     pub catalog_table: Vec<String>,
     pub table_url: String,
@@ -326,6 +326,12 @@ pub struct CatalogFileCommit {
     pub is_existing_table: bool,
     /// Partition column names in table partition key order.
     pub partition_columns: Vec<String>,
+    /// Arrow data types for `partition_columns` in table partition key order.
+    pub partition_column_types: Vec<DataType>,
+    /// Whether ANSI cast semantics apply when normalizing existing catalog partition values.
+    pub ansi_mode: bool,
+    /// Session timezone used when normalizing timestamp partition values.
+    pub session_timezone: String,
     /// Static partition values in table partition key order (`None` for dynamic columns).
     pub static_partition: Vec<Option<String>>,
     /// JSON-serialized `CreateTableOptions` when replacing a Hive-style table on commit.

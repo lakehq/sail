@@ -594,6 +594,7 @@ fn is_csv_writer_compatible_option(key: &str) -> bool {
                 | "escape"
                 | "header"
                 | "nullValue"
+                | "nullRegex"
                 | "lineSep"
                 | "comment"
                 | "compression"
@@ -1024,11 +1025,52 @@ async fn verify_concurrent_partition(
         for (key, value) in &registered.read_options {
             upsert_option(&mut effective_options, key.clone(), value.clone());
         }
+        fn find_csv_option<'a>(
+            options: &'a [(String, String)],
+            canonical: &str,
+        ) -> Option<&'a str> {
+            options
+                .iter()
+                .rev()
+                .find(|(k, _)| canonical_csv_option_name(k) == Some(canonical))
+                .map(|(_, v)| v.as_str())
+        }
+        let effective_null_value = find_csv_option(&effective_options, "nullValue").unwrap_or("");
+        let effective_null_regex = find_csv_option(&effective_options, "nullRegex").unwrap_or("");
+        let writer_null_value = find_csv_option(expected_options, "nullValue").unwrap_or("");
+        if !effective_null_value.is_empty() && !effective_null_regex.is_empty() {
+            return Err(CatalogError::External(format!(
+                "Concurrent Glue partition {:?} sets both CSV 'nullValue' ('{effective_null_value}') \
+                and 'nullRegex' ('{effective_null_regex}')",
+                values
+            )));
+        }
+        let has_active_null_regex = !effective_null_regex.is_empty();
+        if has_active_null_regex {
+            let regex = regex::Regex::new(effective_null_regex).map_err(|e| {
+                CatalogError::External(format!(
+                    "Concurrent Glue partition {:?} has invalid CSV option 'nullRegex' '{effective_null_regex}': {e}",
+                    values
+                ))
+            })?;
+            if !regex.is_match(writer_null_value) {
+                return Err(CatalogError::External(format!(
+                    "Concurrent Glue partition {:?} was registered with incompatible option 'nullRegex' \
+                    (partition expects nullRegex '{effective_null_regex}', writer uses nullValue '{writer_null_value}')",
+                    values
+                )));
+            }
+        }
         for (key, partition_val) in &effective_options {
             if !is_csv_writer_compatible_option(key) {
                 continue;
             }
             let canonical = canonical_csv_option_name(key);
+            if canonical == Some("nullRegex")
+                || (has_active_null_regex && canonical == Some("nullValue"))
+            {
+                continue;
+            }
             let lookup_key = canonical.unwrap_or(key.as_str());
             let writer_val = expected_options
                 .iter()

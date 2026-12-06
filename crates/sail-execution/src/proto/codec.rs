@@ -1744,30 +1744,42 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     },
                     r#gen::FileWriteOverwriteMode::Dynamic => FileWriteOverwriteMode::Dynamic,
                 };
-                let catalog_commit = catalog_commit.map(|commit| CatalogFileCommit {
-                    catalog_table: commit.catalog_table,
-                    table_url: commit.table_url,
-                    write_format: commit.write_format,
-                    write_options: commit
-                        .write_options
-                        .into_iter()
-                        .map(|opt| (opt.key, opt.value))
-                        .collect(),
-                    table_options: commit
-                        .table_options
-                        .into_iter()
-                        .map(|opt| (opt.key, opt.value))
-                        .collect(),
-                    is_existing_table: commit.is_existing_table,
-                    partition_columns: commit.partition_columns,
-                    static_partition: commit
-                        .static_partition
-                        .into_iter()
-                        .map(|item| item.value)
-                        .collect(),
-                    replace_table_json: commit.replace_table_json,
-                    path_glob_filter: commit.path_glob_filter,
-                });
+                let catalog_commit = catalog_commit
+                    .map(|commit| -> Result<_> {
+                        let partition_column_types = commit
+                            .partition_column_types
+                            .into_iter()
+                            .map(|bytes| self.try_decode_data_type(&bytes))
+                            .collect::<Result<Vec<_>>>()?;
+                        Ok(CatalogFileCommit {
+                            catalog_table: commit.catalog_table,
+                            table_url: commit.table_url,
+                            write_format: commit.write_format,
+                            write_options: commit
+                                .write_options
+                                .into_iter()
+                                .map(|opt| (opt.key, opt.value))
+                                .collect(),
+                            table_options: commit
+                                .table_options
+                                .into_iter()
+                                .map(|opt| (opt.key, opt.value))
+                                .collect(),
+                            is_existing_table: commit.is_existing_table,
+                            partition_columns: commit.partition_columns,
+                            partition_column_types,
+                            ansi_mode: commit.ansi_mode,
+                            session_timezone: commit.session_timezone,
+                            static_partition: commit
+                                .static_partition
+                                .into_iter()
+                                .map(|item| item.value)
+                                .collect(),
+                            replace_table_json: commit.replace_table_json,
+                            path_glob_filter: commit.path_glob_filter,
+                        })
+                    })
+                    .transpose()?;
                 Ok(Arc::new(
                     FileWriteCommitExec::new(input, object_store_url, table_path, write_id)
                         .with_overwrite_mode(overwrite_mode)
@@ -1824,30 +1836,42 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     },
                     r#gen::FileWriteOverwriteMode::Dynamic => FileWriteOverwriteMode::Dynamic,
                 };
-                let catalog_commit = catalog_commit.map(|commit| CatalogFileCommit {
-                    catalog_table: commit.catalog_table,
-                    table_url: commit.table_url,
-                    write_format: commit.write_format,
-                    write_options: commit
-                        .write_options
-                        .into_iter()
-                        .map(|opt| (opt.key, opt.value))
-                        .collect(),
-                    table_options: commit
-                        .table_options
-                        .into_iter()
-                        .map(|opt| (opt.key, opt.value))
-                        .collect(),
-                    is_existing_table: commit.is_existing_table,
-                    partition_columns: commit.partition_columns,
-                    static_partition: commit
-                        .static_partition
-                        .into_iter()
-                        .map(|item| item.value)
-                        .collect(),
-                    replace_table_json: commit.replace_table_json,
-                    path_glob_filter: commit.path_glob_filter,
-                });
+                let catalog_commit = catalog_commit
+                    .map(|commit| -> Result<_> {
+                        let partition_column_types = commit
+                            .partition_column_types
+                            .into_iter()
+                            .map(|bytes| self.try_decode_data_type(&bytes))
+                            .collect::<Result<Vec<_>>>()?;
+                        Ok(CatalogFileCommit {
+                            catalog_table: commit.catalog_table,
+                            table_url: commit.table_url,
+                            write_format: commit.write_format,
+                            write_options: commit
+                                .write_options
+                                .into_iter()
+                                .map(|opt| (opt.key, opt.value))
+                                .collect(),
+                            table_options: commit
+                                .table_options
+                                .into_iter()
+                                .map(|opt| (opt.key, opt.value))
+                                .collect(),
+                            is_existing_table: commit.is_existing_table,
+                            partition_columns: commit.partition_columns,
+                            partition_column_types,
+                            ansi_mode: commit.ansi_mode,
+                            session_timezone: commit.session_timezone,
+                            static_partition: commit
+                                .static_partition
+                                .into_iter()
+                                .map(|item| item.value)
+                                .collect(),
+                            replace_table_json: commit.replace_table_json,
+                            path_glob_filter: commit.path_glob_filter,
+                        })
+                    })
+                    .transpose()?;
                 Ok(Arc::new(StagedFileWriteCommitExec::new(
                     input,
                     object_store_url,
@@ -4355,38 +4379,51 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     (r#gen::FileWriteOverwriteMode::Dynamic as i32, String::new())
                 }
             };
-            let catalog_commit = commit.catalog_commit().map(|c| r#gen::CatalogFileCommit {
-                catalog_table: c.catalog_table.clone(),
-                table_url: c.table_url.clone(),
-                write_format: c.write_format.clone(),
-                write_options: c
-                    .write_options
-                    .iter()
-                    .map(|(key, value)| r#gen::CatalogWriteOption {
-                        key: key.clone(),
-                        value: value.clone(),
+            let catalog_commit = commit
+                .catalog_commit()
+                .map(|c| -> Result<_> {
+                    let partition_column_types = c
+                        .partition_column_types
+                        .iter()
+                        .map(|dt| self.try_encode_data_type(dt))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(r#gen::CatalogFileCommit {
+                        catalog_table: c.catalog_table.clone(),
+                        table_url: c.table_url.clone(),
+                        write_format: c.write_format.clone(),
+                        write_options: c
+                            .write_options
+                            .iter()
+                            .map(|(key, value)| r#gen::CatalogWriteOption {
+                                key: key.clone(),
+                                value: value.clone(),
+                            })
+                            .collect(),
+                        table_options: c
+                            .table_options
+                            .iter()
+                            .map(|(key, value)| r#gen::CatalogWriteOption {
+                                key: key.clone(),
+                                value: value.clone(),
+                            })
+                            .collect(),
+                        is_existing_table: c.is_existing_table,
+                        partition_columns: c.partition_columns.clone(),
+                        partition_column_types,
+                        ansi_mode: c.ansi_mode,
+                        session_timezone: c.session_timezone.clone(),
+                        static_partition: c
+                            .static_partition
+                            .iter()
+                            .map(|value| r#gen::OptionalPartitionValue {
+                                value: value.clone(),
+                            })
+                            .collect(),
+                        replace_table_json: c.replace_table_json.clone(),
+                        path_glob_filter: c.path_glob_filter.clone(),
                     })
-                    .collect(),
-                table_options: c
-                    .table_options
-                    .iter()
-                    .map(|(key, value)| r#gen::CatalogWriteOption {
-                        key: key.clone(),
-                        value: value.clone(),
-                    })
-                    .collect(),
-                is_existing_table: c.is_existing_table,
-                partition_columns: c.partition_columns.clone(),
-                static_partition: c
-                    .static_partition
-                    .iter()
-                    .map(|value| r#gen::OptionalPartitionValue {
-                        value: value.clone(),
-                    })
-                    .collect(),
-                replace_table_json: c.replace_table_json.clone(),
-                path_glob_filter: c.path_glob_filter.clone(),
-            });
+                })
+                .transpose()?;
             NodeKind::FileWriteCommit(r#gen::FileWriteCommitExecNode {
                 input: try_encode_physical_plan_with_converter(
                     self,
@@ -4428,38 +4465,51 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     (r#gen::FileWriteOverwriteMode::Dynamic as i32, String::new())
                 }
             };
-            let catalog_commit = commit.catalog_commit().map(|c| r#gen::CatalogFileCommit {
-                catalog_table: c.catalog_table.clone(),
-                table_url: c.table_url.clone(),
-                write_format: c.write_format.clone(),
-                write_options: c
-                    .write_options
-                    .iter()
-                    .map(|(key, value)| r#gen::CatalogWriteOption {
-                        key: key.clone(),
-                        value: value.clone(),
+            let catalog_commit = commit
+                .catalog_commit()
+                .map(|c| -> Result<_> {
+                    let partition_column_types = c
+                        .partition_column_types
+                        .iter()
+                        .map(|dt| self.try_encode_data_type(dt))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(r#gen::CatalogFileCommit {
+                        catalog_table: c.catalog_table.clone(),
+                        table_url: c.table_url.clone(),
+                        write_format: c.write_format.clone(),
+                        write_options: c
+                            .write_options
+                            .iter()
+                            .map(|(key, value)| r#gen::CatalogWriteOption {
+                                key: key.clone(),
+                                value: value.clone(),
+                            })
+                            .collect(),
+                        table_options: c
+                            .table_options
+                            .iter()
+                            .map(|(key, value)| r#gen::CatalogWriteOption {
+                                key: key.clone(),
+                                value: value.clone(),
+                            })
+                            .collect(),
+                        is_existing_table: c.is_existing_table,
+                        partition_columns: c.partition_columns.clone(),
+                        partition_column_types,
+                        ansi_mode: c.ansi_mode,
+                        session_timezone: c.session_timezone.clone(),
+                        static_partition: c
+                            .static_partition
+                            .iter()
+                            .map(|value| r#gen::OptionalPartitionValue {
+                                value: value.clone(),
+                            })
+                            .collect(),
+                        replace_table_json: c.replace_table_json.clone(),
+                        path_glob_filter: c.path_glob_filter.clone(),
                     })
-                    .collect(),
-                table_options: c
-                    .table_options
-                    .iter()
-                    .map(|(key, value)| r#gen::CatalogWriteOption {
-                        key: key.clone(),
-                        value: value.clone(),
-                    })
-                    .collect(),
-                is_existing_table: c.is_existing_table,
-                partition_columns: c.partition_columns.clone(),
-                static_partition: c
-                    .static_partition
-                    .iter()
-                    .map(|value| r#gen::OptionalPartitionValue {
-                        value: value.clone(),
-                    })
-                    .collect(),
-                replace_table_json: c.replace_table_json.clone(),
-                path_glob_filter: c.path_glob_filter.clone(),
-            });
+                })
+                .transpose()?;
             NodeKind::StagedFileWriteCommit(r#gen::StagedFileWriteCommitExecNode {
                 input: try_encode_physical_plan_with_converter(
                     self,
@@ -11007,6 +11057,9 @@ mod tests {
             table_options: vec![("delimiter".into(), ",".into())],
             is_existing_table: true,
             partition_columns: vec!["p1".into(), "p2".into()],
+            partition_column_types: vec![DataType::Int32, DataType::Utf8],
+            ansi_mode: true,
+            session_timezone: "UTC".into(),
             static_partition: vec![Some("1".into()), None],
             replace_table_json: Some("{\"mode\":\"CreateOrReplace\"}".into()),
             path_glob_filter: Some("*.csv.gz".into()),

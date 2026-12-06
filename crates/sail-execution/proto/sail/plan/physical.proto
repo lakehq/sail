@@ -1170,6 +1170,9 @@ message CatalogFileCommit {
   repeated CatalogWriteOption table_options = 8;
   bool is_existing_table = 9;
   optional string path_glob_filter = 10;
+  repeated bytes partition_column_types = 11;
+  bool ansi_mode = 12;
+  string session_timezone = 13;
 }
 
 message StreamCollectorExecNode {

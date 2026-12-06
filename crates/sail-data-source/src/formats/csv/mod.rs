@@ -110,11 +110,28 @@ impl FormatFactory for CsvFormatFactory {
     ) -> Result<Vec<(String, String)>> {
         let mut table_options = Self::write(ctx, options.clone())?.catalog_write_options();
         let read_format = Self::read(ctx, options)?;
+        if !read_format.options.null_value.is_empty() && !read_format.options.null_regex.is_empty()
+        {
+            return Err(DataFusionError::from(
+                crate::error::DataSourceError::InvalidOption {
+                    key: "null_value/null_regex".to_string(),
+                    value: "CSV `null_value` and `null_regex` cannot be both set".to_string(),
+                    cause: None,
+                },
+            ));
+        }
         if let Some(line_sep) = read_format.options.line_sep {
             upsert_catalog_option(&mut table_options, "lineSep", line_sep.to_string());
         }
         if let Some(comment) = read_format.options.comment {
             upsert_catalog_option(&mut table_options, "comment", comment.to_string());
+        }
+        if !read_format.options.null_regex.is_empty() {
+            upsert_catalog_option(
+                &mut table_options,
+                "nullRegex",
+                read_format.options.null_regex,
+            );
         }
         Ok(table_options)
     }

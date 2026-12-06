@@ -2044,3 +2044,354 @@ def test_csv_null_value_round_trip_string_and_typed(spark, moto_endpoint, tmp_pa
         )
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {str_table}")
+
+
+def test_csv_null_regex_write_compatibility(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+
+    def _row_sort_key(row):
+        return tuple((v is None, "" if v is None else v) for v in row)
+
+    # 1. Table with option.nullRegex='^NA$' rejects default writer nullValue='' before publishing.
+    table_name = "csv_null_regex_table"
+    table = f"test_db.{table_name}"
+    table_dir = tmp_path / table_name
+    p1_dir = table_dir / "p=1"
+    p1_dir.mkdir(parents=True)
+    (p1_dir / "data.csv").write_text("a,NA\n", encoding="utf-8")
+
+    try:
+        glue.create_table(
+            DatabaseName="test_db",
+            TableInput={
+                "Name": table_name,
+                "TableType": "EXTERNAL_TABLE",
+                "Parameters": {
+                    "classification": "csv",
+                    "option.nullRegex": "^NA$",
+                },
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "k", "Type": "string"},
+                        {"Name": "v", "Type": "string"},
+                    ],
+                    "Location": f"file://{table_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ","},
+                    },
+                },
+                "PartitionKeys": [{"Name": "p", "Type": "string"}],
+            },
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=table_name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "k", "Type": "string"},
+                        {"Name": "v", "Type": "string"},
+                    ],
+                    "Location": f"file://{p1_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ","},
+                    },
+                },
+            },
+        )
+
+        assert spark.table(table).collect() == [("a", None, "1")]
+
+        with pytest.raises(Exception, match="nullRegex"):
+            spark.sql(f"INSERT INTO {table} VALUES ('b', NULL, '1')")
+        with pytest.raises(Exception, match="nullRegex"):
+            spark.sql(f"INSERT INTO {table} VALUES ('b', NULL, '2')")
+
+        # No files were published to existing or new partition directories.
+        assert sorted(p.name for p in p1_dir.iterdir()) == ["data.csv"]
+        assert not (table_dir / "p=2").exists()
+        assert spark.table(table).collect() == [("a", None, "1")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+    # 2. Partition-level SerDe nullRegex='^NA$' rejects writes to that partition only.
+    part_name = "csv_null_regex_partition"
+    part_table = f"test_db.{part_name}"
+    part_dir = tmp_path / part_name
+    part_p1 = part_dir / "p=1"
+    part_p2 = part_dir / "p=2"
+    part_p1.mkdir(parents=True)
+    part_p2.mkdir(parents=True)
+    (part_p1 / "data.csv").write_text("a,NA\n", encoding="utf-8")
+    (part_p2 / "data.csv").write_text("b,\n", encoding="utf-8")
+
+    try:
+        glue.create_table(
+            DatabaseName="test_db",
+            TableInput={
+                "Name": part_name,
+                "TableType": "EXTERNAL_TABLE",
+                "Parameters": {"classification": "csv"},
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "k", "Type": "string"},
+                        {"Name": "v", "Type": "string"},
+                    ],
+                    "Location": f"file://{part_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ","},
+                    },
+                },
+                "PartitionKeys": [{"Name": "p", "Type": "string"}],
+            },
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=part_name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "k", "Type": "string"},
+                        {"Name": "v", "Type": "string"},
+                    ],
+                    "Location": f"file://{part_p1}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ",", "nullRegex": "^NA$"},
+                    },
+                },
+            },
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=part_name,
+            PartitionInput={
+                "Values": ["2"],
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "k", "Type": "string"},
+                        {"Name": "v", "Type": "string"},
+                    ],
+                    "Location": f"file://{part_p2}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ","},
+                    },
+                },
+            },
+        )
+
+        with pytest.raises(Exception, match="nullRegex"):
+            spark.sql(f"INSERT INTO {part_table} VALUES ('x', NULL, '1')")
+        assert sorted(p.name for p in part_p1.iterdir()) == ["data.csv"]
+
+        spark.sql(f"INSERT INTO {part_table} VALUES ('c', NULL, '2')")
+        assert sorted(spark.table(part_table).collect(), key=_row_sort_key) == sorted(
+            [("a", None, "1"), ("b", None, "2"), ("c", None, "2")],
+            key=_row_sort_key,
+        )
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {part_table}")
+
+    # 3. Table with nullRegex matching empty string allows writes and reads NULL back as None.
+    compat_name = "csv_null_regex_empty_compat"
+    compat_table = f"test_db.{compat_name}"
+    compat_dir = tmp_path / compat_name
+    try:
+        spark.sql(
+            f"CREATE TABLE {compat_table} (k STRING, v STRING) USING csv "
+            f"OPTIONS (nullRegex '^$|^NA$') LOCATION '{compat_dir}'"
+        )
+        spark.sql(f"INSERT INTO {compat_table} VALUES ('a', NULL), ('b', 'ok')")
+        assert sorted(spark.table(compat_table).collect(), key=_row_sort_key) == sorted(
+            [("a", None), ("b", "ok")],
+            key=_row_sort_key,
+        )
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {compat_table}")
+
+    # 4. CTAS with incompatible nullRegex is rejected before publishing files.
+    ctas_name = "csv_null_regex_ctas_reject"
+    ctas_table = f"test_db.{ctas_name}"
+    ctas_dir = tmp_path / ctas_name
+    try:
+        with pytest.raises(Exception, match="nullRegex"):
+            spark.sql(
+                f"CREATE TABLE {ctas_table} USING csv OPTIONS (nullRegex '^NA$') "
+                f"LOCATION '{ctas_dir}' AS SELECT 'a' AS k, CAST(NULL AS STRING) AS v"
+            )
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {ctas_table}")
+
+
+def test_typed_glue_partition_matching_with_non_canonical_keys(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+
+    # 1. Single INT partition registered as '007': static overwrite, append, and dynamic overwrite.
+    table_name = "typed_int_partition_007"
+    table = f"test_db.{table_name}"
+    table_dir = tmp_path / table_name
+    p007_dir = table_dir / "p=007"
+    p008_dir = table_dir / "p=008"
+    p007_dir.mkdir(parents=True)
+    p008_dir.mkdir(parents=True)
+    spark.createDataFrame([(1,)], ["id"]).write.mode("overwrite").parquet(str(p007_dir))
+    spark.createDataFrame([(100,)], ["id"]).write.mode("overwrite").parquet(str(p008_dir))
+
+    def _register_parquet_partition(tbl_name, values, loc):
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=tbl_name,
+            PartitionInput={
+                "Values": values,
+                "StorageDescriptor": {
+                    "Columns": [{"Name": "id", "Type": "bigint"}],
+                    "Location": f"file://{loc}",
+                    "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+                    },
+                },
+            },
+        )
+
+    try:
+        glue.create_table(
+            DatabaseName="test_db",
+            TableInput={
+                "Name": table_name,
+                "TableType": "EXTERNAL_TABLE",
+                "Parameters": {"classification": "parquet"},
+                "StorageDescriptor": {
+                    "Columns": [{"Name": "id", "Type": "bigint"}],
+                    "Location": f"file://{table_dir}",
+                    "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+                    },
+                },
+                "PartitionKeys": [{"Name": "p", "Type": "int"}],
+            },
+        )
+        _register_parquet_partition(table_name, ["007"], p007_dir)
+        _register_parquet_partition(table_name, ["008"], p008_dir)
+
+        assert sorted(spark.sql(f"SELECT id, p FROM {table} WHERE p = 7").collect()) == [(1, 7)]
+
+        # Static overwrite replaces p=007 in place without creating a duplicate '7' partition.
+        spark.sql(f"INSERT OVERWRITE {table} PARTITION (p = 7) VALUES (2)")
+        assert sorted(spark.sql(f"SELECT id, p FROM {table} WHERE p = 7").collect()) == [(2, 7)]
+        assert sorted(spark.sql(f"SELECT id, p FROM {table}").collect()) == [(2, 7), (100, 8)]
+        parts = sorted(
+            p["Values"] for p in glue.get_partitions(DatabaseName="test_db", TableName=table_name)["Partitions"]
+        )
+        assert parts == [["007"], ["008"]]
+
+        # Append into p=7 reuses '007' without creating a duplicate '7' partition.
+        spark.sql(f"INSERT INTO {table} VALUES (3, 7)")
+        assert sorted(spark.sql(f"SELECT id, p FROM {table} WHERE p = 7").collect()) == [
+            (2, 7),
+            (3, 7),
+        ]
+        parts = sorted(
+            p["Values"] for p in glue.get_partitions(DatabaseName="test_db", TableName=table_name)["Partitions"]
+        )
+        assert parts == [["007"], ["008"]]
+
+        # Dynamic overwrite replaces p=007 and leaves p=008 untouched.
+        prev_mode = spark.conf.get("spark.sql.sources.partitionOverwriteMode", "static")
+        try:
+            spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+            spark.sql(f"INSERT OVERWRITE {table} VALUES (4, 7)")
+        finally:
+            spark.conf.set("spark.sql.sources.partitionOverwriteMode", prev_mode)
+        assert sorted(spark.sql(f"SELECT id, p FROM {table}").collect()) == [(4, 7), (100, 8)]
+
+        # If duplicate normalized aliases ('007' and '7') both exist, overwrite drops the duplicate.
+        p7_dup_dir = table_dir / "p=7_dup"
+        p7_dup_dir.mkdir(parents=True)
+        spark.createDataFrame([(999,)], ["id"]).write.mode("overwrite").parquet(str(p7_dup_dir))
+        _register_parquet_partition(table_name, ["7"], p7_dup_dir)
+        assert sorted(spark.sql(f"SELECT id, p FROM {table} WHERE p = 7").collect()) == [
+            (4, 7),
+            (999, 7),
+        ]
+
+        spark.sql(f"INSERT OVERWRITE {table} PARTITION (p = 7) VALUES (5)")
+        assert sorted(spark.sql(f"SELECT id, p FROM {table} WHERE p = 7").collect()) == [(5, 7)]
+        assert sorted(spark.sql(f"SELECT id, p FROM {table}").collect()) == [(5, 7), (100, 8)]
+        parts = sorted(
+            p["Values"] for p in glue.get_partitions(DatabaseName="test_db", TableName=table_name)["Partitions"]
+        )
+        assert parts == [["008"], ["7"]]
+        assert not [p for p in p007_dir.iterdir() if p.suffix == ".parquet"]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+    # 2. Composite (p INT, q STRING): partial static overwrite drops non-canonical '007' subpartitions.
+    comp_name = "typed_composite_partition_007"
+    comp_table = f"test_db.{comp_name}"
+    comp_dir = tmp_path / comp_name
+    p007_a = comp_dir / "p=007" / "q=a"
+    p007_b = comp_dir / "p=007" / "q=b"
+    p008_a = comp_dir / "p=008" / "q=a"
+    for d, val in [(p007_a, 1), (p007_b, 2), (p008_a, 3)]:
+        d.mkdir(parents=True)
+        spark.createDataFrame([(val,)], ["id"]).write.mode("overwrite").parquet(str(d))
+
+    try:
+        glue.create_table(
+            DatabaseName="test_db",
+            TableInput={
+                "Name": comp_name,
+                "TableType": "EXTERNAL_TABLE",
+                "Parameters": {"classification": "parquet"},
+                "StorageDescriptor": {
+                    "Columns": [{"Name": "id", "Type": "bigint"}],
+                    "Location": f"file://{comp_dir}",
+                    "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+                    },
+                },
+                "PartitionKeys": [
+                    {"Name": "p", "Type": "int"},
+                    {"Name": "q", "Type": "string"},
+                ],
+            },
+        )
+        _register_parquet_partition(comp_name, ["007", "a"], p007_a)
+        _register_parquet_partition(comp_name, ["007", "b"], p007_b)
+        _register_parquet_partition(comp_name, ["008", "a"], p008_a)
+
+        spark.sql(f"INSERT OVERWRITE {comp_table} PARTITION (p = 7, q) VALUES (10, 'c')")
+        assert sorted(spark.sql(f"SELECT id, p, q FROM {comp_table}").collect()) == [
+            (3, 8, "a"),
+            (10, 7, "c"),
+        ]
+        parts = sorted(
+            p["Values"] for p in glue.get_partitions(DatabaseName="test_db", TableName=comp_name)["Partitions"]
+        )
+        assert parts == [["008", "a"], ["7", "c"]]
+        assert not [p for p in p007_a.iterdir() if p.suffix == ".parquet"]
+        assert not [p for p in p007_b.iterdir() if p.suffix == ".parquet"]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {comp_table}")

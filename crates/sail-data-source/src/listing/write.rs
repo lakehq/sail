@@ -22,6 +22,7 @@ pub struct FileWriteOptions {
     pub format: Arc<dyn WriteFormat>,
     pub url: Url,
     pub overwrite: FileWriteOverwriteMode,
+    #[educe(PartialOrd(ignore))]
     pub catalog_commit: Option<CatalogFileCommit>,
     pub partition_by: Vec<CatalogPartitionField>,
     pub sort_by: Vec<Sort>,

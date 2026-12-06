@@ -935,6 +935,27 @@ impl PlanResolver<'_> {
                 .iter()
                 .map(|field| field.column.clone())
                 .collect();
+            let partition_column_types: Vec<DataType> = partition_columns
+                .iter()
+                .map(|col_name| {
+                    let fields = sink_info.input.schema().fields();
+                    fields
+                        .iter()
+                        .find(|field| field.name() == col_name)
+                        .or_else(|| {
+                            let target = col_name.to_lowercase();
+                            fields
+                                .iter()
+                                .find(|field| field.name().to_lowercase() == target)
+                        })
+                        .map(|field| field.data_type().clone())
+                        .ok_or_else(|| {
+                            PlanError::internal(format!(
+                                "partition column missing from write input schema: {col_name}"
+                            ))
+                        })
+                })
+                .collect::<PlanResult<_>>()?;
             if static_partition_filter.len() != partition_columns.len() {
                 static_partition_filter = vec![None; partition_columns.len()];
             }
@@ -949,6 +970,9 @@ impl PlanResolver<'_> {
                 table_options: vec![],
                 is_existing_table: is_existing_catalog_table,
                 partition_columns,
+                partition_column_types,
+                ansi_mode: self.config.ansi_mode,
+                session_timezone: self.config.session_timezone.to_string(),
                 static_partition: static_partition_filter,
                 replace_table_json: deferred_replace_table_json,
                 path_glob_filter: None,
