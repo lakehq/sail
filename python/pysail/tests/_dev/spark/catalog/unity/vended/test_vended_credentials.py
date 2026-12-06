@@ -1021,3 +1021,61 @@ def test_split_not_issued_cold_rw_and_r_403_recovers_on_next_write(
         proxy.read_override = None
         session.sql(f"INSERT INTO {table} VALUES (2, 'recovered')").collect()
         assert session.sql(f"SELECT id, val FROM {table} ORDER BY id").collect() == [(1, "init"), (2, "recovered")]
+
+
+def test_vended_credentials_default_disabled_skips_uc_vending_and_uses_ambient_credentials(
+    spark: SparkSession,
+    sail_mode: SailMode,
+    vended_storage: VendedStorage,
+    vended_unity_url: str,
+):
+    """When `vended_credentials` is omitted (default false), Sail skips UC credential vending
+    (`GET /delta/v1/.../credentials` and `POST /temporary-table-credentials` == 0) and accesses
+    storage directly with ambient credentials."""
+    table = _table()
+    ctas_table = _table()
+    spark.sql(f"CREATE TABLE {table} (id INT, val STRING) USING DELTA")
+    spark.sql(f"INSERT INTO {table} VALUES (1, 'init')")
+    prefix = _prefix(vended_unity_url, table)
+
+    with (
+        unity_rbac_proxy(vended_unity_url) as proxy,
+        unity_vended_server(
+            proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            ambient_credentials=(STORE_USER, STORE_PASSWORD),
+            vended_credentials=None,
+        ) as remote_default,
+        spark_session_factory(remote_default) as sessions,
+    ):
+        session = sessions.create()
+        mark = _mark(vended_storage)
+        assert session.sql(f"SELECT id, val FROM {table} ORDER BY id").collect() == [(1, "init")]
+        session.sql(f"INSERT INTO {table} VALUES (2, 'ambient')").collect()
+        assert session.sql(f"SELECT id, val FROM {table} ORDER BY id").collect() == [(1, "init"), (2, "ambient")]
+        session.sql(f"CREATE TABLE {ctas_table} USING DELTA AS SELECT id, val FROM {table}").collect()
+        assert session.sql(f"SELECT id, val FROM {ctas_table} ORDER BY id").collect() == [(1, "init"), (2, "ambient")]
+
+        assert proxy.snapshot_credential_requests() == [], proxy.snapshot_credential_requests()
+        issued, sent = _usage(vended_storage, prefix, mark)
+        assert issued == [], f"expected no STS credentials issued for {table}, got {issued}"
+        assert sent, f"expected ambient storage requests for {table}"
+        assert {entry[3] for entry in sent} == {STORE_USER}, sent
+
+    # Negative control: with default `vended_credentials=false` and zero ambient credentials,
+    # Sail still skips UC credential vending and fails on storage access.
+    with (
+        unity_rbac_proxy(vended_unity_url) as proxy_no_ambient,
+        unity_vended_server(
+            proxy_no_ambient.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            vended_credentials=None,
+        ) as remote_no_ambient,
+        spark_session_factory(remote_no_ambient) as sessions,
+    ):
+        session = sessions.create()
+        with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential|denied"):
+            session.sql(f"SELECT * FROM {table}").collect()
+        assert proxy_no_ambient.snapshot_credential_requests() == [], proxy_no_ambient.snapshot_credential_requests()

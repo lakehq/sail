@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::cmp::Ordering;
-use std::hash::{Hash, Hasher};
-
 use serde::{Deserialize, Serialize};
 
 use super::delta::DeltaCatalogState;
-use super::storage_credential::TableAccessCleanup;
+
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CatalogProviderId(pub String);
 
@@ -229,7 +226,7 @@ pub enum LocationPolicyDecision {
     Unknown,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct LakehouseExecutionContext {
     pub catalog_provider_id: CatalogProviderId,
     pub catalog_table: Vec<String>,
@@ -251,96 +248,6 @@ pub struct LakehouseExecutionContext {
     /// table was resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta: Option<DeltaCatalogState>,
-    /// Runtime RAII cleanup handle (for example, evicting staged storage credentials
-    /// when a staged write finishes or its plan is dropped without executing).
-    /// Never serialized into plans and excluded from structural equality, hashing,
-    /// ordering, and explain output.
-    #[serde(skip)]
-    pub access_cleanup: Option<TableAccessCleanup>,
-}
-
-#[derive(PartialEq, Eq, Hash, PartialOrd)]
-struct LakehouseExecutionStructuralFields<'a> {
-    catalog_provider_id: &'a CatalogProviderId,
-    catalog_table: &'a Vec<String>,
-    table_identity: &'a CatalogTableIdentity,
-    operation: &'a LakehouseOperation,
-    format: &'a LakehouseFormat,
-    authority: &'a LakehouseAuthority,
-    pointer: &'a MetadataPointerAuthority,
-    commit: &'a CommitAuthority,
-    scan: &'a ScanAuthority,
-    access_session: &'a Option<TableAccessSessionRef>,
-    rest_session: &'a Option<IcebergRestTableSessionRef>,
-    versioned_catalog: &'a Option<VersionedCatalogContext>,
-    cross_format: &'a Option<CrossFormatMetadata>,
-    governance: &'a Option<GovernanceContext>,
-    capability_fingerprint: &'a CapabilityFingerprint,
-    delta: &'a Option<DeltaCatalogState>,
-}
-
-impl LakehouseExecutionContext {
-    #[inline]
-    fn structural_fields(&self) -> LakehouseExecutionStructuralFields<'_> {
-        let Self {
-            catalog_provider_id,
-            catalog_table,
-            table_identity,
-            operation,
-            format,
-            authority,
-            pointer,
-            commit,
-            scan,
-            access_session,
-            rest_session,
-            versioned_catalog,
-            cross_format,
-            governance,
-            capability_fingerprint,
-            delta,
-            access_cleanup: _,
-        } = self;
-        LakehouseExecutionStructuralFields {
-            catalog_provider_id,
-            catalog_table,
-            table_identity,
-            operation,
-            format,
-            authority,
-            pointer,
-            commit,
-            scan,
-            access_session,
-            rest_session,
-            versioned_catalog,
-            cross_format,
-            governance,
-            capability_fingerprint,
-            delta,
-        }
-    }
-}
-
-impl PartialEq for LakehouseExecutionContext {
-    fn eq(&self, other: &Self) -> bool {
-        self.structural_fields() == other.structural_fields()
-    }
-}
-
-impl Eq for LakehouseExecutionContext {}
-
-impl Hash for LakehouseExecutionContext {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.structural_fields().hash(state);
-    }
-}
-
-impl PartialOrd for LakehouseExecutionContext {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        self.structural_fields()
-            .partial_cmp(&other.structural_fields())
-    }
 }
 
 // The context is shown in query plans, where the state of a Delta table in its catalog is
@@ -364,7 +271,6 @@ impl std::fmt::Debug for LakehouseExecutionContext {
             governance,
             capability_fingerprint,
             delta,
-            access_cleanup: _,
         } = self;
         let mut out = f.debug_struct("LakehouseExecutionContext");
         out.field("catalog_provider_id", catalog_provider_id)
@@ -494,7 +400,6 @@ impl LakehouseExecutionContext {
             governance: None,
             capability_fingerprint: CapabilityFingerprint(fingerprint),
             delta: None,
-            access_cleanup: None,
         }
     }
 
@@ -506,22 +411,6 @@ impl LakehouseExecutionContext {
         let mut context = self.clone();
         context.operation = operation;
         context
-    }
-
-    /// Returns the context with what the catalog told about the Delta table when it
-    /// resolved the table as the `resolved` context, when the context is of the same
-    /// table of the catalog and does not have it.
-    pub fn with_catalog_state_of(mut self, resolved: Option<&Self>) -> Self {
-        if let Some(resolved) = resolved
-            && self.delta.is_none()
-            && self.table_identity.table_id.is_some()
-            && self.table_identity == resolved.table_identity
-            && self.catalog_provider_id == resolved.catalog_provider_id
-            && self.catalog_table == resolved.catalog_table
-        {
-            self.delta = resolved.delta.clone();
-        }
-        self
     }
 }
 

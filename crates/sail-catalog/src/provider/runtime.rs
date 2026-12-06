@@ -16,10 +16,11 @@ use super::{
 };
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
-    BeginTableAccessRequest, DeltaCommitOutcome, DeltaRatifiedCommitRequest,
-    DeltaRatifiedCommitResponse, LakehouseCapability, LakehouseCommitOutcome,
-    LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
-    LakehouseScanPlanningRequest, LakehouseScanPlanningResponse, ResolveLakehouseTableRequest,
+    BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
+    DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
+    LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
+    LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
+    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
     StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
     TableStorageCredentialsUpdate,
 };
@@ -192,6 +193,38 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.run_commit(move |inner| async move {
             inner
                 .register_iceberg_table(&database, &table, &metadata_file)
+                .await
+        })
+        .await
+    }
+
+    async fn register_staged_delta_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: RegisterStagedDeltaTableRequest,
+    ) -> CatalogResult<TableStatus> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_commit(move |inner| async move {
+            inner
+                .register_staged_delta_table(&database, &table, request)
+                .await
+        })
+        .await
+    }
+
+    async fn prepare_delta_in_place_replace(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: DeltaInPlaceReplaceRequest,
+    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_write("prepare_delta_in_place_replace", move |inner| async move {
+            inner
+                .prepare_delta_in_place_replace(&database, &table, request)
                 .await
         })
         .await

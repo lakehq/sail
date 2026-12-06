@@ -22,7 +22,7 @@ use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, TableSource};
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
+use crate::catalog::{CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext};
 use crate::extension::SessionExtension;
 use crate::lakesource::{LakeSource, LakeSourceCreateTableColumn};
 use crate::logical_expr::ExprWithSource;
@@ -197,6 +197,8 @@ pub struct TableDefinitionReplace {
     pub properties: Vec<(String, String)>,
     pub partition_by: Vec<CatalogPartitionField>,
     pub replace_metadata: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_catalog_schema: Option<ExistingCatalogSchema>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
@@ -542,38 +544,6 @@ pub fn find_path_in_options(options: &[OptionLayer]) -> Option<String> {
     find("path")
         .filter(|v| !v.trim().is_empty())
         .or_else(|| find("location").filter(|v| !v.trim().is_empty()))
-}
-
-/// Runs any deferred table access cleanups attached to a write node's execution context
-/// or staged create / replacement mode.
-pub fn run_write_access_cleanups(
-    lakehouse_table: Option<&LakehouseExecutionContext>,
-    mode: &SinkMode,
-) {
-    if let Some(cleanup) = lakehouse_table.and_then(|execution| execution.access_cleanup.as_ref()) {
-        cleanup.run_now();
-    }
-    match mode {
-        SinkMode::ReplaceTable(replacement) => {
-            if let Some(cleanup) = replacement
-                .authority
-                .execution()
-                .and_then(|execution| execution.access_cleanup.as_ref())
-            {
-                cleanup.run_now();
-            }
-        }
-        SinkMode::CreateStagedTable { info, .. } => {
-            if let Some(cleanup) = info
-                .lakehouse_table
-                .as_ref()
-                .and_then(|execution| execution.access_cleanup.as_ref())
-            {
-                cleanup.run_now();
-            }
-        }
-        _ => {}
-    }
 }
 
 /// The kind of row-level DML command being executed.

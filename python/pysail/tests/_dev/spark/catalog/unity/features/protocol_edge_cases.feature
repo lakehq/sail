@@ -104,3 +104,48 @@ Feature: Unity Catalog protocol edge cases against real Unity Catalog servers
     Then query result ordered
       | id | val    |
       | 7  | future |
+
+  Scenario: Unknown FUTURE_FORMAT data_source_format succeeds in SHOW TABLES and fails cleanly on SELECT
+    Given real Unity Catalog external Delta table "future_fmt_tbl" in schema "bdd_future_fmt" has proxied data_source_format "FUTURE_FORMAT"
+    When query
+      """
+      SHOW TABLES IN bdd_future_fmt
+      """
+    Then query result
+      | database                         | tableName      | isTemporary |
+      | sail_test_catalog.bdd_future_fmt | future_fmt_tbl | false       |
+    When query
+      """
+      SELECT * FROM bdd_future_fmt.future_fmt_tbl
+      """
+    Then query error (?i)FUTURE_FORMAT|unsupported|not supported|unknown
+
+  Scenario: GEOMETRY unknown column type and lowercase variant type_name deserialize cleanly in TableInfo
+    Given real Unity Catalog Delta and Parquet tables with proxied GEOMETRY and lowercase variant columns exist in schema "bdd_geom_var"
+    When query
+      """
+      SHOW TABLES IN bdd_geom_var
+      """
+    Then query result
+      | database                       | tableName         | isTemporary |
+      | sail_test_catalog.bdd_geom_var | geom_var_delta    | false       |
+      | sail_test_catalog.bdd_geom_var | geom_parquet      | false       |
+      | sail_test_catalog.bdd_geom_var | var_lower_parquet | false       |
+    When query
+      """
+      DESCRIBE TABLE bdd_geom_var.var_lower_parquet
+      """
+    Then query result row where "col_name" is "id" has "data_type" equal to "int"
+    Then query result row where "col_name" is "v_lower" has "data_type" equal to "variant"
+    When query
+      """
+      SELECT id, label FROM bdd_geom_var.geom_var_delta ORDER BY id
+      """
+    Then query result ordered
+      | id | label |
+      | 1  | ok    |
+    When query
+      """
+      SELECT * FROM bdd_geom_var.geom_parquet
+      """
+    Then query error (?i)GEOMETRY|unsupported|unknown

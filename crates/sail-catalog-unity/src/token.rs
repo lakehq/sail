@@ -5,11 +5,18 @@
 // SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
+use std::borrow::Borrow;
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
+
+/// Maximum proactive refresh margin before token expiry.
+///
+/// Actual refresh margin is clamped to `min(MAX_REFRESH_MARGIN, ttl / 4)` so short-lived
+/// tokens still benefit from caching instead of refetching on every request.
+const MAX_REFRESH_MARGIN: Duration = Duration::from_secs(300);
 
 /// A temporary authentication token with an associated expiry
 #[derive(Clone)]
@@ -32,11 +39,26 @@ impl<T> Debug for TemporaryToken<T> {
     }
 }
 
+#[derive(Clone)]
+struct CachedToken<T> {
+    token: T,
+    refresh_at: Option<Instant>,
+}
+
+impl<T> Debug for CachedToken<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedToken")
+            .field("token", &"[REDACTED]")
+            .field("refresh_at", &self.refresh_at)
+            .finish()
+    }
+}
+
 /// Provides [`TokenCache::get_or_insert_with`] which can be used to cache a
 /// [`TemporaryToken`] based on its expiry
 #[derive(Debug)]
 pub struct TokenCache<T> {
-    cache: Mutex<Option<TemporaryToken<T>>>,
+    cache: Mutex<Option<CachedToken<T>>>,
 }
 
 impl<T> Default for TokenCache<T> {
@@ -54,29 +76,49 @@ impl<T: Clone + Send> TokenCache<T> {
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<TemporaryToken<T>, E>> + Send,
     {
-        let now = Instant::now();
         let mut locked = self.cache.lock().await;
+        let now = Instant::now();
 
-        if let Some(cached) = locked.as_ref() {
-            match cached.expiry {
-                Some(ttl)
-                    if ttl
-                        .checked_duration_since(now)
-                        .unwrap_or_default()
-                        .as_secs()
-                        > 300 =>
-                {
-                    return Ok(cached.token.clone());
-                }
-                None => return Ok(cached.token.clone()),
-                _ => (),
-            }
+        if let Some(cached) = locked.as_ref()
+            && cached.refresh_at.is_none_or(|refresh_at| now < refresh_at)
+        {
+            return Ok(cached.token.clone());
         }
 
         let cached = f().await?;
+        let now = Instant::now();
+        let refresh_at = cached.expiry.map(|expiry| {
+            let ttl = expiry.saturating_duration_since(now);
+            let margin = MAX_REFRESH_MARGIN.min(ttl / 4);
+            now + ttl.saturating_sub(margin)
+        });
         let token = cached.token.clone();
-        *locked = Some(cached);
+        *locked = Some(CachedToken {
+            token: cached.token,
+            refresh_at,
+        });
 
         Ok(token)
+    }
+
+    /// Invalidates the cached token only if it currently matches `rejected` (CAS).
+    ///
+    /// Prevents concurrent callers that observe a 401 on an older token from clearing a
+    /// freshly refreshed token installed by another task.
+    pub async fn invalidate_if_eq<Q>(&self, rejected: &Q) -> bool
+    where
+        T: Borrow<Q>,
+        Q: PartialEq + ?Sized,
+    {
+        let mut locked = self.cache.lock().await;
+        if locked
+            .as_ref()
+            .is_some_and(|cached| cached.token.borrow() == rejected)
+        {
+            *locked = None;
+            true
+        } else {
+            false
+        }
     }
 }

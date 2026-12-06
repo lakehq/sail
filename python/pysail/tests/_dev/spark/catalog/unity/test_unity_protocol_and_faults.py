@@ -24,6 +24,7 @@ from urllib.parse import quote, urlsplit
 import pyarrow.parquet as pq
 import pytest
 import requests
+from pyspark.errors import IllegalArgumentException
 from pyspark.sql import SparkSession
 
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
@@ -1116,6 +1117,130 @@ def test_catalog_managed_v1_reconciliation_scenarios(
         )
         spark.sql(f"INSERT INTO {ext_pub_tbl} VALUES (60, 'ext_published')")
         assert _rows(spark, f"SELECT id, val FROM {ext_pub_tbl} ORDER BY id") == [(60, "ext_published")]
+        unity_fault_proxy.reset()
+
+        # Mismatched-version `file-name` in reconciliation GET /delta/v1/.../tables/<t> fails closed
+        # with CommitStateUnknown even when published 00000000000000000001.json is present on storage.
+        mismatch_tbl = f"{database}.reconcile_mismatch_fname"
+        spark.sql(f"CREATE TABLE {mismatch_tbl} (id INT, val STRING) USING delta")
+        mismatch_loc = _location_to_path(_table_location(spark, mismatch_tbl))
+        mismatch_hits = [0]
+
+        def _rewrite_v1_fname_mismatch(
+            _record: RecordedRequest,
+            status: int,
+            headers: dict[str, str],
+            body: bytes,
+        ) -> tuple[int, dict[str, str], bytes]:
+            if status == 200 and body:
+                data = json.loads(body.decode("utf-8"))
+                for commit in data.get("commits") or []:
+                    if commit.get("version") == 1:
+                        commit["file-name"] = f"00000000000000000000.{uuid.uuid4()}.json"
+                        mismatch_hits[0] += 1
+                return status, headers, json.dumps(data).encode("utf-8")
+            return status, headers, body
+
+        def _publish_v1_and_arm_mismatch(record: RecordedRequest) -> None:
+            payload = json.loads(record.body.decode("utf-8"))
+            fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
+            staged_bytes = (mismatch_loc / "_delta_log" / "_staged_commits" / fname).read_bytes()
+            _delta_commit_file(mismatch_loc, 1).write_bytes(staged_bytes)
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="main",
+                    method="GET",
+                    path_predicate=lambda p: "/delta/v1/" in p
+                    and urlsplit(p).path.endswith("/tables/reconcile_mismatch_fname"),
+                    action="response_transform",
+                    response_transform=_rewrite_v1_fname_mismatch,
+                    remaining=1,
+                )
+            )
+
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="main",
+                method="POST",
+                path_predicate=lambda p: "/delta/v1/" in p
+                and urlsplit(p).path.endswith("/tables/reconcile_mismatch_fname"),
+                action="forward_then_respond",
+                status=500,
+                body=delta_error_bytes("InternalError", 500, "500 before mismatched-filename reconciliation"),
+                request_callback=_publish_v1_and_arm_mismatch,
+                remaining=1,
+            )
+        )
+        with pytest.raises(Exception, match=r"(?i)did not tell whether version 1.*staged commit is kept"):
+            spark.sql(f"INSERT INTO {mismatch_tbl} VALUES (70, 'mismatch')")
+        assert mismatch_hits[0] == 1, f"expected mismatched-filename transform to fire once, got {mismatch_hits[0]}"
+        assert _staged_delta_commit_files(mismatch_loc, 1), "expected staged commit file to be preserved on unknown"
+        unity_fault_proxy.reset()
+        assert _rows(spark, f"SELECT id, val FROM {mismatch_tbl} ORDER BY id") == [(70, "mismatch")]
+
+        # Reconciliation response with only a v0 entry in `commits` while `latest-table-version == 1`
+        # reconciles cleanly via published `00000000000000000001.json`.
+        only_v0_tbl = f"{database}.reconcile_only_v0"
+        spark.sql(f"CREATE TABLE {only_v0_tbl} (id INT, val STRING) USING delta")
+        only_v0_loc = _location_to_path(_table_location(spark, only_v0_tbl))
+        v0_size = _delta_commit_file(only_v0_loc, 0).stat().st_size
+        only_v0_hits = [0]
+
+        def _replace_commits_with_only_v0(
+            _record: RecordedRequest,
+            status: int,
+            headers: dict[str, str],
+            body: bytes,
+        ) -> tuple[int, dict[str, str], bytes]:
+            if status == 200 and body:
+                data = json.loads(body.decode("utf-8"))
+                data["latest-table-version"] = 1
+                data["commits"] = [
+                    {
+                        "version": 0,
+                        "timestamp": 1,
+                        "file-name": "00000000000000000000.json",
+                        "file-size": v0_size,
+                        "file-modification-timestamp": 1,
+                    }
+                ]
+                only_v0_hits[0] += 1
+                return status, headers, json.dumps(data).encode("utf-8")
+            return status, headers, body
+
+        def _publish_v1_and_arm_only_v0(record: RecordedRequest) -> None:
+            payload = json.loads(record.body.decode("utf-8"))
+            fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
+            staged_bytes = (only_v0_loc / "_delta_log" / "_staged_commits" / fname).read_bytes()
+            _delta_commit_file(only_v0_loc, 1).write_bytes(staged_bytes)
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="main",
+                    method="GET",
+                    path_predicate=lambda p: "/delta/v1/" in p
+                    and urlsplit(p).path.endswith("/tables/reconcile_only_v0"),
+                    action="response_transform",
+                    response_transform=_replace_commits_with_only_v0,
+                    remaining=1,
+                )
+            )
+
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="main",
+                method="POST",
+                path_predicate=lambda p: "/delta/v1/" in p
+                and urlsplit(p).path.endswith("/tables/reconcile_only_v0"),
+                action="forward_then_respond",
+                status=500,
+                body=delta_error_bytes("InternalError", 500, "500 before only-v0 reconciliation"),
+                request_callback=_publish_v1_and_arm_only_v0,
+                remaining=1,
+            )
+        )
+        spark.sql(f"INSERT INTO {only_v0_tbl} VALUES (71, 'only_v0_reconciled')")
+        assert only_v0_hits[0] == 1, f"expected only-v0 transform to fire once, got {only_v0_hits[0]}"
+        assert _rows(spark, f"SELECT id, val FROM {only_v0_tbl} ORDER BY id") == [(71, "only_v0_reconciled")]
     finally:
         unity_fault_proxy.reset()
         spark_b.stop()
@@ -1129,7 +1254,7 @@ def test_legacy_uc_multipage_bootstrap_ctas_adopt_and_no_credentials(
     database: str,
 ) -> None:
     """Legacy uc-0.4.0: multi-page GET /delta/preview/commits, missing _delta_log v0 bootstrap,
-    CTAS adopting pre-existing v0 column-mapping physical names and partition dir, and zero /credentials calls."""
+    post-v0 column-mapping Preview CTAS, zero-zombie failing Preview CTAS, and zero /credentials calls."""
     _require_legacy(unity_uses_delta_api)
     unity_fault_proxy.reset()
     try:
@@ -1206,50 +1331,21 @@ def test_legacy_uc_multipage_bootstrap_ctas_adopt_and_no_credentials(
         assert _rows(spark, f"SELECT id FROM {leg_boot}") == []
         assert _delta_commit_file(boot_path, 0).is_file()
 
-        # Legacy uc-0.4.0 CTAS adopts pre-existing v0 column-mapping physical names and partition dir.
-        mapped_fields = [
-            {
-                "name": "id",
-                "type": "integer",
-                "nullable": False,
-                "metadata": {"delta.columnMapping.id": 1, "delta.columnMapping.physicalName": "phys_id_col"},
-            },
-            {
-                "name": "p",
-                "type": "string",
-                "nullable": False,
-                "metadata": {"delta.columnMapping.id": 2, "delta.columnMapping.physicalName": "phys_part_col"},
-            },
-        ]
-        adopted_paths: list[Path] = []
+        # Legacy uc-0.4.0 post-v0 column-mapping Preview CTAS writes data + column-mapped physical
+        # names in v0 BEFORE POST /tables registration (no v1 commit, no raw option.* properties).
+        post_v0_observed: list[dict[str, Any]] = []
 
-        def _seed_v0_before_table_create(record: RecordedRequest) -> None:
+        def _observe_preview_ctas_post_tables(record: RecordedRequest) -> None:
             payload = json.loads(record.body.decode("utf-8"))
-            if payload.get("name") != "ctas_adopt":
+            if payload.get("name") != "ctas_post_v0_cm":
                 return
             loc = _location_to_path(payload["storage_location"])
-            adopted_paths.append(loc)
-            tid = (payload.get("properties") or {}).get("io.unitycatalog.tableId")
-            write_local_delta_v0(
-                loc,
-                fields=mapped_fields,
-                table_id=tid,
-                catalog_managed=True,
-                protocol={
-                    "minReaderVersion": 3,
-                    "minWriterVersion": 7,
-                    "readerFeatures": ["catalogManaged", "columnMapping", "vacuumProtocolCheck"],
-                    "writerFeatures": [
-                        "appendOnly",
-                        "invariants",
-                        "catalogManaged",
-                        "columnMapping",
-                        "inCommitTimestamp",
-                        "vacuumProtocolCheck",
-                    ],
-                },
-                configuration={"delta.columnMapping.mode": "name", "delta.columnMapping.maxColumnId": "2"},
-                partition_columns=["p"],
+            post_v0_observed.append(
+                {
+                    "location": loc,
+                    "v0_exists": _delta_commit_file(loc, 0).is_file(),
+                    "properties": dict(payload.get("properties") or {}),
+                }
             )
 
         unity_fault_proxy.add_rule(
@@ -1258,27 +1354,72 @@ def test_legacy_uc_multipage_bootstrap_ctas_adopt_and_no_credentials(
                 method="POST",
                 path_predicate=lambda p: urlsplit(p).path == "/tables",
                 action="before_forward",
-                request_callback=_seed_v0_before_table_create,
+                request_callback=_observe_preview_ctas_post_tables,
                 remaining=1,
             )
         )
         spark.sql(
             f"""
-            CREATE TABLE {database}.ctas_adopt
+            CREATE TABLE {database}.ctas_post_v0_cm
             USING delta
             PARTITIONED BY (p)
             TBLPROPERTIES ('delta.columnMapping.mode' = 'name')
             AS SELECT 42 AS id, 'grpA' AS p
             """
         )
-        assert _rows(spark, f"SELECT id, p FROM {database}.ctas_adopt") == [(42, "grpA")]
-        assert adopted_paths, "expected POST /tables callback to run for ctas_adopt"
-        adopt_path = adopted_paths[0]
-        pq_files = [p for p in adopt_path.rglob("*.parquet") if "_delta_log" not in p.parts]
+        assert _rows(spark, f"SELECT id, p FROM {database}.ctas_post_v0_cm") == [(42, "grpA")]
+        assert len(post_v0_observed) == 1, post_v0_observed
+        assert post_v0_observed[0]["v0_exists"] is True, "expected v0 log written BEFORE POST /tables"
+        post_props = post_v0_observed[0]["properties"]
+        assert post_props.get("delta.feature.catalogManaged") == "supported", post_props
+        assert post_props.get("delta.columnMapping.mode") == "name", post_props
+        assert not any(k.startswith("option.") for k in post_props), post_props
+
+        cm_path = post_v0_observed[0]["location"]
+        assert _published_versions(cm_path) == [0], _published_versions(cm_path)
+        assert not _staged_delta_commit_files(cm_path, 1)
+        (v0_meta,) = _actions(_delta_commit_actions(cm_path, 0), "metaData")
+        v0_fields = {f["name"]: f for f in json.loads(v0_meta["schemaString"])["fields"]}
+        phys_id = v0_fields["id"]["metadata"]["delta.columnMapping.physicalName"]
+        phys_p = v0_fields["p"]["metadata"]["delta.columnMapping.physicalName"]
+        assert phys_id != "id"
+        assert phys_p != "p"
+        pq_files = [p for p in cm_path.rglob("*.parquet") if "_delta_log" not in p.parts]
         assert pq_files
-        assert any("phys_part_col=grpA" in str(p) for p in pq_files), pq_files
-        pq_names = pq.read_schema(pq_files[0]).names
-        assert "phys_id_col" in pq_names, pq_names
+        assert any(f"{phys_p}=grpA" in str(p) for p in pq_files), pq_files
+        assert phys_id in pq.read_schema(pq_files[0]).names
+
+        # Failing Preview CTAS leaves ZERO zombie UC table registration (stages, fails during
+        # execution, never calls POST /tables, and subsequent CTAS with the same name succeeds).
+        unity_fault_proxy.clear_records()
+        with pytest.raises(Exception, match=r"preview ctas failure"):
+            spark.sql(
+                f"""
+                CREATE TABLE {database}.ctas_zero_zombie
+                USING delta
+                AS SELECT id, CASE WHEN id = 3 THEN raise_error('preview ctas failure') ELSE 'x' END AS name
+                FROM range(5)
+                """
+            )
+        assert not spark.catalog.tableExists(f"{database}.ctas_zero_zombie")
+        zombie_staging_posts = [
+            r
+            for r in unity_fault_proxy.records("main")
+            if r.method == "POST"
+            and urlsplit(r.rel_path).path == "/staging-tables"
+            and json.loads(r.body.decode("utf-8")).get("name") == "ctas_zero_zombie"
+        ]
+        assert len(zombie_staging_posts) == 1, zombie_staging_posts
+        zombie_table_posts = [
+            r
+            for r in unity_fault_proxy.records("main")
+            if r.method == "POST"
+            and urlsplit(r.rel_path).path == "/tables"
+            and json.loads(r.body.decode("utf-8")).get("name") == "ctas_zero_zombie"
+        ]
+        assert zombie_table_posts == [], f"expected zero POST /tables on failing Preview CTAS: {zombie_table_posts}"
+        spark.sql(f"CREATE TABLE {database}.ctas_zero_zombie USING delta AS SELECT 7 AS id, 'ok' AS name")
+        assert _rows(spark, f"SELECT id, name FROM {database}.ctas_zero_zombie") == [(7, "ok")]
 
         # Legacy uc-0.4.0 never calls /credentials.
         assert not [r for r in unity_fault_proxy.records("main") if "/credentials" in r.rel_path]
@@ -2222,16 +2363,19 @@ def test_unity_oauth_workspace_token_cache_refresh_and_no_redirect(
     unity_catalog_initialized: None,
 ) -> None:
     """Workspace OAuth (DATABRICKS_HOST + client_credentials) posts to /oidc/v1/token at workspace origin
-    with default User-Agent, caches tokens while remaining TTL > 300s, refreshes within the 300s early-refresh
-    window, and refuses 307 redirects without following them while forwarding all UC API calls to real uc-0.7.0."""
+    with default User-Agent, caches tokens within the ratio-clamped refresh window (`ttl - min(300s, ttl/4)`),
+    refreshes past the threshold, switches to Azure AD OAuth (`/{authority_id}/oauth2/v2.0/token`, 0 hits to
+    `/oidc/v1/token`) when DATABRICKS_AUTHORITY_ID is set, and refuses 307 redirects without following them."""
     del unity_catalog_initialized
     _require_v1(unity_uses_delta_api)
     oauth_schema = f"oauth_db_{uuid.uuid4().hex[:6]}"
     create_uc_schema(unity_rest_url, DEFAULT_CATALOG, oauth_schema)
     proxy = UnityFaultProxy(unity_rest_url)
+    proxy_aad = UnityFaultProxy(unity_rest_url)
     proxy_redir = UnityFaultProxy(unity_rest_url)
     try:
-        proxy.enqueue_oauth_tokens([("oauth-tok-1", 302), ("oauth-tok-2", 3600)])
+        # With ratio-clamped margin `ttl - min(300s, ttl / 4)`, expires_in=3 refreshes after 2.25s.
+        proxy.enqueue_oauth_tokens([("oauth-tok-1", 3), ("oauth-tok-2", 3600)])
         catalog_list = (
             f'[{{name="sail", type="unity", uri="http://unused-config-host.invalid/api/2.1/unity-catalog", '
             f'default_catalog="{DEFAULT_CATALOG}"}}]'
@@ -2268,8 +2412,8 @@ def test_unity_oauth_workspace_token_cache_refresh_and_no_redirect(
             assert schema_reqs
             assert all(r.authorization == "Bearer oauth-tok-1" for r in schema_reqs)
 
-            # Wait past the 300s early-refresh threshold (~2.3s for expires_in=302s) -> refreshes to oauth-tok-2!
-            time.sleep(2.3)
+            # Wait past the ratio-clamped refresh threshold (2.25s for expires_in=3s) -> refreshes to oauth-tok-2!
+            time.sleep(2.6)
             proxy.clear_records()
             assert [
                 r.name for r in spark.sql(f"SHOW SCHEMAS LIKE '{DEFAULT_CATALOG}.{oauth_schema}'").collect()
@@ -2278,6 +2422,53 @@ def test_unity_oauth_workspace_token_cache_refresh_and_no_redirect(
             schema_reqs2 = [r for r in proxy.records("") if "/schemas" in r.rel_path]
             assert schema_reqs2
             assert all(r.authorization == "Bearer oauth-tok-2" for r in schema_reqs2)
+
+        # With DATABRICKS_AUTHORITY_ID + DATABRICKS_AUTHORITY_HOST, Azure AD OAuth is used instead
+        # of workspace OAuth: POST /tenant-test/oauth2/v2.0/token is hit and /oidc/v1/token gets 0 hits.
+        proxy_aad.add_rule(
+            FaultRule(
+                route_tag="",
+                method="POST",
+                path_predicate=lambda p: urlsplit(p).path == "/tenant-test/oauth2/v2.0/token",
+                action="respond",
+                status=200,
+                body=json.dumps({"access_token": "aad-tok-1", "token_type": "Bearer", "expires_in": 3600}).encode(
+                    "utf-8"
+                ),
+                remaining=None,
+            )
+        )
+        with (
+            isolated_spark_connect_server(
+                mode="local",
+                envs={
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                    "SAIL_CATALOG__LIST": catalog_list,
+                    "DATABRICKS_HOST": proxy_aad.origin_url,
+                    "DATABRICKS_CLIENT_ID": "cid-aad",
+                    "DATABRICKS_CLIENT_SECRET": "csec-aad",
+                    "DATABRICKS_AUTHORITY_ID": "tenant-test",
+                    "DATABRICKS_AUTHORITY_HOST": proxy_aad.origin_url,
+                    "UNITY_ALLOW_HTTP_URL": "true",
+                },
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            assert [r.name for r in spark.sql(f"SHOW SCHEMAS LIKE '{DEFAULT_CATALOG}.{oauth_schema}'").collect()] == [
+                f"{DEFAULT_CATALOG}.{oauth_schema}"
+            ]
+            aad_hits = [
+                r
+                for r in proxy_aad.records("")
+                if r.method == "POST" and urlsplit(r.rel_path).path == "/tenant-test/oauth2/v2.0/token"
+            ]
+            oidc_hits = [r for r in proxy_aad.records("") if urlsplit(r.rel_path).path == "/oidc/v1/token"]
+            assert len(aad_hits) == 1, aad_hits
+            assert oidc_hits == [], f"expected 0 hits to /oidc/v1/token when authority_id is set, got {oidc_hits}"
+            aad_schema_reqs = [r for r in proxy_aad.records("") if "/schemas" in r.rel_path]
+            assert aad_schema_reqs
+            assert all(r.authorization == "Bearer aad-tok-1" for r in aad_schema_reqs)
 
         # Verify OAuth client does NOT follow 307 redirect on /oidc/v1/token!
         proxy_redir.add_rule(
@@ -2314,9 +2505,186 @@ def test_unity_oauth_workspace_token_cache_refresh_and_no_redirect(
         assert not [r for r in proxy_redir.records() if urlsplit(r.rel_path).path == "/redirected-token-sink"]
     finally:
         proxy.close()
+        proxy_aad.close()
         proxy_redir.close()
         requests.delete(
             f"{unity_rest_url}/schemas/{quote(f'{DEFAULT_CATALOG}.{oauth_schema}', safe='')}?force=true",
+            timeout=10,
+        )
+
+
+def test_unity_oauth_credential_errors_preserve_invalid_argument_kind(
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    unity_catalog_initialized: None,
+) -> None:
+    """HTTP 400 `{"error":"invalid_client"}` on /oidc/v1/token preserves CatalogError::InvalidArgument
+    across DESCRIBE DATABASE (get_database), SHOW TABLES (list_tables), SELECT (get_table and
+    get_delta_ratified_commits), and INSERT (commit_delta_table) without downgrading to external error."""
+    del unity_catalog_initialized
+    _require_v1(unity_uses_delta_api)
+    err_schema = f"oauth_err_{uuid.uuid4().hex[:6]}"
+    create_uc_schema(unity_rest_url, DEFAULT_CATALOG, err_schema)
+    seed_delta_v1_table_with_rows(unity_rest_url, DEFAULT_CATALOG, err_schema, "events", {"id": [1], "val": ["a"]})
+
+    def _assert_invalid_argument_preserved(exc: BaseException, *, require_illegal_arg_cls: bool = False) -> None:
+        if require_illegal_arg_cls:
+            assert isinstance(exc, IllegalArgumentException), (
+                f"expected IllegalArgumentException, got {type(exc)}: {exc}"
+            )
+        else:
+            msg = str(exc).lower()
+            assert isinstance(exc, IllegalArgumentException) or "invalid argument" in msg, (
+                f"expected InvalidArgument error kind preserved, got {type(exc)}: {exc}"
+            )
+            assert "external error" not in msg, f"credential error was downgraded to external error: {exc}"
+
+    proxy = UnityFaultProxy(unity_rest_url)
+    try:
+        catalog_list = (
+            f'[{{name="sail", type="unity", uri="{proxy.url_for()}", default_catalog="{DEFAULT_CATALOG}"}}]'
+        )
+        base_envs = {
+            "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+            "SAIL_CATALOG__LIST": catalog_list,
+            "DATABRICKS_HOST": proxy.origin_url,
+            "DATABRICKS_CLIENT_ID": "cid-bad",
+            "DATABRICKS_CLIENT_SECRET": "csec-bad",
+            "UNITY_ALLOW_HTTP_URL": "true",
+        }
+
+        # 1. Cold requests where /oidc/v1/token returns 400 invalid_client:
+        #    DESCRIBE DATABASE (get_database), SHOW TABLES (list_tables), and SELECT (get_table).
+        proxy.add_rule(
+            FaultRule(
+                route_tag="",
+                method="POST",
+                path_predicate=lambda p: urlsplit(p).path == "/oidc/v1/token",
+                action="respond",
+                status=400,
+                body=b'{"error":"invalid_client"}',
+                remaining=None,
+            )
+        )
+        with (
+            isolated_spark_connect_server(mode="local", envs=base_envs) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            with pytest.raises(Exception, match=r"(?i)invalid") as desc_exc:
+                spark.sql(f"DESCRIBE DATABASE {err_schema}").collect()
+            _assert_invalid_argument_preserved(desc_exc.value)
+
+            with pytest.raises(Exception, match=r"(?i)invalid") as list_exc:
+                spark.sql(f"SHOW TABLES IN {err_schema}").collect()
+            _assert_invalid_argument_preserved(list_exc.value)
+
+            with pytest.raises(IllegalArgumentException, match=r"(?i)invalid") as get_tbl_exc:
+                spark.sql(f"SELECT * FROM {err_schema}.events").collect()
+            _assert_invalid_argument_preserved(get_tbl_exc.value, require_illegal_arg_cls=True)
+
+        # 2. get_delta_ratified_commits: initial valid token lets get_table + /delta/v1/config succeed,
+        #    then 401 on GET /delta/v1/.../tables/events forces OAuth refresh -> 400 invalid_client.
+        proxy.reset()
+        token_phase = [0]
+
+        def _token_once_then_400(_record: RecordedRequest) -> tuple[int, dict[str, str], bytes]:
+            token_phase[0] += 1
+            if token_phase[0] == 1:
+                return (
+                    200,
+                    {},
+                    json.dumps({"access_token": "tok-valid-1", "token_type": "Bearer", "expires_in": 3600}).encode(
+                        "utf-8"
+                    ),
+                )
+            return 400, {}, b'{"error":"invalid_client"}'
+
+        proxy.add_rule(
+            FaultRule(
+                route_tag="",
+                method="POST",
+                path_predicate=lambda p: urlsplit(p).path == "/oidc/v1/token",
+                action="respond",
+                response_factory=_token_once_then_400,
+                remaining=None,
+            )
+        )
+        proxy.add_rule(
+            FaultRule(
+                route_tag="",
+                method="GET",
+                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/events"),
+                action="respond",
+                status=401,
+                body=delta_error_bytes("UnauthorizedException", 401, "expired bearer token"),
+                remaining=1,
+            )
+        )
+        with (
+            isolated_spark_connect_server(mode="local", envs=base_envs) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            with pytest.raises(Exception, match=r"(?i)invalid") as ratified_exc:
+                spark.sql(f"SELECT * FROM {err_schema}.events").collect()
+            _assert_invalid_argument_preserved(ratified_exc.value)
+            assert token_phase[0] == 2, f"expected 2 token requests (initial + 401 refresh), got {token_phase[0]}"
+            assert any(
+                r.method == "GET"
+                and "/delta/v1/" in r.rel_path
+                and urlsplit(r.rel_path).path.endswith("/tables/events")
+                and r.status == 401
+                for r in proxy.records("")
+            ), proxy.records("")
+
+        # 3. commit_delta_table: initial valid token lets get_table + load_table succeed,
+        #    then 401 on POST /delta/v1/.../tables/events forces OAuth refresh -> 400 invalid_client.
+        proxy.reset()
+        token_phase[0] = 0
+        proxy.add_rule(
+            FaultRule(
+                route_tag="",
+                method="POST",
+                path_predicate=lambda p: urlsplit(p).path == "/oidc/v1/token",
+                action="respond",
+                response_factory=_token_once_then_400,
+                remaining=None,
+            )
+        )
+        proxy.add_rule(
+            FaultRule(
+                route_tag="",
+                method="POST",
+                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/events"),
+                action="respond",
+                status=401,
+                body=delta_error_bytes("UnauthorizedException", 401, "expired bearer token on commit"),
+                remaining=1,
+            )
+        )
+        with (
+            isolated_spark_connect_server(mode="local", envs=base_envs) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            with pytest.raises(Exception, match=r"(?i)invalid") as commit_exc:
+                spark.sql(f"INSERT INTO {err_schema}.events VALUES (2, 'b')").collect()
+            _assert_invalid_argument_preserved(commit_exc.value)
+            assert token_phase[0] == 2, (
+                f"expected 2 token requests (initial + commit 401 refresh), got {token_phase[0]}"
+            )
+            assert any(
+                r.method == "POST"
+                and "/delta/v1/" in r.rel_path
+                and urlsplit(r.rel_path).path.endswith("/tables/events")
+                and r.status == 401
+                for r in proxy.records("")
+            ), proxy.records("")
+    finally:
+        proxy.close()
+        requests.delete(
+            f"{unity_rest_url}/schemas/{quote(f'{DEFAULT_CATALOG}.{err_schema}', safe='')}?force=true",
             timeout=10,
         )
 
@@ -2386,7 +2754,7 @@ def test_unity_user_agent_env_precedence_and_refused_hint(
 
         catalog_list = (
             f'[{{name="sail", type="unity", uri="{proxy.url_for("ua")}", '
-            f'default_catalog="{DEFAULT_CATALOG}", user_agent="ConfigAgent/1.0"}}, '
+            f'default_catalog="{DEFAULT_CATALOG}", vended_credentials=true, user_agent="ConfigAgent/1.0"}}, '
             f'{{name="env_cat", type="unity", uri="{proxy.url_for("ua_env")}", '
             f'default_catalog="{DEFAULT_CATALOG}"}}]'
         )

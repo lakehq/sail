@@ -756,29 +756,23 @@ def unity_delta_commit_references_staged_commit(
         assert file_size == staged.stat().st_size
 
 
-@then(
-    parsers.re(
-        r"Unity Catalog (?P<api>legacy|Delta) API Delta commit for table (?P<table_name>\S+) "
-        r"version (?P<version>\d+) references staged Delta commit in (?P<location_var>\S+)"
+@then(parsers.parse("Delta commit for version {version:d} in {location_var} has data and catalog-managed protocol"))
+def delta_commit_has_data_and_catalog_managed_protocol(version: int, location_var: str, variables: dict) -> None:
+    location = variables.get(location_var)
+    assert location is not None, f"Variable {location_var!r} not found"
+    location_path = Path(location.path)
+    actions = _delta_commit_actions(location_path, version)
+    (protocol,) = _actions(actions, "protocol")
+    assert protocol.get("minReaderVersion") == 3
+    assert protocol.get("minWriterVersion") == 7
+    assert "catalogManaged" in (protocol.get("readerFeatures") or [])
+    assert "catalogManaged" in (protocol.get("writerFeatures") or [])
+    assert "inCommitTimestamp" in (protocol.get("writerFeatures") or [])
+    assert _actions(actions, "add"), f"expected add actions in version {version} commit"
+    assert _published_versions(location_path) == [version], (
+        f"expected only version {version}, got {_published_versions(location_path)}"
     )
-)
-def unity_api_delta_commit_references_staged_commit(
-    api: str,
-    table_name: str,
-    version: str,
-    location_var: str,
-    unity_rest_url: str,
-    unity_uses_delta_api: bool,  # noqa: FBT001
-    variables: dict,
-) -> None:
-    """Assert a commit that Sail makes through the catalog only with the given API.
-
-    With the Delta REST API, the data of CREATE TABLE AS SELECT is in version 0, which is
-    written before the table is registered, so the data is not committed through the catalog.
-    """
-    if (api == "Delta") != unity_uses_delta_api:
-        return
-    unity_delta_commit_references_staged_commit(table_name, int(version), location_var, unity_rest_url, variables)
+    assert not _staged_delta_commit_files(location_path, version + 1)
 
 
 @then(

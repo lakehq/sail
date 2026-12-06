@@ -12,7 +12,7 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion_common::{Result, not_impl_err};
 
 use crate::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
-use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
+use crate::catalog::{CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext};
 use crate::datasource::{
     DataSource, DeleteInfo, MergeInfo, OptionLayer, RowLevelTarget, SourceInfo, UpdateInfo,
 };
@@ -62,6 +62,29 @@ pub struct LakeSourceCreateTableColumn {
     pub identity: Option<crate::catalog::CatalogTableColumnIdentity>,
 }
 
+/// Delta-specific staging and in-place replacement metadata passed to
+/// [`LakeSource::create_table_metadata`] or [`crate::datasource::SinkMode::CreateStagedTable`].
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
+pub struct DeltaCreateOptions {
+    /// The ID of the staging table allocated by the catalog, when creating a staged table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_table_id: Option<String>,
+    /// The Delta table properties that the catalog requires for the storage metadata of a
+    /// table it staged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub required_properties: BTreeMap<String, String>,
+    /// The Delta protocol that the catalog requires for the storage metadata of a table
+    /// it staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_protocol: Option<DeltaProtocolInfo>,
+    /// Catalog-reported columns and partition columns of an existing table being replaced
+    /// in place, used only as a fallback when no `_delta_log` snapshot exists yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_catalog_schema: Option<ExistingCatalogSchema>,
+}
+
 /// Information needed by a lake source to initialize storage metadata for a
 /// plain catalog `CREATE TABLE` or staged table creation write.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
@@ -73,14 +96,7 @@ pub struct LakeSourceCreateTableInfo {
     pub properties: Vec<(String, String)>,
     pub replace: bool,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
-    /// The ID of the staging table allocated by the catalog, when creating a staged table.
-    pub staging_table_id: Option<String>,
-    /// The Delta table properties that the catalog requires for the storage metadata of a
-    /// table it staged.
-    pub required_properties: BTreeMap<String, String>,
-    /// The Delta protocol that the catalog requires for the storage metadata of a table
-    /// it staged.
-    pub required_protocol: Option<DeltaProtocolInfo>,
+    pub delta_create: Option<DeltaCreateOptions>,
 }
 
 impl LakeSourceCreateTableInfo {

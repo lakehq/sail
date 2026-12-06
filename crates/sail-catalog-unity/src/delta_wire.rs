@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use crate::delta_gen::DeltaProtocol;
+use crate::delta_gen::{DeltaCommit, DeltaProtocol};
 
 // The column data type is defined manually since primitive types are bare JSON strings
 // (e.g. `"long"`) on the wire while complex types are JSON objects.
@@ -19,6 +19,17 @@ pub type DeltaDataType = serde_json::Value;
 // are sent as they are written in the Delta log.
 /// Struct type containing named fields.
 pub type DeltaStructType = serde_json::Value;
+
+// The catalog configuration response is defined manually with `#[serde(default)]`
+// so servers omitting optional fields are accepted while non-JSON 2xx responses
+// (such as proxy HTML pages) still fail deserialization.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct DeltaCatalogConfig {
+    pub endpoints: Option<Vec<String>>,
+    #[serde(rename = "protocol-version")]
+    pub protocol_version: Option<String>,
+}
 
 // The response of creating a staging table is defined manually with only the fields
 // used for creating the table, so that the other fields are not validated.
@@ -32,8 +43,8 @@ pub struct DeltaStagingTableResponse {
     #[serde(rename = "required-properties", default)]
     pub required_properties: Option<HashMap<String, Option<String>>>,
     /// The storage credentials for writing version 0 of the table.
-    #[serde(flatten)]
-    pub credentials: DeltaCredentialsResponse,
+    #[serde(rename = "storage-credentials", default)]
+    pub storage_credentials: Option<Vec<DeltaStorageCredential>>,
 }
 
 // The response of loading a table is defined manually with only the fields used for
@@ -42,7 +53,7 @@ pub struct DeltaStagingTableResponse {
 pub struct DeltaLoadTableResponse {
     pub metadata: DeltaLoadTableMetadata,
     #[serde(default)]
-    pub commits: Option<Vec<DeltaLoadTableCommit>>,
+    pub commits: Option<Vec<DeltaCommit>>,
     #[serde(rename = "latest-table-version", default)]
     pub latest_table_version: Option<i64>,
 }
@@ -64,7 +75,7 @@ pub struct DeltaStorageCredential {
     #[serde(default)]
     pub operation: Option<String>,
     #[serde(default)]
-    pub config: Option<HashMap<String, Option<String>>>,
+    pub config: Option<HashMap<String, serde_json::Value>>,
     #[serde(rename = "expiration-time-ms", default)]
     pub expiration_time_ms: Option<i64>,
 }
@@ -98,17 +109,4 @@ pub struct DeltaLoadTableMetadata {
     /// The property values are not validated.
     #[serde(default)]
     pub properties: Option<HashMap<String, serde_json::Value>>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct DeltaLoadTableCommit {
-    pub version: i64,
-    #[serde(rename = "file-name")]
-    pub file_name: String,
-    #[serde(default)]
-    pub timestamp: i64,
-    #[serde(rename = "file-size", default)]
-    pub file_size: i64,
-    #[serde(rename = "file-modification-timestamp", default)]
-    pub file_modification_timestamp: i64,
 }

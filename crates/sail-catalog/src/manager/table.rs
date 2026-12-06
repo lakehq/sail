@@ -8,12 +8,12 @@ use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
-    BeginTableAccessRequest, DeltaCommitOutcome, DeltaRatifiedCommitRequest,
-    DeltaRatifiedCommitResponse, LakehouseCommitOutcome, LakehouseCommitRequest,
-    LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
-    LakehouseScanPlanningRequest, LakehouseScanPlanningResponse, ResolveLakehouseTableRequest,
-    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate,
+    BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
+    DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
+    LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest,
+    LakehouseResolvedTable, LakehouseScanPlanningRequest, LakehouseScanPlanningResponse,
+    RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest, StagedTableReplacement,
+    TableAccessSession, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
 use crate::provider::{
@@ -221,6 +221,28 @@ impl CatalogManager {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .register_iceberg_table(&database, &table, metadata_file)
+            .await
+    }
+
+    pub async fn register_staged_delta_table<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        request: RegisterStagedDeltaTableRequest,
+    ) -> CatalogResult<TableStatus> {
+        let (provider, database, name) = self.resolve_object(table)?;
+        provider
+            .register_staged_delta_table(&database, &name, request)
+            .await
+    }
+
+    pub async fn prepare_delta_in_place_replace<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        request: DeltaInPlaceReplaceRequest,
+    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
+        let (provider, database, name) = self.resolve_object(table)?;
+        provider
+            .prepare_delta_in_place_replace(&database, &name, request)
             .await
     }
 

@@ -3,8 +3,6 @@
 # SPDX-FileAttributionText: License: https://github.com/unitycatalog/unitycatalog/blob/2b17f3b5a1d06c0adbf22f4c11ea888c01a36415/LICENSE
 # SPDX-FileAttributionText: Notice: https://github.com/unitycatalog/unitycatalog/blob/2b17f3b5a1d06c0adbf22f4c11ea888c01a36415/NOTICE
 # SPDX-FileCopyrightText: Copyright (2024) Databricks, Inc.
-# SPDX-FileCopyrightText: Portions Copyright (2026) LakeSail, Inc.
-# SPDX-FileContributor: Modified by LakeSail, Inc. in 2026
 
 openapi: 3.0.0
 servers:
@@ -1677,14 +1675,12 @@ components:
         nullable:
           description: Whether field may be Null.
           type: boolean
-          default: true # Original YAML has `default: 'true'`
+          default: 'true'
         partition_index:
           description: Partition index for column.
           type: integer
           format: int32
     TableType:
-      # Spec only has a subset of the table types in the enum, so we manually add the remaining according to the docs:
-      # https://docs.databricks.com/api/workspace/tables/create#table_type
       type: string
       enum:
         - MANAGED
@@ -1693,12 +1689,7 @@ components:
         - MATERIALIZED_VIEW # Not yet fully implemented
         - METRIC_VIEW
         - VIEW
-        - MANAGED_SHALLOW_CLONE
-        - FOREIGN
-        - EXTERNAL_SHALLOW_CLONE
     DataSourceFormat:
-      # Spec stops at `TEXT` in the enum, so we manually add the remaining according to the docs:
-      # https://docs.databricks.com/api/workspace/tables/create#data_source_format
       description: Data source format
       type: string
       enum:
@@ -1710,28 +1701,6 @@ components:
         - PARQUET
         - ORC
         - TEXT
-        - UNITY_CATALOG
-        - DELTASHARING
-        - DATABRICKS_FORMAT
-        - MYSQL_FORMAT
-        - ORACLE_FORMAT
-        - POSTGRESQL_FORMAT
-        - REDSHIFT_FORMAT
-        - SNOWFLAKE_FORMAT
-        - SQLDW_FORMAT
-        - SQLSERVER_FORMAT
-        - SALESFORCE_FORMAT
-        - SALESFORCE_DATA_CLOUD_FORMAT
-        - TERADATA_FORMAT
-        - BIGQUERY_FORMAT
-        - NETSUITE_FORMAT
-        - WORKDAY_RAAS_FORMAT
-        - MONGODB_FORMAT
-        - HIVE
-        - VECTOR_INDEX_FORMAT
-        - DATABRICKS_ROW_STORE_FORMAT
-        - DELTA_UNIFORM_HUDI
-        - DELTA_UNIFORM_ICEBERG
     TableInfo:
       type: object
       properties:

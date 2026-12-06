@@ -4,13 +4,15 @@ use std::fmt;
 use std::time::Duration;
 
 pub use sail_common_datafusion::catalog::delta::DeltaRatifiedCommit;
-use sail_common_datafusion::catalog::delta::{DeltaRatifiedCommits, unity_table_id_value};
+use sail_common_datafusion::catalog::delta::{
+    DeltaCreatedVersion, DeltaRatifiedCommits, unity_table_id_value,
+};
 use sail_common_datafusion::catalog::{
     CapabilityFingerprint, CatalogProviderId, CatalogTableIdentity, CommitAuthority,
-    LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
-    LakehouseRuntimeAccess, LakehouseStatusHints, MetadataPointerAuthority, ScanAuthority,
-    ScopedTableStorageCredentials, StorageAccess, TableAccessSessionRef, TableKind, TableLifecycle,
-    TableReplacement, TableStatus,
+    ExistingCatalogSchema, LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat,
+    LakehouseOperation, LakehouseRuntimeAccess, LakehouseStatusHints, MetadataPointerAuthority,
+    ScanAuthority, ScopedTableStorageCredentials, StorageAccess, TableAccessSessionRef, TableKind,
+    TableLifecycle, TableReplacement, TableStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -314,6 +316,45 @@ pub struct DeltaRatifiedCommitRequest {
 
 pub type DeltaRatifiedCommitResponse = DeltaRatifiedCommits;
 
+/// Request to register a catalog-staged Delta table after version 0 has been committed
+/// at its staging location.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct RegisterStagedDeltaTableRequest {
+    pub catalog_table: Vec<String>,
+    pub location: String,
+    pub staging_table_id: String,
+    pub create_commit: DeltaCreatedVersion,
+    pub comment: Option<String>,
+    pub if_not_exists: bool,
+}
+
+/// Pre-resolved existing table state passed to [`crate::provider::CatalogProvider::prepare_delta_in_place_replace`]
+/// when the caller has already looked up the table in the catalog.
+#[derive(Debug, Clone)]
+pub struct ExistingDeltaReplaceTarget {
+    pub status: Box<TableStatus>,
+    pub execution: Box<LakehouseExecutionContext>,
+}
+
+/// Request to validate and prepare an in-place Delta table replacement that keeps the
+/// existing catalog entry and storage location.
+#[derive(Debug, Clone)]
+pub struct DeltaInPlaceReplaceRequest {
+    pub catalog_table: Vec<String>,
+    pub options: CreateTableOptions,
+    pub existing: Option<ExistingDeltaReplaceTarget>,
+}
+
+/// Plan for replacing an existing Delta table in place without dropping or recreating
+/// its catalog entry.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct DeltaInPlaceReplacePlan {
+    pub location: String,
+    pub execution: LakehouseExecutionContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_catalog_schema: Option<ExistingCatalogSchema>,
+}
+
 pub fn resolve_lakehouse_table_status(
     provider_id: impl Into<String>,
     catalog_table: Vec<String>,
@@ -342,10 +383,17 @@ pub fn resolve_lakehouse_table_status(
             Vec::new(),
         ),
     };
-    let authority = resolved_lakehouse_authority(&format, lifecycle, &properties, capabilities);
+    let table_id = resolved_table_id(&format, status, &properties);
+    let authority = resolved_lakehouse_authority(
+        &format,
+        lifecycle,
+        table_id.as_deref(),
+        &properties,
+        capabilities,
+    );
     let scan = resolved_scan_authority(&authority, capabilities);
     let table_identity = CatalogTableIdentity {
-        table_id: resolved_table_id(&format, &properties),
+        table_id,
         table_uri: location.clone(),
     };
     let execution = LakehouseExecutionContext::catalog_table_context(
@@ -357,13 +405,22 @@ pub fn resolve_lakehouse_table_status(
         authority,
         scan,
     );
+    let mut display_properties = properties;
+    for (key, value) in &status.catalog_metadata {
+        if !display_properties
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        {
+            display_properties.push((key.clone(), value.clone()));
+        }
+    }
     LakehouseResolvedTable {
         registered_file_table: None,
         status: LakehouseStatusHints {
             lifecycle,
             format,
             location,
-            display_properties: properties,
+            display_properties,
             cross_format_summary: None,
         },
         execution,
@@ -448,7 +505,7 @@ pub fn plan_lakehouse_create_from_requirement(
             initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
         },
         materialization,
-        staged: options.staged.clone(),
+        staged: None,
     }
 }
 
@@ -493,13 +550,14 @@ pub fn catalog_coordinated_create_authority(
 fn resolved_lakehouse_authority(
     format: &LakehouseFormat,
     lifecycle: TableLifecycle,
+    table_id: Option<&str>,
     properties: &[(String, String)],
     capabilities: &[LakehouseCapability],
 ) -> LakehouseAuthority {
     match format {
         LakehouseFormat::Delta
             if lifecycle == TableLifecycle::Managed
-                && is_unity_delta_table(properties)
+                && table_id.is_some()
                 && (capabilities.contains(&LakehouseCapability::CatalogCommit)
                     || capabilities.contains(&LakehouseCapability::DeltaRatifiedCommits)) =>
         {
@@ -561,28 +619,36 @@ fn property_value<'a>(properties: &'a [(String, String)], key: &str) -> Option<&
         .map(|(_, value)| value.as_str())
 }
 
-fn resolved_table_id(format: &LakehouseFormat, properties: &[(String, String)]) -> Option<String> {
+fn resolved_table_id(
+    format: &LakehouseFormat,
+    status: &TableStatus,
+    properties: &[(String, String)],
+) -> Option<String> {
     match format {
-        LakehouseFormat::Delta => unity_table_id_value(
-            properties
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        )
-        .map(ToString::to_string),
+        LakehouseFormat::Delta => status
+            .catalog_metadata_value("table_id")
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                unity_table_id_value(
+                    status
+                        .catalog_metadata
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                )
+            })
+            .or_else(|| {
+                unity_table_id_value(
+                    properties
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                )
+            })
+            .map(ToString::to_string),
         LakehouseFormat::Iceberg => property_value(properties, "metadata.table-uuid")
             .or_else(|| property_value(properties, "table-uuid"))
             .map(ToString::to_string),
         _ => None,
     }
-}
-
-fn is_unity_delta_table(properties: &[(String, String)]) -> bool {
-    unity_table_id_value(
-        properties
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str())),
-    )
-    .is_some()
 }
 
 fn has_iceberg_catalog_marker(properties: &[(String, String)]) -> bool {

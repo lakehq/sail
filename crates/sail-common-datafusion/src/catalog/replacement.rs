@@ -67,27 +67,12 @@ pub enum ReplacementAuthority {
         metadata_location: Option<String>,
         execution: LakehouseExecutionContext,
     },
-    /// An in-place Delta table replacement committed directly to the table's Delta log
-    /// (via the catalog's ratified commit API when catalog-managed, or to `_delta_log`
-    /// otherwise), keeping the existing catalog entry and location.
-    DeltaInPlaceReplace {
-        /// Whether the replacement overwrites the table's definition (schema, partitioning,
-        /// properties, comment, clustering) in addition to its data. `true` for `REPLACE TABLE`,
-        /// `CREATE OR REPLACE TABLE ... AS SELECT`, and DataFrameWriterV2 `replace` /
-        /// `createOrReplace`; `false` for V1 `saveAsTable(overwrite)`.
-        replace_metadata: bool,
-        execution: LakehouseExecutionContext,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        existing_catalog_schema: Option<ExistingCatalogSchema>,
-    },
 }
 
 impl ReplacementAuthority {
     pub fn rest_metadata(&self) -> Option<&str> {
         match self {
-            Self::Path { .. }
-            | Self::IcebergMetadataLocationCas { .. }
-            | Self::DeltaInPlaceReplace { .. } => None,
+            Self::Path { .. } | Self::IcebergMetadataLocationCas { .. } => None,
             Self::IcebergRestExisting { metadata_json, .. }
             | Self::IcebergRestStagedCreate { metadata_json, .. } => Some(metadata_json),
         }
@@ -99,9 +84,7 @@ impl ReplacementAuthority {
 
     pub fn metadata_location(&self) -> Option<&str> {
         match self {
-            Self::Path { .. }
-            | Self::IcebergRestStagedCreate { .. }
-            | Self::DeltaInPlaceReplace { .. } => None,
+            Self::Path { .. } | Self::IcebergRestStagedCreate { .. } => None,
             Self::IcebergRestExisting {
                 metadata_location, ..
             } => Some(metadata_location.as_str()),
@@ -116,8 +99,7 @@ impl ReplacementAuthority {
             Self::Path { .. } => None,
             Self::IcebergRestExisting { execution, .. }
             | Self::IcebergRestStagedCreate { execution, .. }
-            | Self::IcebergMetadataLocationCas { execution, .. }
-            | Self::DeltaInPlaceReplace { execution, .. } => Some(execution),
+            | Self::IcebergMetadataLocationCas { execution, .. } => Some(execution),
         }
     }
     pub fn execution_mut(&mut self) -> Option<&mut LakehouseExecutionContext> {
@@ -125,8 +107,7 @@ impl ReplacementAuthority {
             Self::Path { .. } => None,
             Self::IcebergRestExisting { execution, .. }
             | Self::IcebergRestStagedCreate { execution, .. }
-            | Self::IcebergMetadataLocationCas { execution, .. }
-            | Self::DeltaInPlaceReplace { execution, .. } => Some(execution),
+            | Self::IcebergMetadataLocationCas { execution, .. } => Some(execution),
         }
     }
 }

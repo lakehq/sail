@@ -197,8 +197,10 @@ def test_unity_vended_gcs_schemes_and_case_isolation(multicloud_unity_url: str):
                 proxy.unity_url,
                 mode="local",
                 extra_catalogs=[
-                    f'{{name="gcs_main", type="unity", uri="{proxy.unity_url}", default_catalog="{cat_main}"}}',
-                    f'{{name="gcs_lower", type="unity", uri="{proxy.unity_url}", default_catalog="{cat_lower}"}}',
+                    f'{{name="gcs_main", type="unity", uri="{proxy.unity_url}", '
+                    f'default_catalog="{cat_main}", vended_credentials=true}}',
+                    f'{{name="gcs_lower", type="unity", uri="{proxy.unity_url}", '
+                    f'default_catalog="{cat_lower}", vended_credentials=true}}',
                 ],
                 extra_envs={"GOOGLE_BASE_URL": gcs_proxy.endpoint},
             ) as remote_gcs,
@@ -343,9 +345,12 @@ def test_unity_vended_azure_schemes_and_case_isolation(multicloud_unity_url: str
                 proxy.unity_url,
                 mode="local",
                 extra_catalogs=[
-                    f'{{name="az_main", type="unity", uri="{proxy.unity_url}", default_catalog="{cat_main}"}}',
-                    f'{{name="az_wasb", type="unity", uri="{proxy.unity_url}", default_catalog="{cat_wasb}"}}',
-                    f'{{name="az_lower", type="unity", uri="{proxy.unity_url}", default_catalog="{cat_lower}"}}',
+                    f'{{name="az_main", type="unity", uri="{proxy.unity_url}", '
+                    f'default_catalog="{cat_main}", vended_credentials=true}}',
+                    f'{{name="az_wasb", type="unity", uri="{proxy.unity_url}", '
+                    f'default_catalog="{cat_wasb}", vended_credentials=true}}',
+                    f'{{name="az_lower", type="unity", uri="{proxy.unity_url}", '
+                    f'default_catalog="{cat_lower}", vended_credentials=true}}',
                 ],
                 extra_envs={
                     "AZURE_STORAGE_ENDPOINT": azurite.host_endpoint,

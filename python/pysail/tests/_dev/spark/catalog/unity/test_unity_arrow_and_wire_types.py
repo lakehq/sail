@@ -93,7 +93,15 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
     and uc-0.4.0; malformed metadata and out-of-range read decimals are rejected cleanly."""
     unity_fault_proxy.reset()
     try:
-        spark_meta = json.dumps({"comment": "top-col-note", "custom_k": "custom_v"}).encode("utf-8")
+        spark_meta = json.dumps(
+            {
+                "comment": "top-col-note",
+                "custom_k": "custom_v",
+                "num_meta": 42,
+                "flag_meta": True,
+                "nested_meta": {"a": 1},
+            }
+        ).encode("utf-8")
         nested_meta = json.dumps({"comment": "nested-note"}).encode("utf-8")
         variant_struct = pa.struct(
             [
@@ -328,6 +336,9 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
         b_json = json.loads(cols_by_name["b"]["type_json"])
         assert b_json["metadata"].get("custom_k") == "custom_v"
         assert b_json["metadata"].get("comment") == "top-col-note"
+        assert b_json["metadata"].get("num_meta") == 42
+        assert b_json["metadata"].get("flag_meta") is True
+        assert b_json["metadata"].get("nested_meta") == {"a": 1}
         nested_json = json.loads(cols_by_name["nested"]["type_json"])
         assert nested_json["metadata"] == {}  # nested field metadata does not bleed onto parent column!
         nested_fields_json = {f["name"]: f for f in nested_json["type"]["fields"]}
@@ -341,6 +352,10 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
         # Execute real SELECT * and assert widened Spark types and exact lossless values for every column!
         df = spark.sql(f"SELECT * FROM {database}.ext_arrow_pq ORDER BY u8")
         assert df.schema["b"].dataType == T.BooleanType()
+        assert df.schema["b"].metadata.get("custom_k") == "custom_v"
+        assert df.schema["b"].metadata.get("num_meta") == 42
+        assert df.schema["b"].metadata.get("flag_meta") is True
+        assert df.schema["b"].metadata.get("nested_meta") == {"a": 1}
         assert df.schema["i8"].dataType == T.ByteType()
         assert df.schema["i16"].dataType == T.ShortType()
         assert df.schema["i32"].dataType == T.IntegerType()
@@ -430,11 +445,17 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
                 assert bytes(row["raw_variant"]["metadata"]) == bytes(expected_variants[i].metadata)
                 assert bytes(row["raw_variant"]["value"]) == bytes(expected_variants[i].value)
 
-        # SQL YearMonth and DayTime intervals map to UC INTERVAL columns directly.
+        # SQL YearMonth and DayTime intervals (including sub-qualifiers) map to UC INTERVAL columns
+        # without leaking SAIL::spark::interval metadata and round-trip cleanly via INSERT + SELECT.
         iv_loc = (unity_storage_root / database / "ext_intervals").as_uri()
         spark.sql(
             f"""
-            CREATE TABLE {database}.ext_intervals (iv_ym INTERVAL YEAR TO MONTH, iv_dt INTERVAL DAY TO SECOND)
+            CREATE TABLE {database}.ext_intervals (
+                iv_ym INTERVAL YEAR TO MONTH,
+                iv_y INTERVAL YEAR,
+                iv_dt INTERVAL DAY TO SECOND,
+                iv_dh INTERVAL DAY TO HOUR
+            )
             USING parquet
             LOCATION '{iv_loc}'
             """
@@ -442,8 +463,50 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
         iv_cols = {c["name"]: c for c in _table_create_posts(unity_fault_proxy)[-1]["columns"]}
         assert iv_cols["iv_ym"]["type_name"] == "INTERVAL"
         assert iv_cols["iv_ym"]["type_interval_type"] == "YearMonth"
+        assert iv_cols["iv_y"]["type_name"] == "INTERVAL"
+        assert iv_cols["iv_y"]["type_interval_type"] == "YearMonth"
         assert iv_cols["iv_dt"]["type_name"] == "INTERVAL"
         assert iv_cols["iv_dt"]["type_interval_type"] == "DayTime"
+        assert iv_cols["iv_dh"]["type_name"] == "INTERVAL"
+        assert iv_cols["iv_dh"]["type_interval_type"] == "DayTime"
+        for col_name in ("iv_ym", "iv_y", "iv_dt", "iv_dh"):
+            col_meta = json.loads(iv_cols[col_name]["type_json"]).get("metadata") or {}
+            assert "SAIL::spark::interval" not in col_meta, col_meta
+
+        spark.sql(
+            f"""
+            INSERT INTO {database}.ext_intervals VALUES (
+                INTERVAL '1-2' YEAR TO MONTH,
+                INTERVAL '3' YEAR,
+                INTERVAL '2 03:04:05.000006' DAY TO SECOND,
+                INTERVAL '1 05' DAY TO HOUR
+            )
+            """
+        )
+        iv_df = spark.sql(f"SELECT iv_ym, iv_y, iv_dt, iv_dh FROM {database}.ext_intervals")
+        assert iv_df.schema["iv_ym"].dataType == T.YearMonthIntervalType(
+            T.YearMonthIntervalType.YEAR, T.YearMonthIntervalType.MONTH
+        )
+        assert iv_df.schema["iv_y"].dataType == T.YearMonthIntervalType(
+            T.YearMonthIntervalType.YEAR, T.YearMonthIntervalType.YEAR
+        )
+        assert iv_df.schema["iv_dt"].dataType == T.DayTimeIntervalType(
+            T.DayTimeIntervalType.DAY, T.DayTimeIntervalType.SECOND
+        )
+        assert iv_df.schema["iv_dh"].dataType == T.DayTimeIntervalType(
+            T.DayTimeIntervalType.DAY, T.DayTimeIntervalType.HOUR
+        )
+        iv_rows = spark.sql(
+            f"SELECT CAST(iv_ym AS STRING), CAST(iv_y AS STRING), iv_dt, iv_dh FROM {database}.ext_intervals"
+        ).collect()
+        assert iv_rows == [
+            (
+                "INTERVAL '1-2' YEAR TO MONTH",
+                "INTERVAL '3' YEAR",
+                datetime.timedelta(days=2, hours=3, minutes=4, seconds=5, microseconds=6),
+                datetime.timedelta(days=1, hours=5),
+            )
+        ]
 
         # Invalid SPARK::metadata::json (malformed JSON) is rejected cleanly without creating a UC table.
         bad_meta_tbl = pa.table(
@@ -493,6 +556,51 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
         )
         with pytest.raises(Exception, match=r"(?i)decimal|precision"):
             spark.sql(f"SELECT * FROM {database}.bad_dec_read").collect()
+
+        # Nested invalid decimal strings (via parse_simple_type_from_string) are strictly validated on read.
+        bad_nested_dec_loc = (unity_storage_root / database / "bad_nested_dec_read").as_uri()
+        spark.sql(
+            f"CREATE TABLE {database}.bad_nested_dec_read (a ARRAY<DECIMAL(10, 2)>) "
+            f"USING parquet LOCATION '{bad_nested_dec_loc}'"
+        )
+        full_bad_nested = f"{DEFAULT_CATALOG}.{database}.bad_nested_dec_read"
+        for bad_dec_str in ("decimal(40,2)", "decimal(5,6)", "decimal(10,-1)"):
+
+            def _inject_nested_bad_dec(
+                _record: RecordedRequest,
+                status: int,
+                headers: dict[str, str],
+                body: bytes,
+                dec_str: str = bad_dec_str,
+            ) -> tuple[int, dict[str, str], bytes]:
+                if status == 200 and body:
+                    data = json.loads(body.decode("utf-8"))
+                    for col in data.get("columns") or []:
+                        if col.get("name") == "a":
+                            col["type_text"] = f"array<{dec_str}>"
+                            col["type_json"] = json.dumps(
+                                {
+                                    "name": "a",
+                                    "type": {"type": "array", "elementType": dec_str, "containsNull": True},
+                                    "nullable": True,
+                                    "metadata": {},
+                                }
+                            )
+                    return status, headers, json.dumps(data).encode("utf-8")
+                return status, headers, body
+
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="main",
+                    method="GET",
+                    path_predicate=lambda p: urlsplit(p).path == f"/tables/{full_bad_nested}",
+                    action="response_transform",
+                    response_transform=_inject_nested_bad_dec,
+                    remaining=1,
+                )
+            )
+            with pytest.raises(Exception, match=r"(?i)decimal|precision|scale|invalid|not supported"):
+                spark.sql(f"SELECT * FROM {database}.bad_nested_dec_read").collect()
     finally:
         unity_fault_proxy.reset()
 
@@ -722,10 +830,48 @@ def test_unsupported_arrow_types_rejected_without_orphaned_uc_tables(
             ),
         ]
 
-        src_dirs = {label: _write_arrow_file(tmp_path / f"rej_{label}", tbl) for label, tbl, _ in all_cases}
+        parquet_only_cases: list[tuple[str, pa.Table, str]] = [
+            (
+                "ext_uuid",
+                pa.table(
+                    {"c": pa.array([b"0123456789abcdef"], type=pa.binary(16))},
+                    schema=pa.schema(
+                        [pa.field("c", pa.binary(16), metadata={b"ARROW:extension:name": b"arrow.uuid"})]
+                    ),
+                ),
+                r"(?i)extension|arrow\.uuid|not supported|unsupported",
+            ),
+            (
+                "shredded_variant",
+                pa.table(
+                    {"c": pa.array([{"metadata": b"\x01", "value": b"\x00", "typed_value": 1}])},
+                    schema=pa.schema(
+                        [
+                            pa.field(
+                                "c",
+                                pa.struct(
+                                    [
+                                        pa.field("metadata", pa.binary(), nullable=False),
+                                        pa.field("value", pa.binary(), nullable=False),
+                                        pa.field("typed_value", pa.int32(), nullable=True),
+                                    ]
+                                ),
+                                metadata={b"ARROW:extension:name": b"arrow.parquet.variant"},
+                            )
+                        ]
+                    ),
+                ),
+                r"(?i)variant|extension|not supported|unsupported",
+            ),
+        ]
 
-        # 1. External Parquet: all 17 cases rejected cleanly without any UC POST /tables.
-        for label, _, pattern in all_cases:
+        src_dirs = {
+            label: _write_arrow_file(tmp_path / f"rej_{label}", tbl)
+            for label, tbl, _ in [*all_cases, *parquet_only_cases]
+        }
+
+        # 1. External Parquet: all cases (including unsupported Arrow extension types) rejected cleanly.
+        for label, _, pattern in [*all_cases, *parquet_only_cases]:
             tbl_name = f"{database}.rej_pq_{label}"
             out_loc = (unity_storage_root / database / f"rej_pq_{label}").as_uri()
             with pytest.raises(Exception, match=pattern):

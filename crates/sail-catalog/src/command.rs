@@ -4,15 +4,15 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::TaskContext;
 use sail_common_datafusion::array::serde::ArrowSerializer;
+use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
 use sail_common_datafusion::catalog::{
     FunctionStatus, LakehouseExecutionContext, LakehouseOperation, TableAccessCleanupGuard,
     TableKind,
 };
 use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
-use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
-    CloneMetrics, LakeSourceCreateTableColumn, LakeSourceCreateTableInfo,
+    CloneMetrics, DeltaCreateOptions, LakeSourceCreateTableColumn, LakeSourceCreateTableInfo,
     LakeSourceCreateTableResult,
 };
 use sail_common_datafusion::session::plan::PlanService;
@@ -20,15 +20,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
-    LakehouseCreateMaterialization, LakehouseCreatePlan, LakehouseCreateRequest,
-    TableStorageCredentialsUpdate,
+    DeltaInPlaceReplaceRequest, LakehouseCreateMaterialization, LakehouseCreatePlan,
+    LakehouseCreateRequest, RegisterStagedDeltaTableRequest, TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
 use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId};
 use crate::provider::{
-    AlterTableOptions, CreateDatabaseOptions, CreateTableOptions, CreateTemporaryViewOptions,
-    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropTemporaryViewOptions,
-    DropViewOptions,
+    AlterTableOptions, CreateDatabaseOptions, CreateTableColumnOptions, CreateTableMode,
+    CreateTableOptions, CreateTemporaryViewOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropTemporaryViewOptions, DropViewOptions, StagedTableCreate,
 };
 use crate::storage_credentials::{
     begin_table_access_and_install_credentials, install_create_plan_storage_credentials,
@@ -401,35 +401,45 @@ impl CatalogCommand {
                         &table,
                         crate::lakehouse::LakehouseCapability::DeltaRatifiedCommits,
                     )?
+                    && let Some(plan) = manager
+                        .prepare_delta_in_place_replace(
+                            &table,
+                            DeltaInPlaceReplaceRequest {
+                                catalog_table: table.clone(),
+                                options: options.clone(),
+                                existing: None,
+                            },
+                        )
+                        .await?
                 {
-                    match manager
-                        .stage_table_replacement(&table, options.clone())
-                        .await
-                    {
-                        Ok(Some(staged))
-                            if matches!(
-                                staged.replacement.authority,
-                                sail_common_datafusion::catalog::ReplacementAuthority::DeltaInPlaceReplace { .. }
-                            ) =>
-                        {
-                            if let Some(execution) = staged.replacement.authority.execution() {
-                                install_execution_storage_credentials(
-                                    ctx,
-                                    &table,
-                                    Some(&staged.replacement.location),
-                                    execution,
-                                    None,
-                                    TableStorageCredentialsUpdate::FetchOnDemand,
-                                )
-                                .await?;
-                            }
-                            execute_empty_table_replacement(ctx, "delta", staged.replacement)
-                                .await?;
-                            return Ok(display.bools().to_record_batch(vec![true])?);
-                        }
-                        Ok(_) | Err(CatalogError::UnsupportedCapability(_)) => {}
-                        Err(e) => return Err(e),
-                    }
+                    install_execution_storage_credentials(
+                        ctx,
+                        &table,
+                        Some(&plan.location),
+                        &plan.execution,
+                        None,
+                        TableStorageCredentialsUpdate::FetchOnDemand,
+                    )
+                    .await?;
+                    let info = LakeSourceCreateTableInfo {
+                        path: plan.location,
+                        columns: options
+                            .columns
+                            .iter()
+                            .map(lake_source_create_table_column)
+                            .collect(),
+                        comment: options.comment,
+                        partition_by: options.partition_by,
+                        properties: options.properties,
+                        replace: true,
+                        lakehouse_table: Some(plan.execution),
+                        delta_create: Some(DeltaCreateOptions {
+                            existing_catalog_schema: plan.existing_catalog_schema,
+                            ..Default::default()
+                        }),
+                    };
+                    materialize_lake_source_create_metadata(ctx, "delta", info).await?;
+                    return Ok(display.bools().to_record_batch(vec![true])?);
                 }
                 if options.format.eq_ignore_ascii_case("iceberg") && options.mode.is_replace() {
                     if options
@@ -510,27 +520,63 @@ impl CatalogCommand {
                 } else {
                     false
                 };
-                let Some((options, create_plan, mut cleanup_guard)) =
-                    prepare_create_table_storage_metadata(
-                        ctx,
-                        manager,
-                        &table,
-                        options,
-                        existed_before,
-                    )
-                    .await?
+                let Some(PreparedTableCreate {
+                    options,
+                    create_plan,
+                    created_metadata,
+                    mut cleanup_guard,
+                }) = prepare_create_table_storage_metadata(
+                    ctx,
+                    manager,
+                    &table,
+                    options,
+                    existed_before,
+                )
+                .await?
                 else {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 };
-                let staged_v0_committed = options
-                    .staged
-                    .as_ref()
-                    .is_some_and(|staged| staged.created_metadata.is_some());
-                let created = manager.create_table_with_credentials(&table, options).await;
-                cleanup_guard.run_now();
-                let (status, initial_credentials) = if staged_v0_committed {
-                    created.map_err(non_retryable_catalog_error)?
+                let is_write_precondition = options.is_write_precondition;
+                let original_columns = options.columns.clone();
+                let (status, initial_credentials) = if let Some(create_commit) = created_metadata {
+                    let staging_table_id = create_plan
+                        .staged
+                        .as_ref()
+                        .and_then(|staged| staged.staging_table_id.clone())
+                        .ok_or_else(|| {
+                            CatalogError::Internal(
+                                "staged Delta table creation is missing a staging table ID"
+                                    .to_string(),
+                            )
+                        })?;
+                    let location = options
+                        .location
+                        .clone()
+                        .or_else(|| create_plan.table.status.location.clone())
+                        .ok_or_else(|| {
+                            CatalogError::External(
+                                "staged Delta table creation is missing a staging location"
+                                    .to_string(),
+                            )
+                        })?;
+                    let registered = manager
+                        .register_staged_delta_table(
+                            &table,
+                            RegisterStagedDeltaTableRequest {
+                                catalog_table: table.clone(),
+                                location,
+                                staging_table_id,
+                                create_commit,
+                                comment: options.comment,
+                                if_not_exists: options.mode.ignore_if_exists(),
+                            },
+                        )
+                        .await;
+                    cleanup_guard.run_now();
+                    (registered?, TableStorageCredentialsUpdate::NotLoaded)
                 } else {
+                    let created = manager.create_table_with_credentials(&table, options).await;
+                    cleanup_guard.run_now();
                     created?
                 };
                 let location = match &status.kind {
@@ -547,16 +593,16 @@ impl CatalogCommand {
                     initial_credentials,
                 )
                 .await?;
-                if !existed_before {
+                if !existed_before && !is_write_precondition {
                     prepare_created_table_storage_metadata(
                         ctx,
                         manager,
                         &table,
                         &status,
                         &create_plan,
+                        &original_columns,
                     )
-                    .await
-                    .map_err(non_retryable_catalog_error)?;
+                    .await?;
                 }
                 display.bools().to_record_batch(vec![true])?
             }
@@ -1301,16 +1347,11 @@ impl CatalogCommand {
     }
 }
 
-fn non_retryable_catalog_error(error: CatalogError) -> CatalogError {
-    match error {
-        CatalogError::CommitStateUnknown(_) => error,
-        CatalogError::DataFusionError(e) => {
-            CatalogError::DataFusionError(NonRetryableError::wrap(e))
-        }
-        other => CatalogError::DataFusionError(NonRetryableError::wrap(
-            datafusion_common::exec_datafusion_err!("{other}"),
-        )),
-    }
+struct PreparedTableCreate {
+    options: CreateTableOptions,
+    create_plan: LakehouseCreatePlan,
+    created_metadata: Option<DeltaCreatedVersion>,
+    cleanup_guard: TableAccessCleanupGuard,
 }
 
 async fn execute_empty_table_replacement(
@@ -1336,17 +1377,14 @@ async fn prepare_create_table_storage_metadata(
     table: &[String],
     mut options: CreateTableOptions,
     existed_before: bool,
-) -> CatalogResult<
-    Option<(
-        CreateTableOptions,
-        LakehouseCreatePlan,
-        TableAccessCleanupGuard,
-    )>,
-> {
+) -> CatalogResult<Option<PreparedTableCreate>> {
     if options.mode.ignore_if_exists() && existed_before {
         return Ok(None);
     }
-    if !options.mode.ignore_if_exists() {
+    if matches!(
+        options.mode,
+        CreateTableMode::Create | CreateTableMode::Replace
+    ) {
         match manager.get_table_or_view(table).await {
             Ok(_) if !options.mode.is_replace() => {
                 return Err(CatalogError::AlreadyExists(
@@ -1382,32 +1420,41 @@ async fn prepare_create_table_storage_metadata(
     let LakehouseCreateMaterialization::BeforeCatalogLakeSource { context, .. } =
         &create_plan.materialization
     else {
-        return Ok(Some((options, create_plan, cleanup_guard)));
+        return Ok(Some(PreparedTableCreate {
+            options,
+            create_plan,
+            created_metadata: None,
+            cleanup_guard,
+        }));
     };
     // The catalog may plan the storage metadata at a location it allocated and, for a
     // staged table, with properties it requires.
     if let Some(location) = &create_plan.table.status.location {
         options.location = Some(location.clone());
     }
-    if let Some(staged) = &create_plan.staged {
+    let delta_create = create_plan.staged.as_deref().map(|staged| {
         options.properties = staged.properties.clone();
-    }
-    options.staged = create_plan.staged.clone();
+        DeltaCreateOptions {
+            staging_table_id: staged.staging_table_id.clone(),
+            required_properties: staged.required_properties.clone(),
+            required_protocol: staged.required_protocol.clone(),
+            existing_catalog_schema: None,
+        }
+    });
     let info = lake_source_create_table_info(
         &options,
         options.mode.is_replace(),
         context.as_deref().cloned(),
+        delta_create,
     )?;
     let metadata = materialize_lake_source_create_metadata(ctx, &options.format, info).await?;
-    if let Some(staged) = options.staged.as_mut() {
-        staged.created_metadata = metadata.created_metadata;
-    }
+    let created_metadata = metadata.created_metadata;
     if options.columns.is_empty() {
         if let Some(schema) = metadata.schema {
             options.columns = schema
                 .fields()
                 .iter()
-                .map(|field| crate::provider::CreateTableColumnOptions::from(field.as_ref()))
+                .map(|field| CreateTableColumnOptions::from(field.as_ref()))
                 .collect();
         }
         if let Some(partition_by) = metadata.partition_by {
@@ -1415,7 +1462,12 @@ async fn prepare_create_table_storage_metadata(
         }
     }
     options.properties.extend(metadata.properties);
-    Ok(Some((options, create_plan, cleanup_guard)))
+    Ok(Some(PreparedTableCreate {
+        options,
+        create_plan,
+        created_metadata,
+        cleanup_guard,
+    }))
 }
 
 async fn prepare_created_table_storage_metadata(
@@ -1424,6 +1476,7 @@ async fn prepare_created_table_storage_metadata(
     table: &[String],
     status: &sail_common_datafusion::catalog::TableStatus,
     create_plan: &LakehouseCreatePlan,
+    original_columns: &[CreateTableColumnOptions],
 ) -> CatalogResult<()> {
     let LakehouseCreateMaterialization::AfterCatalogLakeSource { mode, .. } =
         &create_plan.materialization
@@ -1472,10 +1525,17 @@ async fn prepare_created_table_storage_metadata(
         }
     };
 
-    let columns = columns
-        .iter()
-        .map(lake_source_create_table_column)
-        .collect();
+    let columns = if !original_columns.is_empty() {
+        original_columns
+            .iter()
+            .map(lake_source_create_table_column)
+            .collect()
+    } else {
+        columns
+            .iter()
+            .map(lake_source_create_table_column)
+            .collect()
+    };
     materialize_lake_source_create_metadata(
         ctx,
         format,
@@ -1487,9 +1547,7 @@ async fn prepare_created_table_storage_metadata(
             properties: properties.clone(),
             replace: false,
             lakehouse_table,
-            staging_table_id: None,
-            required_properties: std::collections::BTreeMap::new(),
-            required_protocol: None,
+            delta_create: None,
         },
     )
     .await
@@ -1522,8 +1580,19 @@ async fn materialize_lake_source_create_metadata(
 pub fn staged_lake_source_create_table_info(
     options: &CreateTableOptions,
     lakehouse_table: LakehouseExecutionContext,
+    staged: &StagedTableCreate,
 ) -> CatalogResult<LakeSourceCreateTableInfo> {
-    lake_source_create_table_info(options, false, Some(lakehouse_table))
+    lake_source_create_table_info(
+        options,
+        options.mode.is_replace(),
+        Some(lakehouse_table),
+        Some(DeltaCreateOptions {
+            staging_table_id: staged.staging_table_id.clone(),
+            required_properties: staged.required_properties.clone(),
+            required_protocol: staged.required_protocol.clone(),
+            existing_catalog_schema: None,
+        }),
+    )
 }
 
 /// The definition of the table of a CREATE TABLE statement for the lake source that
@@ -1532,6 +1601,7 @@ fn lake_source_create_table_info(
     options: &CreateTableOptions,
     replace: bool,
     lakehouse_table: Option<LakehouseExecutionContext>,
+    delta_create: Option<DeltaCreateOptions>,
 ) -> CatalogResult<LakeSourceCreateTableInfo> {
     let location = options.location.clone().ok_or_else(|| {
         CatalogError::InvalidArgument(format!(
@@ -1551,19 +1621,7 @@ fn lake_source_create_table_info(
         properties: options.properties.clone(),
         replace,
         lakehouse_table,
-        staging_table_id: options
-            .staged
-            .as_ref()
-            .and_then(|staged| staged.staging_table_id.clone()),
-        required_properties: options
-            .staged
-            .as_ref()
-            .map(|staged| staged.required_properties.clone())
-            .unwrap_or_default(),
-        required_protocol: options
-            .staged
-            .as_ref()
-            .and_then(|staged| staged.required_protocol.clone()),
+        delta_create,
     })
 }
 

@@ -68,7 +68,8 @@ pub struct DeltaDomainMetadataInfo {
 pub struct DeltaCatalogCommit {
     pub table_id: String,
     pub table_uri: String,
-    pub commit_info: DeltaCatalogCommitInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_info: Option<DeltaCatalogCommitInfo>,
     /// The latest version of the table that is published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_backfilled_version: Option<i64>,
@@ -175,6 +176,7 @@ pub fn is_delta_coordinated_property(key: &str) -> bool {
             .starts_with("delta.coordinatedcommits.")
         || key.eq_ignore_ascii_case("delta.feature.catalogManaged")
         || key.eq_ignore_ascii_case("delta.feature.catalogOwned")
+        || key.eq_ignore_ascii_case("delta.feature.catalogOwned-preview")
 }
 
 pub fn is_delta_table_properties<'a, I>(properties: I) -> bool

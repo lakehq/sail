@@ -275,13 +275,21 @@ def test_sql_replace_drops_the_delta_properties_of_the_replaced_table(spark: Spa
     assert _rows(spark, table, "id") == [(4,)]
 
 
-# The properties with fixed values that Unity Catalog requires for managed Delta tables.
-_UNITY_REQUIRED_PROPERTIES = {
+# The properties with fixed values that Unity Catalog requires on managed Delta table creation.
+_UNITY_CREATE_REQUIRED_PROPERTIES = {
     "delta.enableDeletionVectors": "true",
     "delta.checkpointPolicy": "v2",
     "delta.enableInCommitTimestamps": "true",
     "delta.checkpoint.writeStatsAsStruct": "true",
     "delta.checkpoint.writeStatsAsJson": "true",
+}
+
+# Properties retained across catalog-managed REPLACE when not explicitly overridden:
+# conditional QoL configs (enableDeletionVectors, checkpointPolicy) + unconditional ICT retention.
+_RETAINED_REPLACE_PROPERTIES = {
+    "delta.enableDeletionVectors": "true",
+    "delta.checkpointPolicy": "v2",
+    "delta.enableInCommitTimestamps": "true",
 }
 
 
@@ -302,21 +310,20 @@ def test_sql_replace_keeps_the_unity_required_properties(
     location = _location_to_path(_table_location(spark, table))
     _, actions = _latest_commit(location)
     (metadata,) = _actions(actions, "metaData")
-    assert _UNITY_REQUIRED_PROPERTIES.items() <= metadata["configuration"].items()
+    assert _UNITY_CREATE_REQUIRED_PROPERTIES.items() <= metadata["configuration"].items()
 
-    # The statement keeps the required properties without changing the protocol.
+    # REPLACE without explicit QoL/ICT overrides keeps retained QoL + ICT properties without changing protocol.
     spark.sql(f"CREATE OR REPLACE TABLE {table} (id BIGINT) USING delta")
     _, actions = _latest_commit(location)
     assert _actions(actions, "protocol") == []
     (metadata,) = _actions(actions, "metaData")
-    assert _UNITY_REQUIRED_PROPERTIES.items() <= metadata["configuration"].items()
+    assert _RETAINED_REPLACE_PROPERTIES.items() <= metadata["configuration"].items()
     assert "team" not in metadata["configuration"]
     properties = _delta_api_table_properties(unity_rest_url, table)
-    assert _UNITY_REQUIRED_PROPERTIES.items() <= properties.items()
+    assert _RETAINED_REPLACE_PROPERTIES.items() <= properties.items()
     assert "team" not in properties
 
-    # The statement keeps the required properties when it changes the protocol,
-    # which the catalog validates against the managed table requirements.
+    # Protocol-changing REPLACE keeps retained QoL + ICT properties and commits cleanly to UC v0.7.0.
     spark.sql(
         f"CREATE OR REPLACE TABLE {table} (id BIGINT) USING delta TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
     )
@@ -324,29 +331,31 @@ def test_sql_replace_keeps_the_unity_required_properties(
     (protocol,) = _actions(actions, "protocol")
     assert "changeDataFeed" in protocol["writerFeatures"]
     (metadata,) = _actions(actions, "metaData")
-    assert _UNITY_REQUIRED_PROPERTIES.items() <= metadata["configuration"].items()
+    assert _RETAINED_REPLACE_PROPERTIES.items() <= metadata["configuration"].items()
     properties = _delta_api_table_properties(unity_rest_url, table)
-    assert _UNITY_REQUIRED_PROPERTIES.items() <= properties.items()
+    assert _RETAINED_REPLACE_PROPERTIES.items() <= properties.items()
     assert properties["delta.enableChangeDataFeed"] == "true"
 
-    # The required properties cannot be changed or removed, since the catalog
-    # does not check them again unless the protocol changes.
-    required = "requires the table property delta.checkpointPolicy=v2"
-    with pytest.raises(Exception, match=required):
-        spark.sql(
-            f"CREATE OR REPLACE TABLE {table} (id BIGINT) USING delta "
-            "TBLPROPERTIES ('delta.checkpointPolicy' = 'classic')"
-        )
-    with pytest.raises(Exception, match=required):
-        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.checkpointPolicy' = 'classic')")
-    with pytest.raises(Exception, match=r"requires the table property delta\.enableDeletionVectors=true"):
-        spark.sql(f"ALTER TABLE {table} UNSET TBLPROPERTIES ('delta.enableDeletionVectors')")
+    # QoL properties (`delta.checkpointPolicy`, `delta.enableDeletionVectors`) are retained only
+    # conditionally when unset; explicit overrides on REPLACE and ALTER are permitted (matching Delta Spark).
     spark.sql(
-        f"CREATE OR REPLACE TABLE {table} (id BIGINT) USING delta TBLPROPERTIES ('delta.checkpointPolicy' = 'v2')"
+        f"CREATE OR REPLACE TABLE {table} (id BIGINT) USING delta "
+        "TBLPROPERTIES ('delta.checkpointPolicy' = 'classic')"
     )
+    _, actions = _latest_commit(location)
+    (metadata,) = _actions(actions, "metaData")
+    assert metadata["configuration"]["delta.checkpointPolicy"] == "classic"
+    assert metadata["configuration"]["delta.enableDeletionVectors"] == "true"
+    assert metadata["configuration"]["delta.enableInCommitTimestamps"] == "true"
+
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.checkpointPolicy' = 'v2')")
+    spark.sql(f"ALTER TABLE {table} UNSET TBLPROPERTIES ('delta.enableDeletionVectors')")
+    _, actions = _latest_commit(location)
+    (metadata,) = _actions(actions, "metaData")
+    assert "delta.enableDeletionVectors" not in metadata["configuration"]
     spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')")
     properties = _delta_api_table_properties(unity_rest_url, table)
-    assert _UNITY_REQUIRED_PROPERTIES.items() <= properties.items()
+    assert _RETAINED_REPLACE_PROPERTIES.items() <= properties.items()
 
     spark.sql(f"INSERT INTO {table} VALUES (1), (2)")
     spark.sql(f"DELETE FROM {table} WHERE id = 1")
@@ -462,7 +471,7 @@ def test_replace_as_select_replaces_the_properties_in_the_data_commit(
         assert "custom.case" not in properties
         assert properties["delta.enableRowTracking"] == "true"
         assert "team" not in properties
-        assert _UNITY_REQUIRED_PROPERTIES.items() <= properties.items()
+        assert _RETAINED_REPLACE_PROPERTIES.items() <= properties.items()
         assert _unity_table_info(unity_rest_url, table)["comment"] == "replaced"
 
     # A replacement without properties keeps row tracking and drops the other properties.
@@ -477,12 +486,19 @@ def test_replace_as_select_replaces_the_properties_in_the_data_commit(
     assert add["baseRowId"] == high_water_mark + 4
 
     if unity_uses_delta_api:
-        with pytest.raises(Exception, match=r"requires the table property delta\.checkpointPolicy=v2"):
-            spark.sql(
-                f"CREATE OR REPLACE TABLE {table} USING delta "
-                "TBLPROPERTIES ('delta.checkpointPolicy' = 'classic') AS SELECT CAST(30 AS BIGINT) AS id"
-            )
-        assert _rows(spark, table, "id") == [(20,)]
+        # Conditional QoL retention honors explicit override of `delta.checkpointPolicy` while
+        # keeping unset QoL (`enableDeletionVectors`, `enableRowTracking`) and ICT properties.
+        spark.sql(
+            f"CREATE OR REPLACE TABLE {table} USING delta "
+            "TBLPROPERTIES ('delta.checkpointPolicy' = 'classic') AS SELECT CAST(30 AS BIGINT) AS id"
+        )
+        assert _rows(spark, table, "id") == [(30,)]
+        _, actions = _latest_commit(location)
+        (metadata,) = _actions(actions, "metaData")
+        assert metadata["configuration"]["delta.checkpointPolicy"] == "classic"
+        assert metadata["configuration"]["delta.enableDeletionVectors"] == "true"
+        assert metadata["configuration"]["delta.enableRowTracking"] == "true"
+        assert metadata["configuration"]["delta.enableInCommitTimestamps"] == "true"
 
     replaced = _unity_table_info(unity_rest_url, table)
     assert replaced["table_id"] == created["table_id"]
@@ -1068,31 +1084,44 @@ def test_catalog_managed_replace_rejects_ict_enablement_and_feature_overrides(
 
     bad_props_list = [
         "'delta.feature.catalogManaged' = 'false'",
-        "'delta.enableInCommitTimestamps' = 'false'",
-        "'enable_in_commit_timestamps' = 'false'",
+        "'delta.feature.catalogOwned-preview' = 'supported'",
         "'io.unitycatalog.tableId' = '00000000-0000-0000-0000-000000000000'",
-        f"'io.unitycatalog.tableId' = '{natural_info['table_id']}', "
+        f"'io.unitycatalog.tableId' = '{natural_info['table_id']}'",
         "'ucTableId' = '00000000-0000-0000-0000-000000000000'",
     ]
     for props in bad_props_list:
         with pytest.raises(
             Exception,
-            match=r"(?i)cannot|requires the table property|catalogManaged|supported|inCommitTimestamp",
+            match=r"(?i)cannot|catalogManaged|catalogOwned|tableId|supported|not supported|coordination",
         ):
             spark.sql(f"REPLACE TABLE {natural} (id INT, name STRING) USING delta TBLPROPERTIES ({props})")
         with pytest.raises(
             Exception,
-            match=r"(?i)cannot|requires the table property|catalogManaged|supported|inCommitTimestamp",
+            match=r"(?i)cannot|catalogManaged|catalogOwned|tableId|supported|not supported|coordination",
         ):
             spark.sql(f"REPLACE TABLE {natural} USING delta TBLPROPERTIES ({props}) AS SELECT 2 AS id, 'two' AS name")
     assert _latest_commit(natural_loc)[0] == version_before
     assert _rows(spark, natural, "id") == [(1, "one")]
 
-    # Case-insensitive boolean match succeeds.
+    # Per Delta Spark OptimisticTransaction, CM REPLACE silently retains existing ICT properties
+    # regardless of user-supplied ICT values (`newConfsWithoutICT ++ existingICTConfs`).
+    for ict_prop in (
+        "'delta.enableInCommitTimestamps' = 'false'",
+        "'enable_in_commit_timestamps' = 'false'",
+        "'delta.enableInCommitTimestamps' = 'TRUE'",
+    ):
+        spark.sql(f"REPLACE TABLE {natural} (id INT, name STRING) USING delta TBLPROPERTIES ({ict_prop})")
+        _, actions = _latest_commit(natural_loc)
+        (metadata,) = _actions(actions, "metaData")
+        assert metadata["configuration"]["delta.enableInCommitTimestamps"] == "true"
+
     spark.sql(
-        f"REPLACE TABLE {natural} USING delta TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'TRUE') "
+        f"REPLACE TABLE {natural} USING delta TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false') "
         "AS SELECT 2 AS id, 'two' AS name"
     )
+    _, actions = _latest_commit(natural_loc)
+    (metadata,) = _actions(actions, "metaData")
+    assert metadata["configuration"]["delta.enableInCommitTimestamps"] == "true"
     assert _rows(spark, natural, "id") == [(2, "two")]
 
     # 2. Seeded CM table carrying `delta.inCommitTimestampEnablementVersion` & `Timestamp`.
@@ -1101,8 +1130,8 @@ def test_catalog_managed_replace_rejects_ict_enablement_and_feature_overrides(
         unity_rest_url, seeded, delta_api=unity_uses_delta_api
     )
     spark.sql(f"INSERT INTO {seeded} VALUES (10, 'seed')")
-    seeded_version, _ = _latest_commit(seeded_loc)
 
+    # CM REPLACE silently retains all 3 existing ICT keys even when user supplies different values.
     ict_override_props = [
         "'delta.inCommitTimestampEnablementVersion' = '999'",
         "'in_commit_timestamp_enablement_version' = '999'",
@@ -1110,18 +1139,32 @@ def test_catalog_managed_replace_rejects_ict_enablement_and_feature_overrides(
         "'in_commit_timestamp_enablement_timestamp' = '9999999999999'",
     ]
     for props in ict_override_props:
+        spark.sql(f"REPLACE TABLE {seeded} (id INT, name STRING) USING delta TBLPROPERTIES ({props})")
+        _, actions = _latest_commit(seeded_loc)
+        (metadata,) = _actions(actions, "metaData")
+        assert metadata["configuration"]["delta.enableInCommitTimestamps"] == "true"
+        assert metadata["configuration"]["delta.inCommitTimestampEnablementVersion"] == "0"
+        assert metadata["configuration"]["delta.inCommitTimestampEnablementTimestamp"] == enablement_ts
+
+        spark.sql(f"REPLACE TABLE {seeded} USING delta TBLPROPERTIES ({props}) AS SELECT 20 AS id, 'kept' AS name")
+        _, actions = _latest_commit(seeded_loc)
+        (metadata,) = _actions(actions, "metaData")
+        assert metadata["configuration"]["delta.enableInCommitTimestamps"] == "true"
+        assert metadata["configuration"]["delta.inCommitTimestampEnablementVersion"] == "0"
+        assert metadata["configuration"]["delta.inCommitTimestampEnablementTimestamp"] == enablement_ts
+
+    # CM ALTER rejects modifications to all 3 ICT keys (matching CoordinatedCommitsUtils).
+    for alter_stmt in [
+        f"ALTER TABLE {seeded} SET TBLPROPERTIES ('delta.inCommitTimestampEnablementVersion' = '999')",
+        f"ALTER TABLE {seeded} SET TBLPROPERTIES ('delta.inCommitTimestampEnablementTimestamp' = '9999999999999')",
+        f"ALTER TABLE {seeded} UNSET TBLPROPERTIES ('delta.inCommitTimestampEnablementVersion')",
+        f"ALTER TABLE {seeded} UNSET TBLPROPERTIES ('delta.inCommitTimestampEnablementTimestamp')",
+    ]:
         with pytest.raises(
             Exception,
-            match=r"(?i)inCommitTimestampEnablement|requires the table property|cannot",
+            match=r"(?i)inCommitTimestamp|coordination|cannot|not supported",
         ):
-            spark.sql(f"REPLACE TABLE {seeded} (id INT, name STRING) USING delta TBLPROPERTIES ({props})")
-        with pytest.raises(
-            Exception,
-            match=r"(?i)inCommitTimestampEnablement|requires the table property|cannot",
-        ):
-            spark.sql(f"REPLACE TABLE {seeded} USING delta TBLPROPERTIES ({props}) AS SELECT 20 AS id, 'bad' AS name")
-    assert _latest_commit(seeded_loc)[0] == seeded_version
-    assert _rows(spark, seeded, "id") == [(10, "seed")]
+            spark.sql(alter_stmt)
 
     # Clean empty REPLACE and RTAS both succeed and retain the original ICT enablement metadata.
     spark.sql(f"REPLACE TABLE {seeded} (id INT, name STRING) USING delta")
@@ -1220,8 +1263,14 @@ def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
         spark.sql(f"INSERT INTO {non_cm} VALUES (0, 'bad')")
     assert _rows(spark, non_cm, "id") == [(1, "ok")]
 
-    # Non-CM managed REPLACE: matching schema succeeds (including non-null SQL literal onto nullable col).
+    # Non-CM managed REPLACE: matching schema succeeds (including non-null SQL literal onto nullable col)
+    # and generates a fresh metaData.id UUID (metadata.id preservation is CM-only per Delta Spark).
+    _, non_cm_v0_actions = _latest_commit(non_cm_loc)
+    (non_cm_prev_meta,) = _actions(non_cm_v0_actions, "metaData")
     spark.sql(f"REPLACE TABLE {non_cm} (id INT, name STRING) USING delta")
+    _, non_cm_rep_actions = _latest_commit(non_cm_loc)
+    (non_cm_rep_meta,) = _actions(non_cm_rep_actions, "metaData")
+    assert non_cm_rep_meta["id"] != non_cm_prev_meta["id"]
     spark.sql(f"REPLACE TABLE {non_cm} USING delta AS SELECT 2 AS id, 'two' AS name")
     assert _rows(spark, non_cm, "id") == [(2, "two")]
     non_cm_ver, _ = _latest_commit(non_cm_loc)
@@ -1257,12 +1306,12 @@ def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
     assert _latest_commit(non_cm_loc)[0] == non_cm_ver
     assert _rows(spark, non_cm, "id") == [(2, "two")]
 
-    # 2. Catalog-managed UC table: matching ICT SET succeeds; conflicting SET/UNSET, coordinated props & ADD CONSTRAINT fail.
+    # 2. Catalog-managed UC table: any SET/UNSET of ICT keys, coordinated props & ADD CONSTRAINT fail.
     cm = f"{database}.cm_managed_alter"
     spark.sql(f"CREATE TABLE {cm} (id INT, name STRING) USING delta")
-    spark.sql(f"ALTER TABLE {cm} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')")
 
     for stmt in [
+        f"ALTER TABLE {cm} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')",
         f"ALTER TABLE {cm} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'false')",
         f"ALTER TABLE {cm} UNSET TBLPROPERTIES ('delta.enableInCommitTimestamps')",
         f"ALTER TABLE {cm} SET TBLPROPERTIES ('io.unitycatalog.tableId' = 'bad-id')",
@@ -1273,7 +1322,7 @@ def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
     ]:
         with pytest.raises(
             Exception,
-            match=r"(?i)coordination|requires the table property|cannot|catalogManaged|supported",
+            match=r"(?i)coordination|inCommitTimestamp|cannot|catalogManaged|supported",
         ):
             spark.sql(stmt)
 
@@ -1292,7 +1341,8 @@ def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejectio
     database: str,
 ) -> None:
     """External REPLACE comment/owner/dynamic-overwrite semantics, managed LOCATION/column features, non-Delta rejection."""
-    # 1. External partitioned table: REPLACE ignores dynamic partition overwrite mode, updates comment/properties/owner.
+    # 1. External partitioned table: REPLACE ignores dynamic partition overwrite mode, strips
+    # Spark V2 reserved `owner`, and preserves non-reserved `created_by`/`updated_by` + custom props.
     ext = f"{database}.ext_replace_props"
     ext_path = unity_storage_root / database / "ext_replace_props"
     spark.sql(
@@ -1306,7 +1356,9 @@ def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejectio
     try:
         spark.sql(
             f"REPLACE TABLE {ext} USING delta PARTITIONED BY (p) "
-            "COMMENT 'new ext comment' TBLPROPERTIES ('owner' = 'ext_owner', 'custom.ext_new' = 'v2') "
+            "COMMENT 'new ext comment' "
+            "TBLPROPERTIES ('owner' = 'ext_owner', 'created_by' = 'ext_creator', "
+            "'updated_by' = 'ext_updater', 'custom.ext_new' = 'v2') "
             "AS SELECT 10 AS id, 'p1' AS p"
         )
     finally:
@@ -1316,7 +1368,9 @@ def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejectio
     _, actions = _latest_commit(ext_path)
     (metadata,) = _actions(actions, "metaData")
     assert metadata["description"] == "new ext comment"
-    assert metadata["configuration"]["owner"] == "ext_owner"
+    assert "owner" not in metadata["configuration"]
+    assert metadata["configuration"]["created_by"] == "ext_creator"
+    assert metadata["configuration"]["updated_by"] == "ext_updater"
     assert metadata["configuration"]["custom.ext_new"] == "v2"
     assert "custom.ext_old" not in metadata["configuration"]
 
@@ -1348,6 +1402,7 @@ def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejectio
         "doubled INT GENERATED ALWAYS AS (id * 2)"
         ") USING delta COMMENT 'clause_comment' "
         "TBLPROPERTIES ('COMMENT' = 'ignored', 'owner' = 'sys_stripped', "
+        "'created_by' = 'user_creator', 'updated_by' = 'user_updater', "
         "'delta.feature.allowColumnDefaults' = 'supported')"
     )
     _, actions = _latest_commit(managed_loc)
@@ -1355,6 +1410,8 @@ def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejectio
     assert metadata["description"] == "clause_comment"
     assert "COMMENT" not in metadata["configuration"]
     assert "owner" not in metadata["configuration"]
+    assert metadata["configuration"]["created_by"] == "user_creator"
+    assert metadata["configuration"]["updated_by"] == "user_updater"
     fields = {f["name"]: f for f in json.loads(metadata["schemaString"])["fields"]}
     assert fields["id"]["nullable"] is False
     assert fields["id"]["metadata"].get("comment") == "pk"

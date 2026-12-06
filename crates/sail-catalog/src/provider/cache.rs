@@ -13,10 +13,11 @@ use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageC
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
-    BeginTableAccessRequest, DeltaCommitOutcome, DeltaRatifiedCommitRequest,
-    DeltaRatifiedCommitResponse, LakehouseCapability, LakehouseCommitOutcome,
-    LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
-    LakehouseScanPlanningRequest, LakehouseScanPlanningResponse, ResolveLakehouseTableRequest,
+    BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
+    DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
+    LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
+    LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
+    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
     StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
     TableStorageCredentialsUpdate,
 };
@@ -323,6 +324,33 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             cache.invalidate(database).await;
         }
         result
+    }
+
+    async fn register_staged_delta_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: RegisterStagedDeltaTableRequest,
+    ) -> CatalogResult<TableStatus> {
+        let result = self
+            .inner
+            .register_staged_delta_table(database, table, request)
+            .await;
+        if let Some(cache) = &self.table_cache {
+            cache.invalidate(database).await;
+        }
+        result
+    }
+
+    async fn prepare_delta_in_place_replace(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: DeltaInPlaceReplaceRequest,
+    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
+        self.inner
+            .prepare_delta_in_place_replace(database, table, request)
+            .await
     }
 
     async fn stage_table_replacement(
@@ -1070,7 +1098,6 @@ mod tests {
             properties: vec![],
             is_external: false,
             is_write_precondition: false,
-            staged: None,
         };
         provider.create_table(&ns, "t2", options).await.unwrap();
 

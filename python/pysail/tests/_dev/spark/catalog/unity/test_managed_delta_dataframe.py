@@ -139,7 +139,6 @@ def test_managed_delta_create_and_schema_merge_write_spark_struct_field_type_jso
 def test_spark_sql_merge_dataframe_source_is_unity_managed(
     spark: SparkSession,
     unity_rest_url: str,
-    unity_uses_delta_api: bool,  # noqa: FBT001
 ) -> None:
     database = _unique_database("unity_dataframe_sql_args_test")
     table = "managed_delta_sql_args_merge_t"
@@ -174,9 +173,9 @@ def test_spark_sql_merge_dataframe_source_is_unity_managed(
         rows = spark.sql(f"SELECT id, name FROM {table_fqn} ORDER BY id").collect()
         assert [(row.id, row.name) for row in rows] == [(1, "new"), (2, "keep"), (3, "insert")]
 
-        # With the Delta REST API, version 0 has the data of CREATE TABLE AS SELECT, while
-        # the table is created before the data is written otherwise.
-        assert _unity_delta_commit_info(unity_rest_url, table_fqn, 1 if unity_uses_delta_api else 2)
+        # Both Delta REST API and legacy Preview API write CTAS data in version 0 before
+        # registering the table, so the subsequent MERGE is version 1.
+        assert _unity_delta_commit_info(unity_rest_url, table_fqn, 1)
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
         spark.sql(f"DROP SCHEMA IF EXISTS {database} CASCADE")

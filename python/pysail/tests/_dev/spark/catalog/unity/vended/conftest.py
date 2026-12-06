@@ -231,8 +231,10 @@ def _proxy_handler(upstream_origin: str, proxy: UnityRbacProxy) -> type[BaseHTTP
         def _forward(self, method: str) -> None:
             parsed = urlsplit(self.path)
             unquoted_path = unquote(parsed.path)
-            is_credentials = method == "GET" and unquoted_path.endswith("/credentials")
-            operation = (parse_qs(parsed.query).get("operation") or [""])[0] if is_credentials else ""
+            is_v1_credentials = method == "GET" and unquoted_path.endswith("/credentials")
+            is_legacy_credentials = method == "POST" and unquoted_path.endswith("/temporary-table-credentials")
+            is_credentials = is_v1_credentials
+            operation = (parse_qs(parsed.query).get("operation") or [""])[0] if is_v1_credentials else ""
 
             if is_credentials:
                 override: _OverridePayload | None = None
@@ -307,6 +309,12 @@ def _proxy_handler(upstream_origin: str, proxy: UnityRbacProxy) -> type[BaseHTTP
                     if not any(k.lower() == "content-type" for k, _ in resp_headers):
                         resp_headers.append(("Content-Type", "application/json"))
                 proxy.record_credential_request(unquoted_path, operation, resp_status)
+            elif is_legacy_credentials:
+                legacy_op = ""
+                if req_body:
+                    with contextlib.suppress(ValueError, UnicodeDecodeError):
+                        legacy_op = str(json.loads(req_body.decode("utf-8")).get("operation") or "")
+                proxy.record_credential_request(unquoted_path, legacy_op, resp_status)
             elif (
                 method == "POST"
                 and resp_status == 200
@@ -412,9 +420,11 @@ def unity_vended_server(
     ambient_credentials: tuple[str, str] | None = None,
     extra_envs: dict[str, str] | None = None,
     extra_catalogs: list[str] | None = None,
+    vended_credentials: bool | None = True,
 ) -> Iterator[str]:
     """Start an isolated Sail subprocess configured for Unity Catalog with controlled cloud storage env."""
-    catalogs = [f'{{name="sail", type="unity", uri="{unity_url}", default_catalog="{DEFAULT_CATALOG}"}}']
+    vended_opt = "" if vended_credentials is None else f", vended_credentials={str(vended_credentials).lower()}"
+    catalogs = [f'{{name="sail", type="unity", uri="{unity_url}", default_catalog="{DEFAULT_CATALOG}"{vended_opt}}}']
     if extra_catalogs:
         catalogs.extend(extra_catalogs)
     envs: dict[str, str] = {

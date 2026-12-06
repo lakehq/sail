@@ -15,10 +15,11 @@ use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageC
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
-    BeginTableAccessRequest, DeltaCommitOutcome, DeltaRatifiedCommitRequest,
-    DeltaRatifiedCommitResponse, LakehouseCapability, LakehouseCommitOutcome,
-    LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
-    LakehouseScanPlanningRequest, LakehouseScanPlanningResponse, ResolveLakehouseTableRequest,
+    BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
+    DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
+    LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
+    LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
+    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
     StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
     TableStorageCredentialsUpdate, plan_lakehouse_create_from_requirement,
     resolve_lakehouse_table_status,
@@ -140,6 +141,35 @@ pub trait CatalogProvider: Send + Sync {
         Err(CatalogError::UnsupportedCapability(
             "server-side Iceberg table registration".into(),
         ))
+    }
+
+    /// Registers a catalog-staged Delta table after version 0 has been committed at its
+    /// staging location.
+    async fn register_staged_delta_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: RegisterStagedDeltaTableRequest,
+    ) -> CatalogResult<TableStatus> {
+        let _ = (database, table, request);
+        Err(CatalogError::NotSupported(
+            "staged Delta table registration".to_string(),
+        ))
+    }
+
+    /// Validates and prepares an in-place Delta table replacement that keeps the existing
+    /// catalog entry and storage location.
+    ///
+    /// Returns `Ok(None)` when this catalog does not support in-place Delta replacement
+    /// or when the target table does not yet exist for `CREATE OR REPLACE`.
+    async fn prepare_delta_in_place_replace(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: DeltaInPlaceReplaceRequest,
+    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
+        let _ = (database, table, request);
+        Ok(None)
     }
 
     /// Stage a table replacement without changing visible catalog or storage state.

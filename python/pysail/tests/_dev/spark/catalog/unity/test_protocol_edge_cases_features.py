@@ -480,3 +480,170 @@ def _setup_future_table_type(
         unity_storage_root=unity_storage_root,
         unity_fault_proxy=unity_fault_proxy,
     )
+
+
+@given(
+    parsers.parse(
+        'real Unity Catalog external Delta table "{name}" in schema "{schema}" '
+        'has proxied data_source_format "{data_source_format}"'
+    )
+)
+def _setup_future_data_source_format(
+    name: str,
+    schema: str,
+    data_source_format: str,
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_storage_root: Path,
+    unity_fault_proxy: UnityFaultProxy,
+) -> Generator[None, None, None]:
+    _drop_schema_direct(unity_rest_url, schema)
+    _ensure_schema_direct(unity_rest_url, schema)
+    loc = (unity_storage_root / schema / name).as_uri()
+    spark.sql(f"CREATE TABLE {schema}.{name} (id INT) USING delta LOCATION '{loc}'")
+    full_name = f"{DEFAULT_CATALOG}.{schema}.{name}"
+
+    def _rewrite_format(
+        record: RecordedRequest,
+        status: int,
+        headers: dict[str, str],
+        body: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        del record
+        if status != 200 or not body:
+            return status, headers, body
+        data = json.loads(body.decode("utf-8"))
+        if isinstance(data, dict) and "tables" in data:
+            for tbl in data.get("tables") or []:
+                if tbl.get("schema_name") == schema and tbl.get("name") == name:
+                    tbl["data_source_format"] = data_source_format
+            return status, headers, json.dumps(data).encode("utf-8")
+        if isinstance(data, dict) and data.get("schema_name") == schema and data.get("name") == name:
+            data["data_source_format"] = data_source_format
+            return status, headers, json.dumps(data).encode("utf-8")
+        return status, headers, body
+
+    unity_fault_proxy.add_rule(
+        FaultRule(
+            route_tag="bdd",
+            method="GET",
+            path_predicate=lambda p: urlsplit(p).path in ("/tables", f"/tables/{full_name}"),
+            action="response_transform",
+            response_transform=_rewrite_format,
+            remaining=None,
+        )
+    )
+    try:
+        yield
+    finally:
+        unity_fault_proxy.reset()
+        _drop_schema_direct(unity_rest_url, schema)
+
+
+def _append_geometry_column(table_obj: dict[str, Any]) -> None:
+    cols = list(table_obj.get("columns") or [])
+    if any(c.get("name") == "g" and c.get("type_name") == "GEOMETRY" for c in cols):
+        return
+    cols.append(
+        {
+            "name": "g",
+            "type_name": "GEOMETRY",
+            "type_text": "geometry(4326)",
+            "type_json": '{"name":"g","type":"geometry(4326)","nullable":true,"metadata":{}}',
+            "position": len(cols),
+            "nullable": True,
+        }
+    )
+    table_obj["columns"] = cols
+
+
+def _append_lowercase_variant_column(table_obj: dict[str, Any]) -> None:
+    cols = list(table_obj.get("columns") or [])
+    if any(c.get("name") == "v_lower" for c in cols):
+        return
+    # Deliberately use lowercase `"variant"` type_name with no `type_json` so deserialization
+    # relies on `ColumnTypeName::Variant` case-insensitive enum parsing.
+    cols.append(
+        {
+            "name": "v_lower",
+            "type_name": "variant",
+            "type_text": "variant",
+            "position": len(cols),
+            "nullable": True,
+        }
+    )
+    table_obj["columns"] = cols
+
+
+@given(
+    parsers.parse(
+        "real Unity Catalog Delta and Parquet tables with proxied GEOMETRY and lowercase variant "
+        'columns exist in schema "{schema}"'
+    )
+)
+def _setup_geometry_and_lowercase_variant_tables(
+    schema: str,
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_storage_root: Path,
+    unity_fault_proxy: UnityFaultProxy,
+) -> Generator[None, None, None]:
+    _drop_schema_direct(unity_rest_url, schema)
+    _ensure_schema_direct(unity_rest_url, schema)
+
+    delta_loc = (unity_storage_root / schema / "geom_var_delta").as_uri()
+    geom_pq_loc = (unity_storage_root / schema / "geom_parquet").as_uri()
+    var_pq_loc = (unity_storage_root / schema / "var_lower_parquet").as_uri()
+
+    spark.sql(f"CREATE TABLE {schema}.geom_var_delta (id INT, label STRING) USING delta LOCATION '{delta_loc}'")
+    spark.sql(f"INSERT INTO {schema}.geom_var_delta VALUES (1, 'ok')")
+    spark.sql(f"CREATE TABLE {schema}.geom_parquet (id INT) USING parquet LOCATION '{geom_pq_loc}'")
+    spark.sql(f"CREATE TABLE {schema}.var_lower_parquet (id INT) USING parquet LOCATION '{var_pq_loc}'")
+
+    def _mutate_table(tbl: dict[str, Any]) -> None:
+        if tbl.get("schema_name") != schema:
+            return
+        tname = tbl.get("name")
+        if tname == "geom_var_delta":
+            _append_geometry_column(tbl)
+            _append_lowercase_variant_column(tbl)
+        elif tname == "geom_parquet":
+            _append_geometry_column(tbl)
+        elif tname == "var_lower_parquet":
+            _append_lowercase_variant_column(tbl)
+
+    def _inject(
+        record: RecordedRequest,
+        status: int,
+        headers: dict[str, str],
+        body: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        del record
+        if status != 200 or not body:
+            return status, headers, body
+        data = json.loads(body.decode("utf-8"))
+        if isinstance(data, dict) and "tables" in data:
+            for tbl in data.get("tables") or []:
+                _mutate_table(tbl)
+            return status, headers, json.dumps(data).encode("utf-8")
+        if isinstance(data, dict):
+            _mutate_table(data)
+            return status, headers, json.dumps(data).encode("utf-8")
+        return status, headers, body
+
+    unity_fault_proxy.add_rule(
+        FaultRule(
+            route_tag="bdd",
+            method="GET",
+            path_predicate=lambda p: urlsplit(p).path == "/tables"
+            or urlsplit(p).path.startswith(f"/tables/{DEFAULT_CATALOG}.{schema}."),
+            action="response_transform",
+            response_transform=_inject,
+            remaining=None,
+        )
+    )
+    try:
+        yield
+    finally:
+        unity_fault_proxy.reset()
+        _drop_schema_direct(unity_rest_url, schema)

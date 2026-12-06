@@ -5,19 +5,23 @@
 // SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
-use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::process::Command;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{ACCEPT, HeaderValue};
+use reqwest::header::{ACCEPT, HeaderValue, USER_AGENT};
 use reqwest::{Client, Method, Response};
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogResult};
+use sail_catalog::openapi::{
+    MAX_ERROR_MESSAGE_BODY_LENGTH, collect_url_secrets, read_error_body, sanitize_reqwest_error,
+    sanitize_url, scrub_text_with_raw_secrets, scrub_text_with_secrets,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::config::UNITY_USER_AGENT;
 use crate::provider::{CONNECT_TIMEOUT, REQUEST_TIMEOUT};
 use crate::token::{TemporaryToken, TokenCache};
 
@@ -28,6 +32,7 @@ const DATABRICKS_WORKSPACE_SCOPE: &str = "all-apis";
 const CONTENT_TYPE_JSON: &str = "application/json";
 const MSI_SECRET_ENV_KEY: &str = "IDENTITY_HEADER";
 const MSI_API_VERSION: &str = "2019-08-01";
+const TOKEN_PARSE_ERROR_MESSAGE: &str = "Failed to parse token response";
 
 /// A list of known Azure authority hosts
 pub mod authority_hosts {
@@ -48,7 +53,11 @@ pub mod authority_hosts {
 #[async_trait::async_trait]
 pub trait TokenCredential: std::fmt::Debug + Send + Sync + 'static {
     /// get the token
-    async fn fetch_token(&self, client: &Client) -> CatalogResult<TemporaryToken<String>>;
+    async fn fetch_token(
+        &self,
+        client: &Client,
+        user_agent: &HeaderValue,
+    ) -> CatalogResult<TemporaryToken<String>>;
 }
 
 /// Provides credentials for use when signing requests
@@ -56,10 +65,13 @@ pub enum CredentialProvider {
     /// static bearer token
     BearerToken(String),
 
-    /// a credential to fetch expiring auth tokens, and the configured value of the
-    /// `User-Agent` header of the requests for the tokens, or `None` for the default
-    /// of the requests to the catalog
-    TokenCredential(TokenCache<String>, Option<String>, Box<dyn TokenCredential>),
+    /// a credential to fetch expiring auth tokens, and the pre-validated `User-Agent`
+    /// header for token requests, or `None` for [`UNITY_USER_AGENT`]
+    TokenCredential(
+        TokenCache<String>,
+        Option<HeaderValue>,
+        Box<dyn TokenCredential>,
+    ),
 }
 
 // The trait requires `Debug`, and a static token is usable exactly as it is printed, so it does
@@ -78,51 +90,20 @@ impl Debug for CredentialProvider {
     }
 }
 
-const MAX_CACHED_OAUTH_CLIENTS: usize = 16;
-
-static OAUTH_CLIENTS: LazyLock<Mutex<HashMap<HeaderValue, Client>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn build_oauth_client(user_agent: HeaderValue) -> CatalogResult<Client> {
+static OAUTH_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
     Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(user_agent)
         .build()
-        .map_err(|e| CatalogError::External(format!("Failed to build OAuth client: {e}")))
-}
+        .map_err(|e| format!("Failed to build OAuth client: {e}"))
+});
 
-fn get_or_insert_oauth_client<F>(
-    cache: &Mutex<HashMap<HeaderValue, Client>>,
-    user_agent: Option<&str>,
-    build: F,
-) -> CatalogResult<Client>
-where
-    F: FnOnce(HeaderValue) -> CatalogResult<Client>,
-{
-    let user_agent = crate::config::user_agent_header_or_default(user_agent)?;
-    if let Some(client) = cache
-        .lock()
-        .ok()
-        .and_then(|clients| clients.get(&user_agent).cloned())
-    {
-        return Ok(client);
+fn oauth_client() -> CatalogResult<Client> {
+    match OAUTH_CLIENT.as_ref() {
+        Ok(client) => Ok(client.clone()),
+        Err(message) => Err(CatalogError::External(message.clone())),
     }
-    let client = build(user_agent.clone())?;
-    if let Ok(mut clients) = cache.lock() {
-        if let Some(existing) = clients.get(&user_agent) {
-            return Ok(existing.clone());
-        }
-        if clients.len() < MAX_CACHED_OAUTH_CLIENTS {
-            clients.insert(user_agent, client.clone());
-        }
-    }
-    Ok(client)
-}
-
-fn oauth_client(user_agent: Option<&str>) -> CatalogResult<Client> {
-    get_or_insert_oauth_client(&OAUTH_CLIENTS, user_agent, build_oauth_client)
 }
 
 #[async_trait::async_trait]
@@ -133,12 +114,21 @@ impl CatalogCredentials for CredentialProvider {
             CredentialProvider::TokenCredential(cache, user_agent, cred) => {
                 let token = cache
                     .get_or_insert_with(|| async {
-                        let oauth_client = oauth_client(user_agent.as_deref())?;
-                        cred.fetch_token(&oauth_client).await
+                        let client = oauth_client()?;
+                        let user_agent = user_agent
+                            .clone()
+                            .unwrap_or_else(|| HeaderValue::from_static(UNITY_USER_AGENT));
+                        cred.fetch_token(&client, &user_agent).await
                     })
                     .await?;
                 Ok(Some(token))
             }
+        }
+    }
+
+    async fn invalidate(&self, rejected: &str) {
+        if let CredentialProvider::TokenCredential(cache, _, _) = self {
+            cache.invalidate_if_eq(rejected).await;
         }
     }
 }
@@ -147,6 +137,73 @@ impl CatalogCredentials for CredentialProvider {
 struct TokenResponse {
     access_token: String,
     expires_in: u64,
+}
+
+fn scrub_oauth_text(text: &str, endpoints: &[&str], raw_secrets: &[&str]) -> String {
+    let mut scrubbed = text.to_string();
+    for endpoint in endpoints {
+        let sanitized = sanitize_url(endpoint);
+        if sanitized != *endpoint {
+            scrubbed = scrubbed.replace(endpoint, &sanitized);
+        }
+        if let Ok(url) = reqwest::Url::parse(endpoint) {
+            let url_secrets = collect_url_secrets(&url);
+            if !url_secrets.is_empty() {
+                scrubbed = scrub_text_with_secrets(&scrubbed, &url_secrets);
+            }
+        }
+    }
+    scrubbed = scrub_text_with_raw_secrets(&scrubbed, raw_secrets);
+    if scrubbed.len() > MAX_ERROR_MESSAGE_BODY_LENGTH {
+        let mut end = MAX_ERROR_MESSAGE_BODY_LENGTH;
+        while end > 0 && !scrubbed.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        scrubbed.truncate(end);
+        scrubbed.push_str("...");
+    }
+    scrubbed
+}
+
+fn token_request_error(
+    error: reqwest::Error,
+    endpoint_url: &str,
+    raw_secrets: &[&str],
+) -> CatalogError {
+    let error = sanitize_reqwest_error(error);
+    let message = scrub_oauth_text(&error.to_string(), &[endpoint_url], raw_secrets);
+    CatalogError::External(format!("Failed to fetch token: {message}"))
+}
+
+async fn non200_or_json<T: DeserializeOwned>(
+    response: Response,
+    endpoint_url: &str,
+    raw_secrets: &[&str],
+) -> CatalogResult<T> {
+    let status = response.status();
+    let response_url = response.url().as_str().to_string();
+    if !status.is_success() {
+        let body = read_error_body(response).await;
+        let raw = String::from_utf8_lossy(&body);
+        let scrubbed = scrub_oauth_text(raw.trim(), &[endpoint_url, &response_url], raw_secrets);
+        let detail = if scrubbed.is_empty() {
+            format!("OAuth token request failed with status {status}")
+        } else {
+            format!("OAuth token request failed with status {status}: {scrubbed}")
+        };
+        return Err(match status {
+            reqwest::StatusCode::UNAUTHORIZED => CatalogError::Unauthorized(detail),
+            reqwest::StatusCode::FORBIDDEN => CatalogError::Forbidden(detail),
+            status if status.is_client_error() => CatalogError::InvalidArgument(detail),
+            _ => CatalogError::External(detail),
+        });
+    }
+    let bytes = response.bytes().await.map_err(|e| {
+        let e = sanitize_reqwest_error(e);
+        CatalogError::External(format!("Failed to read token response: {e}"))
+    })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| CatalogError::External(TOKEN_PARSE_ERROR_MESSAGE.to_string()))
 }
 
 /// The same thing as the azure oauth provider, but uses the databricks api to
@@ -163,24 +220,10 @@ pub struct WorkspaceOAuthProvider {
 impl Debug for WorkspaceOAuthProvider {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkspaceOAuthProvider")
-            .field("token_url", &self.token_url)
+            .field("token_url", &sanitize_url(&self.token_url))
             .field("client_id", &self.client_id)
             .field("client_secret", &"[REDACTED]")
             .finish()
-    }
-}
-
-async fn non200_or_json<T: DeserializeOwned>(response: Response) -> CatalogResult<T> {
-    if !response.status().is_success() {
-        response
-            .json()
-            .await
-            .map_err(|e| CatalogError::InvalidArgument(format!("Invalid credentials: {e}")))
-    } else {
-        Ok(response
-            .json()
-            .await
-            .map_err(|e| CatalogError::External(format!("Failed to parse token response: {e}")))?)
     }
 }
 
@@ -209,10 +252,16 @@ impl WorkspaceOAuthProvider {
 
 #[async_trait::async_trait]
 impl TokenCredential for WorkspaceOAuthProvider {
-    async fn fetch_token(&self, client: &Client) -> CatalogResult<TemporaryToken<String>> {
+    async fn fetch_token(
+        &self,
+        client: &Client,
+        user_agent: &HeaderValue,
+    ) -> CatalogResult<TemporaryToken<String>> {
+        let secrets = [self.client_secret.as_str()];
         let response = client
             .request(Method::POST, &self.token_url)
             .header(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_JSON))
+            .header(USER_AGENT, user_agent.clone())
             .form(&[
                 ("client_id", self.client_id.as_str()),
                 ("client_secret", self.client_secret.as_str()),
@@ -221,9 +270,9 @@ impl TokenCredential for WorkspaceOAuthProvider {
             ])
             .send()
             .await
-            .map_err(|e| CatalogError::External(format!("Failed to fetch token: {e}")))?;
+            .map_err(|e| token_request_error(e, &self.token_url, &secrets))?;
 
-        let response: TokenResponse = non200_or_json(response).await?;
+        let response: TokenResponse = non200_or_json(response, &self.token_url, &secrets).await?;
 
         Ok(TemporaryToken {
             token: response.access_token,
@@ -245,7 +294,7 @@ pub struct ClientSecretOAuthProvider {
 impl Debug for ClientSecretOAuthProvider {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientSecretOAuthProvider")
-            .field("token_url", &self.token_url)
+            .field("token_url", &sanitize_url(&self.token_url))
             .field("client_id", &self.client_id)
             .field("client_secret", &"[REDACTED]")
             .finish()
@@ -278,10 +327,16 @@ impl ClientSecretOAuthProvider {
 #[async_trait::async_trait]
 impl TokenCredential for ClientSecretOAuthProvider {
     /// Fetch a token
-    async fn fetch_token(&self, client: &Client) -> CatalogResult<TemporaryToken<String>> {
+    async fn fetch_token(
+        &self,
+        client: &Client,
+        user_agent: &HeaderValue,
+    ) -> CatalogResult<TemporaryToken<String>> {
+        let secrets = [self.client_secret.as_str()];
         let response = client
             .request(Method::POST, &self.token_url)
             .header(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_JSON))
+            .header(USER_AGENT, user_agent.clone())
             .form(&[
                 ("client_id", self.client_id.as_str()),
                 ("client_secret", self.client_secret.as_str()),
@@ -290,9 +345,9 @@ impl TokenCredential for ClientSecretOAuthProvider {
             ])
             .send()
             .await
-            .map_err(|e| CatalogError::External(format!("Failed to fetch token: {e}")))?;
+            .map_err(|e| token_request_error(e, &self.token_url, &secrets))?;
 
-        let response: TokenResponse = non200_or_json(response).await?;
+        let response: TokenResponse = non200_or_json(response, &self.token_url, &secrets).await?;
 
         Ok(TemporaryToken {
             token: response.access_token,
@@ -347,7 +402,11 @@ impl AzureCliCredential {
 #[async_trait::async_trait]
 impl TokenCredential for AzureCliCredential {
     /// Fetch a token
-    async fn fetch_token(&self, _client: &Client) -> CatalogResult<TemporaryToken<String>> {
+    async fn fetch_token(
+        &self,
+        _client: &Client,
+        _user_agent: &HeaderValue,
+    ) -> CatalogResult<TemporaryToken<String>> {
         // on window az is a cmd, and it should be called like this
         // see https://doc.rust-lang.org/nightly/std/process/struct.Command.html
         let program = if cfg!(target_os = "windows") {
@@ -369,18 +428,9 @@ impl TokenCredential for AzureCliCredential {
 
         match Command::new(program).args(args).output() {
             Ok(az_output) if az_output.status.success() => {
-                let output = std::str::from_utf8(&az_output.stdout).map_err(|e| {
-                    CatalogError::External(format!(
-                        "Azure CLI az response is not a valid utf-8 string: {e}"
-                    ))
-                })?;
-
-                let token_response = serde_json::from_str::<AzureCliTokenResponse>(output)
-                    .map_err(|err| {
-                        CatalogError::External(format!(
-                            "Azure CLI failed serializing token response: {err:?}"
-                        ))
-                    })?;
+                let token_response =
+                    serde_json::from_slice::<AzureCliTokenResponse>(&az_output.stdout)
+                        .map_err(|_| CatalogError::External(TOKEN_PARSE_ERROR_MESSAGE.to_string()))?;
                 if !token_response.token_type.eq_ignore_ascii_case("bearer") {
                     return Err(CatalogError::External(format!(
                         "Got unexpected token type from Azure CLI: {0}",
@@ -402,7 +452,10 @@ impl TokenCredential for AzureCliCredential {
                 })
             }
             Ok(az_output) => {
-                let message = String::from_utf8_lossy(&az_output.stderr);
+                let message = scrub_text_with_raw_secrets(
+                    String::from_utf8_lossy(&az_output.stderr).trim(),
+                    &[],
+                );
                 Err(CatalogError::External(format!("Azure CLI: {message}")))
             }
             Err(e) => match e.kind() {
@@ -420,11 +473,20 @@ impl TokenCredential for AzureCliCredential {
 /// Credential for using workload identity federation
 ///
 /// <https://learn.microsoft.com/en-us/azure/active-directory/develop/workload-identity-federation>
-#[derive(Debug)]
 pub struct WorkloadIdentityOAuthProvider {
     token_url: String,
     client_id: String,
     federated_token_file: String,
+}
+
+impl Debug for WorkloadIdentityOAuthProvider {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkloadIdentityOAuthProvider")
+            .field("token_url", &sanitize_url(&self.token_url))
+            .field("client_id", &self.client_id)
+            .field("federated_token_file", &self.federated_token_file)
+            .finish()
+    }
 }
 
 impl WorkloadIdentityOAuthProvider {
@@ -449,18 +511,24 @@ impl WorkloadIdentityOAuthProvider {
 #[async_trait::async_trait]
 impl TokenCredential for WorkloadIdentityOAuthProvider {
     /// Fetch a token
-    async fn fetch_token(&self, client: &Client) -> CatalogResult<TemporaryToken<String>> {
+    async fn fetch_token(
+        &self,
+        client: &Client,
+        user_agent: &HeaderValue,
+    ) -> CatalogResult<TemporaryToken<String>> {
         let token_str = std::fs::read_to_string(&self.federated_token_file).map_err(|e| {
             CatalogError::InvalidArgument(format!(
                 "failed reading federated token file {}: {e}",
                 self.federated_token_file
             ))
         })?;
+        let secrets = [token_str.as_str()];
 
         // https://learn.microsoft.com/en-us/azure/active-directory/develop/v2-oauth2-client-creds-grant-flow#third-case-access-token-request-with-a-federated-credential
         let response = client
             .request(Method::POST, &self.token_url)
             .header(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_JSON))
+            .header(USER_AGENT, user_agent.clone())
             .form(&[
                 ("client_id", self.client_id.as_str()),
                 (
@@ -473,9 +541,9 @@ impl TokenCredential for WorkloadIdentityOAuthProvider {
             ])
             .send()
             .await
-            .map_err(|e| CatalogError::External(format!("Failed to fetch token: {e}")))?;
+            .map_err(|e| token_request_error(e, &self.token_url, &secrets))?;
 
-        let response: TokenResponse = non200_or_json(response).await?;
+        let response: TokenResponse = non200_or_json(response, &self.token_url, &secrets).await?;
 
         Ok(TemporaryToken {
             token: response.access_token,
@@ -505,12 +573,22 @@ struct MsiTokenResponse {
 ///
 /// This authentication type works in Azure VMs, App Service and Azure Functions applications, as well as the Azure Cloud Shell
 /// <https://learn.microsoft.com/en-gb/azure/active-directory/managed-identities-azure-resources/how-to-use-vm-token#get-a-token-using-http>
-#[derive(Debug)]
 pub struct ImdsManagedIdentityOAuthProvider {
     msi_endpoint: String,
     client_id: Option<String>,
     object_id: Option<String>,
     msi_res_id: Option<String>,
+}
+
+impl Debug for ImdsManagedIdentityOAuthProvider {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImdsManagedIdentityOAuthProvider")
+            .field("msi_endpoint", &sanitize_url(&self.msi_endpoint))
+            .field("client_id", &self.client_id)
+            .field("object_id", &self.object_id)
+            .field("msi_res_id", &self.msi_res_id)
+            .finish()
+    }
 }
 
 impl ImdsManagedIdentityOAuthProvider {
@@ -535,6 +613,7 @@ impl ImdsManagedIdentityOAuthProvider {
     async fn fetch_token_with_identity_header(
         &self,
         client: &Client,
+        user_agent: &HeaderValue,
         identity_header: Option<&str>,
     ) -> Result<TemporaryToken<String>, CatalogError> {
         let resource_scope = format!("{DATABRICKS_RESOURCE_SCOPE}/.default");
@@ -560,18 +639,31 @@ impl ImdsManagedIdentityOAuthProvider {
         let mut builder = client
             .request(Method::GET, &self.msi_endpoint)
             .header("metadata", "true")
+            .header(USER_AGENT, user_agent.clone())
             .query(&query_items);
 
         if let Some(value) = identity_header {
-            builder = builder.header("x-identity-header", value);
+            let mut header_value = HeaderValue::from_str(value).map_err(|_| {
+                CatalogError::InvalidArgument(
+                    "Invalid IDENTITY_HEADER environment variable value".to_string(),
+                )
+            })?;
+            header_value.set_sensitive(true);
+            builder = builder.header("x-identity-header", header_value);
+        }
+
+        let raw_secrets: &[&str] = match &identity_header {
+            Some(value) => std::slice::from_ref(value),
+            None => &[],
         };
 
         let response = builder
             .send()
             .await
-            .map_err(|e| CatalogError::External(format!("Failed to fetch token: {e}")))?;
+            .map_err(|e| token_request_error(e, &self.msi_endpoint, raw_secrets))?;
 
-        let response: MsiTokenResponse = non200_or_json(response).await?;
+        let response: MsiTokenResponse =
+            non200_or_json(response, &self.msi_endpoint, raw_secrets).await?;
 
         Ok(TemporaryToken {
             token: response.access_token,
@@ -583,9 +675,13 @@ impl ImdsManagedIdentityOAuthProvider {
 #[async_trait::async_trait]
 impl TokenCredential for ImdsManagedIdentityOAuthProvider {
     /// Fetch a token
-    async fn fetch_token(&self, client: &Client) -> Result<TemporaryToken<String>, CatalogError> {
+    async fn fetch_token(
+        &self,
+        client: &Client,
+        user_agent: &HeaderValue,
+    ) -> Result<TemporaryToken<String>, CatalogError> {
         let identity_header = std::env::var(MSI_SECRET_ENV_KEY).ok();
-        self.fetch_token_with_identity_header(client, identity_header.as_deref())
+        self.fetch_token_with_identity_header(client, user_agent, identity_header.as_deref())
             .await
     }
 }
@@ -599,6 +695,10 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    fn default_ua() -> HeaderValue {
+        HeaderValue::from_static(UNITY_USER_AGENT)
+    }
 
     #[test]
     fn debug_output_hides_the_bearer_token() {
@@ -676,7 +776,7 @@ mod tests {
         );
 
         let token = credential
-            .fetch_token_with_identity_header(&client, Some("env-secret"))
+            .fetch_token_with_identity_header(&client, &default_ua(), Some("env-secret"))
             .await
             .unwrap();
 
@@ -700,7 +800,7 @@ mod tests {
 
         let credential = WorkspaceOAuthProvider::new("client_id", "client_secret", server.uri());
 
-        let token = credential.fetch_token(&client).await;
+        let token = credential.fetch_token(&client, &default_ua()).await;
 
         assert!(token.is_err());
     }
@@ -736,47 +836,43 @@ mod tests {
             Some(format!("{}/{tenant}/oauth2/v2.0/token", server.uri())),
         );
 
-        let token = credential.fetch_token(&client).await.unwrap();
+        let token = credential.fetch_token(&client, &default_ua()).await.unwrap();
 
         assert_eq!(&token.token, "TOKEN");
     }
 
-    #[test]
-    fn test_oauth_client_cache_reuses_client_and_respects_bound() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    #[tokio::test]
+    async fn test_shared_oauth_client_attaches_per_request_user_agent() {
+        let server = MockServer::start().await;
 
-        let cache = Mutex::new(HashMap::new());
-        let builds = AtomicUsize::new(0);
-        let build = |ua: HeaderValue| {
-            builds.fetch_add(1, Ordering::SeqCst);
-            build_oauth_client(ua)
-        };
+        Mock::given(method("POST"))
+            .and(path("/oidc/v1/token"))
+            .and(header("user-agent", "CustomAgent/1.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "TOKEN-CUSTOM",
+                "expires_in": 3599
+            })))
+            .mount(&server)
+            .await;
 
-        // Repeated calls with the default user agent build the client once.
-        let _ = get_or_insert_oauth_client(&cache, None, build).unwrap();
-        let _ = get_or_insert_oauth_client(&cache, None, build).unwrap();
-        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        let provider = CredentialProvider::TokenCredential(
+            TokenCache::default(),
+            Some(HeaderValue::from_static("CustomAgent/1.0")),
+            Box::new(WorkspaceOAuthProvider::new(
+                "client_id",
+                "client_secret",
+                server.uri(),
+            )),
+        );
 
-        // A distinct user agent builds a separate client and reuses it on subsequent calls.
-        let _ = get_or_insert_oauth_client(&cache, Some("CustomAgent/1.0"), build).unwrap();
-        let _ = get_or_insert_oauth_client(&cache, Some("CustomAgent/1.0"), build).unwrap();
-        assert_eq!(builds.load(Ordering::SeqCst), 2);
-
-        // An invalid user agent fails before building a client.
-        let err = get_or_insert_oauth_client(&cache, Some("bad\r\nagent"), build);
-        assert!(matches!(err, Err(CatalogError::InvalidArgument(_))));
-        assert_eq!(builds.load(Ordering::SeqCst), 2);
-
-        // Cache size never exceeds MAX_CACHED_OAUTH_CLIENTS.
-        for i in 0..(MAX_CACHED_OAUTH_CLIENTS + 4) {
-            let ua = format!("Agent/{i}");
-            let _ = get_or_insert_oauth_client(&cache, Some(&ua), build).unwrap();
-        }
-        assert_eq!(cache.lock().unwrap().len(), MAX_CACHED_OAUTH_CLIENTS);
+        assert_eq!(
+            provider.retrieve().await.unwrap(),
+            Some("TOKEN-CUSTOM".to_string())
+        );
     }
 
     #[tokio::test]
-    async fn test_credential_provider_retrieve_skips_client_build_on_cache_hit() {
+    async fn test_credential_provider_retrieve_skips_fetch_on_cache_hit() {
         let cache = TokenCache::default();
         let _ = cache
             .get_or_insert_with(|| async {
@@ -788,11 +884,9 @@ mod tests {
             .await
             .unwrap();
 
-        // Even with an unparseable user_agent, a TokenCache hit returns immediately without
-        // parsing user_agent or building an OAuth reqwest::Client.
         let provider = CredentialProvider::TokenCredential(
             cache,
-            Some("invalid\r\nheader".to_string()),
+            Some(HeaderValue::from_static("CustomAgent/1.0")),
             Box::new(AzureCliCredential::new()),
         );
         assert_eq!(

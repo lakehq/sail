@@ -58,7 +58,6 @@ Feature: Unity Catalog managed Delta table operations
       | protocol.minWriterVersion                              | 7                                      |
       | protocol.readerFeatures                                | ["catalogManaged","vacuumProtocolCheck"] |
       | protocol.writerFeatures                                | ["appendOnly","invariants","catalogManaged","inCommitTimestamp","vacuumProtocolCheck"] |
-      | metaData.configuration["delta.feature.catalogManaged"]  | "supported"                            |
       | metaData.configuration["delta.enableInCommitTimestamps"] | "true"                                |
     Then Unity Catalog Delta API delta log first commit protocol and metadata contains
       | path                                                      | value |
@@ -94,7 +93,7 @@ Feature: Unity Catalog managed Delta table operations
     Then Unity Catalog table unity_table_test.managed_ctas_t table id matches Delta metadata in location
     Then Delta commit for version 0 exists in location
     Then Delta commit for version 0 in location has catalog-managed commit info
-    Then Unity Catalog legacy API Delta commit for table unity_table_test.managed_ctas_t version 1 references staged Delta commit in location
+    Then Delta commit for version 0 in location has data and catalog-managed protocol
 
   Scenario: CTAS managed Delta table with column mapping by name writes the mapped columns
     Given statement
@@ -237,7 +236,6 @@ Feature: Unity Catalog managed Delta table operations
       | protocol.minWriterVersion                              | 7                                          |
       | protocol.readerFeatures                                | ["catalogManaged","vacuumProtocolCheck"]   |
       | protocol.writerFeatures                                | ["catalogManaged","inCommitTimestamp","vacuumProtocolCheck"] |
-      | metaData.configuration["delta.feature.catalogManaged"]  | "supported"                                |
       | metaData.configuration["delta.enableInCommitTimestamps"] | "true"                                    |
     Then Unity Catalog Delta API delta log first commit protocol and metadata contains
       | path                                                      | value |
@@ -966,9 +964,6 @@ Feature: Unity Catalog managed Delta table operations
       | path                                | value     |
       | metaData.partitionColumns           | ["bucket"] |
       | metaData.configuration["my.tag"]    | "managed" |
-    Then Unity Catalog legacy API delta log first commit protocol and metadata contains
-      | path                                                   | value       |
-      | metaData.configuration["delta.feature.catalogManaged"] | "supported" |
     Then Unity Catalog Delta API delta log first commit protocol and metadata contains
       | path                                             | value |
       | metaData.configuration["delta.checkpointPolicy"] | "v2"  |

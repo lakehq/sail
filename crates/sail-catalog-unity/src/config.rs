@@ -5,11 +5,14 @@
 // SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::fmt::{Debug, Formatter};
 use std::str::FromStr;
 
+use reqwest::header::HeaderValue;
 use sail_catalog::error::{CatalogError, CatalogResult};
+use sail_catalog::openapi::{REDACTED, sanitize_url};
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::credential::{
@@ -19,6 +22,7 @@ use crate::credential::{
 use crate::provider::{DEFAULT_URI, WORKSPACE_API_PATH};
 use crate::token::TokenCache;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnityCatalogConfigKey {
     /// Url of a Databricks workspace
     ///
@@ -129,6 +133,61 @@ pub enum UnityCatalogConfigKey {
     UserAgent,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ConfigSlot {
+    Uri,
+    BearerToken,
+    ClientId,
+    ClientSecret,
+    AuthorityId,
+    AuthorityHost,
+    MsiEndpoint,
+    MsiResourceId,
+    ObjectId,
+    FederatedTokenFile,
+    UseAzureCli,
+    AllowHttpUrl,
+    UserAgent,
+}
+
+impl UnityCatalogConfigKey {
+    fn slot(self) -> ConfigSlot {
+        match self {
+            Self::Host | Self::WorkspaceUrl => ConfigSlot::Uri,
+            Self::AccessToken | Self::Token => ConfigSlot::BearerToken,
+            Self::ClientId => ConfigSlot::ClientId,
+            Self::ClientSecret => ConfigSlot::ClientSecret,
+            Self::AuthorityId => ConfigSlot::AuthorityId,
+            Self::AuthorityHost => ConfigSlot::AuthorityHost,
+            Self::MsiEndpoint => ConfigSlot::MsiEndpoint,
+            Self::MsiResourceId => ConfigSlot::MsiResourceId,
+            Self::ObjectId => ConfigSlot::ObjectId,
+            Self::FederatedTokenFile => ConfigSlot::FederatedTokenFile,
+            Self::UseAzureCli => ConfigSlot::UseAzureCli,
+            Self::AllowHttpUrl => ConfigSlot::AllowHttpUrl,
+            Self::UserAgent => ConfigSlot::UserAgent,
+        }
+    }
+}
+
+/// Returns a deterministic precedence rank for a lowercased key name (higher wins):
+/// unprefixed explicit option > `unity_*` > `uc_*` > `databricks_*`, with non-deprecated
+/// `*_host` / `*_token` preferred over deprecated `*_workspace_url` / `*_access_token`.
+fn key_precedence(lower: &str) -> (u8, u8) {
+    let prefix_rank = if lower.starts_with("databricks_") {
+        0
+    } else if lower.starts_with("uc_") {
+        1
+    } else if lower.starts_with("unity_") {
+        2
+    } else {
+        3
+    };
+    let non_deprecated_rank =
+        u8::from(!(lower.ends_with("workspace_url") || lower.ends_with("access_token")));
+    (prefix_rank, non_deprecated_rank)
+}
+
 impl FromStr for UnityCatalogConfigKey {
     type Err = CatalogError;
 
@@ -218,7 +277,6 @@ impl AsRef<str> for UnityCatalogConfigKey {
     }
 }
 
-#[derive(Debug)]
 pub struct UnityCatalogConfig {
     pub uri: String,
     pub bearer_token: Option<SecretString>,
@@ -236,6 +294,35 @@ pub struct UnityCatalogConfig {
     pub user_agent: Option<String>,
 }
 
+impl Debug for UnityCatalogConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnityCatalogConfig")
+            .field("uri", &sanitize_url(&self.uri))
+            .field("bearer_token", &self.bearer_token.as_ref().map(|_| REDACTED))
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| REDACTED),
+            )
+            .field("authority_id", &self.authority_id)
+            .field(
+                "authority_host",
+                &self.authority_host.as_deref().map(sanitize_url),
+            )
+            .field(
+                "msi_endpoint",
+                &self.msi_endpoint.as_deref().map(sanitize_url),
+            )
+            .field("msi_resource_id", &self.msi_resource_id)
+            .field("object_id", &self.object_id)
+            .field("federated_token_file", &self.federated_token_file)
+            .field("use_azure_cli", &self.use_azure_cli)
+            .field("allow_http_url", &self.allow_http_url)
+            .field("user_agent", &self.user_agent)
+            .finish()
+    }
+}
+
 /// The value of the `User-Agent` header of the requests to Unity Catalog when the
 /// `user_agent` option is not set, such as `Sail/0.7.3 Delta Spark`.
 ///
@@ -250,14 +337,24 @@ pub(crate) const UNITY_USER_AGENT: &str =
     concat!("Sail/", env!("CARGO_PKG_VERSION"), " Delta Spark");
 
 /// Returns the message of the error for an HTTP 400 response of Unity Catalog. When the
-/// response says that the server refuses the `User-Agent` header of the request, the
-/// message starts with what to do about it, and the answer of the server follows.
+/// structured error type is a bad-request / invalid-parameter error and the response says
+/// that the server refuses the `User-Agent` header of the request, the message starts with
+/// what to do about it, and the answer of the server follows.
 ///
 /// The Delta REST API of Unity Catalog on Databricks answers such a request with "The UC
 /// Delta API requires clients to identify the calling application in the User-Agent
 /// header. The provided User-Agent '...' is insufficient. ...". Each of the two sentences
 /// is recognized on its own, so the hint stays if the wording of one of them changes.
-pub(crate) fn bad_request_message(message: String) -> String {
+pub(crate) fn bad_request_message(error_type: Option<&str>, message: String) -> String {
+    let eligible_error_type = error_type.is_some_and(|error_type| {
+        error_type.eq_ignore_ascii_case("BadRequestException")
+            || error_type.eq_ignore_ascii_case("InvalidParameterValueException")
+            || error_type.eq_ignore_ascii_case("INVALID_PARAMETER_VALUE")
+            || error_type.eq_ignore_ascii_case("BAD_REQUEST")
+    });
+    if !eligible_error_type {
+        return message;
+    }
     let lower = message.to_ascii_lowercase();
     let refused = lower.contains("user-agent")
         && (lower.contains("identify the calling application")
@@ -273,12 +370,10 @@ pub(crate) fn bad_request_message(message: String) -> String {
 
 /// Returns the `User-Agent` header of the requests to Unity Catalog, which is the
 /// configured value, or [`UNITY_USER_AGENT`] without one.
-pub(crate) fn user_agent_header_or_default(
-    value: Option<&str>,
-) -> CatalogResult<reqwest::header::HeaderValue> {
+pub(crate) fn user_agent_header_or_default(value: Option<&str>) -> CatalogResult<HeaderValue> {
     match value {
         Some(value) => user_agent_header(value),
-        None => Ok(reqwest::header::HeaderValue::from_static(UNITY_USER_AGENT)),
+        None => Ok(HeaderValue::from_static(UNITY_USER_AGENT)),
     }
 }
 
@@ -287,13 +382,13 @@ pub(crate) fn user_agent_header_or_default(
 /// The value is a list of products as in RFC 9110, such as `MyEngine/1.2 MyConnector/0.4`.
 /// It is sent as it is, so only an empty value and a value that cannot be a header value
 /// are refused.
-fn user_agent_header(value: &str) -> CatalogResult<reqwest::header::HeaderValue> {
+fn user_agent_header(value: &str) -> CatalogResult<HeaderValue> {
     if value.trim().is_empty() {
         return Err(CatalogError::InvalidArgument(
             "The Unity Catalog option `user_agent` must not be empty".to_string(),
         ));
     }
-    reqwest::header::HeaderValue::from_str(value).map_err(|e| {
+    HeaderValue::from_str(value).map_err(|e| {
         CatalogError::InvalidArgument(format!(
             "The Unity Catalog option `user_agent` is not a valid header value: {e}"
         ))
@@ -338,7 +433,7 @@ impl UnityCatalogConfig {
         env: impl IntoIterator<Item = (OsString, OsString)>,
     ) -> CatalogResult<Self> {
         let mut config = Self {
-            uri: uri.unwrap_or_else(|| DEFAULT_URI.to_string()),
+            uri: DEFAULT_URI.to_string(),
             bearer_token: None,
             client_id: None,
             client_secret: None,
@@ -353,16 +448,38 @@ impl UnityCatalogConfig {
             user_agent: None,
         };
 
+        let mut explicit_slots = HashSet::new();
+        if uri.is_some() {
+            explicit_slots.insert(ConfigSlot::Uri);
+        }
+        if token.is_some() {
+            explicit_slots.insert(ConfigSlot::BearerToken);
+        }
+
+        let resolved_options = if let Some(opts) = options {
+            let resolved = resolve_option_entries(opts)?;
+            explicit_slots.extend(resolved.keys().copied());
+            resolved
+        } else {
+            HashMap::new()
+        };
+
+        // Precedence (lowest to highest): defaults < env (UNITY_* > UC_* > DATABRICKS_*)
+        // < explicit uri/token arguments < explicit options map.
+        config.apply_env(env, &explicit_slots)?;
+
+        if let Some(uri) = uri {
+            config.uri = uri;
+        }
         if let Some(token) = token {
-            let config_key = UnityCatalogConfigKey::from_str("token")?;
-            config.set_option(config_key, token.expose_secret().to_string())?;
+            config.set_option(
+                UnityCatalogConfigKey::Token,
+                token.expose_secret().to_string(),
+            )?;
         }
-
-        if let Some(opts) = options {
-            config.apply_options(opts)?;
+        for (config_key, value) in resolved_options.into_values() {
+            config.set_option(config_key, value)?;
         }
-
-        config.apply_env(env)?;
 
         Ok(config)
     }
@@ -370,32 +487,47 @@ impl UnityCatalogConfig {
     fn apply_env(
         &mut self,
         env: impl IntoIterator<Item = (OsString, OsString)>,
+        explicit_slots: &HashSet<ConfigSlot>,
     ) -> CatalogResult<()> {
-        let has_explicit_user_agent = self.user_agent.is_some();
+        let mut selected: HashMap<ConfigSlot, ((u8, u8), String, UnityCatalogConfigKey, String)> =
+            HashMap::new();
         for (os_key, os_value) in env {
-            if let (Some(key), Some(value)) = (os_key.to_str(), os_value.to_str()) {
-                let key = key.trim();
-                if (key.to_ascii_uppercase().starts_with("UNITY_")
-                    || key.to_ascii_uppercase().starts_with("DATABRICKS_")
-                    || key.to_ascii_uppercase().starts_with("UC_"))
-                    && let Ok(config_key) =
-                        UnityCatalogConfigKey::from_str(&key.to_ascii_lowercase())
-                {
-                    if has_explicit_user_agent
-                        && matches!(config_key, UnityCatalogConfigKey::UserAgent)
-                    {
-                        continue;
-                    }
-                    self.set_option(config_key, value.to_string())?;
-                }
+            let (Some(key), Some(value)) = (os_key.to_str(), os_value.to_str()) else {
+                continue;
+            };
+            let lower = key.trim().to_ascii_lowercase();
+            if !(lower.starts_with("unity_")
+                || lower.starts_with("uc_")
+                || lower.starts_with("databricks_"))
+            {
+                continue;
             }
+            let Ok(config_key) = UnityCatalogConfigKey::from_str(&lower) else {
+                continue;
+            };
+            let slot = config_key.slot();
+            if explicit_slots.contains(&slot) {
+                continue;
+            }
+            let rank = key_precedence(&lower);
+            let replace = match selected.get(&slot) {
+                None => true,
+                Some((existing_rank, existing_key, _, _)) => {
+                    rank > *existing_rank || (rank == *existing_rank && lower > *existing_key)
+                }
+            };
+            if replace {
+                selected.insert(slot, (rank, lower, config_key, value.to_string()));
+            }
+        }
+        for (_, _, config_key, value) in selected.into_values() {
+            self.set_option(config_key, value)?;
         }
         Ok(())
     }
 
     pub fn apply_options(&mut self, options: HashMap<String, String>) -> CatalogResult<()> {
-        for (key, value) in options {
-            let config_key = UnityCatalogConfigKey::from_str(&key)?;
+        for (config_key, value) in resolve_option_entries(options)?.into_values() {
             self.set_option(config_key, value)?;
         }
         Ok(())
@@ -454,12 +586,17 @@ impl UnityCatalogConfig {
             ));
         }
 
+        let user_agent = self
+            .user_agent
+            .as_deref()
+            .and_then(|value| user_agent_header(value).ok());
+
         if let (Some(client_id), Some(client_secret), Some(authority_id)) =
             (&self.client_id, &self.client_secret, &self.authority_id)
         {
             return Some(CredentialProvider::TokenCredential(
                 TokenCache::default(),
-                self.user_agent.clone(),
+                user_agent,
                 Box::new(ClientSecretOAuthProvider::new(
                     client_id,
                     client_secret.expose_secret(),
@@ -472,7 +609,7 @@ impl UnityCatalogConfig {
         if let (Some(client_id), Some(client_secret)) = (&self.client_id, &self.client_secret) {
             return Some(CredentialProvider::TokenCredential(
                 TokenCache::default(),
-                self.user_agent.clone(),
+                user_agent,
                 Box::new(WorkspaceOAuthProvider::new(
                     client_id,
                     client_secret.expose_secret(),
@@ -488,7 +625,7 @@ impl UnityCatalogConfig {
         ) {
             return Some(CredentialProvider::TokenCredential(
                 TokenCache::default(),
-                self.user_agent.clone(),
+                user_agent,
                 Box::new(WorkloadIdentityOAuthProvider::new(
                     client_id,
                     federated_token_file,
@@ -501,7 +638,7 @@ impl UnityCatalogConfig {
         if self.use_azure_cli {
             return Some(CredentialProvider::TokenCredential(
                 TokenCache::default(),
-                self.user_agent.clone(),
+                user_agent,
                 Box::new(AzureCliCredential::new()),
             ));
         }
@@ -509,7 +646,7 @@ impl UnityCatalogConfig {
         if self.msi_endpoint.is_some() || self.msi_resource_id.is_some() {
             return Some(CredentialProvider::TokenCredential(
                 TokenCache::default(),
-                self.user_agent.clone(),
+                user_agent,
                 Box::new(ImdsManagedIdentityOAuthProvider::new(
                     self.client_id.clone(),
                     self.object_id.clone(),
@@ -521,6 +658,31 @@ impl UnityCatalogConfig {
 
         None
     }
+}
+
+fn resolve_option_entries(
+    options: HashMap<String, String>,
+) -> CatalogResult<HashMap<ConfigSlot, (UnityCatalogConfigKey, String)>> {
+    let mut selected: HashMap<ConfigSlot, ((u8, u8), String, UnityCatalogConfigKey, String)> =
+        HashMap::new();
+    for (key, value) in options {
+        let config_key = UnityCatalogConfigKey::from_str(&key)?;
+        let slot = config_key.slot();
+        let rank = key_precedence(&key);
+        let replace = match selected.get(&slot) {
+            None => true,
+            Some((existing_rank, existing_key, _, _)) => {
+                rank > *existing_rank || (rank == *existing_rank && key > *existing_key)
+            }
+        };
+        if replace {
+            selected.insert(slot, (rank, key, config_key, value));
+        }
+    }
+    Ok(selected
+        .into_iter()
+        .map(|(slot, (_, _, config_key, value))| (slot, (config_key, value)))
+        .collect())
 }
 
 #[cfg(test)]

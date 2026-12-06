@@ -6,10 +6,11 @@
 
 Runs against real OSS Unity Catalog (`uc-0.7.0`), real Silo S3/STS, and `s3_passthrough_proxy`:
 - `EXPLAIN CREATE TABLE ... AS SELECT` evicts staging credentials when dropped
-- Failed post-v0 registration (`POST /tables` 500/403) and failed post-v0 commit read
-  (`GET .../00000000000000000000.json` 403) do not retry `DeltaCommitExec` or
+- Failed post-v0 registration (`POST /tables` 500/403) does not retry `DeltaCommitExec` or
   `CatalogCommandExec` (both CTAS and non-CTAS `CREATE TABLE`) in `local-cluster`
-  and evict staging credentials
+  and evicts staging credentials
+- Post-v0 `GET .../00000000000000000000.json` returning `403` still registers cleanly because
+  `DeltaCreatedVersion` is built in memory from `FinalizedCommit` (<= 1 post-v0 GET)
 - Short-lived staging credentials refresh via real `GET /delta/v1/staging-tables/{id}/credentials`
 - `/credentials` error matrix (`401`/`403`/`500`/`504`/malformed `200`) redacts secret canaries.
 """
@@ -61,8 +62,9 @@ def _assert_staging_evicted(session: SparkSession, vended_storage: VendedStorage
 
 
 def _inject_post_v0_get_403(s3_proxy: S3PassthroughProxy, message: str) -> None:
-    # Two GETs follow the v0 PUT: post-commit state load (best-effort) and unity_create_commit
-    # readback. Inject 403 on both so unity_create_commit fails with 403 while any retry sees 200.
+    # Return 403 on post-v0 GET .../00000000000000000000.json. Because DeltaCreatedVersion is
+    # built in memory from FinalizedCommit (no v0 storage readback), registration succeeds cleanly
+    # and at most one best-effort PostCommit snapshot load GET occurs.
     body = (
         f'<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>{message}</Message></Error>'
     ).encode()
@@ -89,8 +91,9 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
     vended_unity_url: str,
     sail_mode: SailMode,
 ):
-    """Verify EXPLAIN CTAS eviction, non-retryable post-v0 registration and v0 read failures in local-cluster,
-    short-TTL staging refresh via uc-0.7.0, and /credentials error secret redaction.
+    """Verify EXPLAIN CTAS eviction, non-retryable post-v0 registration failures in local-cluster,
+    clean registration despite post-v0 v0-log GET 403 (<= 1 post-v0 GET), short-TTL staging
+    refresh via uc-0.7.0, and /credentials error secret redaction.
     """
     db = f"stg_{uuid.uuid4().hex[:8]}"
     create_unity_schema(vended_unity_url, db)
@@ -152,32 +155,35 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
             f"expected DeltaCommitExec not to retry staged v0 commit in {sail_mode}: {s3_proxy.records()}"
         )
 
-        # Transient 403 on GET .../00000000000000000000.json right after v0 commit (during post-v0
-        # staged registration readback) must be non-retryable in local-cluster: parquet_puts == 1,
-        # v0 PUT == 1, and the real 403 error surfaces instead of being masked by a retry.
+        # Post-v0 GET .../00000000000000000000.json returning 403 must NOT fail CTAS registration
+        # because DeltaCreatedVersion is constructed in memory from FinalizedCommit: parquet_puts == 1,
+        # v0 PUT == 1, and at most 1 post-v0 GET (best-effort PostCommit snapshot load).
         captured_staging.clear()
         s3_proxy.clear()
         s3_proxy.clear_hooks()
         _inject_post_v0_get_403(s3_proxy, "injected-post-v0-read-403")
         try:
-            with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|injected-post-v0-read-403") as r_exc:
-                session.sql(f"CREATE TABLE {db}.ctas_fail_v0_read USING delta AS SELECT 1 AS id")
-            assert "version 1 of a catalog-managed Delta table" not in str(r_exc.value)
+            session.sql(f"CREATE TABLE {db}.ctas_v0_read_403 USING delta AS SELECT 1 AS id").collect()
         finally:
             s3_proxy.clear_hooks()
-        assert captured_staging, "expected failed post-v0 read CTAS to call POST /staging-tables"
-        read_fail_prefix = _assert_staging_evicted(session, vended_storage, str(captured_staging[-1]["location"]))
+        assert len(captured_staging) == 1, (
+            f"expected staging_tables == 1 for CTAS with post-v0 GET 403 in {sail_mode}: {captured_staging}"
+        )
+        _, read_prefix = parse_bucket_prefix(str(captured_staging[-1]["location"]).rstrip("/"))
+        v0_key = f"{read_prefix}/_delta_log/00000000000000000000.json"
         parquet_puts = sum(
             1
             for method, _b, key, _status in s3_proxy.records()
-            if method == "PUT" and key.startswith(f"{read_fail_prefix}/") and key.endswith(".parquet")
+            if method == "PUT" and key.startswith(f"{read_prefix}/") and key.endswith(".parquet")
         )
-        assert parquet_puts == 1, (
-            f"expected parquet_puts == 1 (no scheduler retry after v0 commit in {sail_mode}): {s3_proxy.records()}"
-        )
-        assert s3_proxy.count(method="PUT", key=f"{read_fail_prefix}/_delta_log/00000000000000000000.json") == 1, (
+        assert parquet_puts == 1, f"expected parquet_puts == 1 in {sail_mode}: {s3_proxy.records()}"
+        assert s3_proxy.count(method="PUT", key=v0_key) == 1, (
             f"expected v0 PUT == 1 in {sail_mode}: {s3_proxy.records()}"
         )
+        assert s3_proxy.count(method="GET", key=v0_key) <= 1, (
+            f"expected <= 1 post-v0 GET for CTAS in {sail_mode}: {s3_proxy.records()}"
+        )
+        assert session.sql(f"SELECT id FROM {db}.ctas_v0_read_403").collect() == [(1,)]
 
         # Non-CTAS staged CREATE TABLE: post-v0 POST /tables 500 and 403 must be non-retryable
         # in local-cluster (`staging_tables == 1`, `v0_puts == 1`, staging credentials evicted).
@@ -202,24 +208,28 @@ def test_staging_credentials_eviction_refresh_and_error_redaction(
                 f"expected v0 PUT == 1 for non-CTAS POST /tables {fail_status} in {sail_mode}: {s3_proxy.records()}"
             )
 
-        # Non-CTAS staged CREATE TABLE: post-v0 GET .../00000000000000000000.json 403 must be
-        # non-retryable in local-cluster (`staging_tables == 1`, `v0_puts == 1`, creds evicted).
+        # Non-CTAS staged CREATE TABLE: post-v0 GET .../00000000000000000000.json 403 still
+        # registers cleanly without storage readback (`staging_tables == 1`, `v0_puts == 1`, `v0_gets <= 1`).
         captured_staging.clear()
         s3_proxy.clear()
         s3_proxy.clear_hooks()
         _inject_post_v0_get_403(s3_proxy, "injected-ddl-post-v0-read-403")
         try:
-            with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|injected-ddl-post-v0-read-403"):
-                session.sql(f"CREATE TABLE {db}.ddl_fail_v0_read (id INT) USING delta").collect()
+            session.sql(f"CREATE TABLE {db}.ddl_v0_read_403 (id INT) USING delta").collect()
         finally:
             s3_proxy.clear_hooks()
         assert len(captured_staging) == 1, (
             f"expected staging_tables == 1 for non-CTAS post-v0 GET 403 in {sail_mode}: {captured_staging}"
         )
-        ddl_read_prefix = _assert_staging_evicted(session, vended_storage, str(captured_staging[0]["location"]))
-        assert s3_proxy.count(method="PUT", key=f"{ddl_read_prefix}/_delta_log/00000000000000000000.json") == 1, (
+        _, ddl_read_prefix = parse_bucket_prefix(str(captured_staging[0]["location"]).rstrip("/"))
+        ddl_v0_key = f"{ddl_read_prefix}/_delta_log/00000000000000000000.json"
+        assert s3_proxy.count(method="PUT", key=ddl_v0_key) == 1, (
             f"expected v0 PUT == 1 for non-CTAS post-v0 GET 403 in {sail_mode}: {s3_proxy.records()}"
         )
+        assert s3_proxy.count(method="GET", key=ddl_v0_key) <= 1, (
+            f"expected <= 1 post-v0 GET for non-CTAS in {sail_mode}: {s3_proxy.records()}"
+        )
+        assert session.sql(f"SELECT id FROM {db}.ddl_v0_read_403").collect() == []
 
         # Short-lived staging creds (500ms TTL) + pausing .parquet PUT 1.1s triggers refresh via
         # real uc-0.7.0 GET /delta/v1/staging-tables/{id}/credentials -> fresh real Silo STS key.

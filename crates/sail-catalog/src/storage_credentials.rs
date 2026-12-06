@@ -17,9 +17,9 @@ use url::Url;
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
-    BeginTableAccessRequest, LakehouseCapability, LakehouseCreatePlan, LakehouseResolvedTable,
-    StagedTableReplacement, TableAccessPurpose, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate,
+    BeginTableAccessRequest, LakehouseCapability, LakehouseCreateMaterialization,
+    LakehouseCreatePlan, LakehouseResolvedTable, StagedTableReplacement, TableAccessPurpose,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
 use crate::provider::{CatalogProvider, Namespace};
@@ -159,47 +159,25 @@ fn classify_credential_fetch(
 }
 
 /// Installs storage credentials planned by [`CatalogManager::plan_lakehouse_create`],
-/// consuming any initial credentials returned on `create_plan.staged` to avoid an extra
-/// catalog round-trip.
+/// consuming any initial credentials returned on `create_plan.table.initial_credentials`
+/// to avoid an extra catalog round-trip.
 pub async fn install_create_plan_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     table: &[String],
     create_plan: &mut LakehouseCreatePlan,
 ) -> CatalogResult<Option<TableAccessCleanup>> {
-    let (staging_table_id, initial_credentials) = create_plan
+    if matches!(
+        create_plan.materialization,
+        LakehouseCreateMaterialization::None
+    ) && create_plan.staged.is_none()
+    {
+        return Ok(None);
+    }
+    let staging_table_id = create_plan
         .staged
-        .as_mut()
-        .map(|staged| {
-            (
-                staged.staging_table_id.clone(),
-                staged.initial_credentials.take(),
-            )
-        })
-        .unwrap_or((None, None));
-    let update = match initial_credentials {
-        Some(credentials) => create_plan
-            .table
-            .status
-            .location
-            .as_deref()
-            .or(create_plan
-                .table
-                .execution
-                .table_identity
-                .table_uri
-                .as_deref())
-            .map(|location| {
-                TableStorageCredentialsUpdate::Provided(vec![ScopedTableStorageCredentials {
-                    location: location.to_string(),
-                    credentials,
-                }])
-            })
-            .unwrap_or(TableStorageCredentialsUpdate::NotLoaded),
-        None if create_plan.table.execution.format == LakehouseFormat::Delta => {
-            TableStorageCredentialsUpdate::FetchOnDemand
-        }
-        None => TableStorageCredentialsUpdate::NotLoaded,
-    };
+        .as_ref()
+        .and_then(|staged| staged.staging_table_id.clone());
+    let update = create_plan.table.initial_credentials.take();
     let installed = install_execution_storage_credentials_inner(
         ctx,
         table,
