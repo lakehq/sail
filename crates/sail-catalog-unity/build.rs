@@ -12,6 +12,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             excluded_operations: [].into_iter().collect(),
             excluded_schemas: ["ColumnTypeName".to_owned()].into_iter().collect(),
             raw_path_parameters: Default::default(),
+            runtime_module: Some("sail_catalog::openapi".to_owned()),
+            ..Default::default()
         },
     )?;
 

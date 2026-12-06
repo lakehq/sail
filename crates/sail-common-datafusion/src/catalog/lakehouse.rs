@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::cmp::Ordering;
-use std::hash::{Hash, Hasher};
-
 use serde::{Deserialize, Serialize};
-
-use super::storage_credential::TableAccessCleanup;
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CatalogProviderId(pub String);
@@ -229,7 +224,7 @@ pub enum LocationPolicyDecision {
     Unknown,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct LakehouseExecutionContext {
     pub catalog_provider_id: CatalogProviderId,
     pub catalog_table: Vec<String>,
@@ -246,133 +241,6 @@ pub struct LakehouseExecutionContext {
     pub cross_format: Option<CrossFormatMetadata>,
     pub governance: Option<GovernanceContext>,
     pub capability_fingerprint: CapabilityFingerprint,
-    /// Runtime RAII cleanup handle (for example, evicting staged storage credentials
-    /// when a staged write finishes or its plan is dropped without executing).
-    /// Never serialized into plans and excluded from structural equality, hashing,
-    /// ordering, and explain output.
-    #[serde(skip)]
-    pub access_cleanup: Option<TableAccessCleanup>,
-}
-
-#[derive(PartialEq, Eq, Hash, PartialOrd)]
-struct LakehouseExecutionStructuralFields<'a> {
-    catalog_provider_id: &'a CatalogProviderId,
-    catalog_table: &'a Vec<String>,
-    table_identity: &'a CatalogTableIdentity,
-    operation: &'a LakehouseOperation,
-    format: &'a LakehouseFormat,
-    authority: &'a LakehouseAuthority,
-    pointer: &'a MetadataPointerAuthority,
-    commit: &'a CommitAuthority,
-    scan: &'a ScanAuthority,
-    access_session: &'a Option<TableAccessSessionRef>,
-    rest_session: &'a Option<IcebergRestTableSessionRef>,
-    versioned_catalog: &'a Option<VersionedCatalogContext>,
-    cross_format: &'a Option<CrossFormatMetadata>,
-    governance: &'a Option<GovernanceContext>,
-    capability_fingerprint: &'a CapabilityFingerprint,
-}
-
-impl LakehouseExecutionContext {
-    #[inline]
-    fn structural_fields(&self) -> LakehouseExecutionStructuralFields<'_> {
-        let Self {
-            catalog_provider_id,
-            catalog_table,
-            table_identity,
-            operation,
-            format,
-            authority,
-            pointer,
-            commit,
-            scan,
-            access_session,
-            rest_session,
-            versioned_catalog,
-            cross_format,
-            governance,
-            capability_fingerprint,
-            access_cleanup: _,
-        } = self;
-        LakehouseExecutionStructuralFields {
-            catalog_provider_id,
-            catalog_table,
-            table_identity,
-            operation,
-            format,
-            authority,
-            pointer,
-            commit,
-            scan,
-            access_session,
-            rest_session,
-            versioned_catalog,
-            cross_format,
-            governance,
-            capability_fingerprint,
-        }
-    }
-}
-
-impl PartialEq for LakehouseExecutionContext {
-    fn eq(&self, other: &Self) -> bool {
-        self.structural_fields() == other.structural_fields()
-    }
-}
-
-impl Eq for LakehouseExecutionContext {}
-
-impl Hash for LakehouseExecutionContext {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.structural_fields().hash(state);
-    }
-}
-
-impl PartialOrd for LakehouseExecutionContext {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        self.structural_fields()
-            .partial_cmp(&other.structural_fields())
-    }
-}
-
-impl std::fmt::Debug for LakehouseExecutionContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            catalog_provider_id,
-            catalog_table,
-            table_identity,
-            operation,
-            format,
-            authority,
-            pointer,
-            commit,
-            scan,
-            access_session,
-            rest_session,
-            versioned_catalog,
-            cross_format,
-            governance,
-            capability_fingerprint,
-            access_cleanup: _,
-        } = self;
-        f.debug_struct("LakehouseExecutionContext")
-            .field("catalog_provider_id", catalog_provider_id)
-            .field("catalog_table", catalog_table)
-            .field("table_identity", table_identity)
-            .field("operation", operation)
-            .field("format", format)
-            .field("authority", authority)
-            .field("pointer", pointer)
-            .field("commit", commit)
-            .field("scan", scan)
-            .field("access_session", access_session)
-            .field("rest_session", rest_session)
-            .field("versioned_catalog", versioned_catalog)
-            .field("cross_format", cross_format)
-            .field("governance", governance)
-            .field("capability_fingerprint", capability_fingerprint)
-            .finish()
-    }
 }
 
 /// Stable catalog/table binding captured in a logical plan.
@@ -479,13 +347,7 @@ impl LakehouseExecutionContext {
             cross_format: None,
             governance: None,
             capability_fingerprint: CapabilityFingerprint(fingerprint),
-            access_cleanup: None,
         }
-    }
-
-    pub fn with_access_cleanup(mut self, cleanup: Option<TableAccessCleanup>) -> Self {
-        self.access_cleanup = cleanup;
-        self
     }
 
     pub fn catalog_table(&self) -> &[String] {
@@ -573,10 +435,11 @@ mod tests {
     }
 
     #[test]
-    fn access_cleanup_is_transparent_to_equality_hash_debug_and_serde() {
+    fn execution_context_round_trips_serde_equality_and_hash() {
         use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
 
-        let plain = LakehouseExecutionContext::catalog_table_context(
+        let context = LakehouseExecutionContext::catalog_table_context(
             CatalogProviderId("catalog".to_string()),
             vec!["catalog".to_string(), "ns".to_string(), "tbl".to_string()],
             CatalogTableIdentity {
@@ -592,24 +455,16 @@ mod tests {
             },
             ScanAuthority::ClientLakeSource,
         );
-        let with_cleanup = plain
-            .clone()
-            .with_access_cleanup(Some(TableAccessCleanup::new(|| {})));
 
-        assert_eq!(plain, with_cleanup);
-        assert_eq!(plain.partial_cmp(&with_cleanup), Some(Ordering::Equal));
-        assert_eq!(format!("{plain:?}"), format!("{with_cleanup:?}"));
+        let json = serde_json::to_string(&context).unwrap();
+        let decoded: LakehouseExecutionContext = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, context);
 
         let hash_of = |value: &LakehouseExecutionContext| {
             let mut hasher = DefaultHasher::new();
             value.hash(&mut hasher);
             hasher.finish()
         };
-        assert_eq!(hash_of(&plain), hash_of(&with_cleanup));
-
-        let json = serde_json::to_string(&with_cleanup).unwrap();
-        let decoded: LakehouseExecutionContext = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, plain);
-        assert!(decoded.access_cleanup.is_none());
+        assert_eq!(hash_of(&decoded), hash_of(&context));
     }
 }

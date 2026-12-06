@@ -1,17 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::fmt;
-use std::hash::{Hash, Hasher};
 
 use datafusion::arrow::datatypes::DataType;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    CatalogPartitionField, CatalogTableSort, LakehouseExecutionContext,
-    ScopedTableStorageCredentials,
-};
+use super::{CatalogPartitionField, CatalogTableSort, LakehouseExecutionContext};
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct MigrationBackup {
@@ -19,10 +13,9 @@ pub struct MigrationBackup {
     pub retain: bool,
 }
 
-/// A staged catalog definition, not a data-overwrite option. It may cross the
-/// physical-plan codec boundary; any `initial_credentials` are skipped during
-/// serialization and redacted in `Debug`.
-#[derive(Clone, Serialize, Deserialize)]
+/// A staged catalog definition, not a data-overwrite option. It is pure
+/// serializable IR and may cross the physical-plan codec boundary.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct TableReplacement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration_backup: Option<MigrationBackup>,
@@ -41,109 +34,6 @@ pub struct TableReplacement {
     /// Only properties explicitly supplied by this replacement request.
     pub property_updates: Vec<(String, String)>,
     pub is_external: bool,
-    /// Initial temporary storage credentials returned by the catalog when staging
-    /// the replacement. Never serialized into plans and always redacted in `Debug`.
-    #[serde(skip)]
-    pub initial_credentials: Option<Vec<ScopedTableStorageCredentials>>,
-}
-
-impl fmt::Debug for TableReplacement {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TableReplacement")
-            .field("migration_backup", &self.migration_backup)
-            .field("catalog_table", &self.catalog_table)
-            .field("authority", &self.authority)
-            .field("require_existing", &self.require_existing)
-            .field("existing", &self.existing)
-            .field("columns", &self.columns)
-            .field("location", &self.location)
-            .field("format", &self.format)
-            .field("partition_by", &self.partition_by)
-            .field("sort_by", &self.sort_by)
-            .field("properties", &self.properties)
-            .field("property_updates", &self.property_updates)
-            .field("is_external", &self.is_external)
-            .field(
-                "initial_credentials",
-                &self.initial_credentials.as_ref().map(|_| "<redacted>"),
-            )
-            .finish()
-    }
-}
-
-#[derive(PartialEq, Eq, Hash, PartialOrd)]
-struct TableReplacementStructuralFields<'a> {
-    migration_backup: &'a Option<MigrationBackup>,
-    catalog_table: &'a Vec<String>,
-    authority: &'a ReplacementAuthority,
-    require_existing: &'a bool,
-    existing: &'a bool,
-    columns: &'a Vec<(String, DataType, bool, BTreeMap<String, String>)>,
-    location: &'a String,
-    format: &'a String,
-    partition_by: &'a Vec<CatalogPartitionField>,
-    sort_by: &'a Vec<CatalogTableSort>,
-    properties: &'a Vec<(String, String)>,
-    property_updates: &'a Vec<(String, String)>,
-    is_external: &'a bool,
-}
-
-impl TableReplacement {
-    #[inline]
-    fn structural_fields(&self) -> TableReplacementStructuralFields<'_> {
-        let Self {
-            migration_backup,
-            catalog_table,
-            authority,
-            require_existing,
-            existing,
-            columns,
-            location,
-            format,
-            partition_by,
-            sort_by,
-            properties,
-            property_updates,
-            is_external,
-            initial_credentials: _,
-        } = self;
-        TableReplacementStructuralFields {
-            migration_backup,
-            catalog_table,
-            authority,
-            require_existing,
-            existing,
-            columns,
-            location,
-            format,
-            partition_by,
-            sort_by,
-            properties,
-            property_updates,
-            is_external,
-        }
-    }
-}
-
-impl PartialEq for TableReplacement {
-    fn eq(&self, other: &Self) -> bool {
-        self.structural_fields() == other.structural_fields()
-    }
-}
-
-impl Eq for TableReplacement {}
-
-impl Hash for TableReplacement {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.structural_fields().hash(state);
-    }
-}
-
-impl PartialOrd for TableReplacement {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        self.structural_fields()
-            .partial_cmp(&other.structural_fields())
-    }
 }
 
 /// Publication authority captured on the driver before any replacement data is written.
@@ -197,15 +87,6 @@ impl ReplacementAuthority {
     }
 
     pub fn execution(&self) -> Option<&LakehouseExecutionContext> {
-        match self {
-            Self::Path { .. } => None,
-            Self::IcebergRestExisting { execution, .. }
-            | Self::IcebergRestStagedCreate { execution, .. }
-            | Self::IcebergMetadataLocationCas { execution, .. } => Some(execution),
-        }
-    }
-
-    pub fn execution_mut(&mut self) -> Option<&mut LakehouseExecutionContext> {
         match self {
             Self::Path { .. } => None,
             Self::IcebergRestExisting { execution, .. }

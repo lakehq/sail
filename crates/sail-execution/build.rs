@@ -93,8 +93,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .skip_debug(&[
             "sail.driver.GetStorageCredentialsRequest",
             "sail.driver.GetStorageCredentialsResponse",
+            "sail.driver.ReportFailedStorageRoutesRequest",
             "sail.driver.S3StorageCredential",
             "sail.driver.S3StorageEndpoint",
+            "sail.driver.S3EnvironmentStorageEndpoint",
             "sail.driver.AzureSasStorageCredential",
             "sail.driver.GcsOauthStorageCredential",
         ])
