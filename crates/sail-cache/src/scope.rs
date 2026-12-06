@@ -521,14 +521,12 @@ impl Cache<Path, CachedFileMetadataEntry> for ObjectStoreScopedFileMetadataCache
 mod tests {
     use std::any::Any;
 
-    use datafusion::execution::cache::TableScopedPath;
     use datafusion::execution::cache::cache_manager::{
         CacheManager, CacheManagerConfig, CachedFileList, FileMetadata,
     };
     use object_store::ObjectMeta;
 
     use super::*;
-    use crate::file_listing_cache::MokaFileListingCache;
 
     struct TestFileMetadata;
 

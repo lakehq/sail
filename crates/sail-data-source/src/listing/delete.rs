@@ -129,21 +129,14 @@ impl ExecutionPlan for FileDeleteExec {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use datafusion::datasource::listing::ListingTableUrl;
-    use datafusion::execution::cache::cache_manager::{
-        CacheManagerConfig, CachedFileList, ListFilesCache,
-    };
-    use datafusion::execution::cache::{Cache, TableScopedPath};
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::prelude::SessionConfig;
+    use datafusion::execution::cache::Cache;
     use object_store::memory::InMemory;
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
     use sail_cache::file_listing_cache::MokaFileListingCache;
-    use sail_cache::scope::listing_table_ref;
 
     use super::*;
+    use crate::listing::testing::{put_listing_cache_entry, task_context_with_listing_cache};
 
     #[tokio::test]
     async fn test_file_delete_exec_invalidates_overlapping_listing_cache_entries() -> Result<()> {
@@ -164,42 +157,20 @@ mod tests {
         let session_id = "sess-1";
 
         let cache = Arc::new(MokaFileListingCache::new(None, None));
-        let put_entry = |listing_url: &ListingTableUrl, sess: &str, path: &str| {
-            let key = TableScopedPath {
-                table: Some(listing_table_ref(listing_url, sess)),
-                path: Path::from(path),
-            };
-            cache.put(&key, CachedFileList::new(vec![]));
-            key
-        };
+        let parent_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "");
+        let exact_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "table");
+        let child_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "table/p=1");
+        let sibling_key =
+            put_listing_cache_entry(&cache, &memory_listing, session_id, "table_other");
+        let other_sess_key = put_listing_cache_entry(&cache, &memory_listing, "sess-2", "table");
+        let other_store_key = put_listing_cache_entry(&cache, &s3_listing, session_id, "table");
 
-        let parent_key = put_entry(&memory_listing, session_id, "");
-        let exact_key = put_entry(&memory_listing, session_id, "table");
-        let child_key = put_entry(&memory_listing, session_id, "table/p=1");
-        let sibling_key = put_entry(&memory_listing, session_id, "table_other");
-        let other_sess_key = put_entry(&memory_listing, "sess-2", "table");
-        let other_store_key = put_entry(&s3_listing, session_id, "table");
-
-        let cache_config = CacheManagerConfig::default()
-            .with_list_files_cache(Some(Arc::clone(&cache) as Arc<ListFilesCache>));
-        let runtime_env = RuntimeEnvBuilder::new()
-            .with_cache_manager(cache_config)
-            .build_arc()?;
-        runtime_env.register_object_store(
-            memory_url.as_ref(),
-            Arc::clone(&store) as Arc<dyn ObjectStore>,
-        );
-        let session_config = SessionConfig::new().with_extension(Arc::clone(&cache));
-        let ctx = Arc::new(TaskContext::new(
-            None,
-            session_id.to_string(),
-            session_config,
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            runtime_env,
-        ));
+        let ctx = task_context_with_listing_cache(
+            session_id,
+            Some((&memory_url, Arc::clone(&store) as Arc<dyn ObjectStore>)),
+            Some(Arc::clone(&cache)),
+            Some(Arc::clone(&cache)),
+        )?;
 
         let exec = FileDeleteExec::new(memory_url, Path::from("table"));
         let batches: Vec<RecordBatch> = exec.execute(0, ctx)?.try_collect().await?;

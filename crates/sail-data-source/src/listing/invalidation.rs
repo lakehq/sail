@@ -184,23 +184,16 @@ impl RecordBatchStream for ListingCacheInvalidationStream {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use arrow::array::{ArrayRef, UInt64Array};
     use datafusion::datasource::listing::ListingTableUrl;
-    use datafusion::execution::cache::cache_manager::{
-        CacheManagerConfig, CachedFileList, ListFilesCache,
-    };
-    use datafusion::execution::cache::{Cache, TableScopedPath};
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::cache::Cache;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-    use datafusion::prelude::SessionConfig;
     use futures::TryStreamExt;
     use sail_cache::file_listing_cache::MokaFileListingCache;
-    use sail_cache::scope::listing_table_ref;
 
     use super::*;
     use crate::listing::commit::count_schema;
+    use crate::listing::testing::{put_listing_cache_entry, task_context_with_listing_cache};
 
     #[derive(Debug)]
     enum ChildBehavior {
@@ -299,48 +292,6 @@ mod tests {
         }
     }
 
-    fn task_context_with_cache(
-        session_id: &str,
-        cache: Option<Arc<MokaFileListingCache>>,
-    ) -> Result<Arc<TaskContext>> {
-        let cache_config = match &cache {
-            Some(c) => CacheManagerConfig::default()
-                .with_list_files_cache(Some(Arc::clone(c) as Arc<ListFilesCache>)),
-            None => CacheManagerConfig::default().with_list_files_cache_limit(0),
-        };
-        let runtime_env = RuntimeEnvBuilder::new()
-            .with_cache_manager(cache_config)
-            .build_arc()?;
-        let mut session_config = SessionConfig::new();
-        if let Some(c) = cache {
-            session_config = session_config.with_extension(c);
-        }
-        Ok(Arc::new(TaskContext::new(
-            None,
-            session_id.to_string(),
-            session_config,
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            runtime_env,
-        )))
-    }
-
-    fn put_entry(
-        cache: &MokaFileListingCache,
-        listing_url: &ListingTableUrl,
-        session_id: &str,
-        path: &str,
-    ) -> TableScopedPath {
-        let key = TableScopedPath {
-            table: Some(listing_table_ref(listing_url, session_id)),
-            path: Path::from(path),
-        };
-        cache.put(&key, CachedFileList::new(vec![]));
-        key
-    }
-
     #[tokio::test]
     async fn test_listing_cache_invalidation_exec_completion_error_and_drop() -> Result<()> {
         let memory_url = ObjectStoreUrl::parse("memory://")?;
@@ -350,14 +301,20 @@ mod tests {
 
         // 1. Normal completion invalidates overlapping entries before yielding None.
         let cache = Arc::new(MokaFileListingCache::new(None, None));
-        let parent_key = put_entry(&cache, &memory_listing, session_id, "");
-        let exact_key = put_entry(&cache, &memory_listing, session_id, "table");
-        let child_key = put_entry(&cache, &memory_listing, session_id, "table/p=1");
-        let sibling_key = put_entry(&cache, &memory_listing, session_id, "table_other");
-        let other_sess_key = put_entry(&cache, &memory_listing, "sess-2", "table");
-        let other_store_key = put_entry(&cache, &s3_listing, session_id, "table");
+        let parent_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "");
+        let exact_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "table");
+        let child_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "table/p=1");
+        let sibling_key =
+            put_listing_cache_entry(&cache, &memory_listing, session_id, "table_other");
+        let other_sess_key = put_listing_cache_entry(&cache, &memory_listing, "sess-2", "table");
+        let other_store_key = put_listing_cache_entry(&cache, &s3_listing, session_id, "table");
 
-        let ctx = task_context_with_cache(session_id, Some(Arc::clone(&cache)))?;
+        let ctx = task_context_with_listing_cache(
+            session_id,
+            None,
+            Some(Arc::clone(&cache)),
+            Some(Arc::clone(&cache)),
+        )?;
         let exec = ListingCacheInvalidationExec::new(
             Arc::new(TestChildExec::new(ChildBehavior::Success(7))),
             memory_url.clone(),
@@ -378,7 +335,7 @@ mod tests {
         assert!(cache.contains_key(&other_store_key));
 
         // 2. Child stream error invalidates immediately before returning the error.
-        let exact_key = put_entry(&cache, &memory_listing, session_id, "table");
+        let exact_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "table");
         let exec = ListingCacheInvalidationExec::new(
             Arc::new(TestChildExec::new(ChildBehavior::Error)),
             memory_url.clone(),
@@ -391,7 +348,7 @@ mod tests {
         assert!(cache.contains_key(&sibling_key));
 
         // 3. Dropping an unfinished stream (cancellation) still invalidates.
-        let exact_key = put_entry(&cache, &memory_listing, session_id, "table");
+        let exact_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "table");
         let exec = ListingCacheInvalidationExec::new(
             Arc::new(TestChildExec::new(ChildBehavior::Pending)),
             memory_url.clone(),
@@ -405,7 +362,7 @@ mod tests {
         assert!(cache.contains_key(&sibling_key));
 
         // 4. Works cleanly when no listing cache is configured.
-        let ctx_no_cache = task_context_with_cache(session_id, None)?;
+        let ctx_no_cache = task_context_with_listing_cache(session_id, None, None, None)?;
         let exec = ListingCacheInvalidationExec::new(
             Arc::new(TestChildExec::new(ChildBehavior::Success(3))),
             memory_url,

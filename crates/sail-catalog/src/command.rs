@@ -384,7 +384,7 @@ impl CatalogCommand {
                 // (`file_listing_cache = none`) sessions and non-cascade drops make zero extra
                 // catalog RPCs. Also require `!database.is_empty()` because `list_tables` treats
                 // an empty database slice as the default database while `drop_database` rejects it.
-                let locations = if options.cascade
+                let _cache_guard = if options.cascade
                     && !database.is_empty()
                     && ctx
                         .runtime_env()
@@ -413,11 +413,10 @@ impl CatalogCommand {
                             }
                         }
                     }
-                    locations
+                    ListingCacheInvalidation::for_locations(ctx, &locations)
                 } else {
-                    Vec::new()
+                    None
                 };
-                let _cache_guard = ListingCacheInvalidation::for_locations(ctx, &locations);
                 manager.drop_database(&database, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
@@ -1641,10 +1640,18 @@ mod tests {
 
     use async_trait::async_trait;
     use datafusion::catalog::Session;
+    use datafusion::datasource::listing::ListingTableUrl;
+    use datafusion::execution::cache::cache_manager::{
+        CacheManagerConfig, CachedFileList, ListFilesCache,
+    };
+    use datafusion::execution::cache::{Cache, TableScopedPath};
     use datafusion::execution::context::SessionConfig;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionContext;
     use datafusion_common::not_impl_err;
-    use datafusion_expr::{LogicalPlan, TableSource};
+    use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, TableSource};
+    use sail_cache::file_listing_cache::MokaFileListingCache;
+    use sail_cache::scope::listing_table_ref;
     use sail_common_datafusion::catalog::display::{CatalogObjectDisplay, DefaultCatalogDisplay};
     use sail_common_datafusion::catalog::{
         DatabaseStatus, FunctionStatus, TableColumnStatus, TableKind, TableStatus,
@@ -2373,14 +2380,8 @@ mod tests {
         }
     }
 
-    fn test_session_with_listing_cache() -> TestResult<(
-        SessionContext,
-        Arc<sail_cache::file_listing_cache::MokaFileListingCache>,
-    )> {
-        use datafusion::execution::cache::cache_manager::{CacheManagerConfig, ListFilesCache};
-        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-        use sail_cache::file_listing_cache::MokaFileListingCache;
-
+    fn test_session_with_listing_cache() -> TestResult<(SessionContext, Arc<MokaFileListingCache>)>
+    {
         let cache = Arc::new(MokaFileListingCache::new(None, None));
         let runtime_env = RuntimeEnvBuilder::new()
             .with_cache_manager(
@@ -2418,15 +2419,10 @@ mod tests {
     }
 
     fn put_cached_listing(
-        cache: &sail_cache::file_listing_cache::MokaFileListingCache,
+        cache: &MokaFileListingCache,
         session_id: &str,
         location: &str,
-    ) -> TestResult<datafusion::execution::cache::TableScopedPath> {
-        use datafusion::datasource::listing::ListingTableUrl;
-        use datafusion::execution::cache::cache_manager::CachedFileList;
-        use datafusion::execution::cache::{Cache, TableScopedPath};
-        use sail_cache::scope::listing_table_ref;
-
+    ) -> TestResult<TableScopedPath> {
         let url = if std::path::Path::new(location).is_absolute() {
             let file_url = url::Url::from_file_path(location)
                 .map_err(|()| format!("invalid local path: {location}"))?;
@@ -2445,9 +2441,6 @@ mod tests {
     #[tokio::test]
     async fn truncate_table_invalidates_listing_cache_and_spares_siblings_and_rejected_targets()
     -> TestResult {
-        use datafusion::execution::cache::Cache;
-        use datafusion_expr::LogicalPlanBuilder;
-
         let (ctx, cache) = test_session_with_listing_cache()?;
         let session_id = ctx.session_id();
         let temp = tempfile::tempdir()?;
@@ -2544,8 +2537,6 @@ mod tests {
     #[tokio::test]
     async fn truncate_table_handles_duplicate_slash_file_url_and_spares_rejected_lakehouse_dir()
     -> TestResult {
-        use datafusion::execution::cache::Cache;
-
         let (ctx, cache) = test_session_with_listing_cache()?;
         let session_id = ctx.session_id();
         let temp = tempfile::tempdir()?;
@@ -2604,9 +2595,6 @@ mod tests {
     #[tokio::test]
     async fn drop_table_invalidates_listing_cache_including_when_shadowed_by_temp_view()
     -> TestResult {
-        use datafusion::execution::cache::Cache;
-        use datafusion_expr::LogicalPlanBuilder;
-
         let (ctx, cache) = test_session_with_listing_cache()?;
         let session_id = ctx.session_id();
         let provider = Arc::new(InMemoryListingCacheProvider::new());
@@ -2694,8 +2682,6 @@ mod tests {
     #[tokio::test]
     async fn drop_database_cascade_invalidates_managed_and_external_tables_and_spares_on_error()
     -> TestResult {
-        use datafusion::execution::cache::Cache;
-
         let (ctx, cache) = test_session_with_listing_cache()?;
         let session_id = ctx.session_id();
         let provider = Arc::new(InMemoryListingCacheProvider::new());
@@ -2818,6 +2804,103 @@ mod tests {
         assert!(cache.contains_key(&default_key));
         assert!(cache.contains_key(&sibling_db_key));
         assert!(cache.contains_key(&sibling_ext_key));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drop_table_and_drop_database_cascade_invalidate_duplicate_slash_locations()
+    -> TestResult {
+        let (ctx, cache) = test_session_with_listing_cache()?;
+        let session_id = ctx.session_id();
+        let temp = tempfile::tempdir()?;
+        let wh = temp.path().join("wh");
+        let file_table_dir = wh.join("dup_table");
+        let file_sibling_dir = wh.join("dup_table_other");
+        let db_file_table_dir = wh.join("db_dup_table");
+        for dir in [&file_table_dir, &file_sibling_dir, &db_file_table_dir] {
+            std::fs::create_dir_all(dir)?;
+        }
+
+        let wh_url = url::Url::from_file_path(&wh)
+            .map_err(|()| "failed to convert warehouse path to file URL")?;
+        let wh_url_str = wh_url.as_str().trim_end_matches('/');
+
+        let provider = Arc::new(InMemoryListingCacheProvider::new());
+        provider.insert_table(
+            "default",
+            "file_dup",
+            Some(format!("{wh_url_str}//dup_table")),
+            false,
+        )?;
+        provider.insert_table(
+            "default",
+            "s3_dup",
+            Some("s3://bucket/wh//dup_table".to_string()),
+            true,
+        )?;
+        provider.insert_database("dup_db", Some(format!("{wh_url_str}//dup_db")))?;
+        provider.insert_table(
+            "dup_db",
+            "db_file_dup",
+            Some(format!("{wh_url_str}//db_dup_table")),
+            false,
+        )?;
+        provider.insert_table(
+            "dup_db",
+            "db_s3_dup",
+            Some("s3://bucket/wh//db_dup_table".to_string()),
+            true,
+        )?;
+        let manager = manager_with_provider(provider)?;
+
+        let file_key = put_cached_listing(&cache, &session_id, &file_table_dir.to_string_lossy())?;
+        let file_sibling_key =
+            put_cached_listing(&cache, &session_id, &file_sibling_dir.to_string_lossy())?;
+        let s3_key = put_cached_listing(&cache, &session_id, "s3://bucket/wh/dup_table")?;
+        let s3_sibling_key =
+            put_cached_listing(&cache, &session_id, "s3://bucket/wh/dup_table_other")?;
+        let db_file_key =
+            put_cached_listing(&cache, &session_id, &db_file_table_dir.to_string_lossy())?;
+        let db_s3_key = put_cached_listing(&cache, &session_id, "s3://bucket/wh/db_dup_table")?;
+
+        CatalogCommand::DropTable {
+            table: vec!["file_dup".to_string()],
+            options: DropTableOptions {
+                if_exists: false,
+                purge: false,
+            },
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await?;
+        assert!(!cache.contains_key(&file_key));
+        assert!(cache.contains_key(&file_sibling_key));
+        assert!(cache.contains_key(&s3_key));
+
+        CatalogCommand::DropTable {
+            table: vec!["s3_dup".to_string()],
+            options: DropTableOptions {
+                if_exists: false,
+                purge: false,
+            },
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await?;
+        assert!(!cache.contains_key(&s3_key));
+        assert!(cache.contains_key(&s3_sibling_key));
+
+        CatalogCommand::DropDatabase {
+            database: vec!["dup_db".to_string()],
+            options: DropDatabaseOptions {
+                if_exists: false,
+                cascade: true,
+            },
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await?;
+        assert!(!cache.contains_key(&db_file_key));
+        assert!(!cache.contains_key(&db_s3_key));
+        assert!(cache.contains_key(&file_sibling_key));
+        assert!(cache.contains_key(&s3_sibling_key));
         Ok(())
     }
 }

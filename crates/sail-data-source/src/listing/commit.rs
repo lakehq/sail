@@ -1732,16 +1732,11 @@ mod tests {
     use bytes::Bytes;
     use datafusion::arrow::array::StringArray;
     use datafusion::datasource::listing::ListingTableUrl;
-    use datafusion::execution::cache::cache_manager::{
-        CacheManagerConfig, CachedFileList, ListFilesCache,
-    };
-    use datafusion::execution::cache::{Cache, TableScopedPath};
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::cache::Cache;
     use datafusion::prelude::SessionConfig;
     use futures::stream::BoxStream;
     use object_store::multipart::MultipartStore;
     use sail_cache::file_listing_cache::MokaFileListingCache;
-    use sail_cache::scope::listing_table_ref;
     use sail_common_datafusion::error::{
         CommonErrorCause, PythonErrorCause, PythonErrorCauseExtractor,
     };
@@ -1749,7 +1744,9 @@ mod tests {
 
     use super::*;
     use crate::listing::staging::Publish;
-    use crate::listing::testing::{FaultStore, Mode};
+    use crate::listing::testing::{
+        FaultStore, Mode, put_listing_cache_entry, task_context_with_listing_cache,
+    };
 
     const WRITE_ID: Uuid = Uuid::from_u128(1);
     const OTHER_WRITE_ID: Uuid = Uuid::from_u128(2);
@@ -4135,49 +4132,6 @@ mod tests {
         Ok(())
     }
 
-    fn task_context_with_listing_cache(
-        session_id: &str,
-        url: &ObjectStoreUrl,
-        store: Arc<dyn ObjectStore>,
-        cache: Arc<MokaFileListingCache>,
-        extension_cache: Option<Arc<MokaFileListingCache>>,
-    ) -> Result<Arc<TaskContext>> {
-        let cache_config =
-            CacheManagerConfig::default().with_list_files_cache(Some(cache as Arc<ListFilesCache>));
-        let runtime_env = RuntimeEnvBuilder::new()
-            .with_cache_manager(cache_config)
-            .build_arc()?;
-        runtime_env.register_object_store(url.as_ref(), store);
-        let mut session_config = SessionConfig::new();
-        if let Some(ext) = extension_cache {
-            session_config = session_config.with_extension(ext);
-        }
-        Ok(Arc::new(TaskContext::new(
-            None,
-            session_id.to_string(),
-            session_config,
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            runtime_env,
-        )))
-    }
-
-    fn put_listing_cache_entry(
-        cache: &MokaFileListingCache,
-        listing_url: &ListingTableUrl,
-        session_id: &str,
-        path: &str,
-    ) -> TableScopedPath {
-        let key = TableScopedPath {
-            table: Some(listing_table_ref(listing_url, session_id)),
-            path: Path::from(path),
-        };
-        cache.put(&key, CachedFileList::new(vec![]));
-        key
-    }
-
     #[tokio::test]
     async fn test_commit_exec_invalidates_listing_cache_prefixes() -> Result<()> {
         let memory_url = ObjectStoreUrl::parse("memory://")?;
@@ -4192,9 +4146,11 @@ mod tests {
             let cache = Arc::new(MokaFileListingCache::new(None, None));
             let ctx = task_context_with_listing_cache(
                 session_id,
-                &memory_url,
-                Arc::clone(&write.store) as Arc<dyn ObjectStore>,
-                Arc::clone(&cache),
+                Some((
+                    &memory_url,
+                    Arc::clone(&write.store) as Arc<dyn ObjectStore>,
+                )),
+                Some(Arc::clone(&cache)),
                 with_extension.then(|| Arc::clone(&cache)),
             )?;
 
@@ -4254,9 +4210,11 @@ mod tests {
         let unrelated_cache = Arc::new(MokaFileListingCache::new(None, None));
         let ctx = task_context_with_listing_cache(
             session_id,
-            &memory_url,
-            Arc::clone(&write.store) as Arc<dyn ObjectStore>,
-            Arc::clone(&runtime_cache),
+            Some((
+                &memory_url,
+                Arc::clone(&write.store) as Arc<dyn ObjectStore>,
+            )),
+            Some(Arc::clone(&runtime_cache)),
             Some(Arc::clone(&unrelated_cache)),
         )?;
         let runtime_key =
@@ -4287,9 +4245,11 @@ mod tests {
         let cache = Arc::new(MokaFileListingCache::new(None, None));
         let ctx = task_context_with_listing_cache(
             session_id,
-            &memory_url,
-            Arc::clone(&write.store) as Arc<dyn ObjectStore>,
-            Arc::clone(&cache),
+            Some((
+                &memory_url,
+                Arc::clone(&write.store) as Arc<dyn ObjectStore>,
+            )),
+            Some(Arc::clone(&cache)),
             Some(Arc::clone(&cache)),
         )?;
         let parent_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "");
@@ -4322,9 +4282,11 @@ mod tests {
             put_listing_cache_entry(&panic_cache, &memory_listing, session_id, "table_other");
         let panic_ctx = task_context_with_listing_cache(
             session_id,
-            &memory_url,
-            Arc::clone(&sweep_store) as Arc<dyn ObjectStore>,
-            Arc::clone(&panic_cache),
+            Some((
+                &memory_url,
+                Arc::clone(&sweep_store) as Arc<dyn ObjectStore>,
+            )),
+            Some(Arc::clone(&panic_cache)),
             Some(Arc::clone(&panic_cache)),
         )?;
         let commit = WriteCommit {
@@ -4368,9 +4330,8 @@ mod tests {
         );
         let ctx_b = task_context_with_listing_cache(
             "sess-b",
-            &file_url,
-            Arc::clone(&write.store) as Arc<dyn ObjectStore>,
-            Arc::clone(&cache),
+            Some((&file_url, Arc::clone(&write.store) as Arc<dyn ObjectStore>)),
+            Some(Arc::clone(&cache)),
             Some(Arc::clone(&cache)),
         )?;
         assert_eq!(count(plan.execute(0, ctx_b)?).await?, vec![10]);

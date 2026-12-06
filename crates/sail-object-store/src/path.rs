@@ -101,10 +101,24 @@ fn file_url_from_local_path(path: &std::path::Path, original: &str) -> Result<Ur
     })
 }
 
+fn collapse_consecutive_slashes(path: &str) -> Cow<'_, str> {
+    if !path.contains("//") {
+        return Cow::Borrowed(path);
+    }
+    let mut collapsed = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch != '/' || !collapsed.ends_with('/') {
+            collapsed.push(ch);
+        }
+    }
+    Cow::Owned(collapsed)
+}
+
 fn url_to_object_store_path(url: &Url) -> Result<(ObjectStoreUrl, Path)> {
     let object_store_url =
         ObjectStoreUrl::parse(&url[Position::BeforeScheme..Position::BeforePath])?;
-    let prefix = Path::from_url_path(url.path())
+    let path = collapse_consecutive_slashes(url.path());
+    let prefix = Path::from_url_path(path.as_ref())
         .map_err(|error| DataFusionError::ObjectStore(Box::new(error.into())))?;
     Ok((object_store_url, prefix))
 }
@@ -364,6 +378,67 @@ mod tests {
                 parse_object_store_location(bad).is_err(),
                 "expected error for malformed location: {bad}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_slashes_in_urls_normalize_for_parse_and_resolve() -> Result<()> {
+        let runtime_env = RuntimeEnv::default();
+        let memory_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        runtime_env.register_object_store(
+            &Url::parse("memory:///")
+                .map_err(|error| DataFusionError::External(Box::new(error)))?,
+            Arc::clone(&memory_store),
+        );
+        runtime_env.register_object_store(
+            &Url::parse("s3://bucket")
+                .map_err(|error| DataFusionError::External(Box::new(error)))?,
+            memory_store,
+        );
+
+        let file_store = ObjectStoreUrl::local_filesystem();
+        let s3_store = ObjectStoreUrl::parse("s3://bucket")?;
+        let mem_store = ObjectStoreUrl::parse("memory://")?;
+
+        let cases = [
+            ("file:///tmp/wh//table", &file_store, "tmp/wh/table"),
+            ("file:///tmp/wh/table//", &file_store, "tmp/wh/table"),
+            ("s3://bucket/wh//table", &s3_store, "wh/table"),
+            ("s3://bucket/checkpoint//", &s3_store, "checkpoint"),
+            ("memory:///checkpoint//", &mem_store, "checkpoint"),
+        ];
+
+        for (location, expected_store, expected_prefix) in cases {
+            let expected = Path::from(expected_prefix);
+
+            let (parsed_store, parsed_prefix) = parse_object_store_location(location)?;
+            assert_eq!(parsed_store, *expected_store, "parse store: {location}");
+            assert_eq!(parsed_prefix, expected, "parse prefix: {location}");
+
+            let resolved = resolve_object_store_path(&runtime_env, location)?;
+            assert_eq!(
+                resolved.object_store_url(),
+                expected_store,
+                "resolve store: {location}"
+            );
+            assert_eq!(resolved.prefix(), &expected, "resolve prefix: {location}");
+        }
+
+        // Percent-encoded slashes (`%2F`, `%252F`) are not collapsed as literal slashes and
+        // match `ListingTableUrl::parse` identically.
+        assert_eq!(
+            collapse_consecutive_slashes("/wh/p=a%2Fb/p=c%252Fd"),
+            Cow::Borrowed("/wh/p=a%2Fb/p=c%252Fd")
+        );
+        for (dup, canonical) in [
+            ("s3://bucket/wh//p=a%2Fb", "s3://bucket/wh/p=a%2Fb/"),
+            ("s3://bucket/wh//p=a%252Fb", "s3://bucket/wh/p=a%252Fb/"),
+        ] {
+            let (encoded_store, encoded_prefix) = parse_object_store_location(dup)?;
+            let expected_listing = ListingTableUrl::parse(canonical)?;
+            assert_eq!(encoded_store, s3_store, "dup={dup}");
+            assert_eq!(encoded_prefix, *expected_listing.prefix(), "dup={dup}");
         }
         Ok(())
     }

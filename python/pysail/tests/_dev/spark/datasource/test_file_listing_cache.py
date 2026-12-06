@@ -116,10 +116,6 @@ def _sql_literal(value: str | Path) -> str:
     return f"'{escape_sql_string_literal(str(value))}'"
 
 
-def _target(path: Path, *, use_uri: bool) -> str:
-    return path.as_uri() if use_uri else str(path)
-
-
 def _location_to_path(location: str) -> Path:
     parsed = urlparse(location)
     if parsed.scheme.lower() == "file":
@@ -231,7 +227,7 @@ def _expected_format_partitioned_values(
 
 
 # ---------------------------------------------------------------------------
-# Existing Parquet listing-table write invalidation tests
+# Parquet listing-table write invalidation
 # ---------------------------------------------------------------------------
 
 
@@ -239,7 +235,8 @@ def _expected_format_partitioned_values(
 def test_global_cache_parquet_overwrite_after_read(
     global_cache_spark: SparkSession, tmp_path: Path, *, use_uri: bool
 ) -> None:
-    location = _target(tmp_path / "overwrite_table", use_uri=use_uri)
+    table_dir = tmp_path / "overwrite_table"
+    location = table_dir.as_uri() if use_uri else str(table_dir)
 
     global_cache_spark.range(0, 5).write.mode("overwrite").parquet(location)
     assert _sorted_ids(global_cache_spark, location) == [0, 1, 2, 3, 4]
@@ -432,7 +429,7 @@ def test_local_cluster_global_cache_overwrite_append_and_partitioned_overwrite(
 
 
 # ---------------------------------------------------------------------------
-# Area 1: TRUNCATE TABLE listing cache invalidation
+# TRUNCATE TABLE listing cache invalidation
 # ---------------------------------------------------------------------------
 
 
@@ -629,7 +626,7 @@ def test_truncate_table_repeated_cycles(global_cache_sessions: _SparkSessionFact
 
 
 # ---------------------------------------------------------------------------
-# Area 2: DROP TABLE listing cache invalidation
+# DROP TABLE listing cache invalidation
 # ---------------------------------------------------------------------------
 
 
@@ -775,7 +772,7 @@ def test_drop_table_partitioned_invalidates_child_partitions(
 
 
 # ---------------------------------------------------------------------------
-# Area 3: DROP DATABASE ... CASCADE listing cache invalidation
+# DROP DATABASE ... CASCADE listing cache invalidation
 # ---------------------------------------------------------------------------
 
 
@@ -887,7 +884,7 @@ def test_drop_database_if_exists_cascade_missing(global_cache_sessions: _SparkSe
 
 
 # ---------------------------------------------------------------------------
-# Area 4: Non-Parquet listing formats (csv, json, text, arrow, avro)
+# Non-Parquet listing formats (csv, json, text, arrow, avro)
 # ---------------------------------------------------------------------------
 
 
