@@ -11,6 +11,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::spec::domain_metadata::{
+    ENABLE_ROW_TRACKING_KEY, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
+    MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, ROW_TRACKING_SUSPENDED_KEY,
+};
 use crate::spec::schema::{ColumnMappingMode, ColumnName};
 use crate::spec::{DeltaError as DeltaTableError, DeltaResult};
 
@@ -21,6 +25,18 @@ use crate::spec::{DeltaError as DeltaTableError, DeltaResult};
 pub enum DataSkippingNumIndexedCols {
     AllColumns,
     NumColumns(u64),
+}
+
+impl DataSkippingNumIndexedCols {
+    pub const DEFAULT_NUM_COLUMNS: u64 = 32;
+
+    /// Returns `None` for [`Self::AllColumns`], or `Some(n)` for a bounded column limit.
+    pub fn limit(self) -> Option<u64> {
+        match self {
+            Self::AllColumns => None,
+            Self::NumColumns(n) => Some(n),
+        }
+    }
 }
 
 impl TryFrom<&str> for DataSkippingNumIndexedCols {
@@ -113,6 +129,10 @@ pub struct TableProperties {
     pub enable_in_commit_timestamps: Option<bool>,
     pub enable_type_widening: Option<bool>,
     pub enable_variant_shredding: Option<bool>,
+    pub enable_row_tracking: Option<bool>,
+    pub row_tracking_suspended: Option<bool>,
+    pub materialized_row_id_column_name: Option<String>,
+    pub materialized_row_commit_version_column_name: Option<String>,
     pub in_commit_timestamp_enablement_version: Option<i64>,
     pub in_commit_timestamp_enablement_timestamp: Option<i64>,
     pub column_mapping_mode: Option<ColumnMappingMode>,
@@ -193,6 +213,29 @@ impl TableProperties {
         self.enable_variant_shredding.unwrap_or(false)
     }
 
+    pub fn enable_row_tracking(&self) -> bool {
+        self.enable_row_tracking.unwrap_or(false)
+    }
+
+    pub fn row_tracking_suspended(&self) -> bool {
+        self.row_tracking_suspended.unwrap_or(false)
+    }
+
+    pub fn materialized_row_id_column_name(&self) -> Option<&str> {
+        self.materialized_row_id_column_name.as_deref()
+    }
+
+    pub fn materialized_row_commit_version_column_name(&self) -> Option<&str> {
+        self.materialized_row_commit_version_column_name.as_deref()
+    }
+
+    pub fn data_skipping_num_indexed_cols(&self) -> DataSkippingNumIndexedCols {
+        self.data_skipping_num_indexed_cols
+            .unwrap_or(DataSkippingNumIndexedCols::NumColumns(
+                DataSkippingNumIndexedCols::DEFAULT_NUM_COLUMNS,
+            ))
+    }
+
     pub fn in_commit_timestamp_enablement_version(&self) -> Option<i64> {
         self.in_commit_timestamp_enablement_version
     }
@@ -240,8 +283,7 @@ where
 fn is_canonical_materialized_row_tracking_property(canonical: &str) -> bool {
     matches!(
         canonical,
-        "delta.rowTracking.materializedRowIdColumnName"
-            | "delta.rowTracking.materializedRowCommitVersionColumnName"
+        MATERIALIZED_ROW_ID_COLUMN_NAME_KEY | MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY
     )
 }
 
@@ -524,6 +566,14 @@ fn try_parse_table_property(props: &mut TableProperties, key: &str, value: &str)
         }
         "delta.enableTypeWidening" => props.enable_type_widening = Some(parse_bool(value)?),
         "delta.enableVariantShredding" => props.enable_variant_shredding = Some(parse_bool(value)?),
+        ENABLE_ROW_TRACKING_KEY => props.enable_row_tracking = Some(parse_bool(value)?),
+        ROW_TRACKING_SUSPENDED_KEY => props.row_tracking_suspended = Some(parse_bool(value)?),
+        MATERIALIZED_ROW_ID_COLUMN_NAME_KEY => {
+            props.materialized_row_id_column_name = Some(value.to_string())
+        }
+        MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY => {
+            props.materialized_row_commit_version_column_name = Some(value.to_string())
+        }
         "delta.inCommitTimestampEnablementVersion" => {
             props.in_commit_timestamp_enablement_version = Some(parse_non_negative_i64(value)?)
         }
