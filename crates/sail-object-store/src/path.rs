@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -48,15 +49,44 @@ pub async fn delete_object_store_prefix_objects(
     Ok(())
 }
 
-fn windows_drive_path_to_file_url(path: &str) -> Option<Url> {
-    let [drive, b':', sep, ..] = path.as_bytes() else {
+fn windows_drive_path_to_file_url(path: &str) -> Option<Result<Url>> {
+    let &[drive, b':', sep, ..] = path.as_bytes() else {
         return None;
     };
     if !drive.is_ascii_alphabetic() || !matches!(sep, b'/' | b'\\') {
         return None;
     }
-    let normalized = path.replace('\\', "/");
-    Url::parse(&format!("file:///{normalized}")).ok()
+    let rest = path.get(3..)?;
+    let mut normalized = Vec::new();
+    for segment in rest.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                normalized.pop();
+            }
+            segment => normalized.push(segment),
+        }
+    }
+    let mut url = match Url::parse(&format!("file:///{}:/", drive as char)) {
+        Ok(url) => url,
+        Err(error) => {
+            return Some(Err(DataFusionError::Plan(format!(
+                "Invalid object store location '{path}': {error}"
+            ))));
+        }
+    };
+    {
+        let Ok(mut segments) = url.path_segments_mut() else {
+            return Some(Err(DataFusionError::Plan(format!(
+                "Object store location cannot be a base URL: {path}"
+            ))));
+        };
+        segments.pop_if_empty();
+        segments.extend(normalized);
+    }
+    Some(Url::parse(url.as_str()).map_err(|error| {
+        DataFusionError::Plan(format!("Invalid object store location '{path}': {error}"))
+    }))
 }
 
 fn file_url_from_local_path(path: &std::path::Path, original: &str) -> Result<Url> {
@@ -71,6 +101,34 @@ fn file_url_from_local_path(path: &std::path::Path, original: &str) -> Result<Ur
     })
 }
 
+fn url_to_object_store_path(url: &Url) -> Result<(ObjectStoreUrl, Path)> {
+    let object_store_url =
+        ObjectStoreUrl::parse(&url[Position::BeforeScheme..Position::BeforePath])?;
+    let prefix = Path::from_url_path(url.path())
+        .map_err(|error| DataFusionError::ObjectStore(Box::new(error.into())))?;
+    Ok((object_store_url, prefix))
+}
+
+/// Resolves a local filesystem path into the `(ObjectStoreUrl, Path)` pair used by listing reads.
+///
+/// Duplicate separators (such as `//`) and dot segments (`.` / `..`) are normalized via
+/// `Url::from_file_path` and URL re-parsing so the resulting prefix matches listing cache keys.
+pub fn parse_local_object_store_path(path: &std::path::Path) -> Result<(ObjectStoreUrl, Path)> {
+    if path.as_os_str().is_empty() {
+        return Err(DataFusionError::Plan(
+            "Object store location cannot be empty".to_string(),
+        ));
+    }
+    let abs = if path.is_absolute() {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(std::env::current_dir()?.join(path))
+    };
+    let display = path.to_string_lossy();
+    let url = file_url_from_local_path(&abs, &display)?;
+    url_to_object_store_path(&url)
+}
+
 /// Resolves a catalog or table location string (URL, bare absolute path, Windows drive path,
 /// or relative local path) into the `(ObjectStoreUrl, Path)` pair used by listing reads.
 pub fn parse_object_store_location(location: &str) -> Result<(ObjectStoreUrl, Path)> {
@@ -82,28 +140,31 @@ pub fn parse_object_store_location(location: &str) -> Result<(ObjectStoreUrl, Pa
 
     let url = if std::path::Path::new(location).is_absolute() {
         file_url_from_local_path(std::path::Path::new(location), location)?
-    } else if let Some(url) = windows_drive_path_to_file_url(location) {
-        url
-    } else if let Some(url) = Url::parse(location)
-        .ok()
-        .filter(|url| url.scheme().len() > 1)
-    {
-        if url.cannot_be_a_base() {
-            return Err(DataFusionError::Plan(format!(
-                "Object store location cannot be a base URL: {location}"
-            )));
-        }
-        url
+    } else if let Some(result) = windows_drive_path_to_file_url(location) {
+        result?
     } else {
-        let joined = std::env::current_dir()?.join(location);
-        file_url_from_local_path(&joined, location)?
+        match Url::parse(location) {
+            Ok(url) if url.scheme().len() > 1 => {
+                if url.cannot_be_a_base() {
+                    return Err(DataFusionError::Plan(format!(
+                        "Object store location cannot be a base URL: {location}"
+                    )));
+                }
+                url
+            }
+            Ok(_) | Err(url::ParseError::RelativeUrlWithoutBase) => {
+                let joined = std::env::current_dir()?.join(location);
+                file_url_from_local_path(&joined, location)?
+            }
+            Err(error) => {
+                return Err(DataFusionError::Plan(format!(
+                    "Invalid object store location '{location}': {error}"
+                )));
+            }
+        }
     };
 
-    let object_store_url =
-        ObjectStoreUrl::parse(&url[Position::BeforeScheme..Position::BeforePath])?;
-    let prefix = Path::from_url_path(url.path())
-        .map_err(|error| DataFusionError::ObjectStore(Box::new(error.into())))?;
-    Ok((object_store_url, prefix))
+    url_to_object_store_path(&url)
 }
 
 pub fn resolve_object_store_path(
@@ -240,12 +301,35 @@ mod tests {
             assert_eq!(prefix, Path::from("tmp/t"), "spelling={spelling}");
         }
 
-        // Windows drive-letter paths match `file:///C:/...` URLs.
+        // Windows drive-letter paths match `file:///C:/...` URLs, including special characters
+        // (`#`, `?`, `%`, spaces) and dot segments.
         let (win_url_form, win_url_prefix) = parse_object_store_location("file:///C:/tmp/t")?;
         let (win_path_form, win_path_prefix) = parse_object_store_location(r"C:\tmp\t")?;
         assert_eq!(win_url_form, file_store);
         assert_eq!(win_path_form, file_store);
         assert_eq!(win_url_prefix, win_path_prefix);
+
+        let (win_special_url, win_special_prefix) =
+            parse_object_store_location(r"C:\tmp\a\..\my dir\a#b?c%20d")?;
+        let (win_special_file_url, win_special_file_prefix) =
+            parse_object_store_location("file:///C:/tmp/my%20dir/a%23b%3Fc%2520d")?;
+        let expected_win_listing = ListingTableUrl::try_new(
+            Url::parse("file:///C:/tmp/my%20dir/a%23b%3Fc%2520d")
+                .map_err(|error| DataFusionError::Plan(error.to_string()))?,
+            None,
+        )?;
+        assert_eq!(win_special_url, file_store);
+        assert_eq!(win_special_file_url, file_store);
+        assert_eq!(win_special_prefix, win_special_file_prefix);
+        assert_eq!(win_special_prefix, *expected_win_listing.prefix());
+        assert_eq!(win_special_prefix.as_ref(), "C:/tmp/my dir/a#b?c%20d");
+
+        // Local filesystem paths with duplicate slashes and dot segments normalize cleanly.
+        let (dup_url, dup_prefix) =
+            parse_local_object_store_path(std::path::Path::new("/tmp/warehouse//sub/..//table"))?;
+        assert_eq!(dup_url, file_store);
+        assert_eq!(dup_prefix, Path::from("tmp/warehouse/table"));
+        assert!(parse_local_object_store_path(std::path::Path::new("")).is_err());
 
         // S3 bucket with prefix and bare bucket root match `ListingTableUrl::parse`.
         let (s3_url, s3_prefix) = parse_object_store_location("s3://bucket/prefix")?;
@@ -268,9 +352,19 @@ mod tests {
         assert_eq!(mem_root_url, ObjectStoreUrl::parse("memory://")?);
         assert_eq!(mem_root_prefix, Path::default());
 
-        // Invalid inputs return errors cleanly without panicking.
-        assert!(parse_object_store_location("").is_err());
-        assert!(parse_object_store_location("urn:foo").is_err());
+        // Invalid and malformed URLs return errors cleanly instead of falling back to local paths.
+        for bad in [
+            "",
+            "urn:foo",
+            "s3://[bad/path",
+            "http://:bad/path",
+            "file://[bad/path",
+        ] {
+            assert!(
+                parse_object_store_location(bad).is_err(),
+                "expected error for malformed location: {bad}"
+            );
+        }
         Ok(())
     }
 }

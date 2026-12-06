@@ -417,8 +417,7 @@ impl CatalogCommand {
                 } else {
                     Vec::new()
                 };
-                let _cache_guard =
-                    (!locations.is_empty()).then_some(DropDatabaseCacheGuard { ctx, locations });
+                let _cache_guard = ListingCacheInvalidation::for_locations(ctx, &locations);
                 manager.drop_database(&database, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
@@ -1105,13 +1104,13 @@ impl CatalogCommand {
                             dir.display()
                         )));
                     }
-                    let cache_guard = ListingCacheInvalidation::for_location(ctx, loc);
+                    let cache_target = ListingCacheInvalidation::from_local_path(ctx, &dir);
                     tokio::task::spawn_blocking(move || -> CatalogResult<()> {
-                        // Keep the guard inside the blocking task so invalidation runs on every
-                        // exit path (including async cancellation) right after filesystem mutation.
-                        let _cache_guard = cache_guard;
                         // Like Spark, recreate the directory if it is gone.
                         if !dir.exists() {
+                            // Arm the guard right before filesystem mutation so invalidation runs
+                            // on every exit path (including error, panic, or async cancellation).
+                            let _cache_guard = cache_target.map(|(inv, prefix)| inv.guard(prefix));
                             return std::fs::create_dir_all(&dir).map_err(|e| {
                                 CatalogError::External(format!(
                                     "failed to create table directory at {}: {e}",
@@ -1134,6 +1133,10 @@ impl CatalogCommand {
                                     .to_string(),
                             ));
                         }
+                        // Arm the guard right before filesystem mutation (after all rejection
+                        // checks) so rejected lakehouse dirs do not evict cached listings, while
+                        // any actual mutation invalidates on every exit path.
+                        let _cache_guard = cache_target.map(|(inv, prefix)| inv.guard(prefix));
                         // Like Spark's `TruncateTableCommand`, a partitioned table only
                         // loses its partition directories; otherwise the table
                         // directory is replaced by an empty one with the same
@@ -1588,19 +1591,6 @@ fn catalog_sync_alter_options(
             })
         }
         _ => Ok(options.clone()),
-    }
-}
-
-struct DropDatabaseCacheGuard<'a> {
-    ctx: &'a TaskContext,
-    locations: Vec<String>,
-}
-
-impl Drop for DropDatabaseCacheGuard<'_> {
-    fn drop(&mut self) {
-        if !self.locations.is_empty() {
-            ListingCacheInvalidation::invalidate_locations(self.ctx, &self.locations);
-        }
     }
 }
 
@@ -2549,6 +2539,66 @@ mod tests {
         assert!(!cache.contains_key(&child_key));
         assert!(cache.contains_key(&sibling_key));
         assert!(cache.contains_key(&ext_key));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncate_table_handles_duplicate_slash_file_url_and_spares_rejected_lakehouse_dir()
+    -> TestResult {
+        use datafusion::execution::cache::Cache;
+
+        let (ctx, cache) = test_session_with_listing_cache()?;
+        let session_id = ctx.session_id();
+        let temp = tempfile::tempdir()?;
+        let warehouse = temp.path().join("warehouse");
+        let dup_dir = warehouse.join("dup_table");
+        let delta_dir = warehouse.join("delta_dir");
+        std::fs::create_dir_all(&dup_dir)?;
+        std::fs::create_dir_all(delta_dir.join("_delta_log"))?;
+        let dup_file = dup_dir.join("part-0.parquet");
+        std::fs::write(&dup_file, b"data")?;
+
+        let warehouse_url = url::Url::from_file_path(&warehouse)
+            .map_err(|()| "failed to convert warehouse path to file URL")?;
+        let dup_location = format!(
+            "{}//dup_table",
+            warehouse_url.as_str().trim_end_matches('/')
+        );
+
+        let provider = Arc::new(InMemoryListingCacheProvider::new());
+        provider.insert_table("default", "dup_table", Some(dup_location), false)?;
+        provider.insert_table(
+            "default",
+            "delta_dir",
+            Some(delta_dir.to_string_lossy().into_owned()),
+            false,
+        )?;
+        let manager = manager_with_provider(provider)?;
+
+        let dup_key = put_cached_listing(&cache, &session_id, &dup_dir.to_string_lossy())?;
+        let delta_key = put_cached_listing(&cache, &session_id, &delta_dir.to_string_lossy())?;
+
+        // Rejected TRUNCATE on a directory containing `_delta_log` must not evict cached listings.
+        let delta_result = CatalogCommand::TruncateTable {
+            table: vec!["delta_dir".to_string()],
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(delta_result, Err(CatalogError::NotSupported(_))));
+        assert!(cache.contains_key(&delta_key));
+        assert!(cache.contains_key(&dup_key));
+
+        // Duplicate-slash `file:///...//dup_table` resolves to `dup_dir` and invalidates its
+        // normalized cached listing while sparing unrelated tables.
+        CatalogCommand::TruncateTable {
+            table: vec!["dup_table".to_string()],
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await?;
+        assert!(!dup_file.exists());
+        assert!(dup_dir.exists());
+        assert!(!cache.contains_key(&dup_key));
+        assert!(cache.contains_key(&delta_key));
         Ok(())
     }
 

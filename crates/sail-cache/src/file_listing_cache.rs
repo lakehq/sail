@@ -62,8 +62,7 @@ impl MokaFileListingCache {
     ) {
         let scope = crate::scope::listing_cache_scope(object_store_url, session_id);
         for (key, _) in self.objects.iter() {
-            let same_scope = key.table.is_none() || key.table.as_ref() == Some(&scope);
-            if same_scope && (key.path.prefix_matches(prefix) || prefix.prefix_matches(&key.path)) {
+            if crate::scope::key_matches_prefix(key.as_ref(), &scope, prefix) {
                 self.objects.invalidate(key.as_ref());
             }
         }
