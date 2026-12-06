@@ -6,9 +6,11 @@ use datafusion::arrow::array::RecordBatch;
 use serde::Serialize;
 
 use super::{InspectionState, history, timestamp_micros};
-use crate::schema::logical_to_physical_arrow_paths;
 use crate::spec::inspection::detail_schema;
-use crate::spec::{DeltaError, DeltaResult, TableFeature};
+use crate::spec::{
+    DeltaError, DeltaResult, TableFeature, clustering_columns as spec_clustering_columns,
+    resolve_logical_path,
+};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,30 +68,21 @@ pub(super) async fn batch(state: &InspectionState) -> DeltaResult<RecordBatch> {
 
 fn clustering_columns(state: &InspectionState) -> DeltaResult<Vec<String>> {
     let snapshot = &state.snapshot;
-    let columns = crate::transaction::clustering::clustering_columns(
-        snapshot.protocol(),
-        snapshot.domain_metadata(),
-    )?;
+    let columns = spec_clustering_columns(snapshot.protocol(), snapshot.domain_metadata())?;
     if columns.is_empty() {
         return Ok(vec![]);
     }
     let mode = snapshot.effective_column_mapping_mode();
-    let names = logical_to_physical_arrow_paths(snapshot.schema(), mode);
+    let schema = snapshot.metadata().parse_schema()?;
     columns
         .iter()
         .map(|column| {
             let physical = column.path();
-            let logical = names
-                .iter()
-                .find_map(|(logical, candidate)| {
-                    crate::transaction::clustering::physical_path_eq(physical, candidate)
-                        .then_some(logical)
-                })
-                .ok_or_else(|| {
-                    DeltaError::generic(format!(
-                        "Clustering column {physical:?} is absent from the Delta schema"
-                    ))
-                })?;
+            let logical = resolve_logical_path(&schema, physical, mode).ok_or_else(|| {
+                DeltaError::generic(format!(
+                    "Clustering column {physical:?} is absent from the Delta schema"
+                ))
+            })?;
             Ok(logical
                 .iter()
                 .map(|part| {
