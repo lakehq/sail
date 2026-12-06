@@ -176,3 +176,104 @@ Feature: Delta Lake Row Tracking
       Then delta log latest effective protocol and metadata contains
         | path                                              | value   |
         | metaData.configuration['delta.enableRowTracking'] | "false" |
+
+  Rule: REPLACE TABLE enforces rowTrackingSuspended mutual exclusion and case-insensitive column collisions
+
+    Scenario: REPLACE TABLE with rowTrackingSuspended=true requires explicitly disabling enableRowTracking
+      Given variable location for temporary directory delta_row_tracking_replace_suspended
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_row_tracking_replace_suspended_test
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_row_tracking_replace_suspended_test (id BIGINT)
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES ('delta.enableRowTracking' = 'true')
+        """
+      Given statement
+        """
+        INSERT INTO delta_row_tracking_replace_suspended_test VALUES (1), (2)
+        """
+      When query template
+        """
+        REPLACE TABLE delta_row_tracking_replace_suspended_test (id BIGINT)
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES ('delta.rowTrackingSuspended' = 'true')
+        """
+      Then query error (?i)DELTA_ROW_TRACKING_ILLEGAL_PROPERTY_COMBINATION|cannot both be true|both set to true
+      When query template
+        """
+        REPLACE TABLE delta_row_tracking_replace_suspended_test
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES ('delta.rowTrackingSuspended' = 'true')
+        AS SELECT CAST(id AS BIGINT) AS id FROM VALUES (10) AS v(id)
+        """
+      Then query error (?i)DELTA_ROW_TRACKING_ILLEGAL_PROPERTY_COMBINATION|cannot both be true|both set to true
+      Given statement template
+        """
+        REPLACE TABLE delta_row_tracking_replace_suspended_test
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES ('delta.enableRowTracking' = 'false', 'delta.rowTrackingSuspended' = 'true')
+        AS SELECT CAST(id AS BIGINT) AS id FROM VALUES (10), (11) AS v(id)
+        """
+      Then delta log latest effective protocol and metadata contains
+        | path                                                 | value   |
+        | metaData.configuration['delta.enableRowTracking']    | "false" |
+        | metaData.configuration['delta.rowTrackingSuspended'] | "true"  |
+      When query
+        """
+        SELECT id FROM delta_row_tracking_replace_suspended_test ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 10 |
+        | 11 |
+
+    Scenario: Materialized row-tracking column name collision checks are case-insensitive on CREATE and ALTER
+      Given variable location for temporary directory delta_row_tracking_case_collision
+      Given variable bad_location for temporary directory delta_row_tracking_case_collision_bad
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_row_tracking_case_collision_bad_test
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_row_tracking_case_collision_test
+        """
+      When query template
+        """
+        CREATE TABLE delta_row_tracking_case_collision_bad_test (Id BIGINT)
+        USING DELTA
+        LOCATION {{ bad_location.sql }}
+        TBLPROPERTIES (
+          'delta.enableRowTracking' = 'true',
+          'delta.rowTracking.materializedRowIdColumnName' = 'ID'
+        )
+        """
+      Then query error (?i)conflict
+      Given statement template
+        """
+        CREATE TABLE delta_row_tracking_case_collision_test (id BIGINT)
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.enableRowTracking' = 'true',
+          'delta.rowTracking.materializedRowIdColumnName' = '_Mat_Row_Id',
+          'delta.rowTracking.materializedRowCommitVersionColumnName' = '_Mat_Commit_Ver'
+        )
+        """
+      When query
+        """
+        ALTER TABLE delta_row_tracking_case_collision_test ADD COLUMNS (_mat_row_id BIGINT)
+        """
+      Then query error (?i)conflict
+      When query
+        """
+        ALTER TABLE delta_row_tracking_case_collision_test ADD COLUMNS (_MAT_COMMIT_VER BIGINT)
+        """
+      Then query error (?i)conflict

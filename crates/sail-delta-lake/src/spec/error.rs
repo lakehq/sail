@@ -111,7 +111,7 @@ pub enum TransactionError {
     #[error("Invalid Delta protocol: {0}")]
     InvalidProtocol(String),
 
-    #[error("Table features must be specified, please specify: {0:?}")]
+    #[error("Table features must be specified, please specify: {}", .0.as_str())]
     TableFeaturesRequired(TableFeature),
 
     #[error("Transaction failed: {msg}")]
