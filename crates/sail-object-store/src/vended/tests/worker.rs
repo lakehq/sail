@@ -14,7 +14,7 @@ use super::{age, counting_fetch, provider_stores, registry, s3_credentials, sess
 use crate::vended::credentials::{FAILURE_BACKOFF, FETCH_TIMEOUT};
 use crate::vended::{
     SessionStorageCredentialFetch, StorageCredentialsError, StorageCredentialsRequest,
-    StorageRoute, StorageRoutes,
+    StorageRoute, StorageRoutes, VendedObjectStores,
 };
 
 #[tokio::test]
@@ -526,4 +526,244 @@ async fn split_not_issued_read_expiry_and_worker_read_failure_unblock_write_retr
     assert!(driver.invalidate_not_issued_routes(&write_failed));
     assert!(!driver.is_not_issued(&location, "table", StorageAccess::ReadWrite));
     assert!(driver.contains_access(&location, "table", StorageAccess::Read));
+}
+
+fn route_for(stores: &VendedObjectStores, owner: &str) -> StorageRoute {
+    stores
+        .routes()
+        .unwrap()
+        .routes
+        .iter()
+        .find(|r| r.owner == owner)
+        .cloned()
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_not_issued_pruning_does_not_revive_expired_read_into_broken_split_route() {
+    use std::time::Duration;
+
+    let loc_a = Url::parse("memory:///warehouse/table_a").unwrap();
+    let loc_b = Url::parse("memory:///warehouse/table_b").unwrap();
+    let file_a = Path::from("warehouse/table_a/part-0.parquet");
+    let driver = provider_stores();
+    let driver_registry = registry();
+    driver_registry.register_store(&loc_a, Arc::new(DeniedStore));
+
+    // 1. table_a gets a transient 15s Read NotIssued.
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &loc_a,
+            "table_a",
+            StorageAccess::Read,
+            "500 transient read",
+        )
+        .unwrap();
+    driver.set_not_issued(
+        &loc_a,
+        "table_a",
+        StorageAccess::Read,
+        Duration::from_secs(15),
+    );
+    assert!(driver.is_not_issued(&loc_a, "table_a", StorageAccess::Read));
+
+    // 2. After 16s, table_b calls set_not_issued, pruning expired (table_a, Read) from `not_issued`.
+    age(Duration::from_secs(16)).await;
+    driver.set_not_issued(
+        &loc_b,
+        "table_b",
+        StorageAccess::Read,
+        Duration::from_secs(300),
+    );
+    assert!(!driver.is_not_issued(&loc_a, "table_a", StorageAccess::Read));
+
+    // 3. table_a now gets a 400 ReadWrite NotIssued (300s TTL). It must replace the expired Read
+    // route cleanly rather than overlaying onto it and creating a broken split route.
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &loc_a,
+            "table_a",
+            StorageAccess::ReadWrite,
+            "400 write unavailable",
+        )
+        .unwrap();
+    driver.set_not_issued(
+        &loc_a,
+        "table_a",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+
+    assert!(driver.is_not_issued(&loc_a, "table_a", StorageAccess::ReadWrite));
+    let route_a = route_for(&driver, "table_a");
+    assert_eq!(route_a.not_issued.as_deref(), Some("400 write unavailable"));
+    assert_eq!(
+        route_a.write_not_issued.as_deref(),
+        Some("400 write unavailable")
+    );
+
+    // Negative cache stays active for the full 300s TTL (not defeated immediately), then expires.
+    age(Duration::from_secs(299)).await;
+    assert!(driver.is_not_issued(&loc_a, "table_a", StorageAccess::ReadWrite));
+    let store_a = driver_registry.get_store(&loc_a).unwrap();
+    let err = store_a.get(&file_a).await.unwrap_err().to_string();
+    assert!(err.contains("400 write unavailable"), "{err}");
+    assert!(!err.contains("500 transient read"), "{err}");
+    // Ambient storage failure immediately invalidates the negative cache as expected.
+    assert!(!driver.is_not_issued(&loc_a, "table_a", StorageAccess::ReadWrite));
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_not_issued_pruning_does_not_preserve_expired_write_overlay_on_reuse_or_reinstall() {
+    use std::time::Duration;
+
+    let loc_a = Url::parse("memory:///warehouse/table_a").unwrap();
+    let loc_b = Url::parse("memory:///warehouse/table_b").unwrap();
+    let file_a = Path::from("warehouse/table_a/part-0.parquet");
+    let (catalog, _) = counting_fetch(None);
+    let driver = provider_stores();
+    let driver_registry = registry();
+    driver_registry.register_store(&loc_a, Arc::new(DeniedStore));
+
+    // 1. Warm vended Read + 15s Write NotIssued overlay, then expire + global prune by table_b.
+    driver
+        .install(
+            &driver_registry,
+            &loc_a,
+            "table_a",
+            s3_credentials("read-1", None),
+            catalog.clone(),
+        )
+        .unwrap();
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &loc_a,
+            "table_a",
+            StorageAccess::ReadWrite,
+            "500 transient write 1",
+        )
+        .unwrap();
+    driver.set_not_issued(
+        &loc_a,
+        "table_a",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(15),
+    );
+    assert!(driver.is_not_issued(&loc_a, "table_a", StorageAccess::ReadWrite));
+
+    age(Duration::from_secs(16)).await;
+    driver.set_not_issued(
+        &loc_b,
+        "table_b",
+        StorageAccess::Read,
+        Duration::from_secs(300),
+    );
+
+    // 2. Compatible-route reuse (`install_all` with Read creds) must clear the expired overlay.
+    let version_before = driver.routes_version();
+    driver
+        .install_all(
+            &driver_registry,
+            "table_a",
+            vec![(
+                loc_a.clone(),
+                s3_credentials("read-1", None),
+                catalog.clone(),
+            )],
+        )
+        .unwrap();
+    assert!(driver.routes_version() > version_before);
+    assert_eq!(route_for(&driver, "table_a").write_not_issued, None);
+    let store_a = driver_registry.get_store(&loc_a).unwrap();
+    store_a.put(&file_a, "ok-after-reuse".into()).await.unwrap();
+
+    // 3. Non-reuse `install` (Read) after global prune must also drop an expired write overlay.
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &loc_a,
+            "table_a",
+            StorageAccess::ReadWrite,
+            "500 transient write 2",
+        )
+        .unwrap();
+    driver.set_not_issued(
+        &loc_a,
+        "table_a",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(15),
+    );
+    age(Duration::from_secs(16)).await;
+    driver.set_not_issued(
+        &loc_b,
+        "table_b",
+        StorageAccess::Read,
+        Duration::from_secs(300),
+    );
+
+    driver
+        .install(
+            &driver_registry,
+            &loc_a,
+            "table_a",
+            s3_credentials("read-2", None),
+            catalog.clone(),
+        )
+        .unwrap();
+    assert_eq!(route_for(&driver, "table_a").write_not_issued, None);
+    store_a
+        .put(&file_a, "ok-after-install".into())
+        .await
+        .unwrap();
+
+    // 4. An overlay preserved across an in-TTL `install(Read)` still retains its expiry deadline
+    //    and clears once it expires and gets globally pruned.
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &loc_a,
+            "table_a",
+            StorageAccess::ReadWrite,
+            "500 transient write 3",
+        )
+        .unwrap();
+    driver.set_not_issued(
+        &loc_a,
+        "table_a",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(15),
+    );
+    age(Duration::from_secs(5)).await;
+    driver
+        .install(
+            &driver_registry,
+            &loc_a,
+            "table_a",
+            s3_credentials("read-3", None),
+            catalog.clone(),
+        )
+        .unwrap();
+    assert_eq!(
+        route_for(&driver, "table_a").write_not_issued.as_deref(),
+        Some("500 transient write 3")
+    );
+
+    age(Duration::from_secs(11)).await;
+    driver.set_not_issued(
+        &loc_b,
+        "table_b",
+        StorageAccess::Read,
+        Duration::from_secs(300),
+    );
+    driver
+        .install_all(
+            &driver_registry,
+            "table_a",
+            vec![(loc_a.clone(), s3_credentials("read-3", None), catalog)],
+        )
+        .unwrap();
+    assert_eq!(route_for(&driver, "table_a").write_not_issued, None);
 }

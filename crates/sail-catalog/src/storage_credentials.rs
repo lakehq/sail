@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,40 +29,6 @@ const NOT_ISSUED_TTL: Duration = Duration::from_secs(300);
 /// which may be resolved soon.
 const FAILED_TTL: Duration = Duration::from_secs(15);
 
-/// Escapes literal `%` characters in the path portion of a parsed URL (after
-/// `scheme://authority/` and before any `?` or `#`) so re-parsing followed by
-/// `Path::from_url_path` preserves every `%`-sequence verbatim (including `%20` / UTF-8
-/// sequences produced by `Url::parse` as well as literal `%` escapes).
-fn escape_raw_url_path_percents(location: &str) -> Cow<'_, str> {
-    let Some((scheme, rest)) = location.split_once("://") else {
-        return Cow::Borrowed(location);
-    };
-    let Some(delim_idx) = rest.find(['/', '?', '#']) else {
-        return Cow::Borrowed(location);
-    };
-    if rest.as_bytes().get(delim_idx) != Some(&b'/') {
-        return Cow::Borrowed(location);
-    }
-    let (Some(authority), Some(raw_path_and_tail)) = (
-        rest.get(..delim_idx),
-        rest.get(delim_idx.saturating_add(1)..),
-    ) else {
-        return Cow::Borrowed(location);
-    };
-    let (raw_path, tail) = match raw_path_and_tail.find(['?', '#']) {
-        Some(idx) => match (raw_path_and_tail.get(..idx), raw_path_and_tail.get(idx..)) {
-            (Some(path), Some(tail)) => (path, tail),
-            _ => (raw_path_and_tail, ""),
-        },
-        None => (raw_path_and_tail, ""),
-    };
-    if !raw_path.contains('%') {
-        return Cow::Borrowed(location);
-    }
-    let escaped_path = raw_path.replace('%', "%25");
-    Cow::Owned(format!("{scheme}://{authority}/{escaped_path}{tail}"))
-}
-
 /// Normalizes a storage location into the route URL registered with
 /// [`VendedObjectStores`], whose [`object_store::path::Path::from_url_path`] prefix
 /// matches the exact `Path` emitted by the table format's storage I/O.
@@ -72,19 +37,17 @@ fn escape_raw_url_path_percents(location: &str) -> Cow<'_, str> {
 ///   `Path::from_url_path(url.path())`, so `Url::parse(location)` matches directly.
 /// - [`LakehouseFormat::Iceberg`]: `sail-iceberg` parses locations with `Url::parse`
 ///   and feeds the resulting percent-encoded `url.path()` verbatim to `Path::parse`
-///   without percent-decoding. Calling `Url::parse(location)` first and then escaping
-///   `%` to `%25` in the parsed URL's path lets `Path::from_url_path` decode exactly
-///   one layer of `%25` back to the verbatim percent-encoded path emitted by `sail-iceberg`
-///   (handling raw spaces, non-ASCII UTF-8, `%20`, `%2520`, and `%2F` uniformly).
+///   without percent-decoding. Escaping `%` to `%25` via [`Url::set_path`] lets
+///   `Path::from_url_path` decode exactly one layer of `%25` back to the verbatim
+///   percent-encoded path emitted by `sail-iceberg` (handling raw spaces, non-ASCII
+///   UTF-8, `%20`, `%2520`, and `%2F` uniformly).
 fn storage_route_url(location: &str, format: &LakehouseFormat) -> Option<Url> {
-    let url = Url::parse(location).ok()?;
-    match format {
-        LakehouseFormat::Iceberg => match escape_raw_url_path_percents(url.as_str()) {
-            Cow::Borrowed(_) => Some(url),
-            Cow::Owned(escaped) => Url::parse(&escaped).ok(),
-        },
-        _ => Some(url),
+    let mut url = Url::parse(location).ok()?;
+    if *format == LakehouseFormat::Iceberg && url.path().contains('%') {
+        let escaped = url.path().replace('%', "%25");
+        url.set_path(&escaped);
     }
+    Some(url)
 }
 
 /// Formats a fully-qualified table name (`[catalog, db..., table]`) into an owner key.
@@ -282,20 +245,19 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
     }
     enum InstallAction {
         Provided(Vec<ScopedTableStorageCredentials>),
-        Clear,
         Fetch,
     }
     let action = match initial {
         InitialStorageCredentials::NotProvided => return Ok(()),
         InitialStorageCredentials::Provided(entries) if entries.is_empty() => return Ok(()),
-        InitialStorageCredentials::Provided(entries) => InstallAction::Provided(entries),
-        InitialStorageCredentials::Clear => InstallAction::Clear,
-        InitialStorageCredentials::Fetch => InstallAction::Fetch,
+        InitialStorageCredentials::Provided(entries) => Some(InstallAction::Provided(entries)),
+        InitialStorageCredentials::Clear => None,
+        InitialStorageCredentials::Fetch => Some(InstallAction::Fetch),
     };
     let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
         return Ok(());
     };
-    if matches!(action, InstallAction::Clear) && stores.routes_version() == 0 {
+    if action.is_none() && stores.routes_version() == 0 {
         return Ok(());
     }
     let (owner, name, source) = if let Some(provider) = session_catalog {
@@ -333,10 +295,10 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
             CredentialSource::Manager { manager, table },
         )
     };
-    if matches!(action, InstallAction::Clear) {
+    let Some(action) = action else {
         stores.remove(&owner);
         return Ok(());
-    }
+    };
     let source = Arc::new(source);
     let make_fetch =
         |entry_location: String, s3_defaults: Option<S3Endpoint>| -> StorageCredentialFetch {
@@ -365,7 +327,6 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
         };
 
     match action {
-        InstallAction::Clear => Ok(()),
         InstallAction::Provided(entries) => {
             let prepared = entries
                 .into_iter()

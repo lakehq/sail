@@ -47,7 +47,11 @@ from botocore.config import Config
 from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 
-from pysail.testing._dev.containers.cloud_storage import s3_passthrough_proxy, serve_local_http
+from pysail.testing._dev.containers.cloud_storage import (
+    namespaced_s3_proxy,
+    s3_passthrough_proxy,
+    serve_local_http,
+)
 from pysail.testing._dev.isolated_server import SailMode, isolated_spark_connect_server
 from pysail.testing.spark.session import spark_session_factory
 from pysail.tests._dev.spark.catalog.iceberg.conftest import ACCESS_DELEGATION
@@ -2723,113 +2727,6 @@ def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
             spark.sql(f"DROP TABLE IF EXISTS {tbl}").collect()
 
 
-@contextmanager
-def _namespaced_s3_endpoint_proxy(
-    seaweedfs_host_endpoint: str,
-    real_bucket: str,
-    virtual_bucket: str,
-    backend_prefix: str,
-    required_access_key: str,
-) -> Iterator[str]:
-    """S3 path-style proxy mapping ``/{virtual_bucket}/...`` onto ``/{real_bucket}/{backend_prefix}/...``.
-
-    Verifies the caller signed with ``required_access_key`` (returning HTTP 403 otherwise)
-    and re-signs against SeaweedFS so two endpoints can serve different files at the exact
-    same ``s3://{virtual_bucket}/...`` URI.
-    """
-    prefix_clean = backend_prefix.strip("/")
-    prefix_with_slash = f"{prefix_clean}/"
-
-    class ProxyHandler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, *_args: object) -> None:
-            pass
-
-        def _handle(self) -> None:
-            auth = self.headers.get("Authorization", "")
-            if f"Credential={required_access_key}/" not in auth:
-                err = b"<Error><Code>AccessDenied</Code><Message>Unauthorized endpoint key</Message></Error>"
-                self.send_response(403)
-                self.send_header("Content-Type", "application/xml")
-                self.send_header("Content-Length", str(len(err)))
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(err)
-                return
-
-            split = urllib.parse.urlsplit(self.path)
-            raw_path = split.path
-            query_params = urllib.parse.parse_qsl(split.query, keep_blank_values=True)
-            v_prefix = f"/{virtual_bucket}"
-            if raw_path in {v_prefix, f"{v_prefix}/"}:
-                upstream_path = f"/{real_bucket}"
-                rewritten_query = []
-                saw_prefix = False
-                for k, v in query_params:
-                    if k == "prefix":
-                        rewritten_query.append((k, f"{prefix_with_slash}{v.lstrip('/')}"))
-                        saw_prefix = True
-                    else:
-                        rewritten_query.append((k, v))
-                if not saw_prefix:
-                    rewritten_query.append(("prefix", prefix_with_slash))
-                upstream_query = urllib.parse.urlencode(rewritten_query)
-            elif raw_path.startswith(f"{v_prefix}/"):
-                rel = raw_path[len(v_prefix) + 1 :]
-                upstream_path = f"/{real_bucket}/{prefix_with_slash}{rel}"
-                upstream_query = split.query
-            else:
-                upstream_path = raw_path
-                upstream_query = split.query
-
-            upstream_url = f"{seaweedfs_host_endpoint.rstrip('/')}{upstream_path}"
-            if upstream_query:
-                upstream_url = f"{upstream_url}?{upstream_query}"
-
-            length = int(self.headers.get("Content-Length") or 0)
-            req_body = self.rfile.read(length) if length else None
-            fwd_headers = {}
-            for key in ("Content-Type", "Range", "If-Match", "If-None-Match"):
-                if key in self.headers:
-                    fwd_headers[key] = self.headers[key]
-            aws_req = AWSRequest(method=self.command, url=upstream_url, data=req_body or b"", headers=fwd_headers)
-            S3SigV4Auth(Credentials(_VALID_ACCESS_KEY, _VALID_SECRET_KEY), "s3", _REGION).add_auth(aws_req)
-            resp = requests.request(
-                self.command,
-                upstream_url,
-                data=req_body,
-                headers=dict(aws_req.headers.items()),
-                timeout=30,
-            )
-            content = resp.content
-            if self.command == "GET" and resp.status_code == 200 and raw_path in {v_prefix, f"{v_prefix}/"}:
-                content = content.replace(
-                    f"<Key>{prefix_with_slash}".encode(),
-                    b"<Key>",
-                ).replace(
-                    f"<Prefix>{prefix_with_slash}".encode(),
-                    b"<Prefix>",
-                )
-            self.send_response(resp.status_code)
-            for key, value in resp.headers.items():
-                if key.lower() not in {"transfer-encoding", "connection", "content-length"}:
-                    self.send_header(key, value)
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            if self.command != "HEAD" and content:
-                self.wfile.write(content)
-
-        do_GET = _handle  # noqa: N815
-        do_PUT = _handle  # noqa: N815
-        do_POST = _handle  # noqa: N815
-        do_DELETE = _handle  # noqa: N815
-        do_HEAD = _handle  # noqa: N815
-
-    with serve_local_http(ProxyHandler) as endpoint:
-        yield endpoint
-
-
 def test_vended_cache_isolation_multi_endpoint_and_cross_session(
     iceberg_rest_endpoint: str,
     seaweedfs_host_endpoint: str,
@@ -2846,11 +2743,25 @@ def test_vended_cache_isolation_multi_endpoint_and_cross_session(
     tbl_b = f"{ns}.{tbl_b_name}"
 
     with (
-        _namespaced_s3_endpoint_proxy(
-            seaweedfs_host_endpoint, _BUCKET, virtual_bucket, f"cache_iso_{uid}/ep_a", _VALID_ACCESS_KEY
+        namespaced_s3_proxy(
+            seaweedfs_host_endpoint,
+            _BUCKET,
+            virtual_bucket,
+            f"cache_iso_{uid}/ep_a",
+            _VALID_ACCESS_KEY,
+            upstream_access_key=_VALID_ACCESS_KEY,
+            upstream_secret_key=_VALID_SECRET_KEY,
+            region=_REGION,
         ) as ep_a,
-        _namespaced_s3_endpoint_proxy(
-            seaweedfs_host_endpoint, _BUCKET, virtual_bucket, f"cache_iso_{uid}/ep_b", _VALID_ACCESS_KEY
+        namespaced_s3_proxy(
+            seaweedfs_host_endpoint,
+            _BUCKET,
+            virtual_bucket,
+            f"cache_iso_{uid}/ep_b",
+            _VALID_ACCESS_KEY,
+            upstream_access_key=_VALID_ACCESS_KEY,
+            upstream_secret_key=_VALID_SECRET_KEY,
+            region=_REGION,
         ) as ep_b,
         _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
         _vended_server(
@@ -2950,7 +2861,7 @@ def test_vended_cache_isolation_multi_endpoint_and_cross_session(
             seeder_a.sql(f"DROP TABLE IF EXISTS {tbl_b}").collect()
 
 
-def test_r1_clamping_remote_signing_eviction_and_raw_paths(
+def test_clamping_remote_signing_eviction_and_raw_paths(
     spark: SparkSession,
     remote: str,
     vending_catalog: _VendingProxy,
@@ -2961,17 +2872,17 @@ def test_r1_clamping_remote_signing_eviction_and_raw_paths(
     """
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {NAMESPACE}").collect()
     uid = uuid.uuid4().hex[:8]
-    shared_root = f"s3://{_BUCKET}/r1_shared_{uid}"
+    shared_root = f"s3://{_BUCKET}/shared_root_{uid}"
     t1_data = f"{shared_root}/t1_data"
     t2_data = f"{shared_root}/t2_data"
 
-    t1_name = _unique_name("r1_clamp_t1")
-    t2_name = _unique_name("r1_clamp_t2")
-    evict_name = _unique_name("r1_evict")
-    rs_load_name = _unique_name("r1_rs_load")
-    rs_refresh_name = _unique_name("r1_rs_refresh")
-    raw_space_name = _unique_name("r1_raw_space")
-    raw_utf8_name = _unique_name("r1_raw_utf8")
+    t1_name = _unique_name("clamp_t1")
+    t2_name = _unique_name("clamp_t2")
+    evict_name = _unique_name("evict")
+    rs_load_name = _unique_name("rs_load")
+    rs_refresh_name = _unique_name("rs_refresh")
+    raw_space_name = _unique_name("raw_space")
+    raw_utf8_name = _unique_name("raw_utf8")
 
     t1 = f"{NAMESPACE}.{t1_name}"
     t2 = f"{NAMESPACE}.{t2_name}"
@@ -2985,11 +2896,11 @@ def test_r1_clamping_remote_signing_eviction_and_raw_paths(
     all_tables = [t1, t2, evict_tbl, rs_load_tbl, rs_refresh_tbl, raw_space_tbl, raw_utf8_tbl]
 
     try:
-        # 1. R1-2: Out-of-root broad ancestor covering `write.data.path` must clamp strictly to
+        # 1. Out-of-root broad ancestor covering `write.data.path` must clamp strictly to
         # `t1_data` without exposing sibling `t2_data`.
         sibling_probe = _put_s3_object(
             seaweedfs_host_endpoint,
-            f"r1_shared_{uid}/t2_data/probe.json",
+            f"shared_root_{uid}/t2_data/probe.json",
             b'{"secret": 1}\n',
         )
         vending_catalog.set_policy(
@@ -3028,7 +2939,7 @@ def test_r1_clamping_remote_signing_eviction_and_raw_paths(
             with pytest.raises(Exception):  # noqa: B017, PT011
                 fresh.read.json(sibling_probe).collect()
 
-        # 2. R1-3: Vending-disabled & remote-signing evict stale warm routes, while
+        # 2. Vending-disabled & remote-signing evict stale warm routes, while
         # `CREATE TABLE IF NOT EXISTS` on an existing table preserves them.
         spark.sql(f"CREATE TABLE {evict_tbl} (id BIGINT) USING iceberg").collect()
         spark.sql(f"INSERT INTO {evict_tbl} VALUES (1)").collect()
@@ -3070,7 +2981,7 @@ def test_r1_clamping_remote_signing_eviction_and_raw_paths(
                 sess.read.json(evict_probe).collect()
         vending_catalog.clear_policy(evict_name)
 
-        # 3. R1-5: More-specific `s3.remote-signing-enabled=true` entry outranks broader valid
+        # 3. More-specific `s3.remote-signing-enabled=true` entry outranks broader valid
         # parent prefix AND suppresses legacy `LoadTableResult.config` fallback on load and refresh.
         spark.sql(f"CREATE TABLE {rs_load_tbl} (id BIGINT) USING iceberg").collect()
         spark.sql(f"INSERT INTO {rs_load_tbl} VALUES (5)").collect()

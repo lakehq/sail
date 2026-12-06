@@ -188,10 +188,13 @@ pub fn scoped_file_metadata_cache<C: CacheScopeContext + ?Sized>(
     object_store_url: &ObjectStoreUrl,
     ctx: &C,
 ) -> Arc<FileMetadataCache> {
+    let base_scope_raw = base_cache_scope(object_store_url, ctx).into_owned();
+    let base_scope = PathPart::from(base_scope_raw.clone());
     Arc::new(ObjectStoreScopedFileMetadataCache {
         inner: cache,
         object_store_url: object_store_url.clone(),
-        base_scope: PathPart::from(base_cache_scope(object_store_url, ctx).into_owned()),
+        base_scope_raw,
+        base_scope,
         vended: ctx.vended_object_stores(),
     })
 }
@@ -199,6 +202,7 @@ pub fn scoped_file_metadata_cache<C: CacheScopeContext + ?Sized>(
 struct ObjectStoreScopedFileMetadataCache {
     inner: Arc<FileMetadataCache>,
     object_store_url: ObjectStoreUrl,
+    base_scope_raw: String,
     base_scope: PathPart<'static>,
     vended: Option<Arc<VendedObjectStores>>,
 }
@@ -210,8 +214,9 @@ impl ObjectStoreScopedFileMetadataCache {
             .as_ref()
             .and_then(|v| v.read_route_cache_scope(self.object_store_url.as_ref(), key))
         {
-            Some(route) => PathPart::from(format!("{} {route}", self.base_scope.as_ref())),
-            None => PathPart::from(self.base_scope.as_ref()),
+            Some(route) => PathPart::from(format!("{} {route}", self.base_scope_raw)),
+            None => PathPart::parse(self.base_scope.as_ref())
+                .unwrap_or_else(|_| self.base_scope.clone()),
         }
     }
 
@@ -222,6 +227,15 @@ impl ObjectStoreScopedFileMetadataCache {
     fn unscoped(&self, key: &Path) -> Option<Path> {
         let mut parts = key.parts();
         let first = parts.next()?;
+        let base = self.base_scope.as_ref();
+        let first_str = first.as_ref();
+        if first_str != base
+            && !first_str
+                .strip_prefix(base)
+                .is_some_and(|tail| tail.starts_with(' '))
+        {
+            return None;
+        }
         let rest: Path = parts.collect();
         (first == self.scope_part_for(&rest)).then_some(rest)
     }
@@ -392,24 +406,11 @@ mod tests {
             expires_at_ms: None,
             access: StorageAccess::Read,
         };
+        let initial = creds.clone();
         let fetch: StorageCredentialFetch = Arc::new(move |_| {
             let creds = creds.clone();
             Box::pin(async move { Ok(creds) })
         });
-        let initial = TableStorageCredentials {
-            credential: StorageCredential::S3 {
-                access_key_id: "key".to_string(),
-                secret_access_key: "secret".to_string(),
-                session_token: None,
-                endpoint: Some(S3Endpoint {
-                    url: endpoint_url.to_string(),
-                    region: Some("us-east-1".to_string()),
-                    path_style_access: Some(true),
-                }),
-            },
-            expires_at_ms: None,
-            access: StorageAccess::Read,
-        };
         stores
             .install(&registry, route_url, owner, initial, fetch)
             .unwrap();
@@ -589,14 +590,30 @@ mod tests {
         let meta_b = scoped_file_metadata_cache(Arc::clone(&shared), &object_store_url, &scope_b);
 
         meta_a.put(&file_path, test_metadata_entry(&file_path));
+        meta_ambient.put(&sibling_path, test_metadata_entry(&sibling_path));
         assert!(meta_a.contains_key(&file_path));
         assert!(!meta_b.contains_key(&file_path));
         assert!(!meta_ambient.contains_key(&file_path));
+        assert!(meta_ambient.contains_key(&sibling_path));
+        assert!(meta_a.contains_key(&sibling_path));
+        // Scoped cache keys must single-encode `base_scope` without `%252F` double-encoding.
+        for raw_key in shared.list_entries().into_keys() {
+            assert!(
+                !raw_key.as_ref().contains("%252F"),
+                "unexpected double-encoded scope key: {raw_key}"
+            );
+        }
+        let mut a_keys = meta_a.list_entries().into_keys().collect::<Vec<_>>();
+        a_keys.sort();
+        assert_eq!(a_keys, vec![sibling_path.clone(), file_path.clone()]);
         assert_eq!(
-            meta_a.list_entries().into_keys().collect::<Vec<_>>(),
-            vec![file_path.clone()]
+            meta_ambient.list_entries().into_keys().collect::<Vec<_>>(),
+            vec![sibling_path.clone()]
         );
-        assert!(meta_b.list_entries().is_empty());
+        assert_eq!(
+            meta_b.list_entries().into_keys().collect::<Vec<_>>(),
+            vec![sibling_path.clone()]
+        );
 
         // Replacing the route on session A (e.g. different endpoint) changes its read_seq and
         // immediately stops seeing the prior endpoint's cached footer and table scope.

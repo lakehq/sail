@@ -11,6 +11,8 @@ Sail against real Azure Blob, Google Cloud Storage, and Silo S3/STS endpoints:
   fronted by a thin Bearer-token enforcing reverse proxy.
 - ``s3_passthrough_proxy``: Thin SigV4-preserving HTTP/1.1 reverse proxy with
   request recording and one-shot pre-forward hooks for concurrency/fault tests.
+- ``namespaced_s3_proxy``: Thin S3 path-style proxy remapping a virtual bucket
+  onto a prefixed backend bucket for multi-endpoint cache-isolation tests.
 - ``assume_silo_role``: Issues real prefix-scoped STS credentials from Silo.
 """
 
@@ -32,11 +34,14 @@ from email.utils import formatdate
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlsplit
 from xml.sax.saxutils import escape as xml_escape
 
 import boto3
 import requests
+from botocore.auth import S3SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import HttpWaitStrategy
 
@@ -791,6 +796,109 @@ def s3_passthrough_proxy(upstream_s3_endpoint: str) -> Iterator[S3PassthroughPro
         proxy = S3PassthroughProxy(endpoint=endpoint)
         proxy_holder.append(proxy)
         yield proxy
+
+
+@contextlib.contextmanager
+def namespaced_s3_proxy(
+    upstream_endpoint: str,
+    real_bucket: str,
+    virtual_bucket: str,
+    backend_prefix: str,
+    required_access_key: str,
+    *,
+    upstream_access_key: str = SILO_ADMIN_USER,
+    upstream_secret_key: str = SILO_ADMIN_PASSWORD,
+    region: str = SILO_REGION,
+) -> Iterator[str]:
+    """Thin S3 path-style proxy mapping ``/{virtual_bucket}/...`` onto ``/{real_bucket}/{backend_prefix}/...``.
+
+    Verifies the caller signed with ``required_access_key`` (returning HTTP 403 otherwise)
+    and re-signs requests for ``upstream_endpoint`` so two endpoints can serve distinct data
+    at the exact same ``s3://{virtual_bucket}/...`` URI.
+    """
+    prefix_with_slash = f"{backend_prefix.strip('/')}/"
+    v_prefix = f"/{virtual_bucket}"
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def _handle(self) -> None:
+            auth = self.headers.get("Authorization", "")
+            if f"Credential={required_access_key}/" not in auth:
+                err = b"<Error><Code>AccessDenied</Code><Message>Unauthorized endpoint key</Message></Error>"
+                self.send_response(HTTPStatus.FORBIDDEN)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(err)
+                return
+
+            split = urlsplit(self.path)
+            raw_path = split.path
+            query_params = parse_qsl(split.query, keep_blank_values=True)
+            if raw_path in {v_prefix, f"{v_prefix}/"}:
+                upstream_path = f"/{real_bucket}"
+                rewritten: list[tuple[str, str]] = []
+                saw_prefix = False
+                for k, v in query_params:
+                    if k == "prefix":
+                        rewritten.append((k, f"{prefix_with_slash}{v.lstrip('/')}"))
+                        saw_prefix = True
+                    else:
+                        rewritten.append((k, v))
+                if not saw_prefix:
+                    rewritten.append(("prefix", prefix_with_slash))
+                upstream_query = urlencode(rewritten)
+            elif raw_path.startswith(f"{v_prefix}/"):
+                upstream_path = f"/{real_bucket}/{prefix_with_slash}{raw_path[len(v_prefix) + 1 :]}"
+                upstream_query = split.query
+            else:
+                upstream_path = raw_path
+                upstream_query = split.query
+
+            upstream_url = f"{upstream_endpoint.rstrip('/')}{upstream_path}"
+            if upstream_query:
+                upstream_url = f"{upstream_url}?{upstream_query}"
+
+            req_body = read_request_body(self) or None
+            fwd_headers = {
+                k: self.headers[k] for k in ("Content-Type", "Range", "If-Match", "If-None-Match") if k in self.headers
+            }
+            aws_req = AWSRequest(method=self.command, url=upstream_url, data=req_body or b"", headers=fwd_headers)
+            S3SigV4Auth(Credentials(upstream_access_key, upstream_secret_key), "s3", region).add_auth(aws_req)
+            resp = requests.request(
+                self.command,
+                upstream_url,
+                data=req_body,
+                headers=dict(aws_req.headers.items()),
+                timeout=30,
+            )
+            content = resp.content
+            if self.command == "GET" and resp.status_code == HTTPStatus.OK and raw_path in {v_prefix, f"{v_prefix}/"}:
+                content = content.replace(f"<Key>{prefix_with_slash}".encode(), b"<Key>").replace(
+                    f"<Prefix>{prefix_with_slash}".encode(), b"<Prefix>"
+                )
+            self.send_response(resp.status_code)
+            for k, v in resp.headers.items():
+                if k.lower() not in {"transfer-encoding", "connection", "content-length"}:
+                    self.send_header(k, v)
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            if self.command != "HEAD" and content:
+                self.wfile.write(content)
+
+        do_GET = _handle  # noqa: N815
+        do_PUT = _handle  # noqa: N815
+        do_POST = _handle  # noqa: N815
+        do_DELETE = _handle  # noqa: N815
+        do_HEAD = _handle  # noqa: N815
+
+    with serve_local_http(Handler) as endpoint:
+        yield endpoint
 
 
 def assume_silo_role(
