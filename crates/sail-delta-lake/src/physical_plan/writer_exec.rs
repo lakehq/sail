@@ -915,10 +915,7 @@ impl DeltaWriterExec {
                 stats_excluded_columns,
                 variant_shredding,
             )
-            .with_required_stats_columns(
-                clustering_columns,
-                kernel_mode == ColumnMappingMode::None,
-            );
+            .with_required_stats_columns(clustering_columns);
 
             let writer_path = object_store::path::Path::from_url_path(table_url.path())?;
             let writer_path = if options.change_data {

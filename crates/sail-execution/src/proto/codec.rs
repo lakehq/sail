@@ -867,7 +867,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let metadata_cache = scoped_file_metadata_cache(
                     ctx.runtime_env().cache_manager.get_file_metadata_cache(),
                     &object_store_url,
-                    &ctx.session_id(),
+                    ctx,
                 );
                 let cast_mode = Self::try_decode_schema_evolution_cast_mode(cast_mode)?;
                 let cached_reader = CachedParquetFileReaderFactory::new(store, metadata_cache);

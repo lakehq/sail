@@ -417,13 +417,63 @@ pub(crate) fn validate_s3_endpoint_url(raw: &str) -> object_store::Result<Url> {
     })
 }
 
+/// Returns whether `domain` already starts with `{bucket}.` followed by a known
+/// cloud object storage virtual-hosted service suffix (AWS S3 classic/FIPS/accelerate/
+/// dualstack/S3 Express or Aliyun OSS). Arbitrary custom hosts whose leftmost label
+/// happens to equal `bucket` (e.g. `data.corp.internal` or `bucket.localhost`) return
+/// `false` so virtual-hosted addressing still prepends `{bucket}.`.
+fn is_known_bucket_prefixed_host(domain: &str, bucket: &str) -> bool {
+    let Some(head) = domain.get(..bucket.len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(bucket) {
+        return false;
+    }
+    let Some(rest) = domain
+        .get(bucket.len()..)
+        .and_then(|tail| tail.strip_prefix('.'))
+    else {
+        return false;
+    };
+    let lower = rest.to_ascii_lowercase();
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.iter().any(|label| label.is_empty()) {
+        return false;
+    }
+    match labels.as_slice() {
+        ["s3", "amazonaws", "com"]
+        | ["s3", _, "amazonaws", "com"]
+        | ["s3", "dualstack", _, "amazonaws", "com"]
+        | ["s3-fips", _, "amazonaws", "com"]
+        | ["s3-fips", "dualstack", _, "amazonaws", "com"]
+        | ["s3-accelerate", "amazonaws", "com"]
+        | ["s3-accelerate", "dualstack", "amazonaws", "com"]
+        | ["s3", _, "amazonaws", "com", "cn"]
+        | ["s3", "dualstack", _, "amazonaws", "com", "cn"]
+        | ["s3-fips", _, "amazonaws", "com", "cn"]
+        | ["s3-fips", "dualstack", _, "amazonaws", "com", "cn"]
+        | ["s3", _, "c2s", "ic", "gov"]
+        | ["s3", _, "sc2s", "sgov", "gov"]
+        | ["s3", _, "cloud", "adc-e", "uk"]
+        | ["s3", _, "csp", "hci", "ic", "gov"] => true,
+        [service, "amazonaws", "com"] if service.starts_with("s3-") => true,
+        [s3express, _, "amazonaws", "com"] if s3express.starts_with("s3express-") => true,
+        ["s3", region, "aliyuncs", "com"] | [region, "aliyuncs", "com"]
+            if region.starts_with("oss-") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Rewrites a custom S3 endpoint URL for virtual-hosted-style addressing when
 /// `virtual_hosted` is `true`, because `object_store`'s `AmazonS3Builder` uses custom
 /// endpoints verbatim when `virtual_hosted_style_request` is enabled without prepending
 /// `{bucket}.`.
 ///
 /// Returns `(effective_endpoint_url, effective_virtual_hosted)`. IP literal endpoints
-/// cannot use virtual-hosted buckets and fall back to path-style addressing.
+/// and HTTPS endpoints with dotted bucket names fall back to path-style addressing.
 fn resolve_custom_endpoint_addressing(
     parsed: &Url,
     raw: &str,
@@ -439,11 +489,10 @@ fn resolve_custom_endpoint_addressing(
     match parsed.host() {
         Some(url::Host::Domain(domain)) => {
             let mut rewritten = parsed.clone();
-            let prefix = format!("{bucket}.");
-            let already_prefixed = domain
-                .get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix));
-            if !already_prefixed {
+            if !is_known_bucket_prefixed_host(domain, bucket) {
+                if parsed.scheme() == "https" && bucket.contains('.') {
+                    return (raw.to_string(), false);
+                }
                 let new_host = format!("{bucket}.{domain}");
                 if rewritten.set_host(Some(&new_host)).is_err() {
                     return (raw.to_string(), false);
@@ -462,6 +511,13 @@ fn apply_env_endpoint_addressing(
 ) -> AmazonS3Builder {
     if !virtual_hosted {
         return builder.with_virtual_hosted_style_request(false);
+    }
+    if builder
+        .get_config_value(&AmazonS3ConfigKey::VirtualHostedStyleRequest)
+        .as_deref()
+        == Some("true")
+    {
+        return builder;
     }
     let bucket = builder.get_config_value(&AmazonS3ConfigKey::Bucket);
     let env_endpoint = builder
@@ -1443,5 +1499,101 @@ mod tests {
                 "path_style_access={path_style_access:?}: {store:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_custom_endpoint_addressing_handles_custom_hosts_known_suffixes_and_dotted_https() {
+        // Custom domain whose leftmost label happens to equal the bucket name still prepends `{bucket}.`.
+        for (raw, bucket, expected_url, expected_vh) in [
+            (
+                "http://data.corp.internal:9000",
+                "data",
+                "http://data.data.corp.internal:9000",
+                true,
+            ),
+            (
+                "http://icebergdata.localhost:9000/",
+                "icebergdata",
+                "http://icebergdata.icebergdata.localhost:9000",
+                true,
+            ),
+            // Known AWS S3 and Aliyun OSS virtual-hosted endpoints are not double-prefixed.
+            (
+                "https://my-bucket.s3.us-east-1.amazonaws.com",
+                "my-bucket",
+                "https://my-bucket.s3.us-east-1.amazonaws.com",
+                true,
+            ),
+            (
+                "https://My-Bucket.S3.Dualstack.US-West-2.AmazonAWS.com",
+                "my-bucket",
+                "https://my-bucket.s3.dualstack.us-west-2.amazonaws.com",
+                true,
+            ),
+            (
+                "https://my-bucket.s3-fips.us-east-1.amazonaws.com",
+                "my-bucket",
+                "https://my-bucket.s3-fips.us-east-1.amazonaws.com",
+                true,
+            ),
+            (
+                "https://my-bucket.s3-accelerate.amazonaws.com",
+                "my-bucket",
+                "https://my-bucket.s3-accelerate.amazonaws.com",
+                true,
+            ),
+            (
+                "https://my-bucket--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com",
+                "my-bucket--use1-az4--x-s3",
+                "https://my-bucket--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com",
+                true,
+            ),
+            (
+                "https://my-bucket.s3.oss-cn-hangzhou.aliyuncs.com",
+                "my-bucket",
+                "https://my-bucket.s3.oss-cn-hangzhou.aliyuncs.com",
+                true,
+            ),
+            // HTTPS with dotted bucket name falls back to path-style to avoid wildcard TLS mismatch.
+            (
+                "https://s3.example.com",
+                "my.dotted.bucket",
+                "https://s3.example.com",
+                false,
+            ),
+            // Plain HTTP with dotted bucket name still prepends `{bucket}.`.
+            (
+                "http://s3.example.com:9000",
+                "my.dotted.bucket",
+                "http://my.dotted.bucket.s3.example.com:9000",
+                true,
+            ),
+        ] {
+            let parsed = Url::parse(raw).unwrap();
+            assert_eq!(
+                resolve_custom_endpoint_addressing(&parsed, raw, Some(bucket), true),
+                (expected_url.to_string(), expected_vh),
+                "raw={raw}, bucket={bucket}"
+            );
+        }
+
+        // Env builder already configured with `virtual_hosted_style_request=true` is preserved verbatim.
+        let builder = AmazonS3Builder::new()
+            .with_bucket_name("my-bucket")
+            .with_endpoint("http://my-bucket.custom.local:9000")
+            .with_virtual_hosted_style_request(true);
+        let preserved = apply_env_endpoint_addressing(builder, true);
+        assert_eq!(
+            preserved
+                .get_config_value(&AmazonS3ConfigKey::Endpoint)
+                .as_deref(),
+            Some("http://my-bucket.custom.local:9000")
+        );
+        assert_eq!(
+            preserved
+                .get_config_value(&AmazonS3ConfigKey::VirtualHostedStyleRequest)
+                .as_deref(),
+            Some("true")
+        );
     }
 }

@@ -531,7 +531,8 @@ impl CatalogCommand {
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
                 }
-                let existed_before = if options.mode.ignore_if_exists() {
+                let ignore_if_exists = options.mode.ignore_if_exists();
+                let existed_before = if ignore_if_exists {
                     match manager.get_table_or_view(&table).await {
                         Ok(_) => true,
                         Err(CatalogError::NotFound(_, _)) => false,
@@ -563,11 +564,16 @@ impl CatalogCommand {
                 } else {
                     created?
                 };
-                if let Some(entries) = initial_credentials
-                    && !entries.is_empty()
-                    && create_plan.table.execution.commit
-                        == sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
+                if create_plan.table.execution.commit
+                    == sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
                 {
+                    let initial = match initial_credentials {
+                        Some(entries) if !entries.is_empty() => {
+                            InitialStorageCredentials::Provided(entries)
+                        }
+                        _ if !ignore_if_exists => InitialStorageCredentials::Clear,
+                        _ => InitialStorageCredentials::NotProvided,
+                    };
                     let location = match &status.kind {
                         TableKind::Table { location, .. } => location.as_deref(),
                         _ => None,
@@ -580,7 +586,7 @@ impl CatalogCommand {
                         &create_plan.table.execution,
                         None,
                         None,
-                        InitialStorageCredentials::Provided(entries),
+                        initial,
                     )
                     .await?;
                 }
@@ -878,6 +884,7 @@ impl CatalogCommand {
                         ))
                     })?;
                     let storage_operation = (&options).into();
+                    let resolved_from_catalog = resolved_table.is_some();
                     let resolved = match resolved_table {
                         Some(resolved) => resolved,
                         None => {
@@ -900,11 +907,20 @@ impl CatalogCommand {
                         manager.alter_table(&table, options).await?;
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
-                    let initial = InitialStorageCredentials::from_optional_scoped(
-                        resolved.initial_credentials.clone(),
-                        resolved.execution.format
-                            == sail_common_datafusion::catalog::LakehouseFormat::Delta,
-                    );
+                    let initial = if resolved_from_catalog
+                        && resolved.execution.commit
+                            == sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
+                    {
+                        InitialStorageCredentials::from_authoritative(
+                            resolved.initial_credentials.clone(),
+                        )
+                    } else {
+                        InitialStorageCredentials::from_optional_scoped(
+                            resolved.initial_credentials.clone(),
+                            resolved.execution.format
+                                == sail_common_datafusion::catalog::LakehouseFormat::Delta,
+                        )
+                    };
                     install_table_storage_credentials(ctx, &table, &resolved, None, initial)
                         .await?;
                     let lakehouse_table = resolved.execution;

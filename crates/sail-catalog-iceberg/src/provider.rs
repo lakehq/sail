@@ -36,8 +36,8 @@ use sail_iceberg::{
 use tokio::sync::OnceCell;
 
 use crate::credentials::{
-    extract_table_storage_credentials_with_locations, is_secret_config_key,
-    remote_signing_enabled as credentials_remote_signing_enabled,
+    RefreshedStorageCredential, extract_table_storage_credentials_with_locations,
+    is_secret_config_key, remote_signing_enabled as credentials_remote_signing_enabled,
     select_refreshed_storage_credential,
 };
 use crate::r#gen::{ApiClient, ApiError, PageToken};
@@ -2619,25 +2619,28 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 .await?;
             match response {
                 Ok(response) => {
-                    let selected = select_refreshed_storage_credential(
+                    match select_refreshed_storage_credential(
                         &request.location,
                         catalog_config.properties.as_ref(),
                         request.s3_defaults.as_ref(),
                         &response.inner.storage_credentials,
                         None,
-                    )?;
-                    let needs_table_config_endpoint = request.s3_defaults.is_none()
-                        && selected.as_ref().is_some_and(|creds| {
-                            matches!(
-                                &creds.credential,
-                                StorageCredential::S3 { endpoint, .. }
-                                    if endpoint.as_ref().is_none_or(|ep| ep.url.is_empty())
-                            )
-                        });
-                    if needs_table_config_endpoint {
-                        fallback_selected = selected;
-                    } else if let Some(credentials) = selected {
-                        return Ok(Some(credentials));
+                    )? {
+                        RefreshedStorageCredential::RemoteSigning => return Ok(None),
+                        RefreshedStorageCredential::Vended(credentials) => {
+                            let needs_table_config_endpoint = request.s3_defaults.is_none()
+                                && matches!(
+                                    &credentials.credential,
+                                    StorageCredential::S3 { endpoint, .. }
+                                        if endpoint.as_ref().is_none_or(|ep| ep.url.is_empty())
+                                );
+                            if needs_table_config_endpoint {
+                                fallback_selected = Some(credentials);
+                            } else {
+                                return Ok(Some(credentials));
+                            }
+                        }
+                        RefreshedStorageCredential::NotFound => {}
                     }
                     // Either `/credentials` returned no usable entry (e.g. empty
                     // `storage-credentials` on a legacy `LoadTableResult.config` server)
@@ -2693,27 +2696,31 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .storage_credentials
             .as_deref()
             .filter(|entries| !entries.is_empty());
-        if let Some(entries) = result_credentials
-            && let Some(credentials) = select_refreshed_storage_credential(
+        if let Some(entries) = result_credentials {
+            match select_refreshed_storage_credential(
                 &request.location,
                 catalog_config.properties.as_ref(),
                 request.s3_defaults.as_ref(),
                 entries,
                 result.config.as_ref(),
-            )?
-        {
-            return Ok(Some(credentials));
+            )? {
+                RefreshedStorageCredential::Vended(credentials) => return Ok(Some(credentials)),
+                RefreshedStorageCredential::RemoteSigning => return Ok(None),
+                RefreshedStorageCredential::NotFound => {}
+            }
         }
-        if (result_credentials.is_none() || !load_credentials_entries.is_empty())
-            && let Some(credentials) = select_refreshed_storage_credential(
+        if result_credentials.is_none() || !load_credentials_entries.is_empty() {
+            match select_refreshed_storage_credential(
                 &request.location,
                 catalog_config.properties.as_ref(),
                 request.s3_defaults.as_ref(),
                 &load_credentials_entries,
                 result.config.as_ref(),
-            )?
-        {
-            return Ok(Some(credentials));
+            )? {
+                RefreshedStorageCredential::Vended(credentials) => return Ok(Some(credentials)),
+                RefreshedStorageCredential::RemoteSigning => return Ok(None),
+                RefreshedStorageCredential::NotFound => {}
+            }
         }
         Ok(None)
     }

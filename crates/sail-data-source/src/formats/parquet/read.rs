@@ -453,7 +453,7 @@ impl ReadFormat for ParquetReadFormat {
             let metadata_cache = scoped_file_metadata_cache(
                 Arc::clone(&metadata_cache),
                 &group.url.object_store(),
-                ctx.session_id(),
+                ctx,
             );
             group
                 .objects
@@ -567,7 +567,7 @@ impl ReadFormat for ParquetReadFormat {
         let metadata_cache = scoped_file_metadata_cache(
             ctx.runtime_env().cache_manager.get_file_metadata_cache(),
             object_store_url,
-            ctx.session_id(),
+            ctx,
         );
         let metadata = DFParquetMetadata::new(store, object)
             .with_metadata_size_hint(options.global.metadata_size_hint)
@@ -718,7 +718,7 @@ impl ReadFormat for ParquetReadFormat {
         let metadata_cache = scoped_file_metadata_cache(
             ctx.runtime_env().cache_manager.get_file_metadata_cache(),
             &input.object_store_url,
-            ctx.session_id(),
+            ctx,
         );
         let store = ctx.runtime_env().object_store(&input.object_store_url)?;
 

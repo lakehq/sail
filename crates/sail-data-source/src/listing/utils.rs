@@ -623,7 +623,7 @@ pub async fn list_all_files<'a>(
             Some(cache) => {
                 // This key must match the one DataFusion uses when listing for a scan.
                 let key = TableScopedPath {
-                    table: Some(listing_table_ref(url, ctx.session_id())),
+                    table: Some(listing_table_ref(url, ctx)),
                     path: url.prefix().clone(),
                 };
                 if let Some(res) = cache.get(&key) {
@@ -1460,7 +1460,7 @@ mod tests {
             let scanned = pruned_partition_list(
                 &state,
                 &store,
-                &scoped_listing_url(&url, state.session_id()),
+                &scoped_listing_url(&url, &state),
                 &[],
                 "",
                 &[],

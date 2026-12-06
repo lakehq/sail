@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use datafusion::execution::object_store::ObjectStoreRegistry;
+use futures::StreamExt;
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use sail_common_datafusion::catalog::StorageAccess;
@@ -260,4 +261,269 @@ async fn workers_do_not_wait_for_a_session_that_does_not_answer() {
     let error = store.get(&path).await.unwrap_err();
     assert!(matches!(error, object_store::Error::NotFound { .. }));
     assert_eq!(*requests.lock().unwrap(), 3);
+}
+
+#[derive(Debug)]
+struct DeniedStore;
+
+impl std::fmt::Display for DeniedStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DeniedStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for DeniedStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        _payload: object_store::PutPayload,
+        _opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        Err(object_store::Error::PermissionDenied {
+            path: location.to_string(),
+            source: "access denied".into(),
+        })
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        _opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        Err(object_store::Error::PermissionDenied {
+            path: location.to_string(),
+            source: "access denied".into(),
+        })
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        _options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        Err(object_store::Error::PermissionDenied {
+            path: location.to_string(),
+            source: "access denied".into(),
+        })
+    }
+
+    fn delete_stream(
+        &self,
+        _locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+        futures::stream::empty().boxed()
+    }
+
+    fn list(
+        &self,
+        _prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        futures::stream::empty().boxed()
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        _prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        Err(object_store::Error::PermissionDenied {
+            path: String::new(),
+            source: "access denied".into(),
+        })
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        _to: &Path,
+        _options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        Err(object_store::Error::PermissionDenied {
+            path: from.to_string(),
+            source: "access denied".into(),
+        })
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        _to: &Path,
+        _options: object_store::RenameOptions,
+    ) -> object_store::Result<()> {
+        Err(object_store::Error::PermissionDenied {
+            path: from.to_string(),
+            source: "access denied".into(),
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn split_not_issued_read_expiry_and_worker_read_failure_unblock_write_retries() {
+    use std::time::Duration;
+
+    let location = Url::parse("memory:///warehouse/split").unwrap();
+    let file_path = Path::from("warehouse/split/part-0.parquet");
+    let driver = provider_stores();
+    let driver_registry = registry();
+    driver_registry.register_store(&location, Arc::new(DeniedStore));
+
+    // 1. Cold ReadWrite declined (300s TTL) + fallback Read transient failure (15s FAILED_TTL).
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &location,
+            "table",
+            StorageAccess::ReadWrite,
+            "write forbidden",
+        )
+        .unwrap();
+    driver.set_not_issued(
+        &location,
+        "table",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &location,
+            "table",
+            StorageAccess::Read,
+            "read transient 503",
+        )
+        .unwrap();
+    driver.set_not_issued(
+        &location,
+        "table",
+        StorageAccess::Read,
+        Duration::from_secs(15),
+    );
+    assert!(driver.is_not_issued(&location, "table", StorageAccess::Read));
+    assert!(driver.is_not_issued(&location, "table", StorageAccess::ReadWrite));
+
+    // Once the 15s Read TTL expires, ReadWrite must also retry instead of staying locked out for 300s.
+    age(Duration::from_secs(16)).await;
+    assert!(!driver.is_not_issued(&location, "table", StorageAccess::Read));
+    assert!(!driver.is_not_issued(&location, "table", StorageAccess::ReadWrite));
+
+    // 2. Re-install split NotIssued with long TTL on both sides and propagate to a worker.
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &location,
+            "table",
+            StorageAccess::ReadWrite,
+            "write forbidden",
+        )
+        .unwrap();
+    driver.set_not_issued(
+        &location,
+        "table",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &location,
+            "table",
+            StorageAccess::Read,
+            "read forbidden",
+        )
+        .unwrap();
+    driver.set_not_issued(
+        &location,
+        "table",
+        StorageAccess::Read,
+        Duration::from_secs(300),
+    );
+    assert!(driver.is_not_issued(&location, "table", StorageAccess::Read));
+    assert!(driver.is_not_issued(&location, "table", StorageAccess::ReadWrite));
+
+    let worker = provider_stores();
+    let worker_registry = registry();
+    worker_registry.register_store(&location, Arc::new(DeniedStore));
+    let fetch = session_fetch(&driver);
+    worker
+        .apply_routes(&worker_registry, &driver.routes().unwrap(), &fetch)
+        .unwrap();
+
+    // A worker read-phase 403 trips Read NotIssued; draining and invalidating on the driver must
+    // invalidate BOTH Read and ReadWrite negative caches on the split NotIssued route.
+    let worker_store = worker_registry.get_store(&location).unwrap();
+    assert!(worker_store.get(&file_path).await.is_err());
+    let failed = worker.take_failed_not_issued_routes();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].access, StorageAccess::Read);
+    assert!(driver.invalidate_not_issued_routes(&failed));
+    assert!(!driver.is_not_issued(&location, "table", StorageAccess::Read));
+    assert!(!driver.is_not_issued(&location, "table", StorageAccess::ReadWrite));
+
+    // 3. On a local split NotIssued route, a local read 403 also unblocks ReadWrite retries.
+    driver.set_not_issued(
+        &location,
+        "table",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &location,
+            "table",
+            StorageAccess::ReadWrite,
+            "write forbidden",
+        )
+        .unwrap();
+    driver
+        .install_not_issued(
+            &driver_registry,
+            &location,
+            "table",
+            StorageAccess::Read,
+            "read forbidden",
+        )
+        .unwrap();
+    driver.set_not_issued(
+        &location,
+        "table",
+        StorageAccess::Read,
+        Duration::from_secs(300),
+    );
+    assert!(driver.is_not_issued(&location, "table", StorageAccess::ReadWrite));
+    let driver_store = driver_registry.get_store(&location).unwrap();
+    assert!(driver_store.get(&file_path).await.is_err());
+    assert!(!driver.is_not_issued(&location, "table", StorageAccess::Read));
+    assert!(!driver.is_not_issued(&location, "table", StorageAccess::ReadWrite));
+
+    // 4. Warm vended Read + ambient Write NotIssued must preserve warm Read on Write failure.
+    let (catalog, _) = counting_fetch(None);
+    driver
+        .install_read_with_write_not_issued(
+            &driver_registry,
+            &location,
+            "table",
+            s3_credentials("warm-read", None),
+            catalog,
+            "write forbidden",
+        )
+        .unwrap();
+    driver.set_not_issued(
+        &location,
+        "table",
+        StorageAccess::ReadWrite,
+        Duration::from_secs(300),
+    );
+    let routes = driver.routes().unwrap();
+    worker
+        .apply_routes(&worker_registry, &routes, &fetch)
+        .unwrap();
+    let worker_store = worker_registry.get_store(&location).unwrap();
+    assert!(worker_store.put(&file_path, "x".into()).await.is_err());
+    let write_failed = worker.take_failed_not_issued_routes();
+    assert_eq!(write_failed.len(), 1);
+    assert_eq!(write_failed[0].access, StorageAccess::ReadWrite);
+    assert!(driver.invalidate_not_issued_routes(&write_failed));
+    assert!(!driver.is_not_issued(&location, "table", StorageAccess::ReadWrite));
+    assert!(driver.contains_access(&location, "table", StorageAccess::Read));
 }

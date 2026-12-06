@@ -26,6 +26,7 @@ pub(crate) struct TableCacheKey {
     pub(crate) table_id: String,
     pub(crate) version: i64,
     pub(crate) catalog_managed_commits: Option<Vec<(i64, String)>>,
+    pub(crate) vended_scope: Option<String>,
 }
 
 impl TableCacheKey {
@@ -34,6 +35,7 @@ impl TableCacheKey {
         table_id: &str,
         version: i64,
         catalog_managed_commits: Option<&CatalogManagedCommitSet>,
+        vended_scope: Option<String>,
     ) -> Self {
         Self {
             table_url: table_url.to_string(),
@@ -46,6 +48,7 @@ impl TableCacheKey {
                     .map(|commit| (commit.version, commit.file_name.clone()))
                     .collect()
             }),
+            vended_scope,
         }
     }
 }
@@ -80,7 +83,14 @@ impl DeltaTableCache {
             return load_table_with_log_store(log_store, version, catalog_managed_commits.cloned())
                 .await;
         }
-        let key = TableCacheKey::new(table_url, table_id, version, catalog_managed_commits);
+        let vended_scope = sail_cache::scope::vended_table_cache_scope(context, table_url);
+        let key = TableCacheKey::new(
+            table_url,
+            table_id,
+            version,
+            catalog_managed_commits,
+            vended_scope,
+        );
         self.cache
             .try_get_with(key, async {
                 let log_store = create_task_log_store(context, table_url)?;
@@ -163,16 +173,30 @@ mod tests {
         let url = Url::parse("file:///tmp/table").unwrap();
 
         assert_eq!(
-            TableCacheKey::new(&url, "table-a", 7, None),
-            TableCacheKey::new(&url, "table-a", 7, None)
+            TableCacheKey::new(&url, "table-a", 7, None, None),
+            TableCacheKey::new(&url, "table-a", 7, None, None)
         );
         assert_ne!(
-            TableCacheKey::new(&url, "table-a", 7, None),
-            TableCacheKey::new(&url, "table-a", 8, None)
+            TableCacheKey::new(&url, "table-a", 7, None, None),
+            TableCacheKey::new(&url, "table-a", 8, None, None)
         );
         assert_ne!(
-            TableCacheKey::new(&url, "table-a", 7, None),
-            TableCacheKey::new(&url, "table-b", 7, None)
+            TableCacheKey::new(&url, "table-a", 7, None, None),
+            TableCacheKey::new(&url, "table-b", 7, None, None)
+        );
+    }
+
+    #[test]
+    fn table_cache_key_separates_vended_scopes() {
+        let url = Url::parse("s3://bucket/table").unwrap();
+
+        assert_ne!(
+            TableCacheKey::new(&url, "table-a", 7, None, Some("vended 1:1:1".to_string())),
+            TableCacheKey::new(&url, "table-a", 7, None, Some("vended 1:1:2".to_string()))
+        );
+        assert_ne!(
+            TableCacheKey::new(&url, "table-a", 7, None, Some("vended 1:1:1".to_string())),
+            TableCacheKey::new(&url, "table-a", 7, None, None)
         );
     }
 }

@@ -6992,6 +6992,7 @@ dependencies = [
  "sail-common-datafusion",
  "sail-object-store",
  "thiserror",
+ "url",
 ]
 
 [[package]]

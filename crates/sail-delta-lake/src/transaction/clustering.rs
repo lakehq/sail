@@ -53,16 +53,18 @@ fn parse_clustering_columns(configuration: &str) -> serde_json::Result<Vec<Vec<S
     serde_json::from_str::<ClusteringDomain>(configuration).map(|domain| domain.clustering_columns)
 }
 
-/// Returns `true` when two physical column paths refer to the same column under `mode`.
-pub(crate) fn physical_path_eq(left: &[String], right: &[String], mode: ColumnMappingMode) -> bool {
+/// Returns `true` when two physical column paths refer to the same column.
+///
+/// Delta's `delta.clustering` domain metadata matches physical column paths
+/// case-insensitively regardless of column mapping mode (e.g. tables upgraded
+/// from `columnMapping.mode = 'none'` to `'name'` keep original column names as
+/// physical names that may differ in case from `delta.clustering`).
+pub(crate) fn physical_path_eq(left: &[String], right: &[String]) -> bool {
     left.len() == right.len()
-        && left.iter().zip(right).all(|(a, b)| {
-            if mode == ColumnMappingMode::None {
-                spark_case_insensitive_name_eq(a, b)
-            } else {
-                a == b
-            }
-        })
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| spark_case_insensitive_name_eq(a, b))
 }
 
 /// Returns the paths of the clustering columns of a table with the given protocol and
@@ -88,14 +90,10 @@ fn has_column(schema: &StructType, mode: ColumnMappingMode, column: &ColumnName)
     let mut current = schema;
     let path = column.path();
     for (index, segment) in path.iter().enumerate() {
-        let Some(field) = current.fields().find(|field| {
-            let physical = field.physical_name(mode);
-            if mode == ColumnMappingMode::None {
-                spark_case_insensitive_name_eq(physical, segment)
-            } else {
-                physical == segment
-            }
-        }) else {
+        let Some(field) = current
+            .fields()
+            .find(|field| spark_case_insensitive_name_eq(field.physical_name(mode), segment))
+        else {
             return false;
         };
         if index + 1 < path.len() {
