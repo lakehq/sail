@@ -326,7 +326,6 @@ fn validate_iceberg_options(options: CreateTableOptions) -> CatalogResult<Valida
         properties,
         is_external: _,
         is_write_precondition: _,
-        staged: _,
     } = options;
 
     let location = location.ok_or_else(|| {
@@ -496,7 +495,6 @@ mod tests {
             properties: vec![],
             is_external: false,
             is_write_precondition: true,
-            staged: None,
         };
         assert!(matches!(
             validate_iceberg_create_table_options(&options, false),

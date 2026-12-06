@@ -7,6 +7,7 @@ use std::task::{Context, Poll};
 
 use futures::future::BoxFuture;
 use http_body_util::{BodyExt, Full};
+use sail_common::runtime::RuntimeHandle;
 use sail_common::server::ServerBuilderOptions;
 use sail_common::telemetry::{TracingClientLayer, TracingClientService};
 use tokio::sync::{OnceCell, oneshot};
@@ -108,6 +109,7 @@ pub struct ClientOptions {
     pub flight_connection_count: NonZeroUsize,
     pub flight_initial_stream_window_size: Option<u32>,
     pub flight_initial_connection_window_size: Option<u32>,
+    pub runtime: RuntimeHandle,
 }
 
 impl ClientOptions {
@@ -294,6 +296,7 @@ mod tests {
                 flight_connection_count: NonZeroUsize::MIN,
                 flight_initial_stream_window_size: None,
                 flight_initial_connection_window_size: None,
+                runtime: RuntimeHandle::current(),
             };
             call(C::connect(&options).await?).await?;
             server.await??;

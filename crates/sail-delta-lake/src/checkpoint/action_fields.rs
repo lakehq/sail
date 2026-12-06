@@ -15,12 +15,14 @@ use datafusion::arrow::json::LineDelimitedWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 
 use crate::schema::effective_column_mapping_mode;
-use crate::snapshot::materialize::parse_partition_values_array;
+use crate::snapshot::materialize::{
+    parse_partition_values_array, partition_struct_type, stats_arrow_schema,
+};
 use crate::spec::fields::{FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_STATS_PARSED};
 use crate::spec::{
     ColumnMappingMode, DeltaError as DeltaTableError, DeltaResult, DomainMetadata, Metadata,
-    Protocol, StructField, StructType, TableProperties, add_struct_type, parse_stats_json_array,
-    remove_struct_type, stats_schema,
+    Protocol, StructType, TableProperties, add_struct_type, clustering_columns,
+    parse_stats_json_array, remove_struct_type,
 };
 
 pub(crate) struct AddAugmentationConfig {
@@ -40,53 +42,32 @@ impl AddAugmentationConfig {
         let properties = TableProperties::from(metadata.configuration().iter());
         let write_stats_as_struct = properties.checkpoint_write_stats_as_struct.unwrap_or(true);
         let write_stats_as_json = properties.checkpoint_write_stats_as_json.unwrap_or(true);
-        let explicit_column_mapping_mode = properties
-            .column_mapping_mode
-            .unwrap_or(ColumnMappingMode::None);
-
         let (stats_parsed_schema, partition_values_parsed_schema, column_mapping_mode) =
             if write_stats_as_struct {
                 let table_schema = metadata.parse_schema()?;
                 let column_mapping_mode =
-                    effective_column_mapping_mode(&table_schema, explicit_column_mapping_mode);
-                let clustering_columns =
-                    crate::transaction::clustering::clustering_columns(protocol, domain_metadata)?;
+                    effective_column_mapping_mode(&table_schema, properties.column_mapping_mode);
+                let clustering_columns = clustering_columns(protocol, domain_metadata)?;
                 let partition_cols = metadata.partition_columns();
 
-                let non_partition_fields: Vec<StructField> = table_schema
-                    .fields()
-                    .filter(|field| !partition_cols.contains(&field.name().to_string()))
-                    .cloned()
-                    .collect();
-                let non_partition_schema = StructType::try_new(non_partition_fields)?;
-                let stats_struct = stats_schema(
-                    &non_partition_schema,
+                let stats_arrow = stats_arrow_schema(
+                    &table_schema,
+                    partition_cols,
                     &properties,
                     column_mapping_mode,
                     &clustering_columns,
-                )?
-                .make_physical(column_mapping_mode);
-                let stats_arrow = Arc::new(ArrowSchema::try_from(&stats_struct)?);
-
-                let partition_schema = if partition_cols.is_empty() {
-                    None
-                } else {
-                    let partition_fields: Vec<StructField> = partition_cols
-                        .iter()
-                        .map(|col| {
-                            table_schema
-                                .fields()
-                                .find(|field| field.name() == col)
-                                .cloned()
-                                .ok_or_else(|| DeltaTableError::missing_column(col))
-                        })
-                        .collect::<DeltaResult<Vec<_>>>()?;
-                    Some(StructType::try_new(partition_fields)?)
-                };
+                )?;
+                let partition_schema = partition_struct_type(&table_schema, partition_cols)?;
 
                 (Some(stats_arrow), partition_schema, column_mapping_mode)
             } else {
-                (None, None, explicit_column_mapping_mode)
+                (
+                    None,
+                    None,
+                    properties
+                        .column_mapping_mode
+                        .unwrap_or(ColumnMappingMode::None),
+                )
             };
 
         Ok(Self {

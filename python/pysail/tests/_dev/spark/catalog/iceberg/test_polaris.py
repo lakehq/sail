@@ -219,7 +219,8 @@ def remote(
     """Start an isolated Sail server pointing at Polaris with zero ambient AWS credentials."""
     catalog_config = (
         f'[{{name="sail", type="iceberg-rest", uri="{polaris_vended_stack.catalog_uri}", '
-        f'warehouse="{_POLARIS_CATALOG_NAME}", access_delegation="{VENDED_ACCESS_DELEGATION}", '
+        f'warehouse="{_POLARIS_CATALOG_NAME}", vended_credentials=true, '
+        f'access_delegation="{VENDED_ACCESS_DELEGATION}", '
         f'oauth_access_token="{polaris_vended_stack.access_token}"}}]'
     )
     with isolated_spark_connect_server(

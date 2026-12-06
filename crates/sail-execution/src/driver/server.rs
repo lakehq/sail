@@ -12,13 +12,15 @@ use tonic::{Request, Response, Status};
 use crate::driver::r#gen::driver_service_server::DriverService;
 use crate::driver::r#gen::{
     GetStorageCredentialsRequest, GetStorageCredentialsResponse, RegisterWorkerRequest,
-    RegisterWorkerResponse, ReportMetricsRequest, ReportMetricsResponse, ReportTaskStatusRequest,
-    ReportTaskStatusResponse, ReportWorkerHeartbeatRequest, ReportWorkerHeartbeatResponse,
-    ReportWorkerKnownPeersRequest, ReportWorkerKnownPeersResponse,
+    RegisterWorkerResponse, ReportFailedStorageRoutesRequest, ReportFailedStorageRoutesResponse,
+    ReportMetricsRequest, ReportMetricsResponse, ReportTaskStatusRequest, ReportTaskStatusResponse,
+    ReportWorkerHeartbeatRequest, ReportWorkerHeartbeatResponse, ReportWorkerKnownPeersRequest,
+    ReportWorkerKnownPeersResponse,
 };
 use crate::driver::{DriverMessage, DriverRegistryAccessor, r#gen};
 use crate::error::ExecutionError;
 use crate::id::{DriverId, TaskKey, WorkerId};
+use crate::storage::{decode_driver_owner, decode_route_target};
 
 pub struct DriverServer {
     registry: Arc<dyn DriverRegistryAccessor>,
@@ -131,7 +133,6 @@ impl DriverService for DriverServer {
             status,
             message,
             cause,
-            failed_not_issued_routes,
             sequence,
         } = request;
         let status = r#gen::TaskStatus::try_from(status).map_err(ExecutionError::from)?;
@@ -139,10 +140,6 @@ impl DriverService for DriverServer {
             .map(|x| serde_json::from_str(&x))
             .transpose()
             .map_err(ExecutionError::from)?;
-        let failed_not_issued_routes = failed_not_issued_routes
-            .into_iter()
-            .map(FailedNotIssuedRoute::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
         let message = DriverMessage::UpdateTask {
             key: TaskKey {
                 job_id: job_id.into(),
@@ -153,7 +150,6 @@ impl DriverService for DriverServer {
             status: status.into(),
             message,
             cause,
-            failed_not_issued_routes,
             sequence: Some(sequence),
         };
         self.registry
@@ -176,25 +172,61 @@ impl DriverService for DriverServer {
             driver_id,
             token,
             owner,
-            location,
+            store_url,
+            prefix,
             access,
         } = request.into_inner();
+        let owner =
+            decode_driver_owner(owner).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let target = decode_route_target(&store_url, &prefix)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let access = r#gen::StorageAccess::try_from(access).map_err(ExecutionError::from)?;
         let stores = self
             .registry
             .get(DriverId::from(driver_id))
             .await?
             .vended_object_stores()
-            .await?
             .ok_or_else(|| Status::permission_denied("the request is not accepted"))?;
         let request = StorageCredentialsRequest {
             token: Arc::from(token),
             owner,
-            location,
+            target,
             access: access.into(),
         };
         match stores.credentials(&request).await {
             Ok(credentials) => Ok(Response::new(credentials.into())),
+            Err(StorageCredentialsError::Denied) => {
+                Err(Status::permission_denied("the request is not accepted"))
+            }
+            Err(StorageCredentialsError::Unavailable(message)) => {
+                Err(Status::failed_precondition(message))
+            }
+        }
+    }
+
+    async fn report_failed_storage_routes(
+        &self,
+        request: Request<ReportFailedStorageRoutesRequest>,
+    ) -> Result<Response<ReportFailedStorageRoutesResponse>, Status> {
+        // The request contains the session token and is not logged.
+        let ReportFailedStorageRoutesRequest {
+            driver_id,
+            token,
+            routes,
+        } = request.into_inner();
+        let routes = routes
+            .into_iter()
+            .map(FailedNotIssuedRoute::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let stores = self
+            .registry
+            .get(DriverId::from(driver_id))
+            .await?
+            .vended_object_stores()
+            .ok_or_else(|| Status::permission_denied("the request is not accepted"))?;
+        match stores.invalidate_not_issued_routes(&token, &routes) {
+            Ok(()) => Ok(Response::new(ReportFailedStorageRoutesResponse {})),
             Err(StorageCredentialsError::Denied) => {
                 Err(Status::permission_denied("the request is not accepted"))
             }

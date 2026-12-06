@@ -365,11 +365,7 @@ impl PlanResolver<'_> {
             self.ctx,
             &table_parts,
             &resolved,
-            None,
-            sail_catalog::storage_credentials::InitialStorageCredentials::from_optional_scoped(
-                resolved.initial_credentials.clone(),
-                true,
-            ),
+            resolved.initial_credentials.clone(),
         )
         .await?;
 

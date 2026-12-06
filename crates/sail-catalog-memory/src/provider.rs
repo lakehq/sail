@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow::datatypes::{Schema, SchemaRef};
 use dashmap::{DashMap, Entry};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
+use sail_catalog::lakehouse::StagedTableReplacement;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
     CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions, CreateViewColumnOptions,
@@ -532,7 +533,6 @@ impl CatalogProvider for MemoryCatalogProvider {
             properties,
             is_external,
             is_write_precondition: _,
-            staged: _,
         } = options;
         validate_create_table_options(&format, &partition_by)?;
         let mut db = self.databases.get_mut(database).ok_or_else(|| {
@@ -614,6 +614,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                 properties,
                 is_external,
             },
+            catalog_metadata: vec![],
         };
         db.tables.insert(table.to_string(), status.clone());
         db.changed(table);
@@ -625,8 +626,10 @@ impl CatalogProvider for MemoryCatalogProvider {
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<TableReplacement> {
-        self.stage_replacement(database, table, options).await
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
+        self.stage_replacement(database, table, options)
+            .await
+            .map(|replacement| Some(StagedTableReplacement::without_credentials(replacement)))
     }
 
     async fn publish_table_replacement(
@@ -858,6 +861,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                 comment,
                 properties: properties.into_iter().collect(),
             },
+            catalog_metadata: vec![],
         };
         db.views.insert(view.to_string(), status.clone());
         db.changed(view);

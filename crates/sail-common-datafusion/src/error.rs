@@ -85,63 +85,30 @@ pub struct CommitRequiresReplanningError(pub String);
 #[error("{0}")]
 pub struct NonRetryableError(#[source] pub Box<dyn std::error::Error + Send + Sync + 'static>);
 
+struct NoPythonError;
+
+impl PythonErrorCauseExtractor for NoPythonError {
+    fn extract(_: &(dyn std::error::Error + 'static)) -> Option<PythonErrorCause> {
+        None
+    }
+}
+
 impl NonRetryableError {
-    pub fn is_non_retryable(error: &(dyn std::error::Error + 'static)) -> bool {
-        Self::is_non_retryable_inner(error, &mut HashSet::new())
-    }
-
-    fn is_non_retryable_inner(
-        error: &(dyn std::error::Error + 'static),
-        seen: &mut HashSet<*const dyn std::error::Error>,
-    ) -> bool {
-        let ptr = error as *const _;
-        if !seen.insert(ptr) {
-            return false;
-        }
-        if let Some(e) = error.downcast_ref::<ArrowError>() {
-            return match e {
-                ArrowError::ExternalError(e) => Self::is_non_retryable_inner(e.as_ref(), seen),
-                _ => false,
-            };
-        }
-        if let Some(e) = error.downcast_ref::<DataFusionError>() {
-            return match e {
-                DataFusionError::ArrowError(e, _) => Self::is_non_retryable_inner(e.as_ref(), seen),
-                DataFusionError::External(e) => Self::is_non_retryable_inner(e.as_ref(), seen),
-                DataFusionError::Context(_, e) => Self::is_non_retryable_inner(e.as_ref(), seen),
-                DataFusionError::Diagnostic(_, e) => Self::is_non_retryable_inner(e.as_ref(), seen),
-                DataFusionError::Shared(e) => Self::is_non_retryable_inner(e.as_ref(), seen),
-                DataFusionError::Collection(errors) => {
-                    errors.iter().any(|e| Self::is_non_retryable_inner(e, seen))
-                }
-                _ => false,
-            };
-        }
-        if let Some(e) = error.downcast_ref::<StreamAbortedError>() {
-            return e
-                .0
-                .as_ref()
-                .is_some_and(|remote| !remote.cause.is_retryable());
-        }
-        if let Some(e) = error.downcast_ref::<RemoteError>() {
-            return !e.cause.is_retryable();
-        }
-        if error.is::<CommitStateUnknownError>()
-            || error.is::<CommitRequiresReplanningError>()
-            || error.is::<Self>()
-        {
-            return true;
-        }
-        error
-            .source()
-            .is_some_and(|e| Self::is_non_retryable_inner(e, seen))
-    }
-
     pub fn wrap(error: DataFusionError) -> DataFusionError {
-        if Self::is_non_retryable(&error) {
+        if matches!(
+            &error,
+            DataFusionError::External(e)
+                if e.is::<CommitStateUnknownError>()
+                    || e.is::<CommitRequiresReplanningError>()
+                    || e.is::<Self>()
+        ) {
             return error;
         }
         DataFusionError::External(Box::new(Self(Box::new(error))))
+    }
+
+    pub fn is_non_retryable(error: &(dyn std::error::Error + 'static)) -> bool {
+        !CommonErrorCause::new::<NoPythonError>(error).is_retryable()
     }
 }
 
@@ -342,6 +309,10 @@ impl CommonErrorCause {
             };
         }
 
+        if let Some(e) = error.downcast_ref::<object_store::Error>() {
+            return Self::Io(e.to_string());
+        }
+
         if let Some(cause) = Py::extract(error) {
             return Self::Python(cause);
         }
@@ -399,14 +370,6 @@ mod tests {
     use std::io;
 
     use super::*;
-
-    struct NoPythonError;
-
-    impl PythonErrorCauseExtractor for NoPythonError {
-        fn extract(_: &(dyn Error + 'static)) -> Option<PythonErrorCause> {
-            None
-        }
-    }
 
     #[test]
     fn replanning_cause_survives_wrappers_and_serialization() {
@@ -536,65 +499,6 @@ mod tests {
             CommonErrorCause::new::<NoPythonError>(&unknown),
             CommonErrorCause::CommitStateUnknown(_)
         ));
-        assert!(NonRetryableError::is_non_retryable(&unknown));
-        assert!(!NonRetryableError::is_non_retryable(
-            &DataFusionError::Execution("transient".into())
-        ));
-        let wrapped_context = DataFusionError::Context("outer".into(), Box::new(unknown));
-        assert!(NonRetryableError::is_non_retryable(&wrapped_context));
-        assert!(matches!(
-            NonRetryableError::wrap(wrapped_context),
-            DataFusionError::Context(_, _)
-        ));
-
-        let wrapped_shared = DataFusionError::Shared(std::sync::Arc::new(NonRetryableError::wrap(
-            DataFusionError::Execution("conflict".into()),
-        )));
-        assert!(NonRetryableError::is_non_retryable(&wrapped_shared));
-        assert!(matches!(
-            NonRetryableError::wrap(wrapped_shared),
-            DataFusionError::Shared(_)
-        ));
-
-        let wrapped_arrow = DataFusionError::ArrowError(
-            Box::new(ArrowError::ExternalError(Box::new(
-                CommitRequiresReplanningError("stale".into()),
-            ))),
-            None,
-        );
-        assert!(NonRetryableError::is_non_retryable(&wrapped_arrow));
-        assert!(matches!(
-            NonRetryableError::wrap(wrapped_arrow),
-            DataFusionError::ArrowError(_, _)
-        ));
-
-        let wrapped_collection = DataFusionError::Collection(vec![
-            DataFusionError::Execution("retryable".into()),
-            DataFusionError::External(Box::new(RemoteError {
-                cause: CommonErrorCause::NonRetryable(Box::new(CommonErrorCause::Execution(
-                    "permanent".into(),
-                ))),
-            })),
-        ]);
-        assert!(NonRetryableError::is_non_retryable(&wrapped_collection));
-        assert!(matches!(
-            NonRetryableError::wrap(wrapped_collection),
-            DataFusionError::Collection(_)
-        ));
-
-        let wrapped_aborted =
-            DataFusionError::External(Box::new(StreamAbortedError(Some(RemoteError {
-                cause: CommonErrorCause::CommitStateUnknown("ambiguous".into()),
-            }))));
-        assert!(NonRetryableError::is_non_retryable(&wrapped_aborted));
-        assert!(matches!(
-            NonRetryableError::wrap(wrapped_aborted),
-            DataFusionError::External(e) if e.is::<StreamAbortedError>()
-        ));
-
-        assert!(!NonRetryableError::is_non_retryable(
-            &DataFusionError::External(Box::new(StreamAbortedError(None)))
-        ));
     }
 
     #[test]
@@ -633,5 +537,79 @@ mod tests {
             CommonErrorCause::StreamAborted(Some(inner))
                 if matches!(inner.as_ref(), CommonErrorCause::Execution(msg) if msg == "upstream failed")
         ));
+    }
+
+    #[test]
+    fn object_store_error_downcasts_preserving_outer_message_and_source_chain() {
+        #[derive(Debug, Error)]
+        #[error("outer context ({0})")]
+        struct WrappedSource(#[source] io::Error);
+
+        let wrapped = WrappedSource(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "inner denied",
+        ));
+        assert!(wrapped.source().is_some());
+
+        let os_err = object_store::Error::Generic {
+            store: "S3",
+            source: Box::new(wrapped),
+        };
+        let expected = os_err.to_string();
+        assert!(expected.contains("outer context"));
+        assert!(expected.contains("inner denied"));
+
+        let df_external = DataFusionError::External(Box::new(os_err));
+        assert!(matches!(
+            CommonErrorCause::new::<NoPythonError>(&df_external),
+            CommonErrorCause::Io(ref msg) if msg == &expected
+        ));
+
+        let arrow_external = DataFusionError::ArrowError(
+            Box::new(ArrowError::ExternalError(Box::new(
+                object_store::Error::PermissionDenied {
+                    path: "bucket/key".to_string(),
+                    source: Box::new(WrappedSource(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "access denied",
+                    ))),
+                },
+            ))),
+            None,
+        );
+        assert!(matches!(
+            CommonErrorCause::new::<NoPythonError>(&arrow_external),
+            CommonErrorCause::Io(ref msg)
+                if msg.contains("outer context") && msg.contains("access denied")
+        ));
+    }
+
+    #[test]
+    fn is_non_retryable_delegates_to_common_error_cause() {
+        let retryable = DataFusionError::Execution("transient".into());
+        assert!(!NonRetryableError::is_non_retryable(&retryable));
+
+        let wrapped = NonRetryableError::wrap(DataFusionError::Execution("permanent".into()));
+        assert!(NonRetryableError::is_non_retryable(&wrapped));
+
+        let unknown = DataFusionError::External(Box::new(CommitStateUnknownError::from(
+            "unknown".to_string(),
+        )));
+        assert!(NonRetryableError::is_non_retryable(&unknown));
+
+        let replan =
+            DataFusionError::External(Box::new(CommitRequiresReplanningError("stale".to_string())));
+        assert!(NonRetryableError::is_non_retryable(&replan));
+
+        let aborted_retryable = DataFusionError::External(Box::new(StreamAbortedError(None)));
+        assert!(!NonRetryableError::is_non_retryable(&aborted_retryable));
+
+        let aborted_non_retryable =
+            DataFusionError::External(Box::new(StreamAbortedError(Some(RemoteError {
+                cause: CommonErrorCause::NonRetryable(Box::new(CommonErrorCause::Execution(
+                    "fatal".into(),
+                ))),
+            }))));
+        assert!(NonRetryableError::is_non_retryable(&aborted_non_retryable));
     }
 }

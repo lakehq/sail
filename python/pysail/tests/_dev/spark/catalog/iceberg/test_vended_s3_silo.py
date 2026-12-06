@@ -650,7 +650,7 @@ def test_silo_explicit_non_default_region_and_wrong_region_rejection() -> None:
                             "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
                             "SAIL_CATALOG__LIST": (
                                 f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", '
-                                f'access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
+                                f'vended_credentials=true, access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
                             ),
                         },
                     ) as server,
@@ -755,7 +755,8 @@ def test_s3_scheme_aliases_bucket_case_multi_prefix_delete_and_owner_generation(
     )
 
     catalog_list = (
-        f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
+        f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", '
+        f'vended_credentials=true, access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
     )
     with (
         isolated_spark_connect_server(
@@ -951,7 +952,8 @@ def test_same_bucket_vended_and_ambient_coexistence(
     proxy.set_table_resolver(ns, t_ambient_name, lambda _n, _t, _loc, **_kw: None)
 
     catalog_list = (
-        f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
+        f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", '
+        f'vended_credentials=true, access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
     )
     with (
         isolated_spark_connect_server(
@@ -1057,7 +1059,8 @@ def test_local_cluster_two_session_isolation_shadowed_owners_and_akid_rotation(
     assert sts_rot_1["access_key_id"] != sts_rot_2["access_key_id"]
 
     catalog_list = (
-        f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
+        f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", '
+        f'vended_credentials=true, access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
     )
     with (
         isolated_spark_connect_server(
@@ -1243,7 +1246,8 @@ def test_percent_encoded_location_isolation_and_strict_sts_scope(
     )
 
     catalog_list = (
-        f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
+        f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", '
+        f'vended_credentials=true, access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
     )
     admin_s3 = _admin_s3_client(silo.host_endpoint)
     with (
@@ -1503,7 +1507,8 @@ def test_vended_cache_isolation_rotation_expiry_and_hit_rate(
     proxy.set_table_resolver(ns, t_exp, _exp_resolver)
 
     catalog_list = (
-        f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
+        f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", '
+        f'vended_credentials=true, access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
     )
     envs = {
         "SAIL_CATALOG__DEFAULT_CATALOG": "sail",

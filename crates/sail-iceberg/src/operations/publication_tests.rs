@@ -251,14 +251,17 @@ async fn operation(f: &Fixture, writer: Writer, codec: &str) -> TestResult<Opera
                 properties: vec![],
                 is_external: true,
                 is_write_precondition: true,
-                staged: None,
             };
             provider
                 .create_table(&namespace, "t", options.clone())
                 .await?;
             options.columns[0].name = "replacement".into();
             options.properties = vec![(CODEC.into(), codec.into())];
-            let staged = manager.stage_table_replacement(&["t"], options).await?;
+            let staged = manager
+                .stage_table_replacement(&["t"], options)
+                .await?
+                .ok_or("expected staged replacement")?
+                .replacement;
             let schema = Schema::new(vec![Field::new("replacement", DataType::Int64, false)]);
             let replacement = prepare_replacement(
                 &f.url,
@@ -600,7 +603,6 @@ async fn filesystem_commit_mirrors_its_location_from_the_current_catalog_entry()
                 properties: vec![("metadata-location".into(), location(2)?)],
                 is_external: true,
                 is_write_precondition: false,
-                staged: None,
             },
         )
         .await?;

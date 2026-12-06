@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
-use sail_common_datafusion::catalog::{
-    ScopedTableStorageCredentials, TableStatus, TableStorageCredentials,
-};
+use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
@@ -14,7 +12,8 @@ use crate::lakehouse::{
     DeltaRatifiedCommitResponse, LakehouseCommitOutcome, LakehouseCommitRequest,
     LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
     LakehouseScanPlanningRequest, LakehouseScanPlanningResponse, ResolveLakehouseTableRequest,
-    TableAccessSession, TableStorageCredentialsRequest,
+    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
+    TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
 use crate::provider::{
@@ -44,6 +43,14 @@ impl ResolvedCatalogTableReference {
 
     pub fn catalog(&self) -> &str {
         &self.catalog
+    }
+
+    pub(crate) fn database(&self) -> &Namespace {
+        &self.database
+    }
+
+    pub(crate) fn table(&self) -> &str {
+        &self.table
     }
 }
 
@@ -199,7 +206,7 @@ impl CatalogManager {
         &self,
         table: &[T],
         options: CreateTableOptions,
-    ) -> CatalogResult<(TableStatus, Option<Vec<ScopedTableStorageCredentials>>)> {
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .create_table_with_credentials(&database, &table, options)
@@ -221,7 +228,7 @@ impl CatalogManager {
         &self,
         table: &[T],
         options: impl Into<StageTableOptions>,
-    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .stage_table_replacement(&database, &table, options.into())
@@ -346,6 +353,9 @@ impl CatalogManager {
         request: TableStorageCredentialsRequest,
     ) -> CatalogResult<Option<TableStorageCredentials>> {
         let (provider, database, name) = self.resolve_object(table)?;
+        if !provider.vended_credentials_enabled() {
+            return Ok(None);
+        }
         provider
             .get_table_storage_credentials(&database, &name, request)
             .await

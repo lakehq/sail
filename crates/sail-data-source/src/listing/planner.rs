@@ -24,9 +24,9 @@ use datafusion::physical_expr::{
     Partitioning, PhysicalExpr, ScalarFunctionExpr, create_lex_ordering,
 };
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::stats::Precision;
 use datafusion_common::{DFSchema, Statistics, internal_err, plan_err};
@@ -38,7 +38,9 @@ use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use object_store::ObjectStore;
-use sail_cache::scope::try_scoped_path;
+use sail_cache::scope::{
+    can_cache_after_policy_check, read_route_cache_policy_with_version, try_scoped_path_with_policy,
+};
 use sail_common_datafusion::datasource::create_sort_order;
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
@@ -263,6 +265,12 @@ async fn plan_file_write(
     // The file sink of DataFusion takes the values of the partition columns
     // as the strings that it writes in the names of the partition directories.
     let writes_table_directory = format.writes_table_directory();
+    // Partition columns reach the DataFusion file sink as strings, which keep no ordering, so only
+    // an unpartitioned input hands its ordering on. Formats that write the table directory keep
+    // the order themselves.
+    let input_ordering = (table_partition_cols.is_empty() && !writes_table_directory)
+        .then(|| physical_input.output_ordering().cloned())
+        .flatten();
     let physical_input = if table_partition_cols.is_empty() || writes_table_directory {
         physical_input
     } else {
@@ -303,7 +311,9 @@ async fn plan_file_write(
         file_extension: String::new(),
         file_output_mode: FileOutputMode::Automatic,
     };
-    let sort_order = create_sort_order(session, sort_by.clone(), logical_input.schema())?;
+    // Without a bucket sort, the DataFusion file sink keeps the order of its input in each file.
+    let sort_order = create_sort_order(session, sort_by.clone(), logical_input.schema())?
+        .or_else(|| input_ordering.map(Into::into));
     let write_id = Uuid::new_v4();
     let plan = format
         .sink(
@@ -615,23 +625,29 @@ async fn do_collect_statistics_and_ordering(
         )
     });
 
-    if let (Some(cache), Some(table)) = (file_statistic_cache.as_ref(), stats_table.as_ref())
-        && let Some(path) = try_scoped_path(object_store_url, ctx, &meta.location)
-    {
-        let pre_key = TableScopedPath {
-            table: Some(table.clone()),
-            // Scope the path by object store and active vended read route.
-            path,
-        };
-        if let Some(cached) = cache.get(&pre_key) {
-            // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
-            if cached.is_valid_for(meta, &schema_fingerprint)
-                && cached.statistics.column_statistics.len() == file_schema.fields().len()
-            {
-                return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
+    let pre_cache_state =
+        if let (Some(cache), Some(table)) = (file_statistic_cache.as_ref(), stats_table.as_ref()) {
+            let (pre_version, pre_policy, pre_path) =
+                try_scoped_path_with_policy(object_store_url, ctx, &meta.location);
+            if let Some(path) = pre_path.as_ref() {
+                let pre_key = TableScopedPath {
+                    table: Some(table.clone()),
+                    // Scope the path by object store and active vended read route.
+                    path: path.clone(),
+                };
+                if let Some(cached) = cache.get(&pre_key) {
+                    // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
+                    if cached.is_valid_for(meta, &schema_fingerprint)
+                        && cached.statistics.column_statistics.len() == file_schema.fields().len()
+                    {
+                        return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
+                    }
+                }
             }
-        }
-    }
+            Some((pre_version, pre_policy, pre_path))
+        } else {
+            None
+        };
 
     let file_meta = source
         .config()
@@ -647,22 +663,26 @@ async fn do_collect_statistics_and_ordering(
         .await?;
     let statistics = Arc::new(file_meta.statistics);
 
-    if let (Some(cache), Some(table)) = (file_statistic_cache.as_ref(), stats_table)
-        && let Some(path) = try_scoped_path(object_store_url, ctx, &meta.location)
+    if let (Some(cache), Some(table), Some((pre_version, pre_policy, Some(pre_path)))) =
+        (file_statistic_cache.as_ref(), stats_table, pre_cache_state)
     {
-        let post_key = TableScopedPath {
-            table: Some(table),
-            path,
-        };
-        cache.put(
-            &post_key,
-            CachedFileMetadata::new(
-                meta.clone(),
-                schema_fingerprint,
-                Arc::clone(&statistics),
-                file_meta.ordering.clone(),
-            ),
-        );
+        let (post_version, post_policy) =
+            read_route_cache_policy_with_version(object_store_url, ctx, &meta.location);
+        if can_cache_after_policy_check(pre_version, &pre_policy, post_version, &post_policy) {
+            let post_key = TableScopedPath {
+                table: Some(table),
+                path: pre_path,
+            };
+            cache.put(
+                &post_key,
+                CachedFileMetadata::new(
+                    meta.clone(),
+                    schema_fingerprint,
+                    Arc::clone(&statistics),
+                    file_meta.ordering.clone(),
+                ),
+            );
+        }
     }
 
     Ok((statistics, file_meta.ordering))

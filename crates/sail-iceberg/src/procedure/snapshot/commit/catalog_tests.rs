@@ -80,6 +80,7 @@ impl CatalogProvider for PointerCatalog {
                 },
                 is_external: true,
             },
+            catalog_metadata: vec![],
         })
     }
     async fn alter_table(

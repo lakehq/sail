@@ -21,10 +21,9 @@ use datafusion_common::{DataFusionError, Result, internal_err};
 use futures::StreamExt;
 use futures::stream::once;
 use object_store::ObjectStoreExt;
-use sail_common_datafusion::catalog::{
-    LakehouseExecutionContext, TableAccessCleanup, TableAccessCleanupGuard,
-};
+use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::command::CommandOutput;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use url::Url;
 
 use crate::catalog_support::commit::{
@@ -305,18 +304,6 @@ impl IcebergCommitExec {
 
     pub fn lakehouse_table(&self) -> Option<&LakehouseExecutionContext> {
         self.lakehouse_table.as_ref()
-    }
-
-    pub fn access_cleanup(&self) -> Option<&TableAccessCleanup> {
-        self.table_replacement
-            .as_ref()
-            .and_then(|replacement| replacement.catalog.authority.execution())
-            .and_then(|execution| execution.access_cleanup.as_ref())
-            .or_else(|| {
-                self.lakehouse_table
-                    .as_ref()
-                    .and_then(|execution| execution.access_cleanup.as_ref())
-            })
     }
 
     pub fn snapshot_update_kind(&self) -> SnapshotUpdateKind {
@@ -783,8 +770,6 @@ impl ExecutionPlan for IcebergCommitExec {
             );
         }
 
-        let mut staged_cleanup = TableAccessCleanupGuard::new(self.access_cleanup().cloned());
-
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
         let table_url = self.table_url.clone();
@@ -800,7 +785,8 @@ impl ExecutionPlan for IcebergCommitExec {
         let schema = self.schema();
         let future = async move {
             let object_store = get_object_store_from_context(&context, &table_url)?;
-            let store_ctx = StoreContext::new(object_store.clone(), &table_url)?;
+            let store_ctx = StoreContext::new(object_store.clone(), &table_url)?
+                .with_runtime(context.try_runtime_handle());
 
             // Read writer result as Arrow-native action batches (may be empty for IgnoreIfExists).
             let mut data = input_stream;
@@ -1480,12 +1466,6 @@ impl ExecutionPlan for IcebergCommitExec {
                     removed_delete_files_count,
                 );
             }
-        };
-
-        let future = async move {
-            let result = future.await;
-            staged_cleanup.run_now();
-            result
         };
 
         let stream = once(future);

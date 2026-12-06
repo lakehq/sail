@@ -51,6 +51,7 @@ def _row_tracking_state(path: Path) -> dict:
             if "domainMetadata" in action and action["domainMetadata"]["domain"] == "delta.rowTracking"
         ]
         commit_info = next(action["commitInfo"] for action in actions if "commitInfo" in action)
+        assert "tags" not in commit_info or isinstance(commit_info["tags"], dict), (version, commit_info)
         preserved[version] = (commit_info.get("tags") or {}).get("delta.rowTracking.preserved")
 
         removed = {}
@@ -381,11 +382,17 @@ def test_row_tracking_materialized_columns_cannot_be_altered_or_collide(spark, t
     # are empty/whitespace, or are identical to each other.
     bad_props = [
         (f"{_ROW_TRACKING}, '{_ROW_ID_COLUMN}' = 'id'", r"conflicts"),
+        (f"{_ROW_TRACKING}, '{_ROW_ID_COLUMN}' = 'ID'", r"conflicts"),
         (f"'delta.feature.rowTracking' = 'supported', '{_ROW_COMMIT_VERSION_COLUMN}' = 'id'", r"conflicts"),
+        (f"'delta.feature.rowTracking' = 'supported', '{_ROW_COMMIT_VERSION_COLUMN}' = 'ID'", r"conflicts"),
         (f"{_ROW_TRACKING}, '{_ROW_ID_COLUMN}' = ''", r"must not be empty"),
         (f"{_ROW_TRACKING}, '{_ROW_COMMIT_VERSION_COLUMN}' = '   '", r"must not be empty"),
         (
             f"{_ROW_TRACKING}, '{_ROW_ID_COLUMN}' = '_same', '{_ROW_COMMIT_VERSION_COLUMN}' = '_same'",
+            r"must not have the same column name",
+        ),
+        (
+            f"{_ROW_TRACKING}, '{_ROW_ID_COLUMN}' = '_Same_Col', '{_ROW_COMMIT_VERSION_COLUMN}' = '_same_col'",
             r"must not have the same column name",
         ),
     ]
@@ -400,6 +407,25 @@ def test_row_tracking_materialized_columns_cannot_be_altered_or_collide(spark, t
                 ).collect()
         finally:
             spark.sql(f"DROP TABLE IF EXISTS {bad_name}").collect()
+
+    # 3. ALTER TABLE ADD COLUMNS rejects case-insensitive collisions with materialized column names
+    # (both on unmapped tables and on column-mapped mode='name' tables).
+    for cm_label, cm_prop in [("unmapped", ""), ("mapped", ", 'delta.columnMapping.mode' = 'name'")]:
+        col_name = _table_name(f"rt_alter_case_{cm_label}")
+        col_path = tmp_path / f"rt_alter_case_{cm_label}"
+        spark.sql(
+            f"CREATE TABLE {col_name} (id BIGINT) USING delta "
+            f"LOCATION '{escape_sql_string_literal(str(col_path))}' TBLPROPERTIES ("
+            f"{_ROW_TRACKING}, '{_ROW_ID_COLUMN}' = '_Mat_Row_Id', "
+            f"'{_ROW_COMMIT_VERSION_COLUMN}' = '_Mat_Commit_Ver'{cm_prop})"
+        ).collect()
+        try:
+            for colliding in ("_mat_row_id", "_MAT_ROW_ID", "_mat_commit_ver", "_MAT_COMMIT_VER"):
+                with pytest.raises(Exception, match=r"(?i)conflict"):
+                    spark.sql(f"ALTER TABLE {col_name} ADD COLUMNS ({colliding} BIGINT)").collect()
+            assert list(_commits(col_path)) == [0]
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {col_name}").collect()
 
 
 def test_row_tracking_supported_suspended_and_property_validation(spark, tmp_path):
@@ -666,6 +692,8 @@ def test_row_tracking_parses_numeric_and_string_high_water_mark_and_rejects_malf
             ('{"rowIdHighWaterMark":1.5}', r"representable as i64"),
             ('{"rowIdHighWaterMark":true}', r"JSON number or string"),
             ('{"rowIdHighWaterMark":999999999999999999999999}', r"representable as i64"),
+            ('{"rowIdHighWaterMark":-2}', r"(?i)-1|negative|invalid|high.?water"),
+            ('{"rowIdHighWaterMark":"-2"}', r"(?i)-1|negative|invalid|high.?water"),
             ("{", r"EOF while parsing"),
         ]
     ):
@@ -1017,6 +1045,7 @@ def test_row_tracking_can_be_enabled_by_replacing_a_table(spark, delta_jvm_spark
         ("rtas", "true"),
         ("replace-without-property", "true"),
         ("replace-disabled", "false"),
+        ("rtas-disabled", "false"),
         ("save-as-table-overwrite", "true"),
     ],
 )
@@ -1047,6 +1076,12 @@ def test_row_tracking_is_retained_when_replacing_a_table(spark, tmp_path, kind, 
                 "TBLPROPERTIES ('delta.enableRowTracking' = 'false')"
             ).collect()
             spark.sql(f"INSERT INTO {name} VALUES (10), (11), (12)").collect()
+        elif kind == "rtas-disabled":
+            spark.sql(
+                f"REPLACE TABLE {name} USING delta {location} "
+                "TBLPROPERTIES ('delta.enableRowTracking' = 'false') "
+                "AS SELECT * FROM VALUES (10L), (11L), (12L) AS t(id)"
+            ).collect()
         else:
             spark.createDataFrame([(10,), (11,), (12,)], "id BIGINT").coalesce(1).write.format("delta").mode(
                 "overwrite"
@@ -1177,3 +1212,219 @@ def test_sail_writes_row_tracking_table_of_delta_spark(
         assert len({row.row_id for row in rows}) == len(rows)
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_row_tracking_replace_suspended_and_supported_feature_preservation(spark, tmp_path):
+    """REPLACE TABLE enforces rowTrackingSuspended mutual exclusion against retained
+    enableRowTracking=true, allows suspending when enableRowTracking=false is also set, and
+    preserves materialized column names when replacing a rowTracking-supported table with
+    enableRowTracking=false."""
+    # 1. Replacing an enableRowTracking='true' table with rowTrackingSuspended='true' fails
+    # unless enableRowTracking='false' is also specified.
+    name = _table_name("rt_replace_susp")
+    path = tmp_path / "rt_replace_susp"
+    loc = f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    spark.sql(f"CREATE TABLE {name} (id BIGINT) USING delta {loc} TBLPROPERTIES ({_ROW_TRACKING})").collect()
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1), (2)").collect()
+        orig_cfg = _effective(path, "metaData")["configuration"]
+        commits_before = set(_commits(path))
+        err_pattern = r"(?i)DELTA_ROW_TRACKING_ILLEGAL_PROPERTY_COMBINATION|cannot both be true|both set to true"
+        with pytest.raises(Exception, match=err_pattern):
+            spark.sql(
+                f"REPLACE TABLE {name} (id BIGINT) USING delta {loc} "
+                "TBLPROPERTIES ('delta.rowTrackingSuspended' = 'true')"
+            ).collect()
+        with pytest.raises(Exception, match=err_pattern):
+            spark.sql(
+                f"REPLACE TABLE {name} USING delta {loc} "
+                "TBLPROPERTIES ('delta.rowTrackingSuspended' = 'true') "
+                "AS SELECT CAST(10 AS BIGINT) AS id"
+            ).collect()
+        assert set(_commits(path)) == commits_before
+
+        # Explicitly setting enableRowTracking='false' alongside rowTrackingSuspended='true' succeeds
+        # for both empty-DDL REPLACE and RTAS, preserves materialized column names, and skips row IDs.
+        spark.sql(
+            f"REPLACE TABLE {name} (id BIGINT) USING delta {loc} "
+            "TBLPROPERTIES ('delta.enableRowTracking' = 'false', 'delta.rowTrackingSuspended' = 'true')"
+        ).collect()
+        cfg_empty = _effective(path, "metaData")["configuration"]
+        assert cfg_empty["delta.enableRowTracking"] == "false"
+        assert cfg_empty["delta.rowTrackingSuspended"] == "true"
+        assert cfg_empty[_ROW_ID_COLUMN] == orig_cfg[_ROW_ID_COLUMN]
+        assert cfg_empty[_ROW_COMMIT_VERSION_COLUMN] == orig_cfg[_ROW_COMMIT_VERSION_COLUMN]
+
+        spark.sql(
+            f"REPLACE TABLE {name} USING delta {loc} "
+            "TBLPROPERTIES ('delta.enableRowTracking' = 'false', 'delta.rowTrackingSuspended' = 'true') "
+            "AS SELECT CAST(id AS BIGINT) AS id FROM VALUES (10), (11) AS t(id)"
+        ).collect()
+        v_rtas = max(_commits(path))
+        (add_rtas,) = [a["add"] for a in _commits(path)[v_rtas] if "add" in a]
+        assert add_rtas.get("baseRowId") is None
+        assert add_rtas.get("defaultRowCommitVersion") is None
+        assert spark.table(name).orderBy("id").collect() == [Row(id=10), Row(id=11)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+    # 2. Replacing a table with protocol writer feature `rowTracking` (`delta.feature.rowTracking = 'supported'`)
+    # using `delta.enableRowTracking = 'false'` preserves existing materialized column names instead of
+    # stripping them and failing validation.
+    sup_name = _table_name("rt_replace_supported_off")
+    sup_path = tmp_path / "rt_replace_supported_off"
+    sup_loc = f"LOCATION '{escape_sql_string_literal(str(sup_path))}'"
+    spark.sql(
+        f"CREATE TABLE {sup_name} (id BIGINT) USING delta {sup_loc} "
+        "TBLPROPERTIES ('delta.feature.rowTracking' = 'supported')"
+    ).collect()
+    try:
+        v0_cfg = _effective(sup_path, "metaData")["configuration"]
+        assert _ROW_ID_COLUMN in v0_cfg
+        assert _ROW_COMMIT_VERSION_COLUMN in v0_cfg
+
+        spark.sql(
+            f"REPLACE TABLE {sup_name} (id BIGINT) USING delta {sup_loc} "
+            "TBLPROPERTIES ('delta.enableRowTracking' = 'false')"
+        ).collect()
+        cfg1 = _effective(sup_path, "metaData")["configuration"]
+        assert cfg1["delta.enableRowTracking"] == "false"
+        assert cfg1[_ROW_ID_COLUMN] == v0_cfg[_ROW_ID_COLUMN]
+        assert cfg1[_ROW_COMMIT_VERSION_COLUMN] == v0_cfg[_ROW_COMMIT_VERSION_COLUMN]
+
+        spark.sql(
+            f"REPLACE TABLE {sup_name} USING delta {sup_loc} "
+            "TBLPROPERTIES ('delta.enableRowTracking' = 'false') "
+            "AS SELECT CAST(id AS BIGINT) AS id FROM VALUES (20), (21) AS t(id)"
+        ).collect()
+        cfg2 = _effective(sup_path, "metaData")["configuration"]
+        assert cfg2["delta.enableRowTracking"] == "false"
+        assert cfg2[_ROW_ID_COLUMN] == v0_cfg[_ROW_ID_COLUMN]
+        assert cfg2[_ROW_COMMIT_VERSION_COLUMN] == v0_cfg[_ROW_COMMIT_VERSION_COLUMN]
+        assert spark.table(sup_name).orderBy("id").collect() == [Row(id=20), Row(id=21)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {sup_name}").collect()
+
+
+def test_commit_info_tags_never_serialized_as_null(spark, tmp_path):
+    """Delta log `commitInfo` entries must never emit `"tags": null`; `tags` is either omitted
+    or serialized as a JSON object."""
+    for label, props_sql in [("plain", ""), ("row_tracking", f"TBLPROPERTIES ({_ROW_TRACKING})")]:
+        name = _table_name(f"commit_tags_{label}")
+        path = tmp_path / f"commit_tags_{label}"
+        loc = f"LOCATION '{escape_sql_string_literal(str(path))}'"
+        spark.sql(f"CREATE TABLE {name} (id BIGINT, value STRING) USING delta {loc} {props_sql}").collect()
+        try:
+            spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b')").collect()
+            spark.sql(f"UPDATE {name} SET value = 'A' WHERE id = 1").collect()
+            spark.sql(f"DELETE FROM {name} WHERE id = 2").collect()
+            spark.sql(
+                f"MERGE INTO {name} AS t USING (SELECT 1L AS id, 'M' AS value UNION ALL SELECT 3L, 'c') AS s "
+                "ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = s.value WHEN NOT MATCHED THEN INSERT *"
+            ).collect()
+            spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('custom.note' = 'ok')").collect()
+            spark.sql(
+                f"REPLACE TABLE {name} USING delta {loc} {props_sql} AS SELECT CAST(10 AS BIGINT) AS id, 'z' AS value"
+            ).collect()
+
+            commits = _commits(path)
+            assert len(commits) >= 7
+            for version, actions in sorted(commits.items()):
+                for action in actions:
+                    if "commitInfo" in action:
+                        info = action["commitInfo"]
+                        assert "tags" not in info or isinstance(info["tags"], dict), (label, version, info)
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_dataframe_writer_v2_replace_preserves_properties_and_overwrite_schema_false(spark, tmp_path):
+    """DataFrameWriterV2 `createOrReplace()` / `replace()` preserve tableProperty metadata and
+    reject explicit `overwriteSchema=false` (even on a non-existent table), while V1 `saveAsTable`
+    overwrite, path `.mode('overwrite').save()`, and `INSERT OVERWRITE` still allow
+    `overwriteSchema=false` when the schema matches."""
+    name = _table_name("v2_replace_props")
+    path = tmp_path / "v2_replace_props"
+    fresh_name = _table_name("v2_replace_fresh_no_ow")
+    fresh_path = tmp_path / "v2_replace_fresh_no_ow"
+    v1_path = tmp_path / "v1_path_no_ow"
+
+    df1 = spark.createDataFrame([(1, "a"), (2, "b")], "id BIGINT, value STRING").coalesce(1)
+    df2 = spark.createDataFrame([(3, "c")], "id BIGINT, value STRING").coalesce(1)
+    try:
+        # 1. DataFrameWriterV2 createOrReplace() preserves table properties & enables rowTracking.
+        (
+            df1.writeTo(name)
+            .using("delta")
+            .option("path", str(path))
+            .tableProperty("delta.enableRowTracking", "true")
+            .tableProperty("custom.tag", "v1")
+            .createOrReplace()
+        )
+        cfg1 = _effective(path, "metaData")["configuration"]
+        assert cfg1["delta.enableRowTracking"] == "true"
+        assert cfg1["custom.tag"] == "v1"
+        assert {"rowTracking", "domainMetadata"} <= set(_effective(path, "protocol")["writerFeatures"])
+        assert spark.table(name).orderBy("id").collect() == [Row(id=1, value="a"), Row(id=2, value="b")]
+
+        # 2. DataFrameWriterV2 replace() preserves updated table properties & clustering feature.
+        (
+            df2.writeTo(name)
+            .using("delta")
+            .option("path", str(path))
+            .tableProperty("delta.enableRowTracking", "true")
+            .tableProperty("delta.feature.clustering", "supported")
+            .tableProperty("custom.tag", "v2")
+            .replace()
+        )
+        cfg2 = _effective(path, "metaData")["configuration"]
+        assert cfg2["delta.enableRowTracking"] == "true"
+        assert cfg2["custom.tag"] == "v2"
+        assert {"rowTracking", "domainMetadata", "clustering"} <= set(_effective(path, "protocol")["writerFeatures"])
+        assert spark.table(name).orderBy("id").collect() == [Row(id=3, value="c")]
+
+        # 3. DataFrameWriterV2 replace() and createOrReplace() reject explicit overwriteSchema=false
+        # (both on existing tables and on non-existent tables).
+        commits_before = set(_commits(path))
+        with pytest.raises(Exception, match=r"(?i)overwriteSchema"):
+            df1.writeTo(name).using("delta").option("path", str(path)).option("overwriteSchema", "false").replace()
+        with pytest.raises(Exception, match=r"(?i)overwriteSchema"):
+            (
+                df1.writeTo(name)
+                .using("delta")
+                .option("path", str(path))
+                .option("overwriteSchema", "false")
+                .createOrReplace()
+            )
+        assert set(_commits(path)) == commits_before
+
+        with pytest.raises(Exception, match=r"(?i)overwriteSchema"):
+            (
+                df1.writeTo(fresh_name)
+                .using("delta")
+                .option("path", str(fresh_path))
+                .option("overwriteSchema", "false")
+                .createOrReplace()
+            )
+        assert not (fresh_path / "_delta_log").exists()
+
+        # 4. No regression: explicit overwriteSchema=false STILL succeeds on V1 saveAsTable(overwrite),
+        # path .mode("overwrite").save() with matching schema, and SQL INSERT OVERWRITE.
+        (
+            df1.write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "false")
+            .option("path", str(path))
+            .saveAsTable(name)
+        )
+        assert spark.table(name).orderBy("id").collect() == [Row(id=1, value="a"), Row(id=2, value="b")]
+
+        df1.write.format("delta").save(str(v1_path))
+        df2.write.format("delta").mode("overwrite").option("overwriteSchema", "false").save(str(v1_path))
+        assert spark.read.format("delta").load(str(v1_path)).collect() == [Row(id=3, value="c")]
+
+        spark.sql(f"INSERT OVERWRITE {name} VALUES (99, 'z')").collect()
+        assert spark.table(name).collect() == [Row(id=99, value="z")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+        spark.sql(f"DROP TABLE IF EXISTS {fresh_name}").collect()

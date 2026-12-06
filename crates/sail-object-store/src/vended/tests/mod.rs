@@ -18,9 +18,11 @@ use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::{StorageAccess, StorageCredential, TableStorageCredentials};
 use tokio::runtime::Handle;
 
-use super::credentials::VendedCredentialProvider;
-use super::{
-    SessionStorageCredentialFetch, StorageCredentialFetch, VendedObjectStores, VendedStoreFactory,
+use super::VendedObjectStores;
+use super::credentials::{VendedCredentialAdapter, VendedCredentialProvider};
+use super::types::{
+    SessionStorageCredentialFetch, StorageCredentialFetch, TableOwnerKey, VendedRegistryTarget,
+    VendedStoreFactory,
 };
 use crate::DynamicObjectStoreRegistry;
 
@@ -30,6 +32,10 @@ pub(super) fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
+}
+
+pub(super) fn owner(name: &str) -> TableOwnerKey {
+    TableOwnerKey::new("catalog", ["db"], name, false)
 }
 
 pub(super) fn s3_credentials(key: &str, expires_at_ms: Option<i64>) -> TableStorageCredentials {
@@ -79,8 +85,13 @@ pub(super) fn stalled_fetch() -> (StorageCredentialFetch, Arc<Mutex<usize>>) {
 }
 
 #[expect(clippy::unwrap_used)]
-pub(super) async fn key_id(provider: &VendedCredentialProvider<AwsCredential>) -> String {
-    provider.get_credential().await.unwrap().key_id.clone()
+pub(super) async fn key_id(provider: &VendedCredentialProvider) -> String {
+    VendedCredentialAdapter::<AwsCredential>::new(provider.clone())
+        .get_credential()
+        .await
+        .unwrap()
+        .key_id
+        .clone()
 }
 
 /// Lets the given time pass for the credentials fetched so far.
@@ -90,7 +101,7 @@ pub(super) async fn age(by: Duration) {
 }
 
 /// Waits until the provider no longer fetches a credential in the background.
-pub(super) async fn wait_for_refresh(provider: &VendedCredentialProvider<AwsCredential>) {
+pub(super) async fn wait_for_refresh(provider: &VendedCredentialProvider) {
     drop(provider.source.refresh.lock().await);
 }
 
@@ -111,18 +122,25 @@ pub(super) fn registry() -> DynamicObjectStoreRegistry {
     DynamicObjectStoreRegistry::new(RuntimeHandle::new(handle.clone(), handle))
 }
 
-/// Returns in-memory object stores after validating initial credentials through
-/// `VendedCredentialProvider` (the provider is not retained after construction).
-pub(super) fn provider_stores() -> Arc<VendedObjectStores> {
-    let factory: VendedStoreFactory = Arc::new(move |request| {
-        let _provider = VendedCredentialProvider::<AwsCredential>::try_new(
-            request.access,
-            request.initial,
-            request.fetch,
-        )?;
-        Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>)
-    });
-    Arc::new(VendedObjectStores::with_factory(factory))
+/// Returns a [`VendedObjectStores`] bound to a fresh [`DynamicObjectStoreRegistry`]
+/// using the supplied custom store factory.
+pub(super) fn provider_stores_with_factory(
+    factory: VendedStoreFactory,
+) -> (Arc<VendedObjectStores>, Arc<DynamicObjectStoreRegistry>) {
+    let reg = Arc::new(registry());
+    let stores = Arc::new(VendedObjectStores::with_factory(
+        VendedRegistryTarget::Dynamic(Arc::clone(&reg)),
+        factory,
+    ));
+    (stores, reg)
+}
+
+/// Returns a [`VendedObjectStores`] backed by in-memory object stores and its bound
+/// [`DynamicObjectStoreRegistry`].
+pub(super) fn provider_stores() -> (Arc<VendedObjectStores>, Arc<DynamicObjectStoreRegistry>) {
+    let factory: VendedStoreFactory =
+        Arc::new(move |_| Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>));
+    provider_stores_with_factory(factory)
 }
 
 /// Returns how a worker fetches the storage credentials of the session.

@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use datafusion::common::scalar::ScalarValue;
 use indexmap::IndexMap;
-use parquet::basic::{LogicalType, TimeUnit, Type};
+use parquet::basic::{LogicalType, TimeUnit};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
@@ -23,15 +23,16 @@ use crate::conversion::ScalarExt;
 use crate::deletion_vector::z85;
 use crate::spec::utils::encode_path;
 use crate::spec::{
-    Add, ColumnCountStat, ColumnName, ColumnValueStat, DeltaError as DeltaTableError, StatValue,
-    Stats, column_path_starts_with,
+    Add, ColumnCountStat, ColumnName, ColumnValueStat, DataSkippingNumIndexedCols,
+    DeltaError as DeltaTableError, SelectedStatsColumn, StatValue, Stats, column_path_starts_with,
+    is_skipping_eligible_parquet_column, physical_path_eq,
 };
 
 /// Column selection rules for collecting per-file Delta statistics.
 pub(crate) struct StatsSelection<'a> {
-    pub num_indexed_cols: i32,
+    pub num_indexed_cols: DataSkippingNumIndexedCols,
     pub stats_columns: &'a Option<Vec<ColumnName>>,
-    pub required_stats_columns: &'a [ColumnName],
+    pub selected_stats_columns: Option<&'a [SelectedStatsColumn]>,
     pub stats_excluded_columns: &'a HashSet<String>,
 }
 
@@ -122,7 +123,7 @@ fn stats_from_metadata(
     let mut max_values: HashMap<String, ColumnValueStat> = HashMap::new();
     let mut null_count: HashMap<String, ColumnCountStat> = HashMap::new();
 
-    let mut handle_column = |idx: usize| -> Result<(), DeltaTableError> {
+    let mut handle_column = |idx: usize, allow_min_max: bool| -> Result<(), DeltaTableError> {
         let column_descr = schema_descriptor.column(idx);
         let column_path = column_descr.path();
         let column_path_parts = column_path.parts();
@@ -137,8 +138,8 @@ fn stats_from_metadata(
         }
 
         let logical_type = column_descr.logical_type_ref();
-        let is_binary = matches!(&column_descr.physical_type(), Type::BYTE_ARRAY)
-            && !matches!(logical_type, Some(LogicalType::String));
+        let collect_min_max = allow_min_max
+            && is_skipping_eligible_parquet_column(column_descr.physical_type(), logical_type);
         let mut maybe_stats: Option<AggregatedStats> = None;
         for group in &row_group_metadata {
             let Some(statistics) = group.column(idx).statistics() else {
@@ -146,13 +147,7 @@ fn stats_from_metadata(
                 maybe_stats = None;
                 break;
             };
-            let mut next = AggregatedStats::from((statistics, logical_type));
-            if is_binary {
-                // Delta does not define ordered bounds for binary values, but their null count is
-                // still useful and independent of ordering.
-                next.min = None;
-                next.max = None;
-            }
+            let next = AggregatedStats::from_parquet(statistics, logical_type, collect_min_max);
             if let Some(current) = maybe_stats.as_mut() {
                 *current += next;
             } else {
@@ -175,57 +170,51 @@ fn stats_from_metadata(
         Ok(())
     };
 
-    // `delta.dataSkippingStatsColumns` overrides `delta.dataSkippingNumIndexedCols`.
-    // Required columns (e.g. clustering columns) always receive statistics in addition to
-    // whichever selection applies.
     let num_columns = schema_descriptor.num_columns();
-    let is_required = |parts: &[String]| {
-        selection
-            .required_stats_columns
-            .iter()
-            .any(|required| column_path_starts_with(parts, required.path(), true))
-    };
-    if let Some(stats_cols) = selection.stats_columns {
-        if !stats_cols.is_empty() || !selection.required_stats_columns.is_empty() {
+    if let Some(selected_cols) = selection.selected_stats_columns {
+        for idx in 0..num_columns {
+            let matched = {
+                let column_descr = schema_descriptor.column(idx);
+                let parts = column_descr.path().parts();
+                selected_cols.iter().find(|col| {
+                    if col.is_repeated_container {
+                        column_path_starts_with(parts, col.physical_path.path(), true)
+                    } else {
+                        physical_path_eq(parts, col.physical_path.path())
+                    }
+                })
+            };
+            if let Some(col) = matched {
+                handle_column(idx, col.collect_min_max && !col.is_repeated_container)?;
+            }
+        }
+    } else if let Some(stats_cols) = selection.stats_columns {
+        // Fallback for callers without a Delta kernel schema:
+        // `delta.dataSkippingStatsColumns` overrides `delta.dataSkippingNumIndexedCols` using
+        // case-insensitive prefix matching.
+        if !stats_cols.is_empty() {
             for idx in 0..num_columns {
                 let selected = {
                     let column_descr = schema_descriptor.column(idx);
                     let parts = column_descr.path().parts();
                     stats_cols
                         .iter()
-                        .any(|configured| column_path_starts_with(parts, configured.path(), false))
-                        || is_required(parts)
+                        .any(|configured| column_path_starts_with(parts, configured.path(), true))
                 };
                 if selected {
-                    handle_column(idx)?;
+                    handle_column(idx, true)?;
                 }
             }
         }
     } else {
-        let limit = if selection.num_indexed_cols == -1 {
-            num_columns
-        } else if let Ok(limit) = usize::try_from(selection.num_indexed_cols) {
-            min(limit, num_columns)
-        } else {
-            return Err(DeltaTableError::generic(
-                "delta.dataSkippingNumIndexedCols valid values are >=-1".to_string(),
-            ));
+        let limit = match selection.num_indexed_cols.limit() {
+            None => num_columns,
+            Some(count) => {
+                usize::try_from(count).map_or(num_columns, |limit| min(limit, num_columns))
+            }
         };
-        if selection.required_stats_columns.is_empty() || limit == num_columns {
-            for idx in 0..limit {
-                handle_column(idx)?;
-            }
-        } else {
-            for idx in 0..num_columns {
-                let selected = idx < limit || {
-                    let column_descr = schema_descriptor.column(idx);
-                    let parts = column_descr.path().parts();
-                    is_required(parts)
-                };
-                if selected {
-                    handle_column(idx)?;
-                }
-            }
+        for idx in 0..limit {
+            handle_column(idx, true)?;
         }
     }
 
@@ -499,22 +488,25 @@ impl StatsScalar {
         use_min: bool,
     ) -> Result<Self, DeltaTableError> {
         macro_rules! get_stat {
-            ($val: expr_2021) => {
-                if use_min {
-                    *$val.min_opt().unwrap()
+            ($val: expr_2021) => {{
+                let bound = if use_min {
+                    $val.min_opt()
                 } else {
-                    *$val.max_opt().unwrap()
-                }
-            };
+                    $val.max_opt()
+                };
+                *bound.ok_or_else(|| {
+                    DeltaTableError::generic("Missing Parquet column statistic bound")
+                })?
+            }};
         }
 
         match (stats, logical_type) {
             (Statistics::Boolean(v), _) => Ok(Self::Boolean(get_stat!(v))),
             (Statistics::Int32(v), Some(LogicalType::Date)) => {
-                #[expect(clippy::expect_used)]
-                let epoch_start = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-                    .expect("Creating date from constant should never fail");
-                let date = epoch_start + chrono::Duration::days(get_stat!(v) as i64);
+                let days = get_stat!(v);
+                let date = chrono::NaiveDate::from_epoch_days(days).ok_or_else(|| {
+                    DeltaTableError::generic(format!("Date statistic out of range: {days}"))
+                })?;
                 Ok(Self::Date(date))
             }
             (Statistics::Int32(v), Some(LogicalType::Decimal(decimal))) => Ok(Self::Decimal {
@@ -555,7 +547,9 @@ impl StatsScalar {
                 } else {
                     v.max_bytes_opt()
                 }
-                .unwrap_or_default();
+                .ok_or_else(|| {
+                    DeltaTableError::generic("Missing ByteArray column statistic bound")
+                })?;
                 match logical_type {
                     None => Ok(Self::Bytes(bytes.to_vec())),
                     Some(LogicalType::String) => {
@@ -565,6 +559,9 @@ impl StatsScalar {
                             ))
                         })?;
                         Ok(Self::String(string))
+                    }
+                    Some(LogicalType::Decimal(decimal)) => {
+                        decode_decimal_be_bytes(bytes, decimal.precision, decimal.scale)
                     }
                     _ => Err(DeltaTableError::generic(format!(
                         "Unsupported logical type for ByteArray: {logical_type:?}"
@@ -577,24 +574,10 @@ impl StatsScalar {
                 } else {
                     v.max_bytes_opt()
                 }
-                .unwrap_or_default();
-
-                if val.is_empty() {
-                    return Err(DeltaTableError::generic(
-                        "Cannot decode an empty decimal statistic",
-                    ));
-                }
-                if val.len() > 16 {
-                    return Err(DeltaTableError::generic(format!(
-                        "Decimal too large: {val:?}, precision: {}",
-                        decimal.precision
-                    )));
-                }
-
-                Ok(Self::Decimal {
-                    unscaled: i128::from_be_bytes(sign_extend_be(val)),
-                    scale: decimal.scale,
-                })
+                .ok_or_else(|| {
+                    DeltaTableError::generic("Missing FixedLenByteArray column statistic bound")
+                })?;
+                decode_decimal_be_bytes(val, decimal.precision, decimal.scale)
             }
             (Statistics::FixedLenByteArray(v), Some(LogicalType::Uuid)) => {
                 let val = if use_min {
@@ -602,17 +585,14 @@ impl StatsScalar {
                 } else {
                     v.max_bytes_opt()
                 }
-                .unwrap_or_default();
+                .ok_or_else(|| DeltaTableError::generic("Missing UUID column statistic bound"))?;
 
-                if val.len() != 16 {
-                    return Err(DeltaTableError::generic(format!(
+                let bytes: [u8; 16] = val.try_into().map_err(|_| {
+                    DeltaTableError::generic(format!(
                         "Invalid UUID length: expected 16 bytes, got {}",
                         val.len()
-                    )));
-                }
-
-                let mut bytes = [0; 16];
-                bytes.copy_from_slice(val);
+                    ))
+                })?;
 
                 let val = uuid::Uuid::from_bytes(bytes);
                 Ok(Self::Uuid(val))
@@ -624,15 +604,38 @@ impl StatsScalar {
     }
 }
 
-/// Performs big endian sign extension
-pub fn sign_extend_be<const N: usize>(b: &[u8]) -> [u8; N] {
-    assert!(b.len() <= N, "Array too large, expected at most {N}");
-    let is_negative = (b[0] & 128u8) == 128u8;
-    let mut result = if is_negative { [255u8; N] } else { [0u8; N] };
-    for (d, s) in result.iter_mut().skip(N - b.len()).zip(b) {
-        *d = *s;
-    }
-    result
+fn decode_decimal_be_bytes(
+    bytes: &[u8],
+    precision: i32,
+    scale: i32,
+) -> Result<StatsScalar, DeltaTableError> {
+    let extended = sign_extend_be::<16>(bytes).ok_or_else(|| {
+        if bytes.is_empty() {
+            DeltaTableError::generic("Cannot decode an empty decimal statistic")
+        } else {
+            DeltaTableError::generic(format!(
+                "Decimal too large: {bytes:?}, precision: {precision}"
+            ))
+        }
+    })?;
+    Ok(StatsScalar::Decimal {
+        unscaled: i128::from_be_bytes(extended),
+        scale,
+    })
+}
+
+/// Performs big-endian two's-complement sign extension for non-empty slices up to `N` bytes.
+fn sign_extend_be<const N: usize>(b: &[u8]) -> Option<[u8; N]> {
+    let (&first, _) = b.split_first()?;
+    let offset = N.checked_sub(b.len())?;
+    let is_negative = (first & 0x80) != 0;
+    let mut result = if is_negative {
+        [0xffu8; N]
+    } else {
+        [0x00u8; N]
+    };
+    result.get_mut(offset..)?.copy_from_slice(b);
+    Some(result)
 }
 
 fn decimal_stats_number(
@@ -713,11 +716,14 @@ struct AggregatedStats {
     pub null_count: Option<u64>,
 }
 
-impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
-    fn from(value: (&Statistics, Option<&LogicalType>)) -> Self {
-        let (stats, logical_type) = value;
+impl AggregatedStats {
+    fn from_parquet(
+        stats: &Statistics,
+        logical_type: Option<&LogicalType>,
+        collect_min_max: bool,
+    ) -> Self {
         let null_count = stats.null_count_opt();
-        if stats.min_bytes_opt().is_some() && stats.max_bytes_opt().is_some() {
+        if collect_min_max && stats.min_bytes_opt().is_some() && stats.max_bytes_opt().is_some() {
             let min = StatsScalar::try_from_stats(stats, logical_type, true).ok();
             let max = StatsScalar::try_from_stats(stats, logical_type, false).ok();
             Self {
@@ -732,6 +738,13 @@ impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
                 null_count,
             }
         }
+    }
+}
+
+impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
+    fn from(value: (&Statistics, Option<&LogicalType>)) -> Self {
+        let (stats, logical_type) = value;
+        Self::from_parquet(stats, logical_type, true)
     }
 }
 
@@ -764,14 +777,40 @@ impl AddAssign for AggregatedStats {
     }
 }
 
-fn insert_repeated_null_count(
+fn insert_value_stat(
+    values: &mut HashMap<String, ColumnValueStat>,
+    path: &[String],
+    value: StatValue,
+) -> Result<(), DeltaTableError> {
+    let Some((field, remaining)) = path.split_first() else {
+        return Err(DeltaTableError::generic(
+            "column value statistic has an empty path",
+        ));
+    };
+    if remaining.is_empty() {
+        values.insert(field.clone(), ColumnValueStat::Value(value));
+        return Ok(());
+    }
+
+    let child = values
+        .entry(field.clone())
+        .or_insert_with(|| ColumnValueStat::Column(HashMap::new()));
+    match child {
+        ColumnValueStat::Column(children) => insert_value_stat(children, remaining, value),
+        ColumnValueStat::Value(_) => Err(DeltaTableError::generic(format!(
+            "cannot nest a column value statistic below {field:?}"
+        ))),
+    }
+}
+
+fn insert_count_stat(
     null_counts: &mut HashMap<String, ColumnCountStat>,
     path: &[String],
     null_count: i64,
 ) -> Result<(), DeltaTableError> {
     let Some((field, remaining)) = path.split_first() else {
         return Err(DeltaTableError::generic(
-            "repeated column statistic has an empty path",
+            "column null-count statistic has an empty path",
         ));
     };
     if remaining.is_empty() {
@@ -784,10 +823,10 @@ fn insert_repeated_null_count(
         .or_insert_with(|| ColumnCountStat::Column(HashMap::new()));
     match child {
         ColumnCountStat::Column(null_counts) => {
-            insert_repeated_null_count(null_counts, remaining, null_count)
+            insert_count_stat(null_counts, remaining, null_count)
         }
         ColumnCountStat::Value(_) => Err(DeltaTableError::generic(format!(
-            "cannot nest a repeated column statistic below {field:?}"
+            "cannot nest a column null-count statistic below {field:?}"
         ))),
     }
 }
@@ -810,77 +849,28 @@ fn apply_min_max_for_column(
             .max_by_key(|(path, _)| path.path().len())
             .and_then(|(path, value)| i64::try_from(*value).ok().map(|value| (path, value)))
         {
-            insert_repeated_null_count(null_counts, path.path(), null_count)?;
+            insert_count_stat(null_counts, path.path(), null_count)?;
         }
 
         return Ok(());
     }
 
-    match (column_path_parts.len(), column_path_parts.first()) {
-        // Base case - we are at the leaf struct level in the path
-        (1, _) => {
-            let key = column_descr.name().to_string();
-
-            if let Some(min) = statistics.min {
-                let min = ColumnValueStat::Value(StatValue::try_from(min)?);
-                min_values.insert(key.clone(), min);
-            }
-
-            if let Some(max) = statistics.max {
-                let max = ColumnValueStat::Value(StatValue::try_from(max)?);
-                max_values.insert(key.clone(), max);
-            }
-
-            if let Some(null_count) = statistics
-                .null_count
-                .and_then(|value| i64::try_from(value).ok())
-            {
-                null_counts.insert(key, ColumnCountStat::Value(null_count));
-            }
-
-            Ok(())
-        }
-        // Recurse to load value at the appropriate level of HashMap
-        (_, Some(key)) => {
-            let child_min_values = min_values
-                .entry(key.to_owned())
-                .or_insert_with(|| ColumnValueStat::Column(HashMap::new()));
-            let child_max_values = max_values
-                .entry(key.to_owned())
-                .or_insert_with(|| ColumnValueStat::Column(HashMap::new()));
-            let child_null_counts = null_counts
-                .entry(key.to_owned())
-                .or_insert_with(|| ColumnCountStat::Column(HashMap::new()));
-
-            match (child_min_values, child_max_values, child_null_counts) {
-                (
-                    ColumnValueStat::Column(mins),
-                    ColumnValueStat::Column(maxes),
-                    ColumnCountStat::Column(null_counts),
-                ) => {
-                    let remaining_parts: Vec<String> = column_path_parts
-                        .iter()
-                        .skip(1)
-                        .map(|s| s.to_string())
-                        .collect();
-
-                    apply_min_max_for_column(
-                        statistics,
-                        column_descr,
-                        remaining_parts.as_slice(),
-                        mins,
-                        maxes,
-                        null_counts,
-                        repeated_null_counts,
-                    )?;
-
-                    Ok(())
-                }
-                _ => unreachable!(),
-            }
-        }
-        (_, None) => unreachable!(),
+    if let Some(min) = statistics.min {
+        insert_value_stat(min_values, column_path_parts, StatValue::try_from(min)?)?;
     }
+
+    if let Some(max) = statistics.max {
+        insert_value_stat(max_values, column_path_parts, StatValue::try_from(max)?)?;
+    }
+
+    if let Some(null_count) = statistics
+        .null_count
+        .and_then(|value| i64::try_from(value).ok())
+    {
+        insert_count_stat(null_counts, column_path_parts, null_count)?;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -968,5 +958,55 @@ mod tests {
         let mut nulls = AggregatedStats::from((&complete, None));
         nulls += AggregatedStats::from((&missing_null_count, None));
         assert_eq!(nulls.null_count, None);
+    }
+
+    #[test]
+    fn byte_array_decimal_stats_decode_and_reject_invalid_lengths() {
+        use parquet::data_type::ByteArray;
+
+        let decimal_type = LogicalType::decimal(2, 10);
+        // -123.45 -> -12345 = 0xCFC7 (2-byte big-endian two's complement);
+        //  678.90 ->  67890 = 0x010932 (3-byte big-endian two's complement).
+        let valid = Statistics::byte_array(
+            Some(ByteArray::from(vec![0xCF, 0xC7])),
+            Some(ByteArray::from(vec![0x01, 0x09, 0x32])),
+            None,
+            Some(0),
+            false,
+        );
+        let min_scalar = StatsScalar::try_from_stats(&valid, Some(&decimal_type), true).unwrap();
+        let max_scalar = StatsScalar::try_from_stats(&valid, Some(&decimal_type), false).unwrap();
+        assert_eq!(
+            min_scalar,
+            StatsScalar::Decimal {
+                unscaled: -12_345,
+                scale: 2,
+            }
+        );
+        assert_eq!(
+            max_scalar,
+            StatsScalar::Decimal {
+                unscaled: 67_890,
+                scale: 2,
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&StatValue::try_from(min_scalar).unwrap()).unwrap(),
+            "-123.45"
+        );
+        assert_eq!(
+            serde_json::to_string(&StatValue::try_from(max_scalar).unwrap()).unwrap(),
+            "678.90"
+        );
+
+        let empty = Statistics::byte_array(
+            Some(ByteArray::from(Vec::<u8>::new())),
+            Some(ByteArray::from(vec![0x01; 17])),
+            None,
+            Some(0),
+            false,
+        );
+        assert!(StatsScalar::try_from_stats(&empty, Some(&decimal_type), true).is_err());
+        assert!(StatsScalar::try_from_stats(&empty, Some(&decimal_type), false).is_err());
     }
 }

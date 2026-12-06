@@ -17,6 +17,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(str::to_owned)
                 .collect(),
             raw_path_parameters: Default::default(),
+            runtime_module: Some("sail_catalog::openapi".to_owned()),
+            ..Default::default()
         },
     )?;
 
@@ -47,6 +49,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect(),
             open_enums: Default::default(),
             raw_path_parameters: Default::default(),
+            runtime_module: Some("sail_catalog::openapi".to_owned()),
+            ..Default::default()
         },
     )?;
 

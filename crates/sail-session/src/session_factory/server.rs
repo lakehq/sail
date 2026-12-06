@@ -122,6 +122,7 @@ impl ServerSessionFactory {
             ExecutionMode::LocalCluster | ExecutionMode::KubernetesCluster
         );
         let mut config = SessionConfig::new()
+            .with_extension(Arc::new(self.runtime.clone()))
             // We do not use the DataFusion catalog and schema since we manage catalogs ourselves.
             .with_create_default_catalog_and_schema(false)
             .with_information_schema(false)
@@ -172,17 +173,20 @@ impl ServerSessionFactory {
 
     fn create_session_state(&mut self, info: &mut ServerSessionInfo) -> Result<SessionState> {
         let config = self.create_session_config(info)?;
-        let (runtime, multipart, registry) = self
+        let (runtime, multipart, registry_target) = self
             .runtime_env
             .create_with_registry(|builder| self.mutator.mutate_runtime_env(builder, info))?;
-        let config = config
-            .with_extension(multipart)
-            // The storage credentials issued by catalogs stay in the session.
-            // In cluster mode, the workers of the session request them from the driver.
-            .with_extension(Arc::new(VendedObjectStores::with_registry(
-                self.runtime.clone(),
-                registry,
-            )));
+        let config = if let Some(multipart) = multipart {
+            config.with_extension(multipart)
+        } else {
+            config
+        };
+        // The storage credentials issued by catalogs stay in the session.
+        // In cluster mode, the workers of the session request them from the driver.
+        let config = config.with_extension(Arc::new(VendedObjectStores::new(
+            self.runtime.clone(),
+            registry_target,
+        )));
         // We do not add default features to the session state,
         // since we manage data sources and functions ourselves.
         let builder = SessionStateBuilder::new()

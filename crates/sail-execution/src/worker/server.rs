@@ -81,7 +81,7 @@ impl WorkerService for WorkerServer {
                 definition: Arc::new(TaskDefinition::try_from(definition)?),
                 context: TaskBatchContext::Worker {
                     session: Arc::new(session),
-                    storage_routes: storage_routes.map(Into::into),
+                    storage_routes: storage_routes.map(TryInto::try_into).transpose()?,
                 },
                 peers,
                 result,

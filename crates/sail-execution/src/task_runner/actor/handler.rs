@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::arrow::datatypes::Schema;
 use datafusion::common::DataFusionError;
@@ -24,12 +25,24 @@ use crate::stream::writer::{TaskStreamChannelSink, TaskStreamSink};
 use crate::task::definition::{TaskDefinition, TaskOutputLocator};
 use crate::task_runner::monitor::TaskMonitor;
 use crate::task_runner::preparation::TaskPreparation;
-use crate::task_runner::{TaskBatchContext, TaskRunnerActor, TaskRunnerPlacement};
+use crate::task_runner::{
+    TaskBatchContext, TaskRunnerActor, TaskRunnerMessage, TaskRunnerPlacement,
+};
 use crate::worker::r#gen::JobSession;
 use crate::worker::{
     WorkerLocation, WorkerMessage, WorkerStorageSession, WorkerStorageState,
     create_job_context_with_storage,
 };
+
+const REPORT_STATUS_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn flush_data_plane_timeout(task_stream_creation_timeout: Duration) -> Duration {
+    if task_stream_creation_timeout.is_zero() {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(2).min(task_stream_creation_timeout / 2)
+    }
+}
 
 impl TaskRunnerActor {
     pub(super) fn handle_run_task_batch(
@@ -142,7 +155,10 @@ impl TaskRunnerActor {
             );
             let (tx, rx) = oneshot::channel();
             self.signals.insert(key.clone(), tx);
-            ctx.spawn(TaskMonitor::new(ctx.handle().clone(), key, stream, rx).supervise());
+            ctx.spawn(
+                TaskMonitor::new(ctx.handle().clone(), key, stream, rx)
+                    .supervise(self.runtime.clone()),
+            );
         }
         Ok(())
     }
@@ -172,8 +188,11 @@ impl TaskRunnerActor {
         storage: Option<&WorkerStorageSession>,
     ) -> ExecutionResult<Arc<TaskContext>> {
         if let Some(context) = job_contexts.get(&job_id)
-            && storage
-                .is_none_or(|storage| Arc::ptr_eq(&context.runtime_env(), storage.runtime_env()))
+            && storage.is_none_or(|storage| {
+                storage
+                    .runtime_env()
+                    .is_none_or(|env| Arc::ptr_eq(&context.runtime_env(), env))
+            })
         {
             return Ok(context.clone());
         }
@@ -234,6 +253,7 @@ impl TaskRunnerActor {
             None
         };
         let mut action = ActorAction::Continue;
+        let mut data_plane_flush_rx = None;
         match &mut self.placement {
             TaskRunnerPlacement::Driver { driver } => {
                 let driver = driver.clone();
@@ -245,7 +265,6 @@ impl TaskRunnerActor {
                             status,
                             message,
                             cause,
-                            failed_not_issued_routes: Vec::new(),
                             sequence: None,
                         })
                         .await;
@@ -262,37 +281,35 @@ impl TaskRunnerActor {
                 match seq.checked_add(1) {
                     Some(next_seq) => {
                         *sequence = next_seq;
-                        let failed_not_issued_routes = if matches!(status, TaskStatus::Failed) {
+                        let flush_rx = if is_terminal {
                             self.storage_session
                                 .as_ref()
-                                .and_then(WorkerStorageState::session)
-                                .map(WorkerStorageSession::take_failed_not_issued_routes)
-                                .unwrap_or_default()
+                                .and_then(WorkerStorageState::trigger_failed_routes_flush)
                         } else {
-                            Vec::new()
+                            None
                         };
+                        data_plane_flush_rx = flush_rx.clone();
                         let driver = driver.core.clone();
                         let worker = worker.clone();
                         let retry_strategy = retry_strategy.clone();
                         let key = key.clone();
                         ctx.spawn(async move {
+                            if let Some(mut flush_rx) = flush_rx {
+                                let _ = tokio::time::timeout(
+                                    REPORT_STATUS_FLUSH_TIMEOUT,
+                                    flush_rx.wait_for(|done| *done),
+                                )
+                                .await;
+                            }
                             let output = retry_strategy
                                 .run(|| {
                                     let driver = driver.clone();
                                     let key = key.clone();
                                     let message = message.clone();
                                     let cause = cause.clone();
-                                    let failed_not_issued_routes = failed_not_issued_routes.clone();
                                     async move {
                                         driver
-                                            .report_task_status(
-                                                key,
-                                                status,
-                                                message,
-                                                cause,
-                                                failed_not_issued_routes,
-                                                seq,
-                                            )
+                                            .report_task_status(key, status, message, cause, seq)
                                             .await
                                     }
                                 })
@@ -312,14 +329,73 @@ impl TaskRunnerActor {
         }
         if is_terminal {
             if let Some(fail_cause) = fail_cause {
-                self.extensions
-                    .local_streams
-                    .fail_task_if_pending(&key, fail_cause);
+                let cap = flush_data_plane_timeout(
+                    self.extensions.local_streams.task_stream_creation_timeout(),
+                );
+                if let Some(mut flush_rx) = data_plane_flush_rx
+                    && !cap.is_zero()
+                {
+                    let handle = ctx.handle().clone();
+                    ctx.spawn(async move {
+                        let _ = tokio::time::timeout(cap, flush_rx.wait_for(|done| *done)).await;
+                        let _ = handle
+                            .send(TaskRunnerMessage::FailPendingLocalStream {
+                                key,
+                                cause: fail_cause,
+                            })
+                            .await;
+                    });
+                } else {
+                    self.extensions
+                        .local_streams
+                        .fail_task_if_pending(&key, fail_cause);
+                }
             } else {
                 self.extensions.local_streams.unregister_task(ctx, &key);
             }
         }
         action
+    }
+
+    pub(super) fn handle_flush_failed_storage_routes(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+        reply: oneshot::Sender<()>,
+    ) -> ActorAction {
+        if !matches!(self.placement, TaskRunnerPlacement::Worker { .. }) {
+            let _ = reply.send(());
+            return ActorAction::Continue;
+        }
+        let cap =
+            flush_data_plane_timeout(self.extensions.local_streams.task_stream_creation_timeout());
+        if cap.is_zero() {
+            let _ = reply.send(());
+            return ActorAction::Continue;
+        }
+        let Some(mut flush_rx) = self
+            .storage_session
+            .as_ref()
+            .and_then(WorkerStorageState::trigger_failed_routes_flush)
+        else {
+            let _ = reply.send(());
+            return ActorAction::Continue;
+        };
+        ctx.spawn(async move {
+            let _ = tokio::time::timeout(cap, flush_rx.wait_for(|done| *done)).await;
+            let _ = reply.send(());
+        });
+        ActorAction::Continue
+    }
+
+    pub(super) fn handle_fail_pending_local_stream(
+        &mut self,
+        key: TaskKey,
+        cause: CommonErrorCause,
+    ) -> ActorAction {
+        self.extensions
+            .local_streams
+            .fail_task_if_pending(&key, cause);
+        ActorAction::Continue
     }
 
     pub(super) fn handle_probe_pending_local_stream(

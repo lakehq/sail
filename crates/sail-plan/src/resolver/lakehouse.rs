@@ -2,13 +2,12 @@
 
 use std::sync::Arc;
 
-use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::{LakehouseResolvedTable, TableAccessPurpose};
-use sail_catalog::provider::{CatalogProvider, Namespace};
-use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
-use sail_common_datafusion::catalog::{
-    LakehouseExecutionContext, LakehouseOperation, ScopedTableStorageCredentials,
+use sail_catalog::lakehouse::{
+    LakehouseResolvedTable, TableAccessPurpose, TableStorageCredentialsUpdate,
 };
+use sail_catalog::provider::CatalogProvider;
+use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
+use sail_common_datafusion::catalog::{LakehouseExecutionContext, LakehouseOperation};
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
@@ -39,12 +38,11 @@ impl PlanResolver<'_> {
         session_catalog: Option<&Arc<dyn CatalogProvider>>,
         execution: LakehouseExecutionContext,
         access_purpose: TableAccessPurpose,
-        initial_credentials: Option<Vec<ScopedTableStorageCredentials>>,
+        initial_credentials: TableStorageCredentialsUpdate,
     ) -> PlanResult<LakehouseExecutionContext> {
         Ok(begin_table_access_and_install_credentials(
             self.ctx,
             table,
-            None,
             session_catalog,
             execution,
             access_purpose,
@@ -52,19 +50,6 @@ impl PlanResolver<'_> {
         )
         .await?)
     }
-}
-
-pub(super) fn split_fqn_database_and_table(
-    table: &[String],
-) -> Result<(Namespace, &str), CatalogError> {
-    if table.len() < 3 {
-        return Err(CatalogError::Internal(format!(
-            "expected fully qualified table name [catalog, database..., table], got: {table:?}"
-        )));
-    }
-    let database = Namespace::try_from(table[1..table.len() - 1].to_vec())?;
-    let name = table[table.len() - 1].as_str();
-    Ok((database, name))
 }
 
 fn table_access_purpose(operation: LakehouseOperation) -> TableAccessPurpose {

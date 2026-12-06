@@ -185,6 +185,7 @@ pub(crate) async fn plan(
         &schema,
         None,
         Some(operation.clone()),
+        None,
     )?;
     let num_bins = bins.len();
     let parallelism = session
@@ -753,6 +754,7 @@ mod tests {
                         mode: SaveMode::Append,
                         partition_by: None,
                         predicate: None,
+                        overwrite_scope: None,
                     },
                 )
                 .await?;

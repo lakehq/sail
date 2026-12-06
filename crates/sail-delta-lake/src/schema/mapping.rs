@@ -21,16 +21,18 @@ fn has_column_mapping_annotations(contains_key: impl Fn(&str) -> bool) -> bool {
 /// field annotations.
 pub(crate) fn effective_column_mapping_mode(
     table_schema: &StructType,
-    explicit: ColumnMappingMode,
+    explicit: Option<ColumnMappingMode>,
 ) -> ColumnMappingMode {
-    if matches!(explicit, ColumnMappingMode::None)
-        && table_schema
-            .fields()
-            .any(|field| has_column_mapping_annotations(|key| field.metadata().contains_key(key)))
+    if let Some(mode) = explicit {
+        return mode;
+    }
+    if table_schema
+        .fields()
+        .any(|field| has_column_mapping_annotations(|key| field.metadata().contains_key(key)))
     {
         ColumnMappingMode::Name
     } else {
-        explicit
+        ColumnMappingMode::None
     }
 }
 
@@ -38,17 +40,19 @@ pub(crate) fn effective_column_mapping_mode(
 /// field annotations without re-parsing the JSON schema.
 pub(crate) fn effective_column_mapping_mode_arrow(
     table_schema: &datafusion::arrow::datatypes::Schema,
-    explicit: ColumnMappingMode,
+    explicit: Option<ColumnMappingMode>,
 ) -> ColumnMappingMode {
-    if matches!(explicit, ColumnMappingMode::None)
-        && table_schema
-            .fields()
-            .iter()
-            .any(|field| has_column_mapping_annotations(|key| field.metadata().contains_key(key)))
+    if let Some(mode) = explicit {
+        return mode;
+    }
+    if table_schema
+        .fields()
+        .iter()
+        .any(|field| has_column_mapping_annotations(|key| field.metadata().contains_key(key)))
     {
         ColumnMappingMode::Name
     } else {
-        explicit
+        ColumnMappingMode::None
     }
 }
 

@@ -8,7 +8,6 @@ use chrono::Utc;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::{DFSchema, DataFusionError, Result, not_impl_err, plan_err};
-use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::{LogicalPlan, TableSource};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionConfig;
@@ -32,7 +31,7 @@ use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     BucketBy, CATALOG_TABLE_OPTION, DataSource, DeltaCheckConstraintExpr, DeltaConstraintViolation,
     LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
-    create_sort_order, find_path_in_options, run_write_access_cleanups,
+    TableDefinitionReplace, create_sort_order, find_path_in_options, run_write_access_cleanups,
 };
 use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::lakesource::{
@@ -173,7 +172,6 @@ impl DataSource for DeltaLakeSource {
             input,
             identity_columns_to_track,
             sql_insert,
-            replace_table,
             mode,
             partition_by,
             bucket_by,
@@ -206,6 +204,22 @@ impl DataSource for DeltaLakeSource {
         if partition_by.iter().any(|field| field.transform.is_some()) {
             return not_impl_err!("partition transforms for Delta format");
         }
+        if let SinkMode::ReplaceTableDefinition(ref replace) = mode {
+            if replace
+                .partition_by
+                .iter()
+                .any(|field| field.transform.is_some())
+            {
+                return not_impl_err!("partition transforms for Delta format");
+            }
+            let (clean_options, _) =
+                split_delta_write_options_and_table_properties(options.clone())?;
+            let delta_options = DeltaWriteOptions::resolve(ctx, clean_options)?;
+            reject_overwrite_schema_false_on_replace(delta_options.overwrite_schema)?;
+            if delta_options.overwrite_schema.is_none() {
+                validate_replace_overwrite_schema_properties(&replace.properties)?;
+            }
+        }
         // Capture the session setting in the incoming plan, before the writer adds
         // retained old rows or CDF branches. Workers only execute the assertion.
         let input = match &mode {
@@ -232,7 +246,6 @@ impl DataSource for DeltaLakeSource {
                     },
                     path,
                     mode,
-                    replace_table,
                     partition_by,
                     bucket_by,
                     sort_order,
@@ -420,24 +433,17 @@ impl LakeSource for DeltaLakeSource {
             required_properties: BTreeMap::new(),
             required_protocol: None,
         };
-        self.create_table_metadata_inner(
-            ctx.runtime_env(),
-            ctx.session_config(),
-            info,
-            existing_catalog_schema.as_ref(),
-        )
-        .await?;
+        self.create_table_metadata_inner(ctx, info, existing_catalog_schema.as_ref())
+            .await?;
         Ok(())
     }
 
     async fn create_table_metadata(
         &self,
-        runtime_env: Arc<RuntimeEnv>,
-        config: &SessionConfig,
+        ctx: &datafusion::execution::TaskContext,
         info: LakeSourceCreateTableInfo,
     ) -> Result<LakeSourceCreateTableResult> {
-        self.create_table_metadata_inner(runtime_env, config, info, None)
-            .await
+        self.create_table_metadata_inner(ctx, info, None).await
     }
 
     async fn plan_row_level_operation(
@@ -618,7 +624,6 @@ pub struct DeltaWriteNodeOptions {
     pub output: CommandOutput,
     pub path: String,
     pub mode: SinkMode,
-    pub replace_table: bool,
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
     pub sort_order: Vec<Sort>,
@@ -710,7 +715,6 @@ async fn plan_delta_write_inner(
         output,
         path,
         mode,
-        replace_table,
         partition_by,
         bucket_by: _,
         sort_order,
@@ -727,11 +731,23 @@ async fn plan_delta_write_inner(
     let mut in_place_replace = false;
     let mut existing_catalog_schema: Option<ExistingCatalogSchema> = None;
     let mut create_table: Option<Box<LakeSourceCreateTableInfo>> = None;
+    let mut table_definition_replace: Option<TableDefinitionReplace> = None;
     let mut mode = match mode {
         SinkMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
         SinkMode::IgnoreIfExists => PhysicalSinkMode::IgnoreIfExists,
         SinkMode::Append => PhysicalSinkMode::Append,
         SinkMode::Overwrite => PhysicalSinkMode::Overwrite,
+        SinkMode::ReplaceTableDefinition(replace) => {
+            if replace
+                .partition_by
+                .iter()
+                .any(|field| field.transform.is_some())
+            {
+                return not_impl_err!("partition transforms for Delta format");
+            }
+            table_definition_replace = Some(*replace);
+            PhysicalSinkMode::Overwrite
+        }
         SinkMode::OverwriteIf { condition } => {
             let source = condition.source.clone();
             PhysicalSinkMode::OverwriteIf {
@@ -775,17 +791,52 @@ async fn plan_delta_write_inner(
             }
         }
     };
+    let is_table_replace = table_definition_replace.is_some();
+    let replaces_metadata = table_definition_replace
+        .as_ref()
+        .is_some_and(|replace| replace.replace_metadata);
     let physical_sort = create_sort_order(ctx, sort_order, logical_input.schema())?;
-    let requested_partition_columns = partition_by
-        .into_iter()
-        .map(|field| field.column)
-        .collect::<Vec<_>>();
+    let requested_partition_columns = match &table_definition_replace {
+        Some(replace) if !replace.partition_by.is_empty() => replace
+            .partition_by
+            .iter()
+            .map(|field| field.column.clone())
+            .collect::<Vec<_>>(),
+        _ => partition_by
+            .into_iter()
+            .map(|field| field.column)
+            .collect::<Vec<_>>(),
+    };
 
     let table_url = DeltaLakeSource::parse_table_url(ctx, vec![path]).await?;
-    let (options, option_table_properties, explicit_table_properties) =
+    let (options, option_table_properties, mut explicit_table_properties) =
         split_delta_write_option_layers(options)?;
     let mut delta_options = DeltaWriteOptions::resolve(ctx, options)?;
-    let is_replace_table = replace_table_metadata || replace_table;
+    if let Some(replace) = &table_definition_replace {
+        reject_overwrite_schema_false_on_replace(delta_options.overwrite_schema)?;
+        if delta_options.overwrite_schema.is_none() {
+            validate_replace_overwrite_schema_properties(&replace.properties)?;
+        }
+        for (key, value) in &replace.properties {
+            if key.eq_ignore_ascii_case(CATALOG_TABLE_OPTION) {
+                return plan_err!(
+                    "Delta table property `{CATALOG_TABLE_OPTION}` is reserved for internal use"
+                );
+            } else if key.starts_with("option.") {
+                continue;
+            } else if key.to_ascii_lowercase().starts_with("delta.") {
+                let property_key =
+                    crate::spec::properties::canonicalize_alter_table_property_key(key);
+                explicit_table_properties.push((property_key, value.clone()));
+            } else {
+                explicit_table_properties.push((key.clone(), value.clone()));
+            }
+        }
+    } else if replace_table_metadata {
+        reject_overwrite_schema_false_on_replace(delta_options.overwrite_schema)?;
+    }
+    let is_replace_table = replace_table_metadata || is_table_replace;
+    let replaces_metadata = replace_table_metadata || replaces_metadata;
     match delta_options
         .partition_overwrite_mode
         .to_ascii_lowercase()
@@ -924,9 +975,9 @@ async fn plan_delta_write_inner(
             output.schema(),
         )));
     }
-    // New table declarations retain Sail's option aliases; an existing table's custom
-    // properties must not be reinterpreted when planning subsequent writes.
-    let metadata_configuration = if table_exists {
+    // New table declarations and table replacements retain Sail's option aliases; an
+    // existing table's custom properties must not be reinterpreted when planning ordinary writes.
+    let metadata_configuration = if table_exists && !replaces_metadata {
         let table_properties =
             merge_write_table_property_layers(&option_table_properties, &explicit_table_properties);
         resolve_delta_metadata_configuration(&table_properties)
@@ -935,7 +986,7 @@ async fn plan_delta_write_inner(
     }
     .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
-    if !table_exists {
+    if !table_exists || replaces_metadata {
         validate_delta_retention_properties(ctx.config(), &metadata_configuration)?;
     }
     // The first commit of the write creates the table that the catalog staged, with the
@@ -987,7 +1038,7 @@ async fn plan_delta_write_inner(
     if replaces_table {
         mode = PhysicalSinkMode::Overwrite;
         if catalog_managed_write {
-            delta_options.overwrite_schema = true;
+            delta_options.overwrite_schema = Some(true);
         }
     }
 
@@ -1013,7 +1064,7 @@ async fn plan_delta_write_inner(
                 .map(|catalog_schema| catalog_schema.partition_by.clone())
         });
     let inherits_existing_partitions =
-        partition_by.is_empty() && !replace_table_metadata && !delta_options.overwrite_schema;
+        partition_by.is_empty() && !replaces_metadata && !delta_options.overwrite_schema_enabled();
     let effective_partitions = match (&existing_partition_columns, inherits_existing_partitions) {
         (Some(existing), true) => existing.as_slice(),
         _ => partition_by.as_slice(),
@@ -1023,18 +1074,18 @@ async fn plan_delta_write_inner(
         if let Some(snapshot) = &table_snapshot {
             if !snapshot_is_catalog_managed
                 && (replace_table_metadata
-                    || delta_options.overwrite_schema
+                    || delta_options.overwrite_schema_enabled()
                     || delta_options.merge_schema)
             {
                 let merge_subset_only = delta_options.merge_schema
                     && !replace_table_metadata
-                    && !delta_options.overwrite_schema;
+                    && !delta_options.overwrite_schema_enabled();
                 ensure_non_catalog_managed_replace_keeps_schema(
                     lakehouse,
                     NonCatalogManagedBaseline::Snapshot(snapshot),
                     &physical_input.schema(),
                     effective_partitions,
-                    delta_options.overwrite_schema,
+                    delta_options.overwrite_schema_enabled(),
                     merge_subset_only,
                 )?;
             }
@@ -1044,7 +1095,7 @@ async fn plan_delta_write_inner(
                 NonCatalogManagedBaseline::CatalogFallback(catalog_schema),
                 &physical_input.schema(),
                 effective_partitions,
-                delta_options.overwrite_schema,
+                delta_options.overwrite_schema_enabled(),
                 false,
             )?;
         }
@@ -1064,7 +1115,11 @@ async fn plan_delta_write_inner(
     {
         return plan_err!("Cannot combine dynamic partition overwrite with replaceWhere");
     }
-    if matches!(mode, PhysicalSinkMode::OverwritePartitions) && delta_options.overwrite_schema {
+    let allows_schema_and_partition_overwrite =
+        delta_options.overwrite_schema_enabled() || replaces_metadata;
+    if matches!(mode, PhysicalSinkMode::OverwritePartitions)
+        && delta_options.overwrite_schema_enabled()
+    {
         return plan_err!("Cannot use overwriteSchema with dynamic partition overwrite");
     }
 
@@ -1089,7 +1144,7 @@ async fn plan_delta_write_inner(
                     partition_by
                 );
             }
-            PhysicalSinkMode::Overwrite if !delta_options.overwrite_schema => {
+            PhysicalSinkMode::Overwrite if !allows_schema_and_partition_overwrite => {
                 return plan_err!(
                     "Partition column mismatch. Table is partitioned by {:?}, but write specified {:?}. \
                         Set overwriteSchema=true to change partitioning.",
@@ -1109,7 +1164,7 @@ async fn plan_delta_write_inner(
             | PhysicalSinkMode::OverwritePartitions,
         ) if partition_by.is_empty() => existing_partitions.clone(),
         (Some(existing_partitions), PhysicalSinkMode::Overwrite)
-            if inherits_existing_partitions =>
+            if partition_by.is_empty() && !allows_schema_and_partition_overwrite =>
         {
             existing_partitions.clone()
         }
@@ -1157,7 +1212,8 @@ async fn plan_delta_write_inner(
         is_replace_table && table_exists && matches!(mode, PhysicalSinkMode::Overwrite),
     )
     .with_create_actions(create_actions)
-    .with_reads_target_table(reads_target_table);
+    .with_reads_target_table(reads_target_table)
+    .with_table_definition_replace(table_definition_replace);
     let planner_ctx = PlannerContext::new(ctx, table_config);
     let planner = DeltaPhysicalPlanner::new(planner_ctx);
     planner
@@ -1333,8 +1389,7 @@ async fn advance_append_base_to_latest(
 impl DeltaLakeSource {
     async fn create_table_metadata_inner(
         &self,
-        runtime_env: Arc<RuntimeEnv>,
-        config: &SessionConfig,
+        ctx: &datafusion::execution::TaskContext,
         info: LakeSourceCreateTableInfo,
         existing_catalog_schema: Option<&ExistingCatalogSchema>,
     ) -> Result<LakeSourceCreateTableResult> {
@@ -1350,6 +1405,9 @@ impl DeltaLakeSource {
             required_properties,
             required_protocol,
         } = info;
+        if replace {
+            validate_replace_overwrite_schema_properties(&properties)?;
+        }
         let unity_required_protocol = required_protocol
             .map(parse_unity_required_protocol)
             .transpose()?;
@@ -1386,7 +1444,8 @@ impl DeltaLakeSource {
         }
 
         let table_url = parse_location_to_url(&path)?;
-        let object_store = runtime_env
+        let object_store = ctx
+            .runtime_env()
             .object_store_registry
             .get_store(&table_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -1395,13 +1454,8 @@ impl DeltaLakeSource {
         // the catalog ratified.
         let replace_context =
             existing_catalog_managed_commit_context(lakehouse_table.as_ref()).filter(|_| replace);
-        let task_context = replace_context.is_some().then(|| {
-            datafusion::execution::TaskContext::default()
-                .with_session_config(config.clone())
-                .with_runtime(runtime_env.clone())
-        });
-        let existing_table = if let Some(task_context) = task_context.as_ref() {
-            Some(crate::ddl::open_table_with_files(task_context, &path, replace_context).await?)
+        let existing_table = if replace_context.is_some() {
+            Some(crate::ddl::open_table_with_files(ctx, &path, replace_context).await?)
         } else {
             match open_table_with_object_store_and_table_config(
                 table_url.clone(),
@@ -1528,7 +1582,7 @@ impl DeltaLakeSource {
         }
 
         let (protocol, metadata) = create_table_protocol_and_metadata(CreateTableMetadataSpec {
-            config,
+            config: ctx.session_config(),
             declared_schema: &declared_schema,
             columns: &columns,
             comment,
@@ -1586,13 +1640,9 @@ impl DeltaLakeSource {
             );
         }
 
-        if let (Some(context), Some(snapshot), Some(task_context)) = (
-            replace_context,
-            replace_snapshot.as_ref(),
-            task_context.as_ref(),
-        ) {
+        if let (Some(context), Some(snapshot)) = (replace_context, replace_snapshot.as_ref()) {
             crate::ddl::commit(
-                task_context,
+                ctx,
                 Some(context),
                 snapshot.clone(),
                 log_store,
@@ -1602,7 +1652,7 @@ impl DeltaLakeSource {
             .await?;
             return Ok(LakeSourceCreateTableResult::default());
         }
-        CommitBuilder::from(CommitProperties::from_session_config(config)?)
+        CommitBuilder::from(CommitProperties::from_session_config(ctx.session_config())?)
             .with_actions(actions)
             .build(replace_snapshot, log_store.clone(), operation)
             .await
@@ -2506,6 +2556,134 @@ fn merge_explicit_table_properties(
         .collect();
     option_properties.retain(|key, _| !explicit_lower.contains(&key.to_ascii_lowercase()));
     option_properties.extend(explicit_properties);
+}
+
+fn reject_overwrite_schema_false_on_replace(overwrite_schema: Option<bool>) -> Result<()> {
+    if overwrite_schema == Some(false) {
+        return plan_err!(
+            "The option 'overwriteSchema' cannot be set to 'false' when replacing a Delta table"
+        );
+    }
+    Ok(())
+}
+
+fn validate_replace_overwrite_schema_properties(properties: &[(String, String)]) -> Result<()> {
+    let mut overwrite_schema = None;
+    for (key, value) in properties {
+        if let Some(option_key) = key.strip_prefix("option.")
+            && (option_key.eq_ignore_ascii_case("overwriteSchema")
+                || option_key.eq_ignore_ascii_case("overwrite_schema"))
+        {
+            overwrite_schema = crate::options::parse_explicit_bool(option_key, value)?;
+        }
+    }
+    reject_overwrite_schema_false_on_replace(overwrite_schema)
+}
+
+pub(crate) struct DeltaTableDefinitionInput<'a> {
+    pub kernel_schema: StructType,
+    pub partition_columns: Vec<String>,
+    pub configuration: HashMap<String, String>,
+    pub comment: Option<String>,
+    pub existing_snapshot: Option<&'a DeltaSnapshot>,
+    pub catalog_managed_table_id: Option<&'a str>,
+    pub created_time: i64,
+}
+
+pub(crate) struct BuiltDeltaTableDefinition {
+    pub protocol: Protocol,
+    pub emit_protocol: bool,
+    pub metadata: crate::spec::Metadata,
+    pub effective_column_mapping_mode: ColumnMappingMode,
+    pub annotated_schema: Option<StructType>,
+}
+
+/// Shared Delta table definition / replacement metadata & protocol builder used by both
+/// DDL `CREATE`/`REPLACE TABLE` (`create_table_metadata`) and write-path CTAS/RTAS/CORTAS
+/// (`prepare_delta_write_context`).
+///
+/// Finalizes `Protocol` (including `merge_protocol_for_upgrade` on replace and catalog-managed
+/// upgrades) BEFORE invoking `update_materialized_row_tracking_column_names`, ensuring
+/// materialized row-tracking columns match the finalized protocol.
+pub(crate) fn build_delta_table_definition(
+    input: DeltaTableDefinitionInput<'_>,
+) -> Result<BuiltDeltaTableDefinition> {
+    let mut configuration = input.configuration;
+    let effective_mode = configuration
+        .get("delta.columnMapping.mode")
+        .and_then(|v| ColumnMappingMode::try_from(v.as_str()).ok())
+        .unwrap_or_default();
+
+    if let Some(snapshot) = input.existing_snapshot {
+        crate::transaction::row_tracking::retain_for_replace(
+            snapshot.protocol(),
+            snapshot.metadata().configuration(),
+            &mut configuration,
+        );
+    }
+
+    let (metadata_schema, annotated_schema) = if !matches!(effective_mode, ColumnMappingMode::None)
+    {
+        let base = input
+            .existing_snapshot
+            .and_then(ColumnMappingBase::replacing)
+            .unwrap_or(ColumnMappingBase::After(0));
+        let annotated =
+            assign_column_mapping(&input.kernel_schema, effective_mode, base, &mut configuration)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        (annotated.clone(), Some(annotated))
+    } else {
+        (input.kernel_schema, None)
+    };
+
+    let mut metadata = metadata_for_create_with_struct_type(
+        metadata_schema,
+        input.partition_columns,
+        input.created_time,
+        configuration,
+    )
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    if let Some(comment) = input.comment {
+        metadata = metadata.with_description(Some(comment));
+    }
+
+    let mut desired_protocol =
+        protocol_for_metadata(&metadata).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    if input.catalog_managed_table_id.is_some() {
+        desired_protocol = protocol_with_catalog_managed(&desired_protocol);
+    }
+
+    let (protocol, emit_protocol) = if let Some(snapshot) = input.existing_snapshot {
+        let desired_protocol = avoid_stable_type_widening_auto_upgrade_for_preview_tables(
+            snapshot.protocol(),
+            &desired_protocol,
+            metadata.configuration(),
+        );
+        merge_protocol_for_upgrade(snapshot.protocol(), &desired_protocol)
+    } else {
+        (desired_protocol, true)
+    };
+
+    let mut final_configuration = metadata.configuration().clone();
+    crate::spec::update_materialized_row_tracking_column_names(
+        &protocol,
+        input
+            .existing_snapshot
+            .map(|snapshot| snapshot.metadata().configuration()),
+        &mut final_configuration,
+    );
+    metadata = metadata.with_configuration(final_configuration);
+    if let Some(table_id) = input.catalog_managed_table_id {
+        metadata = metadata_with_catalog_managed(metadata, table_id);
+    }
+
+    Ok(BuiltDeltaTableDefinition {
+        protocol,
+        emit_protocol,
+        metadata,
+        effective_column_mapping_mode: effective_mode,
+        annotated_schema,
+    })
 }
 
 /// Returns the configuration of the metadata of a table that is created with the given

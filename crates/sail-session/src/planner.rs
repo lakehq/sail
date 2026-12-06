@@ -43,6 +43,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::logical_rewriter::LogicalRewriter;
 use sail_common_datafusion::rename::physical_plan::rename_projected_physical_plan;
 use sail_common_datafusion::scan::with_parquet_options;
+use sail_common_datafusion::session::job::{AccessCleanupExec, AccessCleanupNode};
 use sail_common_datafusion::session::shared_cte::SharedCteConfig;
 use sail_common_datafusion::streaming::event::schema::{
     to_flow_event_field_names, to_flow_event_projection,
@@ -783,6 +784,14 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 node.root_placement(),
             )?;
             Arc::new(procedure)
+        } else if let Some(node) = node.as_any().downcast_ref::<AccessCleanupNode>() {
+            let [input] = physical_inputs else {
+                return internal_err!("AccessCleanupExec requires exactly one physical input");
+            };
+            Arc::new(AccessCleanupExec::new(
+                Arc::clone(input),
+                node.cleanups().to_vec(),
+            ))
         } else if let Some(node) = node.as_any().downcast_ref::<BarrierNode>() {
             let (plan, preconditions) = physical_inputs.split_last().ok_or_else(|| {
                 datafusion_common::DataFusionError::Internal(format!(
@@ -1891,10 +1900,8 @@ mod tests {
 
         use crate::runtime::RuntimeEnvFactory;
 
-        let handle = tokio::runtime::Handle::current();
         let config = AppConfig::load().map_err(|e| internal_datafusion_err!("{e}"))?;
-        let mut factory =
-            RuntimeEnvFactory::new(Arc::new(config), RuntimeHandle::new(handle.clone(), handle));
+        let mut factory = RuntimeEnvFactory::new(Arc::new(config), RuntimeHandle::current());
         let (runtime_env, multipart) = factory.create(Ok)?;
         let config = SessionConfig::new().with_extension(multipart);
         let (display, context) = write_range_in_session(

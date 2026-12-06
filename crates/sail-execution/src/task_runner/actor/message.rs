@@ -50,6 +50,18 @@ pub enum TaskRunnerMessage {
         message: Option<String>,
         cause: Option<CommonErrorCause>,
     },
+    /// Flushes any pending or in-flight worker `NotIssued` storage-route failure
+    /// reports to the driver (bounded by `min(2s, task_stream_creation_timeout / 2)`)
+    /// before failing a data-plane sink.
+    FlushFailedStorageRoutes {
+        reply: oneshot::Sender<()>,
+    },
+    /// Fails pending local stream waiters for a failed task after a bounded storage-route
+    /// flush finishes.
+    FailPendingLocalStream {
+        key: TaskKey,
+        cause: CommonErrorCause,
+    },
     ProbePendingLocalStream {
         key: TaskStreamKey,
         /// The number of the probe among the probes of the stream.
@@ -132,6 +144,8 @@ impl SpanAssociation for TaskRunnerMessage {
             Self::CloseJob { .. } => "CloseJob",
             Self::StopTask { .. } => "StopTask",
             Self::ReportTaskStatus { .. } => "ReportTaskStatus",
+            Self::FlushFailedStorageRoutes { .. } => "FlushFailedStorageRoutes",
+            Self::FailPendingLocalStream { .. } => "FailPendingLocalStream",
             Self::ProbePendingLocalStream { .. } => "ProbePendingLocalStream",
             Self::CreateLocalStream { .. } => "CreateLocalStream",
             Self::CreateStorageStream { .. } => "CreateStorageStream",
@@ -199,6 +213,22 @@ impl SpanAssociation for TaskRunnerMessage {
                         format!("{cause:?}"),
                     ));
                 }
+            }
+            Self::FlushFailedStorageRoutes { reply: _ } => {}
+            Self::FailPendingLocalStream {
+                key:
+                    TaskKey {
+                        job_id,
+                        stage,
+                        partition,
+                        attempt,
+                    },
+                cause: _,
+            } => {
+                properties.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
+                properties.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));
+                properties.push((SpanAttribute::EXECUTION_PARTITION, partition.to_string()));
+                properties.push((SpanAttribute::EXECUTION_ATTEMPT, attempt.to_string()));
             }
             Self::ProbePendingLocalStream { key, .. } | Self::CreateStorageStream { key, .. } => {
                 let TaskStreamKey {

@@ -36,7 +36,10 @@ use variant_shredding::{
 };
 
 use crate::conversion::ScalarExt;
-use crate::spec::{Add, ColumnName, DeltaError as DeltaTableError, DeltaResult};
+use crate::spec::{
+    Add, ColumnName, DataSkippingNumIndexedCols, DeltaError as DeltaTableError, DeltaResult,
+    SelectedStatsColumn,
+};
 
 /// Trait for creating hive partition paths from partition values
 pub trait PartitionsExt {
@@ -74,12 +77,11 @@ pub struct WriterConfig {
     /// Row chunks passed to parquet writer
     pub write_batch_size: usize,
     /// Number of indexed columns for statistics
-    pub num_indexed_cols: i32,
+    pub num_indexed_cols: DataSkippingNumIndexedCols,
     /// Specific columns to collect stats from (overrides `num_indexed_cols`)
     pub stats_columns: Option<Vec<ColumnName>>,
-    /// Columns that must always have stats collected (e.g. clustering columns),
-    /// in addition to `stats_columns` or the first `num_indexed_cols` columns.
-    pub required_stats_columns: Vec<ColumnName>,
+    /// Pre-computed Delta-schema-level physical stats columns and min/max eligibility.
+    pub selected_stats_columns: Option<Vec<SelectedStatsColumn>>,
     /// Top-level data columns that must not appear in Delta stats.
     pub stats_excluded_columns: HashSet<String>,
     /// Variant shredding behavior for data files written by this writer.
@@ -95,7 +97,7 @@ impl WriterConfig {
         writer_properties: Option<WriterProperties>,
         target_file_size: u64,
         write_batch_size: usize,
-        num_indexed_cols: i32,
+        num_indexed_cols: DataSkippingNumIndexedCols,
         stats_columns: Option<Vec<ColumnName>>,
         stats_excluded_columns: HashSet<String>,
         variant_shredding: VariantShreddingConfig,
@@ -116,15 +118,18 @@ impl WriterConfig {
             write_batch_size,
             num_indexed_cols,
             stats_columns,
-            required_stats_columns: Vec::new(),
+            selected_stats_columns: None,
             stats_excluded_columns,
             variant_shredding,
         }
     }
 
-    /// Configure columns that must always have statistics collected (such as clustering columns).
-    pub fn with_required_stats_columns(mut self, required_stats_columns: Vec<ColumnName>) -> Self {
-        self.required_stats_columns = required_stats_columns;
+    /// Configure pre-computed Delta physical statistics columns and min/max eligibility.
+    pub fn with_selected_stats_columns(
+        mut self,
+        selected_stats_columns: Vec<SelectedStatsColumn>,
+    ) -> Self {
+        self.selected_stats_columns = Some(selected_stats_columns);
         self
     }
 
@@ -286,14 +291,16 @@ impl DeltaWriter {
             self.config.variant_shredding.clone(),
         );
 
-        let writer = PartitionWriter::try_with_config(
+        let mut writer = PartitionWriter::try_with_config(
             self.object_store.clone(),
             config,
             self.config.num_indexed_cols,
             self.config.stats_columns.clone(),
             self.config.stats_excluded_columns.clone(),
-        )?
-        .with_required_stats_columns(self.config.required_stats_columns.clone());
+        )?;
+        if let Some(selected_stats_columns) = self.config.selected_stats_columns.clone() {
+            writer = writer.with_selected_stats_columns(selected_stats_columns);
+        }
 
         self.current_writer = Some(writer);
         Ok(())
@@ -369,9 +376,9 @@ pub struct PartitionWriter {
     variant_shredding_plan: Option<VariantShreddingPlan>,
     part_counter: usize,
     files_written: Vec<Add>,
-    num_indexed_cols: i32,
+    num_indexed_cols: DataSkippingNumIndexedCols,
     stats_columns: Option<Vec<ColumnName>>,
-    required_stats_columns: Vec<ColumnName>,
+    selected_stats_columns: Option<Vec<SelectedStatsColumn>>,
     stats_excluded_columns: HashSet<String>,
     repeated_null_counts: HashMap<ColumnName, u64>,
 }
@@ -380,7 +387,7 @@ impl PartitionWriter {
     pub fn try_with_config(
         object_store: Arc<dyn ObjectStore>,
         config: PartitionWriterConfig,
-        num_indexed_cols: i32,
+        num_indexed_cols: DataSkippingNumIndexedCols,
         stats_columns: Option<Vec<ColumnName>>,
         stats_excluded_columns: HashSet<String>,
     ) -> Result<Self, DeltaTableError> {
@@ -401,7 +408,7 @@ impl PartitionWriter {
             files_written: Vec::new(),
             num_indexed_cols,
             stats_columns,
-            required_stats_columns: Vec::new(),
+            selected_stats_columns: None,
             stats_excluded_columns,
             repeated_null_counts: HashMap::new(),
         };
@@ -411,8 +418,11 @@ impl PartitionWriter {
         Ok(writer)
     }
 
-    pub fn with_required_stats_columns(mut self, required_stats_columns: Vec<ColumnName>) -> Self {
-        self.required_stats_columns = required_stats_columns;
+    pub fn with_selected_stats_columns(
+        mut self,
+        selected_stats_columns: Vec<SelectedStatsColumn>,
+    ) -> Self {
+        self.selected_stats_columns = Some(selected_stats_columns);
         self
     }
 
@@ -724,7 +734,7 @@ impl PartitionWriter {
         let selection = StatsSelection {
             num_indexed_cols: self.num_indexed_cols,
             stats_columns: &self.stats_columns,
-            required_stats_columns: &self.required_stats_columns,
+            selected_stats_columns: self.selected_stats_columns.as_deref(),
             stats_excluded_columns: &self.stats_excluded_columns,
         };
         create_add(
@@ -806,7 +816,7 @@ mod tests {
     use super::variant_shredding::VariantShreddingConfig;
     use super::{DeltaWriter, WriterConfig};
     use crate::deletion_vector::z85::z85_decode;
-    use crate::spec::DeltaError as DeltaTableError;
+    use crate::spec::{DataSkippingNumIndexedCols, DeltaError as DeltaTableError};
 
     fn make_batch(values: Vec<i32>, parts: Vec<&str>) -> Result<RecordBatch, DeltaTableError> {
         let schema = Arc::new(Schema::new(vec![
@@ -866,7 +876,7 @@ mod tests {
             None,
             1024 * 1024,
             1024,
-            32,
+            DataSkippingNumIndexedCols::NumColumns(32),
             None,
             Default::default(),
             VariantShreddingConfig::default(),
@@ -1007,7 +1017,7 @@ mod tests {
             None,
             1024 * 1024,
             1024,
-            32,
+            DataSkippingNumIndexedCols::NumColumns(32),
             None,
             Default::default(),
             VariantShreddingConfig::default(),
@@ -1052,7 +1062,7 @@ mod tests {
             None,
             1024 * 1024,
             1024,
-            32,
+            DataSkippingNumIndexedCols::NumColumns(32),
             None,
             HashSet::from(["payload".to_string()]),
             VariantShreddingConfig {
@@ -1128,7 +1138,7 @@ mod tests {
             None,
             1024 * 1024,
             1024,
-            0,
+            DataSkippingNumIndexedCols::NumColumns(0),
             None,
             Default::default(),
             VariantShreddingConfig::default(),

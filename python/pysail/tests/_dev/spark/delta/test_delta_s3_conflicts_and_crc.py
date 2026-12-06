@@ -485,6 +485,77 @@ def test_s3_create_table_412_bootstrap_same_configuration_for_create(
         assert _get_object(s3, _log_key(bad_prefix, f"{1:020d}.json")) is None, label
 
 
+def test_s3_create_table_412_bootstrap_clustering_domain_metadata_conflict(
+    clean_s3: _S3TestEnv,
+) -> None:
+    """When a concurrent creator wins v0 (`412 Precondition Failed`) with matching protocol and
+    metadata, `creation_intent` must reject non-empty `delta.clustering` domain metadata with a
+    domain-metadata conflict when the retrying writer adds files, while adopting an empty
+    `delta.clustering` (`[]`) bootstrap cleanly."""
+    s3, proxy, spark = clean_s3.s3, clean_s3.proxy, clean_s3.spark
+    row_df = spark.createDataFrame([(1, 10)], "id BIGINT, key BIGINT").coalesce(1)
+
+    def _winner_v0_with_clustering(req_body: bytes, clustering_columns: list[list[str]]) -> bytes:
+        actions = [json.loads(line) for line in req_body.decode("utf-8").splitlines() if line.strip()]
+        protocol = next(a["protocol"] for a in actions if "protocol" in a)
+        metadata = next(a["metaData"] for a in actions if "metaData" in a)
+        metadata["id"] = str(uuid.uuid4())
+        winner = [
+            {"protocol": protocol},
+            {"metaData": metadata},
+            {
+                "domainMetadata": {
+                    "domain": "delta.clustering",
+                    "configuration": json.dumps({"clusteringColumns": clustering_columns}),
+                    "removed": False,
+                }
+            },
+            {"commitInfo": {"operation": "CREATE TABLE"}},
+        ]
+        return "".join(json.dumps(action) + "\n" for action in winner).encode("utf-8")
+
+    # 1. Winning v0 sets non-empty clustering columns `[["key"]]` while retrying CREATE adds files
+    # whose stats were computed without `key` required -> fails with ConcurrentDomainMetadata.
+    conflict_prefix = f"boot_clust_conflict_{uuid.uuid4().hex[:8]}"
+    conflict_v0_key = _log_key(conflict_prefix, f"{0:020d}.json")
+
+    def inject_non_empty_clustering(req_body: bytes) -> None:
+        _put_object(s3, conflict_v0_key, _winner_v0_with_clustering(req_body, [["key"]]))
+
+    clean_s3.clear_proxy()
+    clean_s3.add_hook("PUT", conflict_v0_key, inject_non_empty_clustering)
+    with pytest.raises(Exception, match=r"(?i)domain\s*metadata|delta\.clustering"):
+        (
+            row_df.write.format("delta")
+            .option("delta.feature.clustering", "supported")
+            .option("delta.dataSkippingNumIndexedCols", "0")
+            .save(_s3_uri(conflict_prefix))
+        )
+    assert proxy.count(method="PUT", key=conflict_v0_key, status=412) == 1
+    assert _get_object(s3, _log_key(conflict_prefix, f"{1:020d}.json")) is None
+
+    # 2. Positive control: winning v0 with empty `delta.clustering` (`[]`) and matching
+    # protocol/metadata is adopted cleanly and commits the writer's data at v1.
+    empty_prefix = f"boot_clust_empty_{uuid.uuid4().hex[:8]}"
+    empty_v0_key = _log_key(empty_prefix, f"{0:020d}.json")
+
+    def inject_empty_clustering(req_body: bytes) -> None:
+        _put_object(s3, empty_v0_key, _winner_v0_with_clustering(req_body, []))
+
+    clean_s3.clear_proxy()
+    clean_s3.add_hook("PUT", empty_v0_key, inject_empty_clustering)
+    (
+        row_df.write.format("delta")
+        .option("delta.feature.clustering", "supported")
+        .option("delta.dataSkippingNumIndexedCols", "0")
+        .save(_s3_uri(empty_prefix))
+    )
+    assert proxy.count(method="PUT", key=empty_v0_key, status=412) == 1
+    v1_actions = _read_s3_commit_actions(s3, empty_prefix, 1)
+    assert not any("protocol" in a or "metaData" in a for a in v1_actions)
+    assert spark.read.format("delta").load(_s3_uri(empty_prefix)).collect() == [Row(id=1, key=10)]
+
+
 def test_s3_crc_domain_metadata_empty_vs_omitted_and_fast_path(
     clean_s3: _S3TestEnv,
 ) -> None:

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use sail_common_datafusion::catalog::TableStorageCredentials;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_object_store::{FailedNotIssuedRoute, StorageCredentialsRequest};
@@ -12,9 +14,10 @@ use crate::driver::r#gen::{
     CelebornPartitionLocation, CelebornRegisterShuffleRequest, CelebornRegisterShuffleResponse,
     CelebornReportMetricsRequest, CelebornReviveRequest, CelebornReviveResponse,
     CelebornUnregisterShuffleRequest, GetStorageCredentialsRequest, RegisterWorkerRequest,
-    RegisterWorkerResponse, ReportMetricsRequest, ReportMetricsResponse, ReportTaskStatusRequest,
-    ReportTaskStatusResponse, ReportWorkerHeartbeatRequest, ReportWorkerHeartbeatResponse,
-    ReportWorkerKnownPeersRequest, ReportWorkerKnownPeersResponse,
+    RegisterWorkerResponse, ReportFailedStorageRoutesRequest, ReportFailedStorageRoutesResponse,
+    ReportMetricsRequest, ReportMetricsResponse, ReportTaskStatusRequest, ReportTaskStatusResponse,
+    ReportWorkerHeartbeatRequest, ReportWorkerHeartbeatResponse, ReportWorkerKnownPeersRequest,
+    ReportWorkerKnownPeersResponse,
 };
 use crate::driver::{TaskStatus, r#gen};
 use crate::error::{ExecutionError, ExecutionResult};
@@ -253,7 +256,6 @@ impl DriverClient {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
-        failed_not_issued_routes: Vec<FailedNotIssuedRoute>,
         sequence: u64,
     ) -> ExecutionResult<()> {
         let cause = cause
@@ -263,10 +265,6 @@ impl DriverClient {
                 })
             })
             .transpose()?;
-        let failed_not_issued_routes = failed_not_issued_routes
-            .into_iter()
-            .map(r#gen::FailedNotIssuedRoute::from)
-            .collect();
         let request = Request::new(ReportTaskStatusRequest {
             driver_id: self.driver_id.into(),
             job_id: key.job_id.into(),
@@ -276,7 +274,6 @@ impl DriverClient {
             status: r#gen::TaskStatus::from(status) as i32,
             message,
             cause,
-            failed_not_issued_routes,
             sequence,
         });
         let response = self.inner.get().await?.report_task_status(request).await?;
@@ -289,20 +286,50 @@ impl DriverClient {
         &self,
         request: StorageCredentialsRequest,
     ) -> ExecutionResult<TableStorageCredentials> {
-        let access = request.access;
+        let StorageCredentialsRequest {
+            token,
+            owner,
+            target,
+            access,
+        } = request;
         let response = self
             .inner
             .get()
             .await?
             .get_storage_credentials(Request::new(GetStorageCredentialsRequest {
                 driver_id: self.driver_id.into(),
-                token: request.token.to_vec(),
-                owner: request.owner,
-                location: request.location,
+                token: token.to_vec(),
+                owner: Some(owner.into()),
+                store_url: target.store_url.to_string(),
+                prefix: target.prefix.as_ref().to_string(),
                 access: r#gen::StorageAccess::from(access) as i32,
             }))
             .await?;
         storage_credentials_from_response(response.into_inner(), access)
+    }
+
+    /// Reports `NotIssued` storage routes that observed access-related failures on this worker.
+    pub async fn report_failed_storage_routes(
+        &self,
+        token: Arc<[u8]>,
+        routes: Vec<FailedNotIssuedRoute>,
+    ) -> ExecutionResult<()> {
+        let routes = routes
+            .into_iter()
+            .map(r#gen::FailedNotIssuedRoute::from)
+            .collect();
+        let response = self
+            .inner
+            .get()
+            .await?
+            .report_failed_storage_routes(Request::new(ReportFailedStorageRoutesRequest {
+                driver_id: self.driver_id.into(),
+                token: token.to_vec(),
+                routes,
+            }))
+            .await?;
+        let ReportFailedStorageRoutesResponse {} = response.into_inner();
+        Ok(())
     }
 
     pub async fn report_metrics(&self, metrics: Vec<Vec<u8>>) -> ExecutionResult<()> {

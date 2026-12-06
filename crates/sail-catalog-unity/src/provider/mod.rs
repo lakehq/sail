@@ -18,7 +18,8 @@ use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{
     DeltaCommitOutcome, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
-    ResolveLakehouseTableRequest, TableStorageCredentialsRequest, resolve_lakehouse_table_status,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableStorageCredentialsRequest,
+    TableStorageCredentialsUpdate, resolve_lakehouse_table_status,
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
@@ -30,7 +31,7 @@ use sail_common_datafusion::catalog::delta::{
     DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY, DeltaCatalogCommit,
 };
 use sail_common_datafusion::catalog::{
-    CommitAuthority, DatabaseStatus, TableColumnStatus, TableKind, TableReplacement, TableStatus,
+    CommitAuthority, DatabaseStatus, TableColumnStatus, TableKind, TableStatus,
     TableStorageCredentials, identity_partition_fields,
 };
 use sail_common_datafusion::variant::{
@@ -109,6 +110,7 @@ pub struct UnityCatalogOptions {
     /// The value of the `User-Agent` header of the requests to the catalog,
     /// or `None` for [`crate::config::UNITY_USER_AGENT`].
     pub user_agent: Option<String>,
+    pub vended_credentials: bool,
 }
 
 impl UnityCatalogProvider {
@@ -432,6 +434,7 @@ impl UnityCatalogProvider {
                 properties,
                 is_external,
             },
+            catalog_metadata: vec![],
         })
     }
 }
@@ -455,6 +458,10 @@ impl CatalogProvider for UnityCatalogProvider {
 
     fn case_insensitive_identifiers(&self) -> bool {
         true
+    }
+
+    fn vended_credentials_enabled(&self) -> bool {
+        self.options.vended_credentials
     }
 
     async fn create_database(
@@ -840,7 +847,7 @@ impl CatalogProvider for UnityCatalogProvider {
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         self.stage_table_replacement_impl(database, table, options)
             .await
     }
@@ -977,6 +984,7 @@ impl CatalogProvider for UnityCatalogProvider {
                 .get_delta_catalog_state(database, table, &resolved)
                 .await?;
             resolved.execution.delta = Some(state);
+            resolved.initial_credentials = TableStorageCredentialsUpdate::FetchOnDemand;
         }
         Ok(resolved)
     }
@@ -987,6 +995,9 @@ impl CatalogProvider for UnityCatalogProvider {
         table: &str,
         request: TableStorageCredentialsRequest,
     ) -> CatalogResult<Option<TableStorageCredentials>> {
+        if !self.options.vended_credentials {
+            return Ok(None);
+        }
         self.get_table_storage_credentials_impl(database, table, request)
             .await
     }

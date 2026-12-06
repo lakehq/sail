@@ -12,7 +12,6 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfigBuilder, FileSource, ParquetSource,
 };
@@ -33,7 +32,7 @@ use datafusion::physical_plan::{
 use datafusion_common::{DataFusionError, Result, Statistics, internal_err};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use object_store::ObjectMeta;
-use sail_cache::scope::scoped_file_metadata_cache;
+use sail_cache::scope::{ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher};
 use sail_common_datafusion::input_file::{
     InputFileMetadataSource, projection_references_input_file_metadata,
 };
@@ -264,16 +263,14 @@ impl ScanByDataFilesState {
             table_reference: None,
         };
         let object_store_url = self.object_store_url()?;
-        let reader = Arc::new(CachedParquetFileReaderFactory::new(
+        let reader = Arc::new(ScopedParquetFileReaderFactory::new(
             store,
-            scoped_file_metadata_cache(
-                self.context
-                    .runtime_env()
-                    .cache_manager
-                    .get_file_metadata_cache(),
-                &object_store_url,
-                &self.context,
-            ),
+            &object_store_url,
+            &self.context,
+            self.context
+                .runtime_env()
+                .cache_manager
+                .get_file_metadata_cache(),
         ));
         let source = with_parquet_options(
             ParquetSource::new(table_schema),
@@ -545,18 +542,19 @@ impl ScanByDataFilesState {
             nan_free,
             context.session_config().options().execution.parquet.clone(),
         );
-        let metadata_cache = scoped_file_metadata_cache(
-            context
-                .runtime_env()
-                .cache_manager
-                .get_file_metadata_cache(),
+        let metadata_cache = context
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let metadata_fetcher = ScopedParquetMetadataFetcher::new(
             object_store_url,
             context,
+            Arc::clone(&metadata_cache),
         );
         let file_groups = load_parquet_scan_metadata(
             file_groups,
             &object_store,
-            &metadata_cache,
+            &metadata_fetcher,
             parquet_options.global.metadata_size_hint,
             context
                 .session_config()
@@ -566,8 +564,10 @@ impl ScanByDataFilesState {
                 .into(),
         )
         .await?;
-        let reader_factory = Arc::new(CachedParquetFileReaderFactory::new(
+        let reader_factory = Arc::new(ScopedParquetFileReaderFactory::new(
             object_store,
+            object_store_url,
+            context,
             metadata_cache,
         ));
         let mut parquet_source =

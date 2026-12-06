@@ -228,7 +228,6 @@ pub fn metadata_for_create_with_struct_type(
     mut configuration: HashMap<String, String>,
 ) -> DeltaResult<Metadata> {
     let resolved_partition_columns = canonicalize_partition_columns(&schema, partition_columns)?;
-    crate::transaction::row_tracking::add_materialized_column_names(&mut configuration);
     Metadata::try_new(
         None,
         configuration.remove("comment"),
@@ -555,7 +554,7 @@ fn derive_protocol_for_features(
 
     // `delta.enableRowTracking = "true"` activates RowTracking. Both RowTracking and
     // Clustering depend on DomainMetadata (`PROTOCOL.md`).
-    if crate::transaction::row_tracking::row_tracking_enabled(configuration) {
+    if table_properties.enable_row_tracking() {
         writer_features.insert(TableFeature::RowTracking);
     }
     if writer_features.contains(&TableFeature::RowTracking)

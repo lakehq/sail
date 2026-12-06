@@ -17,6 +17,11 @@ pub trait CatalogCredentials: Debug + Send + Sync + 'static {
     fn scheme(&self) -> &str {
         "Bearer"
     }
+
+    /// Notifies the credential source that a previously retrieved credential was
+    /// rejected by the remote catalog (for example with HTTP 401), allowing cached
+    /// tokens to be invalidated if they still match `rejected`.
+    async fn invalidate(&self, _rejected: &str) {}
 }
 
 #[derive(Debug, Default)]

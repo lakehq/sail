@@ -4,98 +4,33 @@
 //!
 //! See <https://github.com/delta-io/delta/blob/fddd2ed2da1c79a857ec24f0c3038706280f346d/PROTOCOL.md#writer-requirements-for-row-tracking>.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use serde::Serialize;
-use serde_json::Value;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 
-use super::conflict_checker::WinningCommitSummary;
-use super::{effective_protocol_and_metadata_for_commit, table_property_enabled};
 use crate::spec::{
-    Add, ColumnMappingMode, CommitAction, CommitConflictError, DeltaError, DeltaOperation,
-    DeltaResult, DomainMetadata, Metadata, Protocol, StructType, TableFeature, TransactionError,
+    Add, ColumnMappingMode, CommitAction, DeltaError, DeltaOperation, DeltaResult,
+    ENABLE_ROW_TRACKING_KEY, LogicalFileKey, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
+    MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, MISSING_ROW_ID_HIGH_WATER_MARK, Metadata, Protocol,
+    ROW_TRACKING_DOMAIN_NAME, ROW_TRACKING_PRESERVED_TAG, ROW_TRACKING_SUSPENDED_KEY,
+    RowTrackingDomain, StructType, TableFeature, TransactionError, logical_file_key,
+    row_tracking_enabled, row_tracking_suspended,
 };
 use crate::table::DeltaSnapshot;
-
-pub(crate) const ROW_TRACKING_DOMAIN: &str = "delta.rowTracking";
-pub(crate) const ENABLE_ROW_TRACKING: &str = "delta.enableRowTracking";
-pub(crate) const ROW_TRACKING_SUSPENDED: &str = "delta.rowTrackingSuspended";
-pub(crate) const MATERIALIZED_ROW_ID_COLUMN_NAME: &str =
-    "delta.rowTracking.materializedRowIdColumnName";
-pub(crate) const MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME: &str =
-    "delta.rowTracking.materializedRowCommitVersionColumnName";
-const PRESERVED_TAG: &str = "delta.rowTracking.preserved";
-
-/// The configuration of the `delta.rowTracking` metadata domain.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RowTrackingDomain {
-    row_id_high_water_mark: i64,
-}
-
-/// Parses `rowIdHighWaterMark` from the configuration JSON of the `delta.rowTracking` metadata
-/// domain, accepting both JSON numbers and integer strings.
-pub(crate) fn parse_row_id_high_water_mark(configuration: &str) -> DeltaResult<i64> {
-    let configuration: Value = serde_json::from_str(configuration)?;
-    let value = configuration
-        .as_object()
-        .and_then(|object| object.get("rowIdHighWaterMark"))
-        .ok_or_else(|| {
-            DeltaError::generic("delta.rowTracking domain metadata is missing rowIdHighWaterMark")
-        })?;
-    match value {
-        Value::Number(number) => number.as_i64().ok_or_else(|| {
-            DeltaError::generic("delta.rowTracking rowIdHighWaterMark must be representable as i64")
-        }),
-        Value::String(string) => string.parse::<i64>().map_err(|_| {
-            DeltaError::generic("delta.rowTracking rowIdHighWaterMark must be an integer string")
-        }),
-        _ => Err(DeltaError::generic(
-            "delta.rowTracking rowIdHighWaterMark must be a JSON number or string",
-        )),
-    }
-}
 
 fn supports_row_tracking(protocol: &Protocol) -> bool {
     protocol.supports_writer_feature(&TableFeature::RowTracking)
 }
 
-/// Whether the table configuration enables row tracking.
-pub(crate) fn row_tracking_enabled(configuration: &HashMap<String, String>) -> bool {
-    table_property_enabled(configuration, ENABLE_ROW_TRACKING)
-}
-
-fn is_row_tracking_enabled(protocol: &Protocol, metadata: &Metadata) -> bool {
-    let configuration = metadata.configuration();
-    supports_row_tracking(protocol)
-        && row_tracking_enabled(configuration)
-        && !table_property_enabled(configuration, ROW_TRACKING_SUSPENDED)
-}
-
-/// Adds the names of the materialized row tracking columns to the configuration of a new
-/// table that enables row tracking. The names follow the ones that Delta Spark generates.
-pub(crate) fn add_materialized_column_names(configuration: &mut HashMap<String, String>) {
-    if !row_tracking_enabled(configuration) {
-        return;
-    }
-    for (key, prefix) in [
-        (MATERIALIZED_ROW_ID_COLUMN_NAME, "_row-id-col-"),
-        (
-            MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-            "_row-commit-version-col-",
-        ),
-    ] {
-        configuration
-            .entry(key.to_string())
-            .or_insert_with(|| format!("{prefix}{}", uuid::Uuid::new_v4()));
-    }
-}
-
 /// Carries the row tracking configuration of a table that is replaced to the configuration
-/// of the new table, as Delta Spark does. If the replaced table supports row tracking, the
-/// new table keeps the names of its materialized row tracking columns, and keeps row
-/// tracking enabled unless the new configuration sets `delta.enableRowTracking`.
+/// of the new table, as Delta Spark does (`OptimisticTransaction.scala:1033-1037`).
+///
+/// If the replaced table supports row tracking, the new table keeps the names of its materialized
+/// row tracking columns, and retains `delta.enableRowTracking` unless the new configuration
+/// explicitly sets `delta.enableRowTracking` (so replacing an enabled table with
+/// `delta.rowTrackingSuspended = 'true'` without setting `delta.enableRowTracking = 'false'`
+/// surfaces `DELTA_ROW_TRACKING_ILLEGAL_PROPERTY_COMBINATION`).
 pub(crate) fn retain_for_replace(
     existing_protocol: &Protocol,
     existing_configuration: &HashMap<String, String>,
@@ -105,48 +40,24 @@ pub(crate) fn retain_for_replace(
         return;
     }
     for key in [
-        MATERIALIZED_ROW_ID_COLUMN_NAME,
-        MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+        MATERIALIZED_ROW_ID_COLUMN_NAME_KEY,
+        MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
     ] {
-        if let Some(name) = existing_configuration.get(key) {
+        if !configuration
+            .keys()
+            .any(|existing_key| existing_key.eq_ignore_ascii_case(key))
+            && let Some(name) = existing_configuration.get(key)
+        {
             configuration.insert(key.to_string(), name.clone());
         }
     }
-    if !configuration.contains_key(ENABLE_ROW_TRACKING)
-        && let Some(value) = existing_configuration.get(ENABLE_ROW_TRACKING)
-    {
-        configuration.insert(ENABLE_ROW_TRACKING.to_string(), value.clone());
-    }
-}
-
-fn is_generated_materialized_column_key(key: &str) -> bool {
-    matches!(
-        key,
-        MATERIALIZED_ROW_ID_COLUMN_NAME | MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME
-    )
-}
-
-/// Whether two table configurations are the same, except for the generated names of the
-/// materialized row tracking columns.
-pub(crate) fn same_configuration_for_create(
-    left: &HashMap<String, String>,
-    right: &HashMap<String, String>,
-) -> bool {
-    let mut left_count = 0usize;
-    for (key, value) in left {
-        if is_generated_materialized_column_key(key) {
-            continue;
-        }
-        if right.get(key) != Some(value) {
-            return false;
-        }
-        left_count += 1;
-    }
-    let right_count = right
+    if !configuration
         .keys()
-        .filter(|key| !is_generated_materialized_column_key(key))
-        .count();
-    left_count == right_count
+        .any(|key| key.eq_ignore_ascii_case(ENABLE_ROW_TRACKING_KEY))
+        && let Some(value) = existing_configuration.get(ENABLE_ROW_TRACKING_KEY)
+    {
+        configuration.insert(ENABLE_ROW_TRACKING_KEY.to_string(), value.clone());
+    }
 }
 
 fn num_records(add: &Add) -> DeltaResult<i64> {
@@ -160,6 +71,69 @@ fn num_records(add: &Add) -> DeltaResult<i64> {
                 add.path
             ))
         })
+}
+
+pub(super) fn validate_no_manual_row_tracking_domain(actions: &[CommitAction]) -> DeltaResult<()> {
+    if actions.iter().any(|action| {
+        matches!(
+            action,
+            CommitAction::DomainMetadata(domain) if domain.domain == ROW_TRACKING_DOMAIN_NAME
+        )
+    }) {
+        return Err(DeltaError::generic(format!(
+            "Manually setting the {ROW_TRACKING_DOMAIN_NAME} domain metadata is not allowed"
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies at commit time that enabling row tracking on an existing table removes every active
+/// untracked file from `read_snapshot` (requiring `require_files` to be loaded so the check
+/// cannot silently pass against an unloaded file list).
+pub(super) fn validate_untracked_files_removed(
+    read_snapshot: Option<&Arc<DeltaSnapshot>>,
+    actions: &[CommitAction],
+    protocol: &Protocol,
+    metadata: &Metadata,
+) -> DeltaResult<()> {
+    let Some(snapshot) = read_snapshot else {
+        return Ok(());
+    };
+    let supported = supports_row_tracking(protocol);
+    let enabled = row_tracking_enabled(metadata.configuration());
+    let enabling_row_tracking = supported
+        && (!supports_row_tracking(snapshot.protocol())
+            || (enabled && !row_tracking_enabled(snapshot.metadata().configuration())));
+    if !enabling_row_tracking {
+        return Ok(());
+    }
+    if !snapshot.load_config().require_files {
+        return Err(DeltaError::Unsupported(
+            "Enabling Delta row tracking on an existing table requires loaded active files"
+                .to_string(),
+        ));
+    }
+    let removed_keys: HashSet<LogicalFileKey> = actions
+        .iter()
+        .filter_map(|action| match action {
+            CommitAction::Remove(remove) => Some(logical_file_key(
+                &remove.path,
+                remove.deletion_vector.as_ref(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let has_remaining_untracked_file = snapshot.adds().iter().any(|add| {
+        (add.base_row_id.is_none() || add.default_row_commit_version.is_none())
+            && !removed_keys.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
+    });
+    if has_remaining_untracked_file {
+        return Err(DeltaError::Unsupported(
+            "Enabling Delta row tracking on an existing table is not supported when active files without row tracking remain"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Assigns fresh row IDs and row commit versions to the files that the commit adds to a
@@ -180,17 +154,8 @@ pub(super) fn assign_row_tracking(
     if !supports_row_tracking(protocol) {
         return Ok(());
     }
-    if actions.iter().any(|action| {
-        matches!(
-            action,
-            CommitAction::DomainMetadata(domain) if domain.domain == ROW_TRACKING_DOMAIN
-        )
-    }) {
-        return Err(DeltaError::generic(
-            "Manually setting the delta.rowTracking domain metadata is not allowed",
-        ));
-    }
-    if table_property_enabled(metadata.configuration(), ROW_TRACKING_SUSPENDED) {
+    validate_no_manual_row_tracking_domain(actions)?;
+    if row_tracking_suspended(metadata.configuration()) {
         for action in actions.iter_mut() {
             if let CommitAction::Add(add) = action {
                 add.base_row_id = None;
@@ -206,7 +171,8 @@ pub(super) fn assign_row_tracking(
         .map(|snapshot| snapshot.row_tracking_high_water_mark())
         .transpose()?
         .flatten()
-        .unwrap_or(-1);
+        .unwrap_or(MISSING_ROW_ID_HIGH_WATER_MARK);
+    RowTrackingDomain::try_new(committed_high_water_mark)?;
 
     let mut high_water_mark = committed_high_water_mark;
     let mut adds_new_rows = false;
@@ -232,22 +198,16 @@ pub(super) fn assign_row_tracking(
     }
 
     if high_water_mark > committed_high_water_mark {
-        actions.push(CommitAction::DomainMetadata(DomainMetadata {
-            domain: ROW_TRACKING_DOMAIN.to_string(),
-            configuration: serde_json::to_string(&RowTrackingDomain {
-                row_id_high_water_mark: high_water_mark,
-            })?,
-            removed: false,
-        }));
+        let domain = RowTrackingDomain::try_new(high_water_mark)?.to_domain_metadata()?;
+        actions.push(CommitAction::DomainMetadata(domain));
     }
 
     if enabled {
         // Rows that an operation copies to a new file get fresh row IDs, since the
-        // materialized row tracking columns are not written. An overwrite with a
-        // predicate, such as `replaceWhere`, may copy the rows of the removed files that
-        // do not match the predicate. Operations that drop all old rows without copying
-        // (such as `REPLACE TABLE` and full/dynamic overwrites without predicates) preserve
-        // row tracking.
+        // materialized row tracking columns are not written. A partial overwrite
+        // (such as `replaceWhere`) may copy the rows of the removed files that do not
+        // match the predicate. Operations that drop all old rows without copying
+        // (such as `REPLACE TABLE` and full/dynamic overwrites) preserve row tracking.
         let copies_rows = adds_new_rows
             && actions
                 .iter()
@@ -259,46 +219,17 @@ pub(super) fn assign_row_tracking(
             CommitAction::CommitInfo(info) => Some(info),
             _ => None,
         }) {
-            let tags = info
-                .info
-                .entry("tags".to_string())
-                .or_insert_with(|| Value::Object(Default::default()));
-            if let Value::Object(tags) = tags {
-                tags.insert(
-                    PRESERVED_TAG.to_string(),
-                    Value::String((!copies_rows).to_string()),
-                );
-            }
+            info.tags.get_or_insert_with(HashMap::new).insert(
+                ROW_TRACKING_PRESERVED_TAG.to_string(),
+                (!copies_rows).to_string(),
+            );
         }
     }
     Ok(())
 }
 
-/// Fails if a winning commit added files while this commit transitions row tracking from
-/// inactive (unsupported, suspended, or disabled) to enabled. Such a commit assigns row IDs
-/// to the files that it adds and removes the files of the table that it read, so a file that
-/// the winning commit added could stay in the table without row IDs.
-pub(super) fn check_files_added_concurrently(
-    read_snapshot: &DeltaSnapshot,
-    actions: &[CommitAction],
-    winning_commit: &WinningCommitSummary,
-) -> Result<(), CommitConflictError> {
-    if is_row_tracking_enabled(read_snapshot.protocol(), read_snapshot.metadata()) {
-        return Ok(());
-    }
-    let Some((protocol, metadata)) =
-        effective_protocol_and_metadata_for_commit(actions, Some(read_snapshot))
-    else {
-        return Ok(());
-    };
-    if is_row_tracking_enabled(protocol, metadata) && !winning_commit.added_files().is_empty() {
-        return Err(CommitConflictError::ConcurrentAppend);
-    }
-    Ok(())
-}
-
-/// Validates the row tracking state of the table that a commit results in.
-pub(super) fn validate_row_tracking(
+/// Validates the row tracking state of the table that a commit or planned write results in.
+pub(crate) fn validate_row_tracking(
     read_snapshot: Option<&Arc<DeltaSnapshot>>,
     protocol: &Protocol,
     metadata: &Metadata,
@@ -308,18 +239,19 @@ pub(super) fn validate_row_tracking(
     let configuration = metadata.configuration();
     let supported = supports_row_tracking(protocol);
     let enabled = row_tracking_enabled(configuration);
-    let suspended = table_property_enabled(configuration, ROW_TRACKING_SUSPENDED);
+    let suspended = row_tracking_suspended(configuration);
     if enabled && suspended {
         return Err(DeltaError::generic(format!(
-            "Table properties {ENABLE_ROW_TRACKING} and {ROW_TRACKING_SUSPENDED} cannot both be true"
+            "[DELTA_ROW_TRACKING_ILLEGAL_PROPERTY_COMBINATION] Table properties \
+             {ENABLE_ROW_TRACKING_KEY} and {ROW_TRACKING_SUSPENDED_KEY} cannot both be true"
         )));
     }
     if supported {
         // Readers take the values of the materialized row tracking columns as row IDs and
         // row commit versions, so the columns must be non-empty, distinct, and not table columns.
         for key in [
-            MATERIALIZED_ROW_ID_COLUMN_NAME,
-            MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+            MATERIALIZED_ROW_ID_COLUMN_NAME_KEY,
+            MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
         ] {
             if let Some(name) = configuration.get(key) {
                 if name.trim().is_empty() {
@@ -328,7 +260,11 @@ pub(super) fn validate_row_tracking(
                     )));
                 }
                 if schema.fields().any(|field| {
-                    field.name() == name || field.physical_name(ColumnMappingMode::Name) == name
+                    spark_case_insensitive_name_eq(field.name(), name)
+                        || spark_case_insensitive_name_eq(
+                            field.physical_name(ColumnMappingMode::Name),
+                            name,
+                        )
                 }) {
                     return Err(DeltaError::generic(format!(
                         "The materialized row tracking column name `{name}` in {key} conflicts with a table column"
@@ -337,13 +273,13 @@ pub(super) fn validate_row_tracking(
             }
         }
         if let (Some(row_id_name), Some(commit_version_name)) = (
-            configuration.get(MATERIALIZED_ROW_ID_COLUMN_NAME),
-            configuration.get(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME),
-        ) && row_id_name == commit_version_name
+            configuration.get(MATERIALIZED_ROW_ID_COLUMN_NAME_KEY),
+            configuration.get(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY),
+        ) && spark_case_insensitive_name_eq(row_id_name, commit_version_name)
         {
             return Err(DeltaError::generic(format!(
-                "Table properties {MATERIALIZED_ROW_ID_COLUMN_NAME} and \
-                 {MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME} must not have the same column name `{row_id_name}`"
+                "Table properties {MATERIALIZED_ROW_ID_COLUMN_NAME_KEY} and \
+                 {MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY} must not have the same column name `{row_id_name}`"
             )));
         }
     }
@@ -351,8 +287,8 @@ pub(super) fn validate_row_tracking(
         && supports_row_tracking(snapshot.protocol())
     {
         for key in [
-            MATERIALIZED_ROW_ID_COLUMN_NAME,
-            MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+            MATERIALIZED_ROW_ID_COLUMN_NAME_KEY,
+            MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
         ] {
             if let Some(existing_name) = snapshot.metadata().configuration().get(key)
                 && configuration.get(key) != Some(existing_name)
@@ -385,12 +321,12 @@ pub(super) fn validate_row_tracking(
     }
     if enabled {
         for key in [
-            MATERIALIZED_ROW_ID_COLUMN_NAME,
-            MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+            MATERIALIZED_ROW_ID_COLUMN_NAME_KEY,
+            MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
         ] {
             if !configuration.contains_key(key) {
                 return Err(DeltaError::generic(format!(
-                    "Table property {key} is required when {ENABLE_ROW_TRACKING} is true"
+                    "Table property {key} is required when {ENABLE_ROW_TRACKING_KEY} is true"
                 )));
             }
         }
@@ -403,7 +339,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::spec::{CommitInfo, DataType, SaveMode, StructField};
+    use crate::spec::{CommitInfo, DataType, DomainMetadata, SaveMode, StructField};
 
     fn row_tracking_protocol() -> Protocol {
         Protocol::new(
@@ -443,11 +379,10 @@ mod tests {
     fn preserved_tag(actions: &[CommitAction]) -> Option<String> {
         actions.iter().find_map(|action| match action {
             CommitAction::CommitInfo(info) => info
-                .info
-                .get("tags")
-                .and_then(|tags| tags.get(PRESERVED_TAG))
-                .and_then(|value| value.as_str())
-                .map(ToString::to_string),
+                .tags
+                .as_ref()
+                .and_then(|tags| tags.get(ROW_TRACKING_PRESERVED_TAG))
+                .cloned(),
             _ => None,
         })
     }
@@ -457,18 +392,18 @@ mod tests {
         let protocol = row_tracking_protocol();
         for config in [
             vec![
-                (ENABLE_ROW_TRACKING, "true"),
-                (MATERIALIZED_ROW_ID_COLUMN_NAME, "_rid"),
-                (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_rcv"),
+                (ENABLE_ROW_TRACKING_KEY, "true"),
+                (MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, "_rid"),
+                (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY, "_rcv"),
             ],
-            vec![(ROW_TRACKING_SUSPENDED, "true")],
+            vec![(ROW_TRACKING_SUSPENDED_KEY, "true")],
         ] {
             let metadata = test_metadata(&config)?;
             let mut actions = vec![
                 CommitAction::Protocol(protocol.clone()),
                 CommitAction::Metadata(metadata.clone()),
                 CommitAction::DomainMetadata(DomainMetadata {
-                    domain: ROW_TRACKING_DOMAIN.to_string(),
+                    domain: ROW_TRACKING_DOMAIN_NAME.to_string(),
                     configuration: r#"{"rowIdHighWaterMark":99}"#.to_string(),
                     removed: false,
                 }),
@@ -483,6 +418,7 @@ mod tests {
                     mode: SaveMode::Append,
                     partition_by: None,
                     predicate: None,
+                    overwrite_scope: None,
                 },
             )
             .err()
@@ -496,9 +432,9 @@ mod tests {
     fn commit_info_not_at_index_zero_still_receives_preserved_tag() -> DeltaResult<()> {
         let protocol = row_tracking_protocol();
         let metadata = test_metadata(&[
-            (ENABLE_ROW_TRACKING, "true"),
-            (MATERIALIZED_ROW_ID_COLUMN_NAME, "_rid"),
-            (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_rcv"),
+            (ENABLE_ROW_TRACKING_KEY, "true"),
+            (MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, "_rid"),
+            (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY, "_rcv"),
         ])?;
         // Place CommitInfo after Protocol, Metadata, Remove, and Add (not at index 0).
         let mut actions = vec![
@@ -517,94 +453,6 @@ mod tests {
             &DeltaOperation::Update { predicate: None },
         )?;
         assert_eq!(preserved_tag(&actions).as_deref(), Some("false"));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn validate_row_tracking_forbids_modifying_existing_materialized_columns()
-    -> DeltaResult<()> {
-        use object_store::ObjectStore;
-        use object_store::memory::InMemory;
-        use url::Url;
-        use uuid::Uuid;
-
-        use crate::delta_log::{CommitOrBytes, StorageConfig, default_logstore};
-
-        let protocol = row_tracking_protocol();
-        let initial_metadata = test_metadata(&[
-            (ENABLE_ROW_TRACKING, "true"),
-            (MATERIALIZED_ROW_ID_COLUMN_NAME, "_row-id-col-1"),
-            (
-                MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-                "_row-commit-version-col-1",
-            ),
-        ])?;
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let url = Url::parse("memory:///").map_err(DeltaError::generic_err)?;
-        let log_store = default_logstore(store.clone(), store, &url, &StorageConfig);
-        let commit_bytes = super::super::actions_to_log_bytes(&[
-            CommitAction::Protocol(protocol.clone()),
-            CommitAction::Metadata(initial_metadata),
-        ])?;
-        log_store
-            .write_commit_entry(0, CommitOrBytes::LogBytes(commit_bytes), Uuid::new_v4())
-            .await?;
-        let snapshot = Arc::new(
-            DeltaSnapshot::try_new(log_store.as_ref(), Default::default(), None, None).await?,
-        );
-        let schema = test_schema()?;
-        let op = DeltaOperation::SetTableProperties {
-            properties: HashMap::new(),
-        };
-
-        // Keeping both materialized names intact succeeds.
-        let unchanged = test_metadata(&[
-            (ENABLE_ROW_TRACKING, "false"),
-            (MATERIALIZED_ROW_ID_COLUMN_NAME, "_row-id-col-1"),
-            (
-                MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-                "_row-commit-version-col-1",
-            ),
-        ])?;
-        validate_row_tracking(Some(&snapshot), &protocol, &unchanged, &schema, &op)?;
-
-        // Changing or removing either materialized column name is rejected at commit time.
-        for bad_config in [
-            vec![
-                (ENABLE_ROW_TRACKING, "true"),
-                (MATERIALIZED_ROW_ID_COLUMN_NAME, "_hijacked"),
-                (
-                    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-                    "_row-commit-version-col-1",
-                ),
-            ],
-            vec![
-                (ENABLE_ROW_TRACKING, "true"),
-                (MATERIALIZED_ROW_ID_COLUMN_NAME, "_row-id-col-1"),
-                (MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, "_hijacked"),
-            ],
-            vec![
-                (ENABLE_ROW_TRACKING, "false"),
-                (
-                    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-                    "_row-commit-version-col-1",
-                ),
-            ],
-            vec![
-                (ENABLE_ROW_TRACKING, "false"),
-                (MATERIALIZED_ROW_ID_COLUMN_NAME, "_row-id-col-1"),
-            ],
-        ] {
-            let bad_metadata = test_metadata(&bad_config)?;
-            let err =
-                validate_row_tracking(Some(&snapshot), &protocol, &bad_metadata, &schema, &op)
-                    .err()
-                    .ok_or_else(|| DeltaError::generic("expected immutability error"))?;
-            assert!(
-                err.to_string().contains("Cannot modify table property"),
-                "{bad_config:?}: {err}"
-            );
-        }
         Ok(())
     }
 }

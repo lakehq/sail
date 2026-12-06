@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # ruff: noqa: S105
-"""Iceberg REST response-body and credential redaction against real `apache/iceberg-rest-fixture:1.10.1`."""
+"""Iceberg REST response-body, redirect, and credential redaction against real `apache/iceberg-rest-fixture:1.10.1`."""
 
 from __future__ import annotations
 
 import base64
 import json
 import threading
+import uuid
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import pytest
 import requests
@@ -19,7 +21,10 @@ from pysail.testing._dev.isolated_server import isolated_spark_connect_server
 from pysail.testing.spark.session import spark_session_factory
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Iterator, Mapping
+
+    _FaultResponse = tuple[int, str, bytes] | tuple[int, str, bytes, Mapping[str, str]]
+    _FaultFactory = Callable[[str | None, Mapping[str, str]], _FaultResponse]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -33,8 +38,8 @@ class _IcebergFaultProxy:
     def __init__(self, target: str) -> None:
         self._target = target.rstrip("/")
         self._lock = threading.Lock()
-        self.records: list[tuple[str, str, str | None]] = []
-        self._faults: list[tuple[str, Callable[[str], bool], Callable[[str | None], tuple[int, str, bytes]]]] = []
+        self.records: list[tuple[str, str, str | None, str | None]] = []
+        self._faults: list[tuple[str, Callable[[str], bool], _FaultFactory]] = []
 
         proxy = self
 
@@ -48,11 +53,24 @@ class _IcebergFaultProxy:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length) if length > 0 else b""
                 auth = self.headers.get("Authorization")
-                fault_factory = proxy.record_and_pop_fault(self.command, self.path, auth)
+                req_headers = {k.lower(): v for k, v in self.headers.items()}
+                fault_factory = proxy.record_and_pop_fault(
+                    self.command,
+                    self.path,
+                    auth,
+                    req_headers.get("x-amz-security-token"),
+                )
 
                 if fault_factory is not None:
-                    status, content_type, payload = fault_factory(auth)
+                    result = fault_factory(auth, req_headers)
+                    if len(result) == 4:
+                        status, content_type, payload, extra_headers = result
+                    else:
+                        status, content_type, payload = result
+                        extra_headers = {}
                     self.send_response(status)
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
                     self.send_header("Content-Type", content_type)
                     self.send_header("Content-Length", str(len(payload)))
                     self.send_header("Connection", "close")
@@ -110,10 +128,11 @@ class _IcebergFaultProxy:
         command: str,
         path: str,
         auth: str | None,
-    ) -> Callable[[str | None], tuple[int, str, bytes]] | None:
-        path_only = urlsplit(path).path
+        security_token: str | None,
+    ) -> _FaultFactory | None:
+        path_only = unquote(urlsplit(path).path)
         with self._lock:
-            self.records.append((command, path, auth))
+            self.records.append((command, path, auth, security_token))
             for idx, (method, pred, factory) in enumerate(self._faults):
                 if method == command and pred(path_only):
                     self._faults.pop(idx)
@@ -124,7 +143,7 @@ class _IcebergFaultProxy:
         self,
         method: str,
         path_predicate: Callable[[str], bool],
-        factory: Callable[[str | None], tuple[int, str, bytes]],
+        factory: _FaultFactory,
     ) -> None:
         with self._lock:
             self._faults.append((method, path_predicate, factory))
@@ -139,15 +158,61 @@ class _IcebergFaultProxy:
         self._thread.join(timeout=10)
 
 
+@contextmanager
+def _redirect_trap_server() -> Iterator[tuple[str, list[tuple[str, str]]]]:
+    """Local HTTP listener that records any unexpected request if a redirect is followed."""
+    hits: list[tuple[str, str]] = []
+    lock = threading.Lock()
+
+    class _TrapHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            del format, args
+
+        def _record(self) -> None:
+            with lock:
+                hits.append((self.command, self.path))
+            payload = b"unexpected redirect follow"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+            self.close_connection = True
+
+        do_GET = _record  # noqa: N815
+        do_POST = _record  # noqa: N815
+        do_DELETE = _record  # noqa: N815
+        do_HEAD = _record  # noqa: N815
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _TrapHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", hits
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+
+
 @pytest.fixture(scope="module")
 def sigv4_proxy(
     iceberg_rest_endpoint: str,
-) -> Generator[tuple[str, list[tuple[str, str, str | None]]], None, None]:
+) -> Generator[tuple[str, list[tuple[str, str, str | None, str | None]]], None, None]:
     proxy = _IcebergFaultProxy(iceberg_rest_endpoint)
     proxy.add_fault(
         "GET",
         lambda p: p == "/v1/config",
-        lambda _auth: (200, "application/json", json.dumps({"overrides": "echoed-secret", "defaults": {}}).encode()),
+        lambda _auth, _headers: (
+            200,
+            "application/json",
+            json.dumps({"overrides": "echoed-secret", "defaults": {}}).encode(),
+        ),
     )
     try:
         yield proxy.url, proxy.records
@@ -155,8 +220,13 @@ def sigv4_proxy(
         proxy.close()
 
 
+def _assert_absent(message: str, forbidden: list[str]) -> None:
+    for item in forbidden:
+        assert item not in message, f"leaked {item!r} in error message: {message}"
+
+
 def test_iceberg_sigv4_invalid_response_body_redacts_secret(
-    sigv4_proxy: tuple[str, list[tuple[str, str, str | None]]],
+    sigv4_proxy: tuple[str, list[tuple[str, str, str | None, str | None]]],
 ) -> None:
     """Iceberg REST SigV4 client redacts invalid 200 response bodies (never echoes secret payload)."""
     proxy_uri, records = sigv4_proxy
@@ -189,17 +259,190 @@ def test_iceberg_sigv4_invalid_response_body_redacts_secret(
         spark.sql("SHOW NAMESPACES IN sigv4_ice").collect()
 
 
-def _assert_absent(message: str, forbidden: list[str]) -> None:
-    for item in forbidden:
-        assert item not in message, f"leaked {item!r} in error message: {message}"
+def test_iceberg_sigv4_409_redaction_fail_closed_allowlist_and_redirect_blocking(
+    iceberg_rest_endpoint: str,
+) -> None:
+    """SigV4 catalog strips 409 detail, enforces fail-closed signed allowlist, redacts SigV4/STS secrets,
+    and rejects 302 redirects without following or leaking Location targets."""
+    akid = "AKIAEXAMPLECANARY9011"
+    secret_key = "SIGV4-SECRET/KEY+CANARY=9011"
+    sts_token = "IQoJb3JpZ2luX2VjEC-CANARY-STS/TOKEN=="
+    escaped_sts = sts_token.replace("=", r"\u003d").replace("/", r"\/")
+    canary_409_detail = "CANARY_SIGV4_409_LOC_TAKEN"
+    canary_ae_msg = "CANARY_SIGV4_AE_MSG"
+    canary_ae_extra = "CANARY_SIGV4_AE_EXTRA"
+    canary_500_plain = "CANARY_SIGV4_PLAIN_500"
+    canary_500_msg = "CANARY_SIGV4_JSON_500_MSG"
+    canary_500_extra = "CANARY_SIGV4_JSON_500_EXTRA"
+    canary_redirect = "CANARY_SIGV4_REDIRECT_SECRET"
+
+    all_forbidden = [
+        akid,
+        secret_key,
+        sts_token,
+        escaped_sts,
+        canary_409_detail,
+        canary_ae_msg,
+        canary_ae_extra,
+        canary_500_plain,
+        canary_500_msg,
+        canary_500_extra,
+        canary_redirect,
+    ]
+
+    ns = f"sigv4_redact_{uuid.uuid4().hex[:8]}"
+    tbl_loc = f"loc_taken_{uuid.uuid4().hex[:8]}"
+    tbl_ae = f"ae_tbl_{uuid.uuid4().hex[:8]}"
+
+    proxy = _IcebergFaultProxy(iceberg_rest_endpoint)
+    try:
+        catalog_list = (
+            f'[{{name="sigv4_ice", type="iceberg-rest", uri="{proxy.url}", '
+            'sigv4_enabled=true, signing_region="us-east-1", signing_name="execute-api"}]'
+        )
+        with (
+            _redirect_trap_server() as (trap_url, trap_hits),
+            isolated_spark_connect_server(
+                mode="local",
+                envs={
+                    "SAIL_CATALOG__LIST": catalog_list,
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "sigv4_ice",
+                    "AWS_ACCESS_KEY_ID": akid,
+                    "AWS_SECRET_ACCESS_KEY": secret_key,
+                    "AWS_SESSION_TOKEN": sts_token,
+                    "AWS_REGION": "us-east-1",
+                    "AWS_ALLOW_HTTP": "true",
+                },
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            spark.sql(f"CREATE NAMESPACE IF NOT EXISTS sigv4_ice.{ns}").collect()
+            signed_reqs = [r for r in proxy.records if r[2] and r[2].startswith("AWS4-HMAC-SHA256 ")]
+            assert signed_reqs, proxy.records
+            assert any(r[3] == sts_token for r in signed_reqs), signed_reqs
+
+            # 1. Migration Case 2(a): 409 LocationAlreadyTaken on CREATE TABLE reports HTTP 409 Conflict
+            # without leaking error detail, location, or SigV4 secrets.
+            proxy.add_fault(
+                "POST",
+                lambda p: p.endswith(f"/namespaces/{ns}/tables"),
+                lambda auth, headers: (
+                    409,
+                    "application/json",
+                    json.dumps(
+                        {
+                            "error": {
+                                "code": 409,
+                                "type": "LocationAlreadyTaken",
+                                "message": (
+                                    f"Location s3://b/t is taken {canary_409_detail} "
+                                    f"auth={auth} tok={headers.get('x-amz-security-token')}"
+                                ),
+                            }
+                        }
+                    ).encode("utf-8"),
+                ),
+            )
+            with pytest.raises(Exception, match=r"HTTP 409 Conflict") as exc_409:
+                spark.sql(f"CREATE TABLE sigv4_ice.{ns}.{tbl_loc} (id BIGINT) USING iceberg").collect()
+            msg_409 = str(exc_409.value)
+            assert "LocationAlreadyTaken" not in msg_409, msg_409
+            assert "s3://b/t" not in msg_409, msg_409
+            assert "already exists" not in msg_409.lower(), msg_409
+            _assert_absent(msg_409, all_forbidden)
+
+            # 2. Fail-closed signed error allowlist preserves error.type=AlreadyExistsException
+            # so CREATE TABLE still classifies as AlreadyExists while stripping message & extra fields.
+            proxy.add_fault(
+                "POST",
+                lambda p: p.endswith(f"/namespaces/{ns}/tables"),
+                lambda _auth, _headers: (
+                    409,
+                    "application/json",
+                    json.dumps(
+                        {
+                            "error": {
+                                "code": 409,
+                                "type": "AlreadyExistsException",
+                                "message": f"table exists {canary_ae_msg} {sts_token}",
+                            },
+                            "secret": canary_ae_extra,
+                        }
+                    ).encode("utf-8"),
+                ),
+            )
+            with pytest.raises(Exception, match=r"(?i)already exists") as exc_ae:
+                spark.sql(f"CREATE TABLE sigv4_ice.{ns}.{tbl_ae} (id BIGINT) USING iceberg").collect()
+            _assert_absent(str(exc_ae.value), all_forbidden)
+
+            # 3. Raw plain-text HTTP 500 echoing Authorization + X-Amz-Security-Token is redacted.
+            proxy.add_fault(
+                "GET",
+                lambda p: p.endswith("/namespaces"),
+                lambda auth, headers: (
+                    500,
+                    "text/plain",
+                    f"sigv4 crash {auth} {headers.get('x-amz-security-token')} {canary_500_plain}".encode(),
+                ),
+            )
+            with pytest.raises(Exception, match=r"500") as exc_plain:
+                spark.sql("SHOW NAMESPACES IN sigv4_ice").collect()
+            _assert_absent(str(exc_plain.value), all_forbidden)
+
+            # 4. Structured JSON HTTP 500 echoing JSON-escaped STS token + message + extra field
+            # drops message and extra field under signed fail-closed allowlist.
+            proxy.add_fault(
+                "GET",
+                lambda p: p.endswith("/namespaces"),
+                lambda auth, _headers: (
+                    500,
+                    "application/json",
+                    (
+                        '{"error":{"message":"sigv4 err '
+                        + escaped_sts
+                        + " "
+                        + (auth or "")
+                        + " "
+                        + canary_500_msg
+                        + '","type":"InternalServerError","code":500},"secret":"'
+                        + canary_500_extra
+                        + '"}'
+                    ).encode("utf-8"),
+                ),
+            )
+            with pytest.raises(Exception, match=r"500") as exc_json:
+                spark.sql("SHOW NAMESPACES IN sigv4_ice").collect()
+            _assert_absent(str(exc_json.value), all_forbidden)
+
+            # 5. HTTP 302 redirect with sensitive Location target is rejected without following or leaking.
+            proxy.add_fault(
+                "GET",
+                lambda p: p.endswith("/namespaces"),
+                lambda auth, headers: (
+                    302,
+                    "text/plain",
+                    f"redirecting {auth} {headers.get('x-amz-security-token')}".encode(),
+                    {"Location": f"{trap_url}/steal?token={canary_redirect}"},
+                ),
+            )
+            with pytest.raises(Exception, match=r"302") as exc_302:
+                spark.sql("SHOW NAMESPACES IN sigv4_ice").collect()
+            assert trap_hits == [], f"SigV4 client unexpectedly followed redirect: {trap_hits}"
+            _assert_absent(str(exc_302.value), all_forbidden)
+
+            # 6. Real container succeeds immediately afterward.
+            spark.sql("SHOW NAMESPACES IN sigv4_ice").collect()
+    finally:
+        proxy.close()
 
 
 def test_iceberg_non_sigv4_bearer_and_basic_redaction(
     iceberg_rest_endpoint: str,
 ) -> None:
     """Non-SigV4 Bearer and Basic Iceberg REST clients redact malformed 2xx bodies, raw plain-text 500s,
-    echoed Authorization credentials (including JSON-escaped \\u003d and decoded Basic passwords), and
-    extra non-message JSON fields on both `/v1/config` and `/v1/namespaces`."""
+    echoed Authorization credentials (including JSON-escaped \\u003d and decoded Basic passwords),
+    extra non-message JSON fields, and 302 redirects (Policy::none()) on `/v1/config` and `/v1/namespaces`."""
     bearer_token = "ICE-BEARER-TOK=VAL/9013=="
     basic_user = "iceuser"
     basic_pass = "ICE-BASIC-PASS=VAL/9014"
@@ -214,6 +457,7 @@ def test_iceberg_non_sigv4_bearer_and_basic_redaction(
     canary_ns_200 = "CANARY_ICE_NS_200_9015"
     canary_extra_500 = "CANARY_EXTRA_500"
     canary_plain_500 = "CANARY_RAW_PLAIN_500"
+    canary_redirect = "CANARY_NON_SIGV4_REDIRECT_9016"
 
     all_forbidden = [
         bearer_token,
@@ -227,6 +471,7 @@ def test_iceberg_non_sigv4_bearer_and_basic_redaction(
         canary_ns_200,
         canary_extra_500,
         canary_plain_500,
+        canary_redirect,
     ]
 
     proxy = _IcebergFaultProxy(iceberg_rest_endpoint)
@@ -238,6 +483,7 @@ def test_iceberg_non_sigv4_bearer_and_basic_redaction(
             f'username="{basic_user}", password="{basic_pass}"}}]'
         )
         with (
+            _redirect_trap_server() as (trap_url, trap_hits),
             isolated_spark_connect_server(
                 mode="local",
                 envs={
@@ -292,7 +538,7 @@ def test_iceberg_non_sigv4_bearer_and_basic_redaction(
                 proxy.add_fault(
                     "GET",
                     lambda p: p == "/v1/config",
-                    lambda _auth: (
+                    lambda _auth, _headers: (
                         200,
                         "application/json",
                         json.dumps({"overrides": canary_cfg_200, "defaults": {}}).encode("utf-8"),
@@ -309,7 +555,7 @@ def test_iceberg_non_sigv4_bearer_and_basic_redaction(
                 proxy.add_fault(
                     "GET",
                     lambda p: p == "/v1/config",
-                    lambda auth: (
+                    lambda auth, _headers: (
                         500,
                         "text/plain",
                         f"proxy crash echoing {auth} decoded {basic_user_pass} {canary_plain_500}".encode(),
@@ -323,7 +569,7 @@ def test_iceberg_non_sigv4_bearer_and_basic_redaction(
                 proxy.add_fault(
                     "GET",
                     lambda p: p == "/v1/config",
-                    lambda _auth, body=structured_500_body: (500, "application/json", body),
+                    lambda _auth, _headers, body=structured_500_body: (500, "application/json", body),
                 )
                 with pytest.raises(Exception, match=r"500") as exc:
                     spark.sql(f"SHOW NAMESPACES IN {catalog_name}").collect()
@@ -338,7 +584,7 @@ def test_iceberg_non_sigv4_bearer_and_basic_redaction(
                 proxy.add_fault(
                     "GET",
                     lambda p: p.endswith("/namespaces"),
-                    lambda _auth: (
+                    lambda _auth, _headers: (
                         200,
                         "application/json",
                         json.dumps({"namespaces": canary_ns_200}).encode("utf-8"),
@@ -352,7 +598,7 @@ def test_iceberg_non_sigv4_bearer_and_basic_redaction(
                 proxy.add_fault(
                     "GET",
                     lambda p: p.endswith("/namespaces"),
-                    lambda auth: (
+                    lambda auth, _headers: (
                         500,
                         "text/plain",
                         f"namespaces crash echoing {auth} decoded {basic_user_pass} {canary_plain_500}".encode(),
@@ -366,7 +612,7 @@ def test_iceberg_non_sigv4_bearer_and_basic_redaction(
                 proxy.add_fault(
                     "GET",
                     lambda p: p.endswith("/namespaces"),
-                    lambda _auth, body=structured_500_body: (500, "application/json", body),
+                    lambda _auth, _headers, body=structured_500_body: (500, "application/json", body),
                 )
                 with pytest.raises(Exception, match=r"500") as exc:
                     spark.sql(f"SHOW NAMESPACES IN {catalog_name}").collect()
@@ -374,7 +620,23 @@ def test_iceberg_non_sigv4_bearer_and_basic_redaction(
                 assert "[REDACTED]" in msg, msg
                 _assert_absent(msg, all_forbidden)
 
-                # 8. Real container succeeds immediately afterward.
+                # 8. Unconditional Policy::none() redirect blocking on non-SigV4 catalogs.
+                proxy.add_fault(
+                    "GET",
+                    lambda p: p.endswith("/namespaces"),
+                    lambda auth, _headers: (
+                        302,
+                        "text/plain",
+                        f"redirecting {auth} decoded {basic_user_pass}".encode(),
+                        {"Location": f"{trap_url}/exfil?token={canary_redirect}"},
+                    ),
+                )
+                with pytest.raises(Exception, match=r"302") as exc:
+                    spark.sql(f"SHOW NAMESPACES IN {catalog_name}").collect()
+                assert trap_hits == [], f"{catalog_name} unexpectedly followed redirect: {trap_hits}"
+                _assert_absent(str(exc.value), all_forbidden)
+
+                # 9. Real container succeeds immediately afterward.
                 spark.sql(f"SHOW NAMESPACES IN {catalog_name}").collect()
     finally:
         proxy.close()

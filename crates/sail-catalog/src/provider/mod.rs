@@ -11,9 +11,7 @@ pub use namespace::*;
 pub use options::*;
 pub use runtime::*;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
-use sail_common_datafusion::catalog::{
-    DatabaseStatus, ScopedTableStorageCredentials, TableStatus, TableStorageCredentials,
-};
+use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
@@ -21,7 +19,8 @@ use crate::lakehouse::{
     DeltaRatifiedCommitResponse, LakehouseCapability, LakehouseCommitOutcome,
     LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
     LakehouseScanPlanningRequest, LakehouseScanPlanningResponse, ResolveLakehouseTableRequest,
-    TableAccessSession, TableStorageCredentialsRequest, plan_lakehouse_create_from_requirement,
+    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
+    TableStorageCredentialsUpdate, plan_lakehouse_create_from_requirement,
     resolve_lakehouse_table_status,
 };
 
@@ -79,6 +78,12 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
+    /// Whether vended storage credentials are enabled for this catalog.
+    /// Defaults to `false` so ambient environment credentials are used unless explicitly enabled.
+    fn vended_credentials_enabled(&self) -> bool {
+        false
+    }
+
     /// Creates a new database in the catalog.
     async fn create_database(
         &self,
@@ -119,10 +124,10 @@ pub trait CatalogProvider: Send + Sync {
         database: &Namespace,
         table: &str,
         options: CreateTableOptions,
-    ) -> CatalogResult<(TableStatus, Option<Vec<ScopedTableStorageCredentials>>)> {
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         self.create_table(database, table, options)
             .await
-            .map(|status| (status, None))
+            .map(|status| (status, TableStorageCredentialsUpdate::NotLoaded))
     }
 
     /// Register a metadata file on the catalog server and return its current snapshot summary.
@@ -137,17 +142,17 @@ pub trait CatalogProvider: Send + Sync {
         ))
     }
 
-    /// Stage an Iceberg replacement without changing visible catalog or storage state.
+    /// Stage a table replacement without changing visible catalog or storage state.
+    ///
+    /// Returns `Ok(None)` when this catalog does not support staged replacement.
     async fn stage_table_replacement(
         &self,
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         let _ = (database, table, options);
-        Err(CatalogError::UnsupportedCapability(
-            "atomic Iceberg table replacement".to_string(),
-        ))
+        Ok(None)
     }
 
     /// Reserve the staged identity, publish storage, and install prepared status without a

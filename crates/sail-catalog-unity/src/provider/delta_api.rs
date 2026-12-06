@@ -107,23 +107,6 @@ impl<E> ApiRetryError for delta_gen::ApiError<E> {
     }
 }
 
-impl<E> ApiRetryError for r#gen::ApiError<E> {
-    fn status(&self) -> Option<reqwest::StatusCode> {
-        r#gen::ApiError::status(self)
-    }
-
-    fn headers(&self) -> Option<&reqwest::header::HeaderMap> {
-        r#gen::ApiError::headers(self)
-    }
-
-    fn request_error(&self) -> Option<&reqwest::Error> {
-        match self {
-            Self::Request(error) => Some(error),
-            Self::Sign(_) | Self::Response(_) | Self::Unknown(_) => None,
-        }
-    }
-}
-
 /// Computes an exponential backoff duration with small jitter (`0.75..=1.0` of the nominal
 /// schedule) so concurrent callers do not synchronize retries.
 pub(super) fn jittered_backoff(resends: u32) -> Duration {

@@ -307,16 +307,120 @@ impl MaxStat {
     }
 }
 
-/// Generates the expected schema for file statistics.
+/// A physical column selected for Delta file statistics collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedStatsColumn {
+    /// Physical column path segments matching Parquet column paths and `Add.stats` keys.
+    pub physical_path: ColumnName,
+    /// Whether `minValues` / `maxValues` should be collected for this column
+    /// (determined by [`is_skipping_eligible_datatype`]).
+    pub collect_min_max: bool,
+    /// Whether this Delta leaf column is a repeated container (`Array` or `Map`) whose
+    /// Parquet columns live beneath `physical_path`.
+    pub is_repeated_container: bool,
+}
+
+/// Generates the expected physical schema for file statistics (`numRecords`, `tightBounds`,
+/// `nullCount`, `minValues`, `maxValues`).
+///
+/// Field names beneath `nullCount`, `minValues`, and `maxValues` are already physical column
+/// names resolved according to `column_mapping_mode`.
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta-kernel-rs/blob/f105333a003232d7284f1a8f06cca3b6d6b232a9/kernel/src/scan/data_skipping.rs#L79-L124
-pub(crate) fn stats_schema(
+pub fn stats_schema(
     schema: &Schema,
     table_properties: &TableProperties,
     column_mapping_mode: ColumnMappingMode,
     required_physical_columns: &[ColumnName],
-) -> crate::spec::DeltaResult<Schema> {
+) -> DeltaResult<Schema> {
+    build_stats_schema_from_base(base_stats_schema(
+        schema,
+        table_properties,
+        column_mapping_mode,
+        required_physical_columns,
+    ))
+}
+// SPDX-SnippetEnd
+
+/// Generates the physical file statistics schema for every column in `schema` without applying
+/// `dataSkippingStatsColumns` or `dataSkippingNumIndexedCols` truncation.
+///
+/// Used when parsing `Add.stats` for predicate evaluation so predicate-referenced columns
+/// always exist in `stats_parsed` (materializing as `NULL` when absent from a file's JSON).
+pub fn all_columns_stats_schema(
+    schema: &Schema,
+    column_mapping_mode: ColumnMappingMode,
+) -> DeltaResult<Schema> {
+    let mut selector = BaseStatsSelector {
+        column_names: None,
+        n_columns: Some(DataSkippingNumIndexedCols::AllColumns),
+        column_mapping_mode,
+        required_physical_columns: &[],
+        added_columns: 0,
+        logical_path: Vec::new(),
+        physical_path: Vec::new(),
+    };
+    let fields = selector.select_fields(schema);
+    let base = (!fields.is_empty())
+        .then(|| StructType::try_new(fields).ok())
+        .flatten();
+    build_stats_schema_from_base(base)
+}
+
+/// Computes the physical columns selected for Delta file statistics collection from a
+/// non-partition Delta `schema`, `table_properties`, `column_mapping_mode`, and
+/// `required_physical_columns` (e.g. effective clustering columns).
+///
+/// Shares the exact same field-level selection rules as [`stats_schema`]: `Array`, `Map`, and
+/// `Variant` each count as a single Delta column (not by Parquet leaf count),
+/// `dataSkippingStatsColumns` matches case-insensitive prefixes, and `required_physical_columns`
+/// matches case-insensitive exact physical paths.
+pub fn selected_stats_physical_paths(
+    schema: &Schema,
+    table_properties: &TableProperties,
+    column_mapping_mode: ColumnMappingMode,
+    required_physical_columns: &[ColumnName],
+) -> Vec<SelectedStatsColumn> {
+    let Some(base_schema) = base_stats_schema(
+        schema,
+        table_properties,
+        column_mapping_mode,
+        required_physical_columns,
+    ) else {
+        return Vec::new();
+    };
+    let mut selected = Vec::new();
+    let mut prefix = Vec::new();
+    collect_selected_stats_columns(&base_schema, &mut prefix, &mut selected);
+    selected
+}
+
+fn collect_selected_stats_columns(
+    schema: &StructType,
+    prefix: &mut Vec<String>,
+    out: &mut Vec<SelectedStatsColumn>,
+) {
+    for field in schema.fields() {
+        prefix.push(field.name.clone());
+        match field.data_type() {
+            DataType::Struct(inner) => collect_selected_stats_columns(inner, prefix, out),
+            data_type => {
+                out.push(SelectedStatsColumn {
+                    physical_path: ColumnName::new(prefix.iter().cloned()),
+                    collect_min_max: is_skipping_eligible_datatype(data_type, false),
+                    is_repeated_container: matches!(
+                        data_type,
+                        DataType::Array(_) | DataType::Map(_)
+                    ),
+                });
+            }
+        }
+        prefix.pop();
+    }
+}
+
+fn build_stats_schema_from_base(base_schema: Option<StructType>) -> DeltaResult<Schema> {
     let mut fields = Vec::with_capacity(5);
     fields.push(StructField::nullable(
         STATS_FIELD_NUM_RECORDS,
@@ -327,12 +431,7 @@ pub(crate) fn stats_schema(
         DataType::BOOLEAN,
     ));
 
-    if let Some(base_schema) = base_stats_schema(
-        schema,
-        table_properties,
-        column_mapping_mode,
-        required_physical_columns,
-    ) {
+    if let Some(base_schema) = base_schema {
         if let Some(null_count_schema) = null_count_stats_schema(&base_schema) {
             fields.push(StructField::nullable(
                 STATS_FIELD_NULL_COUNT,
@@ -352,7 +451,6 @@ pub(crate) fn stats_schema(
     }
     StructType::try_new(fields)
 }
-// SPDX-SnippetEnd
 
 fn null_count_stats_schema(schema: &StructType) -> Option<StructType> {
     let fields: Vec<StructField> = schema
@@ -370,9 +468,7 @@ fn null_count_stats_schema(schema: &StructType) -> Option<StructType> {
                 name: field.name.clone(),
                 data_type,
                 nullable: true,
-                // Preserve mapping metadata so the selected logical stats schema can be renamed
-                // to the physical paths stored in Add.stats.
-                metadata: field.metadata.clone(),
+                metadata: HashMap::new(),
             })
         })
         .collect();
@@ -411,12 +507,12 @@ impl<'s> BaseStatsSelector<'_, 's> {
                 break;
             }
 
+            let physical_name = field.physical_name(self.column_mapping_mode);
             if track_logical {
                 self.logical_path.push(field.name.as_str());
             }
             if track_physical {
-                self.physical_path
-                    .push(field.physical_name(self.column_mapping_mode));
+                self.physical_path.push(physical_name);
             }
 
             let selected_field = match field.data_type() {
@@ -426,10 +522,10 @@ impl<'s> BaseStatsSelector<'_, 's> {
                         None
                     } else {
                         Some(StructField {
-                            name: field.name.clone(),
+                            name: physical_name.to_string(),
                             data_type: DataType::from(StructType::new_unchecked(inner_fields)),
                             nullable: true,
-                            metadata: field.metadata.clone(),
+                            metadata: HashMap::new(),
                         })
                     }
                 }
@@ -444,17 +540,13 @@ impl<'s> BaseStatsSelector<'_, 's> {
                     let included = included_by_config
                         || (track_physical
                             && self.required_physical_columns.iter().any(|req| {
-                                column_path_starts_with(
-                                    self.physical_path.as_slice(),
-                                    req.path(),
-                                    true,
-                                )
+                                physical_path_eq_ref(self.physical_path.as_slice(), req.path())
                             }));
                     included.then(|| StructField {
-                        name: field.name.clone(),
+                        name: physical_name.to_string(),
                         data_type: data_type.clone(),
                         nullable: true,
-                        metadata: field.metadata.clone(),
+                        metadata: HashMap::new(),
                     })
                 }
             };
@@ -484,11 +576,7 @@ fn base_stats_schema(
     let n_columns = if column_names.is_some() {
         None
     } else {
-        Some(
-            props
-                .data_skipping_num_indexed_cols
-                .unwrap_or(DataSkippingNumIndexedCols::NumColumns(32)),
-        )
+        Some(props.data_skipping_num_indexed_cols())
     };
 
     let mut selector = BaseStatsSelector {
@@ -514,24 +602,18 @@ fn min_max_stats_schema(schema: &StructType) -> Option<StructType> {
         .fields()
         .filter_map(|field| {
             let data_type = match &field.data_type {
-                DataType::Array(_) | DataType::Map(_) | DataType::Variant(_) => return None,
                 DataType::Struct(inner) => {
                     let inner_schema = min_max_stats_schema(inner)?;
                     DataType::from(inner_schema)
                 }
-                DataType::Primitive(p) => {
-                    if is_skipping_eligible_datatype(p) {
-                        field.data_type.clone()
-                    } else {
-                        return None;
-                    }
-                }
+                other if is_skipping_eligible_datatype(other, false) => other.clone(),
+                _ => return None,
             };
             Some(StructField {
                 name: field.name.clone(),
                 data_type,
                 nullable: field.nullable,
-                metadata: field.metadata.clone(),
+                metadata: HashMap::new(),
             })
         })
         .collect();
@@ -543,13 +625,21 @@ fn min_max_stats_schema(schema: &StructType) -> Option<StructType> {
     }
 }
 
+fn physical_path_eq_ref(left: &[&str], right: &[String]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| spark_case_insensitive_name_eq(a, b))
+}
+
 fn should_include_column(column_path: &[&str], column_names: &[ColumnName]) -> bool {
     column_names
         .iter()
         .any(|name| column_path_starts_with(column_path, name.path(), true))
 }
 
-pub(crate) fn column_path_starts_with<A: AsRef<str>>(
+pub fn column_path_starts_with<A: AsRef<str>>(
     column_path: &[A],
     prefix: &[String],
     case_insensitive: bool,
@@ -568,52 +658,70 @@ pub(crate) fn column_path_starts_with<A: AsRef<str>>(
             })
 }
 
-/// Resolve configured logical data-skipping paths to the physical paths written to Parquet and
-/// Add.stats. Unknown or non-struct paths are ignored, matching stats-schema selection.
-pub(crate) fn physical_data_skipping_columns(
-    schema: &StructType,
-    columns: &[ColumnName],
-    mode: ColumnMappingMode,
-) -> Vec<ColumnName> {
-    columns
-        .iter()
-        .filter_map(|column| {
-            if column.path().is_empty() {
-                return None;
-            }
-            let mut current = schema;
-            let mut physical = Vec::with_capacity(column.path().len());
-            for (index, segment) in column.path().iter().enumerate() {
-                let field = current
-                    .fields()
-                    .find(|field| spark_case_insensitive_name_eq(field.name(), segment))?;
-                physical.push(field.physical_name(mode).to_string());
-                if index + 1 < column.path().len() {
-                    let DataType::Struct(children) = field.data_type() else {
-                        return None;
-                    };
-                    current = children;
-                }
-            }
-            Some(ColumnName::new(physical))
-        })
-        .collect()
+/// Returns `true` if `data_type` is eligible for Delta `minValues`/`maxValues` data-skipping
+/// statistics, matching Delta Spark's `SkippingEligibleDataType`.
+///
+/// Eligible types: Numeric (`Byte`, `Short`, `Integer`, `Long`, `Float`, `Double`, `Decimal`),
+/// `Date`, `Timestamp`, `TimestampNtz`, `String`, and `Variant` when `include_variant` is `true`.
+/// `Boolean`, `Binary`, `Array`, `Map`, and `Struct` are not eligible.
+pub fn is_skipping_eligible_datatype(data_type: &DataType, include_variant: bool) -> bool {
+    match data_type {
+        DataType::Primitive(
+            PrimitiveType::Byte
+            | PrimitiveType::Short
+            | PrimitiveType::Integer
+            | PrimitiveType::Long
+            | PrimitiveType::Float
+            | PrimitiveType::Double
+            | PrimitiveType::Decimal(_)
+            | PrimitiveType::Date
+            | PrimitiveType::Timestamp
+            | PrimitiveType::TimestampNtz
+            | PrimitiveType::String,
+        ) => true,
+        DataType::Variant(_) => include_variant,
+        DataType::Primitive(PrimitiveType::Boolean | PrimitiveType::Binary)
+        | DataType::Array(_)
+        | DataType::Map(_)
+        | DataType::Struct(_) => false,
+    }
 }
 
-pub(crate) fn is_skipping_eligible_datatype(data_type: &PrimitiveType) -> bool {
+/// Returns `true` if a Parquet leaf column with `(physical_type, logical_type)` is eligible for
+/// Delta `minValues`/`maxValues` statistics, matching Delta's `SkippingEligibleDataType`.
+///
+/// Includes numeric types (`INT32`/`INT64` integers and decimals, `FLOAT`/`DOUBLE`, `BYTE_ARRAY`
+/// and `FIXED_LEN_BYTE_ARRAY` decimals), `Date`, `Timestamp`, and `String`. Excludes `Boolean`,
+/// `Binary`, `Uuid`, `Time`, `Float16`, `INT96`, `Json`, `Bson`, and `Enum`.
+pub fn is_skipping_eligible_parquet_column(
+    physical_type: parquet::basic::Type,
+    logical_type: Option<&parquet::basic::LogicalType>,
+) -> bool {
+    use parquet::basic::{LogicalType, Type};
+
     matches!(
-        data_type,
-        &PrimitiveType::Byte
-            | &PrimitiveType::Short
-            | &PrimitiveType::Integer
-            | &PrimitiveType::Long
-            | &PrimitiveType::Float
-            | &PrimitiveType::Double
-            | &PrimitiveType::Date
-            | &PrimitiveType::Timestamp
-            | &PrimitiveType::TimestampNtz
-            | &PrimitiveType::String
-            | PrimitiveType::Decimal(_)
+        (physical_type, logical_type),
+        (
+            Type::INT32,
+            None | Some(
+                LogicalType::Integer { .. } | LogicalType::Decimal { .. } | LogicalType::Date,
+            ),
+        ) | (
+            Type::INT64,
+            None | Some(
+                LogicalType::Integer { .. }
+                    | LogicalType::Decimal { .. }
+                    | LogicalType::Timestamp { .. },
+            ),
+        ) | (Type::FLOAT | Type::DOUBLE, None)
+            | (
+                Type::BYTE_ARRAY,
+                Some(LogicalType::String | LogicalType::Decimal { .. }),
+            )
+            | (
+                Type::FIXED_LEN_BYTE_ARRAY,
+                Some(LogicalType::Decimal { .. })
+            )
     )
 }
 

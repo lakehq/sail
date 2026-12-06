@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use super::delta::DeltaCatalogState;
 use super::storage_credential::TableAccessCleanup;
-
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CatalogProviderId(pub String);
 
@@ -499,11 +498,6 @@ impl LakehouseExecutionContext {
         }
     }
 
-    pub fn with_access_cleanup(mut self, cleanup: Option<TableAccessCleanup>) -> Self {
-        self.access_cleanup = cleanup;
-        self
-    }
-
     pub fn catalog_table(&self) -> &[String] {
         &self.catalog_table
     }
@@ -605,10 +599,11 @@ mod tests {
     }
 
     #[test]
-    fn access_cleanup_is_transparent_to_equality_hash_debug_and_serde() {
+    fn execution_context_round_trips_serde_equality_and_hash() {
         use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
 
-        let plain = LakehouseExecutionContext::catalog_table_context(
+        let context = LakehouseExecutionContext::catalog_table_context(
             CatalogProviderId("catalog".to_string()),
             vec!["catalog".to_string(), "ns".to_string(), "tbl".to_string()],
             CatalogTableIdentity {
@@ -624,24 +619,16 @@ mod tests {
             },
             ScanAuthority::ClientLakeSource,
         );
-        let with_cleanup = plain
-            .clone()
-            .with_access_cleanup(Some(TableAccessCleanup::new(|| {})));
 
-        assert_eq!(plain, with_cleanup);
-        assert_eq!(plain.partial_cmp(&with_cleanup), Some(Ordering::Equal));
-        assert_eq!(format!("{plain:?}"), format!("{with_cleanup:?}"));
+        let json = serde_json::to_string(&context).unwrap();
+        let decoded: LakehouseExecutionContext = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, context);
 
         let hash_of = |value: &LakehouseExecutionContext| {
             let mut hasher = DefaultHasher::new();
             value.hash(&mut hasher);
             hasher.finish()
         };
-        assert_eq!(hash_of(&plain), hash_of(&with_cleanup));
-
-        let json = serde_json::to_string(&with_cleanup).unwrap();
-        let decoded: LakehouseExecutionContext = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, plain);
-        assert!(decoded.access_cleanup.is_none());
+        assert_eq!(hash_of(&decoded), hash_of(&context));
     }
 }

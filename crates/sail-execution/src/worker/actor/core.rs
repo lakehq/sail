@@ -44,6 +44,7 @@ impl Actor for WorkerActor {
                 flight_initial_connection_window_size: options
                     .shuffle_backend
                     .flight_initial_connection_window_size(),
+                runtime: options.runtime.clone(),
             },
         );
         let metrics_client = driver_client_set.core.clone();
@@ -101,6 +102,7 @@ impl Actor for WorkerActor {
         let task_runner = ctx
             .children_mut()
             .spawn::<TaskRunnerActor>(TaskRunnerComponents {
+                runtime: self.options.runtime.clone(),
                 session_id: self.options.session_id.clone(),
                 extensions: TaskRunnerExtensions {
                     local_streams,
@@ -114,7 +116,6 @@ impl Actor for WorkerActor {
                     worker,
                     peers: Box::new(PeerTracker::new(PeerTrackerOptions::from(&self.options))),
                     retry_strategy: self.options.rpc_retry_strategy.clone(),
-                    runtime: self.options.runtime.clone(),
                     context: self.options.session.task_ctx(),
                 },
             });
@@ -130,6 +131,7 @@ impl Actor for WorkerActor {
                 Self::serve(
                     ctx.handle().clone(),
                     task_runner,
+                    self.options.runtime.clone(),
                     addr,
                     self.options.shuffle_backend.flight_compression(),
                 )

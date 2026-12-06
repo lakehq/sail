@@ -20,7 +20,9 @@ use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
-use sail_cache::scope::try_listing_table_ref_for_prefix;
+use sail_cache::scope::{
+    try_listing_table_ref_for_prefix, try_listing_table_ref_for_prefix_with_version,
+};
 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
@@ -257,31 +259,36 @@ pub(super) async fn list_with_cache<'b>(
         Some(cache) => {
             let filter_prefix = prefix.is_some().then(|| full_prefix.clone());
 
-            let cached_base =
-                try_listing_table_ref_for_prefix(object_store_url, table_base_path, ctx).and_then(
-                    |table_ref| {
-                        let table_scoped_base_path = TableScopedPath {
-                            table: Some(table_ref),
-                            path: table_base_path.clone(),
-                        };
-                        cache.get(&table_scoped_base_path)
-                    },
-                );
+            let (pre_policy_version, pre_is_route_scoped, list_table_ref) =
+                try_listing_table_ref_for_prefix_with_version(object_store_url, &full_prefix, ctx);
+
+            let cached_base = if let Some(ref list_ref) = list_table_ref
+                && (full_prefix == *table_base_path
+                    || try_listing_table_ref_for_prefix(object_store_url, table_base_path, ctx)
+                        .as_ref()
+                        == Some(list_ref))
+            {
+                let table_scoped_base_path = TableScopedPath {
+                    table: Some(list_ref.clone()),
+                    path: table_base_path.clone(),
+                };
+                cache.get(&table_scoped_base_path)
+            } else {
+                None
+            };
 
             let vec = if let Some(cached) = cached_base {
                 debug!("Hit list files cache");
                 cached.files_matching_prefix(&filter_prefix)
             } else if full_prefix != *table_base_path
-                && let Some(cached) =
-                    try_listing_table_ref_for_prefix(object_store_url, &full_prefix, ctx).and_then(
-                        |table_ref| {
-                            let table_scoped_list_path = TableScopedPath {
-                                table: Some(table_ref),
-                                path: full_prefix.clone(),
-                            };
-                            cache.get(&table_scoped_list_path)
-                        },
-                    )
+                && let Some(ref list_ref) = list_table_ref
+                && let Some(cached) = {
+                    let table_scoped_list_path = TableScopedPath {
+                        table: Some(list_ref.clone()),
+                        path: full_prefix.clone(),
+                    };
+                    cache.get(&table_scoped_list_path)
+                }
             {
                 debug!("Hit list files cache for requested path");
                 cached.files_matching_prefix(&None)
@@ -293,14 +300,23 @@ pub(super) async fn list_with_cache<'b>(
                 vec.shrink_to_fit(); // Right-size before caching
                 let cached: CachedFileList = vec.into();
                 let result = cached.files_matching_prefix(&None);
-                if let Some(table_ref) =
-                    try_listing_table_ref_for_prefix(object_store_url, &full_prefix, ctx)
-                {
-                    let table_scoped_list_path = TableScopedPath {
-                        table: Some(table_ref),
-                        path: full_prefix,
-                    };
-                    cache.put(&table_scoped_list_path, cached);
+                if let Some(table_ref) = list_table_ref {
+                    let (post_policy_version, _, post_table_ref) =
+                        try_listing_table_ref_for_prefix_with_version(
+                            object_store_url,
+                            &full_prefix,
+                            ctx,
+                        );
+                    if (pre_policy_version | post_policy_version) & 1 == 0
+                        && post_table_ref.as_ref() == Some(&table_ref)
+                        && (pre_is_route_scoped || post_policy_version == pre_policy_version)
+                    {
+                        let table_scoped_list_path = TableScopedPath {
+                            table: Some(table_ref),
+                            path: full_prefix,
+                        };
+                        cache.put(&table_scoped_list_path, cached);
+                    }
                 }
                 result
             };

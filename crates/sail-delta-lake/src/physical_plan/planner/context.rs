@@ -9,7 +9,7 @@ use datafusion::common::{DataFusionError, Result};
 use object_store::ObjectStore;
 use sail_common_datafusion::catalog::{CatalogTableColumnIdentity, LakehouseExecutionContext};
 use sail_common_datafusion::command::CommandOutput;
-use sail_common_datafusion::datasource::PhysicalSinkMode;
+use sail_common_datafusion::datasource::{PhysicalSinkMode, TableDefinitionReplace};
 use url::Url;
 
 use super::log_segment::LogSegmentFiles;
@@ -64,6 +64,9 @@ pub struct DeltaPlannerConfig {
     pub create_actions: Option<(Protocol, Metadata)>,
     /// Whether the statement read its own target table at the current snapshot.
     pub reads_target_table: bool,
+    /// Table definition replacement metadata for `REPLACE TABLE ... AS SELECT`,
+    /// `CREATE OR REPLACE TABLE ... AS SELECT`, and DataFrameWriterV2 `replace` / `createOrReplace`.
+    pub table_definition_replace: Option<TableDefinitionReplace>,
 }
 
 impl DeltaPlannerConfig {
@@ -95,6 +98,7 @@ impl DeltaPlannerConfig {
             replace_table: false,
             create_actions: None,
             reads_target_table: false,
+            table_definition_replace: None,
         }
     }
 
@@ -172,6 +176,14 @@ impl DeltaPlannerConfig {
 
     pub fn with_reads_target_table(mut self, reads_target_table: bool) -> Self {
         self.reads_target_table = reads_target_table;
+        self
+    }
+
+    pub fn with_table_definition_replace(
+        mut self,
+        table_definition_replace: Option<TableDefinitionReplace>,
+    ) -> Self {
+        self.table_definition_replace = table_definition_replace;
         self
     }
 }
@@ -296,15 +308,33 @@ impl<'a> PlannerContext<'a> {
         sink_mode: &PhysicalSinkMode,
         operation_override: Option<crate::spec::DeltaOperation>,
     ) -> Result<DeltaWriteContext> {
-        let options = DeltaWriterExecOptions::from(self.options().clone())
+        self.prepare_write_context_for_snapshot(
+            self.table_snapshot(),
+            input_schema,
+            sink_mode,
+            operation_override,
+            false,
+        )
+    }
+
+    pub fn prepare_write_context_for_snapshot(
+        &self,
+        table_snapshot: Option<&Arc<DeltaSnapshot>>,
+        input_schema: &SchemaRef,
+        sink_mode: &PhysicalSinkMode,
+        operation_override: Option<crate::spec::DeltaOperation>,
+        change_data_row_tags: bool,
+    ) -> Result<DeltaWriteContext> {
+        let mut options = DeltaWriterExecOptions::from(self.options().clone())
             .with_generation_expressions(self.generation_expressions().clone())
             .with_default_expressions(self.default_expressions().clone())
             .with_target_nullability(self.target_nullability().clone())
             .with_identity_columns(self.identity_columns().clone());
+        options.change_data_row_tags = change_data_row_tags;
         let input_schema = self.metadata_schema().unwrap_or(input_schema);
         let mut context = prepare_delta_write_context(
             self.table_url(),
-            self.table_snapshot().map(|snapshot| snapshot.as_ref()),
+            table_snapshot,
             &options,
             self.metadata_configuration(),
             self.partition_columns(),
@@ -313,6 +343,7 @@ impl<'a> PlannerContext<'a> {
             input_schema,
             self.config.create_actions.as_ref(),
             operation_override,
+            self.config.table_definition_replace.as_ref(),
         )?;
         self.configure_write_commit(&mut context.commit_context);
         if let (Some(replacement), Some(snapshot)) =
@@ -320,6 +351,7 @@ impl<'a> PlannerContext<'a> {
         {
             replacement.apply(&mut context, snapshot, self.table_url())?;
         } else if self.config.replace_table
+            && self.config.table_definition_replace.is_none()
             && let Some(snapshot) = self.table_snapshot()
         {
             let mut protocol = None;

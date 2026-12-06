@@ -9,13 +9,12 @@ use datafusion::catalog::Session;
 use datafusion::execution::TaskContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::prelude::SessionConfig;
 use datafusion_common::{Result, not_impl_err};
 
 use crate::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
 use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
 use crate::datasource::{
-    DataSource, DeleteInfo, MergeInfo, RowLevelTarget, SourceInfo, UpdateInfo,
+    DataSource, DeleteInfo, MergeInfo, OptionLayer, RowLevelTarget, SourceInfo, UpdateInfo,
 };
 use crate::lakeprocedure::LakeProcedureProvider;
 use crate::lakerelation::LakeRelationProvider;
@@ -51,7 +50,7 @@ pub struct LakeSourceClone {
 
 /// A column definition used when catalog DDL asks a lake source to create
 /// storage metadata before registering the catalog object.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub struct LakeSourceCreateTableColumn {
     pub metadata: std::collections::BTreeMap<String, String>,
     pub name: String,
@@ -212,6 +211,12 @@ pub trait LakeSource: DataSource {
         !self.selects_table_version(options)
     }
 
+    /// Returns whether CTAS writes can be pre-staged in the catalog before physical planning
+    /// for the given session and write options.
+    fn supports_staged_ctas(&self, _ctx: &dyn Session, _options: &[OptionLayer]) -> Result<bool> {
+        Ok(false)
+    }
+
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
         None
     }
@@ -243,11 +248,10 @@ pub trait LakeSource: DataSource {
     /// at DDL time can keep the default no-op.
     async fn create_table_metadata(
         &self,
-        runtime_env: Arc<RuntimeEnv>,
-        config: &SessionConfig,
+        ctx: &TaskContext,
         info: LakeSourceCreateTableInfo,
     ) -> Result<LakeSourceCreateTableResult> {
-        let _ = (runtime_env, config, info);
+        let _ = (ctx, info);
         Ok(LakeSourceCreateTableResult::default())
     }
 

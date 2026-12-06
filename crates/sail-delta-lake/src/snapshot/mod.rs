@@ -38,13 +38,12 @@ use crate::spec::fields::{
 };
 use crate::spec::{
     Add, ColumnMappingMode, CommitConflictError, DeltaError as DeltaTableError, DeltaResult,
-    DomainMetadata, Metadata, Protocol, Remove, SchemaRef, StructType, TableFeature,
-    TableProperties, Transaction, TransactionError, VersionChecksum, contains_timestampntz,
-    contains_variant,
+    DomainMetadata, Metadata, Protocol, ROW_TRACKING_DOMAIN_NAME, Remove, SchemaRef, StructType,
+    TableFeature, TableProperties, Transaction, TransactionError, VersionChecksum,
+    contains_timestampntz, contains_variant, parse_row_id_high_water_mark,
 };
 use crate::table::{
     ChangeDataFeedSupport, ChangeDataFeedToken, ColumnMappingToken, DeletionVectorToken,
-    EnabledRowTrackingToken, RowTrackingToken, SupportedRowTrackingToken,
 };
 
 mod config;
@@ -456,7 +455,10 @@ impl DeltaSnapshot {
     }
 
     pub fn effective_column_mapping_mode(&self) -> ColumnMappingMode {
-        effective_column_mapping_mode_arrow(self.schema(), self.column_mapping_mode())
+        effective_column_mapping_mode_arrow(
+            self.schema(),
+            self.table_properties.column_mapping_mode,
+        )
     }
 
     pub fn logical_arrow_schema(&self) -> DeltaResult<ArrowSchemaRef> {
@@ -861,110 +863,15 @@ impl DeltaSnapshot {
         }
     }
 
-    /// Inspect the Row Tracking state of this snapshot and return the appropriate
-    /// [`RowTrackingToken`] variant.
-    ///
-    /// Callers must match on the returned value to determine whether row-ID assignment
-    /// is permitted, suspended, or unsupported.
-    pub fn get_row_tracking_state(&self) -> DeltaResult<RowTrackingToken> {
-        use crate::transaction::row_tracking::{
-            ENABLE_ROW_TRACKING, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-            MATERIALIZED_ROW_ID_COLUMN_NAME, ROW_TRACKING_SUSPENDED,
-        };
-
-        let config = self.metadata().configuration();
-        let tracking_supported = self
-            .protocol()
-            .supports_writer_feature(&TableFeature::RowTracking);
-        let domain_metadata_supported = self.protocol().supports_domain_metadata();
-        let tracking_enabled = config
-            .get(ENABLE_ROW_TRACKING)
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        let tracking_suspended = config
-            .get(ROW_TRACKING_SUSPENDED)
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-
-        if tracking_enabled && !tracking_supported {
-            return Err(DeltaTableError::generic(
-                "delta.enableRowTracking = true requires the rowTracking writer feature",
-            ));
-        }
-        if tracking_supported && !domain_metadata_supported {
-            return Err(DeltaTableError::generic(
-                "rowTracking requires the domainMetadata writer feature",
-            ));
-        }
-        if tracking_enabled && tracking_suspended {
-            return Err(DeltaTableError::generic(
-                "delta.enableRowTracking cannot be combined with delta.rowTrackingSuspended = true",
-            ));
-        }
-        if tracking_enabled {
-            for key in [
-                MATERIALIZED_ROW_ID_COLUMN_NAME,
-                MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-            ] {
-                if config
-                    .get(key)
-                    .map(|value| value.trim().is_empty())
-                    .unwrap_or(true)
-                {
-                    return Err(DeltaTableError::generic(format!(
-                        "{key} is required when delta.enableRowTracking = true"
-                    )));
-                }
-            }
-            if config.get(MATERIALIZED_ROW_ID_COLUMN_NAME)
-                == config.get(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME)
-            {
-                return Err(DeltaTableError::generic(format!(
-                    "Table properties {MATERIALIZED_ROW_ID_COLUMN_NAME} and \
-                     {MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME} must not have the same column name"
-                )));
-            }
-            if self
-                .adds
-                .iter()
-                .any(|add| add.base_row_id.is_none() || add.default_row_commit_version.is_none())
-            {
-                return Err(DeltaTableError::generic(
-                    "enabled row tracking requires all active Add actions to carry baseRowId and defaultRowCommitVersion",
-                ));
-            }
-        }
-
-        let next_row_id = match self.row_tracking_high_water_mark()? {
-            Some(value) => value
-                .checked_add(1)
-                .ok_or_else(|| DeltaTableError::generic("Row ID high-water mark overflow"))?,
-            None => 0,
-        };
-
-        if tracking_supported && tracking_suspended {
-            Ok(RowTrackingToken::Suspended)
-        } else if tracking_enabled {
-            Ok(RowTrackingToken::Enabled(EnabledRowTrackingToken {
-                next_row_id,
-            }))
-        } else if tracking_supported {
-            Ok(RowTrackingToken::SupportedOnly(SupportedRowTrackingToken {
-                next_row_id,
-            }))
-        } else {
-            Ok(RowTrackingToken::Unsupported)
-        }
-    }
-
     pub(crate) fn row_tracking_high_water_mark(&self) -> DeltaResult<Option<i64>> {
         let Some(domain) = self
             .domain_metadata()
-            .get(crate::transaction::row_tracking::ROW_TRACKING_DOMAIN)
+            .get(ROW_TRACKING_DOMAIN_NAME)
             .filter(|domain| !domain.removed)
         else {
             return Ok(None);
         };
-        crate::transaction::row_tracking::parse_row_id_high_water_mark(&domain.configuration)
-            .map(Some)
+        parse_row_id_high_water_mark(domain).map(Some)
     }
 }
 
@@ -1053,7 +960,7 @@ mod tests {
         DomainMetadata, Metadata, MetadataValue, Protocol, StorageType, StructField, StructType,
         TableFeature, TableProperties,
     };
-    use crate::table::{ChangeDataFeedSupport, RowTrackingToken};
+    use crate::table::ChangeDataFeedSupport;
 
     #[expect(clippy::unwrap_used)]
     fn test_metadata(
@@ -1524,132 +1431,6 @@ mod tests {
             metadata.rows[0].group_values,
             vec![ScalarValue::Utf8(Some("fb".to_string()))]
         );
-    }
-
-    #[test]
-    #[expect(clippy::unwrap_used)]
-    fn row_tracking_state_uses_protocol_features_and_domain_high_water_mark() {
-        let protocol = Protocol::new(
-            1,
-            7,
-            None,
-            Some(vec![
-                TableFeature::RowTracking,
-                TableFeature::DomainMetadata,
-            ]),
-        );
-        let metadata = test_metadata([
-            ("delta.enableRowTracking", "true"),
-            (
-                "delta.rowTracking.materializedRowIdColumnName",
-                "_metadata.row_id",
-            ),
-            (
-                "delta.rowTracking.materializedRowCommitVersionColumnName",
-                "_metadata.row_commit_version",
-            ),
-        ]);
-        let snapshot = test_snapshot_with_adds(
-            protocol,
-            metadata,
-            vec![DomainMetadata {
-                domain: "delta.rowTracking".to_string(),
-                configuration: r#"{"rowIdHighWaterMark":42}"#.to_string(),
-                removed: false,
-            }],
-            vec![Add {
-                path: "part-000.parquet".to_string(),
-                partition_values: HashMap::new(),
-                size: 1,
-                modification_time: 0,
-                data_change: true,
-                stats: None,
-                tags: None,
-                deletion_vector: None,
-                base_row_id: Some(0),
-                default_row_commit_version: Some(0),
-                clustering_provider: None,
-                commit_version: None,
-                commit_timestamp: None,
-            }],
-        );
-
-        let next_row_id = match snapshot.get_row_tracking_state().unwrap() {
-            RowTrackingToken::Enabled(token) => Some(token.next_row_id),
-            _ => None,
-        };
-
-        assert_eq!(next_row_id, Some(43));
-    }
-
-    #[test]
-    fn enabled_row_tracking_requires_materialized_column_configuration() {
-        let protocol = Protocol::new(
-            1,
-            7,
-            None,
-            Some(vec![
-                TableFeature::RowTracking,
-                TableFeature::DomainMetadata,
-            ]),
-        );
-        let snapshot = test_snapshot(
-            protocol,
-            test_metadata([("delta.enableRowTracking", "true")]),
-            Vec::new(),
-        );
-
-        assert!(snapshot.get_row_tracking_state().is_err());
-    }
-
-    #[test]
-    fn enabled_row_tracking_requires_active_files_to_carry_row_metadata() {
-        let protocol = Protocol::new(
-            1,
-            7,
-            None,
-            Some(vec![
-                TableFeature::RowTracking,
-                TableFeature::DomainMetadata,
-            ]),
-        );
-        let metadata = test_metadata([
-            ("delta.enableRowTracking", "true"),
-            (
-                "delta.rowTracking.materializedRowIdColumnName",
-                "_metadata.row_id",
-            ),
-            (
-                "delta.rowTracking.materializedRowCommitVersionColumnName",
-                "_metadata.row_commit_version",
-            ),
-        ]);
-        let snapshot = test_snapshot_with_adds(
-            protocol,
-            metadata,
-            vec![DomainMetadata {
-                domain: "delta.rowTracking".to_string(),
-                configuration: r#"{"rowIdHighWaterMark":42}"#.to_string(),
-                removed: false,
-            }],
-            vec![Add {
-                path: "part-000.parquet".to_string(),
-                partition_values: HashMap::new(),
-                size: 1,
-                modification_time: 0,
-                data_change: true,
-                stats: None,
-                tags: None,
-                deletion_vector: None,
-                base_row_id: None,
-                default_row_commit_version: Some(0),
-                clustering_provider: None,
-                commit_version: None,
-                commit_timestamp: None,
-            }],
-        );
-
-        assert!(snapshot.get_row_tracking_state().is_err());
     }
 
     #[test]

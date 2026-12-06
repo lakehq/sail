@@ -9,6 +9,7 @@ use datafusion_common::{DataFusionError, Result, plan_err};
 use object_store::ObjectStoreExt;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
+use sail_common::runtime::HandleExt;
 use sail_common_datafusion::catalog::{ReplacementAuthority, TableReplacement};
 use sail_common_datafusion::error::CommitRequiresReplanningError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -1096,7 +1097,10 @@ async fn publish_rest_replacement_snapshot(
             DataFusionError::Plan("Missing REST replacement execution binding".into())
         })?;
     // This task owns publication and cleanup. A cancelled caller cannot delete committed manifests.
-    tokio::spawn(async move {
+    context
+        .runtime_handle()
+        .primary()
+        .spawn_detached(async move {
         snapshot.publication_started();
         match commit_catalog_updates(&manager, &replacement.catalog.catalog_table, &execution, requirements, updates).await {
             Ok(CatalogCommitOutcome::Committed(response)) => {
@@ -1253,7 +1257,8 @@ pub(crate) async fn commit_empty_replacement(
                     .runtime_env()
                     .object_store_registry
                     .get_store(&table_url)?;
-                let store = StoreContext::new(object_store, &table_url)?;
+                let store = StoreContext::new(object_store, &table_url)?
+                    .with_runtime(context.try_runtime_handle());
                 return publish_rest_replacement_snapshot(
                     context,
                     &table_url,
@@ -1379,7 +1384,7 @@ pub(crate) async fn commit_empty_replacement(
                 }
             }
         }
-        ReplacementAuthority::Path { .. } | ReplacementAuthority::DeltaInPlaceReplace { .. } => {
+        ReplacementAuthority::Path { .. } => {
             plan_err!("empty Iceberg table replacement requires catalog authority")
         }
     }
@@ -1433,7 +1438,6 @@ mod tests {
             properties: vec![("owner".into(), "old".into())],
             property_updates: vec![("owner".into(), "new".into())],
             is_external: true,
-            initial_credentials: None,
         }
     }
 
@@ -2102,7 +2106,6 @@ mod tests {
                     properties: vec![],
                     is_external: true,
                     is_write_precondition: true,
-                    staged: None,
                 };
                 let input =
                     ArrowSchema::new(vec![Field::new("replacement", DataType::Int64, false)]);
@@ -2143,7 +2146,9 @@ mod tests {
                 };
                 let staged = manager
                     .stage_table_replacement(&["t"], options.clone())
-                    .await?;
+                    .await?
+                    .ok_or("expected staged replacement")?
+                    .replacement;
                 let replacement = prepare_replacement(
                     &url,
                     staged,
@@ -2413,7 +2418,6 @@ mod tests {
                 properties: vec![],
                 is_external: true,
                 is_write_precondition: true,
-                staged: None,
             };
             provider
                 .create_table(&namespace, "t", options.clone())
@@ -2472,7 +2476,11 @@ mod tests {
             if let Some(codec) = replacement_codec {
                 options.properties.push(("write.metadata.compression-codec".into(), codec.into()));
             }
-            let staged = manager.stage_table_replacement(&["t"], options).await?;
+            let staged = manager
+                .stage_table_replacement(&["t"], options)
+                .await?
+                .ok_or("expected staged replacement")?
+                .replacement;
             let input = ArrowSchema::new(vec![Field::new("replacement", DataType::Int64, false)]);
             let replacement = prepare_replacement(
                 &url,

@@ -49,6 +49,7 @@ from botocore.exceptions import ClientError
 
 from pysail.testing._dev.containers.cloud_storage import (
     namespaced_s3_proxy,
+    read_request_body,
     s3_passthrough_proxy,
     serve_local_http,
 )
@@ -128,6 +129,8 @@ class _TableVendPolicy:
     fail_stage_create_status: int | None = None
     # Inject a custom (status, error_type, message) on stage-create POST /tables.
     fail_stage_create_error: tuple[int, str, str] | None = None
+    # Inject a raw (status, content_type, body) on non-staged POST /tables.
+    fail_create_table_raw: tuple[int, str, bytes] | None = None
     # Inject a custom (status, error_type, message) on GET /tables/{table}.
     fail_load_table: tuple[int, str, str] | None = None
     # Return raw malformed HTTP 200 bytes on GET /tables/{table} or GET /tables/{table}/credentials.
@@ -162,6 +165,8 @@ class _VendingProxy:
         *,
         endpoints_mode: EndpointsMode = "advertised",
         default_vend_mode: VendMode = "storage_credentials",
+        default_root_valid: bool = True,
+        always_vend: bool = False,
         config_defaults: Mapping[str, str] | None = None,
         config_overrides: Mapping[str, str] | None = None,
         namespace_prefix: str = "",
@@ -171,6 +176,8 @@ class _VendingProxy:
         self.s3_endpoint = s3_endpoint
         self.endpoints_mode: EndpointsMode = endpoints_mode
         self.default_vend_mode: VendMode = default_vend_mode
+        self.default_root_valid = default_root_valid
+        self.always_vend = always_vend
         self.config_defaults: dict[str, str] = dict(config_defaults or {})
         self.config_overrides: dict[str, str] = dict(config_overrides or {})
         self.namespace_prefix = namespace_prefix
@@ -179,6 +186,8 @@ class _VendingProxy:
         self._policies: dict[str, _TableVendPolicy] = {}
         self._table_locations: dict[tuple[str, str], str] = {}
         self._register_malformed_200_body: bytes | None = None
+        self._register_faults: dict[str, tuple[int, str, bytes]] = {}
+        self._namespace_create_faults: dict[str, tuple[int, str, bytes]] = {}
 
     def set_register_malformed_200_body(self, body: bytes | None) -> None:
         with self._lock:
@@ -189,6 +198,30 @@ class _VendingProxy:
             body = self._register_malformed_200_body
             self._register_malformed_200_body = None
             return body
+
+    def set_register_fault(self, table: str, fault: tuple[int, str, bytes]) -> None:
+        with self._lock:
+            self._register_faults[table] = fault
+
+    def clear_register_fault(self, table: str) -> None:
+        with self._lock:
+            self._register_faults.pop(table, None)
+
+    def get_register_fault(self, table: str) -> tuple[int, str, bytes] | None:
+        with self._lock:
+            return self._register_faults.get(table)
+
+    def set_namespace_create_fault(self, namespace: str, fault: tuple[int, str, bytes]) -> None:
+        with self._lock:
+            self._namespace_create_faults[namespace] = fault
+
+    def clear_namespace_create_fault(self, namespace: str) -> None:
+        with self._lock:
+            self._namespace_create_faults.pop(namespace, None)
+
+    def get_namespace_create_fault(self, namespace: str) -> tuple[int, str, bytes] | None:
+        with self._lock:
+            return self._namespace_create_faults.get(namespace)
 
     def mark(self) -> int:
         with self._lock:
@@ -211,7 +244,7 @@ class _VendingProxy:
             policy = self._policies.get(table)
             if policy is not None:
                 return policy
-        return _TableVendPolicy(mode=self.default_vend_mode)
+        return _TableVendPolicy(mode=self.default_vend_mode, root_valid=self.default_root_valid)
 
     def should_hide_table_for_race(self, table: str) -> bool:
         with self._lock:
@@ -353,14 +386,17 @@ class _VendingProxy:
         if isinstance(payload.get("config"), dict):
             payload["config"].pop("s3.endpoint", None)
 
-        if access_delegation != DELEGATION_VALUE or not isinstance(location, str):
+        has_vended_delegation = access_delegation is not None and DELEGATION_VALUE in {
+            token.strip() for token in access_delegation.split(",")
+        }
+        if (not self.always_vend and not has_vended_delegation) or not isinstance(location, str):
             payload.pop("storage-credentials", None)
             return payload, False
 
         with self._lock:
             policy = self._policies.get(table)
             if policy is None:
-                policy = _TableVendPolicy(mode=self.default_vend_mode)
+                policy = _TableVendPolicy(mode=self.default_vend_mode, root_valid=self.default_root_valid)
             if policy.mode == "none":
                 payload.pop("storage-credentials", None)
                 return payload, False
@@ -646,6 +682,8 @@ def _vending_proxy(
     *,
     endpoints_mode: EndpointsMode = "advertised",
     default_vend_mode: VendMode = "storage_credentials",
+    default_root_valid: bool = True,
+    always_vend: bool = False,
     config_defaults: Mapping[str, str] | None = None,
     config_overrides: Mapping[str, str] | None = None,
     namespace_prefix: str = "",
@@ -655,20 +693,43 @@ def _vending_proxy(
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def _send_json(self, status: int, content: bytes, *, head_only: bool = False) -> None:
+        def _send_raw(
+            self,
+            status: int,
+            content_type: str,
+            content: bytes,
+            *,
+            head_only: bool = False,
+        ) -> None:
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
             if not head_only and content:
                 self.wfile.write(content)
+
+        def _send_json(self, status: int, content: bytes, *, head_only: bool = False) -> None:
+            self._send_raw(status, "application/json", content, head_only=head_only)
 
         def _check_injected_fault(
             self,
             proxy: _VendingProxy,
             parts: list[str],
             parsed_body: Any,
-        ) -> tuple[int, bytes] | None:
+        ) -> tuple[int, str, bytes] | None:
+            # Namespace creation fault injection (POST /v1/namespaces).
+            if (
+                self.command == "POST"
+                and parts == ["v1", "namespaces"]
+                and isinstance(parsed_body, dict)
+                and isinstance(parsed_body.get("namespace"), list)
+                and parsed_body["namespace"]
+            ):
+                ns_name = str(parsed_body["namespace"][0])
+                ns_fault = proxy.get_namespace_create_fault(ns_name)
+                if ns_fault is not None:
+                    return ns_fault
+
             # loadTable error or malformed-200 fault injection.
             if (
                 self.command == "GET"
@@ -685,16 +746,16 @@ def _vending_proxy(
                             "code": 404,
                         }
                     }
-                    return 404, json.dumps(err_obj).encode()
+                    return 404, "application/json", json.dumps(err_obj).encode()
                 policy = proxy.get_policy(parts[4])
                 if policy.load_table_malformed_200_body is not None:
-                    return 200, policy.load_table_malformed_200_body
+                    return 200, "application/json", policy.load_table_malformed_200_body
                 if policy.fail_load_table is not None:
                     code, err_type, msg = policy.fail_load_table
                     err_obj = {"error": {"message": msg, "type": err_type, "code": code}}
-                    return code, json.dumps(err_obj).encode()
+                    return code, "application/json", json.dumps(err_obj).encode()
 
-            # register_table malformed-200 fault injection.
+            # register_table fault or malformed-200 injection.
             if (
                 self.command == "POST"
                 and len(parts) == 4
@@ -702,9 +763,28 @@ def _vending_proxy(
                 and parts[1] == "namespaces"
                 and parts[3] == "register"
             ):
+                if isinstance(parsed_body, dict) and isinstance(parsed_body.get("name"), str):
+                    reg_fault = proxy.get_register_fault(parsed_body["name"])
+                    if reg_fault is not None:
+                        return reg_fault
                 raw_body = proxy.pop_register_malformed_200_body()
                 if raw_body is not None:
-                    return 200, raw_body
+                    return 200, "application/json", raw_body
+
+            # Non-staged createTable fault injection (POST /v1/namespaces/{ns}/tables).
+            if (
+                self.command == "POST"
+                and len(parts) == 4
+                and parts[0] == "v1"
+                and parts[1] == "namespaces"
+                and parts[3] == "tables"
+                and isinstance(parsed_body, dict)
+                and parsed_body.get("stage-create") is not True
+                and isinstance(parsed_body.get("name"), str)
+            ):
+                policy = proxy.get_policy(parsed_body["name"])
+                if policy.fail_create_table_raw is not None:
+                    return policy.fail_create_table_raw
 
             # Stage-create fault injection.
             if (
@@ -723,14 +803,14 @@ def _vending_proxy(
                 if policy.fail_stage_create_error is not None:
                     code, err_type, msg = policy.fail_stage_create_error
                     err_obj = {"error": {"message": msg, "type": err_type, "code": code}}
-                    return code, json.dumps(err_obj).encode()
+                    return code, "application/json", json.dumps(err_obj).encode()
                 if policy.fail_stage_create_status is not None:
                     code = policy.fail_stage_create_status
                     err_type = "AlreadyExistsException" if code == 409 else "ServiceUnavailableException"
                     err_obj = {
                         "error": {"message": f"Injected stage-create failure ({code})", "type": err_type, "code": code}
                     }
-                    return code, json.dumps(err_obj).encode()
+                    return code, "application/json", json.dumps(err_obj).encode()
 
             # Table commit fault injection (POST /tables/{table} or POST /transactions/commit).
             if (
@@ -750,7 +830,7 @@ def _vending_proxy(
                             "code": code,
                         }
                     }
-                    return code, json.dumps(err_obj).encode()
+                    return code, "application/json", json.dumps(err_obj).encode()
             if self.command == "POST" and parts == ["v1", "transactions", "commit"] and isinstance(parsed_body, dict):
                 for change in parsed_body.get("table-changes") or []:
                     name = change.get("identifier", {}).get("name")
@@ -765,7 +845,7 @@ def _vending_proxy(
                                     "code": code,
                                 }
                             }
-                            return code, json.dumps(err_obj).encode()
+                            return code, "application/json", json.dumps(err_obj).encode()
             return None
 
         def _handle(self) -> None:
@@ -796,9 +876,9 @@ def _vending_proxy(
 
             fault = self._check_injected_fault(proxy, parts, parsed_body)
             if fault is not None:
-                status, raw_content = fault
+                status, content_type, raw_content = fault
                 proxy.record(_RecordedRequest(self.command, clean_path, parsed_body, status, delegation, False))
-                self._send_json(status, raw_content)
+                self._send_raw(status, content_type, raw_content)
                 return
 
             forward_path, forward_body_obj = proxy.rewrite_request_for_namespace_prefix(
@@ -878,6 +958,8 @@ def _vending_proxy(
             s3_endpoint,
             endpoints_mode=endpoints_mode,
             default_vend_mode=default_vend_mode,
+            default_root_valid=default_root_valid,
+            always_vend=always_vend,
             config_defaults=config_defaults,
             config_overrides=config_overrides,
             namespace_prefix=namespace_prefix,
@@ -974,18 +1056,105 @@ def _virtual_hosted_s3_proxy(
 
 
 @contextmanager
+def _with_start_after_prefix(upstream_endpoint: str, virtual_bucket: str, backend_prefix: str) -> Iterator[str]:
+    """Prefix S3 ``start-after`` query params and strip ``<StartAfter>`` in XML for ``namespaced_s3_proxy``."""
+    prefix_with_slash = f"{backend_prefix.strip('/')}/"
+    v_prefix = f"/{virtual_bucket}"
+
+    class StartAfterHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def _handle(self) -> None:
+            split = urllib.parse.urlsplit(self.path)
+            query = split.query
+            if split.path in {v_prefix, f"{v_prefix}/"} and query:
+                params = urllib.parse.parse_qsl(query, keep_blank_values=True)
+                rewritten = [
+                    (
+                        k,
+                        v if v.startswith(prefix_with_slash) else f"{prefix_with_slash}{v.lstrip('/')}",
+                    )
+                    if k == "start-after" and v
+                    else (k, v)
+                    for k, v in params
+                ]
+                query = urllib.parse.urlencode(rewritten)
+            upstream_url = f"{upstream_endpoint.rstrip('/')}{split.path}"
+            if query:
+                upstream_url = f"{upstream_url}?{query}"
+
+            req_body = read_request_body(self) or None
+            fwd_headers = {
+                k: v
+                for k, v in self.headers.items()
+                if k.lower() not in {"host", "content-length", "transfer-encoding", "connection", "keep-alive"}
+            }
+            resp = requests.request(
+                self.command,
+                upstream_url,
+                data=req_body,
+                headers=fwd_headers,
+                timeout=30,
+            )
+            content = resp.content
+            if self.command == "GET" and resp.status_code == 200 and split.path in {v_prefix, f"{v_prefix}/"}:
+                content = content.replace(f"<StartAfter>{prefix_with_slash}".encode(), b"<StartAfter>")
+            is_head = self.command == "HEAD"
+            self.send_response(resp.status_code)
+            for k, v in resp.headers.items():
+                lower = k.lower()
+                if lower in {"transfer-encoding", "connection"} or (lower == "content-length" and not is_head):
+                    continue
+                self.send_header(k, v)
+            if not is_head:
+                self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            if not is_head and content:
+                self.wfile.write(content)
+
+        do_GET = _handle  # noqa: N815
+        do_PUT = _handle  # noqa: N815
+        do_POST = _handle  # noqa: N815
+        do_DELETE = _handle  # noqa: N815
+        do_HEAD = _handle  # noqa: N815
+
+    with serve_local_http(StartAfterHandler) as endpoint:
+        yield endpoint
+
+
+def _ambient_s3_envs(s3_endpoint: str, *, valid: bool = True) -> dict[str, str]:
+    return {
+        "AWS_ACCESS_KEY_ID": _VALID_ACCESS_KEY if valid else _INVALID_ACCESS_KEY,
+        "AWS_SECRET_ACCESS_KEY": _VALID_SECRET_KEY if valid else _INVALID_SECRET_KEY,
+        "AWS_ENDPOINT": s3_endpoint,
+        "AWS_REGION": _REGION,
+        "AWS_ALLOW_HTTP": "true",
+        "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
+    }
+
+
+@contextmanager
 def _vended_server(
     uri: str,
     *,
     mode: SailMode,
     invalid_env: bool = True,
+    vended_credentials: bool = True,
     access_delegation: str | None = DELEGATION_VALUE,
     extra_envs: Mapping[str, str] | None = None,
     catalogs_toml: str | None = None,
 ) -> Iterator[str]:
     """Start an isolated Sail server with configurable Iceberg REST catalog and AWS env."""
     if catalogs_toml is None:
-        options = f', access_delegation="{access_delegation}"' if access_delegation else ""
+        options = ""
+        # `vended_credentials=False` omits the option to exercise the default.
+        if vended_credentials:
+            options += ", vended_credentials=true"
+        if access_delegation:
+            options += f', access_delegation="{access_delegation}"'
         catalogs_toml = f'[{{name="sail", type="iceberg-rest", uri="{uri}"{options}}}]'
     envs: dict[str, str] = {"SAIL_CATALOG__LIST": catalogs_toml}
     if invalid_env:
@@ -1391,8 +1560,10 @@ def test_cross_catalog_relative_rename_and_cascade_eviction(
             mode=sail_mode,
             invalid_env=True,
             catalogs_toml=(
-                f'[{{name="sail", type="iceberg-rest", uri="{sail_proxy.url}", access_delegation="{DELEGATION_VALUE}"}},'
-                f' {{name="ice", type="iceberg-rest", uri="{ice_proxy.url}", access_delegation="{DELEGATION_VALUE}"}}]'
+                f'[{{name="sail", type="iceberg-rest", uri="{sail_proxy.url}", '
+                f'vended_credentials=true, access_delegation="{DELEGATION_VALUE}"}}, '
+                f'{{name="ice", type="iceberg-rest", uri="{ice_proxy.url}", '
+                f'vended_credentials=true, access_delegation="{DELEGATION_VALUE}"}}]'
             ),
             extra_envs={"SAIL_CATALOG__DEFAULT_CATALOG": "sail"},
         ) as server_remote,
@@ -2167,14 +2338,7 @@ def test_vended_decline_and_ambient_fallback(
     with _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy:
         # Case A: invalid ambient S3 keys pointing at real SeaweedFS + proxy declines vending ->
         # fails with 403 InvalidAccessKeyId, and re-enabling vending succeeds immediately in the SAME session.
-        invalid_key_envs = {
-            "AWS_ACCESS_KEY_ID": _INVALID_ACCESS_KEY,
-            "AWS_SECRET_ACCESS_KEY": _INVALID_SECRET_KEY,
-            "AWS_ENDPOINT": seaweedfs_host_endpoint,
-            "AWS_REGION": _REGION,
-            "AWS_ALLOW_HTTP": "true",
-            "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
-        }
+        invalid_key_envs = _ambient_s3_envs(seaweedfs_host_endpoint, valid=False)
         with (
             _vended_server(proxy.url, mode=sail_mode, invalid_env=False, extra_envs=invalid_key_envs) as server_remote,
             spark_session_factory(server_remote) as sessions,
@@ -2197,14 +2361,7 @@ def test_vended_decline_and_ambient_fallback(
 
         # Case B: valid ambient SeaweedFS creds -> declined table falls back cleanly to ambient
         # for both SELECT and INSERT while vended sibling table continues using vended credentials.
-        ambient_envs = {
-            "AWS_ACCESS_KEY_ID": _VALID_ACCESS_KEY,
-            "AWS_SECRET_ACCESS_KEY": _VALID_SECRET_KEY,
-            "AWS_ENDPOINT": seaweedfs_host_endpoint,
-            "AWS_REGION": _REGION,
-            "AWS_ALLOW_HTTP": "true",
-            "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
-        }
+        ambient_envs = _ambient_s3_envs(seaweedfs_host_endpoint)
         with (
             _vended_server(proxy.url, mode=sail_mode, invalid_env=False, extra_envs=ambient_envs) as server_remote,
             spark_session_factory(server_remote) as sessions,
@@ -2247,13 +2404,15 @@ def test_access_delegation_layer_precedence(
         setup.sql(f"INSERT INTO {table} VALUES (77)").collect()
 
     try:
-        # 1. Server `defaults` sets `header.X-Iceberg-Access-Delegation=vended-credentials` while
-        # client leaves `access_delegation` unset -> Sail sends header and reads succeed.
+        # 1. Server `defaults` sets a distinct `header.X-Iceberg-Access-Delegation` value while
+        # client leaves `access_delegation` unset -> server `defaults` overrides Sail's
+        # `vended_credentials=true` seed, Sail sends that header, and reads succeed.
+        server_default_delegation = f"{DELEGATION_VALUE},remote-signing"
         with (
             _vending_proxy(
                 iceberg_rest_endpoint,
                 seaweedfs_host_endpoint,
-                config_defaults={"header.X-Iceberg-Access-Delegation": DELEGATION_VALUE},
+                config_defaults={"header.X-Iceberg-Access-Delegation": server_default_delegation},
             ) as proxy,
             _vended_server(proxy.url, mode=sail_mode, invalid_env=True, access_delegation=None) as server_remote,
             spark_session_factory(server_remote) as sessions,
@@ -2261,7 +2420,7 @@ def test_access_delegation_layer_precedence(
             session = sessions.create()
             start = proxy.mark()
             assert [r.id for r in session.sql(f"SELECT id FROM {table}").collect()] == [77]
-            assert any(hdr == DELEGATION_VALUE for _, _, hdr in _load_table_requests(proxy, start))
+            assert any(hdr == server_default_delegation for _, _, hdr in _load_table_requests(proxy, start))
 
         # 2. Client `access_delegation=vended-credentials` beats server `defaults` `header.X-Iceberg-Access-Delegation=none`.
         with (
@@ -2582,6 +2741,7 @@ def test_s3_endpoint_validation_remote_signing_secret_isolation_and_uppercase_ht
 def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
     spark: SparkSession,
     remote: str,
+    sail_mode: SailMode,
     vending_catalog: _VendingProxy,
     seaweedfs_host_endpoint: str,
 ) -> None:
@@ -2616,12 +2776,12 @@ def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
                 spark.sql(f"SELECT * FROM {NAMESPACE}.{err_lt_name}").collect()
         vending_catalog.clear_policy(err_lt_name)
 
-        # 405/501/400 UnsupportedOperationException on stage-create map to UnsupportedCapability.
+        # Unambiguous 501/406 on stage-create map to UnsupportedCapability; run on isolated servers
+        # so caching staged-create unsupport never pollutes the shared module server.
         for idx, (status, err_type) in enumerate(
             (
-                (405, "UnsupportedOperationException"),
-                (501, "UnsupportedOperationException"),
-                (400, "UnsupportedOperationException"),
+                (501, "NotImplementedException"),
+                (406, "NotAcceptableException"),
             )
         ):
             unsup_name = _unique_name(f"stage_unsup_{status}_{idx}")
@@ -2630,19 +2790,36 @@ def test_http_error_mapping_secret_redaction_expired_and_endpoint_change(
                 unsup_name,
                 _TableVendPolicy(fail_stage_create_error=(status, err_type, f"stage-{status}")),
             )
-            with pytest.raises(Exception, match=r"(?i)Staged Iceberg table creation is not supported"):
-                spark.sql(f"CREATE OR REPLACE TABLE {NAMESPACE}.{unsup_name} USING iceberg AS SELECT 1 AS id").collect()
+            with (
+                _vended_server(vending_catalog.url, mode=sail_mode, invalid_env=True) as iso_remote,
+                spark_session_factory(iso_remote) as iso_sessions,
+            ):
+                iso_spark = iso_sessions.create()
+                with pytest.raises(Exception, match=r"(?i)Staged Iceberg table creation is not supported"):
+                    iso_spark.sql(
+                        f"CREATE OR REPLACE TABLE {NAMESPACE}.{unsup_name} USING iceberg AS SELECT 1 AS id"
+                    ).collect()
 
-        # 400 BadRequestException on stage-create maps to "Failed to stage Iceberg table" (not Unsupported).
-        vending_catalog.set_policy(
-            stage_bad_name,
-            _TableVendPolicy(fail_stage_create_error=(400, "BadRequestException", "stage-400-bad")),
-        )
-        start = vending_catalog.mark()
-        with pytest.raises(Exception, match=r"(?i)Failed to stage Iceberg table"):
-            spark.sql(f"CREATE TABLE {NAMESPACE}.{stage_bad_name} USING iceberg AS SELECT 1 AS id").collect()
-        assert len(_create_table_requests(vending_catalog, start)) == 1
-        vending_catalog.clear_policy(stage_bad_name)
+        # 405, 400 UnsupportedOperationException, and 400 BadRequestException on stage-create map
+        # to "Failed to stage Iceberg table" (never silently reclassified as UnsupportedCapability).
+        for idx, (status, err_type, msg) in enumerate(
+            (
+                (405, "UnsupportedOperationException", "stage-405"),
+                (400, "UnsupportedOperationException", "stage-400-unsup"),
+                (400, "BadRequestException", "stage-400-bad"),
+            )
+        ):
+            bad_stage_name = stage_bad_name if idx == 2 else _unique_name(f"stage_err_{status}_{idx}")
+            policy_names.append(bad_stage_name)
+            vending_catalog.set_policy(
+                bad_stage_name,
+                _TableVendPolicy(fail_stage_create_error=(status, err_type, msg)),
+            )
+            start = vending_catalog.mark()
+            with pytest.raises(Exception, match=r"(?i)Failed to stage Iceberg table"):
+                spark.sql(f"CREATE TABLE {NAMESPACE}.{bad_stage_name} USING iceberg AS SELECT 1 AS id").collect()
+            assert len(_create_table_requests(vending_catalog, start)) == 1
+            vending_catalog.clear_policy(bad_stage_name)
 
         # Malformed-200 JSON secret-body redaction on loadTable.
         vending_catalog.set_policy(mal_lt_name, _TableVendPolicy(load_table_malformed_200_body=bad_body))
@@ -2765,32 +2942,39 @@ def test_vended_cache_isolation_multi_endpoint_and_cross_session(
     ns = f"{NAMESPACE}_cache_iso_{uid}"
     virtual_bucket = f"shared-cache-{uid}"
     shared_dir = f"s3://{virtual_bucket}/shared_data"
+    parquet_dir = f"{shared_dir}/parquet_tbl"
+    delta_dir = f"{shared_dir}/delta_tbl"
     tbl_a_name = _unique_name("ep_a")
     tbl_b_name = _unique_name("ep_b")
     tbl_a = f"{ns}.{tbl_a_name}"
     tbl_b = f"{ns}.{tbl_b_name}"
+
+    ep_a_prefix = f"zzz_cache_iso_{uid}/ep_a"
+    ep_b_prefix = f"zzz_cache_iso_{uid}/ep_b"
 
     with (
         namespaced_s3_proxy(
             seaweedfs_host_endpoint,
             _BUCKET,
             virtual_bucket,
-            f"cache_iso_{uid}/ep_a",
+            ep_a_prefix,
             _VALID_ACCESS_KEY,
             upstream_access_key=_VALID_ACCESS_KEY,
             upstream_secret_key=_VALID_SECRET_KEY,
             region=_REGION,
-        ) as ep_a,
+        ) as raw_ep_a,
+        _with_start_after_prefix(raw_ep_a, virtual_bucket, ep_a_prefix) as ep_a,
         namespaced_s3_proxy(
             seaweedfs_host_endpoint,
             _BUCKET,
             virtual_bucket,
-            f"cache_iso_{uid}/ep_b",
+            ep_b_prefix,
             _VALID_ACCESS_KEY,
             upstream_access_key=_VALID_ACCESS_KEY,
             upstream_secret_key=_VALID_SECRET_KEY,
             region=_REGION,
-        ) as ep_b,
+        ) as raw_ep_b,
+        _with_start_after_prefix(raw_ep_b, virtual_bucket, ep_b_prefix) as ep_b,
         _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
         _vended_server(
             proxy.url,
@@ -2848,40 +3032,78 @@ def test_vended_cache_isolation_multi_endpoint_and_cross_session(
             seeder_a.sql(f"CREATE TABLE {tbl_a} (id BIGINT) USING iceberg").collect()
             seeder_a.sql(f"CREATE TABLE {tbl_b} (id BIGINT) USING iceberg").collect()
 
-            # Write distinct Parquet payloads at the EXACT SAME `s3://{virtual_bucket}/shared_data`
-            # URI on ep_a vs ep_b.
+            # Write distinct Parquet and Delta payloads at the EXACT SAME URIs under
+            # `s3://{virtual_bucket}/shared_data` on ep_a vs ep_b.
             seeder_a.sql(f"SELECT id FROM {tbl_a}").collect()
             seeder_a.sql("SELECT CAST(101 AS BIGINT) AS id, 'from_a' AS src").write.mode("overwrite").parquet(
-                shared_dir
+                parquet_dir
             )
+            seeder_a.sql("SELECT CAST(101 AS BIGINT) AS id, 'delta_from_a' AS src").write.format("delta").mode(
+                "overwrite"
+            ).save(delta_dir)
             seeder_b.sql(f"SELECT id FROM {tbl_b}").collect()
             seeder_b.sql("SELECT CAST(202 AS BIGINT) AS id, 'from_b' AS src").write.mode("overwrite").parquet(
-                shared_dir
+                parquet_dir
             )
+            seeder_b.sql("SELECT CAST(202 AS BIGINT) AS id, 'delta_from_b' AS src").write.format("delta").mode(
+                "overwrite"
+            ).save(delta_dir)
 
-            # 1. Cross-session multi-endpoint isolation under global caches.
+            # 1. Cross-session multi-endpoint isolation under global caches and per-session DeltaTableCache.
             sess_a = sessions.create()
             sess_b = sessions.create()
             sess_a.sql(f"SELECT id FROM {tbl_a}").collect()
             sess_b.sql(f"SELECT id FROM {tbl_b}").collect()
-            rows_a = [(r.id, r.src) for r in sess_a.read.parquet(shared_dir).collect()]
-            rows_b = [(r.id, r.src) for r in sess_b.read.parquet(shared_dir).collect()]
+            rows_a = [(r.id, r.src) for r in sess_a.read.parquet(parquet_dir).collect()]
+            rows_b = [(r.id, r.src) for r in sess_b.read.parquet(parquet_dir).collect()]
             assert rows_a == [(101, "from_a")], rows_a
             assert rows_b == [(202, "from_b")], rows_b
+            delta_rows_a = [
+                (r.id, r.src)
+                for r in sess_a.read.format("delta").option("metadataAsDataRead", "true").load(delta_dir).collect()
+            ]
+            delta_rows_b = [
+                (r.id, r.src)
+                for r in sess_b.read.format("delta").option("metadataAsDataRead", "true").load(delta_dir).collect()
+            ]
+            assert delta_rows_a == [(101, "delta_from_a")], delta_rows_a
+            assert delta_rows_b == [(202, "delta_from_b")], delta_rows_b
 
             # 2. Same-session multi-endpoint isolation: switching route from ep_a -> ep_b must
-            # invalidate cached listing, file statistics, and Parquet footer entries immediately.
+            # separate cached listing, file statistics, Parquet footer, and per-session DeltaTableCache
+            # entries immediately (proving `Some(scope_1) != Some(scope_2)`).
             same_sess = sessions.create()
             same_sess.sql(f"SELECT id FROM {tbl_a}").collect()
-            assert [(r.id, r.src) for r in same_sess.read.parquet(shared_dir).collect()] == [(101, "from_a")]
+            assert [(r.id, r.src) for r in same_sess.read.parquet(parquet_dir).collect()] == [(101, "from_a")]
+            for _ in range(2):
+                assert [
+                    (r.id, r.src)
+                    for r in same_sess.read.format("delta")
+                    .option("metadataAsDataRead", "true")
+                    .load(delta_dir)
+                    .collect()
+                ] == [(101, "delta_from_a")]
             same_sess.sql(f"SELECT id FROM {tbl_b}").collect()
-            assert [(r.id, r.src) for r in same_sess.read.parquet(shared_dir).collect()] == [(202, "from_b")]
+            assert [(r.id, r.src) for r in same_sess.read.parquet(parquet_dir).collect()] == [(202, "from_b")]
+            assert [
+                (r.id, r.src)
+                for r in same_sess.read.format("delta").option("metadataAsDataRead", "true").load(delta_dir).collect()
+            ] == [(202, "delta_from_b")]
 
             # 3. Cross-session 403 leak isolation: an unauthorized session with no vended route
-            # must fail against ep_a (HTTP 403) and NEVER read cached listing/stats/footer from sess_a.
+            # must fail against ep_a (HTTP 403) and NEVER read cached listing/stats/footer/Delta entries.
             unauth_sess = sessions.create()
             with pytest.raises(Exception, match=r"(?i)403|AccessDenied|Forbidden|Unauthorized"):
-                unauth_sess.read.parquet(shared_dir).collect()
+                unauth_sess.read.parquet(parquet_dir).collect()
+            with pytest.raises(Exception, match=r"(?i)403|AccessDenied|Forbidden|Unauthorized"):
+                unauth_sess.read.format("delta").option("metadataAsDataRead", "true").load(delta_dir).collect()
+
+            # 4. Same-session DROP route eviction separates `Some(scope)` from `None` (Ambient)
+            # within the same per-session DeltaTableCache.
+            same_sess.sql(f"DROP TABLE {tbl_a}").collect()
+            same_sess.sql(f"DROP TABLE {tbl_b}").collect()
+            with pytest.raises(Exception, match=r"(?i)403|AccessDenied|Forbidden|Unauthorized"):
+                same_sess.read.format("delta").option("metadataAsDataRead", "true").load(delta_dir).collect()
         finally:
             proxy.clear_policy(tbl_a_name)
             proxy.clear_policy(tbl_b_name)
@@ -3063,7 +3285,7 @@ def test_clamping_remote_signing_eviction_and_raw_paths(
             assert len(_load_table_requests(vending_catalog, refresh_start)) == 1
 
         # 4. Raw space (`my table`) and raw UTF-8 (`café`) Iceberg `write.data.path` locations and
-        # credential prefixes route cleanly through `storage_route_url` on both write and read.
+        # credential prefixes route cleanly through `StorageRouteTarget` on both write and read.
         for tbl_name, tbl_fqn, data_loc, val in (
             (raw_space_name, raw_space_tbl, f"s3://{_BUCKET}/demo/my table_{uid}", 31),
             (raw_utf8_name, raw_utf8_tbl, f"s3://{_BUCKET}/demo/café_{uid}", 32),
@@ -3204,3 +3426,453 @@ def test_stage_create_409_classification_and_ignore_if_exists_race(
             vending_catalog.clear_policy(name)
         for tbl in (race_tbl, ghost_tbl, loc_tbl):
             spark.sql(f"DROP TABLE IF EXISTS {tbl}").collect()
+
+
+def test_namespace_and_table_409_error_classification_and_utf8_truncation(
+    spark: SparkSession,
+    vending_catalog: _VendingProxy,
+) -> None:
+    """Verify namespace IF NOT EXISTS 409->404 external error, plain-catalog 409 detail formatting
+    (blank fields and >1024B multi-byte UTF-8 truncation), non-AlreadyExists 409 rejection on
+    CREATE TABLE IF NOT EXISTS, and AlreadyExists error-type classification on CREATE TABLE and register_table."""
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {NAMESPACE}").collect()
+
+    ns_conflict = _unique_name("dbconflict")
+    blank_name = _unique_name("err_409_blank")
+    utf8_name = _unique_name("err_409_utf8")
+    unstruct_name = _unique_name("err_409_unstruct")
+    commit_409_name = _unique_name("err_409_commit")
+    accepted_types = (
+        "AlreadyExistsException",
+        " tablealreadyexistsexception ",
+        "TableAlreadyExists",
+        "TabularAlreadyExists",
+    )
+    ae_names = [_unique_name(f"err_409_ae_{idx}") for idx in range(len(accepted_types))]
+    all_policy_names = [blank_name, utf8_name, unstruct_name, commit_409_name, *ae_names]
+
+    try:
+        # 1. CREATE NAMESPACE IF NOT EXISTS: 409 LocationAlreadyTaken on POST /v1/namespaces followed
+        # by real 404 NoSuchNamespaceException on GET /v1/namespaces/<ns> fails with External 409 error
+        # (never NotFound, never silent success).
+        vending_catalog.set_namespace_create_fault(
+            ns_conflict,
+            (
+                409,
+                "application/json",
+                json.dumps(
+                    {
+                        "error": {
+                            "message": "Location already taken",
+                            "type": "LocationAlreadyTaken",
+                            "code": 409,
+                        }
+                    }
+                ).encode("utf-8"),
+            ),
+        )
+        ns_start = vending_catalog.mark()
+        with pytest.raises(Exception) as exc_ns:  # noqa: PT011
+            spark.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{ns_conflict}").collect()
+        ns_msg = str(exc_ns.value)
+        assert "Failed to create namespace" in ns_msg, ns_msg
+        assert "409 Conflict" in ns_msg, ns_msg
+        assert "not found" not in ns_msg.lower(), ns_msg
+        ns_recs = vending_catalog.records_since(ns_start)
+        assert any(r.method == "POST" and r.path == "/v1/namespaces" and r.status == 409 for r in ns_recs), ns_recs
+        assert any(
+            r.method == "GET" and r.path == f"/v1/namespaces/{ns_conflict}" and r.status == 404 for r in ns_recs
+        ), ns_recs
+        existing_namespaces = {row[0] for row in spark.sql("SHOW NAMESPACES IN sail").collect()}
+        assert ns_conflict not in existing_namespaces, existing_namespaces
+        vending_catalog.clear_namespace_create_fault(ns_conflict)
+
+        # 2(b). Plain catalog 409 with blank type/message formats cleanly as `HTTP 409 Conflict`.
+        vending_catalog.set_policy(
+            blank_name,
+            _TableVendPolicy(
+                fail_create_table_raw=(
+                    409,
+                    "application/json",
+                    json.dumps({"error": {"code": 409, "type": "   ", "message": "  "}}).encode("utf-8"),
+                )
+            ),
+        )
+        with pytest.raises(Exception) as exc_blank:  # noqa: PT011
+            spark.sql(f"CREATE TABLE sail.{NAMESPACE}.{blank_name} (id BIGINT) USING iceberg").collect()
+        blank_msg = str(exc_blank.value)
+        assert "HTTP 409 Conflict" in blank_msg, blank_msg
+        assert "HTTP 409 Conflict:" not in blank_msg, blank_msg
+        assert "already exists" not in blank_msg.lower(), blank_msg
+
+        # 2(c). Plain catalog 409 with >1024B multi-byte UTF-8 message ("é" * 3000) truncates cleanly
+        # on a char boundary without panicking (bounded below 2000 chars/bytes for 1024B cap + prefix).
+        long_utf8 = "é" * 3000
+        vending_catalog.set_policy(
+            utf8_name,
+            _TableVendPolicy(
+                fail_create_table_raw=(
+                    409,
+                    "application/json",
+                    json.dumps({"error": {"code": 409, "type": "LocationAlreadyTaken", "message": long_utf8}}).encode(
+                        "utf-8"
+                    ),
+                )
+            ),
+        )
+        with pytest.raises(Exception) as exc_utf8:  # noqa: PT011
+            spark.sql(f"CREATE TABLE sail.{NAMESPACE}.{utf8_name} (id BIGINT) USING iceberg").collect()
+        utf8_msg = str(exc_utf8.value)
+        assert "HTTP 409 Conflict: LocationAlreadyTaken: " in utf8_msg, utf8_msg
+        assert "é" in utf8_msg, utf8_msg
+        assert len(utf8_msg) < 2000, len(utf8_msg)
+        assert len(utf8_msg.encode("utf-8")) < 2000, len(utf8_msg.encode("utf-8"))
+
+        # 2(d). Unstructured 409 and 409 CommitFailedException on CREATE TABLE IF NOT EXISTS fail
+        # rather than silently succeeding as AlreadyExists.
+        vending_catalog.set_policy(
+            unstruct_name,
+            _TableVendPolicy(fail_create_table_raw=(409, "text/plain", b"raw unstructured conflict")),
+        )
+        vending_catalog.set_policy(
+            commit_409_name,
+            _TableVendPolicy(
+                fail_create_table_raw=(
+                    409,
+                    "application/json",
+                    json.dumps(
+                        {"error": {"code": 409, "type": "CommitFailedException", "message": "commit conflict"}}
+                    ).encode("utf-8"),
+                )
+            ),
+        )
+        for tbl_name in (unstruct_name, commit_409_name):
+            with pytest.raises(Exception) as exc_409:  # noqa: PT011
+                spark.sql(f"CREATE TABLE IF NOT EXISTS sail.{NAMESPACE}.{tbl_name} (id BIGINT) USING iceberg").collect()
+            err_msg = str(exc_409.value)
+            assert "409 Conflict" in err_msg, err_msg
+            assert "already exists" not in err_msg.lower(), err_msg
+        listed = {row.tableName for row in spark.sql(f"SHOW TABLES IN {NAMESPACE}").collect()}
+        assert unstruct_name not in listed, listed
+        assert commit_409_name not in listed, listed
+
+        # 2(e). All accepted AlreadyExists conflict types classify as AlreadyExists on both
+        # CREATE TABLE and CALL sail.system.register_table.
+        for err_type, tbl_name in zip(accepted_types, ae_names, strict=True):
+            payload = json.dumps({"error": {"code": 409, "type": err_type, "message": "table exists"}}).encode("utf-8")
+            vending_catalog.set_policy(
+                tbl_name,
+                _TableVendPolicy(fail_create_table_raw=(409, "application/json", payload)),
+            )
+            with pytest.raises(Exception) as exc_create:  # noqa: PT011
+                spark.sql(f"CREATE TABLE sail.{NAMESPACE}.{tbl_name} (id BIGINT) USING iceberg").collect()
+            create_msg = str(exc_create.value).lower()
+            assert "already exists" in create_msg, f"{err_type!r}: {exc_create.value}"
+            assert "failed to create table" not in create_msg, f"{err_type!r}: {exc_create.value}"
+
+            vending_catalog.set_register_fault(tbl_name, (409, "application/json", payload))
+            with pytest.raises(Exception) as exc_reg:  # noqa: PT011
+                spark.sql(
+                    f"CALL sail.system.register_table("
+                    f"table => 'sail.{NAMESPACE}.{tbl_name}', "
+                    f"metadata_file => 's3://{_BUCKET}/demo/nonexistent/v0.json')"
+                ).collect()
+            reg_msg = str(exc_reg.value).lower()
+            assert "already exists" in reg_msg, f"{err_type!r}: {exc_reg.value}"
+            assert "failed to register iceberg table" not in reg_msg, f"{err_type!r}: {exc_reg.value}"
+            vending_catalog.clear_register_fault(tbl_name)
+    finally:
+        vending_catalog.clear_namespace_create_fault(ns_conflict)
+        for name in all_policy_names:
+            vending_catalog.clear_policy(name)
+            vending_catalog.clear_register_fault(name)
+
+
+def test_vended_subpartition_listing_cache_isolation(
+    iceberg_rest_endpoint: str,
+    seaweedfs_host_endpoint: str,
+    sail_mode: SailMode,
+) -> None:
+    """Verify P1-12b: a live sub-partition vended route R never serves table_base_path's cached
+    Subtree listing entry, and evicted routes never poison the global Ambient listing cache."""
+    uid = uuid.uuid4().hex[:8]
+    ns = f"{NAMESPACE}_subpart_{uid}"
+    virtual_bucket = f"subpart-cache-{uid}"
+    base_backend_prefix = f"subpart_iso_{uid}/ep_base"
+    sub_backend_prefix = f"subpart_iso_{uid}/ep_sub"
+    table_base = f"s3://{virtual_bucket}/part_tbl"
+    sub_prefix = f"{table_base}/p=2"
+    sub_tbl_name = _unique_name("sub_route")
+    sub_tbl = f"{ns}.{sub_tbl_name}"
+
+    with (
+        namespaced_s3_proxy(
+            seaweedfs_host_endpoint,
+            _BUCKET,
+            virtual_bucket,
+            base_backend_prefix,
+            _VALID_ACCESS_KEY,
+            upstream_access_key=_VALID_ACCESS_KEY,
+            upstream_secret_key=_VALID_SECRET_KEY,
+            region=_REGION,
+        ) as ep_base,
+        namespaced_s3_proxy(
+            seaweedfs_host_endpoint,
+            _BUCKET,
+            virtual_bucket,
+            sub_backend_prefix,
+            _VALID_ACCESS_KEY,
+            upstream_access_key=_VALID_ACCESS_KEY,
+            upstream_secret_key=_VALID_SECRET_KEY,
+            region=_REGION,
+        ) as ep_sub,
+        _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
+        _vended_server(
+            proxy.url,
+            mode=sail_mode,
+            invalid_env=False,
+            extra_envs={
+                # Ambient AWS env points at ep_base with VALID credentials.
+                "AWS_ACCESS_KEY_ID": _VALID_ACCESS_KEY,
+                "AWS_SECRET_ACCESS_KEY": _VALID_SECRET_KEY,
+                "AWS_ENDPOINT": ep_base,
+                "AWS_REGION": _REGION,
+                "AWS_ALLOW_HTTP": "true",
+                "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
+                # Enable ALL global caches explicitly.
+                "SAIL_EXECUTION__FILE_LISTING_CACHE__TYPE": "global",
+                "SAIL_EXECUTION__FILE_LISTING_CACHE__TTL": "300",
+                "SAIL_PARQUET__FILE_STATISTICS_CACHE__TYPE": "global",
+                "SAIL_PARQUET__FILE_STATISTICS_CACHE__TTL": "300",
+                "SAIL_PARQUET__FILE_METADATA_CACHE__TYPE": "global",
+                "SAIL_PARQUET__FILE_METADATA_CACHE__TTL": "300",
+            },
+        ) as server_remote,
+        spark_session_factory(server_remote) as sessions,
+    ):
+        proxy.set_policy(
+            sub_tbl_name,
+            _TableVendPolicy(
+                mode="storage_credentials",
+                raw_storage_credentials=[
+                    {"prefix": "{location}", "config": proxy.s3_credential_config(valid=True)},
+                    {
+                        "prefix": sub_prefix,
+                        "config": proxy.s3_credential_config(valid=True, endpoint_override=ep_sub),
+                    },
+                ],
+            ),
+        )
+        seeder_base = sessions.create()
+        seeder_sub = sessions.create()
+        try:
+            # Seed ep_base with Hive partitions p=1 and p=2 BEFORE creating `sub_tbl`, so
+            # `seeder_base` uses pure Ambient credentials pointing at ep_base.
+            seeder_base.sql("SELECT CAST(10 AS BIGINT) AS id, 'base_p1' AS src").write.mode("overwrite").parquet(
+                f"{table_base}/p=1"
+            )
+            seeder_base.sql("SELECT CAST(20 AS BIGINT) AS id, 'base_p2' AS src").write.mode("overwrite").parquet(
+                f"{table_base}/p=2"
+            )
+
+            # Copy ep_base's p=2 parquet object byte-for-byte into ep_sub so schema inference on
+            # table_base never hits 404/size mismatch, then append a second file ONLY on ep_sub.
+            s3 = _s3_client(seaweedfs_host_endpoint)
+            base_p2_prefix = f"{base_backend_prefix}/part_tbl/p=2/"
+            listed_base_p2 = s3.list_objects_v2(Bucket=_BUCKET, Prefix=base_p2_prefix).get("Contents", [])
+            base_parquet_keys = [obj["Key"] for obj in listed_base_p2 if obj["Key"].endswith(".parquet")]
+            assert len(base_parquet_keys) == 1, base_parquet_keys
+            rel_name = base_parquet_keys[0].removeprefix(base_p2_prefix)
+            s3.copy_object(
+                Bucket=_BUCKET,
+                CopySource={"Bucket": _BUCKET, "Key": base_parquet_keys[0]},
+                Key=f"{sub_backend_prefix}/part_tbl/p=2/{rel_name}",
+            )
+
+            seeder_sub.sql(f"CREATE NAMESPACE IF NOT EXISTS {ns}").collect()
+            seeder_sub.sql(f"CREATE TABLE {sub_tbl} (id BIGINT) USING iceberg").collect()
+            seeder_sub.sql(f"SELECT id FROM {sub_tbl}").collect()
+            seeder_sub.sql("SELECT CAST(201 AS BIGINT) AS id, 'sub_p2_only' AS src").write.mode("append").parquet(
+                sub_prefix
+            )
+            sub_p2_prefix = f"{sub_backend_prefix}/part_tbl/p=2/"
+            listed_sub_p2 = s3.list_objects_v2(Bucket=_BUCKET, Prefix=sub_p2_prefix).get("Contents", [])
+            sub_parquet_keys = [obj["Key"] for obj in listed_sub_p2 if obj["Key"].endswith(".parquet")]
+            assert len(sub_parquet_keys) == 2, sub_parquet_keys
+
+            # 1. Warm the global Ambient listing cache on an unrouted session first.
+            ambient_before = sessions.create()
+            rows_ambient_before = [
+                (r.id, r.src, r.p)
+                for r in ambient_before.read.parquet(table_base).filter("p = '2'").orderBy("id").collect()
+            ]
+            assert rows_ambient_before == [(20, "base_p2", "2")], rows_ambient_before
+
+            # 2. On `sess` with live sub-partition vended route R (`part_tbl/p=2 -> ep_sub`):
+            #    (a) `filter("p < '2'")` lists `table_base` and populates `ListFilesCache` under
+            #        `Subtree` with ep_base's files (`p=1` + single `p=2` file).
+            #    (b) `filter("p = '2'")` MUST skip `table_base`'s cached `Subtree` entry and list
+            #        `ep_sub` directly, returning BOTH files from `ep_sub`.
+            sess = sessions.create()
+            sess.sql(f"SELECT id FROM {sub_tbl}").collect()
+            rows_p1 = [
+                (r.id, r.src, r.p) for r in sess.read.parquet(table_base).filter("p < '2'").orderBy("id").collect()
+            ]
+            assert rows_p1 == [(10, "base_p1", "1")], rows_p1
+
+            rows_p2_vended = [
+                (r.id, r.src, r.p) for r in sess.read.parquet(table_base).filter("p = '2'").orderBy("id").collect()
+            ]
+            assert rows_p2_vended == [(20, "base_p2", "2"), (201, "sub_p2_only", "2")], rows_p2_vended
+
+            # 3. Evicting R via DROP TABLE returns `sess` to Ambient (ep_base), and neither `sess`
+            #    nor a fresh Ambient session sees R's listing in the global Ambient listing cache.
+            sess.sql(f"DROP TABLE {sub_tbl}").collect()
+            rows_p2_after_evict = [
+                (r.id, r.src, r.p) for r in sess.read.parquet(table_base).filter("p = '2'").orderBy("id").collect()
+            ]
+            assert rows_p2_after_evict == [(20, "base_p2", "2")], rows_p2_after_evict
+
+            ambient_after = sessions.create()
+            rows_ambient_after = [
+                (r.id, r.src, r.p)
+                for r in ambient_after.read.parquet(table_base).filter("p = '2'").orderBy("id").collect()
+            ]
+            assert rows_ambient_after == [(20, "base_p2", "2")], rows_ambient_after
+        finally:
+            proxy.clear_policy(sub_tbl_name)
+            seeder_sub.sql(f"DROP TABLE IF EXISTS {sub_tbl}").collect()
+
+
+def test_vended_credentials_disabled_by_default_ignores_unsolicited_credentials(
+    iceberg_rest_endpoint: str,
+    seaweedfs_host_endpoint: str,
+    sail_mode: SailMode,
+) -> None:
+    """Verify default `vended_credentials=false` ignores unsolicited credentials and `/v1/config` delegation."""
+    ns = f"{NAMESPACE}_disabled_default"
+    table_name = _unique_name("default_off")
+    ctas_name = _unique_name("default_off_ctas")
+    table = f"{ns}.{table_name}"
+    ctas = f"{ns}.{ctas_name}"
+    load_path = f"{ns}/tables/{table_name}"
+
+    ambient_envs = _ambient_s3_envs(seaweedfs_host_endpoint)
+    advertised_delegation_defaults = {
+        "access-delegation": DELEGATION_VALUE,
+        "header.X-Iceberg-Access-Delegation": DELEGATION_VALUE,
+    }
+    advertised_delegation_overrides = {
+        "header.X-ICEBERG-ACCESS-DELEGATION": DELEGATION_VALUE,
+    }
+
+    try:
+        # 1. Default `vended_credentials` omitted (`false`) with valid ambient SeaweedFS creds,
+        # `/v1/config` advertising delegation defaults and overrides, and proxy unconditionally
+        # returning poisoned `storage-credentials` (invalid key + unreachable endpoint) on
+        # loadTable and createTable: full DDL/DML lifecycle succeeds via ambient credentials
+        # with zero `X-Iceberg-Access-Delegation` headers and zero `/credentials` calls.
+        with (
+            _vending_proxy(
+                iceberg_rest_endpoint,
+                "http://127.0.0.1:1",
+                always_vend=True,
+                default_root_valid=False,
+                config_defaults=advertised_delegation_defaults,
+                config_overrides=advertised_delegation_overrides,
+            ) as proxy,
+            _vended_server(
+                proxy.url,
+                mode=sail_mode,
+                invalid_env=False,
+                vended_credentials=False,
+                access_delegation=None,
+                extra_envs=ambient_envs,
+            ) as server_remote,
+            spark_session_factory(server_remote) as sessions,
+        ):
+            session = sessions.create()
+            start = proxy.mark()
+            session.sql(f"CREATE NAMESPACE IF NOT EXISTS {ns}").collect()
+            session.sql(f"CREATE TABLE {table} (id BIGINT, v STRING) USING iceberg").collect()
+            session.sql(f"INSERT INTO {table} VALUES (1, 'a'), (2, 'b')").collect()
+            assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {table} ORDER BY id").collect()] == [
+                (1, "a"),
+                (2, "b"),
+            ]
+            session.sql(f"CREATE TABLE {ctas} USING iceberg AS SELECT id, v FROM {table}").collect()
+            assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {ctas} ORDER BY id").collect()] == [
+                (1, "a"),
+                (2, "b"),
+            ]
+            session.sql(f"REPLACE TABLE {table} USING iceberg AS SELECT CAST(3 AS BIGINT) AS id, 'c' AS v").collect()
+            assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {table}").collect()] == [(3, "c")]
+            session.sql(f"DROP TABLE {ctas}").collect()
+
+            loads = _load_table_requests(proxy, start)
+            creates = _create_table_requests(proxy, start)
+            assert loads
+            assert creates
+            assert all(hdr is None for _, _, hdr in loads), loads
+            assert all(hdr is None for _, _, _, _, hdr in creates), creates
+            assert _load_credentials_requests(proxy, start) == []
+            assert any(r.vended for r in proxy.records_since(start))
+
+        # 2. Negative control: default `vended_credentials` omitted (`false`) with poisoned ambient
+        # creds (`invalid_env=True`) while proxy unconditionally returns VALID `storage-credentials`
+        # -> SELECT must fail because unsolicited credentials are never installed when disabled.
+        with (
+            _vending_proxy(
+                iceberg_rest_endpoint,
+                seaweedfs_host_endpoint,
+                always_vend=True,
+                default_root_valid=True,
+                config_defaults=advertised_delegation_defaults,
+                config_overrides=advertised_delegation_overrides,
+            ) as proxy,
+            _vended_server(
+                proxy.url,
+                mode=sail_mode,
+                invalid_env=True,
+                vended_credentials=False,
+                access_delegation=None,
+            ) as server_remote,
+            spark_session_factory(server_remote) as sessions,
+        ):
+            session = sessions.create()
+            start = proxy.mark()
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                session.sql(f"SELECT id, v FROM {table}").collect()
+            loads = _load_table_requests(proxy, start)
+            assert loads
+            assert all(hdr is None for _, _, hdr in loads), loads
+            assert _load_credentials_requests(proxy, start) == []
+            assert any(r.vended for r in proxy.records_since(start))
+
+        # 3. Positive default-header check: `vended_credentials=true` with `access_delegation=None`
+        # and NO `/v1/config` delegation defaults + `invalid_env=True` -> Sail sends
+        # `X-Iceberg-Access-Delegation: vended-credentials` automatically and SELECT succeeds.
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
+            _vended_server(
+                proxy.url,
+                mode=sail_mode,
+                invalid_env=True,
+                vended_credentials=True,
+                access_delegation=None,
+            ) as server_remote,
+            spark_session_factory(server_remote) as sessions,
+        ):
+            session = sessions.create()
+            start = proxy.mark()
+            assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {table}").collect()] == [(3, "c")]
+            assert _load_table_requests(proxy, start) == [(load_path, 200, DELEGATION_VALUE)]
+    finally:
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as cleanup_proxy,
+            _vended_server(cleanup_proxy.url, mode="local", invalid_env=True) as cleanup_remote,
+            spark_session_factory(cleanup_remote) as sessions,
+        ):
+            cleanup = sessions.create()
+            cleanup.sql(f"DROP TABLE IF EXISTS {ctas}").collect()
+            cleanup.sql(f"DROP TABLE IF EXISTS {table}").collect()

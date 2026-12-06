@@ -114,10 +114,10 @@ impl ExecutionPlan for CatalogCommandExec {
                 .await
                 .map_err(|e| match e {
                     CatalogError::CommitStateUnknown(_) => DataFusionError::External(Box::new(e)),
-                    CatalogError::DataFusionError(e) if NonRetryableError::is_non_retryable(&e) => {
-                        e
+                    CatalogError::DataFusionError(e) => NonRetryableError::wrap(e),
+                    other => {
+                        NonRetryableError::wrap(datafusion_common::exec_datafusion_err!("{other}"))
                     }
-                    _ => datafusion_common::exec_datafusion_err!("{e}"),
                 })?;
             Ok(batch)
         });

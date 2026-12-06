@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use proc_macro2::TokenStream;
 use quote::quote;
 
-use super::core::OpenApiGenerator;
+use super::core::{OpenApiGenerator, component_name};
+use super::operation::collect_operations;
 use crate::error::{BuildError, BuildResult};
 use crate::openapi::spec::{AdditionalProperties, MaybeRef, Schema, SchemaReference, SchemaType};
 use crate::openapi::utils::docs::doc_attrs;
@@ -14,13 +15,112 @@ use crate::openapi::utils::types::{RustType, TypePosition};
 
 impl<'a> OpenApiGenerator<'a> {
     pub(super) fn schema_definitions(&self) -> BuildResult<Vec<SchemaDefinition>> {
+        let reachable = self.reachable_schemas()?;
         self.openapi
             .components
             .schemas
             .iter()
-            .filter(|(name, _)| !self.config.excluded_schemas.contains(name.as_str()))
+            .filter(|(name, _)| {
+                reachable.contains(name.as_str())
+                    && !self.config.excluded_schemas.contains(name.as_str())
+            })
             .map(|(name, schema)| self.schema_definition(name, schema))
             .collect()
+    }
+
+    /// Computes all component schema names reachable from non-excluded operations.
+    ///
+    /// References are traversed *through* `excluded_schemas` so helper schemas referenced by
+    /// handwritten replacements (such as `ScanReport` / `CommitReport` via `ReportMetricsRequest`)
+    /// are preserved.
+    fn reachable_schemas(&self) -> BuildResult<BTreeSet<String>> {
+        let mut visited = BTreeSet::new();
+        for item in self.openapi.paths.values() {
+            let item = self.resolve_path_item(item)?;
+            for (_, operation) in collect_operations(item) {
+                if let Some(operation_id) = operation.operation_id.as_deref()
+                    && self.config.excluded_operations.contains(operation_id)
+                {
+                    continue;
+                }
+                for parameter in item.parameters.iter().chain(operation.parameters.iter()) {
+                    let parameter = self.resolve_parameter(parameter)?;
+                    if let Some(schema) = &parameter.schema {
+                        self.visit_schema_maybe_ref(schema, &mut visited)?;
+                    }
+                }
+                if let Some(body) = &operation.request_body {
+                    let body = self.resolve_request_body(body)?;
+                    for media in body.content.values() {
+                        if let Some(schema) = &media.schema {
+                            self.visit_schema_maybe_ref(schema, &mut visited)?;
+                        }
+                    }
+                }
+                for response in operation.responses.values() {
+                    let response = self.resolve_response(response)?;
+                    for media in response.content.values() {
+                        if let Some(schema) = &media.schema {
+                            self.visit_schema_maybe_ref(schema, &mut visited)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(visited)
+    }
+
+    fn visit_schema_ref_str(
+        &self,
+        reference: &str,
+        visited: &mut BTreeSet<String>,
+    ) -> BuildResult<()> {
+        let name = component_name(reference, "schemas")?;
+        if !visited.insert(name.to_owned()) {
+            return Ok(());
+        }
+        let target =
+            self.openapi.components.schemas.get(name).ok_or_else(|| {
+                BuildError::InvalidInput(format!("unknown schema reference: {name}"))
+            })?;
+        self.visit_schema_maybe_ref(target, visited)
+    }
+
+    fn visit_schema_maybe_ref(
+        &self,
+        schema: &MaybeRef<Schema, SchemaReference>,
+        visited: &mut BTreeSet<String>,
+    ) -> BuildResult<()> {
+        match schema {
+            MaybeRef::Ref(reference) => self.visit_schema_ref_str(&reference.reference, visited),
+            MaybeRef::Value(schema) => {
+                if let Some(items) = &schema.items {
+                    self.visit_schema_maybe_ref(items, visited)?;
+                }
+                if let Some(AdditionalProperties::Schema(additional)) =
+                    &schema.additional_properties
+                {
+                    self.visit_schema_maybe_ref(additional, visited)?;
+                }
+                for property in schema.properties.values() {
+                    self.visit_schema_maybe_ref(property, visited)?;
+                }
+                for sub in schema
+                    .all_of
+                    .iter()
+                    .chain(schema.one_of.iter())
+                    .chain(schema.any_of.iter())
+                {
+                    self.visit_schema_maybe_ref(sub, visited)?;
+                }
+                if let Some(discriminator) = &schema.discriminator {
+                    for reference in discriminator.mapping.values() {
+                        self.visit_schema_ref_str(reference, visited)?;
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     fn schema_definition(
@@ -328,7 +428,11 @@ impl<'a> OpenApiGenerator<'a> {
             AdditionalProperties::Bool(true) => RustType::JsonValue,
             AdditionalProperties::Bool(false) => return Ok(None),
             AdditionalProperties::Schema(schema) => {
-                self.schema_type(schema, TypePosition::Normal)?
+                if matches!(schema.as_ref(), MaybeRef::Value(s) if is_untyped_schema(s)) {
+                    RustType::JsonValue
+                } else {
+                    self.schema_type(schema, TypePosition::Normal)?
+                }
             }
         };
         Ok(Some(RustType::Map(Box::new(value_type))))
@@ -347,13 +451,19 @@ impl<'a> OpenApiGenerator<'a> {
         let value_type = match additional_properties {
             AdditionalProperties::Bool(true) => RustType::JsonValue,
             AdditionalProperties::Bool(false) => return Ok(None),
-            AdditionalProperties::Schema(schema) => self.schema_type_with_inline(
-                schema,
-                TypePosition::Normal,
-                inline,
-                in_module,
-                &format!("{suggested_name}Value"),
-            )?,
+            AdditionalProperties::Schema(schema) => {
+                if matches!(schema.as_ref(), MaybeRef::Value(s) if is_untyped_schema(s)) {
+                    RustType::JsonValue
+                } else {
+                    self.schema_type_with_inline(
+                        schema,
+                        TypePosition::Normal,
+                        inline,
+                        in_module,
+                        &format!("{suggested_name}Value"),
+                    )?
+                }
+            }
         };
         Ok(Some(RustType::Map(Box::new(value_type))))
     }
@@ -390,7 +500,29 @@ impl<'a> OpenApiGenerator<'a> {
                 identifier,
                 rename,
                 is_required,
+                flatten: false,
                 rust_type,
+            });
+        }
+        if !output.is_empty()
+            && let Some(map_type) =
+                self.map_type_with_inline(schema, inline, in_module, "AdditionalProperty")?
+        {
+            let field_name = if output
+                .iter()
+                .any(|field| field.identifier.to_string() == "additional_properties")
+            {
+                "extra_properties"
+            } else {
+                "additional_properties"
+            };
+            output.push(SchemaField {
+                name: field_name.to_owned(),
+                identifier: value_name(field_name),
+                rename: None,
+                is_required: true,
+                flatten: true,
+                rust_type: map_type,
             });
         }
         Ok(output)
@@ -682,11 +814,27 @@ fn discriminator_tag(schema: &Schema) -> Option<&str> {
     }
 }
 
+fn is_untyped_schema(schema: &Schema) -> bool {
+    schema.r#type.is_none()
+        && schema.properties.is_empty()
+        && schema.required.is_empty()
+        && schema.items.is_none()
+        && schema.additional_properties.is_none()
+        && schema.all_of.is_empty()
+        && schema.one_of.is_empty()
+        && schema.any_of.is_empty()
+        && schema.enum_values.is_empty()
+        && schema.const_value.is_none()
+        && schema.discriminator.is_none()
+}
+
 fn transparent_all_of(schema: &Schema) -> Option<&MaybeRef<Schema, SchemaReference>> {
     let [item] = schema.all_of.as_slice() else {
         return None;
     };
     (schema.r#type.is_none()
+        && schema.nullable != Some(true)
+        && schema.discriminator.is_none()
         && schema.properties.is_empty()
         && schema.required.is_empty()
         && schema.items.is_none()
@@ -754,6 +902,7 @@ struct SchemaField {
     identifier: RustName,
     rename: Option<String>,
     is_required: bool,
+    flatten: bool,
     rust_type: RustType,
 }
 
@@ -979,6 +1128,12 @@ fn generate_schema_field(field: &SchemaField) -> TokenStream {
 fn generate_field(field: &SchemaField, visibility: TokenStream) -> TokenStream {
     let name = &field.identifier;
     let rust_type = &field.rust_type;
+    if field.flatten {
+        return quote! {
+            #[serde(default, flatten)]
+            #visibility #name: #rust_type,
+        };
+    }
     let rename = field
         .rename
         .as_ref()

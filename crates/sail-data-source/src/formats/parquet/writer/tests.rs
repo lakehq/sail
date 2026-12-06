@@ -9957,3 +9957,88 @@ async fn test_mixed_intra_column_skew_and_tiny_slab_reanchor() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_write_and_commit_honor_per_path_multipart_store_resolution() -> Result<()> {
+    use object_store::multipart::MultipartStore;
+    use sail_common_datafusion::session::multipart::MultipartStoreProvider;
+
+    let url = ObjectStoreUrl::parse("memory://")?;
+    let store = FaultStore::new();
+    let multipart_store = Arc::clone(&store);
+    let config = SessionConfig::new().with_extension(Arc::new(
+        MultipartStoreProvider::new_for_path(move |_, path| {
+            let enabled = path.prefix_matches(&Path::from("table_multipart"));
+            Ok(enabled.then(|| Arc::clone(&multipart_store) as Arc<dyn MultipartStore>))
+        }),
+    ));
+    let context = Arc::new(TaskContext::default().with_session_config(config));
+    context
+        .runtime_env()
+        .register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+
+    let schema = int_schema();
+    let batch = int_batch(&schema, 0..5)?;
+
+    for (prefix, expect_multipart) in [("table_multipart", true), ("table_rename", false)] {
+        store.clear_requests();
+        let table_path = Path::from(prefix);
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], Arc::clone(&schema), None)?;
+        let writer = Arc::new(ParquetWriteExec::try_new(
+            input,
+            url.clone(),
+            table_path.clone(),
+            WRITE_ID,
+            vec![],
+            TableParquetOptions::default(),
+            ".parquet".to_string(),
+            None,
+            false,
+            NonZeroUsize::MIN,
+        )?);
+        let commit: Arc<dyn ExecutionPlan> = Arc::new(FileWriteCommitExec::new(
+            Arc::new(CoalescePartitionsExec::new(writer)),
+            url.clone(),
+            table_path,
+            WRITE_ID,
+        ));
+        let batches = collect(commit, Arc::clone(&context)).await?;
+        assert_eq!(count_value(&batches)?, vec![5]);
+
+        let requests = store.requests();
+        if expect_multipart {
+            assert!(
+                requests.iter().any(|r| r.starts_with("CREATE ")),
+                "{requests:?}"
+            );
+            assert!(
+                requests.iter().any(|r| r.starts_with("COMPLETE ")),
+                "{requests:?}"
+            );
+            assert!(
+                !requests.iter().any(|r| r.starts_with("RENAME ")),
+                "{requests:?}"
+            );
+        } else {
+            assert!(
+                requests.iter().any(|r| r.starts_with("RENAME ")),
+                "{requests:?}"
+            );
+            assert!(
+                !requests.iter().any(|r| r.starts_with("CREATE ")),
+                "{requests:?}"
+            );
+            assert!(
+                !requests.iter().any(|r| r.starts_with("COMPLETE ")),
+                "{requests:?}"
+            );
+        }
+
+        let name = format!("{prefix}/part-00000-{WRITE_ID}-c000.parquet");
+        let (_, written) = read_parquet(read_bytes(store.inner().as_ref(), &name).await?)?;
+        assert_eq!(written, batch);
+    }
+
+    Ok(())
+}

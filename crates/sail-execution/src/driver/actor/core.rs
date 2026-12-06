@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use log::{error, info};
 use sail_celeborn::lifecycle::{
@@ -10,6 +10,7 @@ use sail_celeborn::lifecycle::{
 use sail_celeborn::master::MasterClientOptions;
 use sail_celeborn::shuffle::{ShuffleClient, ShuffleClientActor, ShuffleClientOptions};
 use sail_common::actor::{Actor, ActorAction, ActorContext};
+use sail_object_store::VendedObjectStores;
 
 use crate::driver::job_scheduler::{JobScheduler, JobSchedulerOptions};
 use crate::driver::task_assigner::{TaskAssigner, TaskAssignerOptions};
@@ -27,14 +28,18 @@ use crate::task_runner::{
 
 impl Actor for DriverActor {
     type Message = DriverMessage;
-    type Options = (DriverOptions, DriverComponents);
+    type Options = (
+        DriverOptions,
+        DriverComponents,
+        Arc<OnceLock<Arc<VendedObjectStores>>>,
+    );
 
     fn name() -> &'static str {
         "DriverActor"
     }
 
     fn new(options: Self::Options) -> Self {
-        let (options, components) = options;
+        let (options, components, vended_object_stores) = options;
         let DriverComponents {
             worker_manager,
             event_reporter,
@@ -55,7 +60,7 @@ impl Actor for DriverActor {
             worker_scaler,
             task_runner: None,
             extensions: Default::default(),
-            vended_object_stores: None,
+            vended_object_stores,
             activated: false,
             task_sequences: HashMap::new(),
             shutdown_notifier: None,
@@ -119,6 +124,7 @@ impl Actor for DriverActor {
         };
         self.task_runner = Some(ctx.children_mut().spawn::<TaskRunnerActor>(
             TaskRunnerComponents {
+                runtime: self.options.runtime.clone(),
                 session_id: self.options.session_id.clone(),
                 extensions: TaskRunnerExtensions {
                     local_streams,
@@ -171,8 +177,9 @@ impl Actor for DriverActor {
             DriverMessage::ExecuteJob {
                 plan,
                 context,
+                access_cleanups,
                 result,
-            } => self.handle_execute_job(ctx, plan, context, result),
+            } => self.handle_execute_job(ctx, plan, context, access_cleanups, result),
             DriverMessage::CleanUpJob { job_id, outcome } => {
                 self.handle_clean_up_job(ctx, job_id, outcome)
             }
@@ -181,7 +188,6 @@ impl Actor for DriverActor {
                 status,
                 message,
                 cause,
-                failed_not_issued_routes,
                 sequence,
             } => self.handle_update_task(
                 ctx,
@@ -190,7 +196,6 @@ impl Actor for DriverActor {
                     status,
                     message,
                     cause,
-                    failed_not_issued_routes,
                     sequence,
                 },
             ),
@@ -211,10 +216,6 @@ impl Actor for DriverActor {
             } => self.handle_fetch_worker_streams(ctx, worker_id, keys, schema, result),
             DriverMessage::CelebornGetLifecycleManager { result } => {
                 self.handle_celeborn_get_lifecycle_manager(result)
-            }
-            DriverMessage::GetVendedObjectStores { result } => {
-                let _ = result.send(self.vended_object_stores.clone());
-                ActorAction::Continue
             }
             DriverMessage::Shutdown { result } => self.handle_shutdown(ctx, result),
         }

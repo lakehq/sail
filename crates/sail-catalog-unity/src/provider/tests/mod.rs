@@ -45,6 +45,7 @@ pub(super) fn options_from_config(
         uri: config.uri,
         credentials,
         user_agent: config.user_agent,
+        vended_credentials: false,
     }
 }
 
@@ -54,6 +55,7 @@ pub(super) fn empty_options(default_catalog: impl Into<String>) -> UnityCatalogO
         uri: DEFAULT_URI.to_string(),
         credentials: Arc::new(EmptyCatalogCredentials),
         user_agent: None,
+        vended_credentials: false,
     }
 }
 

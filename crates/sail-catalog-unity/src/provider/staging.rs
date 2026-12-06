@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{
     LakehouseCreateMaterialization, LakehouseCreatePlan, LakehouseCreateRequest,
-    ResolveLakehouseTableRequest, plan_lakehouse_create_from_requirement,
+    ResolveLakehouseTableRequest, StagedTableReplacement, plan_lakehouse_create_from_requirement,
 };
 use sail_catalog::provider::{
     CatalogProvider, CreateTableColumnOptions, LakeSourceCreateMetadataMode, Namespace,
@@ -211,7 +211,7 @@ impl UnityCatalogProvider {
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         let (definition, existing, resolved, replace_metadata) = match options {
             StageTableOptions::Definition(definition) => {
                 if !definition.format.eq_ignore_ascii_case("delta") || !definition.mode.is_replace()
@@ -404,28 +404,31 @@ impl UnityCatalogProvider {
         });
 
         let catalog_table = resolved.execution.catalog_table.clone();
+        let initial_credentials = resolved.initial_credentials;
         let execution = resolved.execution.for_operation(LakehouseOperation::Write);
 
-        Ok(TableReplacement {
-            migration_backup: None,
-            catalog_table,
-            authority: ReplacementAuthority::DeltaInPlaceReplace {
-                replace_metadata,
-                execution,
-                existing_catalog_schema,
+        Ok(Some(StagedTableReplacement::new(
+            TableReplacement {
+                migration_backup: None,
+                catalog_table,
+                authority: ReplacementAuthority::DeltaInPlaceReplace {
+                    replace_metadata,
+                    execution,
+                    existing_catalog_schema,
+                },
+                require_existing: definition.mode.replace_requires_existing(),
+                existing: true,
+                columns,
+                location: existing_location,
+                format: "delta".to_string(),
+                partition_by: definition.partition_by,
+                sort_by: definition.sort_by,
+                properties: existing_properties.clone(),
+                property_updates,
+                is_external: *existing_is_external,
             },
-            require_existing: definition.mode.replace_requires_existing(),
-            existing: true,
-            columns,
-            location: existing_location,
-            format: "delta".to_string(),
-            partition_by: definition.partition_by,
-            sort_by: definition.sort_by,
-            properties: existing_properties.clone(),
-            property_updates,
-            is_external: *existing_is_external,
-            initial_credentials: None,
-        })
+            initial_credentials,
+        )))
     }
 
     pub(super) async fn create_managed_staging_location(
@@ -734,6 +737,7 @@ impl UnityCatalogProvider {
                 properties: properties.into_iter().collect(),
                 is_external: false,
             },
+            catalog_metadata: vec![],
         }
     }
 }

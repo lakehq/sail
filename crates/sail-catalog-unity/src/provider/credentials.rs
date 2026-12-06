@@ -7,7 +7,8 @@ use sail_catalog::lakehouse::TableStorageCredentialsRequest;
 use sail_catalog::provider::Namespace;
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::{
-    S3Endpoint, StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_key,
+    S3Endpoint, S3EnvironmentEndpoint, StorageAccess, StorageCredential, TableStorageCredentials,
+    canonical_storage_key,
     canonical_storage_location, is_unsafe_decoded_path_segment,
 };
 
@@ -345,11 +346,12 @@ pub(super) fn select_storage_credentials(
             };
             let mut config = item.config?;
             let mut take = |key: &str| config.remove(key).flatten().filter(|x| !x.is_empty());
-            let endpoint = take(S3_ENDPOINT_STORAGE_CREDENTIAL_KEY).map(|url| S3Endpoint {
-                url,
-                region: take(S3_REGION_STORAGE_CREDENTIAL_KEY),
-                path_style_access: None,
-            });
+            let endpoint =
+                take(S3_ENDPOINT_STORAGE_CREDENTIAL_KEY).map(|url| S3EnvironmentEndpoint {
+                    url,
+                    region: take(S3_REGION_STORAGE_CREDENTIAL_KEY),
+                    path_style_access: None,
+                });
             let keys = (take("s3.access-key-id"), take("s3.secret-access-key"));
             let session_token = take("s3.session-token");
             if let Some(endpoint) = &endpoint {
@@ -373,7 +375,7 @@ pub(super) fn select_storage_credentials(
                     access_key_id,
                     secret_access_key,
                     session_token,
-                    endpoint,
+                    endpoint: endpoint.map(Into::into),
                 }
             } else if let Some(endpoint) = endpoint {
                 StorageCredential::S3Environment { endpoint }

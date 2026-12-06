@@ -11,8 +11,8 @@ use datafusion::physical_plan::ExecutionPlan;
 use sail_celeborn::lifecycle::LifecycleManagerActor;
 use sail_common::actor::ActorHandle;
 use sail_common::telemetry::{SpanAssociation, SpanAttribute};
+use sail_common_datafusion::catalog::TableAccessCleanup;
 use sail_common_datafusion::error::CommonErrorCause;
-use sail_object_store::{FailedNotIssuedRoute, VendedObjectStores};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -65,6 +65,7 @@ pub enum DriverMessage {
     ExecuteJob {
         plan: Arc<dyn ExecutionPlan>,
         context: Arc<TaskContext>,
+        access_cleanups: Vec<TableAccessCleanup>,
         result: oneshot::Sender<ExecutionResult<SendableRecordBatchStream>>,
     },
     CleanUpJob {
@@ -76,7 +77,6 @@ pub enum DriverMessage {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
-        failed_not_issued_routes: Vec<FailedNotIssuedRoute>,
         /// The sequence number from the worker,
         /// or [None] if it is a forced update within the driver.
         sequence: Option<u64>,
@@ -103,11 +103,6 @@ pub enum DriverMessage {
     },
     CelebornGetLifecycleManager {
         result: oneshot::Sender<Option<ActorHandle<LifecycleManagerActor>>>,
-    },
-    /// Gets the object stores of the session that use storage credentials issued by
-    /// catalogs, if the session has run a job.
-    GetVendedObjectStores {
-        result: oneshot::Sender<Option<Arc<VendedObjectStores>>>,
     },
     Shutdown {
         result: Option<oneshot::Sender<()>>,
@@ -177,7 +172,6 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::FetchDriverStream { .. } => "FetchDriverStream",
             DriverMessage::FetchWorkerStreams { .. } => "FetchWorkerStreams",
             DriverMessage::CelebornGetLifecycleManager { .. } => "CelebornGetLifecycleManager",
-            DriverMessage::GetVendedObjectStores { .. } => "GetVendedObjectStores",
             DriverMessage::Shutdown { .. } => "Shutdown",
         };
         name.into()
@@ -227,6 +221,7 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::ExecuteJob {
                 plan: _,
                 context: _,
+                access_cleanups: _,
                 result: _,
             } => {}
             DriverMessage::CleanUpJob { job_id, .. } => {
@@ -243,7 +238,6 @@ impl SpanAssociation for DriverMessage {
                 status,
                 message,
                 cause,
-                failed_not_issued_routes: _,
                 sequence: _,
             } => {
                 p.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
@@ -310,7 +304,6 @@ impl SpanAssociation for DriverMessage {
                 p.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));
             }
             DriverMessage::CelebornGetLifecycleManager { result: _ } => {}
-            DriverMessage::GetVendedObjectStores { result: _ } => {}
             DriverMessage::Shutdown { .. } => {}
         }
         p.into_iter().map(|(k, v)| (k.into(), v.into()))

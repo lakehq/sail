@@ -20,10 +20,11 @@ use datafusion_common::{
 use datafusion_expr::expr::Sort;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, TableSource};
+use serde::{Deserialize, Serialize};
 
 use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
 use crate::extension::SessionExtension;
-use crate::lakesource::LakeSource;
+use crate::lakesource::{LakeSource, LakeSourceCreateTableColumn};
 use crate::logical_expr::ExprWithSource;
 
 /// File path metadata column for row-level modifications (MERGE, UPDATE, DELETE).
@@ -189,6 +190,15 @@ pub trait MergeCapableSource: Send + Sync {
     fn with_row_index_column(&self, name: &str) -> Result<Arc<dyn TableSource>>;
 }
 
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct TableDefinitionReplace {
+    pub columns: Vec<LakeSourceCreateTableColumn>,
+    pub comment: Option<String>,
+    pub properties: Vec<(String, String)>,
+    pub partition_by: Vec<CatalogPartitionField>,
+    pub replace_metadata: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
 pub enum SinkMode {
     ReplaceTable(Box<crate::catalog::TableReplacement>),
@@ -200,6 +210,7 @@ pub enum SinkMode {
         /// registration is ignored rather than failing with `AlreadyExists`.
         ignore_if_exists: bool,
     },
+    ReplaceTableDefinition(Box<TableDefinitionReplace>),
     ErrorIfExists,
     IgnoreIfExists,
     Append,
@@ -327,10 +338,6 @@ pub struct SinkInfo {
     pub identity_columns_to_track: Vec<String>,
     /// SQL INSERT has a format-selected result, unlike CTAS and internal writes.
     pub sql_insert: bool,
-    /// Whether the write replaces an existing table (`REPLACE TABLE ... AS SELECT`,
-    /// `CREATE OR REPLACE TABLE ... AS SELECT`, or DataFrameWriterV2 `replace` /
-    /// `createOrReplace`), as opposed to V1 `saveAsTable(overwrite)` or `INSERT OVERWRITE`.
-    pub replace_table: bool,
     pub mode: SinkMode,
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
@@ -630,12 +637,6 @@ pub trait DataSource: Send + Sync {
         _is_replace: bool,
     ) -> Result<()> {
         Ok(())
-    }
-
-    /// Returns whether CTAS writes can be pre-staged in the catalog before physical planning
-    /// for the given session and write options.
-    fn supports_staged_ctas(&self, _ctx: &dyn Session, _options: &[OptionLayer]) -> Result<bool> {
-        Ok(true)
     }
 
     /// Creates a logical plan for write.

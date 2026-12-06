@@ -19,7 +19,7 @@ Unity Catalog can be configured using the following options.
 - `token` (optional): The authentication token for the Unity Catalog API. The default is an empty value, which disables authentication. See [Unity Catalog Authentication and Authorization](https://docs.unitycatalog.io/server/auth/) for more information.
 - `user_agent` (optional): The value of the `User-Agent` header that Sail sends with every request to the Unity Catalog API, and with the requests for an access token. The value is a list of products separated by spaces, each written as `<name>` or `<name>/<version>`, such as `MyPlatform/1.2 MyConnector/0.4`. The default is `Sail/<version> Delta Spark`.
 
-See [Common Options](./index.md#common-options) for caching configuration.
+See [Common Options](./index.md#common-options) for caching and other common options.
 
 ## Environment Variables
 

@@ -67,7 +67,7 @@ def poisoned_local_remote(multicloud_stack: MultiCloudStack) -> Generator[str, N
     """Isolated local Sail server with poisoned ambient GCS/Azure env vars and zero AWS creds."""
     catalog_list = (
         f'[{{name="sail", type="iceberg-rest", uri="{multicloud_stack.catalog_proxy.url}", '
-        f'access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
+        f'vended_credentials=true, access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
     )
     envs = {
         "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
@@ -420,7 +420,7 @@ def test_multicloud_s3_gcs_azure_distributed_writes_and_reads(
 
     catalog_list = (
         f'[{{name="sail", type="iceberg-rest", uri="{multicloud_stack.catalog_proxy.url}", '
-        f'access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
+        f'vended_credentials=true, access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
     )
     envs: dict[str, str] = {
         "SAIL_CATALOG__DEFAULT_CATALOG": "sail",

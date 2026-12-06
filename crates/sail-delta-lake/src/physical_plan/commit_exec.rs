@@ -45,10 +45,17 @@ use crate::schema::{
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
     ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata, MetadataValue, SaveMode,
-    StructField, StructType,
+    StructField, StructType, TableFeature, WriteOverwriteScope, commit_path,
+    update_materialized_row_tracking_column_names,
 };
-use crate::table::{create_delta_table_with_object_store, open_catalog_table, open_table_error};
-use crate::transaction::{CommitBuilder, CommitProperties, FinalizedCommit, OperationMetrics};
+use crate::table::{
+    create_delta_table_with_object_store, load_catalog_managed_commits_for_snapshot,
+    open_catalog_table, open_table_error,
+};
+use crate::transaction::{
+    CatalogManagedStagedCommit, CommitBuilder, CommitProperties, FinalizedCommit,
+    Metrics as CommitFinalMetrics, OperationMetrics,
+};
 
 const METRIC_NUM_COMMIT_RETRIES: &str = "num_commit_retries";
 const METRIC_CHECKPOINT_CREATED: &str = "checkpoint_created";
@@ -394,22 +401,32 @@ impl DeltaCommitExec {
     ) -> DeltaOperation {
         let partition_by = (!partition_columns.is_empty()).then(|| partition_columns.to_vec());
         match sink_mode {
-            PhysicalSinkMode::Overwrite
-            | PhysicalSinkMode::OverwriteIf { .. }
-            | PhysicalSinkMode::OverwritePartitions => DeltaOperation::Write {
+            PhysicalSinkMode::Overwrite => DeltaOperation::Write {
                 mode: SaveMode::Overwrite,
                 partition_by,
                 predicate: None,
+                overwrite_scope: Some(WriteOverwriteScope::FullTable),
             },
+            PhysicalSinkMode::OverwriteIf { source, .. } => DeltaOperation::Write {
+                mode: SaveMode::Overwrite,
+                partition_by,
+                predicate: source.clone(),
+                overwrite_scope: Some(WriteOverwriteScope::Partial),
+            },
+            PhysicalSinkMode::OverwritePartitions => {
+                DeltaOperation::DynamicPartitionOverwrite { partition_by }
+            }
             PhysicalSinkMode::IgnoreIfExists => DeltaOperation::Write {
                 mode: SaveMode::Ignore,
                 partition_by,
                 predicate: None,
+                overwrite_scope: None,
             },
             PhysicalSinkMode::Append | PhysicalSinkMode::ErrorIfExists => DeltaOperation::Write {
                 mode: SaveMode::Append,
                 partition_by,
                 predicate: None,
+                overwrite_scope: None,
             },
         }
     }
@@ -754,6 +771,17 @@ impl ExecutionPlan for DeltaCommitExec {
                             "Delta table creation requires a Protocol action".to_string(),
                         )
                     })?;
+                for action in &mut create_actions {
+                    if let CommitAction::Metadata(metadata) = action {
+                        let mut configuration = metadata.configuration().clone();
+                        update_materialized_row_tracking_column_names(
+                            &protocol,
+                            Some(metadata.configuration()),
+                            &mut configuration,
+                        );
+                        *metadata = metadata.clone().with_configuration(configuration);
+                    }
+                }
                 let metadata = create_actions
                     .iter()
                     .find_map(|action| match action {
@@ -765,9 +793,13 @@ impl ExecutionPlan for DeltaCommitExec {
                             "Delta table creation requires a Metadata action".to_string(),
                         )
                     })?;
+                let create_mode = match &operation {
+                    Some(DeltaOperation::Create { mode, .. }) => *mode,
+                    _ => SaveMode::ErrorIfExists,
+                };
                 (
                     DeltaOperation::Create {
-                        mode: SaveMode::ErrorIfExists,
+                        mode: create_mode,
                         location: table_url.to_string(),
                         protocol: Box::new(protocol),
                         metadata: Box::new(metadata),
@@ -776,14 +808,8 @@ impl ExecutionPlan for DeltaCommitExec {
                 )
             } else {
                 (
-                    operation.clone().unwrap_or(DeltaOperation::Write {
-                        mode: SaveMode::Append,
-                        partition_by: if partition_columns.is_empty() {
-                            None
-                        } else {
-                            Some(partition_columns.to_vec())
-                        },
-                        predicate: None,
+                    operation.clone().unwrap_or_else(|| {
+                        Self::write_operation_for_sink_mode(&partition_columns, &sink_mode)
                     }),
                     final_actions,
                 )
@@ -792,7 +818,9 @@ impl ExecutionPlan for DeltaCommitExec {
             let needs_full_snapshot = final_actions
                 .iter()
                 .any(|action| matches!(action, CommitAction::Remove(_)))
-                || operation.read_whole_table();
+                || operation.read_whole_table()
+                || operation.is_table_replace()
+                || operation.is_unconditional_overwrite();
 
             let table = create_delta_table_with_object_store(
                 table_url.clone(),

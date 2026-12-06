@@ -13,8 +13,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             excluded_schemas: ["ReportMetricsRequest".to_owned(), "Snapshot".to_owned()]
                 .into_iter()
                 .collect(),
-            open_enums: Default::default(),
             raw_path_parameters: ["prefix".to_owned()].into_iter().collect(),
+            runtime_module: Some("sail_catalog::openapi".to_owned()),
+            ..Default::default()
         },
     )?;
 

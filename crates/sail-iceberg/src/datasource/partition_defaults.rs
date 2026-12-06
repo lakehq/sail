@@ -18,7 +18,7 @@ use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion_common::stats::Precision;
 use datafusion_common::{Result, ScalarValue, internal_datafusion_err, plan_datafusion_err};
 use datafusion_datasource::file::FileSource;
-use sail_cache::scope::scoped_file_metadata_cache;
+use sail_cache::scope::ScopedParquetMetadataFetcher;
 use sail_common_datafusion::scan::{
     ParquetScanMetadata, load_parquet_scan_metadata, with_parquet_options,
 };
@@ -122,18 +122,18 @@ pub(super) async fn create_data_scan(
         let store = session
             .runtime_env()
             .object_store(&config.object_store_url)?;
-        let metadata_cache = scoped_file_metadata_cache(
+        let metadata_fetcher = ScopedParquetMetadataFetcher::new(
+            &config.object_store_url,
+            session,
             session
                 .runtime_env()
                 .cache_manager
                 .get_file_metadata_cache(),
-            &config.object_store_url,
-            session,
         );
         config.file_groups = load_parquet_scan_metadata(
             config.file_groups,
             &store,
-            &metadata_cache,
+            &metadata_fetcher,
             parquet.table_parquet_options().global.metadata_size_hint,
             session
                 .config_options()
@@ -338,7 +338,6 @@ pub(crate) fn create_data_scan_with_partition_defaults(
 mod tests {
     use datafusion::arrow::array::{AsArray, Int32Array, RecordBatch};
     use datafusion::arrow::datatypes::Int32Type;
-    use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
     use datafusion::execution::cache::cache_manager::{CacheManager, CacheManagerConfig};
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -349,6 +348,7 @@ mod tests {
     use object_store::path::Path;
     use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutPayload};
     use parquet::arrow::ArrowWriter;
+    use sail_cache::scope::ScopedParquetFileReaderFactory;
 
     use super::*;
     use crate::datasource::data_file_last_modified;
@@ -390,13 +390,11 @@ mod tests {
             let state = ctx.state();
 
             let schema = Arc::new(Schema::new(vec![Field::new(column, DataType::Int32, true)]));
-            let reader_factory = Arc::new(CachedParquetFileReaderFactory::new(
+            let reader_factory = Arc::new(ScopedParquetFileReaderFactory::new(
                 store,
-                scoped_file_metadata_cache(
-                    state.runtime_env().cache_manager.get_file_metadata_cache(),
-                    &url,
-                    &state,
-                ),
+                &url,
+                &state,
+                state.runtime_env().cache_manager.get_file_metadata_cache(),
             ));
             let source = ParquetSource::new(TableSchema::from(schema))
                 .with_parquet_file_reader_factory(reader_factory);

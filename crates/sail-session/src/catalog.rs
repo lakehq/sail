@@ -63,6 +63,7 @@ pub fn create_catalog_manager(
                     sigv4_enabled,
                     signing_region,
                     signing_name,
+                    vended_credentials,
                     cache,
                 } => {
                     let mut properties = HashMap::new();
@@ -100,27 +101,23 @@ pub fn create_catalog_manager(
                             .unwrap_or_else(|| "execute-api".to_string()),
                     });
 
-                    let runtime_aware = RuntimeAwareCatalogProvider::try_new(
+                    wrap_remote_catalog_provider(
+                        name,
+                        cache,
+                        &cache_manager,
+                        &runtime,
                         || {
-                            let provider = IcebergRestCatalogProvider::new(
+                            IcebergRestCatalogProvider::new(
                                 name.to_string(),
                                 IcebergRestCatalogOptions {
                                     credentials,
                                     properties,
                                     sigv4,
+                                    vended_credentials: *vended_credentials,
                                 },
-                            )?;
-                            Ok(provider)
+                            )
                         },
-                        runtime.io().clone(),
-                    )?;
-                    let provider = wrap_catalog_provider(
-                        Arc::new(runtime_aware),
-                        name,
-                        cache,
-                        &cache_manager,
-                    )?;
-                    Ok((name.to_string(), provider))
+                    )
                 }
                 CatalogType::Unity {
                     name,
@@ -128,48 +125,45 @@ pub fn create_catalog_manager(
                     default_catalog,
                     token,
                     user_agent,
+                    vended_credentials,
                     cache,
-                } => {
-                    let runtime_aware = RuntimeAwareCatalogProvider::try_new(
-                        || {
-                            let options = user_agent.as_ref().map(|user_agent| {
-                                HashMap::from([("user_agent".to_string(), user_agent.clone())])
-                            });
-                            let config = UnityCatalogConfig::new(uri.clone(), token, options)?;
-                            let credentials = config
-                                .get_credential_provider()
-                                .map(|credentials| {
-                                    Arc::new(credentials) as Arc<dyn CatalogCredentials>
-                                })
-                                .unwrap_or_else(|| Arc::new(EmptyCatalogCredentials));
-                            let default_catalog = default_catalog
-                                .clone()
-                                .unwrap_or_else(|| "unity".to_string());
-                            UnityCatalogProvider::new(
-                                name.to_string(),
-                                UnityCatalogOptions {
-                                    default_catalog,
-                                    uri: config.uri,
-                                    credentials,
-                                    user_agent: config.user_agent,
-                                },
-                            )
-                        },
-                        runtime.io().clone(),
-                    )?;
-                    let provider = wrap_catalog_provider(
-                        Arc::new(runtime_aware),
-                        name,
-                        cache,
-                        &cache_manager,
-                    )?;
-                    Ok((name.to_string(), provider))
-                }
+                } => wrap_remote_catalog_provider(
+                    name,
+                    cache,
+                    &cache_manager,
+                    &runtime,
+                    || {
+                        let options = user_agent.as_ref().map(|user_agent| {
+                            HashMap::from([("user_agent".to_string(), user_agent.clone())])
+                        });
+                        let config = UnityCatalogConfig::new(uri.clone(), token, options)?;
+                        let credentials = config
+                            .get_credential_provider()
+                            .map(|credentials| {
+                                Arc::new(credentials) as Arc<dyn CatalogCredentials>
+                            })
+                            .unwrap_or_else(|| Arc::new(EmptyCatalogCredentials));
+                        let default_catalog = default_catalog
+                            .clone()
+                            .unwrap_or_else(|| "unity".to_string());
+                        UnityCatalogProvider::new(
+                            name.to_string(),
+                            UnityCatalogOptions {
+                                default_catalog,
+                                uri: config.uri,
+                                credentials,
+                                user_agent: config.user_agent,
+                                vended_credentials: *vended_credentials,
+                            },
+                        )
+                    },
+                ),
                 CatalogType::OneLake {
                     name,
                     url,
                     api,
                     bearer_token,
+                    vended_credentials,
                     cache,
                 } => {
                     // Parse URL format:
@@ -196,7 +190,11 @@ pub fn create_catalog_manager(
                         OneLakeApi::Delta => OneLakeApiKind::Delta,
                         OneLakeApi::Iceberg => OneLakeApiKind::Iceberg,
                     };
-                    let runtime_aware = RuntimeAwareCatalogProvider::try_new(
+                    wrap_remote_catalog_provider(
+                        name,
+                        cache,
+                        &cache_manager,
+                        &runtime,
                         || {
                             OneLakeCatalogProvider::new(
                                 name.clone(),
@@ -205,23 +203,17 @@ pub fn create_catalog_manager(
                                 item_type,
                                 api,
                                 token.clone(),
+                                *vended_credentials,
                             )
                         },
-                        runtime.io().clone(),
-                    )?;
-                    let provider = wrap_catalog_provider(
-                        Arc::new(runtime_aware),
-                        name,
-                        cache,
-                        &cache_manager,
-                    )?;
-                    Ok((name.to_string(), provider))
+                    )
                 }
                 CatalogType::Glue {
                     name,
                     catalog_id,
                     region,
                     endpoint_url,
+                    vended_credentials: _,
                     cache,
                 } => {
                     let config = GlueCatalogConfig {
@@ -229,17 +221,9 @@ pub fn create_catalog_manager(
                         region: region.clone(),
                         endpoint_url: endpoint_url.clone(),
                     };
-                    let runtime_aware = RuntimeAwareCatalogProvider::try_new(
-                        || Ok(GlueCatalogProvider::new(name.to_string(), config)),
-                        runtime.io().clone(),
-                    )?;
-                    let provider = wrap_catalog_provider(
-                        Arc::new(runtime_aware),
-                        name,
-                        cache,
-                        &cache_manager,
-                    )?;
-                    Ok((name.to_string(), provider))
+                    wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
+                        Ok(GlueCatalogProvider::new(name.to_string(), config))
+                    })
                 }
                 CatalogType::HiveMetastore {
                     name,
@@ -249,6 +233,7 @@ pub fn create_catalog_manager(
                     kerberos_service_principal,
                     min_sasl_qop,
                     connect_timeout_secs,
+                    vended_credentials: _,
                     cache,
                 } => {
                     let config = HmsCatalogConfig {
@@ -259,11 +244,9 @@ pub fn create_catalog_manager(
                         min_sasl_qop: min_sasl_qop.clone(),
                         connect_timeout_secs: *connect_timeout_secs,
                     };
-                    let provider =
-                        HmsCatalogProvider::try_new(name.to_string(), config, runtime.clone())?;
-                    let provider =
-                        wrap_catalog_provider(Arc::new(provider), name, cache, &cache_manager)?;
-                    Ok((name.to_string(), provider))
+                    wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
+                        HmsCatalogProvider::try_new(name.to_string(), config)
+                    })
                 }
             }
         })
@@ -305,6 +288,24 @@ pub fn create_catalog_manager(
     };
     CatalogManager::try_new(options)
         .map_err(|e| plan_datafusion_err!("failed to create catalog manager: {e}"))
+}
+
+fn wrap_remote_catalog_provider<P, F>(
+    name: &str,
+    cache_config: &CatalogCacheConfig,
+    cache_manager: &CatalogCacheManager,
+    runtime: &RuntimeHandle,
+    initializer: F,
+) -> CatalogResult<(String, Arc<dyn CatalogProvider>)>
+where
+    P: CatalogProvider + 'static,
+    F: FnOnce() -> CatalogResult<P>,
+{
+    let runtime_aware =
+        RuntimeAwareCatalogProvider::try_new(initializer, runtime.primary().clone())?;
+    let provider =
+        wrap_catalog_provider(Arc::new(runtime_aware), name, cache_config, cache_manager)?;
+    Ok((name.to_string(), provider))
 }
 
 fn wrap_catalog_provider(
@@ -412,14 +413,14 @@ mod tests {
             kerberos_service_principal: None,
             min_sasl_qop: None,
             connect_timeout_secs: None,
+            vended_credentials: false,
             cache: CatalogCacheConfig {
                 database_cache_type: CacheType::Session,
                 ..Default::default()
             },
         }];
         config.catalog.default_catalog = Some("hms".to_string());
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
+        let runtime = RuntimeHandle::current();
         create_catalog_manager(&config, runtime, Arc::new(CatalogCacheManager::new()))
             .expect("catalog manager creation should succeed");
     }
@@ -432,14 +433,14 @@ mod tests {
             catalog_id: None,
             region: None,
             endpoint_url: None,
+            vended_credentials: false,
             cache: CatalogCacheConfig {
                 database_cache_type: CacheType::Global,
                 ..Default::default()
             },
         }];
 
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle.clone());
+        let runtime = RuntimeHandle::current();
         let cache_manager = Arc::new(CatalogCacheManager::new());
 
         // First session
@@ -468,14 +469,14 @@ mod tests {
             catalog_id: None,
             region: None,
             endpoint_url: None,
+            vended_credentials: false,
             cache: CatalogCacheConfig {
                 database_cache_type: CacheType::Session,
                 ..Default::default()
             },
         }];
 
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle.clone());
+        let runtime = RuntimeHandle::current();
         let cache_manager = Arc::new(CatalogCacheManager::new());
 
         // Create manager

@@ -3,22 +3,27 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use object_store::path::Path;
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
-    ReplacementAuthority, S3Endpoint, ScopedTableStorageCredentials, StorageAccess,
-    TableAccessCleanup, TableReplacement, TableStorageCredentials,
+    LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, ReplacementAuthority,
+    ScopedTableStorageCredentials, StorageAccess, TableAccessCleanup, TableStorageCredentials,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_object_store::{StorageCredentialFetch, VendedObjectStores};
+use sail_object_store::{
+    ScopedRouteInstall, StorageCredentialFetch, StorageRouteTarget, TableOwnerKey,
+    VendedObjectStores,
+};
 use url::Url;
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
-    BeginTableAccessRequest, LakehouseCreatePlan, LakehouseResolvedTable, TableAccessPurpose,
-    TableStorageCredentialsRequest,
+    BeginTableAccessRequest, LakehouseCapability, LakehouseCreatePlan, LakehouseResolvedTable,
+    StagedTableReplacement, TableAccessPurpose, TableStorageCredentialsRequest,
+    TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
 use crate::provider::{CatalogProvider, Namespace};
+use crate::utils::split_fqn_table;
 
 /// How long the session does not ask the catalog again for the storage credentials
 /// of a table, after the catalog did not issue them.
@@ -29,147 +34,127 @@ const NOT_ISSUED_TTL: Duration = Duration::from_secs(300);
 /// which may be resolved soon.
 const FAILED_TTL: Duration = Duration::from_secs(15);
 
-/// Normalizes a storage location into the route URL registered with
-/// [`VendedObjectStores`], whose [`object_store::path::Path::from_url_path`] prefix
-/// matches the exact `Path` emitted by the table format's storage I/O.
+/// Builds the decoupled `(store_url, prefix)` route target registered with
+/// [`VendedObjectStores`] so the route prefix matches the exact
+/// [`object_store::path::Path`] emitted by the table format's storage I/O.
 ///
-/// - [`LakehouseFormat::Delta`]: `sail-delta-lake` converts URLs with
-///   `Path::from_url_path(url.path())`, so `Url::parse(location)` matches directly.
-/// - [`LakehouseFormat::Iceberg`]: `sail-iceberg` parses locations with `Url::parse`
-///   and feeds the resulting percent-encoded `url.path()` verbatim to `Path::parse`
-///   without percent-decoding. Escaping `%` to `%25` via [`Url::set_path`] lets
-///   `Path::from_url_path` decode exactly one layer of `%25` back to the verbatim
-///   percent-encoded path emitted by `sail-iceberg` (handling raw spaces, non-ASCII
-///   UTF-8, `%20`, `%2520`, and `%2F` uniformly).
-fn storage_route_url(location: &str, format: &LakehouseFormat) -> Option<Url> {
-    let mut url = Url::parse(location).ok()?;
-    if *format == LakehouseFormat::Iceberg && url.path().contains('%') {
-        let escaped = url.path().replace('%', "%25");
-        url.set_path(&escaped);
+/// - [`LakehouseFormat::Iceberg`]: matches `sail-iceberg`'s `url_to_object_path`
+///   verbatim, parsing `url.path()` with [`Path::parse`] without percent-decoding.
+/// - All other formats (including [`LakehouseFormat::Delta`]): converts `url.path()`
+///   with [`Path::from_url_path`].
+fn storage_route_target(location: &str, format: &LakehouseFormat) -> Option<StorageRouteTarget> {
+    let url = Url::parse(location).ok()?;
+    match format {
+        LakehouseFormat::Iceberg => {
+            let raw_path = if url.scheme() == "file" && cfg!(windows) {
+                let mut escaped = url.clone();
+                escaped.set_path(&url.path().replace('%', "%25"));
+                escaped
+                    .to_file_path()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| url.path().to_string())
+            } else {
+                url.path().to_string()
+            };
+            let normalized = raw_path.replace('\\', "/");
+            let path_no_leading = normalized.strip_prefix('/').unwrap_or(&normalized);
+            let prefix = Path::parse(path_no_leading).ok()?;
+            StorageRouteTarget::from_url_and_prefix(&url, prefix).ok()
+        }
+        _ => StorageRouteTarget::from_url(&url).ok(),
     }
-    Some(url)
 }
 
-/// Formats a fully-qualified table name (`[catalog, db..., table]`) into an owner key.
-///
-/// For case-insensitive catalogs (such as Unity Catalog), database and table segments are
-/// ASCII-lowercased so DDL operations like `DROP TABLE` / `RENAME TABLE` with different
-/// letter case evict the installed routes while keeping the registered catalog name exact.
-/// For case-sensitive catalogs (such as Iceberg REST), exact case is preserved so distinct
-/// tables like `db.items` and `db.ITEMS` do not collide or evict each other.
-fn format_table_owner(name: &[String], case_insensitive: bool) -> String {
-    if !case_insensitive {
-        return format!("{name:?}");
-    }
-    let Some((catalog, object_parts)) = name.split_first() else {
-        return format!("{name:?}");
-    };
-    let mut normalized = Vec::with_capacity(name.len());
-    normalized.push(catalog.clone());
-    normalized.extend(object_parts.iter().map(|part| part.to_ascii_lowercase()));
-    format!("{normalized:?}")
-}
-
-/// Builds the canonical qualified table parts and session owner key for a resolved table.
+/// Builds the canonical qualified table parts and structured session owner key
+/// for a resolved table.
 fn canonical_table_owner(
     catalog: &str,
     database: &Namespace,
     table_name: &str,
     provider: &dyn CatalogProvider,
-) -> (Vec<String>, String) {
-    let canonical_db = provider.canonical_namespace(database);
-    let mut parts = Vec::with_capacity(canonical_db.tail.len().saturating_add(3));
+) -> (Vec<String>, TableOwnerKey) {
+    let canonical_db = Vec::<String>::from(provider.canonical_namespace(database));
+    let mut parts = Vec::with_capacity(canonical_db.len().saturating_add(2));
     parts.push(catalog.to_string());
-    parts.extend(Vec::<String>::from(canonical_db));
+    parts.extend(canonical_db.iter().cloned());
     parts.push(table_name.to_string());
-    let owner = format_table_owner(&parts, provider.case_insensitive_identifiers());
+    let owner = TableOwnerKey::new(
+        catalog,
+        &canonical_db,
+        table_name,
+        provider.case_insensitive_identifiers(),
+    );
     (parts, owner)
 }
 
-/// Returns the name that identifies the table in the session, regardless of the
-/// current catalog and database.
-fn table_owner(manager: &CatalogManager, table: &[String]) -> CatalogResult<(Vec<String>, String)> {
+/// Returns the canonical parts, structured owner key, and catalog provider that
+/// identify the table in the session, regardless of the current catalog and database.
+fn table_owner(
+    manager: &CatalogManager,
+    table: &[String],
+) -> CatalogResult<(Vec<String>, TableOwnerKey, Arc<dyn CatalogProvider>)> {
     let resolved = manager.resolve_object_with_provider(table)?;
-    Ok(canonical_table_owner(
+    let (parts, owner) = canonical_table_owner(
         &resolved.catalog,
         &resolved.database,
         &resolved.name,
         resolved.provider.as_ref(),
-    ))
+    );
+    Ok((parts, owner, resolved.provider))
 }
 
-/// Initial storage credentials supplied to [`install_table_storage_credentials`] or
-/// [`install_execution_storage_credentials`].
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub enum InitialStorageCredentials {
-    /// Install the provided scoped credentials directly without making an extra
-    /// catalog request. An empty vector is treated as [`Self::NotProvided`].
-    Provided(Vec<ScopedTableStorageCredentials>),
-    /// The authoritative catalog response for this table included no usable vended
-    /// credentials (e.g. credential vending was disabled or remote signing took effect);
-    /// evict any previously installed session routes for this table without making an
-    /// extra catalog request.
-    Clear,
-    /// The catalog response that produced this table state did not include vended
-    /// credentials; return immediately without making an extra catalog request.
-    NotProvided,
-    /// No initial credentials were provided by the caller; fetch them from the
-    /// catalog if not already installed or negatively cached.
-    Fetch,
+struct InstalledTableRoutes {
+    stores: Arc<VendedObjectStores>,
+    owner: TableOwnerKey,
+    generation: u64,
 }
 
-impl InitialStorageCredentials {
-    /// Wraps a single-prefix credential for `location` as [`Self::Provided`].
-    pub fn from_single(location: impl Into<String>, credentials: TableStorageCredentials) -> Self {
-        Self::Provided(vec![ScopedTableStorageCredentials {
-            location: location.into(),
-            credentials,
-        }])
+impl InstalledTableRoutes {
+    fn into_cleanup(self) -> TableAccessCleanup {
+        let Self {
+            stores,
+            owner,
+            generation,
+        } = self;
+        TableAccessCleanup::new(move || {
+            let _ = stores.remove_if_generation(&owner, generation);
+        })
     }
+}
 
-    /// Converts an optional list of scoped credentials into [`Self::Provided`] when
-    /// non-empty, or falls back to [`Self::Fetch`] / [`Self::NotProvided`] depending
-    /// on `fetch_if_missing`.
-    pub fn from_optional_scoped(
-        credentials: Option<Vec<ScopedTableStorageCredentials>>,
-        fetch_if_missing: bool,
-    ) -> Self {
-        match credentials {
-            Some(entries) if !entries.is_empty() => Self::Provided(entries),
-            _ if fetch_if_missing => Self::Fetch,
-            _ => Self::NotProvided,
-        }
-    }
+enum FetchOutcome {
+    Credentials(TableStorageCredentials),
+    NotIssued {
+        message: Option<String>,
+        ttl: Duration,
+    },
+}
 
-    /// Converts an authoritative catalog response's optional scoped credentials into
-    /// [`Self::Provided`] when non-empty or [`Self::Clear`] when absent or empty, so
-    /// stale session routes are evicted when vending is disabled or switched to remote signing.
-    pub fn from_authoritative(credentials: Option<Vec<ScopedTableStorageCredentials>>) -> Self {
-        match credentials {
-            Some(entries) if !entries.is_empty() => Self::Provided(entries),
-            _ => Self::Clear,
-        }
-    }
-
-    /// Resolves initial credentials from table resolution and access-session responses,
-    /// preferring non-empty `resolved_credentials` over `session_credentials`. When neither
-    /// response returned credentials, returns [`Self::Clear`] for Iceberg REST tables so
-    /// previously installed stale routes are evicted, [`Self::Fetch`] for catalog-coordinated
-    /// Delta tables, and [`Self::NotProvided`] otherwise.
-    pub fn from_resolved_and_session(
-        resolved_credentials: Option<Vec<ScopedTableStorageCredentials>>,
-        session_credentials: Option<Vec<ScopedTableStorageCredentials>>,
-        commit: CommitAuthority,
-    ) -> Self {
-        match resolved_credentials
-            .filter(|credentials| !credentials.is_empty())
-            .or(session_credentials)
-        {
-            Some(entries) if !entries.is_empty() => Self::Provided(entries),
-            _ if commit == CommitAuthority::IcebergRestCommit => Self::Clear,
-            _ if commit == CommitAuthority::DeltaRatifiedCommit => Self::Fetch,
-            _ => Self::NotProvided,
-        }
+fn classify_credential_fetch(
+    result: CatalogResult<Option<TableStorageCredentials>>,
+) -> CatalogResult<FetchOutcome> {
+    match result {
+        Ok(Some(credentials)) => Ok(FetchOutcome::Credentials(credentials)),
+        Ok(None) => Ok(FetchOutcome::NotIssued {
+            message: None,
+            ttl: NOT_ISSUED_TTL,
+        }),
+        // The storage may be accessible with the credentials of the environment
+        // when the catalog refuses or fails to issue credentials. If it is not,
+        // the error of the storage includes the catalog's answer.
+        Err(
+            CatalogError::Unauthorized(message)
+            | CatalogError::Forbidden(message)
+            | CatalogError::CredentialUnavailable(message),
+        ) => Ok(FetchOutcome::NotIssued {
+            message: Some(message),
+            ttl: NOT_ISSUED_TTL,
+        }),
+        Err(CatalogError::External(message)) => Ok(FetchOutcome::NotIssued {
+            message: Some(message),
+            ttl: FAILED_TTL,
+        }),
+        Err(error) => Err(error),
     }
 }
 
@@ -191,7 +176,7 @@ pub async fn install_create_plan_storage_credentials<C: SessionExtensionAccessor
             )
         })
         .unwrap_or((None, None));
-    let initial = match initial_credentials {
+    let update = match initial_credentials {
         Some(credentials) => create_plan
             .table
             .status
@@ -203,19 +188,32 @@ pub async fn install_create_plan_storage_credentials<C: SessionExtensionAccessor
                 .table_identity
                 .table_uri
                 .as_deref())
-            .map(|location| InitialStorageCredentials::from_single(location, credentials))
-            .unwrap_or(InitialStorageCredentials::NotProvided),
+            .map(|location| {
+                TableStorageCredentialsUpdate::Provided(vec![ScopedTableStorageCredentials {
+                    location: location.to_string(),
+                    credentials,
+                }])
+            })
+            .unwrap_or(TableStorageCredentialsUpdate::NotLoaded),
         None if create_plan.table.execution.format == LakehouseFormat::Delta => {
-            InitialStorageCredentials::Fetch
+            TableStorageCredentialsUpdate::FetchOnDemand
         }
-        None => InitialStorageCredentials::NotProvided,
+        None => TableStorageCredentialsUpdate::NotLoaded,
     };
-    install_table_storage_credentials(ctx, table, &create_plan.table, staging_table_id, initial)
-        .await?;
+    let installed = install_execution_storage_credentials_inner(
+        ctx,
+        table,
+        create_plan.table.status.location.as_deref(),
+        &create_plan.table.execution,
+        None,
+        staging_table_id,
+        update,
+    )
+    .await?;
     Ok(create_plan
         .staged
         .is_some()
-        .then(|| table_storage_credentials_cleanup(ctx, table))
+        .then(|| installed.map(InstalledTableRoutes::into_cleanup))
         .flatten())
 }
 
@@ -256,22 +254,15 @@ impl CredentialSource {
 /// Accesses the storage location of the table with the storage credentials that the
 /// catalog issues for the table, for the rest of the session.
 ///
-/// Nothing changes if the catalog does not issue storage credentials for the table,
-/// or refuses to issue them, or fails to issue them, in which case the storage is
-/// accessed with the credentials of the environment as before.
-/// Only catalog-coordinated Delta (`DeltaRatifiedCommit`) and Iceberg REST
-/// (`IcebergRestCommit`) tables are considered.
-///
-/// When `initial` is [`InitialStorageCredentials::Provided`] (for example, credentials
-/// returned when loading/creating/staging a table), those credentials are installed
-/// immediately without an extra catalog request. When `initial` is
-/// [`InitialStorageCredentials::NotProvided`], no catalog request is made.
+/// Nothing changes if vended credentials are disabled on the catalog, the catalog does not
+/// advertise [`LakehouseCapability::CredentialVending`], does not issue storage credentials for
+/// the table, refuses to issue them, or fails to issue them, in which case the storage
+/// is accessed with the credentials of the environment as before.
 pub async fn install_table_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     table: &[String],
     resolved: &LakehouseResolvedTable,
-    staging_table_id: Option<String>,
-    initial: InitialStorageCredentials,
+    update: TableStorageCredentialsUpdate,
 ) -> CatalogResult<()> {
     install_execution_storage_credentials(
         ctx,
@@ -279,8 +270,7 @@ pub async fn install_table_storage_credentials<C: SessionExtensionAccessor + ?Si
         resolved.status.location.as_deref(),
         &resolved.execution,
         None,
-        staging_table_id,
-        initial,
+        update,
     )
     .await
 }
@@ -295,52 +285,62 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
     location: Option<&str>,
     execution: &LakehouseExecutionContext,
     session_catalog: Option<&Arc<dyn CatalogProvider>>,
-    staging_table_id: Option<String>,
-    initial: InitialStorageCredentials,
+    update: TableStorageCredentialsUpdate,
 ) -> CatalogResult<()> {
-    let supported = (execution.format == LakehouseFormat::Delta
-        && execution.commit == CommitAuthority::DeltaRatifiedCommit)
-        || (execution.format == LakehouseFormat::Iceberg
-            && execution.commit == CommitAuthority::IcebergRestCommit);
-    if !supported {
-        return Ok(());
-    }
+    let _ = install_execution_storage_credentials_inner(
+        ctx,
+        table,
+        location,
+        execution,
+        session_catalog,
+        None,
+        update,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor + ?Sized>(
+    ctx: &C,
+    table: &[String],
+    location: Option<&str>,
+    execution: &LakehouseExecutionContext,
+    session_catalog: Option<&Arc<dyn CatalogProvider>>,
+    staging_table_id: Option<String>,
+    update: TableStorageCredentialsUpdate,
+) -> CatalogResult<Option<InstalledTableRoutes>> {
     enum InstallAction {
         Provided(Vec<ScopedTableStorageCredentials>),
         Fetch,
     }
-    let action = match initial {
-        InitialStorageCredentials::NotProvided => return Ok(()),
-        InitialStorageCredentials::Provided(entries) if entries.is_empty() => return Ok(()),
-        InitialStorageCredentials::Provided(entries) => Some(InstallAction::Provided(entries)),
-        InitialStorageCredentials::Clear => None,
-        InitialStorageCredentials::Fetch => Some(InstallAction::Fetch),
+    let action = match update {
+        TableStorageCredentialsUpdate::NotLoaded | TableStorageCredentialsUpdate::Unchanged => {
+            return Ok(None);
+        }
+        TableStorageCredentialsUpdate::Provided(entries) if entries.is_empty() => return Ok(None),
+        TableStorageCredentialsUpdate::Provided(entries) => Some(InstallAction::Provided(entries)),
+        TableStorageCredentialsUpdate::NoneIssued => None,
+        TableStorageCredentialsUpdate::FetchOnDemand => Some(InstallAction::Fetch),
     };
     let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
-        return Ok(());
+        return Ok(None);
     };
     if action.is_none() && stores.routes_version() == 0 {
-        return Ok(());
+        return Ok(None);
     }
-    let (owner, name, source) = if let Some(provider) = session_catalog {
-        let [catalog, db @ .., table_name] = table else {
-            return Ok(());
-        };
-        if db.is_empty() {
-            return Ok(());
-        }
-        let database = Namespace::try_from(db.to_vec())?;
+    let (owner, name, provider, source) = if let Some(provider) = session_catalog {
+        let (catalog, database, table_name) = split_fqn_table(table)?;
         let (canonical_parts, owner) =
             canonical_table_owner(catalog, &database, table_name, provider.as_ref());
         let display_name = canonical_parts.join(".");
-        let table_name = table_name.clone();
         (
             owner,
             display_name,
+            Arc::clone(provider),
             CredentialSource::Provider {
                 provider: Arc::clone(provider),
                 database,
-                name: table_name,
+                name: table_name.to_string(),
             },
         )
     } else {
@@ -349,34 +349,39 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
             .map_err(|e| CatalogError::Internal(e.to_string()))?;
         // The table is identified as it is resolved now, so that the credentials are
         // fetched for the same table later, even if the current database changes.
-        let (table, owner) = table_owner(&manager, table)?;
+        let (table, owner, provider) = table_owner(&manager, table)?;
         let display_name = table.join(".");
         (
             owner,
             display_name,
+            provider,
             CredentialSource::Manager { manager, table },
         )
     };
+    if !provider.vended_credentials_enabled()
+        || !provider
+            .lakehouse_capabilities()
+            .contains(&LakehouseCapability::CredentialVending)
+    {
+        return Ok(None);
+    }
     let Some(action) = action else {
         stores.remove(&owner);
-        return Ok(());
+        return Ok(None);
     };
     let source = Arc::new(source);
-    let make_fetch = |entry_location: String,
-                      entry_staging_id: Option<String>,
-                      s3_defaults: Option<S3Endpoint>|
-     -> StorageCredentialFetch {
-        let source = Arc::clone(&source);
-        let name = name.clone();
-        Arc::new(move |access: StorageAccess| {
+    let make_fetch =
+        |entry_location: String, entry_staging_id: Option<String>| -> StorageCredentialFetch {
             let source = Arc::clone(&source);
             let name = name.clone();
-            let request = TableStorageCredentialsRequest {
-                location: entry_location.clone(),
-                access,
-                staging_table_id: entry_staging_id.clone(),
-                s3_defaults: s3_defaults.clone(),
-            };
+            Arc::new(move |access: StorageAccess| {
+                let source = Arc::clone(&source);
+                let name = name.clone();
+                let request = TableStorageCredentialsRequest {
+                    location: entry_location.clone(),
+                    access,
+                    staging_table_id: entry_staging_id.clone(),
+                };
             Box::pin(async move {
                 match source.get_table_storage_credentials(request).await {
                     Ok(Some(credentials)) => Ok::<TableStorageCredentials, String>(credentials),
@@ -396,29 +401,29 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
             let prepared = entries
                 .into_iter()
                 .filter_map(|entry| {
-                    let url = storage_route_url(&entry.location, &execution.format)?;
-                    let s3_defaults = entry.credentials.credential.s3_endpoint().cloned();
-                    let fetch = make_fetch(entry.location, staging_table_id.clone(), s3_defaults);
-                    Some((url, entry.credentials, fetch))
+                    let target = storage_route_target(&entry.location, &execution.format)?;
+                    let fetch = make_fetch(entry.location, staging_table_id.clone());
+                    Some(ScopedRouteInstall::new(target, entry.credentials, fetch))
                 })
                 .collect::<Vec<_>>();
             if prepared.is_empty() {
-                return Ok(());
+                return Ok(None);
             }
-            stores
-                .install_all(
-                    ctx.runtime_env().object_store_registry.as_ref(),
-                    &owner,
-                    prepared,
-                )
-                .map_err(|e| CatalogError::External(e.to_string()))
+            let generation = stores
+                .install_all(&owner, prepared)
+                .map_err(|e| CatalogError::External(e.to_string()))?;
+            Ok(Some(InstalledTableRoutes {
+                stores,
+                owner,
+                generation,
+            }))
         }
         InstallAction::Fetch => {
             let Some(location) = location.or(execution.table_identity.table_uri.as_deref()) else {
-                return Ok(());
+                return Ok(None);
             };
-            let Some(url) = storage_route_url(location, &execution.format) else {
-                return Ok(());
+            let Some(target) = storage_route_target(location, &execution.format) else {
+                return Ok(None);
             };
             let requested_access = match execution.operation {
                 LakehouseOperation::Write
@@ -428,34 +433,18 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                 | LakehouseOperation::Alter => StorageAccess::ReadWrite,
                 LakehouseOperation::Read | LakehouseOperation::Maintenance => StorageAccess::Read,
             };
-            if stores.contains_access(&url, &owner, requested_access)
-                || stores.is_not_issued(&url, &owner, requested_access)
+            if stores.contains_access(&owner, &target, requested_access)
+                || stores.is_not_issued(&owner, &target, requested_access)
             {
-                return Ok(());
+                return Ok(None);
             }
             let request = TableStorageCredentialsRequest {
                 location: location.to_string(),
                 access: requested_access,
                 staging_table_id: staging_table_id.clone(),
-                s3_defaults: None,
             };
             let initial_result = source.get_table_storage_credentials(request).await;
-            let initial = match initial_result {
-                Ok(Some(initial)) => initial,
-                Ok(None) => {
-                    return not_issued(
-                        ctx,
-                        &stores,
-                        NotIssuedInstall {
-                            url: &url,
-                            owner: &owner,
-                            name: &name,
-                            message: None,
-                            access: requested_access,
-                            duration: NOT_ISSUED_TTL,
-                        },
-                    );
-                }
+            match initial_result {
                 // When a cold `ReadWrite` fetch fails with `403 Forbidden` (e.g. a SELECT-only
                 // principal running `EXPLAIN INSERT` or `INSERT` with CHECK constraints), attempt
                 // one `Read` fetch so cold and warm tables behave identically (vended read with
@@ -463,139 +452,103 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
                 // while non-`Forbidden` declines stay single-RPC.
                 Err(CatalogError::Forbidden(write_message))
                     if requested_access == StorageAccess::ReadWrite
-                        && !stores.contains_access(&url, &owner, StorageAccess::Read)
-                        && !stores.is_not_issued(&url, &owner, StorageAccess::Read) =>
+                        && !stores.contains_access(&owner, &target, StorageAccess::Read)
+                        && !stores.is_not_issued(&owner, &target, StorageAccess::Read) =>
                 {
                     let read_request = TableStorageCredentialsRequest {
                         location: location.to_string(),
                         access: StorageAccess::Read,
                         staging_table_id: staging_table_id.clone(),
-                        s3_defaults: None,
                     };
-                    let (read_msg, read_ttl) =
-                        match source.get_table_storage_credentials(read_request).await {
-                            Ok(Some(read_initial)) => {
-                                let s3_defaults = read_initial.credential.s3_endpoint().cloned();
-                                let fetch =
-                                    make_fetch(location.to_string(), staging_table_id, s3_defaults);
-                                let write_reason =
-                                    format_not_issued_reason(&name, Some(&write_message));
-                                stores.report_refused(&owner, &name, &write_message);
-                                stores
-                                    .install_read_with_write_not_issued(
-                                        ctx.runtime_env().object_store_registry.as_ref(),
-                                        &url,
-                                        &owner,
-                                        read_initial,
-                                        fetch,
-                                        &write_reason,
-                                    )
-                                    .map_err(|e| CatalogError::External(e.to_string()))?;
-                                stores.set_not_issued(
-                                    &url,
+                    match classify_credential_fetch(
+                        source.get_table_storage_credentials(read_request).await,
+                    )? {
+                        FetchOutcome::Credentials(read_initial) => {
+                            let fetch = make_fetch(location.to_string(), staging_table_id);
+                            let write_reason =
+                                format_not_issued_reason(&name, Some(&write_message));
+                            stores.report_refused(&owner, &name, &write_message);
+                            let generation = stores
+                                .install_read_with_write_not_issued(
                                     &owner,
-                                    StorageAccess::ReadWrite,
-                                    NOT_ISSUED_TTL,
-                                );
-                                return Ok(());
+                                    ScopedRouteInstall::new(target, read_initial, fetch),
+                                    write_reason,
+                                    Some(NOT_ISSUED_TTL),
+                                )
+                                .map_err(|e| CatalogError::External(e.to_string()))?;
+                            Ok(Some(InstalledTableRoutes {
+                                stores,
+                                owner,
+                                generation,
+                            }))
+                        }
+                        FetchOutcome::NotIssued {
+                            message: read_message,
+                            ttl: read_ttl,
+                        } => {
+                            stores.report_refused(&owner, &name, &write_message);
+                            if let Some(read_message) = read_message.as_deref() {
+                                stores.report_refused(&owner, &name, read_message);
                             }
-                            Ok(None) => (None, NOT_ISSUED_TTL),
-                            Err(
-                                CatalogError::Unauthorized(m)
-                                | CatalogError::Forbidden(m)
-                                | CatalogError::CredentialUnavailable(m),
-                            ) => (Some(m), NOT_ISSUED_TTL),
-                            Err(CatalogError::External(m)) => (Some(m), FAILED_TTL),
-                            Err(err) => (Some(err.to_string()), FAILED_TTL),
-                        };
-                    not_issued(
-                        ctx,
-                        &stores,
-                        NotIssuedInstall {
-                            url: &url,
-                            owner: &owner,
-                            name: &name,
-                            message: Some(&write_message),
-                            access: StorageAccess::ReadWrite,
-                            duration: NOT_ISSUED_TTL,
-                        },
-                    )?;
-                    return not_issued(
-                        ctx,
-                        &stores,
-                        NotIssuedInstall {
-                            url: &url,
-                            owner: &owner,
-                            name: &name,
-                            message: read_msg.as_deref(),
-                            access: StorageAccess::Read,
-                            duration: read_ttl,
-                        },
-                    );
+                            let read_reason =
+                                format_not_issued_reason(&name, read_message.as_deref());
+                            let write_reason =
+                                format_not_issued_reason(&name, Some(&write_message));
+                            let generation = stores
+                                .install_split_not_issued(
+                                    &owner,
+                                    target,
+                                    read_reason,
+                                    Some(read_ttl),
+                                    write_reason,
+                                    Some(NOT_ISSUED_TTL),
+                                )
+                                .map_err(|e| CatalogError::External(e.to_string()))?;
+                            Ok(Some(InstalledTableRoutes {
+                                stores,
+                                owner,
+                                generation,
+                            }))
+                        }
+                    }
                 }
-                // The storage may be accessible with the credentials of the environment
-                // when the catalog refuses or fails to issue credentials. If it is not, the
-                // error of the storage has the answer of the catalog.
-                Err(
-                    CatalogError::Unauthorized(message)
-                    | CatalogError::Forbidden(message)
-                    | CatalogError::CredentialUnavailable(message),
-                ) => {
-                    return not_issued(
-                        ctx,
-                        &stores,
-                        NotIssuedInstall {
-                            url: &url,
-                            owner: &owner,
-                            name: &name,
-                            message: Some(&message),
-                            access: requested_access,
-                            duration: NOT_ISSUED_TTL,
-                        },
-                    );
-                }
-                Err(CatalogError::External(message)) => {
-                    return not_issued(
-                        ctx,
-                        &stores,
-                        NotIssuedInstall {
-                            url: &url,
-                            owner: &owner,
-                            name: &name,
-                            message: Some(&message),
-                            access: requested_access,
-                            duration: FAILED_TTL,
-                        },
-                    );
-                }
-                Err(e) => return Err(e),
-            };
-            let s3_defaults = initial.credential.s3_endpoint().cloned();
-            let fetch = make_fetch(location.to_string(), staging_table_id, s3_defaults);
-            stores
-                .install_all(
-                    ctx.runtime_env().object_store_registry.as_ref(),
-                    &owner,
-                    vec![(url, initial, fetch)],
-                )
-                .map_err(|e| CatalogError::External(e.to_string()))
+                other => match classify_credential_fetch(other)? {
+                    FetchOutcome::Credentials(initial) => {
+                        let fetch = make_fetch(location.to_string(), staging_table_id);
+                        let generation = stores
+                            .install_all(
+                                &owner,
+                                vec![ScopedRouteInstall::new(target, initial, fetch)],
+                            )
+                            .map_err(|e| CatalogError::External(e.to_string()))?;
+                        Ok(Some(InstalledTableRoutes {
+                            stores,
+                            owner,
+                            generation,
+                        }))
+                    }
+                    FetchOutcome::NotIssued { message, ttl } => {
+                        if let Some(message) = message.as_deref() {
+                            stores.report_refused(&owner, &name, message);
+                        }
+                        let reason = format_not_issued_reason(&name, message.as_deref());
+                        let generation = stores
+                            .install_not_issued(&owner, target, requested_access, reason, Some(ttl))
+                            .map_err(|e| CatalogError::External(e.to_string()))?;
+                        Ok(Some(InstalledTableRoutes {
+                            stores,
+                            owner,
+                            generation,
+                        }))
+                    }
+                },
+            }
         }
     }
 }
 
-struct NotIssuedInstall<'a> {
-    url: &'a Url,
-    owner: &'a str,
-    name: &'a str,
-    message: Option<&'a str>,
-    access: StorageAccess,
-    duration: Duration,
-}
-
-/// Keeps accessing the storage location of the table with the credentials of the
-/// environment for the given time, after the catalog refused or failed to issue storage
-/// credentials for the table. When a message is provided, it is logged once and added to
-/// the errors of the storage that missing access can cause.
+/// Formats the diagnostic suffix attached to storage errors when the catalog
+/// refused or failed to issue credentials and environment credentials were used.
 fn format_not_issued_reason(name: &str, message: Option<&str>) -> String {
     match message {
         Some(message) => format!(
@@ -609,39 +562,16 @@ fn format_not_issued_reason(name: &str, message: Option<&str>) -> String {
     }
 }
 
-fn not_issued<C: SessionExtensionAccessor + ?Sized>(
-    ctx: &C,
-    stores: &VendedObjectStores,
-    install: NotIssuedInstall<'_>,
-) -> CatalogResult<()> {
-    if let Some(message) = install.message {
-        stores.report_refused(install.owner, install.name, message);
-    }
-    let reason = format_not_issued_reason(install.name, install.message);
-    stores
-        .install_not_issued(
-            ctx.runtime_env().object_store_registry.as_ref(),
-            install.url,
-            install.owner,
-            install.access,
-            &reason,
-        )
-        .map_err(|e| CatalogError::External(e.to_string()))?;
-    stores.set_not_issued(install.url, install.owner, install.access, install.duration);
-    Ok(())
-}
-
 /// Begins catalog table access for `execution` and installs any vended storage credentials
 /// returned by either table resolution or the access session, always using the post-access
 /// [`LakehouseExecutionContext`].
 pub async fn begin_table_access_and_install_credentials<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     table: &[String],
-    location: Option<&str>,
     session_catalog: Option<&Arc<dyn CatalogProvider>>,
     execution: LakehouseExecutionContext,
     purpose: TableAccessPurpose,
-    initial_credentials: Option<Vec<ScopedTableStorageCredentials>>,
+    initial_credentials: TableStorageCredentialsUpdate,
 ) -> CatalogResult<LakehouseExecutionContext> {
     let request = BeginTableAccessRequest {
         context: execution.clone(),
@@ -649,17 +579,7 @@ pub async fn begin_table_access_and_install_credentials<C: SessionExtensionAcces
     };
     let session = match session_catalog {
         Some(provider) => {
-            let [_, db @ .., name] = table else {
-                return Err(CatalogError::Internal(format!(
-                    "expected fully qualified table name [catalog, database..., table], got: {table:?}"
-                )));
-            };
-            if db.is_empty() {
-                return Err(CatalogError::Internal(format!(
-                    "expected fully qualified table name [catalog, database..., table], got: {table:?}"
-                )));
-            }
-            let database = Namespace::try_from(db.to_vec())?;
+            let (_, database, name) = split_fqn_table(table)?;
             provider.begin_table_access(&database, name, request).await
         }
         None => {
@@ -672,31 +592,19 @@ pub async fn begin_table_access_and_install_credentials<C: SessionExtensionAcces
     let (context, session_credentials) = match session {
         Ok(session) => (session.context, session.initial_credentials),
         Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-            (execution, None)
+            (execution, TableStorageCredentialsUpdate::NotLoaded)
         }
         Err(error) => return Err(error),
     };
-    let initial = InitialStorageCredentials::from_resolved_and_session(
-        initial_credentials,
-        session_credentials,
-        context.commit,
-    );
-    install_execution_storage_credentials(
-        ctx,
-        table,
-        location,
-        &context,
-        session_catalog,
-        None,
-        initial,
-    )
-    .await?;
+    let update = initial_credentials.overlay(session_credentials);
+    install_execution_storage_credentials(ctx, table, None, &context, session_catalog, update)
+        .await?;
     Ok(context)
 }
 
-/// Installs initial storage credentials carried by a staged [`TableReplacement`],
-/// returning a generation-scoped [`TableAccessCleanup`] handle when temporary staged-create
-/// credentials were installed.
+/// Installs initial storage credentials carried by a [`StagedTableReplacement`],
+/// returning a generation-scoped [`TableAccessCleanup`] handle when temporary
+/// staged-create credentials were installed.
 ///
 /// For `ReplacementAuthority::IcebergRestExisting`, credentials belong to the existing table
 /// and are not evicted by staged-create cleanup so concurrent queries on the existing table
@@ -704,35 +612,28 @@ pub async fn begin_table_access_and_install_credentials<C: SessionExtensionAcces
 pub async fn install_replacement_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     table: &[String],
-    replacement: &mut TableReplacement,
+    staged: &mut StagedTableReplacement,
 ) -> CatalogResult<Option<TableAccessCleanup>> {
     let is_staged_create = matches!(
-        replacement.authority,
+        staged.replacement.authority,
         ReplacementAuthority::IcebergRestStagedCreate { .. }
     );
-    let credentials = replacement.initial_credentials.take();
-    let Some(execution) = replacement.authority.execution() else {
+    let update = staged.initial_credentials.take();
+    let Some(execution) = staged.replacement.authority.execution() else {
         return Ok(None);
     };
-    let initial = if execution.commit == CommitAuthority::IcebergRestCommit {
-        InitialStorageCredentials::from_authoritative(credentials)
-    } else {
-        InitialStorageCredentials::from_optional_scoped(credentials, false)
-    };
-    let installed_staging =
-        is_staged_create && matches!(initial, InitialStorageCredentials::Provided(_));
-    install_execution_storage_credentials(
+    let installed = install_execution_storage_credentials_inner(
         ctx,
         table,
-        Some(&replacement.location),
+        Some(&staged.replacement.location),
         execution,
         None,
         None,
-        initial,
+        update,
     )
     .await?;
-    Ok(installed_staging
-        .then(|| table_storage_credentials_cleanup(ctx, table))
+    Ok(is_staged_create
+        .then(|| installed.map(InstalledTableRoutes::into_cleanup))
         .flatten())
 }
 
@@ -742,42 +643,63 @@ pub fn remove_table_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     table: &[String],
 ) {
-    let (Ok(stores), Ok(manager)) = (
-        ctx.extension::<VendedObjectStores>(),
-        ctx.extension::<CatalogManager>(),
-    ) else {
+    let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
         return;
     };
-    if let Ok((_, owner)) = table_owner(&manager, table) {
+    if stores.routes_version() == 0 {
+        return;
+    }
+    let Ok(manager) = ctx.extension::<CatalogManager>() else {
+        return;
+    };
+    if let Ok((_, owner, _)) = table_owner(&manager, table) {
         stores.remove(&owner);
     }
 }
 
-/// Returns a [`TableAccessCleanup`] handle that synchronously removes the storage
-/// credentials currently installed for `table` from the session's [`VendedObjectStores`]
-/// when run explicitly or when the last clone is dropped.
-///
-/// The owner key and install generation are captured eagerly against the current
-/// catalog/database and vended-store state so eviction targets the exact table even if
-/// the session switches databases and never evicts credentials installed by a subsequent
-/// statement.
-pub fn table_storage_credentials_cleanup<C: SessionExtensionAccessor + ?Sized>(
+/// Evicts any vended storage credentials for an already-resolved table reference
+/// without re-resolving it through [`CatalogManager`].
+pub(crate) fn remove_resolved_table_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
-    table: &[String],
-) -> Option<TableAccessCleanup> {
-    let (Ok(stores), Ok(manager)) = (
-        ctx.extension::<VendedObjectStores>(),
-        ctx.extension::<CatalogManager>(),
-    ) else {
-        return None;
+    catalog: &str,
+    database: &Namespace,
+    table: &str,
+    provider: &dyn CatalogProvider,
+) {
+    let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
+        return;
     };
-    let Ok((_, owner)) = table_owner(&manager, table) else {
-        return None;
+    if stores.routes_version() == 0 {
+        return;
+    }
+    let (_, owner) = canonical_table_owner(catalog, database, table, provider);
+    stores.remove(&owner);
+}
+
+/// Evicts any vended storage credentials for all tables within `database`
+/// (including nested child namespaces) with a single atomic update and zero
+/// catalog RPCs.
+pub(crate) fn remove_database_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
+    ctx: &C,
+    manager: &CatalogManager,
+    database: &[String],
+) {
+    let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
+        return;
     };
-    let expected_generation = stores.owner_generation(&owner)?;
-    Some(TableAccessCleanup::new(move || {
-        let _ = stores.remove_if_generation(&owner, expected_generation);
-    }))
+    if stores.routes_version() == 0 {
+        return;
+    }
+    let Ok(resolved) = manager.resolve_database_with_provider(database) else {
+        return;
+    };
+    let canonical_db =
+        Vec::<String>::from(resolved.provider.canonical_namespace(&resolved.database));
+    stores.remove_by_namespace(
+        &resolved.catalog,
+        &canonical_db,
+        resolved.provider.case_insensitive_identifiers(),
+    );
 }
 
 #[cfg(test)]
@@ -787,18 +709,19 @@ mod tests {
 
     use async_trait::async_trait;
     use datafusion::execution::context::SessionConfig;
+    use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::prelude::SessionContext;
     use object_store::ObjectStore;
     use object_store::memory::InMemory;
     use sail_common_datafusion::catalog::{
-        CatalogProviderId, CatalogTableIdentity, DatabaseStatus, LakehouseAuthority,
-        LakehouseExecutionContext, LakehouseOperation, LakehouseStatusHints,
-        MetadataPointerAuthority, ScanAuthority, TableKind, TableLifecycle, TableStatus,
+        CatalogProviderId, CatalogTableIdentity, CommitAuthority, DatabaseStatus,
+        LakehouseAuthority, LakehouseExecutionContext, LakehouseOperation, LakehouseStatusHints,
+        MetadataPointerAuthority, ScanAuthority, StorageCredential, TableKind, TableLifecycle,
+        TableStatus,
     };
-    use sail_object_store::VendedStoreFactory;
+    use sail_object_store::{VendedRegistryTarget, VendedStoreFactory};
 
     use super::*;
-    use crate::lakehouse::LakehouseCapability;
     use crate::manager::CatalogManagerOptions;
     use crate::provider::{
         AlterTableOptions, CreateDatabaseOptions, CreateTableOptions, CreateViewOptions,
@@ -814,12 +737,17 @@ mod tests {
     struct TtlCatalog {
         response: fn() -> CatalogResult<Option<TableStorageCredentials>>,
         requests: Mutex<Vec<StorageAccess>>,
+        vended_credentials: bool,
     }
 
     #[async_trait]
     impl CatalogProvider for TtlCatalog {
         fn get_name(&self) -> &str {
             "iceberg"
+        }
+
+        fn vended_credentials_enabled(&self) -> bool {
+            self.vended_credentials
         }
 
         fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
@@ -866,6 +794,7 @@ mod tests {
                     properties: vec![],
                     is_external: false,
                 },
+                catalog_metadata: vec![],
             })
         }
 
@@ -931,9 +860,8 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn storage_credentials_are_requested_again_sooner_after_a_failure() {
-        let resolved = LakehouseResolvedTable {
+    fn test_resolved_table() -> LakehouseResolvedTable {
+        LakehouseResolvedTable {
             registered_file_table: None,
             status: LakehouseStatusHints {
                 lifecycle: TableLifecycle::Managed,
@@ -959,8 +887,46 @@ mod tests {
                 ScanAuthority::ClientLakeSource,
             ),
             runtime: None,
-            initial_credentials: None,
-        };
+            initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
+        }
+    }
+
+    fn test_session(
+        provider: Arc<TtlCatalog>,
+    ) -> (SessionContext, Arc<CatalogManager>, Arc<VendedObjectStores>) {
+        let manager = Arc::new(
+            CatalogManager::try_new(CatalogManagerOptions {
+                catalogs: std::iter::once((
+                    "iceberg".to_string(),
+                    provider as Arc<dyn CatalogProvider>,
+                ))
+                .collect(),
+                default_catalog: "iceberg".to_string(),
+                default_database: vec!["default".to_string()],
+                global_temporary_database: vec!["global_temp".to_string()],
+            })
+            .unwrap(),
+        );
+        let factory: VendedStoreFactory =
+            Arc::new(|_| Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>));
+        let runtime = Arc::new(RuntimeEnv::default());
+        runtime.register_object_store(&Url::parse(LOCATION).unwrap(), Arc::new(InMemory::new()));
+        let vended = Arc::new(VendedObjectStores::with_factory(
+            VendedRegistryTarget::Generic(Arc::clone(&runtime.object_store_registry)),
+            factory,
+        ));
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new()
+                .with_extension(Arc::clone(&manager))
+                .with_extension(Arc::clone(&vended)),
+            runtime,
+        );
+        (ctx, manager, vended)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn storage_credentials_are_requested_again_sooner_after_a_failure() {
+        let resolved = test_resolved_table();
         let reference = vec!["default".to_string(), "items".to_string()];
 
         for (response, ttl) in [
@@ -985,35 +951,16 @@ mod tests {
             let provider = Arc::new(TtlCatalog {
                 response,
                 requests: Mutex::new(Vec::new()),
+                vended_credentials: true,
             });
-            let manager = CatalogManager::try_new(CatalogManagerOptions {
-                catalogs: std::iter::once((
-                    "iceberg".to_string(),
-                    provider.clone() as Arc<dyn CatalogProvider>,
-                ))
-                .collect(),
-                default_catalog: "iceberg".to_string(),
-                default_database: vec!["default".to_string()],
-                global_temporary_database: vec!["global_temp".to_string()],
-            })
-            .unwrap();
-            let factory: VendedStoreFactory =
-                Arc::new(|_| Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>));
-            let ctx = SessionContext::new_with_config(
-                SessionConfig::new()
-                    .with_extension(Arc::new(manager))
-                    .with_extension(Arc::new(VendedObjectStores::with_factory(factory))),
-            );
-            ctx.runtime_env()
-                .register_object_store(&Url::parse(LOCATION).unwrap(), Arc::new(InMemory::new()));
+            let (ctx, _, _) = test_session(Arc::clone(&provider));
 
             let install = || {
                 install_table_storage_credentials(
                     &ctx,
                     &reference,
                     &resolved,
-                    None,
-                    InitialStorageCredentials::Fetch,
+                    TableStorageCredentialsUpdate::FetchOnDemand,
                 )
             };
             install().await.unwrap();
@@ -1032,5 +979,69 @@ mod tests {
                 "{ttl:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_vended_credentials_skips_fetch_and_route_install() {
+        let resolved = test_resolved_table();
+        let reference = vec!["default".to_string(), "items".to_string()];
+
+        let provider = Arc::new(TtlCatalog {
+            response: || {
+                Ok(Some(TableStorageCredentials {
+                    credential: StorageCredential::GcsOauth {
+                        token: "unused".to_string(),
+                    },
+                    expires_at_ms: None,
+                    access: StorageAccess::Read,
+                }))
+            },
+            requests: Mutex::new(Vec::new()),
+            vended_credentials: false,
+        });
+        let (ctx, manager, vended) = test_session(Arc::clone(&provider));
+
+        let entry = ScopedTableStorageCredentials {
+            location: LOCATION.to_string(),
+            credentials: TableStorageCredentials {
+                credential: StorageCredential::GcsOauth {
+                    token: "unused".to_string(),
+                },
+                expires_at_ms: None,
+                access: StorageAccess::Read,
+            },
+        };
+        install_table_storage_credentials(
+            &ctx,
+            &reference,
+            &resolved,
+            TableStorageCredentialsUpdate::Provided(vec![entry]),
+        )
+        .await
+        .unwrap();
+        install_table_storage_credentials(
+            &ctx,
+            &reference,
+            &resolved,
+            TableStorageCredentialsUpdate::FetchOnDemand,
+        )
+        .await
+        .unwrap();
+        assert!(
+            manager
+                .get_table_storage_credentials(
+                    &reference,
+                    TableStorageCredentialsRequest {
+                        location: LOCATION.to_string(),
+                        access: StorageAccess::Read,
+                        staging_table_id: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(provider.requests.lock().unwrap().is_empty());
+        assert_eq!(vended.routes_version(), 0);
     }
 }

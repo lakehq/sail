@@ -133,7 +133,6 @@ impl MemoryCatalogProvider {
                 .chain(options.comment.map(|value| ("comment".to_string(), value)))
                 .collect(),
             is_external: options.is_external,
-            initial_credentials: None,
         })
     }
 
@@ -303,6 +302,7 @@ fn prepared_status(
             properties: replacement.properties.clone(),
             is_external: replacement.is_external,
         },
+        catalog_metadata: vec![],
     }
 }
 
@@ -344,7 +344,6 @@ mod tests {
             properties: vec![("owner".into(), "new".into())],
             is_external: true,
             is_write_precondition: true,
-            staged: None,
         }
     }
 

@@ -369,7 +369,6 @@ impl WorkerPool {
                         status: TaskStatus::Failed,
                         message: Some(format!("failed to dispatch task batch: {error}")),
                         cause: Some(CommonErrorCause::new::<PyErrExtractor>(&error)),
-                        failed_not_issued_routes: Vec::new(),
                         sequence: None,
                     });
                 }
@@ -398,7 +397,6 @@ impl WorkerPool {
                                 status: TaskStatus::Failed,
                                 message: Some(format!("failed to run task batch: {error}")),
                                 cause: Some(CommonErrorCause::new::<PyErrExtractor>(&error)),
-                                failed_not_issued_routes: Vec::new(),
                                 sequence: None,
                             })
                             .await;
@@ -469,7 +467,7 @@ impl WorkerPool {
         }
         let stream = futures::stream::once(async move {
             client
-                .fetch_task_streams(keys, schema.clone())
+                .fetch_task_streams(keys, schema)
                 .await
                 .map_err(TaskStreamError::from)
         })
@@ -520,6 +518,7 @@ impl WorkerPool {
                         flight_initial_connection_window_size: options
                             .shuffle_backend
                             .flight_initial_connection_window_size(),
+                        runtime: options.runtime.clone(),
                     };
                     WorkerClientSet::new(options)
                 });

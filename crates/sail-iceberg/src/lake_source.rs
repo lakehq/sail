@@ -23,7 +23,7 @@ use sail_common_datafusion::catalog::{
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     BucketBy, DataSource, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
-    create_sort_order, find_path_in_options, run_write_access_cleanups,
+    create_sort_order, find_path_in_options,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureProvider;
@@ -137,26 +137,8 @@ impl DataSource for IcebergLakeSource {
         Ok(())
     }
 
-    fn supports_staged_ctas(&self, ctx: &dyn Session, options: &[OptionLayer]) -> Result<bool> {
-        let has_explicit_branch = options.iter().any(|layer| match layer {
-            OptionLayer::OptionList { items } => items
-                .iter()
-                .any(|(key, _)| key.eq_ignore_ascii_case("branch")),
-            _ => false,
-        });
-        if has_explicit_branch {
-            return Ok(false);
-        }
-        let wap = crate::wap::SessionWapConfig::from_session(ctx)?;
-        Ok(wap.wap_branch.is_none() && wap.wap_id.is_none())
-    }
-
-    async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
-        self.validate_write_options(
-            ctx,
-            &info.options,
-            matches!(info.mode, SinkMode::ReplaceTable(_)),
-        )?;
+    async fn create_writer(&self, _ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
+        crate::options::snapshot_properties_from_options(&info.options)?;
         let Some(path) = find_path_in_options(&info.options) else {
             return plan_err!("missing path in Iceberg table options");
         };
@@ -164,7 +146,6 @@ impl DataSource for IcebergLakeSource {
             identity_columns_to_track: _,
             input,
             sql_insert,
-            replace_table: _,
             mode,
             partition_by,
             bucket_by,
@@ -364,6 +345,20 @@ impl LakeSource for IcebergLakeSource {
         .is_ok_and(|resolved| !iceberg_options_select_table_version(&resolved))
     }
 
+    fn supports_staged_ctas(&self, ctx: &dyn Session, options: &[OptionLayer]) -> Result<bool> {
+        let has_explicit_branch = options.iter().any(|layer| match layer {
+            OptionLayer::OptionList { items } => items
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("branch")),
+            _ => false,
+        });
+        if has_explicit_branch {
+            return Ok(false);
+        }
+        let wap = crate::wap::SessionWapConfig::from_session(ctx)?;
+        Ok(wap.wap_branch.is_none() && wap.wap_id.is_none())
+    }
+
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
         Some(self)
     }
@@ -500,8 +495,7 @@ impl LakeSource for IcebergLakeSource {
 
     async fn create_table_metadata(
         &self,
-        runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
-        _config: &datafusion::prelude::SessionConfig,
+        ctx: &datafusion::execution::TaskContext,
         info: LakeSourceCreateTableInfo,
     ) -> Result<LakeSourceCreateTableResult> {
         let LakeSourceCreateTableInfo {
@@ -512,16 +506,14 @@ impl LakeSource for IcebergLakeSource {
             properties,
             replace,
             lakehouse_table,
-            staging_table_id: _,
-            required_properties: _,
-            required_protocol: _,
         } = info;
         let catalog_table = lakehouse_table
             .as_ref()
             .map(|context| context.catalog_table().to_vec());
 
         let table_url = Self::parse_table_url(vec![path]).await?;
-        let object_store = runtime_env
+        let object_store = ctx
+            .runtime_env()
             .object_store_registry
             .get_store(&table_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -544,7 +536,6 @@ impl LakeSource for IcebergLakeSource {
                             .to_string(),
                         metadata_location,
                     )],
-                    created_metadata: None,
                 });
             }
             Ok(metadata_file) => {
@@ -585,7 +576,8 @@ impl LakeSource for IcebergLakeSource {
                 .map_err(DataFusionError::Plan)?;
         }
         let table_properties = iceberg_table_properties_from_catalog_create(properties)?;
-        let store_ctx = StoreContext::new(object_store, &table_url)?;
+        let store_ctx =
+            StoreContext::new(object_store, &table_url)?.with_runtime(ctx.try_runtime_handle());
         let metadata_style = if catalog_table.is_some() {
             NewTableMetadataStyle::Uuid
         } else {
@@ -983,22 +975,6 @@ pub(crate) async fn plan_iceberg_write(
     physical_input: Arc<dyn ExecutionPlan>,
     node: &IcebergWriteNode,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let result = plan_iceberg_write_inner(ctx, logical_input, physical_input, node).await;
-    if result.is_err() {
-        run_write_access_cleanups(
-            node.options().lakehouse_table.as_ref(),
-            &node.options().mode,
-        );
-    }
-    result
-}
-
-async fn plan_iceberg_write_inner(
-    ctx: &dyn Session,
-    logical_input: &LogicalPlan,
-    physical_input: Arc<dyn ExecutionPlan>,
-    node: &IcebergWriteNode,
-) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_plan::empty::EmptyExec;
 
     let IcebergWriteNodeOptions {
@@ -1023,8 +999,8 @@ async fn plan_iceberg_write_inner(
     };
     let mut mode = match mode {
         SinkMode::ReplaceTable(_) => PhysicalSinkMode::Overwrite,
-        SinkMode::CreateStagedTable { .. } => {
-            return plan_err!("staged table creation is not supported for Iceberg");
+        SinkMode::ReplaceTableDefinition(_) => {
+            return plan_err!("Iceberg table replacement requires staged table replacement");
         }
         SinkMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
         SinkMode::IgnoreIfExists => PhysicalSinkMode::IgnoreIfExists,

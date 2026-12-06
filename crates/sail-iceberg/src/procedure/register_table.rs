@@ -154,6 +154,5 @@ fn registration_options(
         ],
         is_external: true,
         is_write_precondition: false,
-        staged: None,
     })
 }

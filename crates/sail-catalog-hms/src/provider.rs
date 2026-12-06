@@ -6,6 +6,7 @@ use std::time::Duration;
 use futures::future::try_join_all;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::HiveCatalogFormat;
+use sail_catalog::lakehouse::StagedTableReplacement;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogFilePartition, CatalogProvider, CreateDatabaseOptions,
     CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
@@ -13,7 +14,6 @@ use sail_catalog::provider::{
     LakeSourceCreateMetadataMode, Namespace, PartitionFileFormat, PartitionTransform,
     StageTableOptions, TablePublication, plain_lakehouse_create_table_metadata_requirement,
 };
-use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseOperation, ReplacementAuthority, TableKind, TableReplacement,
     TableStatus,
@@ -400,19 +400,7 @@ fn connect_timeout(config: &HmsCatalogConfig) -> Duration {
 }
 
 impl HmsCatalogProvider {
-    pub fn new(
-        name: String,
-        config: HmsCatalogConfig,
-        runtime: RuntimeHandle,
-    ) -> CatalogResult<Self> {
-        Self::try_new(name, config, runtime)
-    }
-
-    pub fn try_new(
-        name: String,
-        config: HmsCatalogConfig,
-        _runtime: RuntimeHandle,
-    ) -> CatalogResult<Self> {
+    pub fn try_new(name: String, config: HmsCatalogConfig) -> CatalogResult<Self> {
         let min_sasl_qop = parse_min_sasl_qop(&config)?;
         let normalized = split_hms_uri_list(&config.uris)?;
         let endpoints = normalized
@@ -1183,7 +1171,7 @@ impl CatalogProvider for HmsCatalogProvider {
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         let StageTableOptions::Definition(options) = options else {
             return Err(CatalogError::UnsupportedCapability(
                 "file-table migration or shallow clone in the HMS catalog".into(),
@@ -1312,49 +1300,50 @@ impl CatalogProvider for HmsCatalogProvider {
             property_updates.push(("comment".to_string(), comment));
         }
 
-        Ok(TableReplacement {
-            migration_backup: None,
-            catalog_table,
-            authority: ReplacementAuthority::IcebergMetadataLocationCas {
-                metadata_location,
-                execution,
+        Ok(Some(StagedTableReplacement::without_credentials(
+            TableReplacement {
+                migration_backup: None,
+                catalog_table,
+                authority: ReplacementAuthority::IcebergMetadataLocationCas {
+                    metadata_location,
+                    execution,
+                },
+                require_existing: options.mode.replace_requires_existing(),
+                existing,
+                columns: options
+                    .columns
+                    .into_iter()
+                    .map(|mut column| {
+                        if let Some(comment) = column.comment {
+                            column.metadata.entry("comment".into()).or_insert(comment);
+                        }
+                        if let Some(default) = column.default {
+                            column
+                                .metadata
+                                .entry(
+                                    sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
+                                        .as_str()
+                                        .into(),
+                                )
+                                .or_insert(default);
+                        }
+                        (
+                            column.name,
+                            column.data_type,
+                            column.nullable,
+                            column.metadata,
+                        )
+                    })
+                    .collect(),
+                location,
+                format: options.format,
+                partition_by: options.partition_by,
+                sort_by: options.sort_by,
+                properties,
+                property_updates,
+                is_external: options.is_external,
             },
-            require_existing: options.mode.replace_requires_existing(),
-            existing,
-            columns: options
-                .columns
-                .into_iter()
-                .map(|mut column| {
-                    if let Some(comment) = column.comment {
-                        column.metadata.entry("comment".into()).or_insert(comment);
-                    }
-                    if let Some(default) = column.default {
-                        column
-                            .metadata
-                            .entry(
-                                sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
-                                    .as_str()
-                                    .into(),
-                            )
-                            .or_insert(default);
-                    }
-                    (
-                        column.name,
-                        column.data_type,
-                        column.nullable,
-                        column.metadata,
-                    )
-                })
-                .collect(),
-            location,
-            format: options.format,
-            partition_by: options.partition_by,
-            sort_by: options.sort_by,
-            properties,
-            property_updates,
-            is_external: options.is_external,
-            initial_credentials: None,
-        })
+        )))
     }
 
     async fn publish_table_replacement(
@@ -2050,7 +2039,6 @@ mod tests {
             properties: vec![],
             is_external: true,
             is_write_precondition: true,
-            staged: None,
         };
         assert!(matches!(
             super::validate_create_table_options(&options, false),

@@ -10,10 +10,11 @@ mod vended;
 pub use path::{
     ResolvedObjectStorePath, delete_object_store_prefix_objects, resolve_object_store_path,
 };
-pub use registry::{DynamicObjectStoreRegistry, StoreWithMultipart};
+pub use registry::{AmbientObjectStoreFallback, DynamicObjectStoreRegistry, StoreWithMultipart};
 pub use vended::{
-    FailedNotIssuedRoute, RouteCachePolicy, RouteCacheScope, RouteReadToken,
-    SessionStorageCredentialFetch, StorageCredentialFetch, StorageCredentialsError,
-    StorageCredentialsRequest, StorageRoute, StorageRoutes, VendedObjectStores, VendedStoreFactory,
-    VendedStoreRequest,
+    CanonicalPlace, ColdReadRouteToken, FailedNotIssuedRoute, RouteCachePolicy, RouteCacheScope,
+    RouteReadToken, ScopedRouteInstall, SessionStorageCredentialFetch, StorageCredentialFetch,
+    StorageCredentialsError, StorageCredentialsRequest, StorageKind, StorageRoute,
+    StorageRouteMode, StorageRouteTarget, StorageRoutes, TableOwnerKey, VendedObjectStores,
+    VendedRegistryTarget, VendedStoreFactory, VendedStoreRequest,
 };

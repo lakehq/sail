@@ -337,13 +337,15 @@ fn worker_components_with_driver_port(
             flight_connection_count: std::num::NonZeroUsize::MIN,
             flight_initial_stream_window_size: None,
             flight_initial_connection_window_size: None,
+            runtime: worker_options.runtime.clone(),
         },
     );
+    let runtime = worker_options.runtime.clone();
     let peers = Box::new(PeerTracker::new(PeerTrackerOptions::from(&worker_options)));
     let retry_strategy = worker_options.rpc_retry_strategy.clone();
-    let runtime = worker_options.runtime.clone();
     let worker = system.spawn::<WorkerActor>(worker_options);
     Ok(TaskRunnerComponents {
+        runtime,
         session_id: name.to_string(),
         extensions: TaskRunnerExtensions {
             local_streams,
@@ -357,7 +359,6 @@ fn worker_components_with_driver_port(
             worker,
             peers,
             retry_strategy,
-            runtime,
             context,
         },
     })
@@ -1405,7 +1406,8 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
     use crate::driver::r#gen::driver_service_server::{DriverService, DriverServiceServer};
     use crate::driver::r#gen::{
         GetStorageCredentialsRequest, GetStorageCredentialsResponse, RegisterWorkerRequest,
-        RegisterWorkerResponse, ReportMetricsRequest, ReportMetricsResponse,
+        RegisterWorkerResponse, ReportFailedStorageRoutesRequest,
+        ReportFailedStorageRoutesResponse, ReportMetricsRequest, ReportMetricsResponse,
         ReportTaskStatusRequest, ReportTaskStatusResponse, ReportWorkerHeartbeatRequest,
         ReportWorkerHeartbeatResponse, ReportWorkerKnownPeersRequest,
         ReportWorkerKnownPeersResponse,
@@ -1460,6 +1462,13 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
             _request: Request<GetStorageCredentialsRequest>,
         ) -> Result<Response<GetStorageCredentialsResponse>, Status> {
             Err(Status::unimplemented("storage credentials not configured"))
+        }
+
+        async fn report_failed_storage_routes(
+            &self,
+            _request: Request<ReportFailedStorageRoutesRequest>,
+        ) -> Result<Response<ReportFailedStorageRoutesResponse>, Status> {
+            Ok(Response::new(ReportFailedStorageRoutesResponse {}))
         }
     }
 

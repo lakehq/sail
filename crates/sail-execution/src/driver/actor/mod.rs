@@ -6,7 +6,7 @@ mod message;
 mod options;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) use message::{DriverMessage, TaskStatus};
 pub use options::{DriverComponents, DriverOptions};
@@ -35,9 +35,10 @@ pub struct DriverActor {
     worker_scaler: WorkerScaler,
     task_runner: Option<ActorHandle<TaskRunnerActor>>,
     extensions: DriverExtensions,
-    /// The object stores of the session that use storage credentials issued by catalogs,
-    /// once the session has run a job.
-    vended_object_stores: Option<Arc<VendedObjectStores>>,
+    /// Shared session [`VendedObjectStores`] cell also held by [`crate::driver::DriverHandle`],
+    /// bound eagerly at session creation (with a fallback in `handle_execute_job` for direct
+    /// `ClusterJobRunner` tests).
+    vended_object_stores: Arc<OnceLock<Arc<VendedObjectStores>>>,
     activated: bool,
     /// The sequence number corresponding to the last task status update from the worker.
     /// A different sequence number is tracked for each attempt.

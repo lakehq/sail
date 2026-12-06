@@ -2,10 +2,10 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::future::Future;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -16,29 +16,39 @@ use object_store::{
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
     UploadPart,
 };
-use sail_common_datafusion::catalog::StorageAccess;
-use tokio::sync::OnceCell;
 use tonic::codegen::Bytes;
 
-use super::credentials::CredentialCacheState;
+use super::credentials::{CredentialCacheEpoch, CredentialCacheState, PolicyChangeCallback};
+use super::types::TableOwnerKey;
 use super::{read_unpoisoned, write_unpoisoned};
+use crate::StoreWithMultipart;
 
 /// The number of locations that are grouped by object store when they are deleted.
 const DELETE_GROUP_SIZE: usize = 1000;
+/// Sentinel `until_ns` value indicating no negative-cache TTL is attached to a [`NotIssuedState`].
+const NO_TTL_OFFSET_NS: u64 = u64::MAX;
 
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Identifies a specific active read route and its live credential epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RouteReadToken {
-    pub read_seq: u64,
+    pub read_cache_seq: u64,
     pub credential_epoch: u64,
 }
 
 impl fmt::Display for RouteReadToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}", self.read_seq, self.credential_epoch)
+        write!(f, "{}.{}", self.read_cache_seq, self.credential_epoch)
     }
+}
+
+/// Identifies a cold uninitialized vended read route (`epoch == 0 && !invalidated`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ColdReadRouteToken {
+    pub instance_id: u64,
+    pub store_id: u64,
+    pub read_cache_seq: u64,
 }
 
 /// Cache isolation scope identifying the active vended route (or subtree of routes)
@@ -97,265 +107,168 @@ pub enum RouteCachePolicy {
     /// Scoped to the active route (or subtree of routes) and live credential epoch(s).
     Scoped(RouteCacheScope),
     /// Must bypass caches (cold uninitialized worker route, expired or invalidated credential,
-    /// or tripped `NotIssued` fallback).
+    /// odd in-flight transition, or tripped `NotIssued` fallback).
     Bypass,
 }
 
-pub(super) type StorePair = (Arc<dyn ObjectStore>, Option<Arc<dyn MultipartStore>>);
-
-fn multipart_route_not_supported() -> object_store::Error {
-    object_store::Error::NotSupported {
-        source: "multipart upload is not supported for this storage route".into(),
-    }
-}
-
-struct LazyStorePairCell<F> {
-    cell: OnceCell<StorePair>,
-    initializer: F,
-}
-
-impl<F> LazyStorePairCell<F> {
-    fn get(&self) -> Option<&StorePair> {
-        self.cell.get()
-    }
-}
-
-impl<F, Fut> LazyStorePairCell<F>
-where
-    F: Fn() -> Fut,
-    Fut: Future<Output = Result<StorePair>>,
-{
-    async fn get_or_try_init(&self) -> Result<&StorePair> {
-        self.cell
-            .get_or_try_init(async || (self.initializer)().await)
-            .await
-    }
-}
-
-pub(super) struct LazyStorePair<F> {
-    inner: Arc<LazyStorePairCell<F>>,
-}
-
-impl<F> LazyStorePair<F> {
-    pub(super) fn new(initializer: F) -> Self {
-        Self {
-            inner: Arc::new(LazyStorePairCell {
-                cell: OnceCell::new(),
-                initializer,
-            }),
-        }
-    }
-}
-
-impl<F, Fut> LazyStorePair<F>
-where
-    F: Fn() -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<StorePair>> + Send,
-{
-    async fn store(&self) -> Result<&Arc<dyn ObjectStore>> {
-        Ok(&self.inner.get_or_try_init().await?.0)
-    }
-
-    async fn multipart(&self) -> Result<&Arc<dyn MultipartStore>> {
-        self.inner
-            .get_or_try_init()
-            .await?
-            .1
-            .as_ref()
-            .ok_or_else(multipart_route_not_supported)
-    }
-
-    fn stream<T: 'static>(
-        &self,
-        f: impl FnOnce(&Arc<dyn ObjectStore>) -> BoxStream<'static, Result<T>> + Send + 'static,
-    ) -> BoxStream<'static, Result<T>> {
-        let inner = Arc::clone(&self.inner);
-        futures::stream::once(async move {
-            match inner.get_or_try_init().await {
-                Ok((store, _)) => f(store),
-                Err(e) => futures::stream::once(async { Err(e) }).boxed(),
-            }
-        })
-        .flatten()
-        .boxed()
-    }
-}
-
-impl<F> fmt::Display for LazyStorePair<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.inner.get() {
-            Some((store, _)) => write!(f, "LazyStorePair({store})"),
-            None => write!(f, "LazyStorePair(uninitialized)"),
-        }
-    }
-}
-
-impl<F> fmt::Debug for LazyStorePair<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.inner.get() {
-            Some((store, multipart)) => f
-                .debug_struct("LazyStorePair")
-                .field("store", store)
-                .field("multipart", &multipart.is_some())
-                .finish(),
-            None => write!(f, "LazyStorePair(uninitialized)"),
-        }
-    }
-}
-
-#[async_trait::async_trait]
-#[warn(clippy::missing_trait_methods)]
-impl<F, Fut> ObjectStore for LazyStorePair<F>
-where
-    F: Fn() -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<StorePair>> + Send,
-{
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> Result<PutResult> {
-        self.store().await?.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        opts: PutMultipartOptions,
-    ) -> Result<Box<dyn MultipartUpload>> {
-        self.store().await?.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-        self.store().await?.get_opts(location, options).await
-    }
-
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
-        self.store().await?.get_ranges(location, ranges).await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, Result<Path>>,
-    ) -> BoxStream<'static, Result<Path>> {
-        self.stream(move |store| store.delete_stream(locations))
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        let prefix = prefix.cloned();
-        self.stream(move |store| store.list(prefix.as_ref()))
-    }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, Result<ObjectMeta>> {
-        let prefix = prefix.cloned();
-        let offset = offset.clone();
-        self.stream(move |store| store.list_with_offset(prefix.as_ref(), &offset))
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        self.store().await?.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
-        self.store().await?.copy_opts(from, to, options).await
-    }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
-        self.store().await?.rename_opts(from, to, options).await
-    }
-}
-
-#[async_trait::async_trait]
-#[warn(clippy::missing_trait_methods)]
-impl<F, Fut> MultipartStore for LazyStorePair<F>
-where
-    F: Fn() -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<StorePair>> + Send,
-{
-    async fn create_multipart(&self, path: &Path) -> Result<MultipartId> {
-        self.multipart().await?.create_multipart(path).await
-    }
-
-    async fn create_multipart_opts(
-        &self,
-        path: &Path,
-        opts: PutMultipartOptions,
-    ) -> Result<MultipartId> {
-        self.multipart()
-            .await?
-            .create_multipart_opts(path, opts)
-            .await
-    }
-
-    async fn put_part(
-        &self,
-        path: &Path,
-        id: &MultipartId,
-        part_idx: usize,
-        data: PutPayload,
-    ) -> Result<PartId> {
-        self.multipart()
-            .await?
-            .put_part(path, id, part_idx, data)
-            .await
-    }
-
-    async fn complete_multipart(
-        &self,
-        path: &Path,
-        id: &MultipartId,
-        parts: Vec<PartId>,
-    ) -> Result<PutResult> {
-        self.multipart()
-            .await?
-            .complete_multipart(path, id, parts)
-            .await
-    }
-
-    async fn abort_multipart(&self, path: &Path, id: &MultipartId) -> Result<()> {
-        self.multipart().await?.abort_multipart(path, id).await
-    }
-}
-
-/// Returns the error of an object store as a message with the reason why the catalog
-/// issued no storage credentials for the location.
+/// Shared atomic state for a `NotIssued` ambient fallback route, owned directly by
+/// `SessionRoute` and shared into [`PrefixRoutingObjectStore`] and [`NotIssued`].
 ///
-/// The message has the causes of the error and is the innermost error, since the error
-/// that a client gets for a failed statement can be the innermost error only.
-fn not_issued_error(
-    source: Box<dyn std::error::Error + Send + Sync>,
-    reason: &str,
-) -> Box<dyn std::error::Error + Send + Sync> {
-    let mut message = source.to_string();
-    let mut cause = source.source();
-    while let Some(error) = cause {
-        let text = error.to_string();
-        if !message.contains(&text) {
-            message.push_str(": ");
-            message.push_str(&text);
-        }
-        cause = error.source();
-    }
-    format!("{message} ({reason})").into()
+/// Tracks the refusal reason, optional monotonic negative-cache TTL relative to a
+/// per-instance `origin`, sticky access-failure state, edge-triggered worker reporting,
+/// and policy-version notification on failure.
+pub(super) struct NotIssuedState {
+    reason: Arc<str>,
+    origin: tokio::time::Instant,
+    /// Nanoseconds relative to `self.origin`, or [`NO_TTL_OFFSET_NS`] when no TTL is set.
+    until_ns: AtomicU64,
+    /// Sticky flag recording that an access-related error occurred (or was reported by a worker).
+    failed: AtomicBool,
+    /// Edge-triggered flag drained by worker failure reporting without clearing `failed`.
+    unreported: AtomicBool,
+    on_policy_change: Option<PolicyChangeCallback>,
 }
 
-fn explain_not_issued(
-    reason: &Arc<str>,
-    failed: &AtomicBool,
-    unreported: &AtomicBool,
-    error: object_store::Error,
-) -> object_store::Error {
+impl fmt::Debug for NotIssuedState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotIssuedState")
+            .field("reason", &self.reason)
+            .field("has_ttl", &self.has_ttl())
+            .field("expired", &self.is_expired())
+            .field("failed", &self.is_failed())
+            .field("unreported", &self.unreported.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl NotIssuedState {
+    pub(super) fn new(
+        reason: impl Into<Arc<str>>,
+        ttl: Option<Duration>,
+        on_policy_change: Option<PolicyChangeCallback>,
+    ) -> Self {
+        let origin = tokio::time::Instant::now();
+        let until_ns = Self::encode_ttl(ttl);
+        Self {
+            reason: reason.into(),
+            origin,
+            until_ns: AtomicU64::new(until_ns),
+            failed: AtomicBool::new(false),
+            unreported: AtomicBool::new(false),
+            on_policy_change,
+        }
+    }
+
+    fn encode_ttl(ttl: Option<Duration>) -> u64 {
+        match ttl {
+            None => NO_TTL_OFFSET_NS,
+            Some(duration) => u64::try_from(duration.as_nanos())
+                .unwrap_or(NO_TTL_OFFSET_NS - 1)
+                .min(NO_TTL_OFFSET_NS - 1),
+        }
+    }
+
+    pub(super) fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    fn reason_arc(&self) -> Arc<str> {
+        Arc::clone(&self.reason)
+    }
+
+    pub(super) fn has_ttl(&self) -> bool {
+        self.until_ns.load(Ordering::Acquire) != NO_TTL_OFFSET_NS
+    }
+
+    pub(super) fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_expired(&self) -> bool {
+        let until_ns = self.until_ns.load(Ordering::Acquire);
+        if until_ns == NO_TTL_OFFSET_NS {
+            return false;
+        }
+        let elapsed_ns = u64::try_from(
+            tokio::time::Instant::now()
+                .saturating_duration_since(self.origin)
+                .as_nanos(),
+        )
+        .unwrap_or(u64::MAX);
+        elapsed_ns >= until_ns
+    }
+
+    /// Whether this `NotIssued` route is still active (not failed and TTL not expired).
+    /// TTL-less routes remain active until [`Self::mark_failed`] is called.
+    pub(super) fn is_active(&self) -> bool {
+        !self.is_failed() && !self.is_expired()
+    }
+
+    /// Whether this `NotIssued` route carries a live negative-cache TTL that has neither
+    /// expired nor failed.
+    pub(super) fn is_remembered(&self) -> bool {
+        self.has_ttl() && self.is_active()
+    }
+
+    /// Marks this `NotIssued` state as failed, immediately invalidates its TTL, arms the
+    /// worker reporting flag, and invokes `on_policy_change` so `policy_version` advances.
+    ///
+    /// Shared by both local `NotIssued<S>` error interception and driver-side worker failure
+    /// invalidation so both paths maintain identical cache-bypass and `policy_version` semantics.
+    pub(super) fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.unreported.store(true, Ordering::Release);
+        self.until_ns.store(0, Ordering::Release);
+        if let Some(on_policy_change) = &self.on_policy_change {
+            on_policy_change();
+        }
+    }
+
+    /// Atomically drains the edge-triggered worker reporting flag while keeping the sticky
+    /// `failed` state intact for cache bypass.
+    pub(super) fn take_unreported(&self) -> bool {
+        self.unreported.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Typed error returned by ambient fallback object stores when an access-related
+/// storage error occurs on a `NotIssued` route.
+///
+/// Preserves the underlying error type and [`std::error::Error::source`] chain while
+/// including the catalog's refusal reason in its display output.
+#[derive(Debug)]
+pub(super) struct NotIssuedError {
+    reason: Arc<str>,
+    source: Box<dyn std::error::Error + Send + Sync + 'static>,
+}
+
+impl NotIssuedError {
+    pub(super) fn new(
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+        reason: Arc<str>,
+    ) -> Self {
+        Self { reason, source }
+    }
+}
+
+impl fmt::Display for NotIssuedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.source, self.reason)
+    }
+}
+
+impl std::error::Error for NotIssuedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn explain_not_issued(state: &NotIssuedState, error: object_store::Error) -> object_store::Error {
     use object_store::Error;
 
-    let explain = |source| {
-        failed.store(true, Ordering::Release);
-        unreported.store(true, Ordering::Release);
-        not_issued_error(source, reason)
+    let explain = |source| -> Box<dyn std::error::Error + Send + Sync> {
+        state.mark_failed();
+        Box::new(NotIssuedError::new(source, state.reason_arc()))
     };
     match error {
         Error::Generic { store, source } => Error::Generic {
@@ -376,24 +289,17 @@ fn explain_not_issued(
 
 /// Wraps an object store, multipart store, or multipart upload that accesses a location
 /// for which the catalog issued no storage credentials with the environment's store,
-/// adding the catalog refusal reason to access-related errors and invalidating the
-/// negative cache. Other errors, such as an object that is not found, are returned
-/// unchanged.
+/// wrapping access-related errors in [`NotIssuedError`] and marking the shared
+/// [`NotIssuedState`] failed. Other errors, such as `NotFound`, are returned unchanged.
 #[derive(Debug)]
 struct NotIssued<S> {
     inner: S,
-    reason: Arc<str>,
-    /// Sticky flag recording that an access-related error occurred, used to invalidate
-    /// the negative cache and keep cache bypass active until the route is replaced.
-    failed: Arc<AtomicBool>,
-    /// Edge-triggered flag drained by worker failure reporting (`take_not_issued_failed`)
-    /// without clearing the sticky `failed` flag.
-    unreported: Arc<AtomicBool>,
+    state: Arc<NotIssuedState>,
 }
 
 impl<S> NotIssued<S> {
     fn explained<T>(&self, result: Result<T>) -> Result<T> {
-        result.map_err(|e| explain_not_issued(&self.reason, &self.failed, &self.unreported, e))
+        result.map_err(|e| explain_not_issued(&self.state, e))
     }
 }
 
@@ -402,13 +308,9 @@ impl NotIssued<Arc<dyn ObjectStore>> {
         &self,
         stream: BoxStream<'static, Result<T>>,
     ) -> BoxStream<'static, Result<T>> {
-        let reason = Arc::clone(&self.reason);
-        let failed = Arc::clone(&self.failed);
-        let unreported = Arc::clone(&self.unreported);
+        let state = Arc::clone(&self.state);
         stream
-            .map(move |result| {
-                result.map_err(|e| explain_not_issued(&reason, &failed, &unreported, e))
-            })
+            .map(move |result| result.map_err(|e| explain_not_issued(&state, e)))
             .boxed()
     }
 }
@@ -439,9 +341,7 @@ impl ObjectStore for NotIssued<Arc<dyn ObjectStore>> {
         let inner = self.explained(self.inner.put_multipart_opts(location, opts).await)?;
         Ok(Box::new(NotIssued {
             inner,
-            reason: Arc::clone(&self.reason),
-            failed: Arc::clone(&self.failed),
-            unreported: Arc::clone(&self.unreported),
+            state: Arc::clone(&self.state),
         }))
     }
 
@@ -490,13 +390,8 @@ impl ObjectStore for NotIssued<Arc<dyn ObjectStore>> {
 impl MultipartUpload for NotIssued<Box<dyn MultipartUpload>> {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
         let part = self.inner.put_part(data);
-        let reason = Arc::clone(&self.reason);
-        let failed = Arc::clone(&self.failed);
-        let unreported = Arc::clone(&self.unreported);
-        Box::pin(async move {
-            part.await
-                .map_err(|e| explain_not_issued(&reason, &failed, &unreported, e))
-        })
+        let state = Arc::clone(&self.state);
+        Box::pin(async move { part.await.map_err(|e| explain_not_issued(&state, e)) })
     }
 
     async fn complete(&mut self) -> Result<PutResult> {
@@ -549,19 +444,35 @@ impl MultipartStore for NotIssued<Arc<dyn MultipartStore>> {
     }
 }
 
+/// Caller specification for installing or updating the read side of a prefix route.
+#[derive(Clone)]
+pub(super) enum ReadRouteSpec {
+    Vended {
+        store: Arc<dyn ObjectStore>,
+        cache_state: Arc<CredentialCacheState>,
+    },
+    NotIssued(Arc<NotIssuedState>),
+}
+
+/// Caller specification for installing or updating the write side of a prefix route.
+#[derive(Clone)]
+pub(super) enum WriteRouteSpec {
+    Vended {
+        store: Arc<dyn ObjectStore>,
+        multipart: Option<Arc<dyn MultipartStore>>,
+    },
+    NotIssued(Arc<NotIssuedState>),
+}
+
 #[derive(Clone)]
 enum ReadRouteSide {
     Vended {
         store: Arc<dyn ObjectStore>,
-        cache_state: Option<Arc<CredentialCacheState>>,
+        cache_state: Arc<CredentialCacheState>,
     },
     NotIssued {
         store: Arc<dyn ObjectStore>,
-        failed: Arc<AtomicBool>,
-        unreported: Arc<AtomicBool>,
-        /// `true` when `StorageAccess::Read` itself was declined; `false` when this is
-        /// only a cold fallback installed because `StorageAccess::ReadWrite` was declined.
-        for_read_access: bool,
+        state: Arc<NotIssuedState>,
     },
 }
 
@@ -585,17 +496,10 @@ impl fmt::Debug for ReadRouteSide {
                 .field("store", store)
                 .field("cache_state", cache_state)
                 .finish(),
-            Self::NotIssued {
-                store,
-                failed,
-                unreported,
-                for_read_access,
-            } => f
+            Self::NotIssued { store, state } => f
                 .debug_struct("NotIssued")
                 .field("store", store)
-                .field("failed", failed)
-                .field("unreported", unreported)
-                .field("for_read_access", for_read_access)
+                .field("state", state)
                 .finish(),
         }
     }
@@ -610,11 +514,6 @@ enum WriteRouteSide {
     NotIssued {
         store: Arc<dyn ObjectStore>,
         multipart: Option<Arc<dyn MultipartStore>>,
-        failed: Arc<AtomicBool>,
-        unreported: Arc<AtomicBool>,
-        /// `true` when `StorageAccess::ReadWrite` itself was declined; `false` when this is
-        /// only a cold fallback installed because `StorageAccess::Read` was declined.
-        for_write_access: bool,
     },
 }
 
@@ -646,19 +545,10 @@ impl fmt::Debug for WriteRouteSide {
                 .field("store", store)
                 .field("multipart", &multipart.is_some())
                 .finish(),
-            Self::NotIssued {
-                store,
-                multipart,
-                failed,
-                unreported,
-                for_write_access,
-            } => f
+            Self::NotIssued { store, multipart } => f
                 .debug_struct("NotIssued")
                 .field("store", store)
                 .field("multipart", &multipart.is_some())
-                .field("failed", failed)
-                .field("unreported", unreported)
-                .field("for_write_access", for_write_access)
                 .finish(),
         }
     }
@@ -668,8 +558,12 @@ impl fmt::Debug for WriteRouteSide {
 struct Route {
     prefix: Path,
     prefix_len: usize,
-    owner: String,
+    owner: TableOwnerKey,
+    /// Strictly for descending read-route priority ordering.
     read_seq: u64,
+    /// Decoupled monotonic sequence embedded in [`RouteReadToken`] to prevent ABA
+    /// cache collisions on shadow/unshadow without disturbing `read_seq` priority.
+    read_cache_seq: u64,
     write_seq: u64,
     read: ReadRouteSide,
     write: WriteRouteSide,
@@ -682,6 +576,7 @@ impl fmt::Debug for Route {
             .field("prefix_len", &self.prefix_len)
             .field("owner", &self.owner)
             .field("read_seq", &self.read_seq)
+            .field("read_cache_seq", &self.read_cache_seq)
             .field("write_seq", &self.write_seq)
             .field("read", &self.read)
             .field("write", &self.write)
@@ -717,29 +612,25 @@ fn select_route<'a>(routes: &'a [Route], location: &Path) -> Option<&'a Route> {
         .find(|route| location.prefix_matches(&route.prefix))
 }
 
-fn resolve_route_token(route: &Route, now_ms: &mut Option<i64>) -> Option<RouteReadToken> {
+fn resolve_route_token(
+    route: &Route,
+    now: &mut Option<tokio::time::Instant>,
+) -> Option<RouteReadToken> {
     match &route.read {
-        ReadRouteSide::Vended {
-            cache_state: Some(cs),
-            ..
-        } => cs
-            .live_epoch(now_ms)
-            .map(|credential_epoch| RouteReadToken {
-                read_seq: route.read_seq,
-                credential_epoch,
-            }),
-        ReadRouteSide::Vended {
-            cache_state: None, ..
-        } => Some(RouteReadToken {
-            read_seq: route.read_seq,
-            credential_epoch: 1,
-        }),
-        ReadRouteSide::NotIssued { failed, .. } => {
-            if failed.load(Ordering::Acquire) {
+        ReadRouteSide::Vended { cache_state, .. } => {
+            cache_state
+                .live_epoch(now)
+                .map(|credential_epoch| RouteReadToken {
+                    read_cache_seq: route.read_cache_seq,
+                    credential_epoch,
+                })
+        }
+        ReadRouteSide::NotIssued { state, .. } => {
+            if state.is_failed() {
                 None
             } else {
                 Some(RouteReadToken {
-                    read_seq: route.read_seq,
+                    read_cache_seq: route.read_cache_seq,
                     credential_epoch: 0,
                 })
             }
@@ -775,7 +666,7 @@ fn build_route_table(mut read_routes: Vec<Route>) -> RouteTable {
 /// [`MultipartStore`]) for writing, so that write credentials are only needed when
 /// the location is written, while preserving multipart uploads for both vended and
 /// non-vended paths in the same bucket.
-pub(super) struct PrefixRoutingObjectStore {
+pub(crate) struct PrefixRoutingObjectStore {
     store_id: u64,
     default: Arc<dyn ObjectStore>,
     default_multipart: Option<Arc<dyn MultipartStore>>,
@@ -783,7 +674,7 @@ pub(super) struct PrefixRoutingObjectStore {
     /// snapshot sharing in `delete_stream`.
     routes: RwLock<RouteTable>,
     next_seq: AtomicU64,
-    multipart_registered: AtomicBool,
+    next_read_cache_seq: AtomicU64,
 }
 
 impl fmt::Debug for PrefixRoutingObjectStore {
@@ -813,28 +704,87 @@ impl PrefixRoutingObjectStore {
             default_multipart,
             routes: RwLock::new(RouteTable::default()),
             next_seq: AtomicU64::new(1),
-            multipart_registered: AtomicBool::new(false),
+            next_read_cache_seq: AtomicU64::new(1),
         }
     }
 
+    /// Returns the ambient default object store and its multipart upload interface
+    /// without inspecting or exposing any vended prefix routes.
+    pub(crate) fn default_store_with_multipart(&self) -> StoreWithMultipart {
+        (Arc::clone(&self.default), self.default_multipart.clone())
+    }
+
+    /// Returns the [`MultipartStore`] active for writes under `path`, or `None` when
+    /// the resolved route (or default store) does not support multipart uploads.
+    pub(crate) fn multipart_for_path(&self, path: &Path) -> Option<Arc<dyn MultipartStore>> {
+        let table = read_unpoisoned(&self.routes);
+        match select_route(&table.write, path) {
+            Some(route) => route.write.multipart().cloned(),
+            None => self.default_multipart.clone(),
+        }
+    }
+
+    pub(super) fn read_route_cache_policy_with_cold_token(
+        &self,
+        instance_id: u64,
+        path: &Path,
+    ) -> (RouteCachePolicy, Option<ColdReadRouteToken>) {
+        let table = read_unpoisoned(&self.routes);
+        let Some(route) = select_route(&table.read, path) else {
+            return (RouteCachePolicy::Ambient, None);
+        };
+        let mut now = None;
+        match &route.read {
+            ReadRouteSide::Vended { cache_state, .. } => match cache_state.cache_epoch(&mut now) {
+                CredentialCacheEpoch::Live(credential_epoch) => (
+                    RouteCachePolicy::Scoped(RouteCacheScope::Route {
+                        instance_id,
+                        store_id: self.store_id,
+                        token: RouteReadToken {
+                            read_cache_seq: route.read_cache_seq,
+                            credential_epoch,
+                        },
+                    }),
+                    None,
+                ),
+                CredentialCacheEpoch::Uninitialized => (
+                    RouteCachePolicy::Bypass,
+                    Some(ColdReadRouteToken {
+                        instance_id,
+                        store_id: self.store_id,
+                        read_cache_seq: route.read_cache_seq,
+                    }),
+                ),
+                CredentialCacheEpoch::Bypass => (RouteCachePolicy::Bypass, None),
+            },
+            ReadRouteSide::NotIssued { state, .. } => {
+                if state.is_failed() {
+                    (RouteCachePolicy::Bypass, None)
+                } else {
+                    (
+                        RouteCachePolicy::Scoped(RouteCacheScope::Route {
+                            instance_id,
+                            store_id: self.store_id,
+                            token: RouteReadToken {
+                                read_cache_seq: route.read_cache_seq,
+                                credential_epoch: 0,
+                            },
+                        }),
+                        None,
+                    )
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn read_route_cache_policy(
         &self,
         instance_id: u64,
         path: &Path,
     ) -> RouteCachePolicy {
-        let table = read_unpoisoned(&self.routes);
-        let Some(route) = select_route(&table.read, path) else {
-            return RouteCachePolicy::Ambient;
-        };
-        let mut now_ms = None;
-        match resolve_route_token(route, &mut now_ms) {
-            Some(token) => RouteCachePolicy::Scoped(RouteCacheScope::Route {
-                instance_id,
-                store_id: self.store_id,
-                token,
-            }),
-            None => RouteCachePolicy::Bypass,
-        }
+        self.read_route_cache_policy_with_cold_token(instance_id, path)
+            .0
     }
 
     pub(super) fn listing_route_cache_policy(
@@ -843,9 +793,9 @@ impl PrefixRoutingObjectStore {
         prefix: &Path,
     ) -> RouteCachePolicy {
         let table = read_unpoisoned(&self.routes);
-        let mut now_ms = None;
+        let mut now = None;
         let matching = match select_route(&table.read, prefix) {
-            Some(route) => match resolve_route_token(route, &mut now_ms) {
+            Some(route) => match resolve_route_token(route, &mut now) {
                 Some(token) => Some(token),
                 None => return RouteCachePolicy::Bypass,
             },
@@ -864,7 +814,7 @@ impl PrefixRoutingObjectStore {
             if !seen_prefixes.insert(&route.prefix) {
                 continue;
             }
-            let Some(token) = resolve_route_token(route, &mut now_ms) else {
+            let Some(token) = resolve_route_token(route, &mut now) else {
                 return RouteCachePolicy::Bypass;
             };
             descendants.push(token);
@@ -890,228 +840,130 @@ impl PrefixRoutingObjectStore {
         }
     }
 
-    pub(super) fn has_default_multipart(&self) -> bool {
-        self.default_multipart.is_some()
-    }
-
-    pub(super) fn multipart_registered(&self) -> bool {
-        self.multipart_registered.load(Ordering::Acquire)
-    }
-
-    pub(super) fn mark_multipart_registered(&self) {
-        self.multipart_registered.store(true, Ordering::Release);
-    }
-
     fn next_sequence(&self) -> u64 {
         self.next_seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn make_not_issued_read_side(
-        &self,
-        reason: &str,
-        failed: Arc<AtomicBool>,
-        unreported: Arc<AtomicBool>,
-        for_read_access: bool,
-    ) -> ReadRouteSide {
-        let reason: Arc<str> = Arc::from(reason);
-        let store: Arc<dyn ObjectStore> = Arc::new(NotIssued {
-            inner: Arc::clone(&self.default),
-            reason,
-            failed: Arc::clone(&failed),
-            unreported: Arc::clone(&unreported),
-        });
-        ReadRouteSide::NotIssued {
-            store,
-            failed,
-            unreported,
-            for_read_access,
+    fn next_cache_sequence(&self) -> u64 {
+        self.next_read_cache_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Assigns a fresh monotonic `read_cache_seq` to every surviving route whose prefix
+    /// is covered by `changed_prefix` (`==` or ancestor), eliminating ABA cache collisions
+    /// on shadow/unshadow without altering `read_seq` priority order.
+    fn bump_read_cache_seq_for_prefix(&self, routes: &mut [Route], changed_prefix: &Path) {
+        for route in routes.iter_mut() {
+            if changed_prefix.prefix_matches(&route.prefix) {
+                route.read_cache_seq = self.next_cache_sequence();
+            }
         }
     }
 
-    fn make_not_issued_write_side(
-        &self,
-        reason: &str,
-        failed: Arc<AtomicBool>,
-        unreported: Arc<AtomicBool>,
-        for_write_access: bool,
-    ) -> WriteRouteSide {
-        let reason: Arc<str> = Arc::from(reason);
-        let store: Arc<dyn ObjectStore> = Arc::new(NotIssued {
-            inner: Arc::clone(&self.default),
-            reason: Arc::clone(&reason),
-            failed: Arc::clone(&failed),
-            unreported: Arc::clone(&unreported),
-        });
-        let multipart = self.default_multipart.as_ref().map(|inner| {
-            Arc::new(NotIssued {
-                inner: Arc::clone(inner),
-                reason,
-                failed: Arc::clone(&failed),
-                unreported: Arc::clone(&unreported),
-            }) as Arc<dyn MultipartStore>
-        });
-        WriteRouteSide::NotIssued {
-            store,
-            multipart,
-            failed,
-            unreported,
-            for_write_access,
+    fn build_read_side(&self, spec: ReadRouteSpec) -> ReadRouteSide {
+        match spec {
+            ReadRouteSpec::Vended { store, cache_state } => {
+                ReadRouteSide::Vended { store, cache_state }
+            }
+            ReadRouteSpec::NotIssued(state) => {
+                let store: Arc<dyn ObjectStore> = Arc::new(NotIssued {
+                    inner: Arc::clone(&self.default),
+                    state: Arc::clone(&state),
+                });
+                ReadRouteSide::NotIssued { store, state }
+            }
         }
     }
 
-    /// Registers the object stores for a path prefix and owner, replacing any
-    /// prior route for the same `(prefix, owner)` without evicting other owners
-    /// sharing the prefix.
-    #[cfg(test)]
+    fn build_write_side(&self, spec: WriteRouteSpec) -> WriteRouteSide {
+        match spec {
+            WriteRouteSpec::Vended { store, multipart } => {
+                WriteRouteSide::Vended { store, multipart }
+            }
+            WriteRouteSpec::NotIssued(state) => {
+                let store: Arc<dyn ObjectStore> = Arc::new(NotIssued {
+                    inner: Arc::clone(&self.default),
+                    state: Arc::clone(&state),
+                });
+                let multipart = self.default_multipart.as_ref().map(|inner| {
+                    Arc::new(NotIssued {
+                        inner: Arc::clone(inner),
+                        state: Arc::clone(&state),
+                    }) as Arc<dyn MultipartStore>
+                });
+                WriteRouteSide::NotIssued { store, multipart }
+            }
+        }
+    }
+
+    /// Installs or replaces the route for `(prefix, owner)` using orthogonal read and write
+    /// specifications, without evicting other owners sharing the prefix.
     pub(super) fn set_route(
         &self,
         prefix: Path,
-        owner: &str,
-        read: Arc<dyn ObjectStore>,
-        write: Arc<dyn ObjectStore>,
-    ) {
-        self.set_route_with_multipart(prefix, owner, read, None, write, None);
-    }
-
-    /// Registers vended read and write object stores (plus optional [`MultipartStore`])
-    /// for a path prefix and owner.
-    pub(super) fn set_route_with_multipart(
-        &self,
-        prefix: Path,
-        owner: &str,
-        read: Arc<dyn ObjectStore>,
-        read_cache_state: Option<Arc<CredentialCacheState>>,
-        write: Arc<dyn ObjectStore>,
-        write_multipart: Option<Arc<dyn MultipartStore>>,
+        owner: TableOwnerKey,
+        read: ReadRouteSpec,
+        write: WriteRouteSpec,
     ) {
         let prefix_len = prefix.parts().count();
         let seq = self.next_sequence();
+        let read_cache_seq = self.next_cache_sequence();
+        let read = self.build_read_side(read);
+        let write = self.build_write_side(write);
         self.push_route(Route {
             prefix,
             prefix_len,
-            owner: owner.to_string(),
+            owner,
             read_seq: seq,
-            write_seq: seq,
-            read: ReadRouteSide::Vended {
-                store: read,
-                cache_state: read_cache_state,
-            },
-            write: WriteRouteSide::Vended {
-                store: write,
-                multipart: write_multipart,
-            },
-        });
-    }
-
-    /// Registers a hybrid route with vended reads and ambient `NotIssued` writes.
-    pub(super) fn set_route_with_write_not_issued(
-        &self,
-        prefix: Path,
-        owner: &str,
-        read: Arc<dyn ObjectStore>,
-        read_cache_state: Option<Arc<CredentialCacheState>>,
-        write_reason: &str,
-        write_failed: Arc<AtomicBool>,
-    ) {
-        let prefix_len = prefix.parts().count();
-        let seq = self.next_sequence();
-        let write = self.make_not_issued_write_side(
-            write_reason,
-            write_failed,
-            Arc::new(AtomicBool::new(false)),
-            true,
-        );
-        self.push_route(Route {
-            prefix,
-            prefix_len,
-            owner: owner.to_string(),
-            read_seq: seq,
-            write_seq: seq,
-            read: ReadRouteSide::Vended {
-                store: read,
-                cache_state: read_cache_state,
-            },
-            write,
-        });
-    }
-
-    /// Registers a cold single-direction `NotIssued` route for `Read` or `ReadWrite`,
-    /// where the opposite direction falls back to the same ambient wrapper and failure flag.
-    pub(super) fn set_not_issued_route(
-        &self,
-        prefix: Path,
-        owner: &str,
-        access: StorageAccess,
-        reason: &str,
-        failed: Arc<AtomicBool>,
-    ) {
-        let prefix_len = prefix.parts().count();
-        let seq = self.next_sequence();
-        let (for_read, for_write) = match access {
-            StorageAccess::Read => (true, false),
-            StorageAccess::ReadWrite => (false, true),
-        };
-        let unreported = Arc::new(AtomicBool::new(false));
-        let read = self.make_not_issued_read_side(
-            reason,
-            Arc::clone(&failed),
-            Arc::clone(&unreported),
-            for_read,
-        );
-        let write = self.make_not_issued_write_side(reason, failed, unreported, for_write);
-        self.push_route(Route {
-            prefix,
-            prefix_len,
-            owner: owner.to_string(),
-            read_seq: seq,
+            read_cache_seq,
             write_seq: seq,
             read,
             write,
         });
     }
 
-    /// Registers a split `NotIssued` route with independent read and write reasons and
-    /// failure flags (used when both directions are declined, and on workers for write-declined routes).
-    pub(super) fn set_split_not_issued_route(
+    /// Updates only the read side of an existing `(prefix, owner)` route in place,
+    /// preserving the write side and `write_seq` while bumping `read_cache_seq` on all
+    /// affected surviving routes.
+    pub(super) fn update_read_side(
         &self,
-        prefix: Path,
-        owner: &str,
-        read_reason: &str,
-        read_failed: Arc<AtomicBool>,
-        write_reason: &str,
-        write_failed: Arc<AtomicBool>,
-    ) {
-        let prefix_len = prefix.parts().count();
-        let seq = self.next_sequence();
-        let read = self.make_not_issued_read_side(
-            read_reason,
-            read_failed,
-            Arc::new(AtomicBool::new(false)),
-            true,
-        );
-        let write = self.make_not_issued_write_side(
-            write_reason,
-            write_failed,
-            Arc::new(AtomicBool::new(false)),
-            true,
-        );
-        self.push_route(Route {
-            prefix,
-            prefix_len,
-            owner: owner.to_string(),
-            read_seq: seq,
-            write_seq: seq,
-            read,
-            write,
-        });
+        prefix: &Path,
+        owner: &TableOwnerKey,
+        read: ReadRouteSpec,
+    ) -> bool {
+        let side = self.build_read_side(read);
+        self.update_route(prefix, owner, true, |route| {
+            route.read = side;
+            route.read_seq = self.next_sequence();
+        })
     }
 
-    fn update_route(&self, prefix: &Path, owner: &str, update: impl FnOnce(&mut Route)) -> bool {
+    /// Updates only the write side of an existing `(prefix, owner)` route in place,
+    /// preserving the read side, `read_seq`, and `read_cache_seq`.
+    pub(super) fn update_write_side(
+        &self,
+        prefix: &Path,
+        owner: &TableOwnerKey,
+        write: WriteRouteSpec,
+    ) -> bool {
+        let side = self.build_write_side(write);
+        self.update_route(prefix, owner, false, |route| {
+            route.write = side;
+            route.write_seq = self.next_sequence();
+        })
+    }
+
+    fn update_route(
+        &self,
+        prefix: &Path,
+        owner: &TableOwnerKey,
+        read_changed: bool,
+        update: impl FnOnce(&mut Route),
+    ) -> bool {
         let mut guard = write_unpoisoned(&self.routes);
         let Some(pos) = guard
             .read
             .iter()
-            .position(|x| &x.prefix == prefix && x.owner == owner)
+            .position(|x| &x.prefix == prefix && &x.owner == owner)
         else {
             return false;
         };
@@ -1119,101 +971,29 @@ impl PrefixRoutingObjectStore {
         if let Some(route) = updated.get_mut(pos) {
             update(route);
         }
+        if read_changed {
+            self.bump_read_cache_seq_for_prefix(&mut updated, prefix);
+        }
         *guard = build_route_table(updated);
         true
     }
 
-    /// Overlays `Write` `NotIssued` in place on an existing route for `(prefix, owner)`,
-    /// preserving the route's `read` store and `read_seq` so read routing and multi-owner
-    /// read priority are untouched.
-    pub(super) fn overlay_write_not_issued(
-        &self,
-        prefix: &Path,
-        owner: &str,
-        reason: &str,
-        failed: Arc<AtomicBool>,
-    ) -> bool {
-        self.update_route(prefix, owner, |route| {
-            route.write = self.make_not_issued_write_side(
-                reason,
-                failed,
-                Arc::new(AtomicBool::new(false)),
-                true,
-            );
-            route.write_seq = self.next_sequence();
-        })
-    }
-
-    /// Overlays `Read` `NotIssued` in place on an existing route for `(prefix, owner)`,
-    /// preserving the route's `write` side and `write_seq`.
-    pub(super) fn overlay_read_not_issued(
-        &self,
-        prefix: &Path,
-        owner: &str,
-        reason: &str,
-        failed: Arc<AtomicBool>,
-    ) -> bool {
-        self.update_route(prefix, owner, |route| {
-            route.read = self.make_not_issued_read_side(
-                reason,
-                failed,
-                Arc::new(AtomicBool::new(false)),
-                true,
-            );
-            route.read_seq = self.next_sequence();
-        })
-    }
-
-    /// Restores a vended write store in place on an existing route for `(prefix, owner)`,
-    /// preserving the route's `read` store and `read_seq`.
-    pub(super) fn restore_vended_write(
-        &self,
-        prefix: &Path,
-        owner: &str,
-        write: Arc<dyn ObjectStore>,
-        write_multipart: Option<Arc<dyn MultipartStore>>,
-    ) -> bool {
-        self.update_route(prefix, owner, |route| {
-            route.write = WriteRouteSide::Vended {
-                store: write,
-                multipart: write_multipart,
-            };
-            route.write_seq = self.next_sequence();
-        })
-    }
-
-    /// Returns the existing `Write` `NotIssued` failure atomic for `(prefix, owner)` if present,
-    /// so upgrading the read side to vended credentials preserves it without resetting a tripped flag.
-    pub(super) fn write_not_issued_failed_handle(
-        &self,
-        prefix: &Path,
-        owner: &str,
-    ) -> Option<Arc<AtomicBool>> {
-        let table = read_unpoisoned(&self.routes);
-        table.write.iter().find_map(|route| {
-            if &route.prefix == prefix
-                && route.owner == owner
-                && let WriteRouteSide::NotIssued {
-                    failed,
-                    for_write_access: true,
-                    ..
-                } = &route.write
-            {
-                Some(Arc::clone(failed))
-            } else {
-                None
-            }
-        })
-    }
-
     fn push_route(&self, route: Route) {
         let mut guard = write_unpoisoned(&self.routes);
-        let mut updated: Vec<Route> = guard
-            .read
-            .iter()
-            .filter(|x| !(x.prefix == route.prefix && x.owner == route.owner))
-            .cloned()
-            .collect();
+        let mut vended_downgraded = false;
+        let mut updated: Vec<Route> = Vec::with_capacity(guard.read.len() + 1);
+        for existing in guard.read.iter() {
+            if existing.prefix == route.prefix && existing.owner == route.owner {
+                if existing.read.is_vended() && !route.read.is_vended() {
+                    vended_downgraded = true;
+                }
+            } else {
+                updated.push(existing.clone());
+            }
+        }
+        if vended_downgraded {
+            self.bump_read_cache_seq_for_prefix(&mut updated, &route.prefix);
+        }
         updated.push(route);
         *guard = build_route_table(updated);
     }
@@ -1223,176 +1003,60 @@ impl PrefixRoutingObjectStore {
         if guard.read.iter().all(&keep) {
             return;
         }
-        let updated: Vec<Route> = guard.read.iter().filter(|r| keep(r)).cloned().collect();
+        let mut removed_prefixes: Vec<Path> = Vec::new();
+        let mut updated: Vec<Route> = Vec::with_capacity(guard.read.len());
+        for route in guard.read.iter() {
+            if keep(route) {
+                updated.push(route.clone());
+            } else {
+                removed_prefixes.push(route.prefix.clone());
+            }
+        }
+        for removed_prefix in &removed_prefixes {
+            self.bump_read_cache_seq_for_prefix(&mut updated, removed_prefix);
+        }
         *guard = build_route_table(updated);
     }
 
     /// Removes the object stores registered for the owner.
-    pub(super) fn remove_routes(&self, owner: &str) {
-        self.retain_routes(|route| route.owner != owner);
+    pub(super) fn remove_routes(&self, owner: &TableOwnerKey) {
+        self.retain_routes(|route| &route.owner != owner);
     }
 
     /// Removes the object stores registered for a specific `(prefix, owner)`.
-    pub(super) fn remove_route(&self, prefix: &Path, owner: &str) {
-        self.retain_routes(|route| !(&route.prefix == prefix && route.owner == owner));
+    pub(super) fn remove_route(&self, prefix: &Path, owner: &TableOwnerKey) {
+        self.retain_routes(|route| !(&route.prefix == prefix && &route.owner == owner));
+    }
+
+    /// Removes all routes belonging to `catalog` and `namespace` (including nested child
+    /// namespaces).
+    pub(super) fn remove_routes_by_namespace(
+        &self,
+        catalog: &str,
+        namespace: &[String],
+        case_insensitive: bool,
+    ) {
+        self.retain_routes(|route| {
+            !route
+                .owner
+                .matches_namespace(catalog, namespace, case_insensitive)
+        });
     }
 
     /// Whether `prefix` currently resolves to an active vended read route owned by `owner`.
-    pub(super) fn is_active_read_route(&self, prefix: &Path, owner: &str) -> bool {
+    pub(super) fn is_active_read_route(&self, prefix: &Path, owner: &TableOwnerKey) -> bool {
         let table = read_unpoisoned(&self.routes);
         select_route(&table.read, prefix).is_some_and(|route| {
-            route.read.is_vended() && &route.prefix == prefix && route.owner == owner
+            route.read.is_vended() && &route.prefix == prefix && &route.owner == owner
         })
     }
 
     /// Whether `prefix` currently resolves to an active vended write route owned by `owner`.
-    pub(super) fn is_active_write_route(&self, prefix: &Path, owner: &str) -> bool {
+    pub(super) fn is_active_write_route(&self, prefix: &Path, owner: &TableOwnerKey) -> bool {
         let table = read_unpoisoned(&self.routes);
         select_route(&table.write, prefix).is_some_and(|route| {
-            route.write.is_vended() && &route.prefix == prefix && route.owner == owner
+            route.write.is_vended() && &route.prefix == prefix && &route.owner == owner
         })
-    }
-
-    /// Whether an ambient fallback access for `(prefix, owner, access)` observed an
-    /// access-related failure.
-    pub(super) fn not_issued_failed(
-        &self,
-        prefix: &Path,
-        owner: &str,
-        access: StorageAccess,
-    ) -> bool {
-        let table = read_unpoisoned(&self.routes);
-        match access {
-            StorageAccess::Read => table.read.iter().any(|route| {
-                &route.prefix == prefix
-                    && route.owner == owner
-                    && matches!(
-                        &route.read,
-                        ReadRouteSide::NotIssued {
-                            failed,
-                            for_read_access: true,
-                            ..
-                        } if failed.load(Ordering::Acquire)
-                    )
-            }),
-            StorageAccess::ReadWrite => table.write.iter().any(|route| {
-                route.owner == owner
-                    && route.prefix.prefix_matches(prefix)
-                    && (matches!(
-                        &route.write,
-                        WriteRouteSide::NotIssued {
-                            failed,
-                            for_write_access: true,
-                            ..
-                        } if failed.load(Ordering::Acquire)
-                    ) || matches!(
-                        (&route.read, &route.write),
-                        (
-                            ReadRouteSide::NotIssued {
-                                failed: read_failed,
-                                ..
-                            },
-                            WriteRouteSide::NotIssued {
-                                for_write_access: true,
-                                ..
-                            },
-                        ) if read_failed.load(Ordering::Acquire)
-                    ))
-            }),
-        }
-    }
-
-    /// Atomically drains the unreported failure flag for an exact `(prefix, owner, access)`
-    /// route on a worker, returning `true` iff it had tripped since the last drain while
-    /// keeping the sticky `failed` state intact for cache bypass.
-    pub(super) fn take_not_issued_failed(
-        &self,
-        prefix: &Path,
-        owner: &str,
-        access: StorageAccess,
-    ) -> bool {
-        let table = read_unpoisoned(&self.routes);
-        let mut drained = false;
-        match access {
-            StorageAccess::Read => {
-                for route in table.read.iter() {
-                    if &route.prefix == prefix
-                        && route.owner == owner
-                        && let ReadRouteSide::NotIssued {
-                            unreported,
-                            for_read_access: true,
-                            ..
-                        } = &route.read
-                        && unreported.swap(false, Ordering::AcqRel)
-                    {
-                        drained = true;
-                    }
-                }
-            }
-            StorageAccess::ReadWrite => {
-                for route in table.write.iter() {
-                    if &route.prefix == prefix
-                        && route.owner == owner
-                        && let WriteRouteSide::NotIssued {
-                            unreported,
-                            for_write_access: true,
-                            ..
-                        } = &route.write
-                        && unreported.swap(false, Ordering::AcqRel)
-                    {
-                        drained = true;
-                    }
-                }
-            }
-        }
-        drained
-    }
-
-    /// Marks the matching `NotIssued` side(s) for `(prefix, owner, access)` as failed so
-    /// cluster-mode invalidation has exact parity with local-mode atomic failure flags.
-    pub(super) fn mark_not_issued_failed(
-        &self,
-        prefix: &Path,
-        owner: &str,
-        access: StorageAccess,
-    ) -> bool {
-        let table = read_unpoisoned(&self.routes);
-        let mut marked = false;
-        match access {
-            StorageAccess::Read => {
-                for route in table.read.iter() {
-                    if &route.prefix == prefix
-                        && route.owner == owner
-                        && let ReadRouteSide::NotIssued {
-                            failed,
-                            for_read_access: true,
-                            ..
-                        } = &route.read
-                    {
-                        failed.store(true, Ordering::Release);
-                        marked = true;
-                    }
-                }
-            }
-            StorageAccess::ReadWrite => {
-                for route in table.write.iter() {
-                    if route.owner == owner
-                        && (route.prefix == *prefix
-                            || route.prefix.prefix_matches(prefix)
-                            || prefix.prefix_matches(&route.prefix))
-                        && let WriteRouteSide::NotIssued {
-                            failed,
-                            for_write_access: true,
-                            ..
-                        } = &route.write
-                    {
-                        failed.store(true, Ordering::Release);
-                        marked = true;
-                    }
-                }
-            }
-        }
-        marked
     }
 
     fn reader(&self, location: Option<&Path>) -> Arc<dyn ObjectStore> {
@@ -1446,24 +1110,6 @@ impl PrefixRoutingObjectStore {
                 )
                 .into(),
             }),
-        }
-    }
-
-    fn multipart_writer(&self, location: &Path) -> Result<Arc<dyn MultipartStore>> {
-        let table = read_unpoisoned(&self.routes);
-        match select_route(&table.write, location) {
-            Some(route) => route
-                .write
-                .multipart()
-                .cloned()
-                .ok_or_else(multipart_route_not_supported),
-            None => {
-                self.default_multipart
-                    .clone()
-                    .ok_or_else(|| object_store::Error::NotSupported {
-                        source: "multipart upload is not supported for this object store".into(),
-                    })
-            }
         }
     }
 }
@@ -1578,50 +1224,5 @@ impl ObjectStore for PrefixRoutingObjectStore {
         self.same_route_writer(from, to, "rename")?
             .rename_opts(from, to, options)
             .await
-    }
-}
-
-#[async_trait::async_trait]
-#[warn(clippy::missing_trait_methods)]
-impl MultipartStore for PrefixRoutingObjectStore {
-    async fn create_multipart(&self, path: &Path) -> Result<MultipartId> {
-        self.multipart_writer(path)?.create_multipart(path).await
-    }
-
-    async fn create_multipart_opts(
-        &self,
-        path: &Path,
-        opts: PutMultipartOptions,
-    ) -> Result<MultipartId> {
-        self.multipart_writer(path)?
-            .create_multipart_opts(path, opts)
-            .await
-    }
-
-    async fn put_part(
-        &self,
-        path: &Path,
-        id: &MultipartId,
-        part_idx: usize,
-        data: PutPayload,
-    ) -> Result<PartId> {
-        self.multipart_writer(path)?
-            .put_part(path, id, part_idx, data)
-            .await
-    }
-
-    async fn complete_multipart(
-        &self,
-        path: &Path,
-        id: &MultipartId,
-        parts: Vec<PartId>,
-    ) -> Result<PutResult> {
-        self.multipart_writer(path)?
-            .complete_multipart(path, id, parts)
-            .await
-    }
-
-    async fn abort_multipart(&self, path: &Path, id: &MultipartId) -> Result<()> {
-        self.multipart_writer(path)?.abort_multipart(path, id).await
     }
 }
