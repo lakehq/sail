@@ -22,7 +22,6 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use datafusion::catalog::Session;
@@ -35,25 +34,6 @@ use datafusion::execution::{SessionState, TaskContext};
 use object_store::path::{Path, PathPart};
 use sail_object_store::{RouteCachePolicy, VendedObjectStores};
 use url::Url;
-
-/// Prefix of synthetic [`TableReference`] markers attached by [`scoped_listing_url`]
-/// when a listing prefix must bypass file listing and statistics caches.
-pub const VENDED_BYPASS_TABLE_PREFIX: &str = "vended-bypass:";
-
-static NEXT_BYPASS_TABLE_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Returns whether `table` is a synthetic cache-bypass marker produced by [`scoped_listing_url`].
-pub fn is_vended_bypass_table_ref(table: Option<&TableReference>) -> bool {
-    matches!(
-        table,
-        Some(TableReference::Bare { table }) if table.starts_with(VENDED_BYPASS_TABLE_PREFIX)
-    )
-}
-
-fn next_bypass_table_ref() -> TableReference {
-    let id = NEXT_BYPASS_TABLE_ID.fetch_add(1, Ordering::Relaxed);
-    TableReference::bare(format!("{VENDED_BYPASS_TABLE_PREFIX}{id}"))
-}
 
 /// Cache isolation decision for a table-level cache (such as Delta table snapshots).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -177,39 +157,34 @@ fn prefixed(scope: PathPart<'_>, path: &Path) -> Path {
     std::iter::once(scope).chain(path.parts()).collect()
 }
 
+/// Returns the table reference that scopes file listing cache entries under `prefix` in the
+/// object store at `object_store_url` in `ctx`, or `None` when the listing cache must be
+/// bypassed.
+///
+/// Listing paths key DataFusion's `ListFilesCache` by this table reference and the listed prefix,
+/// so every listing of a prefix must use this reference for the same store.
+pub fn try_listing_table_ref_for_prefix<C: CacheScopeContext + ?Sized>(
+    object_store_url: &ObjectStoreUrl,
+    prefix: &Path,
+    ctx: &C,
+) -> Option<TableReference> {
+    let policy = ctx
+        .vended_object_stores()
+        .map_or(RouteCachePolicy::Ambient, |stores| {
+            stores.listing_route_cache_policy(object_store_url.as_ref(), prefix)
+        });
+    let scope = resolve_cache_scope(object_store_url, ctx, policy)?;
+    Some(TableReference::bare(scope.as_ref()))
+}
+
 /// Returns the table reference that scopes the file listing cache entries of `url` to its
 /// object store and active vended routing subtree in `ctx`, or `None` when the listing cache
 /// must be bypassed.
-///
-/// DataFusion keys its file listing cache by the table reference of the listing URL and the
-/// listing prefix, so every listing of a prefix must use this reference for the same store.
-/// This scopes the list files cache (DataFusion's `ListFilesCache`) keys.
 pub fn try_listing_table_ref<C: CacheScopeContext + ?Sized>(
     url: &ListingTableUrl,
     ctx: &C,
 ) -> Option<TableReference> {
-    let object_store_url = url.object_store();
-    let policy = ctx
-        .vended_object_stores()
-        .map_or(RouteCachePolicy::Ambient, |stores| {
-            stores.listing_route_cache_policy(object_store_url.as_ref(), url.prefix())
-        });
-    let scope = resolve_cache_scope(&object_store_url, ctx, policy)?;
-    Some(TableReference::bare(scope.as_ref()))
-}
-
-/// Returns `url` with the table reference that scopes its file listing cache entries to its
-/// object store and active vended routing subtree in `ctx`. When the route policy requires
-/// bypassing caches, attaches a unique monotonic bypass [`TableReference`] that short-circuits
-/// `MokaFileListingCache` and cannot collide in any `ListFilesCache` implementation.
-///
-/// DataFusion uses this reference when it lists files for a scan.
-pub fn scoped_listing_url<C: CacheScopeContext + ?Sized>(
-    url: &ListingTableUrl,
-    ctx: &C,
-) -> ListingTableUrl {
-    let table_ref = try_listing_table_ref(url, ctx).unwrap_or_else(next_bypass_table_ref);
-    url.clone().with_table_ref(table_ref)
+    try_listing_table_ref_for_prefix(&url.object_store(), url.prefix(), ctx)
 }
 
 /// Returns the active vended cache isolation decision for a table root URL in `ctx`.
@@ -517,13 +492,13 @@ mod tests {
     }
 
     #[test]
-    fn listing_table_ref_matches_scoped_listing_url_and_differs_by_object_store() -> Result<()> {
+    fn listing_table_ref_matches_prefix_helper_and_differs_by_object_store() -> Result<()> {
         let bucket_a = ListingTableUrl::parse("s3://bucket-a/data/")?;
         let bucket_b = ListingTableUrl::parse("s3://bucket-b/data/")?;
         let s = TestScope::new("s");
         assert_eq!(
-            scoped_listing_url(&bucket_a, &s).get_table_ref(),
-            &try_listing_table_ref(&bucket_a, &s)
+            try_listing_table_ref(&bucket_a, &s),
+            try_listing_table_ref_for_prefix(&bucket_a.object_store(), bucket_a.prefix(), &s)
         );
         assert_ne!(
             try_listing_table_ref(&bucket_a, &s),
@@ -802,18 +777,29 @@ mod tests {
         assert_eq!(try_listing_table_ref(&table_listing_url, &scope_a), None);
         assert_eq!(try_listing_table_ref(&parent_listing_url, &scope_a), None);
         assert_eq!(
+            try_listing_table_ref_for_prefix(
+                &object_store_url,
+                &Path::from("warehouse/table/p=1"),
+                &scope_a
+            ),
+            None
+        );
+        assert_eq!(
+            try_listing_table_ref_for_prefix(
+                &object_store_url,
+                &Path::from("warehouse/other"),
+                &scope_a
+            ),
+            try_listing_table_ref_for_prefix(
+                &object_store_url,
+                &Path::from("warehouse/other"),
+                &ambient
+            )
+        );
+        assert_eq!(
             vended_table_cache_scope(&scope_a, &table_url),
             TableCacheScope::Bypass
         );
-        let bypass_url_1 = scoped_listing_url(&table_listing_url, &scope_a);
-        let bypass_url_2 = scoped_listing_url(&table_listing_url, &scope_a);
-        assert!(is_vended_bypass_table_ref(
-            bypass_url_1.get_table_ref().as_ref()
-        ));
-        assert!(is_vended_bypass_table_ref(
-            bypass_url_2.get_table_ref().as_ref()
-        ));
-        assert_ne!(bypass_url_1.get_table_ref(), bypass_url_2.get_table_ref());
 
         let entries_before = shared.len();
         assert!(
