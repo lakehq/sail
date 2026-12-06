@@ -72,6 +72,7 @@ Here we recommend some practices to help you adopt Sail in your production envir
 1. Error messages returned by Sail may differ from those in Spark.
 1. Many Spark configuration options do not have effects in Sail. They are either unsupported or irrelevant to Sail.
 1. The `pyspark.sql.DataFrame.explain` method and the `EXPLAIN` SQL statement show the Sail logical and physical plans.
+1. The hidden `_metadata` column of file-based reads and the `input_file_name()` family of functions are supported, with some differences in file split sizes and metadata. See the [File Metadata](/guide/sources/file-metadata/) guide.
 
 ## Supported Features
 

@@ -142,6 +142,7 @@ impl PlanResolver<'_> {
         sources: Vec<Arc<dyn TableSource>>,
         reference: TableReference,
         origin: Option<TableOrigin>,
+        file_metadata: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         if let [source] = sources.as_slice() {
@@ -152,6 +153,7 @@ impl PlanResolver<'_> {
                 vec![],
                 None,
                 origin,
+                file_metadata,
                 state,
             );
         }

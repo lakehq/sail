@@ -118,7 +118,7 @@ use sail_common_datafusion::catalog::{
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::input_file::{
-    InputFileBlockLengthFunc, InputFileBlockStartFunc, InputFileMetadataSource,
+    FileMetadataFunc, InputFileBlockLengthFunc, InputFileBlockStartFunc, InputFileMetadataSource,
 };
 use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
@@ -4715,6 +4715,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Ok(Arc::new(ScalarUDF::from(InputFileBlockStartFunc::new())))
             }
             "input_file_name" => Ok(Arc::new(ScalarUDF::from(InputFileNameFunc::new()))),
+            FileMetadataFunc::NAME => Ok(Arc::new(ScalarUDF::from(FileMetadataFunc::new()))),
             "theta_difference" => Ok(Arc::new(ScalarUDF::from(ThetaDifference::new()))),
             "theta_intersection" => Ok(Arc::new(ScalarUDF::from(ThetaIntersection::new()))),
             "theta_sketch_estimate" => Ok(Arc::new(ScalarUDF::from(ThetaSketchEstimate::new()))),
@@ -4980,6 +4981,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<InputFileBlockLengthFunc>()
             || node_inner.is::<InputFileBlockStartFunc>()
             || node_inner.is::<InputFileNameFunc>()
+            || node_inner.is::<FileMetadataFunc>()
             || node_inner.is::<ThetaDifference>()
             || node_inner.is::<ThetaIntersection>()
             || node_inner.is::<ThetaSketchEstimate>()
@@ -9426,6 +9428,9 @@ mod tests {
 
         let block_length = round_trip_udf(ScalarUDF::from(InputFileBlockLengthFunc::new()))?;
         downcast_udf::<InputFileBlockLengthFunc>(&block_length, "InputFileBlockLengthFunc")?;
+
+        let file_metadata = round_trip_udf(ScalarUDF::from(FileMetadataFunc::new()))?;
+        downcast_udf::<FileMetadataFunc>(&file_metadata, "FileMetadataFunc")?;
 
         let coalesce = round_trip_udf(ScalarUDF::from(CoalesceFunc::new()))?;
         downcast_udf::<CoalesceFunc>(&coalesce, "CoalesceFunc")?;

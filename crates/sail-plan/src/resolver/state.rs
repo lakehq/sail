@@ -239,6 +239,10 @@ pub(super) struct FieldInfo {
     /// A hidden field is helpful for filtering or sorting plans using columns
     /// of its child plans (e.g. a key column of the left/right plans in an outer join).
     hidden: bool,
+    /// Whether this is a hidden file metadata field (Spark's `_metadata` column).
+    /// Metadata fields are always hidden. They are only resolved by name when no
+    /// ordinary column matches, and are kept by plan operators that keep their input rows.
+    metadata: bool,
 }
 
 impl FieldInfo {
@@ -257,6 +261,11 @@ impl FieldInfo {
 
     pub fn is_hidden(&self) -> bool {
         self.hidden
+    }
+
+    /// Returns whether the field is a hidden file metadata field (e.g. `_metadata`).
+    pub fn is_metadata(&self) -> bool {
+        self.metadata
     }
 
     pub fn matches(&self, name: &str, plan_id: Option<i64>) -> bool {
@@ -299,11 +308,14 @@ pub(super) enum AggregateState {
 pub(super) struct PlanResolverState {
     next_id: usize,
     next_lateral_id: usize,
+    next_metadata_id: usize,
     next_origin: usize,
     /// Multipart relation names represented by opaque DataFusion qualifiers.
     relation_names: HashMap<TableReference, Vec<String>>,
     /// A map from the generated opaque field ID to field information.
     fields: HashMap<String, FieldInfo>,
+    /// Whether any hidden file metadata field has been registered.
+    has_metadata_fields: bool,
     /// An output schema of each DataFrame plan ID, for checking references against it.
     plan_schemas: HashMap<i64, DFSchemaRef>,
     /// The outer query schema for the current subquery.
@@ -372,9 +384,11 @@ impl PlanResolverState {
         Self {
             next_id: 0,
             next_lateral_id: 0,
+            next_metadata_id: 0,
             next_origin: 0,
             relation_names: HashMap::new(),
             fields: HashMap::new(),
+            has_metadata_fields: false,
             plan_schemas: HashMap::new(),
             outer_query_schema: None,
             missing_input_resolution: None,
@@ -452,6 +466,7 @@ impl PlanResolverState {
                 name: String::new(),
                 // Temporary bindings must not participate in wildcard expansion.
                 hidden: true,
+                metadata: false,
             },
         );
         Ok(field_id)
@@ -483,9 +498,33 @@ impl PlanResolverState {
             origin,
             name,
             hidden,
+            metadata: false,
         };
         self.fields.insert(field_id.clone(), info);
         field_id
+    }
+
+    /// Registers a hidden file metadata field (e.g. `_metadata`) and returns its generated ID.
+    pub fn register_metadata_field_name(&mut self, name: impl Into<String>) -> String {
+        let origin = self.next_origin();
+        // Use a separate ID namespace so that the field IDs of the other fields are unaffected.
+        let field_id = format!("#metadata{}", self.next_metadata_id);
+        self.next_metadata_id += 1;
+        let info = FieldInfo {
+            plan_ids: HashSet::new(),
+            origin,
+            name: name.into(),
+            hidden: true,
+            metadata: true,
+        };
+        self.fields.insert(field_id.clone(), info);
+        self.has_metadata_fields = true;
+        field_id
+    }
+
+    /// Returns whether any hidden file metadata field has been registered.
+    pub fn has_metadata_fields(&self) -> bool {
+        self.has_metadata_fields
     }
 
     /// Registers a field and returns a generated opaque string ID for the field.
@@ -513,6 +552,7 @@ impl PlanResolverState {
                 origin: self.next_origin(),
                 name,
                 hidden: false,
+                metadata: false,
             };
             self.fields.insert(field_id.to_string(), info);
         }
