@@ -484,16 +484,6 @@ async fn remove_leftover_objects(store: &Arc<dyn ObjectStore>, table_path: &Path
     }
 }
 
-struct InvalidateCacheOnDrop<'a>(&'a WriteCommit);
-
-impl Drop for InvalidateCacheOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(inv) = &self.0.cache_invalidation {
-            inv.invalidate(&self.0.table_path);
-        }
-    }
-}
-
 /// The commit of a write: the work that makes the staged files of the writer
 /// tasks visible, or that removes them.
 #[derive(Debug, Clone)]
@@ -908,7 +898,10 @@ impl WriteCommit {
     async fn commit_files(&self, files: Vec<StagedFile>, any_retried: bool) -> Result<()> {
         let commit = self.clone();
         run_to_end(async move {
-            let _invalidate = InvalidateCacheOnDrop(&commit);
+            let _invalidate = commit
+                .cache_invalidation
+                .clone()
+                .map(|inv| inv.guard(commit.table_path.clone()));
             let result = commit.clone().publish(files).await;
             if any_retried {
                 commit.remove_leftover().await;
@@ -4178,7 +4171,8 @@ mod tests {
         let memory_listing = ListingTableUrl::parse("memory:///")?;
         let session_id = "sess-1";
 
-        for (overwrite, indexed_ext) in [(false, true), (true, true), (false, false), (true, false)]
+        for (overwrite, with_extension) in
+            [(false, true), (true, true), (false, false), (true, false)]
         {
             let write = TestWrite::new(Mode::Rename);
             write.put("table/old.parquet").await?;
@@ -4188,7 +4182,7 @@ mod tests {
                 &memory_url,
                 Arc::clone(&write.store) as Arc<dyn ObjectStore>,
                 Arc::clone(&cache),
-                indexed_ext.then(|| Arc::clone(&cache)),
+                with_extension.then(|| Arc::clone(&cache)),
             )?;
 
             let parent_key = put_listing_cache_entry(&cache, &memory_listing, session_id, "");
@@ -4205,14 +4199,7 @@ mod tests {
             let commit_plan =
                 FileWriteCommitExec::new(input, memory_url.clone(), Path::from("table"), WRITE_ID)
                     .with_overwrite(overwrite);
-            let write_commit = commit_plan.write_commit(&ctx)?;
-            assert_eq!(
-                write_commit
-                    .cache_invalidation
-                    .as_ref()
-                    .map(ListingCacheInvalidation::is_indexed),
-                Some(indexed_ext)
-            );
+            assert!(commit_plan.write_commit(&ctx)?.cache_invalidation.is_some());
             let plan: Arc<dyn ExecutionPlan> = Arc::new(commit_plan);
             assert_eq!(count(plan.execute(0, ctx)?).await?, vec![10]);
             assert_eq!(
@@ -4227,23 +4214,23 @@ mod tests {
 
             assert!(
                 !cache.contains_key(&parent_key),
-                "overwrite={overwrite}, indexed_ext={indexed_ext}"
+                "overwrite={overwrite}, with_extension={with_extension}"
             );
             assert!(
                 !cache.contains_key(&exact_key),
-                "overwrite={overwrite}, indexed_ext={indexed_ext}"
+                "overwrite={overwrite}, with_extension={with_extension}"
             );
             assert!(
                 !cache.contains_key(&child_key),
-                "overwrite={overwrite}, indexed_ext={indexed_ext}"
+                "overwrite={overwrite}, with_extension={with_extension}"
             );
             assert!(
                 cache.contains_key(&sibling_key),
-                "overwrite={overwrite}, indexed_ext={indexed_ext}"
+                "overwrite={overwrite}, with_extension={with_extension}"
             );
             assert!(
                 cache.contains_key(&other_sess_key),
-                "overwrite={overwrite}, indexed_ext={indexed_ext}"
+                "overwrite={overwrite}, with_extension={with_extension}"
             );
         }
 
@@ -4267,14 +4254,7 @@ mod tests {
         let input = TestInput::new(vec![vec![staged]], End::Ends);
         let commit_plan =
             FileWriteCommitExec::new(input, memory_url, Path::from("table"), WRITE_ID);
-        assert_eq!(
-            commit_plan
-                .write_commit(&ctx)?
-                .cache_invalidation
-                .as_ref()
-                .map(ListingCacheInvalidation::is_indexed),
-            Some(false)
-        );
+        assert!(commit_plan.write_commit(&ctx)?.cache_invalidation.is_some());
         let plan: Arc<dyn ExecutionPlan> = Arc::new(commit_plan);
         assert_eq!(count(plan.execute(0, ctx)?).await?, vec![10]);
         assert!(!runtime_cache.contains_key(&runtime_key));
@@ -4318,7 +4298,7 @@ mod tests {
         assert!(cache.contains_key(&sibling_key));
         assert!(cache.contains_key(&other_sess_key));
 
-        // Panic inside the spawned commit task still invalidates via `InvalidateCacheOnDrop`.
+        // Panic inside the spawned commit task still invalidates via `ListingCacheGuard`.
         let sweep_store = InstrumentedSweepStore::new();
         sweep_store
             .panic_on_next_list

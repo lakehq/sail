@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::borrow::Borrow;
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
-use std::ops::Bound;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use datafusion::common::{HashMap, Result, TableReference};
@@ -14,7 +9,6 @@ use datafusion::execution::cache::{
 };
 use datafusion::execution::object_store::ObjectStoreUrl;
 use log::debug;
-use moka::notification::RemovalCause;
 use moka::sync::Cache;
 use object_store::path::Path;
 use sail_common_datafusion::extension::SessionExtension;
@@ -23,148 +17,10 @@ use sail_common_datafusion::extension::SessionExtension;
 struct CachedEntry {
     value: CachedFileList,
     size_bytes: usize,
-    version: u64,
 }
-
-/// Wrapper around [`Path`] ordered bytewise by its raw UTF-8 representation so
-/// [`BTreeMap`] range queries can match path prefixes in O(log N + matches)
-/// while storing the original [`Path`] verbatim without re-encoding.
-#[derive(Clone, Debug, Eq)]
-struct PathKey(Path);
-
-impl PartialEq for PathKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.as_ref() == other.0.as_ref()
-    }
-}
-
-impl Ord for PathKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.as_ref().cmp(other.0.as_ref())
-    }
-}
-
-impl PartialOrd for PathKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Borrow<str> for PathKey {
-    fn borrow(&self) -> &str {
-        self.0.as_ref()
-    }
-}
-
-#[derive(Default)]
-struct ListingPrefixIndex {
-    scopes: HashMap<Option<TableReference>, BTreeMap<PathKey, u64>>,
-    next_version: u64,
-}
-
-impl ListingPrefixIndex {
-    fn has_prefix_match(tree: &BTreeMap<PathKey, u64>, prefix: &Path) -> bool {
-        if tree.is_empty() {
-            return false;
-        }
-        let raw = prefix.as_ref();
-        if raw.is_empty() {
-            return true;
-        }
-        if tree.contains_key("") {
-            return true;
-        }
-        let mut cur = raw;
-        loop {
-            if tree.contains_key(cur) {
-                return true;
-            }
-            match cur.rsplit_once('/') {
-                Some((parent, _)) => cur = parent,
-                None => break,
-            }
-        }
-        // ASCII '/' is 0x2F and '0' is 0x30, so [raw + "/", raw + "0") matches
-        // strictly and exclusively paths beginning with `raw + "/"`.
-        let start = format!("{raw}/");
-        let end = format!("{raw}0");
-        tree.range::<str, _>((
-            Bound::Included(start.as_str()),
-            Bound::Excluded(end.as_str()),
-        ))
-        .next()
-        .is_some()
-    }
-
-    fn take_prefix_matches(tree: &mut BTreeMap<PathKey, u64>, prefix: &Path) -> Vec<Path> {
-        if tree.is_empty() {
-            return Vec::new();
-        }
-        let raw = prefix.as_ref();
-        if raw.is_empty() {
-            return std::mem::take(tree).into_keys().map(|k| k.0).collect();
-        }
-        let mut matched = Vec::new();
-        if let Some((key, _)) = tree.remove_entry("") {
-            matched.push(key.0);
-        }
-        let mut cur = raw;
-        loop {
-            if let Some((key, _)) = tree.remove_entry(cur) {
-                matched.push(key.0);
-            }
-            match cur.rsplit_once('/') {
-                Some((parent, _)) => cur = parent,
-                None => break,
-            }
-        }
-        let start = format!("{raw}/");
-        let end = format!("{raw}0");
-        let descendants: Vec<PathKey> = tree
-            .range::<str, _>((
-                Bound::Included(start.as_str()),
-                Bound::Excluded(end.as_str()),
-            ))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in descendants {
-            if let Some((removed, _)) = tree.remove_entry(&key) {
-                matched.push(removed.0);
-            }
-        }
-        matched
-    }
-
-    fn take_scope_prefix_matches(
-        &mut self,
-        scope: &Option<TableReference>,
-        prefix: &Path,
-    ) -> Vec<TableScopedPath> {
-        let Some(tree) = self.scopes.get_mut(scope) else {
-            return Vec::new();
-        };
-        let paths = Self::take_prefix_matches(tree, prefix);
-        if tree.is_empty() {
-            self.scopes.remove(scope);
-        }
-        paths
-            .into_iter()
-            .map(|path| TableScopedPath {
-                table: scope.clone(),
-                path,
-            })
-            .collect()
-    }
-}
-
-type EvictedEntry = (Arc<TableScopedPath>, u64);
 
 pub struct MokaFileListingCache {
     objects: Cache<TableScopedPath, CachedEntry>,
-    /// Lock hierarchy (strictly acyclic): `index` -> Moka internal -> `evicted`.
-    /// The eviction listener only acquires `evicted`, never `index`.
-    index: RwLock<ListingPrefixIndex>,
-    evicted: Arc<Mutex<Vec<EvictedEntry>>>,
     ttl: Option<Duration>,
     max_entries: Option<u64>,
 }
@@ -173,19 +29,7 @@ impl MokaFileListingCache {
     const NAME: &'static str = "MokaFileListingCache";
 
     pub fn new(ttl: Option<u64>, max_entries: Option<u64>) -> Self {
-        let evicted: Arc<Mutex<Vec<EvictedEntry>>> = Arc::new(Mutex::new(Vec::new()));
-        let evicted_cb = Arc::clone(&evicted);
-
-        let mut builder = Cache::builder().eviction_listener(
-            move |key: Arc<TableScopedPath>, entry: CachedEntry, cause: RemovalCause| {
-                if !matches!(cause, RemovalCause::Replaced) {
-                    evicted_cb
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push((key, entry.version));
-                }
-            },
-        );
+        let mut builder = Cache::builder();
 
         let ttl = ttl.map(Duration::from_secs);
         if let Some(ttl) = ttl {
@@ -202,63 +46,40 @@ impl MokaFileListingCache {
 
         Self {
             objects: builder.build(),
-            index: RwLock::new(ListingPrefixIndex::default()),
-            evicted,
             ttl,
             max_entries,
         }
     }
 
-    fn drain_evicted(&self, index: &mut ListingPrefixIndex) {
-        let batch =
-            std::mem::take(&mut *self.evicted.lock().unwrap_or_else(PoisonError::into_inner));
-        for (key, version) in batch {
-            if let Some(tree) = index.scopes.get_mut(&key.table)
-                && tree.get(key.path.as_ref()) == Some(&version)
-            {
-                tree.remove(key.path.as_ref());
-                if tree.is_empty() {
-                    index.scopes.remove(&key.table);
-                }
-            }
-        }
-    }
-
     /// Evicts cached file listings on `object_store_url` (within `session_id` for `memory`
     /// stores, or shared across sessions otherwise), as well as unscoped entries (`table: None`),
-    /// whose path is an ancestor of, equal to, or a descendant of `prefix`, in O(depth + matches).
+    /// whose path is an ancestor of, equal to, or a descendant of `prefix`.
     pub fn invalidate_prefix(
         &self,
         object_store_url: &ObjectStoreUrl,
         session_id: &str,
         prefix: &Path,
     ) {
-        let scoped = Some(crate::scope::listing_cache_scope(
-            object_store_url,
-            session_id,
-        ));
-        {
-            let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
-            let has_scoped = index
-                .scopes
-                .get(&scoped)
-                .is_some_and(|tree| ListingPrefixIndex::has_prefix_match(tree, prefix));
-            let has_unscoped = index
-                .scopes
-                .get(&None)
-                .is_some_and(|tree| ListingPrefixIndex::has_prefix_match(tree, prefix));
-            if !has_scoped && !has_unscoped {
-                return;
+        let scope = crate::scope::listing_cache_scope(object_store_url, session_id);
+        for (key, _) in self.objects.iter() {
+            let same_scope = key.table.is_none() || key.table.as_ref() == Some(&scope);
+            if same_scope && (key.path.prefix_matches(prefix) || prefix.prefix_matches(&key.path)) {
+                self.objects.invalidate(key.as_ref());
             }
         }
-        let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
-        self.drain_evicted(&mut index);
-        let mut keys = index.take_scope_prefix_matches(&scoped, prefix);
-        keys.extend(index.take_scope_prefix_matches(&None, prefix));
-        for key in keys {
-            self.objects.invalidate(&key);
+    }
+
+    /// Evicts cached file listings overlapping any target `(object_store_url, prefix)` in
+    /// `targets` in a single cache pass.
+    pub fn invalidate_prefixes(&self, targets: &[(ObjectStoreUrl, Path)], session_id: &str) {
+        let Some(matcher) = crate::scope::ScopedPrefixMatcher::new(targets, session_id) else {
+            return;
+        };
+        for (key, _) in self.objects.iter() {
+            if matcher.matches(key.as_ref()) {
+                self.objects.invalidate(key.as_ref());
+            }
         }
-        self.drain_evicted(&mut index);
     }
 }
 
@@ -278,40 +99,14 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
             return None;
         }
         let size_bytes = value.size();
-        let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
-        self.drain_evicted(&mut index);
         let previous = self.objects.get(key).map(|entry| entry.value);
-        index.next_version = index.next_version.wrapping_add(1);
-        let version = index.next_version;
-        self.objects.insert(
-            key.clone(),
-            CachedEntry {
-                value,
-                size_bytes,
-                version,
-            },
-        );
-        index
-            .scopes
-            .entry(key.table.clone())
-            .or_default()
-            .insert(PathKey(key.path.clone()), version);
-        self.drain_evicted(&mut index);
+        self.objects
+            .insert(key.clone(), CachedEntry { value, size_bytes });
         previous
     }
 
     fn remove(&self, k: &TableScopedPath) -> Option<CachedFileList> {
-        let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
-        self.drain_evicted(&mut index);
-        let previous = self.objects.remove(k).map(|entry| entry.value);
-        if let Some(tree) = index.scopes.get_mut(&k.table) {
-            tree.remove(k.path.as_ref());
-            if tree.is_empty() {
-                index.scopes.remove(&k.table);
-            }
-        }
-        self.drain_evicted(&mut index);
-        previous
+        self.objects.remove(k).map(|entry| entry.value)
     }
 
     fn contains_key(&self, k: &TableScopedPath) -> bool {
@@ -323,21 +118,11 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
     }
 
     fn clear(&self) {
-        let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
         self.objects.invalidate_all();
-        let scopes = std::mem::take(&mut index.scopes);
-        for (table, tree) in scopes {
-            for path in tree.into_keys() {
-                self.objects.invalidate(&TableScopedPath {
-                    table: table.clone(),
-                    path: path.0,
-                });
-            }
+        // Also evict any entries inserted in the same clock tick that survive `invalidate_all()`.
+        for (key, _) in self.objects.iter() {
+            self.objects.invalidate(key.as_ref());
         }
-        self.evicted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
     }
 
     fn name(&self) -> String {
@@ -367,7 +152,7 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
             .iter()
             .map(|(table_scoped_path, entry)| {
                 (
-                    (*table_scoped_path).clone(),
+                    table_scoped_path.as_ref().clone(),
                     CacheEntryInfo {
                         size_bytes: entry.size_bytes,
                         value: entry.value,
@@ -380,18 +165,11 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
     }
 
     fn drop_table_entries(&self, table_ref: &TableReference) -> Result<()> {
-        let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
-        self.drain_evicted(&mut index);
-        let scope = Some(table_ref.clone());
-        if let Some(tree) = index.scopes.remove(&scope) {
-            for path in tree.into_keys() {
-                self.objects.invalidate(&TableScopedPath {
-                    table: scope.clone(),
-                    path: path.0,
-                });
+        for (key, _) in self.objects.iter() {
+            if key.table.as_ref() == Some(table_ref) {
+                self.objects.invalidate(key.as_ref());
             }
         }
-        self.drain_evicted(&mut index);
         Ok(())
     }
 }
@@ -399,18 +177,14 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
 #[expect(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use chrono::DateTime;
     use datafusion::datasource::listing::ListingTableUrl;
     use object_store::ObjectMeta;
 
     use super::*;
     use crate::scope::listing_table_ref;
-
-    fn indexed_entry_count(cache: &MokaFileListingCache) -> usize {
-        let mut index = cache.index.write().unwrap_or_else(PoisonError::into_inner);
-        cache.drain_evicted(&mut index);
-        index.scopes.values().map(BTreeMap::len).sum()
-    }
 
     #[test]
     fn test_file_listing_cache() {
@@ -478,7 +252,6 @@ mod tests {
         let removed = cache.remove(&key).unwrap();
         assert!(removed.files.is_empty());
         assert!(cache.list_entries().is_empty());
-        assert_eq!(indexed_entry_count(&cache), 0);
     }
 
     #[test]
@@ -583,16 +356,72 @@ mod tests {
         assert!(!cache.contains_key(&unscoped_mem));
         assert!(cache.contains_key(&mem_s2));
 
-        // Non-matching fast path leaves remaining entries intact.
+        // Non-matching prefix leaves remaining entries intact.
         cache.invalidate_prefix(&s3_a, "s1", &Path::from("nonexistent/prefix"));
         assert!(cache.contains_key(&other_bucket));
         assert!(cache.contains_key(&mem_s2));
-        assert_eq!(indexed_entry_count(&cache), 2);
+        assert_eq!(cache.list_entries().len(), 2);
         Ok(())
     }
 
     #[test]
-    fn test_zero_capacity_cache_does_not_leak_index() {
+    fn test_invalidate_prefixes_batches_and_prunes_across_scopes() -> Result<()> {
+        let cache = MokaFileListingCache::new(None, None);
+        let s3_a = ObjectStoreUrl::parse("s3://bucket-a")?;
+        let s3_b = ObjectStoreUrl::parse("s3://bucket-b")?;
+        let memory = ObjectStoreUrl::parse("memory://")?;
+
+        let put = |url: &str, session: &str, path: &str| -> Result<TableScopedPath> {
+            let listing = ListingTableUrl::parse(format!("{url}/"))?;
+            let key = TableScopedPath {
+                table: Some(listing_table_ref(&listing, session)),
+                path: Path::from(path),
+            };
+            cache.put(&key, CachedFileList::new(vec![]));
+            Ok(key)
+        };
+
+        let db_dir = put("s3://bucket-a", "s1", "warehouse/db")?;
+        let db_child = put("s3://bucket-a", "s1", "warehouse/db/t1/p=1")?;
+        let db_sibling = put("s3://bucket-a", "s1", "warehouse/db_other")?;
+        let ext_b = put("s3://bucket-b", "s1", "ext/t2")?;
+        let ext_b_sibling = put("s3://bucket-b", "s1", "ext/t2_other")?;
+        let mem_s1 = put("memory://", "s1", "tmp/t3")?;
+        let mem_s2 = put("memory://", "s2", "tmp/t3")?;
+        let unscoped = TableScopedPath {
+            table: None,
+            path: Path::from("warehouse/db/t1"),
+        };
+        cache.put(&unscoped, CachedFileList::new(vec![]));
+
+        // Empty batch is a no-op.
+        cache.invalidate_prefixes(&[], "s1");
+        assert_eq!(cache.list_entries().len(), 8);
+
+        // Single-pass batch across multiple scopes with redundant child prefix under `warehouse/db`.
+        cache.invalidate_prefixes(
+            &[
+                (s3_a.clone(), Path::from("warehouse/db/t1")),
+                (s3_a, Path::from("warehouse/db")),
+                (s3_b, Path::from("ext/t2")),
+                (memory, Path::from("tmp/t3")),
+            ],
+            "s1",
+        );
+
+        assert!(!cache.contains_key(&db_dir));
+        assert!(!cache.contains_key(&db_child));
+        assert!(!cache.contains_key(&ext_b));
+        assert!(!cache.contains_key(&mem_s1));
+        assert!(!cache.contains_key(&unscoped));
+        assert!(cache.contains_key(&db_sibling));
+        assert!(cache.contains_key(&ext_b_sibling));
+        assert!(cache.contains_key(&mem_s2));
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_capacity_cache_does_not_store_entries() {
         let cache = MokaFileListingCache::new(None, Some(0));
         let key = TableScopedPath {
             table: Some(TableReference::bare("s3://bucket-a")),
@@ -600,14 +429,14 @@ mod tests {
         };
         assert!(cache.put(&key, CachedFileList::new(vec![])).is_none());
         assert!(!cache.contains_key(&key));
-        assert_eq!(indexed_entry_count(&cache), 0);
+        assert!(cache.list_entries().is_empty());
         let url = ObjectStoreUrl::parse("s3://bucket-a").unwrap();
         cache.invalidate_prefix(&url, "s1", &Path::from("warehouse/table"));
-        assert_eq!(indexed_entry_count(&cache), 0);
+        assert!(cache.list_entries().is_empty());
     }
 
     #[test]
-    fn test_capacity_eviction_drains_index_via_listener() {
+    fn test_capacity_eviction_respects_max_entries() {
         let cache = MokaFileListingCache::new(None, Some(2));
         let scope = Some(TableReference::bare("s3://bucket-a"));
         for i in 0..20 {
@@ -619,11 +448,10 @@ mod tests {
         }
         cache.objects.run_pending_tasks();
         assert!(cache.list_entries().len() <= 2);
-        assert_eq!(indexed_entry_count(&cache), cache.list_entries().len());
     }
 
     #[test]
-    fn test_clear_and_drop_table_entries_keep_index_consistent() -> Result<()> {
+    fn test_clear_and_drop_table_entries() -> Result<()> {
         let cache = MokaFileListingCache::new(None, None);
         let scope_a = listing_table_ref(&ListingTableUrl::parse("s3://bucket-a/")?, "s1");
         let scope_b = listing_table_ref(&ListingTableUrl::parse("s3://bucket-b/")?, "s1");
@@ -637,30 +465,27 @@ mod tests {
         };
         cache.put(&key_a, CachedFileList::new(vec![]));
         cache.put(&key_b, CachedFileList::new(vec![]));
-        assert_eq!(indexed_entry_count(&cache), 2);
 
         cache.drop_table_entries(&scope_a)?;
         assert!(!cache.contains_key(&key_a));
         assert!(cache.contains_key(&key_b));
-        assert_eq!(indexed_entry_count(&cache), 1);
+        assert_eq!(cache.list_entries().len(), 1);
 
         // `clear()` must immediately evict all entries even within the same tick,
         // and subsequent `put` + `invalidate_prefix` must work cleanly.
         cache.clear();
         assert!(!cache.contains_key(&key_b));
         assert!(cache.list_entries().is_empty());
-        assert_eq!(indexed_entry_count(&cache), 0);
 
         cache.put(&key_a, CachedFileList::new(vec![]));
         assert!(cache.contains_key(&key_a));
-        assert_eq!(indexed_entry_count(&cache), 1);
         cache.invalidate_prefix(
             &ObjectStoreUrl::parse("s3://bucket-a")?,
             "s1",
             &Path::from("warehouse/t1"),
         );
         assert!(!cache.contains_key(&key_a));
-        assert_eq!(indexed_entry_count(&cache), 0);
+        assert!(cache.list_entries().is_empty());
         Ok(())
     }
 
@@ -715,6 +540,6 @@ mod tests {
             handle.join().unwrap();
         }
         cache.objects.run_pending_tasks();
-        assert_eq!(indexed_entry_count(&cache), cache.list_entries().len());
+        assert!(cache.list_entries().len() <= 64);
     }
 }

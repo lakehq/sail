@@ -97,6 +97,7 @@ message ExtendedPhysicalPlanNode {
     FileWriteCommitExecNode file_write_commit = 80;
     ArrowSinkExecNode arrow_sink = 81;
     EmptyGroupingSetsExecNode empty_grouping_sets = 82;
+    ListingCacheInvalidationExecNode listing_cache_invalidation = 83;
   }
 }
 
@@ -1096,6 +1097,12 @@ message ArrowSinkExecNode {
 message FileDeleteExecNode {
   string object_store_url = 1;
   string path = 2;
+}
+
+message ListingCacheInvalidationExecNode {
+  bytes input = 1;
+  string object_store_url = 2;
+  string path = 3;
 }
 
 message ParquetWriteExecNode {

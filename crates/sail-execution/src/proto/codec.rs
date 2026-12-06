@@ -145,6 +145,7 @@ use sail_data_source::formats::text::source::TextSource;
 use sail_data_source::formats::text::writer::{TextSink, TextWriterOptions};
 use sail_data_source::listing::commit::FileWriteCommitExec;
 use sail_data_source::listing::delete::FileDeleteExec;
+use sail_data_source::listing::invalidation::ListingCacheInvalidationExec;
 use sail_data_source::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use sail_data_source::options::r#gen::RateReadOptions;
 use sail_delta_lake::physical_plan::{
@@ -1651,6 +1652,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let path = object_store::path::Path::parse(path)
                     .map_err(|e| plan_datafusion_err!("invalid file delete path: {e}"))?;
                 Ok(Arc::new(FileDeleteExec::new(object_store_url, path)))
+            }
+            NodeKind::ListingCacheInvalidation(r#gen::ListingCacheInvalidationExecNode {
+                input,
+                object_store_url,
+                path,
+            }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let object_store_url =
+                    datafusion::execution::object_store::ObjectStoreUrl::parse(object_store_url)?;
+                let path = object_store::path::Path::parse(path).map_err(|e| {
+                    plan_datafusion_err!("invalid listing cache invalidation path: {e}")
+                })?;
+                Ok(Arc::new(ListingCacheInvalidationExec::new(
+                    input,
+                    object_store_url,
+                    path,
+                )))
             }
             NodeKind::ParquetWrite(r#gen::ParquetWriteExecNode {
                 input,
@@ -4188,6 +4207,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::FileDelete(r#gen::FileDeleteExecNode {
                 object_store_url: file_delete_exec.object_store_url().as_str().to_string(),
                 path: file_delete_exec.path().to_string(),
+            })
+        } else if let Some(invalidation) = node.downcast_ref::<ListingCacheInvalidationExec>() {
+            NodeKind::ListingCacheInvalidation(r#gen::ListingCacheInvalidationExecNode {
+                input: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    Arc::clone(invalidation.input()),
+                )?,
+                object_store_url: invalidation.object_store_url().as_str().to_string(),
+                path: invalidation.path().to_string(),
             })
         } else if let Some(write) = node.downcast_ref::<ParquetWriteExec>() {
             let options = gen_datafusion_common::TableParquetOptions::try_from(write.options())?;
@@ -10851,6 +10880,34 @@ mod tests {
             assert_eq!(decoded.input().schema(), count_schema());
             assert_eq!(decoded.schema().field(0).name(), "count");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_listing_cache_invalidation_plan() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+        use sail_data_source::listing::commit::count_schema;
+
+        let invalidation = ListingCacheInvalidationExec::new(
+            Arc::new(EmptyExec::new(count_schema())),
+            datafusion::execution::object_store::ObjectStoreUrl::parse("s3://bucket")?,
+            object_store::path::Path::from("warehouse/table"),
+        );
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, Arc::new(invalidation))?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<ListingCacheInvalidationExec>()
+            .ok_or_else(|| {
+                plan_datafusion_err!("decoded plan is not a listing cache invalidation")
+            })?;
+        assert_eq!(decoded.object_store_url().as_str(), "s3://bucket/");
+        assert_eq!(
+            decoded.path(),
+            &object_store::path::Path::from("warehouse/table")
+        );
+        assert_eq!(decoded.input().schema(), count_schema());
+        assert_eq!(decoded.schema().field(0).name(), "count");
         Ok(())
     }
 

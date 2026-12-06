@@ -3,6 +3,7 @@
 pub mod commit;
 pub mod delete;
 pub mod input_files;
+pub mod invalidation;
 pub(crate) mod part_file;
 mod partition;
 pub mod partition_write;
