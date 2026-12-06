@@ -166,6 +166,25 @@ def test_dataframe_describe_and_summary_unsupported_column_only(spark):
     }
 
 
+def test_dataframe_describe_and_summary_high_precision_decimal(spark):
+    """Compute bounded decimal mean in `describe()` and `summary()` for `DECIMAL(38, 2)`."""
+    df = spark.sql("SELECT CAST(v AS DECIMAL(38, 2)) AS v FROM VALUES (1.00), (2.00), (3.00) AS t(v)")
+
+    describe_map = {row.summary: row.v for row in df.describe("v").collect()}
+    assert describe_map["count"] == "3"
+    assert describe_map["mean"] == "2.000000"
+    assert describe_map["min"] == "1.00"
+    assert describe_map["max"] == "3.00"
+
+    summary_map = {row.summary: row.v for row in df.summary("count", "mean", "min", "max").collect()}
+    assert summary_map == {
+        "count": "3",
+        "mean": "2.000000",
+        "min": "1.00",
+        "max": "3.00",
+    }
+
+
 def test_dataframe_with_column_alias(spark):
     df = spark.createDataFrame(
         schema="id INTEGER, value STRING",
