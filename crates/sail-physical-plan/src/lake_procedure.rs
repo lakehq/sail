@@ -292,7 +292,6 @@ async fn prepare_table_target(
         sail_catalog::storage_credentials::begin_table_access_and_install_credentials(
             context,
             table,
-            location.as_deref(),
             None,
             resolved.execution,
             purpose,

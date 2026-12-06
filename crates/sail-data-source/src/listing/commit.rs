@@ -1198,7 +1198,8 @@ impl AbortedWriteCleanup {
         let mut cleanups = Vec::new();
         let mut gates = HashMap::new();
         for (write, persisted_input) in writes {
-            let publisher = Publisher::try_new(context, &write.object_store_url)?;
+            let publisher =
+                Publisher::try_new_for_path(context, &write.object_store_url, &write.table_path)?;
             let gate = gates
                 .entry(write.write_id)
                 .or_insert_with(|| Arc::new(WriteCommitGate::new(write.write_id, persisted_input)))
@@ -1549,7 +1550,11 @@ impl FileWriteCommitExec {
 
     fn write_commit(&self, context: &TaskContext) -> Result<WriteCommit> {
         Ok(WriteCommit {
-            publisher: Publisher::try_new(context, &self.object_store_url)?,
+            publisher: Publisher::try_new_for_path(
+                context,
+                &self.object_store_url,
+                &self.table_path,
+            )?,
             table_path: self.table_path.clone(),
             write_id: self.write_id,
             overwrite: self.overwrite,

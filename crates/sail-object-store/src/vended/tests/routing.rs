@@ -1,18 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use sail_common_datafusion::catalog::{StorageAccess, StorageCredential};
+use sail_common_datafusion::catalog::StorageAccess;
 
-use super::{counting_fetch, now_ms, read_bytes, s3_credentials};
-use crate::vended::credentials::VendedCredentialProvider;
-use crate::vended::routing::{
-    PrefixRoutingObjectStore, RouteCachePolicy, RouteCacheScope, RouteReadToken,
+use super::{counting_fetch, now_ms, owner, read_bytes, s3_credentials};
+use crate::vended::credentials::{
+    CredentialCacheState, PolicyChangeCallback, VendedCredentialProvider,
 };
+use crate::vended::routing::{
+    NotIssuedState, PrefixRoutingObjectStore, ReadRouteSpec, RouteCachePolicy, RouteCacheScope,
+    RouteReadToken, WriteRouteSpec,
+};
+
+fn live_vended_read(store: Arc<dyn ObjectStore>) -> ReadRouteSpec {
+    ReadRouteSpec::Vended {
+        store,
+        cache_state: Arc::new(CredentialCacheState::new_live()),
+    }
+}
+
+fn vended_write(store: Arc<dyn ObjectStore>) -> WriteRouteSpec {
+    WriteRouteSpec::Vended {
+        store,
+        multipart: None,
+    }
+}
 
 #[tokio::test]
 async fn routing_store_rejects_cross_route_copy_and_rename() {
@@ -20,8 +37,18 @@ async fn routing_store_rejects_cross_route_copy_and_rename() {
     let store_a = Arc::new(InMemory::new());
     let store_b = Arc::new(InMemory::new());
     let store = PrefixRoutingObjectStore::new(default.clone());
-    store.set_route(Path::from("table_a"), "a", store_a.clone(), store_a.clone());
-    store.set_route(Path::from("table_b"), "b", store_b.clone(), store_b.clone());
+    store.set_route(
+        Path::from("table_a"),
+        owner("a"),
+        live_vended_read(store_a.clone()),
+        vended_write(store_a.clone()),
+    );
+    store.set_route(
+        Path::from("table_b"),
+        owner("b"),
+        live_vended_read(store_b.clone()),
+        vended_write(store_b.clone()),
+    );
 
     let a_src = Path::from("table_a/src");
     let a_dst = Path::from("table_a/dst");
@@ -83,25 +110,25 @@ async fn same_route_writer_allows_not_issued_and_default_copy_rename_but_blocks_
     let vended_store = Arc::new(InMemory::new());
     let routing = PrefixRoutingObjectStore::new(Arc::clone(&default_store) as Arc<dyn ObjectStore>);
 
-    routing.set_not_issued_route(
+    let state_a = Arc::new(NotIssuedState::new("declined a", None, None));
+    let state_b = Arc::new(NotIssuedState::new("declined b", None, None));
+    routing.set_route(
         Path::from("ni_a"),
-        "owner_a",
-        StorageAccess::ReadWrite,
-        "declined a",
-        Arc::new(AtomicBool::new(false)),
+        owner("owner_a"),
+        ReadRouteSpec::NotIssued(Arc::clone(&state_a)),
+        WriteRouteSpec::NotIssued(state_a),
     );
-    routing.set_not_issued_route(
+    routing.set_route(
         Path::from("ni_b"),
-        "owner_b",
-        StorageAccess::ReadWrite,
-        "declined b",
-        Arc::new(AtomicBool::new(false)),
+        owner("owner_b"),
+        ReadRouteSpec::NotIssued(Arc::clone(&state_b)),
+        WriteRouteSpec::NotIssued(state_b),
     );
     routing.set_route(
         Path::from("vended"),
-        "owner_v",
-        Arc::clone(&vended_store) as Arc<dyn ObjectStore>,
-        Arc::clone(&vended_store) as Arc<dyn ObjectStore>,
+        owner("owner_v"),
+        live_vended_read(Arc::clone(&vended_store) as Arc<dyn ObjectStore>),
+        vended_write(Arc::clone(&vended_store) as Arc<dyn ObjectStore>),
     );
 
     let p_a = Path::from("ni_a/file.txt");
@@ -135,35 +162,41 @@ fn listing_route_cache_policy_deduplicates_shadowed_descendants_and_respects_not
     let routing = PrefixRoutingObjectStore::new(Arc::clone(&default_store) as Arc<dyn ObjectStore>);
 
     let (fetch, _) = counting_fetch(None);
-    let expired_provider = VendedCredentialProvider::<StorageCredential>::new_storage(
+    let expired_provider = VendedCredentialProvider::new(
         StorageAccess::Read,
         Some(s3_credentials("expired", Some(now_ms() - 1))),
         Arc::clone(&fetch),
         None,
+        None,
     );
-    let live_provider = VendedCredentialProvider::<StorageCredential>::new_storage(
+    let live_provider = VendedCredentialProvider::new(
         StorageAccess::Read,
         Some(s3_credentials("live", Some(now_ms() + 3_600_000))),
         fetch,
         None,
+        None,
     );
 
     let child_prefix = Path::from("warehouse/t1");
-    routing.set_route_with_multipart(
+    let owner_old = owner("owner_old");
+    let owner_new = owner("owner_new");
+    routing.set_route(
         child_prefix.clone(),
-        "owner_old",
-        Arc::clone(&store_old) as Arc<dyn ObjectStore>,
-        Some(expired_provider.cache_state()),
-        Arc::clone(&store_old) as Arc<dyn ObjectStore>,
-        None,
+        owner_old,
+        ReadRouteSpec::Vended {
+            store: Arc::clone(&store_old) as Arc<dyn ObjectStore>,
+            cache_state: expired_provider.cache_state(),
+        },
+        vended_write(Arc::clone(&store_old) as Arc<dyn ObjectStore>),
     );
-    routing.set_route_with_multipart(
-        child_prefix.clone(),
-        "owner_new",
-        Arc::clone(&store_new) as Arc<dyn ObjectStore>,
-        Some(live_provider.cache_state()),
-        Arc::clone(&store_new) as Arc<dyn ObjectStore>,
-        None,
+    routing.set_route(
+        child_prefix,
+        owner_new.clone(),
+        ReadRouteSpec::Vended {
+            store: Arc::clone(&store_new) as Arc<dyn ObjectStore>,
+            cache_state: live_provider.cache_state(),
+        },
+        vended_write(Arc::clone(&store_new) as Arc<dyn ObjectStore>),
     );
 
     // Shadowed expired `owner_old` must NOT trigger a spurious Bypass when `owner_new` wins.
@@ -182,7 +215,7 @@ fn listing_route_cache_policy_deduplicates_shadowed_descendants_and_respects_not
     );
 
     // Removing the winning owner promotes the expired descendant -> parent listing MUST Bypass!
-    routing.remove_routes("owner_new");
+    routing.remove_routes(&owner_new);
     assert_eq!(
         routing.listing_route_cache_policy(7, &Path::from("warehouse")),
         RouteCachePolicy::Bypass
@@ -192,14 +225,25 @@ fn listing_route_cache_policy_deduplicates_shadowed_descendants_and_respects_not
         RouteCachePolicy::Bypass
     );
 
-    // `NotIssued` route starts Scoped (epoch 0) and switches to Bypass once `failed` trips.
-    let ni_failed = Arc::new(AtomicBool::new(false));
-    routing.set_not_issued_route(
-        Path::from("declined/t2"),
-        "owner_ni",
-        StorageAccess::Read,
+    // `NotIssued` route starts Scoped (epoch 0) and switches to Bypass once `mark_failed()` trips,
+    // invoking `on_policy_change`.
+    let policy_bumps = Arc::new(AtomicUsize::new(0));
+    let on_policy_change: PolicyChangeCallback = {
+        let policy_bumps = Arc::clone(&policy_bumps);
+        Arc::new(move || {
+            policy_bumps.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let ni_state = Arc::new(NotIssuedState::new(
         "catalog declined",
-        Arc::clone(&ni_failed),
+        None,
+        Some(on_policy_change),
+    ));
+    routing.set_route(
+        Path::from("declined/t2"),
+        owner("owner_ni"),
+        ReadRouteSpec::NotIssued(Arc::clone(&ni_state)),
+        WriteRouteSpec::NotIssued(Arc::clone(&ni_state)),
     );
     assert!(matches!(
         routing.read_route_cache_policy(7, &Path::from("declined/t2/file.parquet")),
@@ -211,7 +255,10 @@ fn listing_route_cache_policy_deduplicates_shadowed_descendants_and_respects_not
             ..
         })
     ));
-    ni_failed.store(true, Ordering::Release);
+    assert_eq!(policy_bumps.load(Ordering::SeqCst), 0);
+
+    ni_state.mark_failed();
+    assert_eq!(policy_bumps.load(Ordering::SeqCst), 1);
     assert_eq!(
         routing.read_route_cache_policy(7, &Path::from("declined/t2/file.parquet")),
         RouteCachePolicy::Bypass
@@ -219,5 +266,153 @@ fn listing_route_cache_policy_deduplicates_shadowed_descendants_and_respects_not
     assert_eq!(
         routing.listing_route_cache_policy(7, &Path::from("declined")),
         RouteCachePolicy::Bypass
+    );
+}
+
+fn route_token(policy: RouteCachePolicy) -> RouteReadToken {
+    let token = match policy {
+        RouteCachePolicy::Scoped(RouteCacheScope::Route { token, .. }) => Some(token),
+        _ => None,
+    };
+    token.unwrap()
+}
+
+#[tokio::test]
+async fn read_cache_seq_prevents_aba_on_shadow_unshadow_without_inverting_priority() {
+    let default_store = Arc::new(InMemory::new());
+    let store_a = Arc::new(InMemory::new());
+    let store_b = Arc::new(InMemory::new());
+    let store_c = Arc::new(InMemory::new());
+    let routing = PrefixRoutingObjectStore::new(Arc::clone(&default_store) as Arc<dyn ObjectStore>);
+
+    let file = Path::from("warehouse/t1/part-0.parquet");
+    store_a.put(&file, "from-a".into()).await.unwrap();
+    store_b.put(&file, "from-b".into()).await.unwrap();
+    store_c.put(&file, "from-c".into()).await.unwrap();
+
+    // 1. Exact-prefix shadow & unshadow ABA:
+    //    Install owner_a -> shadow with owner_b -> remove owner_b -> owner_a's `read_cache_seq`
+    //    must advance so stale cache entries from before owner_b cannot collide.
+    let owner_a = owner("owner_a");
+    let owner_b = owner("owner_b");
+    let owner_c = owner("owner_c");
+    routing.set_route(
+        Path::from("warehouse/t1"),
+        owner_a.clone(),
+        live_vended_read(Arc::clone(&store_a) as Arc<dyn ObjectStore>),
+        vended_write(Arc::clone(&store_a) as Arc<dyn ObjectStore>),
+    );
+    let token_a1 = route_token(routing.read_route_cache_policy(1, &file));
+    assert_eq!(read_bytes(&routing, &file).await, b"from-a");
+
+    routing.set_route(
+        Path::from("warehouse/t1"),
+        owner_b.clone(),
+        live_vended_read(Arc::clone(&store_b) as Arc<dyn ObjectStore>),
+        vended_write(Arc::clone(&store_b) as Arc<dyn ObjectStore>),
+    );
+    let token_b = route_token(routing.read_route_cache_policy(1, &file));
+    assert_ne!(token_b.read_cache_seq, token_a1.read_cache_seq);
+    assert_eq!(read_bytes(&routing, &file).await, b"from-b");
+
+    routing.remove_routes(&owner_b);
+    let token_a2 = route_token(routing.read_route_cache_policy(1, &file));
+    assert_eq!(read_bytes(&routing, &file).await, b"from-a");
+    assert!(
+        token_a2.read_cache_seq > token_a1.read_cache_seq,
+        "exact-prefix unshadow must bump read_cache_seq: before={token_a1:?} after={token_a2:?}"
+    );
+
+    // 2. Priority preservation: with owner_a (read_seq 1), owner_b (read_seq 2), and
+    //    owner_c (read_seq 3) on the same prefix, removing owner_c bumps `read_cache_seq`
+    //    on surviving routes (owner_a gets a strictly higher `read_cache_seq` than owner_b
+    //    because `table.read` iterates descending), yet owner_b MUST still win reads via `read_seq`.
+    routing.set_route(
+        Path::from("warehouse/t1"),
+        owner_b.clone(),
+        live_vended_read(Arc::clone(&store_b) as Arc<dyn ObjectStore>),
+        vended_write(Arc::clone(&store_b) as Arc<dyn ObjectStore>),
+    );
+    let token_b_before = route_token(routing.read_route_cache_policy(1, &file));
+    routing.set_route(
+        Path::from("warehouse/t1"),
+        owner_c.clone(),
+        live_vended_read(Arc::clone(&store_c) as Arc<dyn ObjectStore>),
+        vended_write(Arc::clone(&store_c) as Arc<dyn ObjectStore>),
+    );
+    assert_eq!(read_bytes(&routing, &file).await, b"from-c");
+
+    routing.remove_routes(&owner_c);
+    assert_eq!(read_bytes(&routing, &file).await, b"from-b");
+    let token_b_after = route_token(routing.read_route_cache_policy(1, &file));
+    assert!(
+        token_b_after.read_cache_seq > token_b_before.read_cache_seq,
+        "surviving winner must bump read_cache_seq: before={token_b_before:?} after={token_b_after:?}"
+    );
+
+    // 3. Downgrading the winning vended route to `NotIssued` via `set_route` promotes the
+    //    surviving vended route (`owner_a`) and bumps its `read_cache_seq`.
+    let ni_state = Arc::new(NotIssuedState::new("downgraded", None, None));
+    routing.set_route(
+        Path::from("warehouse/t1"),
+        owner_b.clone(),
+        ReadRouteSpec::NotIssued(Arc::clone(&ni_state)),
+        WriteRouteSpec::NotIssued(ni_state),
+    );
+    assert_eq!(read_bytes(&routing, &file).await, b"from-a");
+    let token_a3 = route_token(routing.read_route_cache_policy(1, &file));
+    assert!(
+        token_a3.read_cache_seq > token_a2.read_cache_seq,
+        "vended->NotIssued downgrade must bump surviving route read_cache_seq: before={token_a2:?} after={token_a3:?}"
+    );
+
+    // 4. `update_read_side` bumps `read_cache_seq` on surviving routes at/above the prefix.
+    assert!(routing.update_read_side(
+        &Path::from("warehouse/t1"),
+        &owner_b,
+        live_vended_read(Arc::clone(&store_b) as Arc<dyn ObjectStore>),
+    ));
+    assert_eq!(read_bytes(&routing, &file).await, b"from-b");
+    let token_b_updated = route_token(routing.read_route_cache_policy(1, &file));
+    assert!(token_b_updated.read_cache_seq > token_a3.read_cache_seq);
+
+    // 5. Descendant shadow & unshadow ABA:
+    //    An ancestor route at `"desc"` is shadowed by a child route at `"desc/sub"`.
+    //    Removing the child route unshadows `"desc/sub/file"` back to the ancestor, whose
+    //    `read_cache_seq` MUST bump to avoid ABA collision with pre-child cached reads.
+    let ancestor_store = Arc::new(InMemory::new());
+    let child_store = Arc::new(InMemory::new());
+    let desc_file = Path::from("desc/sub/data.parquet");
+    ancestor_store
+        .put(&desc_file, "ancestor".into())
+        .await
+        .unwrap();
+    child_store.put(&desc_file, "child".into()).await.unwrap();
+
+    let owner_parent = owner("owner_parent");
+    let owner_child = owner("owner_child");
+    routing.set_route(
+        Path::from("desc"),
+        owner_parent,
+        live_vended_read(Arc::clone(&ancestor_store) as Arc<dyn ObjectStore>),
+        vended_write(Arc::clone(&ancestor_store) as Arc<dyn ObjectStore>),
+    );
+    let parent_token_1 = route_token(routing.read_route_cache_policy(1, &desc_file));
+    assert_eq!(read_bytes(&routing, &desc_file).await, b"ancestor");
+
+    routing.set_route(
+        Path::from("desc/sub"),
+        owner_child.clone(),
+        live_vended_read(Arc::clone(&child_store) as Arc<dyn ObjectStore>),
+        vended_write(Arc::clone(&child_store) as Arc<dyn ObjectStore>),
+    );
+    assert_eq!(read_bytes(&routing, &desc_file).await, b"child");
+
+    routing.remove_routes(&owner_child);
+    assert_eq!(read_bytes(&routing, &desc_file).await, b"ancestor");
+    let parent_token_2 = route_token(routing.read_route_cache_policy(1, &desc_file));
+    assert!(
+        parent_token_2.read_cache_seq > parent_token_1.read_cache_seq,
+        "descendant unshadow must bump ancestor read_cache_seq: before={parent_token_1:?} after={parent_token_2:?}"
     );
 }

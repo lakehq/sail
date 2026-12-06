@@ -3,17 +3,15 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use sail_common_datafusion::catalog::{
-    ScopedTableStorageCredentials, TableStatus, TableStorageCredentials,
-};
+use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
     BeginTableAccessRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest,
     LakehouseResolvedTable, LakehouseScanPlanningRequest, LakehouseScanPlanningResponse,
-    ResolveLakehouseTableRequest, TableAccessSession, TableStorageCredentialsRequest,
-    resolve_lakehouse_table_status,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate, resolve_lakehouse_table_status,
 };
 use crate::manager::CatalogManager;
 use crate::provider::{
@@ -39,6 +37,14 @@ impl ResolvedCatalogTableReference {
 
     pub fn catalog(&self) -> &str {
         &self.catalog
+    }
+
+    pub(crate) fn database(&self) -> &Namespace {
+        &self.database
+    }
+
+    pub(crate) fn table(&self) -> &str {
+        &self.table
     }
 }
 
@@ -185,7 +191,7 @@ impl CatalogManager {
         &self,
         table: &[T],
         options: CreateTableOptions,
-    ) -> CatalogResult<(TableStatus, Option<Vec<ScopedTableStorageCredentials>>)> {
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .create_table_with_credentials(&database, &table, options)
@@ -207,7 +213,7 @@ impl CatalogManager {
         &self,
         table: &[T],
         options: impl Into<StageTableOptions>,
-    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .stage_table_replacement(&database, &table, options.into())

@@ -15,6 +15,7 @@ use object_store::http::{HttpBuilder, HttpStore};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::multipart::MultipartStore;
+use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreScheme};
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::{canonical_storage_key, canonical_storage_scheme};
@@ -26,6 +27,7 @@ use crate::layers::logging::LoggingObjectStore;
 use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
 use crate::s3::get_s3_object_store;
+use crate::vended::PrefixRoutingObjectStore;
 
 /// An object store and its multipart upload interface if it has one.
 pub type StoreWithMultipart = (Arc<dyn ObjectStore>, Option<Arc<dyn MultipartStore>>);
@@ -34,19 +36,36 @@ pub type StoreWithMultipart = (Arc<dyn ObjectStore>, Option<Arc<dyn MultipartSto
 struct ObjectStoreKey {
     scheme: String,
     authority: String,
-    session_fingerprint: Option<String>,
 }
 
 impl ObjectStoreKey {
-    fn new(url: &Url, session_fingerprint: Option<&str>) -> Self {
+    fn new(url: &Url) -> Self {
         let (scheme, authority) = canonical_storage_key(url);
-        let key = Self {
-            scheme,
-            authority,
-            session_fingerprint: session_fingerprint.map(ToString::to_string),
-        };
-        debug!("ObjectStoreKey::new({url}, {session_fingerprint:?}) = {key:?}");
+        let key = Self { scheme, authority };
+        debug!("ObjectStoreKey::new({url}) = {key:?}");
         key
+    }
+}
+
+/// How the multipart upload interface of a registered store is resolved.
+#[derive(Clone)]
+enum StoreMultipart {
+    None,
+    Fixed(Arc<dyn MultipartStore>),
+    Routing(Arc<PrefixRoutingObjectStore>),
+}
+
+impl StoreMultipart {
+    fn is_present(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn resolve(&self, path: &Path) -> Option<Arc<dyn MultipartStore>> {
+        match self {
+            Self::None => None,
+            Self::Fixed(multipart) => Some(Arc::clone(multipart)),
+            Self::Routing(routing) => routing.multipart_for_path(path),
+        }
     }
 }
 
@@ -56,8 +75,9 @@ struct StoreEntry {
     store: Arc<dyn ObjectStore>,
     /// The multipart upload interface of the same object store, if the object
     /// store has one and the registry created it or it was registered via
-    /// [`DynamicObjectStoreRegistry::register_store_with_multipart`].
-    multipart: Option<Arc<dyn MultipartStore>>,
+    /// [`DynamicObjectStoreRegistry::register_store_with_multipart`] or
+    /// [`DynamicObjectStoreRegistry::register_routing_store`].
+    multipart: StoreMultipart,
 }
 
 impl StoreEntry {
@@ -65,7 +85,7 @@ impl StoreEntry {
     fn new(store: Arc<dyn ObjectStore>) -> Self {
         Self {
             store,
-            multipart: None,
+            multipart: StoreMultipart::None,
         }
     }
 }
@@ -74,7 +94,7 @@ impl fmt::Debug for StoreEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoreEntry")
             .field("store", &self.store)
-            .field("multipart", &self.multipart.is_some())
+            .field("multipart", &self.multipart.is_present())
             .finish()
     }
 }
@@ -92,7 +112,6 @@ impl DynamicObjectStoreRegistry {
             ObjectStoreKey {
                 scheme: "file".to_string(),
                 authority: "".to_string(),
-                session_fingerprint: None,
             },
             StoreEntry::new(Arc::new(LoggingObjectStore::new(Arc::new(
                 LocalFileSystem::new(),
@@ -107,47 +126,67 @@ impl DynamicObjectStoreRegistry {
     /// The interface is available for the object stores that the registry
     /// creates for Amazon S3 and the object stores with the same protocol,
     /// Google Cloud Storage, Azure Blob Storage, and the in-memory object store,
-    /// as well as object stores registered via [`Self::register_store_with_multipart`].
+    /// as well as object stores registered via [`Self::register_store_with_multipart`]
+    /// or [`Self::register_routing_store`].
     /// It is not available for an object store registered via
     /// [`ObjectStoreRegistry::register_store`].
     pub fn multipart_store(&self, url: &Url) -> Result<Option<Arc<dyn MultipartStore>>> {
-        Ok(self.entry(url)?.multipart)
+        self.multipart_store_for_path(url, &Path::default())
+    }
+
+    /// Returns the multipart upload interface of the object store for the URL
+    /// and object path, or [`None`] if no multipart upload interface applies to
+    /// that path.
+    pub fn multipart_store_for_path(
+        &self,
+        url: &Url,
+        path: &Path,
+    ) -> Result<Option<Arc<dyn MultipartStore>>> {
+        // `self.entry(url)` clones the entry and drops the DashMap shard guard
+        // before calling into `PrefixRoutingObjectStore::multipart_for_path`,
+        // preventing any `DashMap <-> routes` lock inversion.
+        let entry = self.entry(url)?;
+        Ok(entry.multipart.resolve(path))
     }
 
     /// Returns the object store for `url` together with its multipart upload
     /// interface, if available.
     pub fn get_store_with_multipart(&self, url: &Url) -> Result<StoreWithMultipart> {
         let entry = self.entry(url)?;
-        Ok((entry.store, entry.multipart))
+        let multipart = entry.multipart.resolve(&Path::default());
+        Ok((entry.store, multipart))
     }
 
     fn entry(&self, url: &Url) -> Result<StoreEntry> {
-        let key = ObjectStoreKey::new(url, None);
+        let key = ObjectStoreKey::new(url);
 
-        // Use entry API for atomic get-or-insert
-        let entry = self
-            .stores
-            .entry(key)
-            .or_try_insert_with(|| -> object_store::Result<StoreEntry> {
-                let io = self.runtime.io();
-                let mut multipart = None;
-                let store = RuntimeAwareObjectStore::try_new(
-                    || {
-                        let (store, store_multipart) = get_dynamic_object_store(url)?;
-                        multipart = store_multipart;
-                        Ok(store)
-                    },
-                    io.clone(),
-                )?;
-                Ok(StoreEntry {
-                    store: Arc::new(store),
-                    multipart: multipart.map(|x| {
-                        Arc::new(RuntimeAwareMultipartStore::new(x, io.clone()))
-                            as Arc<dyn MultipartStore>
-                    }),
-                })
-            })?
-            .clone();
+        // Use entry API for atomic get-or-insert, dropping the shard guard before returning.
+        let entry = {
+            self.stores
+                .entry(key)
+                .or_try_insert_with(|| -> object_store::Result<StoreEntry> {
+                    let io = self.runtime.io();
+                    let mut multipart = None;
+                    let store = RuntimeAwareObjectStore::try_new(
+                        || {
+                            let (store, store_multipart) = get_dynamic_object_store(url)?;
+                            multipart = store_multipart;
+                            Ok(store)
+                        },
+                        io.clone(),
+                    )?;
+                    Ok(StoreEntry {
+                        store: Arc::new(store),
+                        multipart: match multipart {
+                            Some(x) => StoreMultipart::Fixed(Arc::new(
+                                RuntimeAwareMultipartStore::new(x, io.clone()),
+                            )),
+                            None => StoreMultipart::None,
+                        },
+                    })
+                })?
+                .clone()
+        };
 
         Ok(entry)
     }
@@ -159,36 +198,30 @@ impl DynamicObjectStoreRegistry {
         store: Arc<dyn ObjectStore>,
         multipart: Option<Arc<dyn MultipartStore>>,
     ) -> Option<Arc<dyn ObjectStore>> {
-        let key = ObjectStoreKey::new(url, None);
-        self.stores
-            .insert(key, StoreEntry { store, multipart })
-            .map(|x| x.store)
+        let key = ObjectStoreKey::new(url);
+        let entry = StoreEntry {
+            store,
+            multipart: match multipart {
+                Some(multipart) => StoreMultipart::Fixed(multipart),
+                None => StoreMultipart::None,
+            },
+        };
+        self.stores.insert(key, entry).map(|x| x.store)
     }
 
-    pub fn register_session_store(
+    /// Registers a prefix-routing object store so both object operations and
+    /// per-path multipart upload resolution dispatch through it.
+    pub(crate) fn register_routing_store(
         &self,
         url: &Url,
-        session_fingerprint: &str,
-        store: Arc<dyn ObjectStore>,
+        store: Arc<PrefixRoutingObjectStore>,
     ) -> Option<Arc<dyn ObjectStore>> {
-        let key = ObjectStoreKey::new(url, Some(session_fingerprint));
-        self.stores
-            .insert(key, StoreEntry::new(store))
-            .map(|x| x.store)
-    }
-
-    pub fn get_store_with_session(
-        &self,
-        url: &Url,
-        session_fingerprint: Option<&str>,
-    ) -> Result<Arc<dyn ObjectStore>> {
-        if let Some(session_fingerprint) = session_fingerprint {
-            let key = ObjectStoreKey::new(url, Some(session_fingerprint));
-            if let Some(entry) = self.stores.get(&key) {
-                return Ok(entry.store.clone());
-            }
-        }
-        self.get_store(url)
+        let key = ObjectStoreKey::new(url);
+        let entry = StoreEntry {
+            store: Arc::clone(&store) as Arc<dyn ObjectStore>,
+            multipart: StoreMultipart::Routing(store),
+        };
+        self.stores.insert(key, entry).map(|x| x.store)
     }
 }
 
@@ -235,8 +268,71 @@ fn with_multipart(store: impl ObjectStore + MultipartStore) -> StoreWithMultipar
     (store.clone(), Some(store))
 }
 
+fn lazy_s3_store(url: Url) -> StoreWithMultipart {
+    let store = LazyObjectStore::new(move || {
+        let url = url.clone();
+        async move { get_s3_object_store(&url).await }
+    });
+    with_multipart(store)
+}
+
+fn lazy_azure_store(url: Url) -> StoreWithMultipart {
+    let store = LazyObjectStore::new(move || {
+        let url = url.clone();
+        async move { get_azure_object_store(&url).await }
+    });
+    with_multipart(store)
+}
+
+fn lazy_gcs_store(url: Url) -> StoreWithMultipart {
+    let store = LazyObjectStore::new(move || {
+        let url = url.clone();
+        async move { get_gcs_object_store(&url).await }
+    });
+    with_multipart(store)
+}
+
+fn is_path_style_https_cloud_host(host: &str) -> bool {
+    host.ends_with("dfs.core.windows.net")
+        || host.ends_with("blob.core.windows.net")
+        || host.ends_with("dfs.fabric.microsoft.com")
+        || host.ends_with("blob.fabric.microsoft.com")
+        || host.ends_with("r2.cloudflarestorage.com")
+        || (host.ends_with("amazonaws.com")
+            && matches!(
+                host.split('.').collect::<Vec<_>>().as_slice(),
+                ["s3", "amazonaws", "com"] | ["s3", _, "amazonaws", "com"]
+            ))
+}
+
+/// Strips query, fragment, and object-key path segments before calling
+/// [`ObjectStoreScheme::parse`], keeping only `scheme://authority` (or
+/// `scheme://authority/<bucket-or-container>` for HTTPS path-style cloud URLs).
+/// This prevents `ObjectStoreScheme::parse` from rejecting valid Iceberg or
+/// storage paths containing raw `%` or `//`.
+fn store_base_url(url: &Url) -> Url {
+    let mut base = url.clone();
+    base.set_query(None);
+    base.set_fragment(None);
+    let keep_first_segment = matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(is_path_style_https_cloud_host);
+    if keep_first_segment
+        && let Some(bucket) = url
+            .path_segments()
+            .into_iter()
+            .flatten()
+            .next()
+            .filter(|s| !s.is_empty())
+    {
+        base.set_path(&format!("/{bucket}"));
+    } else {
+        base.set_path("");
+    }
+    base
+}
+
 fn get_dynamic_object_store(url: &Url) -> object_store::Result<StoreWithMultipart> {
-    let key = ObjectStoreKey::new(url, None);
+    let key = ObjectStoreKey::new(url);
     let (store, multipart) = match key.scheme.as_str() {
         #[cfg(feature = "hdfs")]
         "hdfs" => without_multipart(
@@ -256,80 +352,23 @@ fn get_dynamic_object_store(url: &Url) -> object_store::Result<StoreWithMultipar
             }
             without_multipart(HuggingFaceObjectStore::try_new()?)
         }
-        "s3" if url.host_str().is_some() => {
-            let url = url.clone();
-            let store = LazyObjectStore::new(move || {
-                let url = url.clone();
-                async move { get_s3_object_store(&url).await }
-            });
-            with_multipart(store)
-        }
-        "gs" if url.host_str().is_some() => {
-            let url = canonical_object_store_url(url).unwrap_or_else(|| url.clone());
-            let store = LazyObjectStore::new(move || {
-                let url = url.clone();
-                async move { get_gcs_object_store(&url).await }
-            });
-            with_multipart(store)
-        }
-        "wasb" if url.host_str().is_some() => {
-            let url = canonical_object_store_url(url).unwrap_or_else(|| url.clone());
-            let store = LazyObjectStore::new(move || {
-                let url = url.clone();
-                async move { get_azure_object_store(&url).await }
-            });
-            with_multipart(store)
-        }
-        "oss" => {
-            let url = url.clone();
-            let store = LazyObjectStore::new(move || {
-                let url = url.clone();
-                async move { get_s3_object_store(&url).await }
-            });
-            with_multipart(store)
-        }
-        _ if is_aliyun_oss_url(url) => {
-            let url = url.clone();
-            let store = LazyObjectStore::new(move || {
-                let url = url.clone();
-                async move { get_s3_object_store(&url).await }
-            });
-            with_multipart(store)
-        }
+        "oss" => lazy_s3_store(url.clone()),
+        _ if is_aliyun_oss_url(url) => lazy_s3_store(url.clone()),
         _ => {
-            let (scheme, _path) = ObjectStoreScheme::parse(url)?;
+            let normalized = canonical_object_store_url(url).unwrap_or_else(|| url.clone());
+            let base_url = store_base_url(&normalized);
+            let (scheme, _path) = ObjectStoreScheme::parse(&base_url)?;
             match scheme {
                 ObjectStoreScheme::Local => without_multipart(LocalFileSystem::new()),
                 ObjectStoreScheme::Memory => with_multipart(InMemory::new()),
-                ObjectStoreScheme::AmazonS3 => {
-                    let url = url.clone();
-                    let store = LazyObjectStore::new(move || {
-                        let url = url.clone();
-                        async move { get_s3_object_store(&url).await }
-                    });
-                    with_multipart(store)
-                }
-                ObjectStoreScheme::MicrosoftAzure => {
-                    let url = url.clone();
-                    let store = LazyObjectStore::new(move || {
-                        let url = url.clone();
-                        async move { get_azure_object_store(&url).await }
-                    });
-                    with_multipart(store)
-                }
-                ObjectStoreScheme::GoogleCloudStorage => {
-                    let url = url.clone();
-                    let store = LazyObjectStore::new(move || {
-                        let url = url.clone();
-                        async move { get_gcs_object_store(&url).await }
-                    });
-                    with_multipart(store)
-                }
+                ObjectStoreScheme::AmazonS3 => lazy_s3_store(base_url),
+                ObjectStoreScheme::MicrosoftAzure => lazy_azure_store(base_url),
+                ObjectStoreScheme::GoogleCloudStorage => lazy_gcs_store(base_url),
                 ObjectStoreScheme::Http => {
-                    let url = url[..url::Position::BeforePath].to_string();
+                    let base = base_url[..url::Position::BeforePath].to_string();
                     let store = LazyObjectStore::new(move || {
-                        let url = url.to_string();
-                        async move { get_http_object_store(url).await }
+                        let base = base.clone();
+                        async move { get_http_object_store(base).await }
                     });
                     without_multipart(store)
                 }
@@ -393,57 +432,47 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::execution::object_store::ObjectStoreRegistry;
+    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
     use object_store::path::Path;
-    use object_store::{ObjectStore, ObjectStoreExt};
     use sail_common::runtime::RuntimeHandle;
     use tokio::runtime::Handle;
     use url::Url;
 
-    use super::{DynamicObjectStoreRegistry, ObjectStoreKey, is_aliyun_oss_url};
+    use super::{DynamicObjectStoreRegistry, is_aliyun_oss_url};
 
     fn test_registry() -> DynamicObjectStoreRegistry {
         let handle = Handle::current();
         DynamicObjectStoreRegistry::new(RuntimeHandle::new(handle.clone(), handle))
     }
 
-    #[test]
-    fn object_store_key_separates_session_fingerprints() {
-        let url = Url::parse("s3://bucket/table/path").unwrap();
-
-        let no_session = ObjectStoreKey::new(&url, None);
-        let session_a = ObjectStoreKey::new(&url, Some("session-a"));
-        let session_b = ObjectStoreKey::new(&url, Some("session-b"));
-
-        assert_ne!(no_session, session_a);
-        assert_ne!(session_a, session_b);
-    }
-
     #[tokio::test]
-    async fn registry_prefers_registered_session_store() {
+    async fn registry_handles_scheme_aliases_and_special_path_characters() {
         let registry = test_registry();
-        let url = Url::parse("file:///tmp/sail-object-store-session-test").unwrap();
-        let store_a: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let store_b: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-
-        registry.register_session_store(&url, "session-a", store_a.clone());
-        registry.register_session_store(&url, "session-b", store_b.clone());
-
-        let resolved_a = registry
-            .get_store_with_session(&url, Some("session-a"))
-            .unwrap();
-        let resolved_b = registry
-            .get_store_with_session(&url, Some("session-b"))
-            .unwrap();
-
-        assert!(Arc::ptr_eq(&resolved_a, &store_a));
-        assert!(Arc::ptr_eq(&resolved_b, &store_b));
-
-        let fallback = registry
-            .get_store_with_session(&url, Some("unknown"))
-            .unwrap();
-        let default_store = registry.get_store(&url).unwrap();
-        assert!(Arc::ptr_eq(&fallback, &default_store));
+        for (raw, expect_multipart) in [
+            ("s3://bucket/dir//100%25/raw%ZZ", true),
+            ("s3a://bucket/dir//file%ZZ", true),
+            ("s3n://bucket/dir//file%ZZ", true),
+            ("gcs://bucket/dir//file%ZZ", true),
+            ("gs://bucket/dir//file%ZZ", true),
+            ("wasb://container@account.blob.core.windows.net/dir//file%ZZ", true),
+            ("wasbs://container@account.blob.core.windows.net/dir//file%ZZ", true),
+            ("abfss://container@account.dfs.core.windows.net/dir//file%ZZ", true),
+            ("https://s3.us-east-1.amazonaws.com/bucket/dir//file%ZZ", true),
+            ("https://account.r2.cloudflarestorage.com/bucket/dir//file%ZZ", true),
+            ("https://account.blob.core.windows.net/container/dir//file%ZZ", true),
+            ("memory:///dir//file%ZZ", true),
+            ("file:///tmp/dir//100%ZZ", false),
+            ("https://example.com/dir//file%ZZ", false),
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(
+                registry.multipart_store(&url).unwrap().is_some(),
+                expect_multipart,
+                "{raw}"
+            );
+            assert!(registry.get_store(&url).is_ok(), "{raw}");
+        }
     }
 
     #[tokio::test]

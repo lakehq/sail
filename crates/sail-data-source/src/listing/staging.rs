@@ -185,11 +185,22 @@ impl Publisher {
     /// The files are published with multipart uploads if the session
     /// gives the multipart upload interface of the object store.
     pub fn try_new(context: &TaskContext, url: &ObjectStoreUrl) -> Result<Self> {
+        Self::try_new_for_path(context, url, &Path::default())
+    }
+
+    /// Creates the publisher for an object store of the session at a target path prefix.
+    /// The files are published with multipart uploads if the session gives a
+    /// multipart upload interface for that URL and path.
+    pub fn try_new_for_path(
+        context: &TaskContext,
+        url: &ObjectStoreUrl,
+        path: &Path,
+    ) -> Result<Self> {
         let store = context.runtime_env().object_store(url)?;
         let multipart = context
             .session_config()
             .get_extension::<MultipartStoreProvider>()
-            .map(|provider| provider.multipart_store(url.as_ref()))
+            .map(|provider| provider.multipart_store_for_path(url.as_ref(), path))
             .transpose()?
             .flatten();
         Ok(match multipart {
@@ -1095,6 +1106,35 @@ mod tests {
                 "{multipart:?}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_publisher_try_new_for_path_resolves_per_path_multipart() -> Result<()> {
+        let url = ObjectStoreUrl::parse("memory://")?;
+        let store = FaultStore::new();
+        let multipart_store = Arc::clone(&store);
+        let config = SessionConfig::new().with_extension(Arc::new(
+            MultipartStoreProvider::new_for_path(move |_, path| {
+                let enabled = path.as_ref() == "vended/multipart";
+                Ok(enabled.then(|| Arc::clone(&multipart_store) as Arc<dyn MultipartStore>))
+            }),
+        ));
+        let context = TaskContext::default().with_session_config(config);
+        context
+            .runtime_env()
+            .register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+
+        let multipart_publisher =
+            Publisher::try_new_for_path(&context, &url, &Path::from("vended/multipart"))?;
+        assert!(matches!(multipart_publisher, Publisher::Multipart { .. }));
+
+        let rename_publisher =
+            Publisher::try_new_for_path(&context, &url, &Path::from("vended/rename"))?;
+        assert!(matches!(rename_publisher, Publisher::Rename { .. }));
+
+        let default_publisher = Publisher::try_new(&context, &url)?;
+        assert!(matches!(default_publisher, Publisher::Rename { .. }));
         Ok(())
     }
 }

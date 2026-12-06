@@ -332,6 +332,7 @@ impl UnityCatalogProvider {
                 properties,
                 is_external,
             },
+            catalog_metadata: vec![],
         })
     }
 }
