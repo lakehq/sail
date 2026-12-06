@@ -13,6 +13,7 @@ use arrow_flight::{
 use futures::{Stream, TryStreamExt};
 use log::debug;
 use prost::Message;
+use sail_common::runtime::{HandleExt, RuntimeHandle};
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status, Streaming, async_trait};
 
@@ -99,13 +100,19 @@ pub trait TaskStreamFetcher<K>: Send + Sync {
 pub struct TaskStreamFlightServer<K> {
     fetcher: Box<dyn TaskStreamFetcher<K>>,
     compression: ShuffleCompression,
+    runtime: RuntimeHandle,
 }
 
 impl<K> TaskStreamFlightServer<K> {
-    pub fn new(fetcher: Box<dyn TaskStreamFetcher<K>>, compression: ShuffleCompression) -> Self {
+    pub fn new(
+        fetcher: Box<dyn TaskStreamFetcher<K>>,
+        compression: ShuffleCompression,
+        runtime: RuntimeHandle,
+    ) -> Self {
         Self {
             fetcher,
             compression,
+            runtime,
         }
     }
 }
@@ -119,15 +126,19 @@ type BoxedFlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send 
 pub(super) fn encode_task_stream(
     stream: TaskStreamSource,
     compression: ShuffleCompression,
+    runtime: &RuntimeHandle,
 ) -> Result<impl Stream<Item = Result<FlightData, Status>> + Send + 'static, Status> {
-    let stream = stream.map_err(|e| FlightError::Tonic(Box::new(e.into())));
     let options = compression
         .ipc_write_options()
         .map_err(|e| Status::internal(e.to_string()))?;
-    Ok(FlightDataEncoderBuilder::new()
+    let stream = stream.map_err(|e| FlightError::Tonic(Box::new(e.into())));
+    let stream = FlightDataEncoderBuilder::new()
         .with_options(options)
         .build(stream)
-        .map_err(Status::from))
+        .map_err(Status::from);
+    Ok(runtime.compute().spawn_stream(stream, |e| {
+        Status::internal(format!("task stream encoding failed: {e}"))
+    }))
 }
 
 #[async_trait]
@@ -188,7 +199,7 @@ where
         let stream = rx
             .await
             .map_err(|_| Status::internal("failed to receive task stream"))??;
-        let stream = encode_task_stream(stream, self.compression)?;
+        let stream = encode_task_stream(stream, self.compression, &self.runtime)?;
         Ok(Response::new(Box::pin(stream) as Self::DoGetStream))
     }
 

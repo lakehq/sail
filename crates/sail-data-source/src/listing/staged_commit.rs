@@ -30,8 +30,10 @@ use object_store::{
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
     UploadPart,
 };
+use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::datasource::CatalogFileCommit;
 use sail_common_datafusion::error::NonRetryableError;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use url::{Position, Url};
 use uuid::Uuid;
 
@@ -562,6 +564,7 @@ struct StagedCommitAbandonGuard {
     staging_path: Path,
     local_fs_root: bool,
     gate: Option<Arc<WriteCommitGate>>,
+    runtime: RuntimeHandle,
     reported_files: Vec<Path>,
     armed: bool,
 }
@@ -578,12 +581,14 @@ impl StagedCommitAbandonGuard {
         staging_path: Path,
         local_fs_root: bool,
         gate: Option<Arc<WriteCommitGate>>,
+        runtime: RuntimeHandle,
     ) -> Self {
         Self {
             store,
             staging_path,
             local_fs_root,
             gate,
+            runtime,
             reported_files: Vec::new(),
             armed: true,
         }
@@ -647,29 +652,20 @@ impl Drop for StagedCommitAbandonGuard {
             return;
         }
         let store = Arc::clone(&self.store);
-        let staging_path = self.staging_path.clone();
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    match action {
-                        AbandonAction::None => {}
-                        AbandonAction::DeleteFiles(files) => {
-                            let _ = delete_store_paths(&store, files).await;
-                        }
-                        AbandonAction::SweepStaging {
-                            path,
-                            local_fs_root,
-                        } => {
-                            cleanup_staging(&store, &path, local_fs_root).await;
-                        }
-                    }
-                });
+        self.runtime.primary().spawn_detached(async move {
+            match action {
+                AbandonAction::None => {}
+                AbandonAction::DeleteFiles(files) => {
+                    let _ = delete_store_paths(&store, files).await;
+                }
+                AbandonAction::SweepStaging {
+                    path,
+                    local_fs_root,
+                } => {
+                    cleanup_staging(&store, &path, local_fs_root).await;
+                }
             }
-            Err(e) => log::warn!(
-                "staged artifacts under {} are not removed on drop: {e}",
-                staging_path
-            ),
-        }
+        });
     }
 }
 
@@ -831,6 +827,7 @@ impl ExecutionPlan for StagedFileWriteCommitExec {
         let overwrite = self.overwrite.clone();
         let catalog_commit = self.catalog_commit.clone();
         let gate = WriteCommitGates::for_write(&context, &write_id);
+        let runtime = context.runtime_handle();
         let input = self.input.execute(0, Arc::clone(&context))?;
         let schema = self.schema();
 
@@ -843,6 +840,7 @@ impl ExecutionPlan for StagedFileWriteCommitExec {
                 staging_path.clone(),
                 local_fs_root,
                 gate.clone(),
+                runtime.clone(),
             );
             let mut input = input;
             let mut total_rows: u64 = 0;
@@ -933,7 +931,7 @@ impl ExecutionPlan for StagedFileWriteCommitExec {
 
             // Run publication and staging cleanup in a detached task so dropping the
             // result stream cannot interrupt publication between file moves.
-            run_to_end(async move {
+            run_to_end(&runtime, async move {
                 let result = publish_staged_commit(
                     &context,
                     &store,

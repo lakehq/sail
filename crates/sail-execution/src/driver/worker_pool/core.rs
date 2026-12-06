@@ -447,7 +447,7 @@ impl WorkerPool {
         }
         let stream = futures::stream::once(async move {
             client
-                .fetch_task_streams(keys, schema.clone())
+                .fetch_task_streams(keys, schema)
                 .await
                 .map_err(TaskStreamError::from)
         })
@@ -498,6 +498,7 @@ impl WorkerPool {
                         flight_initial_connection_window_size: options
                             .shuffle_backend
                             .flight_initial_connection_window_size(),
+                        runtime: options.runtime.clone(),
                     };
                     WorkerClientSet::new(options)
                 });
