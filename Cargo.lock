@@ -6982,9 +6982,12 @@ dependencies = [
 name = "sail-cache"
 version = "0.7.3"
 dependencies = [
+ "bytes",
  "chrono",
  "datafusion",
  "datafusion-common",
+ "datafusion-datasource",
+ "futures",
  "log",
  "moka",
  "object_store",
@@ -7009,7 +7012,9 @@ dependencies = [
  "log",
  "moka",
  "object_store",
+ "percent-encoding",
  "regex",
+ "reqwest 0.12.28",
  "sail-common",
  "sail-common-datafusion",
  "sail-object-store",
@@ -7260,6 +7265,7 @@ dependencies = [
  "parquet-variant",
  "parquet-variant-compute",
  "parquet-variant-json",
+ "percent-encoding",
  "pin-project-lite",
  "prost",
  "rand 0.10.4",
