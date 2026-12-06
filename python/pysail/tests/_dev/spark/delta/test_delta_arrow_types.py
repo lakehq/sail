@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import uuid
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -305,6 +306,17 @@ def test_non_spark_arrow_types_stats_schema_and_skipping_eligibility(spark, tmp_
     )
     spark.read.format("arrow").load(str(src)).coalesce(1).write.format("delta").mode("append").save(str(out))
 
+    # Also verify the JSON commit `add["stats"]` excludes ineligible types (`bool_col`, `fixed_bin`)
+    # from `minValues`/`maxValues` while retaining their `nullCount`.
+    (add_v2,) = [a["add"] for a in _commits(out)[2] if "add" in a]
+    json_stats = json.loads(add_v2["stats"])
+    assert set(json_stats["minValues"]) == {"u8", "large_utf8", "view_wrap", "ts_ntz"}
+    assert set(json_stats["maxValues"]) == {"u8", "large_utf8", "view_wrap", "ts_ntz"}
+    assert "fixed_bin" not in json_stats["minValues"]
+    assert "bool_col" not in json_stats["minValues"]
+    assert json_stats["nullCount"]["fixed_bin"] == 1
+    assert json_stats["nullCount"]["bool_col"] == 1
+
     sp_fields, ckpt_adds = _read_checkpoint_adds_stats_parsed(out, 2, "classic")
     assert {"numRecords", "minValues", "maxValues", "nullCount"} <= sp_fields
     sp = ckpt_adds[0]["stats_parsed"]
@@ -422,3 +434,253 @@ def test_arrow_decimal_variants_promotion_and_narrowing(spark, tmp_path: Path) -
         assert list(_commits(mismatch_path)) == [0]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+    # 5. Unsafe decimal integer-digit narrowing (same or larger precision with larger scale so
+    # integer digits shrink, e.g. Decimal(10, 0) -> Decimal(10, 2), Decimal(8, 0) -> Decimal(8, 2),
+    # Decimal(9, 1) -> Decimal(10, 3), including inside a struct) must be rejected both without
+    # and with `mergeSchema=true`.
+    narrow_cases: list[tuple[str, str, pa.Table]] = [
+        (
+            "dec128_10_0_into_10_2",
+            "amount DECIMAL(10, 2)",
+            pa.table({"amount": pa.array([Decimal(1234567890)], type=pa.decimal128(10, 0))}),
+        ),
+        (
+            "dec32_8_0_into_8_2",
+            "amount DECIMAL(8, 2)",
+            pa.table({"amount": pa.array([Decimal(12345678)], type=pa.decimal32(8, 0))}),
+        ),
+        (
+            "dec64_9_1_into_10_3",
+            "amount DECIMAL(10, 3)",
+            pa.table({"amount": pa.array([Decimal("12345678.9")], type=pa.decimal64(9, 1))}),
+        ),
+        (
+            "nested_struct_dec128_10_0_into_10_2",
+            "s STRUCT<amount: DECIMAL(10, 2)>",
+            pa.table(
+                {
+                    "s": pa.StructArray.from_arrays(
+                        [pa.array([Decimal(1234567890)], type=pa.decimal128(10, 0))],
+                        names=["amount"],
+                    )
+                }
+            ),
+        ),
+    ]
+    for label, ddl, src_tbl in narrow_cases:
+        narrow_path = tmp_path / f"delta_dec_narrow_{label}"
+        narrow_name = _table_name(f"dec_narrow_{label}")
+        spark.sql(
+            f"CREATE TABLE {narrow_name} ({ddl}) USING delta "
+            f"LOCATION '{escape_sql_string_literal(str(narrow_path))}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening' = 'true')"
+        ).collect()
+        try:
+            src_narrow = _write_arrow_file(tmp_path / f"src_{label}", src_tbl)
+            for merge_schema in ("false", "true"):
+                with pytest.raises(Exception, match=r"(?i)precision|scale|mismatch|decimal|unsafe"):
+                    spark.read.format("arrow").load(str(src_narrow)).write.format("delta").mode("append").option(
+                        "mergeSchema", merge_schema
+                    ).save(str(narrow_path))
+            assert list(_commits(narrow_path)) == [0], label
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {narrow_name}").collect()
+
+
+def test_arrow_list_variants_schema_merging_and_fixed_size_list(spark, tmp_path: Path) -> None:
+    """Cross-variant Arrow list schema merging (`List`, `LargeList`, `ListView`, `LargeListView`,
+    `FixedSizeList` of mismatched lengths) promotes cleanly to Delta's canonical `array` (`List`)
+    under `mergeSchema=true`, while rejecting incompatible element types or unwidened writes."""
+    table_path = tmp_path / "delta_list_variants"
+
+    # Bootstrap with `FixedSizeList<Int32, 2>` (Delta stores canonical `array<integer>`).
+    src_base = _write_arrow_file(
+        tmp_path / "src_fsl2_i32",
+        pa.table({"items": pa.array([[1, 2]], type=pa.list_(pa.int32(), 2))}),
+    )
+    (
+        spark.read.format("arrow")
+        .load(str(src_base))
+        .write.format("delta")
+        .option("delta.enableTypeWidening", "true")
+        .save(str(table_path))
+    )
+    assert _delta_schema_fields(table_path) == {"items": _array_json("integer")}
+
+    # Incompatible element type (`FixedSizeList<String, 2>`) is rejected both with and without mergeSchema.
+    src_bad_elem = _write_arrow_file(
+        tmp_path / "src_fsl2_str",
+        pa.table({"items": pa.array([["a", "b"]], type=pa.list_(pa.string(), 2))}),
+    )
+    for merge_schema in ("false", "true"):
+        with pytest.raises(Exception, match=r"(?i)schema|merge|cast|incompatible|mismatch|type"):
+            spark.read.format("arrow").load(str(src_bad_elem)).write.format("delta").mode("append").option(
+                "mergeSchema", merge_schema
+            ).save(str(table_path))
+
+    # Mismatched-length `FixedSizeList<Int64, 3>` fails without mergeSchema (element widening),
+    # then succeeds with `mergeSchema=true` promoting to canonical `array<long>`.
+    src_fsl3_i64 = _write_arrow_file(
+        tmp_path / "src_fsl3_i64",
+        pa.table({"items": pa.array([[3, 4, 5]], type=pa.list_(pa.int64(), 3))}),
+    )
+    with pytest.raises(Exception, match=r"(?i)schema|cast|mismatch|merge|type"):
+        spark.read.format("arrow").load(str(src_fsl3_i64)).write.format("delta").mode("append").save(str(table_path))
+
+    spark.read.format("arrow").load(str(src_fsl3_i64)).write.format("delta").mode("append").option(
+        "mergeSchema", "true"
+    ).save(str(table_path))
+    assert _delta_schema_fields(table_path) == {"items": _array_json("long")}
+
+    # Cross-variant appends: `LargeList<Int64>` and `List<Int64>` (with rows), plus 0-row
+    # `ListView<Int64>` and `LargeListView<Int64>` all merge cleanly into canonical `array<long>`.
+    src_large_list = _write_arrow_file(
+        tmp_path / "src_large_list_i64",
+        pa.table({"items": pa.array([[6, 7]], type=pa.large_list(pa.int64()))}),
+    )
+    src_list = _write_arrow_file(
+        tmp_path / "src_list_i64",
+        pa.table({"items": pa.array([[8]], type=pa.list_(pa.int64()))}),
+    )
+    src_list_view = _write_arrow_file(
+        tmp_path / "src_list_view_i64",
+        pa.Table.from_pylist([], schema=pa.schema([pa.field("items", pa.list_view(pa.int64()))])),
+    )
+    src_large_list_view = _write_arrow_file(
+        tmp_path / "src_large_list_view_i64",
+        pa.Table.from_pylist([], schema=pa.schema([pa.field("items", pa.large_list_view(pa.int64()))])),
+    )
+    for src_dir in (src_large_list, src_list, src_list_view, src_large_list_view):
+        spark.read.format("arrow").load(str(src_dir)).write.format("delta").mode("append").option(
+            "mergeSchema", "true"
+        ).save(str(table_path))
+
+    assert _delta_schema_fields(table_path) == {"items": _array_json("long")}
+    rows = sorted(row.items for row in spark.read.format("delta").load(str(table_path)).collect())
+    assert rows == [[1, 2], [3, 4, 5], [6, 7], [8]]
+
+    # Also verify `ListView` and `LargeListView` widening `array<integer>` -> `array<long>` directly.
+    for label, view_type in [
+        ("list_view", pa.list_view(pa.int64())),
+        ("large_list_view", pa.large_list_view(pa.int64())),
+    ]:
+        view_path = tmp_path / f"delta_{label}_widen"
+        src_init = _write_arrow_file(
+            tmp_path / f"src_{label}_init",
+            pa.table({"items": pa.array([[10]], type=pa.list_(pa.int32()))}),
+        )
+        (
+            spark.read.format("arrow")
+            .load(str(src_init))
+            .write.format("delta")
+            .option("delta.enableTypeWidening", "true")
+            .save(str(view_path))
+        )
+        src_view = _write_arrow_file(
+            tmp_path / f"src_{label}_widen",
+            pa.Table.from_pylist([], schema=pa.schema([pa.field("items", view_type)])),
+        )
+        spark.read.format("arrow").load(str(src_view)).write.format("delta").mode("append").option(
+            "mergeSchema", "true"
+        ).save(str(view_path))
+        assert _delta_schema_fields(view_path) == {"items": _array_json("long")}, label
+
+
+def test_delta_add_stats_json_skipping_eligibility_and_decimals(spark, tmp_path: Path) -> None:
+    """Commit JSON `add["stats"]` must never emit `minValues`/`maxValues` for skipping-ineligible
+    types (`Boolean`, `Binary`, `FixedSizeBinary`, `Uuid`, `Array`, `Map`) while still tracking
+    their `nullCount`, and must emit accurate `minValues`/`maxValues` for eligible types including
+    all four Arrow Decimal widths (`Decimal32`, `Decimal64`, `Decimal128`, `Decimal256`)."""
+    uuid_field = pa.field(
+        "uuid_col",
+        pa.binary(16),
+        nullable=True,
+        metadata={b"ARROW:extension:name": b"arrow.uuid"},
+    )
+    table = pa.table(
+        [
+            pa.array([-5, 10], type=pa.int32()),
+            pa.array([1, 250], type=pa.uint8()),
+            pa.array([-1.5, 3.25], type=pa.float64()),
+            pa.array(["alpha", "zeta"], type=pa.string()),
+            pa.array([datetime.date(2025, 1, 1), datetime.date(2025, 12, 31)], type=pa.date32()),
+            pa.array(
+                [
+                    datetime.datetime(2025, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc),
+                    datetime.datetime(2025, 1, 2, 12, 30, 0, tzinfo=datetime.timezone.utc),
+                ],
+                type=pa.timestamp("us", tz="UTC"),
+            ),
+            pa.array(
+                [
+                    datetime.datetime(2025, 1, 1, 1, 0, 0),  # noqa: DTZ001
+                    datetime.datetime(2025, 1, 2, 2, 0, 0),  # noqa: DTZ001
+                ],
+                type=pa.timestamp("us"),
+            ),
+            pa.array([Decimal("-12.34"), Decimal("56.78")], type=pa.decimal32(9, 2)),
+            pa.array([Decimal("-100.0001"), Decimal("200.0002")], type=pa.decimal64(18, 4)),
+            pa.array(
+                [Decimal("-123456789012345.67"), Decimal("987654321098765.43")],
+                type=pa.decimal128(20, 2),
+            ),
+            pa.array(
+                [Decimal("-999999999999999999999.123456"), Decimal("999999999999999999999.654321")],
+                type=pa.decimal256(38, 6),
+            ),
+            pa.array([True, None], type=pa.bool_()),
+            pa.array([b"ab", None], type=pa.binary()),
+            pa.array([b"abcd", None], type=pa.binary(4)),
+            pa.array([uuid.UUID("12345678-1234-5678-1234-567812345678").bytes, None], type=pa.binary(16)),
+            pa.array([[1, 2], None], type=pa.list_(pa.int32())),
+            pa.array([[("k", 1)], None], type=pa.map_(pa.string(), pa.int32())),
+        ],
+        schema=pa.schema(
+            [
+                pa.field("i32", pa.int32()),
+                pa.field("u8", pa.uint8()),
+                pa.field("f64", pa.float64()),
+                pa.field("utf8", pa.string()),
+                pa.field("date32", pa.date32()),
+                pa.field("ts_utc", pa.timestamp("us", tz="UTC")),
+                pa.field("ts_ntz", pa.timestamp("us")),
+                pa.field("dec32", pa.decimal32(9, 2)),
+                pa.field("dec64", pa.decimal64(18, 4)),
+                pa.field("dec128", pa.decimal128(20, 2)),
+                pa.field("dec256", pa.decimal256(38, 6)),
+                pa.field("bool_col", pa.bool_()),
+                pa.field("bin_col", pa.binary()),
+                pa.field("fixed_bin", pa.binary(4)),
+                uuid_field,
+                pa.field("arr_col", pa.list_(pa.int32())),
+                pa.field("map_col", pa.map_(pa.string(), pa.int32())),
+            ]
+        ),
+    )
+
+    src = _write_arrow_file(tmp_path / "src_add_stats_json", table)
+    out = tmp_path / "delta_add_stats_json"
+    spark.read.format("arrow").load(str(src)).coalesce(1).write.format("delta").save(str(out))
+
+    (add_v0,) = [a["add"] for a in _commits(out)[0] if "add" in a]
+    stats = json.loads(add_v0["stats"], parse_float=Decimal)
+    assert stats["numRecords"] == 2
+
+    ineligible = {"bool_col", "bin_col", "fixed_bin", "uuid_col", "arr_col", "map_col"}
+    eligible = {"i32", "u8", "f64", "utf8", "date32", "ts_utc", "ts_ntz", "dec32", "dec64", "dec128", "dec256"}
+    assert set(stats["minValues"]) == eligible
+    assert set(stats["maxValues"]) == eligible
+    assert not (ineligible & set(stats["minValues"]))
+    assert not (ineligible & set(stats["maxValues"]))
+    for col_name in ineligible:
+        assert stats["nullCount"][col_name] == 1, col_name
+
+    assert stats["minValues"]["dec32"] == Decimal("-12.34")
+    assert stats["maxValues"]["dec32"] == Decimal("56.78")
+    assert stats["minValues"]["dec64"] == Decimal("-100.0001")
+    assert stats["maxValues"]["dec64"] == Decimal("200.0002")
+    assert stats["minValues"]["dec128"] == Decimal("-123456789012345.67")
+    assert stats["maxValues"]["dec128"] == Decimal("987654321098765.43")
+    assert stats["minValues"]["dec256"] == Decimal("-999999999999999999999.123456")
+    assert stats["maxValues"]["dec256"] == Decimal("999999999999999999999.654321")

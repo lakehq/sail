@@ -382,8 +382,10 @@ def test_clustering_feature_creation_and_guard_rejections(spark, tmp_path):
         spark.sql(f"INSERT INTO {mapped_name} VALUES (1, 10, 'a')").collect()
         physical_key = _resolve_physical_path(mapped_path, ["key"])
         _inject_clustering_commit(mapped_path, [physical_key])
-        with pytest.raises(Exception, match=r"clustering columns"):
+        with pytest.raises(Exception, match=r"clustering columns") as drop_exc:
             spark.sql(f"ALTER TABLE {mapped_name} DROP COLUMNS (key)").collect()
+        assert "key" in str(drop_exc.value)
+        assert physical_key[0] not in str(drop_exc.value)
         with pytest.raises(Exception, match=r"(?i)(clustering columns|overwriteSchema|replaceWhere|schema)"):
             (
                 spark.createDataFrame([(1, "b")], "id BIGINT, value STRING")
@@ -981,3 +983,292 @@ def test_clustering_stats_path_matching_case_sensitivity_and_unicode(spark, tmp_
             spark.sql(f"ALTER TABLE {upgrade_name} DROP COLUMN `ID`").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {upgrade_name}").collect()
+
+
+def test_dml_and_replace_where_planning_validation_writes_zero_orphan_parquet_files(spark, tmp_path: Path):
+    """UPDATE, DELETE, MERGE, TRUNCATE, and OverwriteIf (`replaceWhere`) must reject invalid
+    targets at planning time (unsupported writer protocol, clustering violation, invalid
+    row-tracking state) without writing a single orphan `.parquet` file."""
+    cases = [
+        ("unsupported_protocol", r"(?i)unsupported|feature"),
+        ("clustering_missing_dm", r"(?i)domainMetadata|domain metadata|clustering"),
+        ("invalid_row_tracking", r"(?i)rowTracking|row tracking|RowTracking"),
+    ]
+    for label, err_pattern in cases:
+        name = _table_name(f"early_dml_{label}")
+        path = tmp_path / f"early_dml_{label}"
+        spark.sql(
+            f"CREATE TABLE {name} (id BIGINT, value STRING) USING delta "
+            f"LOCATION '{escape_sql_string_literal(str(path))}'"
+        ).collect()
+        try:
+            spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b')").collect()
+            if label == "unsupported_protocol":
+                bad_action: dict[str, object] = {
+                    "protocol": {
+                        "minReaderVersion": 3,
+                        "minWriterVersion": 7,
+                        "readerFeatures": ["vacuumProtocolCheck"],
+                        "writerFeatures": ["vacuumProtocolCheck", "icebergCompatV2", "futureFeature"],
+                    }
+                }
+            elif label == "clustering_missing_dm":
+                proto = _effective(path, "protocol")
+                bad_action = {
+                    "protocol": {
+                        **proto,
+                        "minWriterVersion": 7,
+                        "writerFeatures": ["clustering"],
+                    }
+                }
+            else:
+                meta = _effective(path, "metaData")
+                bad_action = {
+                    "metaData": {
+                        **meta,
+                        "configuration": {**meta.get("configuration", {}), "delta.enableRowTracking": "true"},
+                    }
+                }
+            next_v = max(_commits(path)) + 1
+            (path / "_delta_log" / f"{next_v:020d}.json").write_text(
+                json.dumps(bad_action) + "\n",
+                encoding="utf-8",
+            )
+
+            parquet_before = sorted(p.relative_to(path) for p in path.rglob("*.parquet"))
+            commits_before = set(_commits(path))
+            assert parquet_before
+
+            for stmt in [
+                f"UPDATE {name} SET value = 'updated' WHERE id = 1",
+                f"DELETE FROM {name} WHERE id = 1",
+                (
+                    f"MERGE INTO {name} AS t USING (SELECT 1L AS id, 'm' AS value UNION ALL SELECT 3L, 'c') AS s "
+                    "ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = s.value WHEN NOT MATCHED THEN INSERT *"
+                ),
+                f"TRUNCATE TABLE {name}",
+                f"INSERT INTO {name} REPLACE WHERE id = 1 SELECT 1L AS id, 'rw' AS value",
+            ]:
+                with pytest.raises(Exception, match=err_pattern):
+                    spark.sql(stmt).collect()
+                assert sorted(p.relative_to(path) for p in path.rglob("*.parquet")) == parquet_before, (label, stmt)
+                assert set(_commits(path)) == commits_before, (label, stmt)
+
+            with pytest.raises(Exception, match=err_pattern):
+                (
+                    spark.createDataFrame([(1, "df_rw")], "id BIGINT, value STRING")
+                    .write.format("delta")
+                    .mode("overwrite")
+                    .option("replaceWhere", "id = 1")
+                    .save(str(path))
+                )
+            assert sorted(p.relative_to(path) for p in path.rglob("*.parquet")) == parquet_before, label
+            assert set(_commits(path)) == commits_before, label
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_overwrite_schema_resets_clustering_and_stats_cleanly(spark, tmp_path: Path):
+    """`overwriteSchema=true` preserves clustering and clustering stats when clustering columns
+    survive, and clears clustering and avoids stale clustering stats when clustering columns are
+    renamed or dropped."""
+    name = _table_name("overwrite_schema_clust_stats")
+    path = tmp_path / "overwrite_schema_clust_stats"
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT, key BIGINT, value STRING) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' "
+        "TBLPROPERTIES ('delta.dataSkippingNumIndexedCols' = '0')"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 10, 'a')").collect()
+        _inject_clustering_commit(path, [["key"]])
+
+        # 1. Keeping `key` while adding `extra` preserves clustering and collects `key` stats.
+        (
+            spark.createDataFrame(
+                [(2, 20, "b", "x"), (3, 30, "c", "y")],
+                "id BIGINT, key BIGINT, value STRING, extra STRING",
+            )
+            .coalesce(1)
+            .write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "true")
+            .save(str(path))
+        )
+        assert _clustering_columns(path) == [["key"]]
+        (add_kept,) = [a["add"] for a in _commits(path)[max(_commits(path))] if "add" in a]
+        stats_kept = json.loads(add_kept["stats"])
+        assert stats_kept["minValues"] == {"key": 20}
+        assert stats_kept["maxValues"] == {"key": 30}
+
+        # 2. Renaming `key` -> `key_renamed` clears clustering to [] and emits no stale `key` stats.
+        (
+            spark.createDataFrame([(4, 40, "d")], "id BIGINT, key_renamed BIGINT, value STRING")
+            .coalesce(1)
+            .write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "true")
+            .save(str(path))
+        )
+        assert _clustering_columns(path) == []
+        (add_renamed,) = [a["add"] for a in _commits(path)[max(_commits(path))] if "add" in a]
+        stats_renamed = json.loads(add_renamed["stats"])
+        assert not stats_renamed.get("minValues")
+        assert not stats_renamed.get("maxValues")
+        assert not stats_renamed.get("nullCount")
+        assert spark.read.format("delta").load(str(path)).collect() == [Row(id=4, key_renamed=40, value="d")]
+
+        # 3. Re-cluster on `id`, then drop `id` via overwriteSchema=true -> clears clustering cleanly.
+        _inject_clustering_commit(path, [["id"]])
+        (
+            spark.createDataFrame([(50, "e")], "key_renamed BIGINT, value STRING")
+            .coalesce(1)
+            .write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "true")
+            .save(str(path))
+        )
+        assert _clustering_columns(path) == []
+        (add_dropped,) = [a["add"] for a in _commits(path)[max(_commits(path))] if "add" in a]
+        stats_dropped = json.loads(add_dropped["stats"])
+        assert not stats_dropped.get("minValues")
+        assert not stats_dropped.get("maxValues")
+        assert not stats_dropped.get("nullCount")
+        assert spark.read.format("delta").load(str(path)).collect() == [Row(key_renamed=50, value="e")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_explicit_column_mapping_none_preserved_and_clustering_errors_report_logical_names(spark, tmp_path: Path):
+    """Explicit `delta.columnMapping.mode = 'none'` is preserved (even when schema fields carry
+    column-mapping annotations) rather than being overridden to `'name'`, and clustering error
+    messages on `mode = 'name'` tables report logical column names rather than physical UUIDs."""
+    # 1. Explicit `'delta.columnMapping.mode' = 'none'` on a normal table preserves `'none'`.
+    plain_name = _table_name("cm_explicit_none")
+    plain_path = tmp_path / "cm_explicit_none"
+    spark.sql(
+        f"CREATE TABLE {plain_name} (id BIGINT, key BIGINT) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(plain_path))}' "
+        "TBLPROPERTIES ('delta.columnMapping.mode' = 'none')"
+    ).collect()
+    try:
+        assert _effective(plain_path, "metaData")["configuration"]["delta.columnMapping.mode"] == "none"
+        assert "columnMapping" not in (_effective(plain_path, "protocol").get("writerFeatures") or [])
+        spark.sql(f"INSERT INTO {plain_name} VALUES (1, 10)").collect()
+        assert spark.table(plain_name).collect() == [Row(id=1, key=10)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {plain_name}").collect()
+
+    # 2. Explicit `'delta.columnMapping.mode' = 'none'` with field-level columnMapping annotations
+    # must stay in `'none'` mode (logical Parquet names, logical stats keys, logical clustering).
+    ann_name = _table_name("cm_explicit_none_annotated")
+    ann_path = tmp_path / "cm_explicit_none_annotated"
+    spark.sql(
+        f"CREATE TABLE {ann_name} (id BIGINT, key BIGINT) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(ann_path))}' "
+        "TBLPROPERTIES ('delta.dataSkippingNumIndexedCols' = '0')"
+    ).collect()
+    try:
+        meta = _effective(ann_path, "metaData")
+        annotated_schema = {
+            "type": "struct",
+            "fields": [
+                {
+                    "name": "id",
+                    "type": "long",
+                    "nullable": True,
+                    "metadata": {
+                        "delta.columnMapping.id": 1,
+                        "delta.columnMapping.physicalName": "col-explicit-none-id",
+                    },
+                },
+                {
+                    "name": "key",
+                    "type": "long",
+                    "nullable": True,
+                    "metadata": {
+                        "delta.columnMapping.id": 2,
+                        "delta.columnMapping.physicalName": "col-explicit-none-key",
+                    },
+                },
+            ],
+        }
+        proto = _effective(ann_path, "protocol")
+        writer_features = sorted(
+            set(proto.get("writerFeatures") or ["appendOnly", "invariants"]) | {"clustering", "domainMetadata"}
+        )
+        v1 = max(_commits(ann_path)) + 1
+        (ann_path / "_delta_log" / f"{v1:020d}.json").write_text(
+            json.dumps({"protocol": {**proto, "minWriterVersion": 7, "writerFeatures": writer_features}})
+            + "\n"
+            + json.dumps(
+                {
+                    "metaData": {
+                        **meta,
+                        "schemaString": json.dumps(annotated_schema),
+                        "configuration": {
+                            **meta["configuration"],
+                            "delta.columnMapping.mode": "none",
+                        },
+                    }
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "domainMetadata": {
+                        "domain": "delta.clustering",
+                        "configuration": json.dumps({"clusteringColumns": [["key"]]}),
+                        "removed": False,
+                    }
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        assert _effective(ann_path, "metaData")["configuration"]["delta.columnMapping.mode"] == "none"
+        spark.sql(f"INSERT INTO {ann_name} VALUES (1, 10), (2, 20)").collect()
+        (add_v2,) = [a["add"] for a in _commits(ann_path)[max(_commits(ann_path))] if "add" in a]
+        stats_v2 = json.loads(add_v2["stats"])
+        assert stats_v2["minValues"] == {"key": 10}
+        assert stats_v2["maxValues"] == {"key": 20}
+        assert "col-explicit-none-key" not in stats_v2["minValues"]
+        assert spark.sql(f"DESCRIBE DETAIL {ann_name}").first().clusteringColumns == ["key"]
+        assert spark.table(ann_name).orderBy("id").collect() == [Row(id=1, key=10), Row(id=2, key=20)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {ann_name}").collect()
+
+    # 3. Clustering error messages on a column-mapped (`mode = 'name'`) table report logical names
+    # (both top-level `key` and nested `s.y`) instead of physical `col-<uuid>` names.
+    mapped_name = _table_name("cm_logical_clust_err")
+    mapped_path = tmp_path / "cm_logical_clust_err"
+    spark.sql(
+        f"CREATE TABLE {mapped_name} (id BIGINT, key BIGINT, s STRUCT<x: INT, y: BIGINT>, value STRING) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(mapped_path))}' "
+        "TBLPROPERTIES ('delta.columnMapping.mode' = 'name')"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {mapped_name} VALUES (1, 10, named_struct('x', 1, 'y', 100L), 'a')").collect()
+        phys_key = _resolve_physical_path(mapped_path, ["key"])
+        phys_s_y = _resolve_physical_path(mapped_path, ["s", "y"])
+        assert phys_key[0].startswith("col-")
+        assert phys_s_y[0].startswith("col-")
+        _inject_clustering_commit(mapped_path, [phys_key, phys_s_y])
+
+        with pytest.raises(Exception, match=r"clustering columns") as exc_top:
+            spark.sql(f"ALTER TABLE {mapped_name} DROP COLUMNS (key)").collect()
+        msg_top = str(exc_top.value)
+        assert "key" in msg_top
+        assert phys_key[0] not in msg_top
+        assert "col-" not in msg_top
+
+        with pytest.raises(Exception, match=r"clustering columns") as exc_nested:
+            spark.sql(f"ALTER TABLE {mapped_name} DROP COLUMNS (s)").collect()
+        msg_nested = str(exc_nested.value)
+        assert "s.y" in msg_nested
+        assert phys_s_y[0] not in msg_nested
+        assert phys_s_y[1] not in msg_nested
+        assert "col-" not in msg_nested
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {mapped_name}").collect()
