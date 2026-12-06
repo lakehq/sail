@@ -238,8 +238,19 @@ pub fn metadata_for_create_with_struct_type(
     )
 }
 
-/// Build Protocol for an existing metadata action by deriving required features from schema and configuration.
+/// Build Protocol for a new table's metadata action by deriving required features from schema
+/// and configuration.
 pub fn protocol_for_metadata(metadata: &Metadata) -> DeltaResult<Protocol> {
+    protocol_for_metadata_with_base(metadata, None)
+}
+
+/// Build Protocol for a metadata action, validating and merging any explicit
+/// `delta.minReaderVersion` / `delta.minWriterVersion` properties against `existing_protocol`
+/// (or the derived protocol when creating a new table).
+pub fn protocol_for_metadata_with_base(
+    metadata: &Metadata,
+    existing_protocol: Option<&Protocol>,
+) -> DeltaResult<Protocol> {
     let configuration = metadata.configuration();
     let table_properties = TableProperties::from(configuration.iter());
     let schema = metadata.parse_schema()?;
@@ -247,16 +258,153 @@ pub fn protocol_for_metadata(metadata: &Metadata) -> DeltaResult<Protocol> {
         .column_mapping_mode
         .is_some_and(|mode| !matches!(mode, ColumnMappingMode::None));
 
-    protocol_for_create(
-        enable_column_mapping,
-        contains_timestampntz(schema.fields()),
-        table_properties.enable_in_commit_timestamps(),
-        schema_has_generated_columns(&schema),
-        schema_has_column_defaults(&schema),
-        schema_has_identity_columns(&schema),
-        contains_variant(schema.fields()),
+    let derived = derive_protocol_for_features(
+        ProtocolFeatureInputs {
+            enable_column_mapping,
+            enable_timestamp_ntz: contains_timestampntz(schema.fields()),
+            enable_in_commit_timestamps: table_properties.enable_in_commit_timestamps(),
+            enable_generated_columns: schema_has_generated_columns(&schema),
+            enable_column_defaults: schema_has_column_defaults(&schema),
+            enable_identity_columns: schema_has_identity_columns(&schema),
+            enable_variant: contains_variant(schema.fields()),
+            existing_table: existing_protocol.is_some(),
+        },
         configuration,
+    )?;
+    apply_protocol_version_properties(derived, existing_protocol, configuration)
+}
+
+/// Returns `true` if `key` is a Delta protocol directive property (`delta.minReaderVersion`,
+/// `delta.minWriterVersion`, or `delta.feature.*`) that belongs to the protocol action rather
+/// than `metaData.configuration`.
+pub(crate) fn is_delta_protocol_property(key: &str) -> bool {
+    key.eq_ignore_ascii_case("delta.minReaderVersion")
+        || key.eq_ignore_ascii_case("delta.minWriterVersion")
+        || strip_delta_feature_prefix(key).is_some()
+}
+
+/// Removes protocol version and table-feature directive properties from `metadata.configuration`.
+pub(crate) fn strip_protocol_properties(mut metadata: Metadata) -> Metadata {
+    let protocol_keys: Vec<String> = metadata
+        .configuration()
+        .keys()
+        .filter(|key| is_delta_protocol_property(key))
+        .cloned()
+        .collect();
+    for key in protocol_keys {
+        metadata = metadata.remove_config_key(&key);
+    }
+    metadata
+}
+
+/// Computes the effective protocol for an existing table after a metadata update (`ALTER` or
+/// `REPLACE`).
+///
+/// Must be called BEFORE [`strip_protocol_properties`] so explicit `delta.minReaderVersion`,
+/// `delta.minWriterVersion`, and `delta.feature.*` directives are visible in
+/// `metadata.configuration()`.
+///
+/// Returns `(protocol, upgraded)` where `upgraded` is `true` iff a new `Protocol` action must
+/// be emitted in the commit.
+pub(crate) fn protocol_for_existing_table(
+    existing: &Protocol,
+    metadata: &Metadata,
+) -> DeltaResult<(Protocol, bool)> {
+    let configuration = metadata.configuration();
+    let has_explicit_min_version = configuration.keys().any(|key| {
+        key.eq_ignore_ascii_case("delta.minReaderVersion")
+            || key.eq_ignore_ascii_case("delta.minWriterVersion")
+    });
+    let desired = protocol_for_metadata_with_base(metadata, Some(existing))?;
+    let desired =
+        avoid_stable_type_widening_auto_upgrade_for_preview_tables(existing, &desired, configuration);
+    if !has_explicit_min_version && protocol_satisfies_features(existing, &desired) {
+        return Ok((existing.clone(), false));
+    }
+    let merged = existing
+        .merge_upgrade_requirements(&desired)
+        .normalize_for_alter();
+    let upgraded = merged != *existing;
+    Ok((merged, upgraded))
+}
+
+fn protocol_satisfies_features(existing: &Protocol, required: &Protocol) -> bool {
+    let (existing_readers, existing_writers) = existing.table_features_for_upgrade();
+    let (required_readers, required_writers) = required.table_features_for_upgrade();
+    required_readers
+        .iter()
+        .all(|feature| existing_readers.contains(feature))
+        && required_writers
+            .iter()
+            .all(|feature| existing_writers.contains(feature))
+}
+
+fn protocol_without_feature(protocol: &Protocol, feature: TableFeature) -> Protocol {
+    let reader_features = protocol.reader_features().map(|features| {
+        features
+            .iter()
+            .filter(|item| **item != feature)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let writer_features = protocol.writer_features().map(|features| {
+        features
+            .iter()
+            .filter(|item| **item != feature)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    Protocol::new(
+        protocol.min_reader_version(),
+        protocol.min_writer_version(),
+        reader_features,
+        writer_features,
     )
+}
+
+fn avoid_stable_type_widening_auto_upgrade_for_preview_tables(
+    existing: &Protocol,
+    desired: &Protocol,
+    configuration: &HashMap<String, String>,
+) -> Protocol {
+    let existing_supports_preview = existing.has_reader_feature(&TableFeature::TypeWideningPreview)
+        || existing.has_writer_feature(&TableFeature::TypeWideningPreview);
+    let stable_explicitly_requested = configuration
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case("delta.feature.typeWidening"));
+
+    let desired = if existing_supports_preview && !stable_explicitly_requested {
+        protocol_without_feature(desired, TableFeature::TypeWidening)
+    } else {
+        desired.clone()
+    };
+    preserve_existing_variant_features(existing, &desired, configuration)
+}
+
+fn preserve_existing_variant_features(
+    existing: &Protocol,
+    desired: &Protocol,
+    configuration: &HashMap<String, String>,
+) -> Protocol {
+    let explicitly_requested = |feature: &str| {
+        configuration
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case(feature))
+    };
+    let mut desired = desired.clone();
+    if existing.has_reader_feature(&TableFeature::VariantTypePreview)
+        && !explicitly_requested("delta.feature.variantType")
+        && !explicitly_requested("delta.feature.variantShredding")
+    {
+        desired = protocol_without_feature(&desired, TableFeature::VariantType);
+    }
+    // Existing stable shredding must not acquire the default preview feature on metadata updates.
+    if existing.has_reader_feature(&TableFeature::VariantShredding)
+        && !explicitly_requested("delta.feature.variantShredding-preview")
+    {
+        desired = protocol_without_feature(&desired, TableFeature::VariantShreddingPreview);
+    }
+    desired
 }
 
 fn enable_legacy_writer_features(writer_features: &mut IndexSet<TableFeature>) {
@@ -315,12 +463,22 @@ fn enable_variant_shredding_feature(
     writer_features.insert(feature);
 }
 
+const DELTA_FEATURE_PREFIX: &str = "delta.feature.";
+
+fn strip_delta_feature_prefix(key: &str) -> Option<&str> {
+    key.as_bytes()
+        .get(..DELTA_FEATURE_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(DELTA_FEATURE_PREFIX.as_bytes()))
+        .then(|| key.get(DELTA_FEATURE_PREFIX.len()..))
+        .flatten()
+}
+
 fn explicit_table_features(
     configuration: &HashMap<String, String>,
 ) -> DeltaResult<Vec<TableFeature>> {
     let mut features = Vec::new();
     for (key, value) in configuration {
-        if let Some(name) = key.strip_prefix("delta.feature.") {
+        if let Some(name) = strip_delta_feature_prefix(key) {
             let status = value.to_ascii_lowercase();
             if status != "supported" && status != "enabled" {
                 return Err(DeltaTableError::generic(format!(
@@ -340,11 +498,79 @@ fn explicit_table_features(
     Ok(features)
 }
 
+fn parse_protocol_version_property(
+    configuration: &HashMap<String, String>,
+    canonical_key: &str,
+    maximum: i32,
+) -> DeltaResult<Option<i32>> {
+    let value = configuration.get(canonical_key).or_else(|| {
+        configuration
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(canonical_key))
+            .min_by(|(left, _), (right, _)| left.cmp(right))
+            .map(|(_, value)| value)
+    });
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .parse::<i32>()
+        .ok()
+        .filter(|version| (1..=maximum).contains(version))
+        .map(Some)
+        .ok_or_else(|| {
+            DeltaTableError::generic(format!(
+                "invalid value for {canonical_key}: expected integer from 1 to {maximum}"
+            ))
+        })
+}
+
+fn apply_protocol_version_properties(
+    derived: Protocol,
+    existing_protocol: Option<&Protocol>,
+    configuration: &HashMap<String, String>,
+) -> DeltaResult<Protocol> {
+    let requested_reader =
+        parse_protocol_version_property(configuration, "delta.minReaderVersion", 3)?;
+    let requested_writer =
+        parse_protocol_version_property(configuration, "delta.minWriterVersion", 7)?;
+    if requested_reader.is_none() && requested_writer.is_none() {
+        return Ok(derived);
+    }
+    let base_reader = existing_protocol
+        .map(Protocol::min_reader_version)
+        .unwrap_or_else(|| derived.min_reader_version());
+    let base_writer = existing_protocol
+        .map(Protocol::min_writer_version)
+        .unwrap_or_else(|| derived.min_writer_version());
+    let reader_version = requested_reader.unwrap_or(base_reader);
+    let writer_version = requested_writer.unwrap_or(base_writer);
+    // Validate the requested pair before merging can hide an invalid reader/writer dependency.
+    if reader_version >= 3 && writer_version < 7 {
+        return Err(DeltaTableError::generic(
+            "minReaderVersion 3 requires minWriterVersion 7",
+        ));
+    }
+    let version_requirements = Protocol::new(
+        reader_version,
+        writer_version,
+        (reader_version >= 3).then(Vec::new),
+        (writer_version >= 7).then(Vec::new),
+    );
+    let merged = derived.merge_upgrade_requirements(&version_requirements);
+    if existing_protocol.is_none() {
+        Ok(merged.normalize_for_alter())
+    } else {
+        Ok(merged)
+    }
+}
+
 /// Build Protocol for a create/write path based on required table features.
 ///
 /// In addition to the explicitly toggled features, this function scans the table
-/// `configuration` for `delta.feature.<name> = "supported"` entries and includes
-/// the corresponding [`TableFeature`] in the protocol.
+/// `configuration` for `delta.feature.<name> = "supported"` and
+/// `delta.minReaderVersion` / `delta.minWriterVersion` entries and includes
+/// the corresponding protocol requirements.
 pub fn protocol_for_create(
     enable_column_mapping: bool,
     enable_timestamp_ntz: bool,
@@ -355,6 +581,47 @@ pub fn protocol_for_create(
     enable_variant: bool,
     configuration: &HashMap<String, String>,
 ) -> DeltaResult<Protocol> {
+    let derived = derive_protocol_for_features(
+        ProtocolFeatureInputs {
+            enable_column_mapping,
+            enable_timestamp_ntz,
+            enable_in_commit_timestamps,
+            enable_generated_columns,
+            enable_column_defaults,
+            enable_identity_columns,
+            enable_variant,
+            existing_table: false,
+        },
+        configuration,
+    )?;
+    apply_protocol_version_properties(derived, None, configuration)
+}
+
+struct ProtocolFeatureInputs {
+    enable_column_mapping: bool,
+    enable_timestamp_ntz: bool,
+    enable_in_commit_timestamps: bool,
+    enable_generated_columns: bool,
+    enable_column_defaults: bool,
+    enable_identity_columns: bool,
+    enable_variant: bool,
+    existing_table: bool,
+}
+
+fn derive_protocol_for_features(
+    inputs: ProtocolFeatureInputs,
+    configuration: &HashMap<String, String>,
+) -> DeltaResult<Protocol> {
+    let ProtocolFeatureInputs {
+        enable_column_mapping,
+        enable_timestamp_ntz,
+        enable_in_commit_timestamps,
+        enable_generated_columns,
+        enable_column_defaults,
+        enable_identity_columns,
+        enable_variant,
+        existing_table,
+    } = inputs;
     let mut reader_features = IndexSet::new();
     let mut writer_features = IndexSet::new();
     let has_check_constraints = configuration_has_check_constraints(configuration);
@@ -463,8 +730,32 @@ pub fn protocol_for_create(
         writer_features.insert(TableFeature::V2Checkpoint);
     }
 
-    // appendOnly is a legacy writer-v2 feature. It is listed explicitly only when another
-    // requirement already places the table on the writer-v7 table-features protocol.
+    if existing_table {
+        if table_properties.append_only() {
+            writer_features.insert(TableFeature::AppendOnly);
+        }
+        if has_check_constraints {
+            writer_features.insert(TableFeature::CheckConstraints);
+        }
+        if enable_change_data_feed {
+            writer_features.insert(TableFeature::ChangeDataFeed);
+        }
+        if reader_features.is_empty() && writer_features.is_empty() {
+            return Ok(Protocol::new(1, 1, None, None));
+        }
+        let min_reader_version = if reader_features.is_empty() { 1 } else { 3 };
+        let reader_features =
+            (min_reader_version == 3).then(|| reader_features.into_iter().collect());
+        return Ok(Protocol::new(
+            min_reader_version,
+            7,
+            reader_features,
+            Some(writer_features.into_iter().collect()),
+        ));
+    }
+
+    // appendOnly is a legacy writer-v2 feature. On new tables, it is listed explicitly only
+    // when another requirement already places the table on the writer-v7 table-features protocol.
     if table_properties.append_only()
         && (!reader_features.is_empty() || !writer_features.is_empty())
     {
@@ -1131,6 +1422,96 @@ mod tests {
             protocol_for_create(false, false, false, false, false, false, false, &config)?;
         assert!(!protocol.has_reader_feature(&TableFeature::DeletionVectors));
         assert!(!protocol.has_writer_feature(&TableFeature::DeletionVectors));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_type_widening_guard_removes_implicit_stable_upgrade() -> DeltaResult<()> {
+        let existing = crate::spec::Protocol::new(
+            3,
+            7,
+            Some(vec![TableFeature::TypeWideningPreview]),
+            Some(vec![TableFeature::TypeWideningPreview]),
+        );
+        let schema = StructType::try_new([StructField::nullable("id", DataType::INTEGER)
+            .with_metadata([(ColumnMetadataKey::CurrentDefault.as_ref(), "1")])])?;
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            schema,
+            vec![],
+            0,
+            HashMap::from([("delta.enableTypeWidening".to_string(), "true".to_string())]),
+        )?;
+
+        let (adjusted, upgraded) = super::protocol_for_existing_table(&existing, &metadata)?;
+        assert!(upgraded);
+        assert!(!adjusted.has_reader_feature(&TableFeature::TypeWidening));
+        assert!(!adjusted.has_writer_feature(&TableFeature::TypeWidening));
+        assert!(adjusted.has_writer_feature(&TableFeature::AllowColumnDefaults));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_type_widening_guard_preserves_explicit_stable_request() -> DeltaResult<()> {
+        let existing = crate::spec::Protocol::new(
+            3,
+            7,
+            Some(vec![TableFeature::TypeWideningPreview]),
+            Some(vec![TableFeature::TypeWideningPreview]),
+        );
+        let schema = StructType::try_new([StructField::nullable("id", DataType::INTEGER)])?;
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            schema,
+            vec![],
+            0,
+            HashMap::from([(
+                "delta.feature.typeWidening".to_string(),
+                "supported".to_string(),
+            )]),
+        )?;
+
+        let (adjusted, upgraded) = super::protocol_for_existing_table(&existing, &metadata)?;
+        assert!(upgraded);
+        assert!(adjusted.has_reader_feature(&TableFeature::TypeWidening));
+        assert!(adjusted.has_writer_feature(&TableFeature::TypeWidening));
+        Ok(())
+    }
+
+    #[test]
+    fn append_only_protocol_upgrade_respects_legacy_and_table_feature_versions() -> DeltaResult<()> {
+        let metadata = metadata_for_create_with_struct_type(
+            StructType::try_new([StructField::nullable("id", DataType::INTEGER)])?,
+            vec![],
+            0,
+            HashMap::from([("delta.appendOnly".to_string(), "true".to_string())]),
+        )?;
+
+        let (legacy_v2, upgraded) =
+            super::protocol_for_existing_table(&crate::spec::Protocol::new(1, 2, None, None), &metadata)?;
+        assert!(!upgraded);
+        assert_eq!(legacy_v2, crate::spec::Protocol::new(1, 2, None, None));
+
+        let (upgraded_v1, upgraded) =
+            super::protocol_for_existing_table(&crate::spec::Protocol::new(1, 1, None, None), &metadata)?;
+        assert!(upgraded);
+        assert_eq!(upgraded_v1.min_writer_version(), 7);
+        assert!(upgraded_v1.has_writer_feature(&TableFeature::AppendOnly));
+        assert!(!upgraded_v1.has_writer_feature(&TableFeature::Invariants));
+
+        let existing_v7 = crate::spec::Protocol::new(
+            3,
+            7,
+            Some(vec![TableFeature::V2Checkpoint]),
+            Some(vec![TableFeature::V2Checkpoint]),
+        );
+        let (merged, upgraded) = super::protocol_for_existing_table(&existing_v7, &metadata)?;
+        assert!(upgraded);
+        assert!(merged.has_writer_feature(&TableFeature::V2Checkpoint));
+        assert!(merged.has_writer_feature(&TableFeature::AppendOnly));
+        assert!(!merged.has_writer_feature(&TableFeature::Invariants));
         Ok(())
     }
 }

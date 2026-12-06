@@ -22,7 +22,7 @@ use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, TableSource};
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
+use crate::catalog::{CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext};
 use crate::extension::SessionExtension;
 use crate::lakesource::{LakeSource, LakeSourceCreateTableColumn};
 use crate::logical_expr::ExprWithSource;
@@ -197,17 +197,29 @@ pub struct TableDefinitionReplace {
     pub properties: Vec<(String, String)>,
     pub partition_by: Vec<CatalogPartitionField>,
     pub replace_metadata: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_catalog_schema: Option<ExistingCatalogSchema>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
 pub enum SinkMode {
     ReplaceTable(Box<crate::catalog::TableReplacement>),
+    /// Creates a catalog-staged table with the first commit of the write and registers
+    /// it in the catalog after the commit succeeds.
+    CreateStagedTable {
+        info: Box<crate::lakesource::LakeSourceCreateTableInfo>,
+        /// When true (e.g. `SaveMode::Ignore`), concurrent table creation before
+        /// registration is ignored rather than failing with `AlreadyExists`.
+        ignore_if_exists: bool,
+    },
     ReplaceTableDefinition(Box<TableDefinitionReplace>),
     ErrorIfExists,
     IgnoreIfExists,
     Append,
     Overwrite,
-    OverwriteIf { condition: Box<ExprWithSource> },
+    OverwriteIf {
+        condition: Box<ExprWithSource>,
+    },
     OverwritePartitions,
 }
 

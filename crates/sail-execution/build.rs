@@ -84,7 +84,10 @@ impl<'a> ProtoBuilder<'a> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     ProtoBuilder::new("plan", &["physical.proto"])
-        .boxed_fields(&[".sail.plan.ExtendedPhysicalPlanNode.NodeKind.delta_writer"])
+        .boxed_fields(&[
+            ".sail.plan.ExtendedPhysicalPlanNode.NodeKind.delta_writer",
+            ".sail.plan.DeltaCommitExecNode.staged_create",
+        ])
         .build()?;
     ProtoBuilder::new("stream", &["common.proto"]).build()?;
     ProtoBuilder::new("task", &["common.proto"]).build()?;

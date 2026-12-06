@@ -14,7 +14,8 @@ use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
 use sail_common::spec;
-use sail_common_datafusion::catalog::{TableColumnStatus, TableKind};
+use sail_common_datafusion::catalog::delta::DeltaCatalogManaged;
+use sail_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, SinkInfo, SourceInfo, find_path_in_options,
@@ -295,13 +296,10 @@ impl PlanResolver<'_> {
         expression: spec::ExprWithSource,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let status = match self
-            .ctx
-            .extension::<CatalogManager>()?
-            .get_table(table.parts())
-            .await
-        {
-            Ok(status) => status,
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let table_parts: Vec<String> = table.clone().into();
+        let lookup = match Self::lookup_catalog_table(&manager, &table_parts, state).await {
+            Ok(lookup) => lookup,
             Err(CatalogError::NotFound(_, _)) if if_exists => {
                 return Ok(LogicalPlanBuilder::empty(false).build()?);
             }
@@ -312,36 +310,86 @@ impl PlanResolver<'_> {
             }
             Err(e) => return Err(e.into()),
         };
-
+        let (status, resolved) = lookup.as_ref();
         let TableKind::Table {
             columns: _,
             location,
             format,
             properties,
             ..
-        } = status.kind
+        } = &status.kind
         else {
             return Err(PlanError::invalid(
                 "ALTER TABLE ADD CONSTRAINT is only supported for tables",
             ));
         };
-        if !is_delta_format(&format) {
+        if !is_delta_format(format) {
             return Err(PlanError::unsupported(
                 "ALTER TABLE ADD CONSTRAINT is only supported for Delta Lake tables",
             ));
         }
-        let location = location.ok_or_else(|| {
-            PlanError::invalid(format!(
+        let Some(location) = location.as_deref() else {
+            return Err(PlanError::invalid(format!(
                 "Delta table `{table:?}` does not have a storage location"
-            ))
-        })?;
-        if delta_check_constraints_from_properties(&properties)
+            )));
+        };
+        if delta_check_constraints_from_properties(properties)
             .iter()
             .any(|constraint| delta_constraint_names_equal(&constraint.name, &name))
         {
             return Err(PlanError::invalid(format!(
                 "Delta constraint `{name}` already exists"
             )));
+        }
+
+        let resolved = resolved
+            .as_ref()
+            .ok_or_else(|| PlanError::internal("catalog table without lakehouse resolution"))?;
+        // Refuse catalog-managed Delta tables before the validation reads storage;
+        // non-catalog-managed Unity Catalog managed Delta tables remain supported.
+        let catalog_managed = resolved
+            .execution
+            .delta
+            .as_ref()
+            .map(|delta| delta.catalog_managed);
+        if catalog_managed == Some(DeltaCatalogManaged::Yes) {
+            return Err(PlanError::unsupported(
+                "ALTER TABLE ADD CONSTRAINT is not yet supported for catalog-managed Delta tables",
+            ));
+        }
+        if catalog_managed == Some(DeltaCatalogManaged::Undetermined) {
+            let lakehouse_table = self
+                .begin_resolved_table_access(resolved, LakehouseOperation::Read)
+                .await?;
+            let registry = self.ctx.extension::<DataSourceRegistry>()?;
+            let lake_source = registry.get_lake_source(format)?;
+            let table_properties = lake_source
+                .table_properties(
+                    &self.ctx.state(),
+                    SourceInfo {
+                        paths: vec![location.to_string()],
+                        lakehouse_table: Some(lakehouse_table),
+                        schema: None,
+                        constraints: Default::default(),
+                        partition_by: vec![],
+                        bucket_by: None,
+                        sort_order: vec![],
+                        options: vec![OptionLayer::TablePropertyList {
+                            items: properties.clone(),
+                        }],
+                        read_case_sensitive: self.config.case_sensitive,
+                        snapshot_pins: state.existing_lake_snapshot_pins(),
+                    },
+                )
+                .await?;
+            if table_properties
+                .iter()
+                .any(|(key, value)| is_catalog_managed_property(key, value))
+            {
+                return Err(PlanError::unsupported(
+                    "ALTER TABLE ADD CONSTRAINT is not yet supported for catalog-managed Delta tables",
+                ));
+            }
         }
 
         let spec::ExprWithSource {
@@ -354,16 +402,16 @@ impl PlanResolver<'_> {
             ))
         })?;
 
+        let qualified_table = spec::ObjectName::from(resolved.execution.catalog_table.clone());
         let scan = self
             .resolve_query_plan(
                 spec::QueryPlan {
                     node: spec::QueryNode::Read {
-                        read_type: spec::ReadType::DataSource(Box::new(spec::ReadDataSource {
-                            format: Some(DELTA_FORMAT.to_string()),
-                            schema: None,
+                        read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
+                            name: qualified_table,
+                            temporal: None,
+                            sample: None,
                             options: vec![],
-                            paths: vec![location.clone()],
-                            predicates: vec![],
                         })),
                         is_streaming: false,
                     },
@@ -859,6 +907,13 @@ pub(super) fn parse_delta_generation_expr(gen_expr_str: &str) -> PlanResult<spec
             "failed to analyze generation expression `{gen_expr_str}`: {e}"
         ))
     })
+}
+
+fn is_catalog_managed_property(key: &str, value: &str) -> bool {
+    (key.eq_ignore_ascii_case("delta.feature.catalogManaged")
+        || key.eq_ignore_ascii_case("delta.feature.catalogOwned")
+        || key.eq_ignore_ascii_case("delta.feature.catalogOwned-preview"))
+        && value.eq_ignore_ascii_case("supported")
 }
 
 fn parse_delta_check_constraint_expr(name: &str, expression: &str) -> PlanResult<spec::Expr> {

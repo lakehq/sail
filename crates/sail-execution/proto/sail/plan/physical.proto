@@ -968,6 +968,7 @@ message DeltaCommitContext {
   repeated string identity_columns_to_track = 2;
   optional uint64 identity_writer_partitions = 3;
   optional string transaction_json = 4;
+  bool reads_target_table = 5;
 }
 
 message DeltaWriteContext {
@@ -991,7 +992,8 @@ message DeltaWriterExecNode {
   PhysicalSinkMode sink_mode = 7;
   map<string, string> metadata_configuration = 8;
   DeltaWriteContext write_context = 9;
-  string lakehouse_table_json = 10;
+  reserved 10;
+  reserved "lakehouse_table_json";
 }
 
 enum CommandOutput {
@@ -1000,6 +1002,14 @@ enum CommandOutput {
   COMMAND_OUTPUT_COUNT = 2;
   COMMAND_OUTPUT_AFFECTED_ROWS = 3;
   COMMAND_OUTPUT_MERGE_ROWS = 4;
+}
+
+message DeltaStagedCreate {
+  repeated string catalog_table = 1;
+  string location = 2;
+  string staging_table_id = 3;
+  optional string comment = 4;
+  bool ignore_if_exists = 5;
 }
 
 message DeltaCommitExecNode {
@@ -1013,6 +1023,7 @@ message DeltaCommitExecNode {
   DeltaCommitContext commit_context = 8;
   string lakehouse_table_json = 9;
   CommandOutput output = 10;
+  optional DeltaStagedCreate staged_create = 11;
 }
 
 message DeltaScanByAddsExecNode {
@@ -1026,10 +1037,14 @@ message DeltaScanByAddsExecNode {
   optional bytes pushdown_filter = 8;
   int64 version = 9;
   optional bytes statistics = 10;
-  string lakehouse_table_json = 11;
+  reserved 11;
+  reserved "lakehouse_table_json";
+  // The catalog commits that the snapshot of the plan was loaded with, for a catalog-managed
+  // table. The scan loads the table with them.
   string catalog_managed_commits_json = 12;
   repeated PhysicalProjectionExpr input_file_projection = 13;
   bool preserve_file_groups = 14;
+  string table_id = 15;
   // TODO: Consider snapshot hints (partition columns, kernel schema) to avoid worker log reads.
 }
 
@@ -1416,6 +1431,10 @@ message DeltaLogReplayHashInputs {
 }
 
 message DeltaLogReplayExecNode {
+  message ColumnPath {
+    repeated string segments = 1;
+  }
+
   string table_url = 1;
   int64 version = 2;
   repeated string checkpoint_files = 3;
@@ -1425,6 +1444,7 @@ message DeltaLogReplayExecNode {
     DeltaLogReplayHashInputs hash_inputs = 6;
     bytes hash_commits_input = 7;
   }
+  repeated ColumnPath legacy_int96_stats_paths = 8;
 }
 
 enum DeletionVectorRowOperationMode {

@@ -85,7 +85,6 @@ async fn build_full_overwrite_plan(
         ctx.table_exists(),
         writer_schema,
         write_context.clone(),
-        ctx.lakehouse_table().cloned(),
     )?);
 
     // For existing tables, build a remove plan from the active file set and union it with the
@@ -271,7 +270,6 @@ async fn build_overwrite_if_plan(
         ctx.table_exists(),
         union_plan.schema(),
         write_context.clone(),
-        ctx.lakehouse_table().cloned(),
     )?);
 
     let partition_only = !predicate_requires_stats(&condition_expr, &partition_columns);
@@ -371,6 +369,7 @@ async fn build_old_data_plan(
     let scan_exec = Arc::new(DeltaScanByAddsExec::new(
         Arc::clone(&find_files_exec),
         ctx.table_url().clone(),
+        snapshot_state.metadata().id().to_string(),
         version,
         table_schema.clone(),
         table_schema.clone(),
@@ -378,7 +377,6 @@ async fn build_old_data_plan(
         None,
         None,
         None,
-        ctx.lakehouse_table().cloned(),
         snapshot_state.load_config().catalog_managed_commits.clone(),
     ));
 

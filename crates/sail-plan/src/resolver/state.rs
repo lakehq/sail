@@ -775,7 +775,22 @@ impl PlanResolverState {
                 format, properties, ..
             } => (
                 Some(format.to_ascii_lowercase()),
-                unity_table_id_value(properties.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                status
+                    .catalog_metadata_value("table_id")
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| {
+                        unity_table_id_value(
+                            status
+                                .catalog_metadata
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), v.as_str())),
+                        )
+                    })
+                    .or_else(|| {
+                        unity_table_id_value(
+                            properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                        )
+                    })
                     .map(ToString::to_string),
             ),
             _ => (None, None),

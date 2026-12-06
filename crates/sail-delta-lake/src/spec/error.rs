@@ -131,6 +131,9 @@ pub enum DeltaError {
     #[error("No table version found.")]
     MissingVersion,
 
+    #[error("No commit files found in _delta_log")]
+    MissingDeltaLog,
+
     #[error("Invalid table location: {0}")]
     InvalidTableLocation(String),
 
@@ -266,6 +269,9 @@ impl From<DeltaError> for DataFusionError {
             DeltaError::MissingVersion => {
                 DataFusionError::Execution("No table version found.".to_string())
             }
+            DeltaError::MissingDeltaLog => DataFusionError::Configuration(
+                "Invalid table location: No commit files found in _delta_log".to_string(),
+            ),
             DeltaError::Unsupported(msg) => DataFusionError::NotImplemented(msg),
             DeltaError::Generic(msg) | DeltaError::Schema(msg) => DataFusionError::Execution(msg),
             DeltaError::External(source) => DataFusionError::External(source),

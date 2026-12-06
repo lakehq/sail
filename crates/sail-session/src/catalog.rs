@@ -124,6 +124,7 @@ pub fn create_catalog_manager(
                     uri,
                     default_catalog,
                     token,
+                    user_agent,
                     vended_credentials,
                     cache,
                 } => wrap_remote_catalog_provider(
@@ -132,7 +133,10 @@ pub fn create_catalog_manager(
                     &cache_manager,
                     &runtime,
                     || {
-                        let config = UnityCatalogConfig::new(uri.clone(), token, None)?;
+                        let options = user_agent.as_ref().map(|user_agent| {
+                            HashMap::from([("user_agent".to_string(), user_agent.clone())])
+                        });
+                        let config = UnityCatalogConfig::new(uri.clone(), token, options)?;
                         let credentials = config
                             .get_credential_provider()
                             .map(|credentials| {
@@ -148,6 +152,7 @@ pub fn create_catalog_manager(
                                 default_catalog,
                                 uri: config.uri,
                                 credentials,
+                                user_agent: config.user_agent,
                                 vended_credentials: *vended_credentials,
                             },
                         )

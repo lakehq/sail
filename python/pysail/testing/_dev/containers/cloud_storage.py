@@ -101,6 +101,7 @@ GcsProxyRecord = tuple[str, str, str | None, int]
 S3ProxyRecord = tuple[str, str, str, int]
 S3BeforeForwardPredicate = Callable[[str, str, str], bool]
 S3BeforeForwardCallback = Callable[[str, str, str, bytes], None]
+S3RespondOverride = tuple[int, bytes, str]
 
 
 def read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
@@ -681,12 +682,13 @@ def gcs_bearer_proxy(
 
 @dataclass
 class S3PassthroughProxy:
-    """SigV4-preserving HTTP/1.1 reverse proxy with request recording and pre-forward hooks."""
+    """SigV4-preserving HTTP/1.1 reverse proxy with request recording, pre-forward hooks, and one-shot overrides."""
 
     endpoint: str
-    _lock: threading.Lock = field(default_factory=threading.Lock)
+    _lock: threading.RLock = field(default_factory=threading.RLock)
     _records: list[S3ProxyRecord] = field(default_factory=list)
     _hooks: list[tuple[S3BeforeForwardPredicate, S3BeforeForwardCallback]] = field(default_factory=list)
+    _response_overrides: list[tuple[S3BeforeForwardPredicate, S3RespondOverride]] = field(default_factory=list)
 
     def _record(self, entry: S3ProxyRecord) -> None:
         with self._lock:
@@ -700,6 +702,14 @@ class S3PassthroughProxy:
                     return callback
         return None
 
+    def _pop_response_override(self, method: str, bucket: str, key: str) -> S3RespondOverride | None:
+        with self._lock:
+            for idx, (predicate, override) in enumerate(self._response_overrides):
+                if predicate(method, bucket, key):
+                    self._response_overrides.pop(idx)
+                    return override
+        return None
+
     def clear(self) -> None:
         with self._lock:
             self._records.clear()
@@ -707,6 +717,7 @@ class S3PassthroughProxy:
     def clear_hooks(self) -> None:
         with self._lock:
             self._hooks.clear()
+            self._response_overrides.clear()
 
     def records(self) -> list[S3ProxyRecord]:
         with self._lock:
@@ -750,6 +761,18 @@ class S3PassthroughProxy:
         with self._lock:
             self._hooks.append((predicate, callback))
 
+    def add_respond_once(
+        self,
+        predicate: S3BeforeForwardPredicate,
+        status: int,
+        body: bytes = b"",
+        *,
+        content_type: str = "application/xml",
+    ) -> None:
+        """Register a one-shot synthetic HTTP response for a matching S3 request."""
+        with self._lock:
+            self._response_overrides.append((predicate, (status, body, content_type)))
+
 
 @contextlib.contextmanager
 def s3_passthrough_proxy(upstream_s3_endpoint: str) -> Iterator[S3PassthroughProxy]:
@@ -775,6 +798,18 @@ def s3_passthrough_proxy(upstream_s3_endpoint: str) -> Iterator[S3PassthroughPro
             hook = proxy_holder[0]._pop_hook(self.command, bucket, key)  # noqa: SLF001
             if hook is not None:
                 hook(self.command, bucket, key, body)
+
+            override = proxy_holder[0]._pop_response_override(self.command, bucket, key)  # noqa: SLF001
+            if override is not None:
+                status, resp_body, content_type = override
+                proxy_holder[0]._record((self.command, bucket, key, status))  # noqa: SLF001
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(resp_body)))
+                self.end_headers()
+                if self.command != "HEAD" and resp_body:
+                    self.wfile.write(resp_body)
+                return
 
             # Preserve incoming Host, Authorization, If-None-Match, If-Match, and x-amz-*
             # headers verbatim so AWS SigV4 verification succeeds on upstream S3.

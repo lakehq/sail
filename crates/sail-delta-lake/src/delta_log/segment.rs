@@ -108,14 +108,22 @@ impl<'a> LogSegmentResolver<'a> {
             .iter()
             .filter(|commit| commit.version >= start_version && commit.version <= end_version)
         {
-            let path = catalog_managed_commit_path(&commit.file_name);
-            let mut meta = store.head(&path).await.map_err(|e| {
-                DeltaError::generic(format!(
-                    "Catalog-managed Delta commit file `{path}` for version {} is not readable: {e}",
-                    commit.version
-                ))
-            })?;
-            meta.location = path;
+            // The catalog returns the size and the modification time of the file, so the file
+            // is not looked up. A file that is missing fails the read of the commit.
+            let meta = match commit.object_meta() {
+                Some(meta) => meta,
+                None => {
+                    let path = catalog_managed_commit_path(&commit.file_name);
+                    let mut meta = store.head(&path).await.map_err(|e| {
+                        DeltaError::generic(format!(
+                            "Catalog-managed Delta commit file `{path}` for version {} is not readable: {e}",
+                            commit.version
+                        ))
+                    })?;
+                    meta.location = path;
+                    meta
+                }
+            };
             files.push((commit.version, meta));
         }
         files.sort_by_key(|(version, _)| *version);
@@ -149,12 +157,15 @@ impl<'a> LogSegmentResolver<'a> {
             .unwrap_or(0);
         let list_offset = lower_bound.min(last_cp_hint_version);
 
-        let (checksum_candidates, checkpoint_candidate, all_commits, all_compactions) =
-            list_log_files(store.clone(), list_offset, version).await?;
+        let ((checksum_candidates, checkpoint_candidate, all_commits, all_compactions), has_any_log) =
+            list_log_files_with_presence(store.clone(), list_offset, version).await?;
 
         let mut older_crc_base: Option<ReplayedTableHeader> = None;
         for (crc_version, meta) in &checksum_candidates {
             if *crc_version < lower_bound || *crc_version >= version {
+                continue;
+            }
+            if self.has_catalog_managed_commits_in_range(0, *crc_version) {
                 continue;
             }
             let bytes = match store.get(&meta.location).await {
@@ -210,6 +221,9 @@ impl<'a> LogSegmentResolver<'a> {
             }
             None => {
                 debug!("crc-header: no usable checksum or replay hint target_version={version}");
+                if !has_any_log {
+                    return Err(DeltaError::MissingDeltaLog);
+                }
                 let start_version = match &checkpoint_candidate {
                     Some(checkpoint) => checkpoint.version().saturating_add(1),
                     None => 0,
@@ -308,8 +322,12 @@ impl<'a> LogSegmentResolver<'a> {
             .map(|v| v.saturating_sub(1).max(0))
             .unwrap_or(0);
 
-        let (_, checkpoint, all_commits, all_compactions) =
-            list_log_files(store.clone(), last_cp_hint_version, version).await?;
+        let ((_, checkpoint, all_commits, all_compactions), has_any_log) =
+            list_log_files_with_presence(store.clone(), last_cp_hint_version, version).await?;
+
+        if !has_any_log {
+            return Err(DeltaError::MissingDeltaLog);
+        }
 
         let start_version = match &checkpoint {
             Some(checkpoint) => checkpoint.version().saturating_add(1),
@@ -423,37 +441,51 @@ pub(crate) async fn list_log_files(
     list_offset_version: i64,
     max_version: i64,
 ) -> DeltaResult<ListedLogFiles> {
+    list_log_files_with_presence(store, list_offset_version, max_version)
+        .await
+        .map(|(files, _)| files)
+}
+
+async fn list_log_files_with_presence(
+    store: Arc<dyn ObjectStore>,
+    list_offset_version: i64,
+    max_version: i64,
+) -> DeltaResult<(ListedLogFiles, bool)> {
     let last_checkpoint_hint = read_last_checkpoint_hint_from_store(store.clone()).await;
     let entries = list_delta_log_entries_from(store.clone(), list_offset_version).await?;
-    let files = classify_log_files(entries, max_version, last_checkpoint_hint.as_ref())?;
+    let (files, has_any_log) =
+        classify_log_files(entries, max_version, last_checkpoint_hint.as_ref())?;
     if files.1.is_none() && list_offset_version > 0 {
         let entries = list_delta_log_entries_from(store, 0).await?;
         return classify_log_files(entries, max_version, last_checkpoint_hint.as_ref());
     }
-    Ok(files)
+    Ok((files, has_any_log))
 }
 
 fn classify_log_files(
     entries: Vec<ObjectMeta>,
     max_version: i64,
     last_checkpoint_hint: Option<&crate::spec::LastCheckpointHint>,
-) -> DeltaResult<ListedLogFiles> {
+) -> DeltaResult<(ListedLogFiles, bool)> {
     let mut checkpoint_candidates: Vec<ObjectMeta> = Vec::new();
     let mut commit_candidates: Vec<(i64, ObjectMeta)> = Vec::new();
     let mut checksum_candidates: Vec<(i64, ObjectMeta)> = Vec::new();
     let mut compaction_candidates: Vec<((i64, i64), ObjectMeta)> = Vec::new();
+    let mut has_any_log = false;
 
     for meta in entries {
-        if let Some(v) = parse_checkpoint_version_from_location(&meta.location)
-            && v <= max_version
-        {
-            checkpoint_candidates.push(meta);
+        if let Some(v) = parse_checkpoint_version_from_location(&meta.location) {
+            has_any_log = true;
+            if v <= max_version {
+                checkpoint_candidates.push(meta);
+            }
             continue;
         }
-        if let Some(v) = parse_commit_version_from_location(&meta.location)
-            && v <= max_version
-        {
-            commit_candidates.push((v, meta));
+        if let Some(v) = parse_commit_version_from_location(&meta.location) {
+            has_any_log = true;
+            if v <= max_version {
+                commit_candidates.push((v, meta));
+            }
             continue;
         }
         if let Some(v) = parse_checksum_version_from_location(&meta.location)
@@ -463,6 +495,7 @@ fn classify_log_files(
             continue;
         }
         if let Some(versions) = parse_compacted_json_versions_from_location(&meta.location) {
+            has_any_log = true;
             // Only include compactions whose end_version is within our range.
             if versions.1 <= max_version {
                 compaction_candidates.push((versions, meta));
@@ -478,10 +511,13 @@ fn classify_log_files(
     compaction_candidates.sort_by_key(|((a_start, _), _)| *a_start);
 
     Ok((
-        checksum_candidates,
-        checkpoint,
-        commit_candidates,
-        compaction_candidates,
+        (
+            checksum_candidates,
+            checkpoint,
+            commit_candidates,
+            compaction_candidates,
+        ),
+        has_any_log,
     ))
 }
 

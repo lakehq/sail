@@ -126,6 +126,7 @@ pub async fn build_delete_plan(
     let scan_exec = Arc::new(DeltaScanByAddsExec::new(
         find_files_writer,
         ctx.table_url().clone(),
+        snapshot_state.metadata().id().to_string(),
         version,
         table_schema.clone(),
         table_schema.clone(),
@@ -133,7 +134,6 @@ pub async fn build_delete_plan(
         None,
         None,
         None,
-        ctx.lakehouse_table().cloned(),
         snapshot_state.load_config().catalog_managed_commits.clone(),
     ));
 
@@ -217,6 +217,7 @@ pub async fn build_delete_plan(
         &sail_common_datafusion::datasource::PhysicalSinkMode::Append,
         ctx.table_exists(),
         &writer_input.schema(),
+        None,
         operation,
         None,
     )?;
@@ -376,6 +377,7 @@ pub async fn build_delete_plan_mor(
     let scan: Arc<dyn ExecutionPlan> = Arc::new(DeltaScanByAddsExec::new(
         find_files,
         ctx.table_url().clone(),
+        snapshot_state.metadata().id().to_string(),
         version,
         Arc::clone(&table_schema),
         Arc::clone(&scan_schema),
@@ -383,7 +385,6 @@ pub async fn build_delete_plan_mor(
         Some(projection),
         None,
         pushdown_filter,
-        ctx.lakehouse_table().cloned(),
         snapshot_state.load_config().catalog_managed_commits.clone(),
     ));
     let physical_condition = SchemaEvolutionPhysicalExprAdapterFactory {}
@@ -403,6 +404,7 @@ pub async fn build_delete_plan_mor(
             &sail_common_datafusion::datasource::PhysicalSinkMode::Append,
             true,
             &table_schema,
+            None,
             None,
             None,
         )?;

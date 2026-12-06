@@ -35,7 +35,7 @@ pub use action_schema::{
     COL_ACTION, ExecCommitMeta, decode_actions_and_meta_from_batch, decode_adds_from_batch,
     delta_action_schema, encode_actions,
 };
-pub use commit_exec::DeltaCommitExec;
+pub use commit_exec::{DeltaCommitExec, DeltaStagedCreate};
 pub use discovery_exec::DeltaDiscoveryExec;
 pub use dv_writer_exec::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
@@ -56,7 +56,8 @@ pub use planner::{
 pub use remove_actions_exec::DeltaRemoveActionsExec;
 pub use scan_by_adds_exec::DeltaScanByAddsExec;
 pub use write_context::{
-    DeltaCommitContext, DeltaSnapshotContext, DeltaWriteContext, prepare_delta_write_context,
+    DeltaCommitContext, DeltaSnapshotContext, DeltaTableReplacement, DeltaWriteContext,
+    prepare_delta_write_context,
 };
 pub use writer_exec::DeltaWriterExec;
 pub use writer_options::DeltaWriterExecOptions;
@@ -75,6 +76,10 @@ pub const COL_LOG_IS_REMOVE: &str = "__sail_delta_is_remove";
 /// The planner attaches this as a partition column during log scanning so downstream nodes can
 /// order actions deterministically for replay.
 pub const COL_LOG_VERSION: &str = "__sail_delta_log_version";
+
+/// Internal replay column carrying `add.stats_parsed` from Parquet checkpoints so
+/// `DeltaLogReplayExec` can reconstruct `stats_json` when `writeStatsAsJson` is disabled.
+pub const COL_LOG_STATS_PARSED: &str = "__sail_delta_stats_parsed";
 
 /// Create a `ProjectionExec` instance that reorders columns so that partition columns
 /// are placed at the end of the `RecordBatch`.

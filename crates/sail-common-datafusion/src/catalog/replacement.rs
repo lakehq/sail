@@ -36,6 +36,14 @@ pub struct TableReplacement {
     pub is_external: bool,
 }
 
+/// Catalog-reported columns and partition columns of an existing table, used only as
+/// a fallback when no `_delta_log` snapshot exists at the table's storage location yet.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct ExistingCatalogSchema {
+    pub columns: Vec<(String, DataType, bool, BTreeMap<String, String>)>,
+    pub partition_by: Vec<String>,
+}
+
 /// Publication authority captured on the driver before any replacement data is written.
 /// REST metadata is format JSON only, never the load response's access configuration.
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -87,6 +95,14 @@ impl ReplacementAuthority {
     }
 
     pub fn execution(&self) -> Option<&LakehouseExecutionContext> {
+        match self {
+            Self::Path { .. } => None,
+            Self::IcebergRestExisting { execution, .. }
+            | Self::IcebergRestStagedCreate { execution, .. }
+            | Self::IcebergMetadataLocationCas { execution, .. } => Some(execution),
+        }
+    }
+    pub fn execution_mut(&mut self) -> Option<&mut LakehouseExecutionContext> {
         match self {
             Self::Path { .. } => None,
             Self::IcebergRestExisting { execution, .. }

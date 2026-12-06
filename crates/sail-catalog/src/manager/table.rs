@@ -3,15 +3,17 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
+use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
 use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
-    BeginTableAccessRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
+    BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
+    DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest,
     LakehouseResolvedTable, LakehouseScanPlanningRequest, LakehouseScanPlanningResponse,
-    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
-    TableStorageCredentialsRequest, TableStorageCredentialsUpdate, resolve_lakehouse_table_status,
+    RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest, StagedTableReplacement,
+    TableAccessSession, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
 use crate::provider::{
@@ -19,6 +21,10 @@ use crate::provider::{
     DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
 };
 use crate::utils::match_pattern;
+
+fn owned_table<T: AsRef<str>>(table: &[T]) -> Vec<String> {
+    table.iter().map(|part| part.as_ref().to_string()).collect()
+}
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ResolvedCatalogTableReference {
@@ -100,6 +106,15 @@ impl CatalogManager {
             Err(CatalogError::NotFound(_, _)) => Ok(Some(path)),
             Err(error) => Err(error),
         }
+    }
+
+    pub fn has_lakehouse_capability<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        capability: crate::lakehouse::LakehouseCapability,
+    ) -> CatalogResult<bool> {
+        let (provider, _, _) = self.resolve_object(table)?;
+        Ok(provider.lakehouse_capabilities().contains(&capability))
     }
 
     pub(crate) fn resolve_rename_target(
@@ -209,6 +224,28 @@ impl CatalogManager {
             .await
     }
 
+    pub async fn register_staged_delta_table<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        request: RegisterStagedDeltaTableRequest,
+    ) -> CatalogResult<TableStatus> {
+        let (provider, database, name) = self.resolve_object(table)?;
+        provider
+            .register_staged_delta_table(&database, &name, request)
+            .await
+    }
+
+    pub async fn prepare_delta_in_place_replace<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        request: DeltaInPlaceReplaceRequest,
+    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
+        let (provider, database, name) = self.resolve_object(table)?;
+        provider
+            .prepare_delta_in_place_replace(&database, &name, request)
+            .await
+    }
+
     pub async fn stage_table_replacement<T: AsRef<str>>(
         &self,
         table: &[T],
@@ -283,36 +320,33 @@ impl CatalogManager {
             .await
     }
 
+    /// Like [`Self::get_lakehouse_table`], but only returns the lakehouse resolution.
     pub async fn resolve_lakehouse_table<T: AsRef<str>>(
         &self,
         table: &[T],
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<LakehouseResolvedTable> {
-        let (provider, database, name) = self.resolve_object(table)?;
-        let (_, resolved) = provider
-            .get_lakehouse_table(&database, &name, request)
-            .await?;
+        let (_, resolved) = self.get_lakehouse_table(table, request).await?;
         Ok(resolved)
     }
 
+    /// Like [`Self::resolve_lakehouse_table`], but for a table whose status is known.
     pub async fn resolve_lakehouse_table_status<T: AsRef<str>>(
         &self,
         table: &[T],
         status: &TableStatus,
         operation: sail_common_datafusion::catalog::LakehouseOperation,
     ) -> CatalogResult<LakehouseResolvedTable> {
-        let (provider, _, _) = self.resolve_object(table)?;
-        let catalog_table = table
-            .iter()
-            .map(|part| part.as_ref().to_string())
-            .collect::<Vec<_>>();
-        Ok(resolve_lakehouse_table_status(
-            provider.get_name(),
-            catalog_table,
-            status,
+        let (provider, database, name) = self.resolve_object(table)?;
+        let request = ResolveLakehouseTableRequest {
+            catalog_table: owned_table(table),
             operation,
-            &provider.lakehouse_capabilities(),
-        ))
+            requested_format: None,
+            options: vec![],
+        };
+        provider
+            .resolve_lakehouse_table(&database, &name, status, request)
+            .await
     }
 
     pub async fn plan_lakehouse_create<T: AsRef<str>>(
@@ -470,6 +504,15 @@ impl CatalogManager {
         provider
             .commit_lakehouse_table(&database, &table, request)
             .await
+    }
+
+    pub async fn commit_delta_table<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        commit: DeltaCatalogCommit,
+    ) -> CatalogResult<DeltaCommitOutcome> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider.commit_delta_table(&database, &table, commit).await
     }
 
     pub async fn get_delta_ratified_commits<T: AsRef<str>>(

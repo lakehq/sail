@@ -54,6 +54,7 @@ pub use log::{
 };
 pub use metadata::{Format, Metadata};
 pub use operation::{DeltaOperation, MergePredicate, SaveMode, WriteOverwriteScope};
+pub(crate) use properties::canonicalize_table_property_key;
 pub use properties::{
     CheckpointPolicy, DataSkippingNumIndexedCols, IsolationLevel, TableProperties,
     canonicalize_and_validate_table_properties, resolve_data_skipping_num_indexed_cols,

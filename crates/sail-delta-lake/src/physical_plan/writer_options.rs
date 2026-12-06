@@ -23,7 +23,8 @@ pub struct DeltaWriterExecOptions {
     pub change_data_row_tags: bool,
     #[serde(default)]
     pub merge_on_read: bool,
-    pub overwrite_schema: bool,
+    #[serde(default)]
+    pub overwrite_schema: Option<bool>,
     pub replace_where: Option<String>,
     #[serde(default)]
     pub generation_expressions: HashMap<String, String>,
@@ -45,7 +46,7 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
             merge_change_data_preimage: None,
             change_data_row_tags: false,
             merge_on_read: false,
-            overwrite_schema: options.overwrite_schema_enabled(),
+            overwrite_schema: options.overwrite_schema,
             replace_where: options.replace_where,
             generation_expressions: HashMap::new(),
             default_expressions: HashMap::new(),
@@ -56,6 +57,10 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
 }
 
 impl DeltaWriterExecOptions {
+    pub fn overwrite_schema_enabled(&self) -> bool {
+        self.overwrite_schema.unwrap_or(false)
+    }
+
     /// Attach column-level generation expressions resolved from the write input's
     /// logical schema.
     pub fn with_generation_expressions(

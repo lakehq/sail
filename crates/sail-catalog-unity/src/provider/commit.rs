@@ -1,0 +1,675 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Delta ratified commit ratification, ratified commit discovery, and Delta REST API
+//! update/metadata/domain-metadata translation.
+
+use std::collections::HashMap;
+
+use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
+use sail_catalog::lakehouse::{
+    DeltaCommitOutcome, DeltaRatifiedCommit, DeltaRatifiedCommitRequest,
+    DeltaRatifiedCommitResponse, resolve_lakehouse_table_status,
+};
+use sail_catalog::openapi::ApiError;
+use sail_catalog::provider::{CatalogProvider, Namespace};
+use sail_catalog::utils::quote_names_if_needed;
+use sail_common_datafusion::catalog::delta::{
+    DeltaCatalogCommit, DeltaCommitActions, DeltaDomainMetadataInfo, DeltaMetadataInfo,
+};
+
+use super::delta_api::{
+    ResolvedDeltaCommitApi, delta_not_found_error, delta_protocol, retry_after_header,
+};
+use super::{UnityCatalogProvider, ensure_table_access, legacy_error_code, request_error};
+use crate::legacy_commit::{DeltaStructSchema, legacy_commit_metadata};
+use crate::{delta_gen, r#gen};
+
+/// Maximum number of pages read from the legacy Preview `get_commits` endpoint for a single
+/// ratified-commit range request.
+const MAX_COMMIT_PAGES: usize = 10_000;
+
+impl UnityCatalogProvider {
+    pub(super) async fn commit_delta_table_impl(
+        &self,
+        database: &Namespace,
+        table: &str,
+        commit: DeltaCatalogCommit,
+    ) -> CatalogResult<DeltaCommitOutcome> {
+        let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
+        let (status, error_type, error, retry_after, unpublished_commit_limit, request_failed) =
+            match self
+                .resolve_delta_commit_api(&catalog_name, Some((&schema_name, table)))
+                .await?
+            {
+                ResolvedDeltaCommitApi::V1 { .. } => {
+                    let request = delta_update_table_request(commit)?;
+                    match self
+                        .send_delta_with_auth_refresh(|client| {
+                            let catalog_name = catalog_name.clone();
+                            let schema_name = schema_name.clone();
+                            let table = table.to_string();
+                            let request = request.clone();
+                            async move {
+                                client
+                                    .update_table(catalog_name, schema_name, table, request)
+                                    .await
+                            }
+                        })
+                        .await?
+                    {
+                        Ok(_) => return Ok(DeltaCommitOutcome::Committed),
+                        Err(e) => (
+                            e.status(),
+                            e.error_type().map(str::to_string),
+                            e.to_string(),
+                            retry_after_header(e.headers()),
+                            e.error_type() == Some("ResourceExhaustedException"),
+                            matches!(&e, ApiError::Request(req) if !req.is_builder()),
+                        ),
+                    }
+                }
+                ResolvedDeltaCommitApi::Preview => {
+                    let legacy_commit = legacy_delta_commit(commit)?;
+                    match self
+                        .send_legacy_with_auth_refresh(|client| {
+                            let legacy_commit = legacy_commit.clone();
+                            async move { client.commit(legacy_commit).await }
+                        })
+                        .await?
+                    {
+                        Ok(_) => return Ok(DeltaCommitOutcome::Committed),
+                        Err(e) => {
+                            let error_code = legacy_error_code(&e);
+                            let unpublished = error_code.as_deref() == Some("RESOURCE_EXHAUSTED");
+                            (
+                                e.status(),
+                                error_code,
+                                e.to_string(),
+                                retry_after_header(e.headers()),
+                                unpublished,
+                                matches!(&e, ApiError::Request(req) if !req.is_builder()),
+                            )
+                        }
+                    }
+                }
+            };
+        match status {
+            // The commit is accepted by the server if the status code indicates success,
+            // even if the response body cannot be deserialized.
+            // The OSS Unity Catalog server currently returns a plain "200 OK" body
+            // for legacy Delta commits even though the OpenAPI spec declares a JSON response.
+            // Such responses are considered unknown errors since JSON deserialization fails.
+            Some(s) if s.is_success() => Ok(DeltaCommitOutcome::Committed),
+            Some(reqwest::StatusCode::CONFLICT) => Ok(DeltaCommitOutcome::Conflict(format!(
+                "Unity Catalog Delta commit conflict: {error}"
+            ))),
+            // The table or the commit endpoint does not exist, so the commit is not ratified.
+            Some(reqwest::StatusCode::NOT_FOUND) => Err(CatalogError::CommitRejected(format!(
+                "Unity Catalog did not find the table of the Delta commit, \
+                 which may have been dropped or replaced: {error}"
+            ))),
+            // The server refuses new commits until the ratified commits of the table are
+            // published, which is not the same as a request that the server throttles.
+            Some(reqwest::StatusCode::TOO_MANY_REQUESTS) if unpublished_commit_limit => {
+                Ok(DeltaCommitOutcome::BackfillRequired(format!(
+                    "Unity Catalog Delta commit refused until ratified commits are published: {error}"
+                )))
+            }
+            Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => Ok(DeltaCommitOutcome::Throttled {
+                message: format!("Unity Catalog Delta commit rate limited: {error}"),
+                retry_after,
+            }),
+            // Request timeout is ambiguous: the server may have ratified the commit.
+            Some(reqwest::StatusCode::REQUEST_TIMEOUT) => Ok(DeltaCommitOutcome::Unknown(format!(
+                "Failed to commit Delta table to Unity Catalog: {error}"
+            ))),
+            // Deterministic 4xx (other than 404/408/409/429) and 501 mean the server refused
+            // the commit before ratification.
+            Some(s) if s.is_client_error() || s == reqwest::StatusCode::NOT_IMPLEMENTED => {
+                Err(request_error(
+                    Some(s),
+                    error_type.as_deref(),
+                    format!("Failed to commit Delta table to Unity Catalog: {error}"),
+                ))
+            }
+            // The server may have ratified the commit when it reports a server error or
+            // another status that is not documented for the request, and when the request
+            // fails over the wire without a response (timeout or network error).
+            Some(_) => Ok(DeltaCommitOutcome::Unknown(format!(
+                "Failed to commit Delta table to Unity Catalog: {error}"
+            ))),
+            None if request_failed => Ok(DeltaCommitOutcome::Unknown(format!(
+                "Failed to commit Delta table to Unity Catalog: {error}"
+            ))),
+            // The request was not sent (e.g. signing error or local request builder error).
+            _ => Err(CatalogError::External(format!(
+                "Failed to commit Delta table to Unity Catalog: {error}"
+            ))),
+        }
+    }
+
+    pub(super) async fn get_delta_ratified_commits_impl(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: DeltaRatifiedCommitRequest,
+    ) -> CatalogResult<DeltaRatifiedCommitResponse> {
+        let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
+        let resolved_api = self
+            .resolve_delta_commit_api(&catalog_name, Some((&schema_name, table)))
+            .await?;
+        let identity = &request.context.table_identity;
+        match resolved_api {
+            ResolvedDeltaCommitApi::V1 { probed_table } => {
+                // On V1, `load_table` only needs `table_id` (to verify `table_uuid`), so
+                // skip legacy `GET /tables` even when `table_uri` is absent.
+                let table_id = match identity.table_id.as_deref().filter(|id| !id.is_empty()) {
+                    Some(table_id) => table_id.to_string(),
+                    None => {
+                        let status = self.get_table(database, table).await?;
+                        ensure_table_access(&status)?;
+                        resolve_lakehouse_table_status(
+                            self.get_name(),
+                            request.context.catalog_table.clone(),
+                            &status,
+                            request.context.operation,
+                            &self.lakehouse_capabilities(),
+                        )
+                        .execution
+                        .table_identity
+                        .table_id
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| {
+                            CatalogError::InvalidArgument(format!(
+                                "Unity Catalog Delta table `{table}` has no table ID"
+                            ))
+                        })?
+                    }
+                };
+                let result = self
+                    .load_table_or_probed(probed_table, &catalog_name, &schema_name, table)
+                    .await?;
+                match result {
+                    Ok(response) => {
+                        let mut commits =
+                            delta_ratified_commits_from_load_table(response, table, &table_id)?;
+                        // The server returns every ratified commit that is not reported
+                        // as published, without version filtering.
+                        commits.commits.retain(|commit| {
+                            commit.version >= request.start_version
+                                && request.end_version.is_none_or(|end| commit.version <= end)
+                        });
+                        Ok(commits)
+                    }
+                    Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => Err(
+                        delta_not_found_error(&e, &catalog_name, &schema_name, Some(table)),
+                    ),
+                    Err(e) => Err(request_error(
+                        e.status(),
+                        e.error_type(),
+                        format!("Failed to get Delta commits from Unity Catalog: {e}"),
+                    )),
+                }
+            }
+            ResolvedDeltaCommitApi::Preview => {
+                let (table_id, table_uri) = match (
+                    identity.table_id.as_deref().filter(|id| !id.is_empty()),
+                    identity.table_uri.as_deref().filter(|uri| !uri.is_empty()),
+                ) {
+                    (Some(table_id), Some(table_uri)) => {
+                        (table_id.to_string(), table_uri.to_string())
+                    }
+                    _ => {
+                        let status = self.get_table(database, table).await?;
+                        ensure_table_access(&status)?;
+                        let resolved_identity = resolve_lakehouse_table_status(
+                            self.get_name(),
+                            request.context.catalog_table.clone(),
+                            &status,
+                            request.context.operation,
+                            &self.lakehouse_capabilities(),
+                        )
+                        .execution
+                        .table_identity;
+                        let table_id = resolved_identity
+                            .table_id
+                            .filter(|id| !id.is_empty())
+                            .ok_or_else(|| {
+                                CatalogError::InvalidArgument(format!(
+                                    "Unity Catalog Delta table `{table}` has no table ID"
+                                ))
+                            })?;
+                        let table_uri = resolved_identity
+                            .table_uri
+                            .filter(|uri| !uri.is_empty())
+                            .ok_or_else(|| {
+                                CatalogError::InvalidArgument(format!(
+                                    "Unity Catalog Delta table `{table}` has no location"
+                                ))
+                            })?;
+                        (table_id, table_uri)
+                    }
+                };
+                self.get_preview_ratified_commits(
+                    &catalog_name,
+                    &schema_name,
+                    table,
+                    &table_id,
+                    &table_uri,
+                    &request,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Paginates Preview `GET /delta/preview/commits` so callers always receive the full
+    /// `[start_version, end_version]` range up to page 1's `latest_table_version`.
+    async fn get_preview_ratified_commits(
+        &self,
+        catalog_name: &str,
+        schema_name: &str,
+        table: &str,
+        table_id: &str,
+        table_uri: &str,
+        request: &DeltaRatifiedCommitRequest,
+    ) -> CatalogResult<DeltaRatifiedCommitResponse> {
+        let mut next_start = request.start_version;
+        let end_version = request.end_version;
+        let mut pinned_latest: Option<i64> = None;
+        let mut pinned_end: Option<i64> = end_version;
+        let mut all_commits: Vec<DeltaRatifiedCommit> = Vec::new();
+        let mut pages = 0usize;
+
+        loop {
+            if pages >= MAX_COMMIT_PAGES {
+                return Err(CatalogError::External(format!(
+                    "Failed to get Delta commits from Unity Catalog: the server returned more \
+                     than {MAX_COMMIT_PAGES} commit pages"
+                )));
+            }
+            pages = pages.saturating_add(1);
+
+            let legacy_request = r#gen::DeltaGetCommits {
+                end_version: pinned_end,
+                start_version: next_start,
+                table_id: table_id.to_string(),
+                table_uri: table_uri.to_string(),
+            };
+            let page = match self
+                .send_legacy_with_resends(|client| {
+                    let legacy_request = legacy_request.clone();
+                    async move { client.get_commits(legacy_request).await }
+                })
+                .await?
+            {
+                Ok(response) => response.inner,
+                Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                    return Err(CatalogError::NotFound(
+                        CatalogObject::Table,
+                        quote_names_if_needed(&[catalog_name, schema_name, table]),
+                    ));
+                }
+                Err(e) => {
+                    return Err(request_error(
+                        e.status(),
+                        legacy_error_code(&e).as_deref(),
+                        format!("Failed to get Delta commits from Unity Catalog: {e}"),
+                    ));
+                }
+            };
+
+            let latest_table_version = *pinned_latest.get_or_insert(page.latest_table_version);
+            let effective_end =
+                end_version.map_or(latest_table_version, |end| end.min(latest_table_version));
+            pinned_end = Some(effective_end);
+
+            if page.commits.is_empty() {
+                break;
+            }
+
+            let Some(page_max) = page.commits.iter().map(|c| c.version).max() else {
+                break;
+            };
+            if page_max < next_start {
+                return Err(CatalogError::External(format!(
+                    "Failed to get Delta commits from Unity Catalog: non-progressing commit \
+                     page with max version {page_max} < requested start version {next_start}"
+                )));
+            }
+
+            for commit in page.commits {
+                if commit.version >= next_start && commit.version <= effective_end {
+                    all_commits.push(DeltaRatifiedCommit {
+                        version: commit.version,
+                        timestamp: commit.timestamp,
+                        file_name: commit.file_name,
+                        file_size: commit.file_size,
+                        file_modification_timestamp: commit.file_modification_timestamp,
+                    });
+                }
+            }
+
+            if page_max >= effective_end {
+                break;
+            }
+            next_start = page_max.checked_add(1).ok_or_else(|| {
+                CatalogError::External(
+                    "Failed to get Delta commits from Unity Catalog: commit version overflow"
+                        .to_string(),
+                )
+            })?;
+        }
+
+        all_commits.sort_by_key(|commit| commit.version);
+        Ok(DeltaRatifiedCommitResponse {
+            latest_table_version: pinned_latest.unwrap_or(-1),
+            commits: all_commits,
+        })
+    }
+}
+
+/// Converts the table loaded via the Delta REST API to its latest version and all its
+/// ratified commits that are not reported as published, in ascending version order.
+pub(super) fn delta_ratified_commits_from_load_table(
+    response: delta_gen::DeltaLoadTableResponse,
+    table: &str,
+    table_id: &str,
+) -> CatalogResult<DeltaRatifiedCommitResponse> {
+    let actual_table_id = response.metadata.table_uuid.as_str();
+    if !actual_table_id.eq_ignore_ascii_case(table_id) {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Unity Catalog Delta table id mismatch for `{table}`: expected `{table_id}`, got `{actual_table_id}`"
+        )));
+    }
+    if let Some(version) = response.latest_table_version
+        && version < -1
+    {
+        return Err(CatalogError::External(format!(
+            "Unity Catalog returned an invalid latest table version {version} for Delta table `{table}`"
+        )));
+    }
+    let commits = response.commits.unwrap_or_default();
+    // A response without `latest-table-version` uses the version of its latest commit when
+    // unbackfilled commits are present, and `-1` (no tracked latest version, matching
+    // upstream Delta's `UCDeltaTokenBasedRestClient`) when empty.
+    let latest_table_version = response
+        .latest_table_version
+        .or_else(|| commits.iter().map(|commit| commit.version).max())
+        .unwrap_or(-1);
+    let mut commits = commits
+        .into_iter()
+        .map(|commit| DeltaRatifiedCommit {
+            version: commit.version,
+            timestamp: commit.timestamp,
+            file_name: commit.file_name,
+            file_size: commit.file_size,
+            file_modification_timestamp: commit.file_modification_timestamp,
+        })
+        .collect::<Vec<_>>();
+    commits.sort_by_key(|commit| commit.version);
+    Ok(DeltaRatifiedCommitResponse {
+        latest_table_version,
+        commits,
+    })
+}
+
+/// Converts a Delta commit directly to a typed [`r#gen::DeltaCommit`] of the legacy Delta
+/// commit API without `serde_json::Value` round-tripping.
+fn legacy_delta_commit(commit: DeltaCatalogCommit) -> CatalogResult<r#gen::DeltaCommit> {
+    let DeltaCatalogCommit {
+        table_id,
+        table_uri,
+        commit_info,
+        latest_backfilled_version,
+        delta_log,
+    } = commit;
+    if commit_info.is_none() && latest_backfilled_version.is_none() {
+        return Err(CatalogError::InvalidArgument(
+            "Unity Catalog Delta commit requires commit_info or latest_backfilled_version"
+                .to_string(),
+        ));
+    }
+    let metadata = delta_log
+        .metadata
+        .as_ref()
+        .map(legacy_commit_metadata)
+        .transpose()?
+        .map(Box::new);
+    Ok(r#gen::DeltaCommit {
+        table_id,
+        table_uri,
+        commit_info: commit_info.map(|info| {
+            Box::new(r#gen::DeltaCommitInfo {
+                version: info.version,
+                timestamp: info.timestamp,
+                file_name: info.file_name,
+                file_size: info.file_size,
+                file_modification_timestamp: info.file_modification_timestamp,
+            })
+        }),
+        latest_backfilled_version,
+        metadata,
+        uniform: None,
+    })
+}
+
+/// Converts a Delta commit to an update table request of the Delta REST API.
+/// The changes of the commit to the metadata and the protocol of the table are sent with
+/// the commit, so that the table in the catalog stays consistent with the Delta log.
+fn delta_update_table_request(
+    commit: DeltaCatalogCommit,
+) -> CatalogResult<delta_gen::DeltaUpdateTableRequest> {
+    let DeltaCatalogCommit {
+        table_id,
+        table_uri: _,
+        commit_info,
+        latest_backfilled_version,
+        delta_log,
+    } = commit;
+    let mut updates = Vec::new();
+    // Emit `SetLatestBackfilledVersion` before `AddCommit` so the server can free
+    // unpublished-commit capacity before ratifying the new commit.
+    if let Some(latest_published_version) = latest_backfilled_version {
+        updates.push(delta_gen::DeltaTableUpdate::SetLatestBackfilledVersion {
+            latest_published_version,
+        });
+    }
+    if let Some(commit_info) = commit_info {
+        updates.push(delta_gen::DeltaTableUpdate::AddCommit {
+            commit: Box::new(delta_gen::DeltaCommit {
+                version: commit_info.version,
+                timestamp: commit_info.timestamp,
+                file_name: commit_info.file_name,
+                file_size: commit_info.file_size,
+                file_modification_timestamp: commit_info.file_modification_timestamp,
+            }),
+            uniform: None,
+        });
+    }
+    let DeltaCommitActions {
+        metadata,
+        base_metadata,
+        protocol,
+        base_protocol,
+        domain_metadata,
+    } = delta_log;
+    match (metadata, base_metadata) {
+        (Some(metadata), Some(base)) if metadata == base => {}
+        (Some(metadata), Some(base)) => delta_metadata_updates(&base, &metadata, &mut updates)?,
+        (Some(_), None) => {
+            return Err(CatalogError::InvalidArgument(
+                "Unity Catalog Delta commit that changes the table metadata expects the current table metadata"
+                    .to_string(),
+            ));
+        }
+        (None, _) => {}
+    }
+    if let Some(protocol) = protocol.filter(|protocol| base_protocol.as_ref() != Some(protocol)) {
+        updates.push(delta_gen::DeltaTableUpdate::SetProtocol {
+            protocol: Box::new(delta_protocol(protocol)),
+        });
+    }
+    delta_domain_metadata_updates(&domain_metadata, &mut updates)?;
+    if updates.is_empty() {
+        return Err(CatalogError::InvalidArgument(
+            "Unity Catalog Delta commit requires commit_info or latest_backfilled_version"
+                .to_string(),
+        ));
+    }
+    Ok(delta_gen::DeltaUpdateTableRequest {
+        requirements: vec![delta_gen::DeltaTableRequirement::AssertTableUuid { uuid: table_id }],
+        updates,
+    })
+}
+
+/// Adds the updates of the Delta REST API for the differences between two metadata actions
+/// of the Delta log.
+fn delta_metadata_updates(
+    base: &DeltaMetadataInfo,
+    metadata: &DeltaMetadataInfo,
+    updates: &mut Vec<delta_gen::DeltaTableUpdate>,
+) -> CatalogResult<()> {
+    let base_schema = DeltaStructSchema::parse(&base.schema_string)?;
+    let new_schema = DeltaStructSchema::parse(&metadata.schema_string)?;
+    if base_schema != new_schema {
+        updates.push(delta_gen::DeltaTableUpdate::SetColumns {
+            columns: Box::new(new_schema.to_delta_wire_json()),
+        });
+    }
+    if base.partition_columns != metadata.partition_columns {
+        updates.push(delta_gen::DeltaTableUpdate::SetPartitionColumns {
+            partition_columns: metadata.partition_columns.clone(),
+        });
+    }
+    if base.description != metadata.description {
+        updates.push(delta_gen::DeltaTableUpdate::SetTableComment {
+            comment: metadata.description.clone().unwrap_or_default(),
+        });
+    }
+    // The properties that the catalog derives are not table properties.
+    let properties = |metadata: &DeltaMetadataInfo| {
+        metadata
+            .configuration
+            .iter()
+            .filter(|(key, _)| !is_delta_derived_property(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<HashMap<_, _>>()
+    };
+    let base_properties = properties(base);
+    let mut new_properties = properties(metadata);
+    let mut removals = base_properties
+        .keys()
+        .filter(|key| !new_properties.contains_key(*key))
+        .cloned()
+        .collect::<Vec<_>>();
+    removals.sort();
+    new_properties.retain(|key, value| base_properties.get(key) != Some(value));
+    if !new_properties.is_empty() {
+        updates.push(delta_gen::DeltaTableUpdate::SetProperties {
+            updates: new_properties,
+        });
+    }
+    if !removals.is_empty() {
+        updates.push(delta_gen::DeltaTableUpdate::RemoveProperties { removals });
+    }
+    Ok(())
+}
+
+enum DomainUpdate<T> {
+    Unchanged,
+    Set(T),
+    Removed,
+}
+
+/// Adds the updates of the Delta REST API for the domain metadata actions of a Delta commit.
+/// The catalog keeps the row tracking and clustering domains only.
+fn delta_domain_metadata_updates(
+    domain_metadata: &[DeltaDomainMetadataInfo],
+    updates: &mut Vec<delta_gen::DeltaTableUpdate>,
+) -> CatalogResult<()> {
+    let mut row_tracking = DomainUpdate::Unchanged;
+    let mut clustering = DomainUpdate::Unchanged;
+    let invalid = |domain: &str, e: serde_json::Error| {
+        CatalogError::InvalidArgument(format!(
+            "Invalid Delta commit payload: configuration of domain {domain}: {e}"
+        ))
+    };
+    for DeltaDomainMetadataInfo {
+        domain,
+        configuration,
+        removed,
+    } in domain_metadata
+    {
+        if *removed {
+            // The catalog keeps only these domains and refuses the removal of any other.
+            match domain.as_str() {
+                "delta.rowTracking" => row_tracking = DomainUpdate::Removed,
+                "delta.clustering" => clustering = DomainUpdate::Removed,
+                _ => {}
+            }
+        } else if domain == "delta.rowTracking" {
+            row_tracking = DomainUpdate::Set(
+                serde_json::from_str::<delta_gen::DeltaRowTrackingDomainMetadata>(configuration)
+                    .map_err(|e| invalid(domain, e))?,
+            );
+        } else if domain == "delta.clustering" {
+            clustering = DomainUpdate::Set(
+                serde_json::from_str::<delta_gen::DeltaClusteringDomainMetadata>(configuration)
+                    .map_err(|e| invalid(domain, e))?,
+            );
+        } else {
+            return Err(CatalogError::NotSupported(format!(
+                "Unity Catalog Delta commit that sets the metadata domain {domain}"
+            )));
+        }
+    }
+
+    let mut removals = Vec::new();
+    let set_row_tracking = match row_tracking {
+        DomainUpdate::Unchanged => None,
+        DomainUpdate::Set(value) => Some(Box::new(value)),
+        DomainUpdate::Removed => {
+            removals.push("delta.rowTracking".to_string());
+            None
+        }
+    };
+    let set_clustering = match clustering {
+        DomainUpdate::Unchanged => None,
+        DomainUpdate::Set(value) => Some(Box::new(value)),
+        DomainUpdate::Removed => {
+            removals.push("delta.clustering".to_string());
+            None
+        }
+    };
+    if set_row_tracking.is_some() || set_clustering.is_some() {
+        updates.push(delta_gen::DeltaTableUpdate::SetDomainMetadata {
+            updates: Box::new(delta_gen::DeltaDomainMetadataUpdates {
+                delta_clustering: set_clustering,
+                delta_row_tracking: set_row_tracking,
+            }),
+        });
+    }
+    if !removals.is_empty() {
+        updates.push(delta_gen::DeltaTableUpdate::RemoveDomainMetadata { domains: removals });
+    }
+    Ok(())
+}
+
+/// Whether the catalog derives the table property from the protocol, the domain metadata,
+/// or the commits of the Delta table, so that it is never set or removed by a commit.
+/// The server refuses a commit that sets or removes one of these properties.
+pub(super) fn is_delta_derived_property(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.starts_with("delta.feature.")
+        || matches!(
+            key.as_str(),
+            "delta.minreaderversion"
+                | "delta.minwriterversion"
+                | "clusteringcolumns"
+                | "delta.clusteringcolumns"
+                | "delta.rowtracking.rowidhighwatermark"
+                | "delta.lastupdateversion"
+                | "delta.lastcommittimestamp"
+        )
+}

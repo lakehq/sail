@@ -28,6 +28,27 @@ fn explicit_column_mapping_mode(
         .and_then(|mode| ColumnMappingMode::try_from(mode.as_str()).ok())
 }
 
+/// Returns the clustering columns set by the last `delta.clustering` domain metadata action
+/// in `actions`, `Some(vec![])` if removed, or `None` if absent.
+pub(crate) fn clustering_columns_from_actions(
+    actions: &[CommitAction],
+) -> DeltaResult<Option<Vec<Vec<String>>>> {
+    let Some(domain) = actions.iter().rev().find_map(|action| match action {
+        CommitAction::DomainMetadata(domain) if domain.domain == CLUSTERING_DOMAIN_NAME => {
+            Some(domain)
+        }
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    if domain.removed {
+        return Ok(Some(vec![]));
+    }
+    Ok(Some(
+        ClusteringDomain::from_configuration(&domain.configuration)?.clustering_columns,
+    ))
+}
+
 /// Validates clustering protocol, partitioning, and enablement constraints for a write target.
 ///
 /// Returns `Ok(false)` when `protocol` does not enable the `clustering` writer feature, and
@@ -259,7 +280,7 @@ mod tests {
             replace_operation.read_whole_table(),
         )?;
         let err = ConflictChecker::new(
-            replace_txn,
+            &replace_txn,
             winning_clustering_update(),
             Some(&replace_operation),
         )
@@ -289,7 +310,7 @@ mod tests {
             overwrite_operation.read_whole_table(),
         )?;
         let err = ConflictChecker::new(
-            overwrite_txn,
+            &overwrite_txn,
             winning_clustering_update(),
             Some(&overwrite_operation),
         )
@@ -323,7 +344,7 @@ mod tests {
             delete_operation.read_whole_table(),
         )?;
         ConflictChecker::new(
-            delete_txn,
+            &delete_txn,
             winning_clustering_update(),
             Some(&delete_operation),
         )
