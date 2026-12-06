@@ -90,20 +90,14 @@ fn annotate_schema(schema: &StructType, physical_name: fn(&StructField) -> Strin
     StructType::try_new(annotated_fields).unwrap_or_else(|_| empty_struct_type())
 }
 
-/// Returns the schema with only the column mapping metadata (id + physicalName) of the
-/// fields, so that merging it with `annotate_new_fields_for_column_mapping` adds the
-/// column mapping and nothing else.
+/// Returns the schema retaining only field-level column mapping metadata (`id` and
+/// `physicalName`), used by `create_metadata_matches` when comparing catalog-managed
+/// schemas while ignoring non-column-mapping field metadata.
 pub fn column_mapping_metadata_only(schema: &StructType) -> StructType {
     retain_field_metadata(schema, &|key| {
         key == ColumnMetadataKey::ColumnMappingId.as_ref()
             || key == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref()
     })
-}
-
-/// Returns the schema without the column mapping metadata of the fields, including the
-/// Parquet field IDs.
-pub fn without_column_mapping_metadata(schema: &StructType) -> StructType {
-    retain_field_metadata(schema, &|key| !is_column_mapping_metadata_key(key))
 }
 
 fn retain_field_metadata(schema: &StructType, keep: &dyn Fn(&str) -> bool) -> StructType {

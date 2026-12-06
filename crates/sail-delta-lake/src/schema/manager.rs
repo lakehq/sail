@@ -316,8 +316,11 @@ pub(crate) fn protocol_for_existing_table(
             || key.eq_ignore_ascii_case("delta.minWriterVersion")
     });
     let desired = protocol_for_metadata_with_base(metadata, Some(existing))?;
-    let desired =
-        avoid_stable_type_widening_auto_upgrade_for_preview_tables(existing, &desired, configuration);
+    let desired = avoid_stable_type_widening_auto_upgrade_for_preview_tables(
+        existing,
+        &desired,
+        configuration,
+    );
     if !has_explicit_min_version && protocol_satisfies_features(existing, &desired) {
         return Ok((existing.clone(), false));
     }
@@ -1481,7 +1484,8 @@ mod tests {
     }
 
     #[test]
-    fn append_only_protocol_upgrade_respects_legacy_and_table_feature_versions() -> DeltaResult<()> {
+    fn append_only_protocol_upgrade_respects_legacy_and_table_feature_versions() -> DeltaResult<()>
+    {
         let metadata = metadata_for_create_with_struct_type(
             StructType::try_new([StructField::nullable("id", DataType::INTEGER)])?,
             vec![],
@@ -1489,13 +1493,17 @@ mod tests {
             HashMap::from([("delta.appendOnly".to_string(), "true".to_string())]),
         )?;
 
-        let (legacy_v2, upgraded) =
-            super::protocol_for_existing_table(&crate::spec::Protocol::new(1, 2, None, None), &metadata)?;
+        let (legacy_v2, upgraded) = super::protocol_for_existing_table(
+            &crate::spec::Protocol::new(1, 2, None, None),
+            &metadata,
+        )?;
         assert!(!upgraded);
         assert_eq!(legacy_v2, crate::spec::Protocol::new(1, 2, None, None));
 
-        let (upgraded_v1, upgraded) =
-            super::protocol_for_existing_table(&crate::spec::Protocol::new(1, 1, None, None), &metadata)?;
+        let (upgraded_v1, upgraded) = super::protocol_for_existing_table(
+            &crate::spec::Protocol::new(1, 1, None, None),
+            &metadata,
+        )?;
         assert!(upgraded);
         assert_eq!(upgraded_v1.min_writer_version(), 7);
         assert!(upgraded_v1.has_writer_feature(&TableFeature::AppendOnly));

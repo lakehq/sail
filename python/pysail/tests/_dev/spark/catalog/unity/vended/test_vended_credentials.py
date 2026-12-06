@@ -156,14 +156,16 @@ def test_vended_credentials_are_replaced_before_they_expire(
     table = _table()
     spark.sql(f"CREATE TABLE {table} USING DELTA AS SELECT 1 AS id")
     prefix = _prefix(vended_unity_url, table)
-    # Sail replaces a credential that expires within 5 minutes, at most once in 30 seconds.
-    vended_storage.reported_lifetime = timedelta(seconds=310)
+    # Sail proactively replaces expiring credentials once age >= min(30s, ttl/4)
+    # and remaining <= min(300s, ttl/2). With a 30s reported lifetime, refresh
+    # triggers after 15s while ~14s remain before expiry.
+    vended_storage.reported_lifetime = timedelta(seconds=30)
     try:
         mark = _mark(vended_storage)
         assert new_session.sql(f"SELECT * FROM {table}").collect() == [(1,)]
         first, _ = _usage(vended_storage, prefix, mark)
         assert len(first) == 1
-        time.sleep(31)
+        time.sleep(16)
         deadline = time.monotonic() + 30
         while True:
             mark = _mark(vended_storage)

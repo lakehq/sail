@@ -25,7 +25,7 @@ pub(crate) use manager::{
 pub use mapping::{
     ColumnMappingBase, annotate_new_fields_for_column_mapping, annotate_schema_for_column_mapping,
     assign_column_mapping, column_mapping_metadata_only, column_mapping_mode,
-    compute_max_column_id, without_column_mapping_metadata,
+    compute_max_column_id,
 };
 pub(crate) use mapping::{
     effective_column_mapping_mode, effective_column_mapping_mode_arrow,

@@ -158,7 +158,7 @@ pub enum DeltaError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
-    #[error(transparent)]
+    #[error("{0}")]
     ObjectStore(#[from] ObjectStoreError),
 
     #[error(transparent)]

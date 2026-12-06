@@ -1021,19 +1021,6 @@ impl CatalogProvider for UnityCatalogProvider {
         ]
     }
 
-    async fn get_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
-        let status = self.get_table(database, table).await?;
-        let resolved = self
-            .resolve_lakehouse_table(database, table, &status, request)
-            .await?;
-        Ok((status, resolved))
-    }
-
     async fn resolve_lakehouse_table(
         &self,
         database: &Namespace,
@@ -1267,9 +1254,9 @@ pub(super) fn legacy_error_code<E>(error: &ApiError<E>) -> Option<String> {
 /// the data of materialized views, streaming tables, and foreign tables.
 /// Such objects are still returned as catalog metadata.
 pub(super) fn ensure_table_access(status: &TableStatus) -> CatalogResult<()> {
-    let table_type = status.catalog_metadata_value("table_type").or_else(|| {
-        matches!(status.kind, TableKind::View { .. }).then_some("VIEW")
-    });
+    let table_type = status
+        .catalog_metadata_value("table_type")
+        .or_else(|| matches!(status.kind, TableKind::View { .. }).then_some("VIEW"));
     if let Some(table_type) = table_type
         && (table_type.eq_ignore_ascii_case("VIEW")
             || table_type.eq_ignore_ascii_case("MATERIALIZED_VIEW")

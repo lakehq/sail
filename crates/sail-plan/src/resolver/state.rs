@@ -6,9 +6,8 @@ use datafusion_common::arrow::datatypes::{Field, FieldRef, Schema};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue, TableReference};
 use datafusion_expr::{Expr, LogicalPlan, TableSource};
-use sail_catalog::lakehouse::LakehouseResolvedTable;
+use sail_catalog::lakehouse::{LakehouseResolvedTable, catalog_table_id};
 use sail_common::spec;
-use sail_common_datafusion::catalog::delta::unity_table_id_value;
 use sail_common_datafusion::catalog::lakehouse::CatalogTableIdentity;
 use sail_common_datafusion::catalog::{TableKind, TableStatus};
 use sail_common_datafusion::datasource::LakeSnapshotPins;
@@ -771,28 +770,9 @@ impl PlanResolverState {
         resolved: LakehouseResolvedTable,
     ) -> CatalogTableLookup {
         let (format, unity_table_id) = match &status.kind {
-            TableKind::Table {
-                format, properties, ..
-            } => (
-                Some(format.to_ascii_lowercase()),
-                status
-                    .catalog_metadata_value("table_id")
-                    .filter(|value| !value.is_empty())
-                    .or_else(|| {
-                        unity_table_id_value(
-                            status
-                                .catalog_metadata
-                                .iter()
-                                .map(|(k, v)| (k.as_str(), v.as_str())),
-                        )
-                    })
-                    .or_else(|| {
-                        unity_table_id_value(
-                            properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-                        )
-                    })
-                    .map(ToString::to_string),
-            ),
+            TableKind::Table { format, .. } => {
+                (Some(format.to_ascii_lowercase()), catalog_table_id(&status))
+            }
             _ => (None, None),
         };
         let key = SharedCatalogTableKey {

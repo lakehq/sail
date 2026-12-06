@@ -22,8 +22,8 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr
 use futures::stream::{self, StreamExt};
 use sail_catalog::lakehouse::RegisterStagedDeltaTableRequest;
 use sail_catalog::manager::CatalogManager;
+use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::catalog::delta::{DeltaCatalogManaged, DeltaCreatedVersion};
-use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext};
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::error::NonRetryableError;
@@ -43,7 +43,10 @@ use crate::spec::{
     ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata, MetadataValue, SaveMode,
     StructField, StructType, WriteOverwriteScope, update_materialized_row_tracking_column_names,
 };
-use crate::table::{create_delta_table_with_object_store, open_catalog_table, open_table_error};
+use crate::table::{
+    create_delta_table_with_object_store, open_catalog_table, open_table_error,
+    resolved_delta_catalog_context,
+};
 use crate::transaction::{CommitBuilder, CommitProperties, FinalizedCommit, OperationMetrics};
 
 const METRIC_NUM_COMMIT_RETRIES: &str = "num_commit_retries";
@@ -699,12 +702,12 @@ impl ExecutionPlan for DeltaCommitExec {
 
             let catalog_managed_table = match lakehouse_table.as_ref() {
                 Some(lakehouse_table)
-                    if lakehouse_table.commit == CommitAuthority::DeltaRatifiedCommit
+                    if resolved_delta_catalog_context(Some(lakehouse_table)).is_some()
                         && staged_create.is_none()
-                        && lakehouse_table
-                            .delta
-                            .as_ref()
-                            .is_none_or(|state| state.catalog_managed != DeltaCatalogManaged::No) =>
+                        && (table_exists
+                            || lakehouse_table.delta.as_ref().is_none_or(|state| {
+                                state.catalog_managed != DeltaCatalogManaged::No
+                            })) =>
                 {
                     Self::load_catalog_managed_table(&context, lakehouse_table).await?
                 }

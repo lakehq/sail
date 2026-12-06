@@ -15,7 +15,7 @@ use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaCatalogState, DeltaMetadataInfo, DeltaProtocolInfo,
 };
-pub(super) use sail_common_datafusion::utils::retry::parse_retry_after;
+use sail_common_datafusion::utils::retry::parse_retry_after;
 use tokio::sync::OnceCell;
 
 use super::commit::delta_ratified_commits_from_load_table;
@@ -82,7 +82,7 @@ pub(super) fn retry_after_header(headers: Option<&reqwest::header::HeaderMap>) -
 
 /// Computes an exponential backoff duration with small jitter (`0.75..=1.0` of the nominal
 /// schedule) so concurrent callers do not synchronize retries.
-pub(super) fn jittered_backoff(resends: u32) -> Duration {
+fn jittered_backoff(resends: u32) -> Duration {
     sail_common_datafusion::utils::retry::jittered_backoff(
         LOAD_TABLE_RESEND_BACKOFF,
         resends,
@@ -118,32 +118,6 @@ fn transient_failure_delay<E>(error: &ApiError<E>, resends: u32) -> Option<Durat
         retry_after,
         MAX_RETRY_AFTER,
     ))
-}
-
-/// Sends an idempotent read request again after a transient failure.
-pub(super) async fn get_with_resends<T, E, F, Fut>(mut load: F) -> Result<T, ApiError<E>>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, ApiError<E>>>,
-{
-    let mut resends = 0u32;
-    let mut timeout_resends = 0u32;
-    loop {
-        let result = load().await;
-        if let Err(error) = &result
-            && resends < MAX_LOAD_TABLE_RESENDS
-            && let Some(delay) = transient_failure_delay(error, resends)
-        {
-            let timeout = matches!(error, ApiError::Request(req) if req.is_timeout());
-            if !timeout || timeout_resends < MAX_LOAD_TABLE_TIMEOUT_RESENDS {
-                timeout_resends = timeout_resends.saturating_add(u32::from(timeout));
-                tokio::time::sleep(delay).await;
-                resends = resends.saturating_add(1);
-                continue;
-            }
-        }
-        return result;
-    }
 }
 
 fn no_endpoint(status: Option<reqwest::StatusCode>) -> bool {
@@ -195,7 +169,7 @@ fn load_table_recognized_delta_error(
 }
 
 impl UnityCatalogProvider {
-    async fn send_with_resends_inner<C, T, E, B, BFut, F, Fut>(
+    pub(super) async fn send_with_resends_inner<C, T, E, B, BFut, F, Fut>(
         &self,
         mut build_client: B,
         mut load: F,
@@ -456,7 +430,8 @@ impl UnityCatalogProvider {
                     }
                     Err(config_error)
                         if no_endpoint(config_error.status())
-                            || (config_error.status() == Some(reqwest::StatusCode::BAD_REQUEST)
+                            || (config_error.status()
+                                == Some(reqwest::StatusCode::BAD_REQUEST)
                                 && !is_recognized_config_delta_error(&config_error)
                                 && config_error.error_type().is_none()) =>
                     {
@@ -496,7 +471,8 @@ impl UnityCatalogProvider {
                             .map_err(ProbeError::Catalog)?;
                         match load_result {
                             Ok(response) => {
-                                probed_table = Some(ProbedTable::Response(Box::new(response.inner)));
+                                probed_table =
+                                    Some(ProbedTable::Response(Box::new(response.inner)));
                                 Ok(DeltaCommitApi::V1)
                             }
                             Err(e) => {

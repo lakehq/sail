@@ -138,8 +138,9 @@ pub(crate) fn variant_as_struct() -> DeltaStructSchema {
 impl DeltaStructSchema {
     /// Parses and validates a Delta log `schemaString` JSON document into a typed AST.
     pub(crate) fn parse(schema_string: &str) -> CatalogResult<Self> {
-        let raw = serde_json::from_str::<RawStructSchema>(schema_string)
-            .map_err(|e| CatalogError::InvalidArgument(format!("invalid Delta table schema: {e}")))?;
+        let raw = serde_json::from_str::<RawStructSchema>(schema_string).map_err(|e| {
+            CatalogError::InvalidArgument(format!("invalid Delta table schema: {e}"))
+        })?;
         if raw.schema_type != "struct" {
             return Err(CatalogError::InvalidArgument(format!(
                 "invalid Delta struct type: expected type \"struct\", got {:?}",
@@ -201,7 +202,9 @@ impl DeltaStructSchema {
                     })
                     .transpose()?;
                 let column_type = field.data_type.to_column_type(encode_variant_as_struct)?;
-                let type_json = field.to_spark_field_json(encode_variant_as_struct)?.to_string();
+                let type_json = field
+                    .to_spark_field_json(encode_variant_as_struct)?
+                    .to_string();
                 let comment = field
                     .metadata
                     .get("comment")
@@ -390,7 +393,9 @@ impl DeltaType {
             Self::Array { element_type, .. } => Ok(LegacyColumnType {
                 type_text: format!(
                     "array<{}>",
-                    element_type.to_column_type(encode_variant_as_struct)?.type_text
+                    element_type
+                        .to_column_type(encode_variant_as_struct)?
+                        .type_text
                 ),
                 type_name: r#gen::ColumnTypeName::Array,
                 type_precision: None,
@@ -404,7 +409,9 @@ impl DeltaType {
                 type_text: format!(
                     "map<{},{}>",
                     key_type.to_column_type(encode_variant_as_struct)?.type_text,
-                    value_type.to_column_type(encode_variant_as_struct)?.type_text,
+                    value_type
+                        .to_column_type(encode_variant_as_struct)?
+                        .type_text,
                 ),
                 type_name: r#gen::ColumnTypeName::Map,
                 type_precision: None,
@@ -454,7 +461,9 @@ fn build_delta_type(raw: RawDeltaType) -> CatalogResult<DeltaType> {
     match raw {
         RawDeltaType::Primitive(name) => parse_primitive(&name),
         RawDeltaType::Complex(complex) => match complex {
-            RawComplexType::Struct { fields } => Ok(DeltaType::Struct(build_struct_schema(fields)?)),
+            RawComplexType::Struct { fields } => {
+                Ok(DeltaType::Struct(build_struct_schema(fields)?))
+            }
             RawComplexType::Array {
                 element_type,
                 contains_null,
@@ -526,7 +535,11 @@ pub(crate) fn legacy_commit_metadata(
         properties: (!metadata.configuration.is_empty()).then(|| {
             Box::new(r#gen::DeltaCommitMetadataProperties {
                 properties: Some(Box::new(r#gen::SecurablePropertiesMap(
-                    metadata.configuration.clone(),
+                    metadata
+                        .configuration
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
                 ))),
             })
         }),

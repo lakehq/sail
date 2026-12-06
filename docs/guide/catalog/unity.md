@@ -89,7 +89,7 @@ The following table lists the supported configuration keys and their correspondi
 
 ## Storage Credentials
 
-For a managed Delta table, Sail asks Unity Catalog for temporary storage credentials for the location of the table, and reads and writes the table with these credentials. This applies whether or not the commits of the table are managed by the catalog. Sail does not request storage credentials for external tables, or from a server without the Unity Catalog Delta API. The credentials are only used in the session that requested them, and Sail requests new credentials before they expire. If the catalog does not issue credentials for a table, Sail accesses the location with the storage credentials of the environment.
+By default (`vended_credentials = false`; see [Common Options](./index.md#common-options)), Sail does not request vended storage credentials and accesses storage using Sail's configured or ambient storage credentials. When `vended_credentials` is enabled (`true`), for a managed Delta table Sail asks Unity Catalog for temporary storage credentials for the location of the table, and reads and writes the table with these credentials. This applies whether or not the commits of the table are managed by the catalog. Sail does not request storage credentials for external tables, or from a server without the Unity Catalog Delta API. The credentials are only used in the session that requested them, and Sail requests new credentials before they expire. If the catalog does not issue credentials for a table, Sail accesses the location with the storage credentials of the environment.
 
 ### Cluster Mode
 

@@ -100,7 +100,6 @@ pub mod r#gen {
 
 /// The client for the Unity Catalog Delta REST API (`delta/v1`).
 #[expect(unused_imports)]
-#[expect(clippy::enum_variant_names)]
 pub mod delta_gen {
     include!(concat!(env!("OUT_DIR"), "/unity_catalog_delta_gen.rs"));
 

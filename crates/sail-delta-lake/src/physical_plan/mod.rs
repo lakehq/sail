@@ -56,8 +56,7 @@ pub use planner::{
 pub use remove_actions_exec::DeltaRemoveActionsExec;
 pub use scan_by_adds_exec::DeltaScanByAddsExec;
 pub use write_context::{
-    DeltaCommitContext, DeltaSnapshotContext, DeltaTableReplacement, DeltaWriteContext,
-    prepare_delta_write_context,
+    DeltaCommitContext, DeltaSnapshotContext, DeltaWriteContext, prepare_delta_write_context,
 };
 pub use writer_exec::DeltaWriterExec;
 pub use writer_options::DeltaWriterExecOptions;

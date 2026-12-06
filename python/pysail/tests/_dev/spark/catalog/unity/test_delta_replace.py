@@ -285,11 +285,15 @@ _UNITY_CREATE_REQUIRED_PROPERTIES = {
 }
 
 # Properties retained across catalog-managed REPLACE when not explicitly overridden:
-# conditional QoL configs (enableDeletionVectors, checkpointPolicy) + unconditional ICT retention.
+# conditional QoL configs (enableDeletionVectors, checkpointPolicy), checkpoint stats configs
+# required by Unity Catalog v0.7.0 on protocol-changing commits (writeStatsAsStruct,
+# writeStatsAsJson), and unconditional ICT retention.
 _RETAINED_REPLACE_PROPERTIES = {
     "delta.enableDeletionVectors": "true",
     "delta.checkpointPolicy": "v2",
     "delta.enableInCommitTimestamps": "true",
+    "delta.checkpoint.writeStatsAsStruct": "true",
+    "delta.checkpoint.writeStatsAsJson": "true",
 }
 
 
@@ -339,8 +343,7 @@ def test_sql_replace_keeps_the_unity_required_properties(
     # QoL properties (`delta.checkpointPolicy`, `delta.enableDeletionVectors`) are retained only
     # conditionally when unset; explicit overrides on REPLACE and ALTER are permitted (matching Delta Spark).
     spark.sql(
-        f"CREATE OR REPLACE TABLE {table} (id BIGINT) USING delta "
-        "TBLPROPERTIES ('delta.checkpointPolicy' = 'classic')"
+        f"CREATE OR REPLACE TABLE {table} (id BIGINT) USING delta TBLPROPERTIES ('delta.checkpointPolicy' = 'classic')"
     )
     _, actions = _latest_commit(location)
     (metadata,) = _actions(actions, "metaData")
@@ -1265,8 +1268,9 @@ def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
 
     # Non-CM managed REPLACE: matching schema succeeds (including non-null SQL literal onto nullable col)
     # and generates a fresh metaData.id UUID (metadata.id preservation is CM-only per Delta Spark).
-    _, non_cm_v0_actions = _latest_commit(non_cm_loc)
-    (non_cm_prev_meta,) = _actions(non_cm_v0_actions, "metaData")
+    non_cm_prev_meta = [
+        m for _, actions in sorted(_commits(non_cm_loc).items()) for m in _actions(actions, "metaData")
+    ][-1]
     spark.sql(f"REPLACE TABLE {non_cm} (id INT, name STRING) USING delta")
     _, non_cm_rep_actions = _latest_commit(non_cm_loc)
     (non_cm_rep_meta,) = _actions(non_cm_rep_actions, "metaData")

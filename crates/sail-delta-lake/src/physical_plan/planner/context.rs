@@ -16,8 +16,8 @@ use super::log_segment::LogSegmentFiles;
 use crate::delta_log::{LogStoreRef, StorageConfig, default_logstore};
 use crate::options::r#gen::DeltaWriteOptions;
 use crate::physical_plan::{
-    DeltaCommitContext, DeltaStagedCreate, DeltaTableReplacement, DeltaWriteContext,
-    DeltaWriterExecOptions, prepare_delta_write_context,
+    DeltaCommitContext, DeltaStagedCreate, DeltaWriteContext, DeltaWriterExecOptions,
+    prepare_delta_write_context,
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{Metadata, Protocol};
@@ -25,19 +25,6 @@ use crate::table::{
     DeltaSnapshot, DeltaTable, create_delta_table_with_object_store, open_catalog_table,
     open_table_error,
 };
-
-/// How a write replaces an existing Delta table.
-#[derive(Debug, Clone, Default)]
-pub enum DeltaReplaceMode {
-    #[default]
-    None,
-    /// Replaces table data while keeping existing table properties and metadata.
-    DataOnly,
-    /// Replaces table data, properties, and description via a prepared replacement.
-    Metadata(DeltaTableReplacement),
-    /// Replaces table data and/or full table definition (`REPLACE TABLE` / `CREATE OR REPLACE`).
-    TableDefinition(TableDefinitionReplace),
-}
 
 /// Configuration shared by all Delta planners.
 #[derive(Clone)]
@@ -68,9 +55,9 @@ pub struct DeltaPlannerConfig {
     pub identity_columns_to_track: Vec<String>,
     pub table_snapshot: Option<Arc<DeltaSnapshot>>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
-    /// Table replacement mode for `REPLACE TABLE ... AS SELECT`,
+    /// Table definition replacement for `REPLACE TABLE ... AS SELECT`,
     /// `CREATE OR REPLACE TABLE ... AS SELECT`, and DataFrameWriterV2 `replace` / `createOrReplace`.
-    pub replace_mode: DeltaReplaceMode,
+    pub table_definition_replace: Option<TableDefinitionReplace>,
     /// The protocol and the metadata of a table that the first commit of the write creates.
     pub create_actions: Option<(Protocol, Metadata)>,
     /// Staged catalog registration performed by `DeltaCommitExec` after writing version 0.
@@ -104,7 +91,7 @@ impl DeltaPlannerConfig {
             identity_columns_to_track: Vec::new(),
             table_snapshot: None,
             lakehouse_table: None,
-            replace_mode: DeltaReplaceMode::None,
+            table_definition_replace: None,
             create_actions: None,
             staged_create: None,
             reads_target_table: false,
@@ -139,25 +126,6 @@ impl DeltaPlannerConfig {
 
     pub fn with_metadata_schema(mut self, metadata_schema: Option<SchemaRef>) -> Self {
         self.metadata_schema = metadata_schema;
-        self
-    }
-
-    pub fn with_replace_mode(mut self, replace_mode: DeltaReplaceMode) -> Self {
-        self.replace_mode = replace_mode;
-        self
-    }
-
-    pub fn with_replacement(mut self, replacement: Option<DeltaTableReplacement>) -> Self {
-        if let Some(replacement) = replacement {
-            self.replace_mode = DeltaReplaceMode::Metadata(replacement);
-        }
-        self
-    }
-
-    pub fn with_replace_table(mut self, replace_table: bool) -> Self {
-        if replace_table && matches!(self.replace_mode, DeltaReplaceMode::None) {
-            self.replace_mode = DeltaReplaceMode::DataOnly;
-        }
         self
     }
 
@@ -206,9 +174,7 @@ impl DeltaPlannerConfig {
         mut self,
         table_definition_replace: Option<TableDefinitionReplace>,
     ) -> Self {
-        if let Some(replace) = table_definition_replace {
-            self.replace_mode = DeltaReplaceMode::TableDefinition(replace);
-        }
+        self.table_definition_replace = table_definition_replace;
         self
     }
 }
@@ -356,17 +322,13 @@ impl<'a> PlannerContext<'a> {
             .with_target_nullability(self.target_nullability().clone())
             .with_identity_columns(self.identity_columns().clone());
         options.change_data_row_tags = change_data_row_tags;
-        if !matches!(self.config.replace_mode, DeltaReplaceMode::None)
-            && options.overwrite_schema == Some(false)
+        if self.config.table_definition_replace.is_some() && options.overwrite_schema == Some(false)
         {
             return plan_err!(
                 "The option 'overwriteSchema' cannot be set to 'false' when replacing a Delta table"
             );
         }
-        let table_definition_replace = match &self.config.replace_mode {
-            DeltaReplaceMode::TableDefinition(replace) => Some(replace),
-            _ => None,
-        };
+        let table_definition_replace = self.config.table_definition_replace.as_ref();
         let input_schema = self.metadata_schema().unwrap_or(input_schema);
         let mut context = prepare_delta_write_context(
             self.table_url(),
@@ -382,54 +344,6 @@ impl<'a> PlannerContext<'a> {
             table_definition_replace,
         )?;
         self.configure_write_commit(&mut context.commit_context);
-        match (&self.config.replace_mode, self.table_snapshot()) {
-            (DeltaReplaceMode::Metadata(replacement), Some(snapshot)) => {
-                replacement.apply(&mut context, snapshot, self.table_url())?;
-            }
-            (DeltaReplaceMode::DataOnly, Some(snapshot))
-            | (
-                DeltaReplaceMode::TableDefinition(TableDefinitionReplace {
-                    replace_metadata: false,
-                    ..
-                }),
-                Some(snapshot),
-            ) if matches!(sink_mode, PhysicalSinkMode::Overwrite) => {
-                let mut protocol = None;
-                let mut metadata = None;
-                for action in context.schema_actions.iter().rev() {
-                    match action {
-                        crate::spec::Action::Protocol(p) if protocol.is_none() => {
-                            protocol = Some(p.clone());
-                        }
-                        crate::spec::Action::Metadata(m) if metadata.is_none() => {
-                            metadata = Some(m.clone());
-                        }
-                        _ => {}
-                    }
-                    if protocol.is_some() && metadata.is_some() {
-                        break;
-                    }
-                }
-                let protocol = protocol.unwrap_or_else(|| snapshot.protocol().clone());
-                let metadata = match metadata {
-                    Some(metadata) => metadata,
-                    None => {
-                        let metadata = snapshot.metadata().clone();
-                        context
-                            .schema_actions
-                            .push(crate::spec::Action::Metadata(metadata.clone()));
-                        metadata
-                    }
-                };
-                context.operation = Some(crate::spec::DeltaOperation::Create {
-                    mode: crate::spec::SaveMode::Overwrite,
-                    location: self.table_url().to_string(),
-                    protocol: Box::new(protocol),
-                    metadata: Box::new(metadata),
-                });
-            }
-            _ => {}
-        }
         // Validate the effective write target before `DeltaWriterExec` writes any Parquet files.
         let (effective_protocol, effective_metadata) = context.effective_protocol_and_metadata();
         if let Some(protocol) = effective_protocol {

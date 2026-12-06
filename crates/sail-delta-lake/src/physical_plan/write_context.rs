@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion_common::{DataFusionError, Result, plan_err};
-use sail_common_datafusion::catalog::delta::unity_table_id_value;
 use sail_common_datafusion::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY;
 use sail_common_datafusion::datasource::{
     MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode, TableDefinitionReplace,
@@ -18,18 +17,17 @@ use crate::delta_log::LogStore;
 use crate::lake_source::{DeltaTableDefinitionInput, build_delta_table_definition};
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::schema::{
-    ColumnMappingBase, add_type_widening_metadata, assign_column_mapping, collect_type_changes,
-    column_mapping_mode, evolve_schema, format_type_change_path, get_physical_schema,
-    inject_default_expressions, inject_generation_expressions, inject_identity_columns,
+    add_type_widening_metadata, collect_type_changes, column_mapping_mode, evolve_schema,
+    format_type_change_path, get_physical_schema, inject_default_expressions,
+    inject_generation_expressions, inject_identity_columns,
     is_supported_type_change_for_schema_evolution, normalize_delta_schema,
     protocol_can_write_type_widening, resolve_physical_partition_columns,
     schema_contains_type_widening_metadata, strip_column_mapping_metadata,
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
-    Action, ColumnMappingMode, CommitAction, DeltaOperation, DomainMetadata, Metadata,
-    MetadataValue, Protocol, SaveMode, StructField, StructType, TableFeature, Transaction,
-    WriteOverwriteScope,
+    Action, ColumnMappingMode, DeltaOperation, DomainMetadata, Metadata, MetadataValue, Protocol,
+    SaveMode, StructField, StructType, Transaction, WriteOverwriteScope,
 };
 use crate::table::DeltaSnapshot;
 
@@ -227,125 +225,6 @@ impl DeltaWriteContext {
     }
 }
 
-/// The table definition that an overwrite gives an existing table when it replaces the
-/// table, in the commit that overwrites the data.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeltaTableReplacement {
-    pub configuration: HashMap<String, String>,
-    pub description: Option<String>,
-}
-
-impl DeltaTableReplacement {
-    /// Replaces the configuration and the description of the metadata that the write
-    /// commits, and upgrades the protocol for the new configuration. The schema and the
-    /// partitioning are the ones of the write, which overwrites the schema of the table.
-    ///
-    /// The column mapping mode in the configuration is applied to the data that the write
-    /// produces, as Delta Spark allows any change of the mode on REPLACE. As in Delta
-    /// Spark, the columns get new physical names and IDs even if the mode stays the same.
-    pub fn apply(
-        &self,
-        context: &mut DeltaWriteContext,
-        snapshot: &DeltaSnapshot,
-        table_url: &Url,
-    ) -> Result<()> {
-        let mut metadata = context
-            .schema_actions
-            .iter()
-            .rev()
-            .find_map(|action| match action {
-                Action::Metadata(metadata) => Some(metadata.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| snapshot.metadata().clone());
-        let mut configuration = self.configuration.clone();
-        let mode = column_mapping_mode(&configuration);
-        if mode == ColumnMappingMode::None
-            && context.effective_column_mapping_mode == ColumnMappingMode::None
-        {
-            // The data is written without column mapping, as the table has none.
-            for key in [
-                "delta.columnMapping.mode",
-                "delta.columnMapping.maxColumnId",
-            ] {
-                match metadata.configuration().get(key) {
-                    Some(value) => configuration.insert(key.to_string(), value.clone()),
-                    None => configuration.remove(key),
-                };
-            }
-        } else {
-            metadata = self.apply_column_mapping_mode(
-                mode,
-                metadata,
-                &mut configuration,
-                context,
-                snapshot,
-            )?;
-        }
-        let metadata = metadata
-            .with_configuration(configuration)
-            .with_description(self.description.clone());
-        let (protocol, emit_protocol) =
-            crate::schema::manager::protocol_for_existing_table(snapshot.protocol(), &metadata)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let metadata = crate::schema::manager::strip_protocol_properties(metadata);
-        crate::table::ensure_not_upgrading_to_catalog_managed(
-            Some(snapshot),
-            &[CommitAction::Protocol(protocol.clone())],
-        )?;
-        context.operation = Some(DeltaOperation::Create {
-            mode: SaveMode::Overwrite,
-            location: table_url.to_string(),
-            protocol: Box::new(protocol.clone()),
-            metadata: Box::new(metadata.clone()),
-        });
-        context.schema_actions = emit_protocol
-            .then_some(Action::Protocol(protocol))
-            .into_iter()
-            .chain([Action::Metadata(metadata)])
-            .collect();
-        Ok(())
-    }
-
-    /// Gives the replaced table the column mapping mode of the statement, and writes the
-    /// data with it. As in REPLACE without a query, the columns get new physical names, and
-    /// column IDs after the IDs that the table has used.
-    fn apply_column_mapping_mode(
-        &self,
-        mode: ColumnMappingMode,
-        metadata: Metadata,
-        configuration: &mut HashMap<String, String>,
-        context: &mut DeltaWriteContext,
-        snapshot: &DeltaSnapshot,
-    ) -> Result<Metadata> {
-        let schema = crate::schema::without_column_mapping_metadata(
-            &metadata
-                .parse_schema()
-                .map_err(|e| DataFusionError::External(Box::new(e)))?,
-        );
-        let schema = if matches!(mode, ColumnMappingMode::None) {
-            configuration.remove("delta.columnMapping.maxColumnId");
-            schema
-        } else {
-            let base = ColumnMappingBase::replacing(snapshot)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .unwrap_or(ColumnMappingBase::After(0));
-            assign_column_mapping(&schema, mode, base, configuration)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-        };
-        context.physical_partition_columns =
-            resolve_physical_partition_columns(&schema, metadata.partition_columns(), mode)?;
-        context.final_schema =
-            crate::schema::without_column_mapping_metadata(&context.final_schema);
-        context.effective_column_mapping_mode = mode;
-        context.logical_kernel_for_mapping =
-            (!matches!(mode, ColumnMappingMode::None)).then(|| schema.clone());
-        metadata
-            .with_schema(&schema)
-            .map_err(|e| DataFusionError::External(Box::new(e)))
-    }
-}
-
 /// Schema handling mode for Delta Lake writes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SchemaMode {
@@ -424,31 +303,16 @@ pub fn prepare_delta_write_context(
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             kernel_schema =
                 apply_column_features_for_create(kernel_schema, options, table_definition_replace)?;
-            let catalog_managed_table_id = existing_snapshot
-                .filter(|snapshot| {
-                    snapshot
-                        .protocol()
-                        .has_writer_feature(&TableFeature::CatalogManaged)
-                })
-                .and_then(|snapshot| {
-                    unity_table_id_value(
-                        snapshot
-                            .metadata()
-                            .configuration()
-                            .iter()
-                            .map(|(k, v)| (k.as_str(), v.as_str())),
-                    )
-                });
             let built = build_delta_table_definition(DeltaTableDefinitionInput {
                 kernel_schema,
                 partition_columns: partition_columns.to_vec(),
                 configuration: metadata_configuration.clone(),
                 comment: table_definition_replace.and_then(|r| r.comment.clone()),
                 existing_snapshot: existing_snapshot.map(|snapshot| snapshot.as_ref()),
-                catalog_managed_table_id,
+                catalog_managed_table_id: None,
                 created_time: chrono::Utc::now().timestamp_millis(),
             })?;
-            let metadata = crate::schema::manager::strip_protocol_properties(built.metadata);
+            let metadata = built.metadata;
             if table_exists {
                 if built.emit_protocol {
                     schema_actions.push(Action::Protocol(built.protocol.clone()));

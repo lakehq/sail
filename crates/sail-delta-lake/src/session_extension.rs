@@ -346,7 +346,7 @@ pub(crate) fn create_task_log_store(context: &TaskContext, table_url: &Url) -> R
         .get_store(table_url)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)
-        .map_err(|e| DataFusionError::External(Box::new(e)))
+        .map_err(DataFusionError::from)
 }
 
 async fn load_table_with_log_store(
@@ -365,11 +365,8 @@ async fn load_table_with_log_store(
     table
         .load_version(version)
         .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let snapshot = table
-        .snapshot()
-        .map_err(|e| DataFusionError::External(Box::new(e)))?
-        .clone();
+        .map_err(DataFusionError::from)?;
+    let snapshot = table.snapshot().map_err(DataFusionError::from)?.clone();
     verify_snapshot_table_id(&snapshot, table_url, table_id, version)?;
     Ok(snapshot)
 }
@@ -404,6 +401,7 @@ mod tests {
         CommonErrorCause, PythonErrorCause, PythonErrorCauseExtractor,
     };
     use tokio::sync::Notify;
+
     use super::*;
     use crate::delta_log::default_logstore;
     use crate::spec::{DataType, Metadata, Protocol, StructField, StructType};

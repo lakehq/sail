@@ -298,7 +298,10 @@ impl Debug for UnityCatalogConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UnityCatalogConfig")
             .field("uri", &sanitize_url(&self.uri))
-            .field("bearer_token", &self.bearer_token.as_ref().map(|_| REDACTED))
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| REDACTED),
+            )
             .field("client_id", &self.client_id)
             .field(
                 "client_secret",

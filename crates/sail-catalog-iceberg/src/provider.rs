@@ -8015,6 +8015,7 @@ mod tests {
         let create_plan = sail_catalog::lakehouse::LakehouseCreatePlan {
             table: resolved.clone(),
             materialization: sail_catalog::lakehouse::LakehouseCreateMaterialization::None,
+            staged: None,
         };
 
         let mut reload_request = table_read_access_request();
@@ -8348,6 +8349,7 @@ mod tests {
                 TableStorageCredentialsRequest {
                     location: "s3://bucket/table".to_string(),
                     access: sail_common_datafusion::catalog::StorageAccess::Read,
+                    staging_table_id: None,
                 },
             )
             .await

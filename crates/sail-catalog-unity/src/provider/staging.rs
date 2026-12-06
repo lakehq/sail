@@ -36,7 +36,7 @@ use super::{
     UnityCatalogProvider, ensure_table_access, is_already_exists_error, legacy_error_code,
     request_error,
 };
-use crate::data_type::unity_type_to_data_type_with_metadata;
+use crate::data_type::{unity_type_to_data_type_with_metadata, validate_unity_column_type};
 use crate::legacy_commit::{DeltaStructSchema, preview_table_columns};
 use crate::{delta_gen, r#gen};
 
@@ -98,6 +98,19 @@ impl UnityCatalogProvider {
                 quote_names_if_needed(&[&catalog_name, &schema_name, table]),
             ));
         }
+        // Validate column types upfront before allocating any staging table or writing
+        // storage files so unsupported Arrow types are rejected identically across V1,
+        // Preview staged CTAS, and non-staged creates without leaving orphaned staging
+        // directories or catalog registrations.
+        for column in &request.options.columns {
+            validate_unity_column_type(
+                &column.data_type,
+                column
+                    .metadata
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            )?;
+        }
         let mut plan = plan_lakehouse_create_from_requirement(
             self.get_name(),
             request.catalog_table,
@@ -136,7 +149,9 @@ impl UnityCatalogProvider {
                             quote_names_if_needed(&[&catalog_name, &schema_name, table]),
                         ));
                     }
-                    return self.finalize_existing_create_plan(database, table, plan).await;
+                    return self
+                        .finalize_existing_create_plan(database, table, plan)
+                        .await;
                 };
                 plan.table.status.location = Some(location.clone());
                 plan.table.status.display_properties = properties.clone();
@@ -224,6 +239,15 @@ impl UnityCatalogProvider {
             ));
         }
         self.create_table_metadata_requirement(&definition)?;
+        for column in &definition.columns {
+            validate_unity_column_type(
+                &column.data_type,
+                column
+                    .metadata
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            )?;
+        }
 
         let (existing_status, existing_execution) = match existing {
             Some(ExistingDeltaReplaceTarget { status, execution }) => {
@@ -408,7 +432,8 @@ impl UnityCatalogProvider {
             .filter(|loc| !loc.is_empty())
             .ok_or_else(|| {
                 CatalogError::External(
-                    "Unity Catalog staging table response is missing a staging location".to_string(),
+                    "Unity Catalog staging table response is missing a staging location"
+                        .to_string(),
                 )
             })?;
         Ok((table_id, self.normalize_location(location)))
@@ -502,14 +527,12 @@ impl UnityCatalogProvider {
                         &location,
                         StorageAccess::ReadWrite,
                     ) {
-                        Ok(Some(credentials)) => {
-                            TableStorageCredentialsUpdate::Provided(vec![
-                                ScopedTableStorageCredentials {
-                                    location: location.clone(),
-                                    credentials,
-                                },
-                            ])
-                        }
+                        Ok(Some(credentials)) => TableStorageCredentialsUpdate::Provided(vec![
+                            ScopedTableStorageCredentials {
+                                location: location.clone(),
+                                credentials,
+                            },
+                        ]),
                         Ok(None) => TableStorageCredentialsUpdate::NoneIssued,
                         Err(CatalogError::CredentialUnavailable(reason)) => {
                             log::warn!(
@@ -629,7 +652,7 @@ impl UnityCatalogProvider {
         // The outcome is unknown when the request fails without a client error.
         // The table is created if it is loaded with the ID of the staging table,
         // since only the creator of the staging table can finalize it.
-        if status.is_none_or(|status| status.is_server_error())
+        if status.is_none_or(|s| s.is_server_error() || s == reqwest::StatusCode::REQUEST_TIMEOUT)
             && !staging_table_id.is_empty()
             && let Ok(Ok(response)) = self
                 .send_delta_with_resends(|client| {
@@ -721,7 +744,8 @@ impl UnityCatalogProvider {
             columns,
             storage_location: Some(location),
             comment,
-            properties: (!props.is_empty()).then(|| Box::new(r#gen::SecurablePropertiesMap(props))),
+            properties: (!props.is_empty())
+                .then(|| Box::new(r#gen::SecurablePropertiesMap(props.into_iter().collect()))),
             view_definition: None,
             view_dependencies: None,
         };
@@ -751,7 +775,7 @@ impl UnityCatalogProvider {
         let status = error.status();
         // Mirror V1: on network/timeout/5xx, verify whether the table was finalized with our
         // staging table ID before surfacing the error.
-        if status.is_none_or(|status| status.is_server_error())
+        if status.is_none_or(|s| s.is_server_error() || s == reqwest::StatusCode::REQUEST_TIMEOUT)
             && !staging_table_id.is_empty()
             && let Ok(table_status) = self.get_table(database, table).await
             && table_status

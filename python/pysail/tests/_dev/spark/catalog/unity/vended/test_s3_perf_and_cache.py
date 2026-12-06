@@ -67,9 +67,10 @@ pytestmark = pytest.mark.timeout(600)
 _LEGACY_UNITY_IMAGE = "unitycatalog/unitycatalog:v0.4.0"
 _HOST = "host.docker.internal"
 _SHORT_TTL_MS = 1_500
-# Strictly within Sail's 300s REFRESH_MARGIN so proactive background refresh triggers after
-# REFRESH_INTERVAL (30s) while the credential is still minutes away from TTL expiry.
-_BG_REFRESH_TTL_MS = 240_000
+# With Sail's ratio-clamped proactive refresh (min_age = min(30s, ttl/4),
+# margin = min(300s, ttl/2)), a 60s TTL triggers driver proactive refresh at 30s
+# while cache_valid_until (55s) and TTL expiry (60s) are still ~25-30s away.
+_BG_REFRESH_TTL_MS = 60_000
 _REFRESH_INTERVAL_SECS = 31.0
 _S3_DENIED_RE = r"(?i)403|AccessDenied|Access Denied|Forbidden|PermissionDenied"
 _EXPIRED_CRED_RE = r"(?i)403|forbidden|revoked|credential|expired|access denied|denied|missing|did not issue"
@@ -911,16 +912,16 @@ def test_uc_vended_cache_ttl_expiry_revocation_and_bg_refresh(
         assert _parquet_gets(s3_proxy, hit_prefix) == 0, s3_proxy.records()
         assert _cred_call_count(uc_proxy, "t_hit") == hit_creds_before, uc_proxy.snapshot_credential_requests()
 
-        # In `local-cluster`, stagger worker warm-up by >=8s after driver warm-up so the worker's
-        # own REFRESH_INTERVAL (30s) has not elapsed when the driver triggers proactive refresh,
-        # then switch `/credentials` to key #2 (`rw_bg_rot_2` / `log_only_bg_rev`).
+        # In `local-cluster`, stagger worker warm-up by >=14s after driver warm-up so the worker's
+        # own ratio-clamped refresh window (14s + (60s - 14s) / 2 = 37s) has not elapsed when the
+        # driver triggers proactive refresh at 30s, then switch `/credentials` to key #2.
         if sail_mode == "local-cluster":
             assert bg_sess is not None
             assert rw_bg_rot_2 is not None
             assert log_only_bg_rev is not None
             bg_rot_prefix = table_prefixes["t_bg_rot"]
             bg_rev_prefix = table_prefixes["t_bg_revoke"]
-            stagger = 8.0 - (time.monotonic() - bg_driver_warmed_at)
+            stagger = 14.0 - (time.monotonic() - bg_driver_warmed_at)
             if stagger > 0:
                 time.sleep(stagger)
             s3_proxy.clear()
@@ -1012,9 +1013,10 @@ def test_uc_vended_cache_ttl_expiry_revocation_and_bg_refresh(
         assert _cred_call_count(uc_proxy, "t_exp", status=403) > exp_403_before, uc_proxy.snapshot_credential_requests()
 
         # 3. Driver proactive/background refresh propagation to cluster workers (`local-cluster`):
-        #    Wait for the driver's REFRESH_INTERVAL (30s) while ~3.5 minutes remain on the 240s TTL,
-        #    then verify both rotation (`rw_bg_1` -> `rw_bg_2`) and revocation (`rw_bg_1` -> `log_only`)
-        #    propagate to the worker and invalidate worker caches.
+        #    Wait past the driver's 30s proactive-refresh threshold (60s TTL / 2) while ~25-29s remain
+        #    before cache_valid_until (55s) and TTL expiry (60s), then verify both rotation
+        #    (`rw_bg_1` -> `rw_bg_2`) and revocation (`rw_bg_1` -> `log_only`) propagate to the worker
+        #    and invalidate worker caches.
         if sail_mode == "local-cluster":
             assert bg_sess is not None
             assert rw_bg_rot_2 is not None
@@ -1044,7 +1046,7 @@ def test_uc_vended_cache_ttl_expiry_revocation_and_bg_refresh(
                     )
                 time.sleep(0.25)
 
-            assert time.monotonic() - bg_driver_warmed_at < 120.0
+            assert time.monotonic() - bg_driver_warmed_at < 50.0
             assert _cred_call_count(uc_proxy, "t_bg_rot") > rot_creds_before, uc_proxy.snapshot_credential_requests()
             _, rot_sent = vended_storage.settled()
             rot_pq_keys = {
@@ -1086,7 +1088,7 @@ def test_uc_vended_cache_ttl_expiry_revocation_and_bg_refresh(
 
             assert revoked_error is not None
             assert re.search(_S3_DENIED_RE, str(revoked_error)), revoked_error
-            assert time.monotonic() - bg_driver_warmed_at < 120.0
+            assert time.monotonic() - bg_driver_warmed_at < 50.0
             assert _cred_call_count(uc_proxy, "t_bg_revoke") > rev_creds_before, uc_proxy.snapshot_credential_requests()
             assert _parquet_gets(s3_proxy, bg_rev_prefix, status=403) >= 1, s3_proxy.records()
             _, rev_sent = vended_storage.settled()

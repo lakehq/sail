@@ -122,6 +122,12 @@ impl UnityCatalogProvider {
     }
 }
 
+type StorageCredentialRank = (usize, bool, Reverse<usize>);
+type RankedStorageCredential = (
+    StorageCredentialRank,
+    CatalogResult<TableStorageCredentials>,
+);
+
 /// Selects the credential with the longest prefix that covers the storage location
 /// among the credentials issued for the access, preferring a credential issued for
 /// exactly the access, with deterministic tie-breaking by response order.
@@ -139,10 +145,7 @@ pub(super) fn select_storage_credentials(
     let normalized_location = StorageLocationPrefix::parse_location(location).ok();
     let mut other_prefixes = Vec::new();
     let mut insufficient_access_prefixes = Vec::new();
-    let mut best: Option<(
-        (usize, bool, Reverse<usize>),
-        CatalogResult<TableStorageCredentials>,
-    )> = None;
+    let mut best: Option<RankedStorageCredential> = None;
 
     for (item_index, item) in response
         .storage_credentials
@@ -226,13 +229,13 @@ pub(super) fn select_storage_credentials(
                     }
                     let credential = match (access_key_id, secret_access_key, endpoint_url) {
                         (Some(access_key_id), Some(secret_access_key), endpoint_url) => {
-                            let endpoint = (endpoint_url.is_some() || region.is_some()).then(|| {
+                            let endpoint = (endpoint_url.is_some() || region.is_some()).then_some(
                                 S3Endpoint {
                                     url: endpoint_url,
                                     region,
                                     path_style_access: None,
-                                }
-                            });
+                                },
+                            );
                             StorageCredential::S3 {
                                 access_key_id,
                                 secret_access_key,
@@ -292,10 +295,7 @@ pub(super) fn select_storage_credentials(
         };
 
         let rank = (length, exact, Reverse(item_index));
-        if best
-            .as_ref()
-            .is_none_or(|(best_rank, _)| rank > *best_rank)
-        {
+        if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
             best = Some((rank, candidate));
         }
     }

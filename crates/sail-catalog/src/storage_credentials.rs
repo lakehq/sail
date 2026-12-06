@@ -360,19 +360,19 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                     access,
                     staging_table_id: entry_staging_id.clone(),
                 };
-            Box::pin(async move {
-                match source.get_table_storage_credentials(request).await {
-                    Ok(Some(credentials)) => Ok::<TableStorageCredentials, String>(credentials),
-                    Ok(None) => Err(format!(
-                        "the catalog does not issue storage credentials for table {name}"
-                    )),
-                    Err(e) => Err(format!(
-                        "failed to get storage credentials for table {name}: {e}"
-                    )),
-                }
+                Box::pin(async move {
+                    match source.get_table_storage_credentials(request).await {
+                        Ok(Some(credentials)) => Ok::<TableStorageCredentials, String>(credentials),
+                        Ok(None) => Err(format!(
+                            "the catalog does not issue storage credentials for table {name}"
+                        )),
+                        Err(e) => Err(format!(
+                            "failed to get storage credentials for table {name}: {e}"
+                        )),
+                    }
+                })
             })
-        })
-    };
+        };
 
     match action {
         InstallAction::Provided(entries) => {

@@ -362,17 +362,18 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                 Some(response) => response,
                 None => self.get_ratified_commits(1, None).await?,
             };
-            let latest_version =
-                if conflict.is_some() && response.latest_table_version < 0 && response.commits.is_empty()
-                {
-                    match log_store.get_latest_version(reference.version()).await {
-                        Ok(version) => version,
-                        Err(DeltaError::MissingVersion) => -1,
-                        Err(error) => return Err(DataFusionError::External(Box::new(error))),
-                    }
-                } else {
-                    response.latest_table_version
-                };
+            let latest_version = if conflict.is_some()
+                && response.latest_table_version < 0
+                && response.commits.is_empty()
+            {
+                match log_store.get_latest_version(reference.version()).await {
+                    Ok(version) => version,
+                    Err(DeltaError::MissingVersion) => -1,
+                    Err(error) => return Err(DataFusionError::External(Box::new(error))),
+                }
+            } else {
+                response.latest_table_version
+            };
             if let Some((version, message)) = &conflict
                 && latest_version < *version
             {
@@ -1072,7 +1073,11 @@ where
     };
     let cache = context.extension::<DeltaTableCache>().ok();
     if cache.as_deref().is_some_and(|cache| {
-        cache.is_known_published_ratified_commit(&context.session_config(), &target, e_tag.as_deref())
+        cache.is_known_published_ratified_commit(
+            &context.session_config(),
+            &target,
+            e_tag.as_deref(),
+        )
     }) {
         return Ok(());
     }

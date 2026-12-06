@@ -157,8 +157,10 @@ impl<'a> LogSegmentResolver<'a> {
             .unwrap_or(0);
         let list_offset = lower_bound.min(last_cp_hint_version);
 
-        let ((checksum_candidates, checkpoint_candidate, all_commits, all_compactions), has_any_log) =
-            list_log_files_with_presence(store.clone(), list_offset, version).await?;
+        let (
+            (checksum_candidates, checkpoint_candidate, all_commits, all_compactions),
+            has_any_log,
+        ) = list_log_files_with_presence(store.clone(), list_offset, version).await?;
 
         let mut older_crc_base: Option<ReplayedTableHeader> = None;
         for (crc_version, meta) in &checksum_candidates {

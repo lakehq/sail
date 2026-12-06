@@ -87,10 +87,16 @@ pub(crate) fn catalog_managed_commit_path(file_name: &str) -> Path {
     let file_name = file_name.trim_start_matches('/');
     if parse_commit_version(file_name).is_some() {
         Path::from(format!("_delta_log/{file_name}"))
-    } else if let Some(index) = file_name.find("_delta_log/") {
-        Path::from(&file_name[index..])
-    } else if let Some(index) = file_name.find("_staged_commits/") {
-        Path::from(format!("_delta_log/{}", &file_name[index..]))
+    } else if let Some(tail) = file_name
+        .find("_delta_log/")
+        .and_then(|index| file_name.get(index..))
+    {
+        Path::from(tail)
+    } else if let Some(tail) = file_name
+        .find("_staged_commits/")
+        .and_then(|index| file_name.get(index..))
+    {
+        Path::from(format!("_delta_log/{tail}"))
     } else {
         Path::from(format!("_delta_log/_staged_commits/{file_name}"))
     }

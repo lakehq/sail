@@ -35,6 +35,7 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::stream::{StreamExt, once};
+use object_store::ObjectStoreExt;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::array::record_batch::cast_array_recursively;

@@ -835,9 +835,7 @@ def test_unsupported_arrow_types_rejected_without_orphaned_uc_tables(
                 "ext_uuid",
                 pa.table(
                     {"c": pa.array([b"0123456789abcdef"], type=pa.binary(16))},
-                    schema=pa.schema(
-                        [pa.field("c", pa.binary(16), metadata={b"ARROW:extension:name": b"arrow.uuid"})]
-                    ),
+                    schema=pa.schema([pa.field("c", pa.binary(16), metadata={b"ARROW:extension:name": b"arrow.uuid"})]),
                 ),
                 r"(?i)extension|arrow\.uuid|not supported|unsupported",
             ),

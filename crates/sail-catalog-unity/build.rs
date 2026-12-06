@@ -55,10 +55,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into_iter()
             .map(str::to_owned)
             .collect(),
-            open_enums: ["DeltaCredentialOperation", "DeltaErrorType", "DeltaTableType"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            open_enums: [
+                "DeltaCredentialOperation",
+                "DeltaErrorType",
+                "DeltaTableType",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
             runtime_module: Some("sail_catalog::openapi".to_owned()),
             ..Default::default()
         },

@@ -619,31 +619,39 @@ fn property_value<'a>(properties: &'a [(String, String)], key: &str) -> Option<&
         .map(|(_, value)| value.as_str())
 }
 
+pub fn catalog_table_id(status: &TableStatus) -> Option<String> {
+    let properties = match &status.kind {
+        TableKind::Table { properties, .. } => properties.as_slice(),
+        _ => &[],
+    };
+    status
+        .catalog_metadata_value("table_id")
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            unity_table_id_value(
+                status
+                    .catalog_metadata
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+        })
+        .or_else(|| {
+            unity_table_id_value(
+                properties
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+        })
+        .map(ToString::to_string)
+}
+
 fn resolved_table_id(
     format: &LakehouseFormat,
     status: &TableStatus,
     properties: &[(String, String)],
 ) -> Option<String> {
     match format {
-        LakehouseFormat::Delta => status
-            .catalog_metadata_value("table_id")
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                unity_table_id_value(
-                    status
-                        .catalog_metadata
-                        .iter()
-                        .map(|(key, value)| (key.as_str(), value.as_str())),
-                )
-            })
-            .or_else(|| {
-                unity_table_id_value(
-                    properties
-                        .iter()
-                        .map(|(key, value)| (key.as_str(), value.as_str())),
-                )
-            })
-            .map(ToString::to_string),
+        LakehouseFormat::Delta => catalog_table_id(status),
         LakehouseFormat::Iceberg => property_value(properties, "metadata.table-uuid")
             .or_else(|| property_value(properties, "table-uuid"))
             .map(ToString::to_string),

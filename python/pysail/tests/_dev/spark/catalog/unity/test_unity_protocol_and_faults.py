@@ -1102,6 +1102,18 @@ def test_catalog_managed_v1_reconciliation_scenarios(
                     remaining=None,
                 )
             )
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="main",
+                    method="POST",
+                    path_predicate=lambda p: "/delta/v1/" in p
+                    and urlsplit(p).path.endswith("/tables/ext_pub_ratified"),
+                    action="respond",
+                    status=500,
+                    body=delta_error_bytes("InternalError", 500, "500 on commit resend"),
+                    remaining=None,
+                )
+            )
 
         unity_fault_proxy.add_rule(
             FaultRule(
@@ -1155,6 +1167,18 @@ def test_catalog_managed_v1_reconciliation_scenarios(
                     action="response_transform",
                     response_transform=_rewrite_v1_fname_mismatch,
                     remaining=1,
+                )
+            )
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="main",
+                    method="POST",
+                    path_predicate=lambda p: "/delta/v1/" in p
+                    and urlsplit(p).path.endswith("/tables/reconcile_mismatch_fname"),
+                    action="respond",
+                    status=500,
+                    body=delta_error_bytes("InternalError", 500, "500 on commit resend"),
+                    remaining=None,
                 )
             )
 
@@ -1224,13 +1248,24 @@ def test_catalog_managed_v1_reconciliation_scenarios(
                     remaining=1,
                 )
             )
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="main",
+                    method="POST",
+                    path_predicate=lambda p: "/delta/v1/" in p
+                    and urlsplit(p).path.endswith("/tables/reconcile_only_v0"),
+                    action="respond",
+                    status=500,
+                    body=delta_error_bytes("InternalError", 500, "500 on commit resend"),
+                    remaining=None,
+                )
+            )
 
         unity_fault_proxy.add_rule(
             FaultRule(
                 route_tag="main",
                 method="POST",
-                path_predicate=lambda p: "/delta/v1/" in p
-                and urlsplit(p).path.endswith("/tables/reconcile_only_v0"),
+                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/reconcile_only_v0"),
                 action="forward_then_respond",
                 status=500,
                 body=delta_error_bytes("InternalError", 500, "500 before only-v0 reconciliation"),
@@ -2420,10 +2455,7 @@ def test_unity_oauth_workspace_token_cache_refresh_and_no_redirect(
     try:
         # With ratio-clamped margin `ttl - min(300s, ttl / 4)`, expires_in=3 refreshes after 2.25s.
         proxy.enqueue_oauth_tokens([("oauth-tok-1", 3), ("oauth-tok-2", 3600)])
-        catalog_list = (
-            f'[{{name="sail", type="unity", uri="http://unused-config-host.invalid/api/2.1/unity-catalog", '
-            f'default_catalog="{DEFAULT_CATALOG}"}}]'
-        )
+        catalog_list = f'[{{name="sail", type="unity", default_catalog="{DEFAULT_CATALOG}"}}]'
         with (
             isolated_spark_connect_server(
                 mode="local",
@@ -2585,9 +2617,7 @@ def test_unity_oauth_credential_errors_preserve_invalid_argument_kind(
 
     proxy = UnityFaultProxy(unity_rest_url)
     try:
-        catalog_list = (
-            f'[{{name="sail", type="unity", uri="{proxy.url_for()}", default_catalog="{DEFAULT_CATALOG}"}}]'
-        )
+        catalog_list = f'[{{name="sail", type="unity", uri="{proxy.url_for()}", default_catalog="{DEFAULT_CATALOG}"}}]'
         base_envs = {
             "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
             "SAIL_CATALOG__LIST": catalog_list,

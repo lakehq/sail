@@ -243,10 +243,10 @@ impl UnityCatalogProvider {
                             .table_uri
                             .filter(|uri| !uri.is_empty())
                             .ok_or_else(|| {
-                                CatalogError::InvalidArgument(format!(
-                                    "Unity Catalog Delta table `{table}` has no location"
-                                ))
-                            })?;
+                            CatalogError::InvalidArgument(format!(
+                                "Unity Catalog Delta table `{table}` has no location"
+                            ))
+                        })?;
                         (table_id, table_uri)
                     }
                 };

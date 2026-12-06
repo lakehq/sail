@@ -55,8 +55,8 @@ use crate::snapshot::{
 };
 use crate::spec::{
     ColumnMappingMode, CommitAction, DeltaError, DeltaError as DeltaTableError, DeltaOperation,
-    DeltaResult, Protocol, SaveMode, StructType, TableFeature, contains_timestampntz_arrow,
-    contains_variant_arrow, update_materialized_row_tracking_column_names,
+    DeltaResult, SaveMode, StructType, contains_timestampntz_arrow, contains_variant_arrow,
+    update_materialized_row_tracking_column_names,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 
@@ -442,10 +442,22 @@ pub(crate) fn catalog_managed_commit_context(
     lakehouse_table.filter(|context| context.commit == CommitAuthority::DeltaRatifiedCommit)
 }
 
+/// Returns the execution context when the catalog resolved a managed Delta table reference
+/// (including `DeltaCatalogManaged::No`, where `commit` is downgraded to
+/// `CommitAuthority::Filesystem` for new tables while existing tables whose published
+/// `_delta_log` protocol enables `catalogManaged` still replay and commit through the catalog).
+pub(crate) fn resolved_delta_catalog_context(
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+) -> Option<&LakehouseExecutionContext> {
+    lakehouse_table.filter(|context| {
+        context.commit == CommitAuthority::DeltaRatifiedCommit || context.delta.is_some()
+    })
+}
+
 pub(crate) fn existing_catalog_managed_commit_context(
     lakehouse_table: Option<&LakehouseExecutionContext>,
 ) -> Option<&LakehouseExecutionContext> {
-    catalog_managed_commit_context(lakehouse_table).filter(|context| {
+    resolved_delta_catalog_context(lakehouse_table).filter(|context| {
         context.table_identity.table_id.is_some()
             && !matches!(
                 context.operation,
@@ -561,6 +573,7 @@ fn catalog_managed_bootstrap_actions(
     if let Some(comment) = comment {
         metadata = metadata.with_description(Some(comment));
     }
+    let metadata = crate::schema::manager::strip_protocol_properties(metadata);
     let metadata = metadata_with_catalog_managed(metadata, &table_id);
     let operation = DeltaOperation::Create {
         mode: SaveMode::ErrorIfExists,
@@ -820,7 +833,7 @@ where
         catalog_managed_commits: None,
         ..config
     };
-    match catalog_managed_commit_context(lakehouse_table) {
+    match resolved_delta_catalog_context(lakehouse_table) {
         Some(lakehouse_table) => {
             try_open_resolved_table(
                 ctx,
@@ -855,7 +868,7 @@ where
         catalog_managed_commits: None,
         ..config
     };
-    match catalog_managed_commit_context(lakehouse_table) {
+    match resolved_delta_catalog_context(lakehouse_table) {
         Some(lakehouse_table) => match try_open_resolved_table(
             ctx,
             lakehouse_table,
@@ -894,10 +907,7 @@ where
 
 /// Returns the error of opening a table as the error of a query.
 pub(crate) fn open_table_error(error: DeltaTableError) -> DataFusionError {
-    match error {
-        DeltaTableError::DataFusion(error) => error,
-        error => DataFusionError::External(Box::new(error)),
-    }
+    DataFusionError::from(error)
 }
 
 async fn try_open_resolved_table<C>(
@@ -1193,7 +1203,7 @@ pub(crate) async fn load_delta_read_state(
     let log_store =
         create_logstore_with_object_store(object_store, table_url.clone(), storage_config)?;
 
-    let catalog_managed = catalog_managed_commit_context(lakehouse_table.as_ref()).is_some();
+    let catalog_managed = resolved_delta_catalog_context(lakehouse_table.as_ref()).is_some();
     let mut table_config = delta_read_snapshot_config(metadata_only, &options);
     let require_files = table_config.require_files;
 
@@ -1277,12 +1287,8 @@ pub(crate) async fn load_delta_read_state(
             // The table is loaded at the version of the timestamp of the read, which is found
             // from the latest snapshot.
             if let Some(timestamp) = timestamp_as_of {
-                load_table_as_of_timestamp(
-                    &mut deltalake_table,
-                    timestamp,
-                    original_require_files,
-                )
-                .await?;
+                load_table_as_of_timestamp(&mut deltalake_table, timestamp, original_require_files)
+                    .await?;
             }
 
             let snapshot = deltalake_table.snapshot()?.clone();

@@ -4,8 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{
-    DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType, Field, Fields, IntervalUnit,
-    TimeUnit,
+    DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType, Field, Fields, IntervalUnit, TimeUnit,
 };
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_common::spec::{
@@ -84,9 +83,8 @@ pub(crate) fn is_variant_type_with_metadata<'a>(
 ) -> bool {
     is_unshredded_variant_storage_type(data_type)
         && (is_marked_variant_storage_type(data_type)
-            || metadata.any(|(key, value)| {
-                key == EXTENSION_TYPE_NAME_KEY && value == VariantType::NAME
-            }))
+            || metadata
+                .any(|(key, value)| key == EXTENSION_TYPE_NAME_KEY && value == VariantType::NAME))
 }
 
 /// Whether the data type is an unshredded Variant or contains one nested inside a
@@ -191,13 +189,28 @@ pub(crate) fn field_to_unity_column_type(
     })
 }
 
+/// Validates that a column's Arrow data type and field metadata are supported by Unity Catalog.
+pub(crate) fn validate_unity_column_type<'a>(
+    data_type: &DataType,
+    metadata: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+) -> CatalogResult<()> {
+    let (_, strip_arrow_extension) = convert_type_with_metadata(data_type, metadata.clone(), true)?;
+    let _ = spark_field_metadata_json(metadata, strip_arrow_extension)?;
+    Ok(())
+}
+
 fn spark_field_metadata_json<'a>(
     metadata: impl Iterator<Item = (&'a str, &'a str)>,
     strip_arrow_extension: bool,
 ) -> CatalogResult<serde_json::Value> {
     let metadata = metadata
         .filter(|(key, _)| !strip_arrow_extension || !is_arrow_extension_metadata_key(key))
-        .map(|(key, value)| (key.to_string(), serde_json::Value::String(value.to_string())))
+        .map(|(key, value)| {
+            (
+                key.to_string(),
+                serde_json::Value::String(value.to_string()),
+            )
+        })
         .collect();
     flatten_spark_field_metadata(&metadata)
         .map(serde_json::Value::Object)
@@ -622,10 +635,7 @@ fn parse_interval_qualifier(raw: &str) -> Option<IntervalQualifier> {
     }
 }
 
-fn parse_interval_fallback(
-    type_json: Option<&str>,
-    type_text: Option<&str>,
-) -> Option<ParsedType> {
+fn parse_interval_fallback(type_json: Option<&str>, type_text: Option<&str>) -> Option<ParsedType> {
     if let Some(json) = type_json
         && let Ok(parsed) = parse_unity_type_json(json)
         && matches!(
@@ -1045,9 +1055,7 @@ fn parse_complex_type_from_json_object(
                 .unwrap_or(true);
             let element = match element_type_json {
                 serde_json::Value::String(s) => parse_simple_type_from_string(s)?,
-                serde_json::Value::Object(o) => {
-                    parse_complex_type_from_json_object(o)?
-                }
+                serde_json::Value::Object(o) => parse_complex_type_from_json_object(o)?,
                 _ => {
                     return Err(CatalogError::InvalidArgument(
                         "Invalid elementType format".to_string(),
@@ -1094,9 +1102,7 @@ fn parse_complex_type_from_json_object(
 
             let key = match key_type_json {
                 serde_json::Value::String(s) => parse_simple_type_from_string(s)?,
-                serde_json::Value::Object(o) => {
-                    parse_complex_type_from_json_object(o)?
-                }
+                serde_json::Value::Object(o) => parse_complex_type_from_json_object(o)?,
                 _ => {
                     return Err(CatalogError::InvalidArgument(
                         "Invalid keyType format".to_string(),
@@ -1105,9 +1111,7 @@ fn parse_complex_type_from_json_object(
             };
             let value = match value_type_json {
                 serde_json::Value::String(s) => parse_simple_type_from_string(s)?,
-                serde_json::Value::Object(o) => {
-                    parse_complex_type_from_json_object(o)?
-                }
+                serde_json::Value::Object(o) => parse_complex_type_from_json_object(o)?,
                 _ => {
                     return Err(CatalogError::InvalidArgument(
                         "Invalid valueType format".to_string(),
@@ -1183,12 +1187,8 @@ fn parse_complex_type_from_json_object(
                 let mut field_metadata = get_field_metadata(field_obj);
 
                 let parsed_field = match field_type_json {
-                    serde_json::Value::String(s) => {
-                        parse_simple_type_from_string(s)?
-                    }
-                    serde_json::Value::Object(o) => {
-                        parse_complex_type_from_json_object(o)?
-                    }
+                    serde_json::Value::String(s) => parse_simple_type_from_string(s)?,
+                    serde_json::Value::Object(o) => parse_complex_type_from_json_object(o)?,
                     _ => {
                         return Err(CatalogError::InvalidArgument(
                             "Invalid field type format".to_string(),
@@ -1216,11 +1216,23 @@ fn parse_complex_type_from_json_object(
     }
 }
 
+/// Returns `true` for internal Delta / Parquet column-mapping metadata keys that
+/// Delta Spark strips from user-facing schemas (and that `sail-delta-lake` tracks
+/// directly from `_delta_log` snapshots rather than catalog column metadata).
+fn is_internal_column_mapping_metadata_key(key: &str) -> bool {
+    key.starts_with("delta.columnMapping.")
+        || key == "PARQUET:field_id"
+        || key == "parquet.field.id"
+        || key == "parquet.field.nested.ids"
+}
+
 /// Extracts Arrow field metadata from a Spark/UC JSON field object's `"metadata"` map.
 ///
 /// String entries are stored directly in `Field::metadata()`. Non-string JSON values
 /// (integers, booleans, arrays, objects, null) are preserved with their original JSON types
 /// under [`SPARK_METADATA_JSON_KEY`] instead of coercing them into strings.
+/// Internal Delta column-mapping keys are omitted so they do not leak into user-facing
+/// Spark schemas or trigger synthetic [`SPARK_METADATA_JSON_KEY`] wrappers.
 fn get_field_metadata(
     field_obj: &serde_json::Map<String, serde_json::Value>,
 ) -> HashMap<String, String> {
@@ -1230,6 +1242,9 @@ fn get_field_metadata(
     let mut out = HashMap::new();
     let mut has_non_string = false;
     for (k, v) in map {
+        if is_internal_column_mapping_metadata_key(k) {
+            continue;
+        }
         if let Some(s) = v.as_str() {
             out.insert(k.clone(), s.to_string());
         } else {
@@ -1245,8 +1260,9 @@ fn get_field_metadata(
             Some(serde_json::Value::Object(obj)) => obj.clone(),
             _ => serde_json::Map::new(),
         };
+        spark_json.retain(|k, _| !is_internal_column_mapping_metadata_key(k));
         for (k, v) in map {
-            if k == SPARK_METADATA_JSON_KEY {
+            if k == SPARK_METADATA_JSON_KEY || is_internal_column_mapping_metadata_key(k) {
                 continue;
             }
             spark_json.insert(k.clone(), v.clone());

@@ -32,7 +32,7 @@ use sail_common_datafusion::datasource::{
     BucketBy, CATALOG_TABLE_OPTION, DataSource, DeltaCheckConstraintExpr, DeltaConstraintViolation,
     LakeSnapshotPins, MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, OptionLayer, PhysicalSinkMode,
     SinkInfo, SinkMode, SourceInfo, TableDefinitionReplace, create_sort_order,
-    find_path_in_options, run_write_access_cleanups,
+    find_path_in_options,
 };
 use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::lakesource::{
@@ -58,7 +58,6 @@ use crate::delta_log::{HeaderLoadMode, StorageConfig, has_contiguous_commit_entr
 use crate::options::r#gen::{DeltaReadOptions, DeltaWriteOptions};
 use crate::options::session_replace_where_constraint_check;
 use crate::physical_plan::DeltaStagedCreate;
-use crate::physical_plan::planner::context::DeltaReplaceMode;
 use crate::physical_plan::planner::{DeltaPhysicalPlanner, DeltaPlannerConfig, PlannerContext};
 use crate::schema::manager::{
     canonicalize_partition_columns, is_check_constraint_property, protocol_for_existing_table,
@@ -85,7 +84,8 @@ use crate::table::{
     create_delta_table_with_object_store, create_logstore_with_object_store,
     existing_catalog_managed_commit_context, infer_delta_logical_metadata,
     infer_delta_logical_schema, open_catalog_table_authoritative, open_table_error,
-    pinned_version_unavailable_error, reload_pinned_snapshot, try_open_catalog_table,
+    pinned_version_unavailable_error, reload_pinned_snapshot, resolved_delta_catalog_context,
+    try_open_catalog_table,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 use crate::{DeltaTableError, create_delta_source};
@@ -547,7 +547,7 @@ fn reject_catalog_managed_delta_alter(
         return Ok(());
     };
     // Only reject early when the catalog has confirmed the table is catalog-managed.
-    // Non-catalog-managed UC tables (`No`) proceed directly to `_delta_log`, and
+    // Non-catalog-managed tables (`No`) proceed directly to `_delta_log`, and
     // `Undetermined` tables check `snapshot.protocol().is_catalog_managed()` once opened.
     if context.commit == CommitAuthority::DeltaRatifiedCommit
         && context
@@ -643,22 +643,6 @@ pub(crate) async fn plan_delta_write(
     physical_input: Arc<dyn ExecutionPlan>,
     node: &DeltaWriteNode,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let result = plan_delta_write_inner(ctx, logical_input, physical_input, node).await;
-    if result.is_err() {
-        run_write_access_cleanups(
-            node.options().lakehouse_table.as_ref(),
-            &node.options().mode,
-        );
-    }
-    result
-}
-
-async fn plan_delta_write_inner(
-    ctx: &dyn Session,
-    logical_input: &LogicalPlan,
-    physical_input: Arc<dyn ExecutionPlan>,
-    node: &DeltaWriteNode,
-) -> Result<Arc<dyn ExecutionPlan>> {
     let DeltaWriteNodeOptions {
         identity_columns_to_track,
         output,
@@ -737,7 +721,7 @@ async fn plan_delta_write_inner(
         .and_then(|replace| replace.existing_catalog_schema.clone());
     let enforces_non_cm_replace_schema = existing_catalog_schema.is_some()
         || (table_definition_replace.is_some()
-            && catalog_managed_commit_context(lakehouse_table.as_ref()).is_some());
+            && resolved_delta_catalog_context(lakehouse_table.as_ref()).is_some());
     let physical_sort = create_sort_order(ctx, sort_order, logical_input.schema())?;
     let requested_partition_columns = match &table_definition_replace {
         Some(replace) if !replace.partition_by.is_empty() => replace
@@ -1022,11 +1006,19 @@ async fn plan_delta_write_inner(
         }
         _ => {}
     }
-    // The table is rejected here, before the write produces any data file.
+    // The table is rejected here, before schema validation or writing any data file.
     if let Some(snapshot) = &table_snapshot {
         crate::transaction::PROTOCOL
             .can_write_to_protocol(snapshot.protocol())
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if snapshot.protocol().is_catalog_managed()
+            && staged_create.is_none()
+            && resolved_delta_catalog_context(lakehouse_table.as_ref()).is_none()
+        {
+            return plan_err!(
+                "catalog-managed Delta writes require a managed catalog table reference"
+            );
+        }
     }
 
     let logical_schema = logical_input.schema();
@@ -1205,10 +1197,8 @@ async fn plan_delta_write_inner(
     if matches!(mode, PhysicalSinkMode::OverwritePartitions) && partition_columns.is_empty() {
         mode = PhysicalSinkMode::Overwrite;
     }
-    let replace_mode = match table_definition_replace {
-        Some(replace) if replace.replace_metadata => DeltaReplaceMode::TableDefinition(replace),
-        _ => DeltaReplaceMode::None,
-    };
+    let table_definition_replace =
+        table_definition_replace.filter(|replace| replace.replace_metadata);
     let table_config = DeltaPlannerConfig::new(
         table_url,
         delta_options,
@@ -1226,7 +1216,7 @@ async fn plan_delta_write_inner(
     .with_identity_columns_to_track(identity_columns_to_track)
     .with_table_snapshot(table_snapshot)
     .with_lakehouse_table(lakehouse_table)
-    .with_replace_mode(replace_mode)
+    .with_table_definition_replace(table_definition_replace)
     .with_create_actions(create_actions)
     .with_staged_create(staged_create)
     .with_reads_target_table(reads_target_table);
@@ -1491,8 +1481,7 @@ impl DeltaLakeSource {
 
         let lakehouse_table = match lakehouse_table {
             Some(context)
-                if replace
-                    && existing_catalog_managed_commit_context(Some(&context)).is_some() =>
+                if replace && existing_catalog_managed_commit_context(Some(&context)).is_some() =>
             {
                 Some(crate::table::refresh_catalog_managed_commits(ctx, context).await?)
             }
@@ -1612,7 +1601,7 @@ impl DeltaLakeSource {
         }
         let enforces_non_cm_replace_schema = replace
             && (existing_catalog_schema.is_some()
-                || catalog_managed_commit_context(lakehouse_table.as_ref()).is_some());
+                || resolved_delta_catalog_context(lakehouse_table.as_ref()).is_some());
         if enforces_non_cm_replace_schema && let Some(lakehouse) = lakehouse_table.as_ref() {
             let baseline = if let Some(snapshot) = replace_snapshot.as_ref() {
                 replace_context
@@ -1749,7 +1738,7 @@ impl DeltaLakeSource {
             .snapshot()
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .clone();
-        let has_managed_catalog_context = catalog_managed_commit_context(lakehouse_table).is_some();
+        let has_managed_catalog_context = resolved_delta_catalog_context(lakehouse_table).is_some();
         if !has_managed_catalog_context {
             ensure_not_catalog_managed_delta(&snapshot, "ALTER TABLE SET/UNSET TBLPROPERTIES")?;
         }
@@ -1760,6 +1749,14 @@ impl DeltaLakeSource {
                 .any(|(key, _)| is_delta_coordinated_property(key))
         {
             return plan_err!("Cannot alter managed Delta coordination properties");
+        } else if !is_catalog_managed
+            && changes
+                .iter()
+                .any(|(key, value)| value.is_some() && is_catalog_managed_feature_property(key))
+        {
+            return not_impl_err!(
+                "Upgrading an existing Delta table to catalogManaged is not supported"
+            );
         }
 
         // Split `SET` and `UNSET` changes.
@@ -1984,7 +1981,7 @@ impl DeltaLakeSource {
             .snapshot()
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .clone();
-        if catalog_managed_commit_context(lakehouse_table).is_none() {
+        if resolved_delta_catalog_context(lakehouse_table).is_none() {
             ensure_not_catalog_managed_delta(&snapshot, "ALTER TABLE ALTER COLUMN TYPE")?;
         }
         let current_metadata = snapshot.metadata();
@@ -2068,7 +2065,7 @@ impl DeltaLakeSource {
             .snapshot()
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .clone();
-        if catalog_managed_commit_context(lakehouse_table).is_none() {
+        if resolved_delta_catalog_context(lakehouse_table).is_none() {
             ensure_not_catalog_managed_delta(&snapshot, "ALTER TABLE ALTER COLUMN DEFAULT")?;
         }
         let current_kernel = StructType::try_from(snapshot.schema())
@@ -2551,9 +2548,13 @@ fn build_delta_table_definition_with_protocol(
             .map_err(|e| DataFusionError::External(Box::new(e)))?
             .flatten()
             .unwrap_or(ColumnMappingBase::After(0));
-        let annotated =
-            assign_column_mapping(&input.kernel_schema, effective_mode, base, &mut configuration)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let annotated = assign_column_mapping(
+            &input.kernel_schema,
+            effective_mode,
+            base,
+            &mut configuration,
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
         (annotated.clone(), Some(annotated))
     } else {
         (input.kernel_schema, None)
@@ -2576,9 +2577,8 @@ fn build_delta_table_definition_with_protocol(
     }
 
     let (protocol, emit_protocol) = if let Some(snapshot) = input.existing_snapshot {
-        let (protocol, emit_protocol) =
-            protocol_for_existing_table(snapshot.protocol(), &metadata)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let (protocol, emit_protocol) = protocol_for_existing_table(snapshot.protocol(), &metadata)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
         if protocol.is_catalog_managed() && !snapshot.protocol().is_catalog_managed() {
             return not_impl_err!(
                 "Upgrading an existing Delta table to catalogManaged is not supported"
@@ -2935,6 +2935,20 @@ const REPLACE_QOL_PROPERTIES: [&str; 3] = [
     "delta.enableRowTracking",
 ];
 
+/// Checkpoint stats table properties conditionally retained across catalog-managed `REPLACE`
+/// when present on the existing table and not explicitly overridden. Unity Catalog `v0.7.0`
+/// requires these properties on managed Delta tables whenever a commit updates the protocol.
+const CATALOG_MANAGED_REPLACE_CHECKPOINT_STATS_PROPERTIES: [&str; 2] = [
+    "delta.checkpoint.writeStatsAsStruct",
+    "delta.checkpoint.writeStatsAsJson",
+];
+
+fn is_catalog_managed_feature_property(key: &str) -> bool {
+    key.eq_ignore_ascii_case("delta.feature.catalogManaged")
+        || key.eq_ignore_ascii_case("delta.feature.catalogOwned")
+        || key.eq_ignore_ascii_case("delta.feature.catalogOwned-preview")
+}
+
 fn is_in_commit_timestamp_property(key: &str) -> bool {
     IN_COMMIT_TIMESTAMP_PROPERTIES
         .iter()
@@ -2998,11 +3012,10 @@ fn delta_replace_configuration(
     let existing_config = snapshot.metadata().configuration();
     if is_catalog_managed {
         validate_catalog_managed_replace_coordinated_properties(snapshot, &configuration)?;
-    } else if configuration.keys().any(|key| {
-        key.eq_ignore_ascii_case("delta.feature.catalogManaged")
-            || key.eq_ignore_ascii_case("delta.feature.catalogOwned")
-            || key.eq_ignore_ascii_case("delta.feature.catalogOwned-preview")
-    }) {
+    } else if configuration
+        .keys()
+        .any(|key| is_catalog_managed_feature_property(key))
+    {
         return not_impl_err!(
             "Upgrading an existing Delta table to catalogManaged is not supported"
         );
@@ -3029,9 +3042,18 @@ fn delta_replace_configuration(
     }
 
     // Conditionally retain QoL properties (`enableDeletionVectors`, `checkpointPolicy`,
-    // `enableRowTracking`) when not explicitly specified by the REPLACE statement
-    // (`OptimisticTransaction.scala:1007-1037`).
-    for key in REPLACE_QOL_PROPERTIES {
+    // `enableRowTracking`) on all REPLACE statements (`OptimisticTransaction.scala:1007-1037`),
+    // plus checkpoint stats properties (`writeStatsAsStruct`, `writeStatsAsJson`) on
+    // catalog-managed REPLACE when present and not explicitly overridden.
+    let conditional_retained_keys = REPLACE_QOL_PROPERTIES.iter().chain(
+        if is_catalog_managed {
+            CATALOG_MANAGED_REPLACE_CHECKPOINT_STATS_PROPERTIES.as_slice()
+        } else {
+            &[]
+        }
+        .iter(),
+    );
+    for &key in conditional_retained_keys {
         if !configuration
             .keys()
             .any(|existing_key| existing_key.eq_ignore_ascii_case(key))

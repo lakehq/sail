@@ -428,9 +428,10 @@ impl TokenCredential for AzureCliCredential {
 
         match Command::new(program).args(args).output() {
             Ok(az_output) if az_output.status.success() => {
-                let token_response =
-                    serde_json::from_slice::<AzureCliTokenResponse>(&az_output.stdout)
-                        .map_err(|_| CatalogError::External(TOKEN_PARSE_ERROR_MESSAGE.to_string()))?;
+                let token_response = serde_json::from_slice::<AzureCliTokenResponse>(
+                    &az_output.stdout,
+                )
+                .map_err(|_| CatalogError::External(TOKEN_PARSE_ERROR_MESSAGE.to_string()))?;
                 if !token_response.token_type.eq_ignore_ascii_case("bearer") {
                     return Err(CatalogError::External(format!(
                         "Got unexpected token type from Azure CLI: {0}",
@@ -836,7 +837,10 @@ mod tests {
             Some(format!("{}/{tenant}/oauth2/v2.0/token", server.uri())),
         );
 
-        let token = credential.fetch_token(&client, &default_ua()).await.unwrap();
+        let token = credential
+            .fetch_token(&client, &default_ua())
+            .await
+            .unwrap();
 
         assert_eq!(&token.token, "TOKEN");
     }

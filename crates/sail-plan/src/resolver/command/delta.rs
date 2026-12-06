@@ -346,7 +346,7 @@ impl PlanResolver<'_> {
             .as_ref()
             .ok_or_else(|| PlanError::internal("catalog table without lakehouse resolution"))?;
         // Refuse catalog-managed Delta tables before the validation reads storage;
-        // non-catalog-managed Unity Catalog managed Delta tables remain supported.
+        // managed Delta tables that are not catalog-managed remain supported.
         let catalog_managed = resolved
             .execution
             .delta

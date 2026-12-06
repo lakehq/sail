@@ -34,7 +34,7 @@ use crate::spec::{
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PREFIX, MATERIALIZED_ROW_ID_COLUMN_NAME_KEY,
     MATERIALIZED_ROW_ID_COLUMN_NAME_PREFIX, Metadata, Protocol, SaveMode, TableFeature,
     Transaction, VersionChecksum, checksum_path, clustering_columns, commit_path, logical_file_key,
-    staged_commit_path, temp_commit_path,
+    row_tracking_enabled, row_tracking_suspended, staged_commit_path, temp_commit_path,
 };
 pub use crate::spec::{CommitConflictError, TransactionError};
 use crate::table::DeltaSnapshot;
@@ -1802,7 +1802,9 @@ impl std::future::IntoFuture for PreparedCommit {
                                 )
                                 .await?;
                                 check_winning_commit_conflicts(
+                                    snapshot,
                                     &transaction_info,
+                                    &local_actions,
                                     &this.data.operation,
                                     summary,
                                 )?;
@@ -2018,16 +2020,52 @@ impl PreparedCommit {
     }
 }
 
-/// Checks whether a concurrent table creation's metadata matches an existing table's metadata.
-///
-/// For catalog-managed tables, the catalog creates the table from the column names and types,
-/// so field metadata is excluded from the comparison except for the column mapping annotations
-/// used to write the data files.
+/// Fails if a winning commit added files while this commit transitions row tracking from
+/// inactive (unsupported, suspended, or disabled) to enabled, or introduces the `rowTracking`
+/// writer feature without suspending it. Such a commit removes the files of the table that it
+/// read and assigns row IDs to the files it adds, so a concurrently added file could stay in the
+/// table without row IDs.
+fn check_row_tracking_concurrent_append(
+    read_snapshot: &DeltaSnapshot,
+    actions: &[CommitAction],
+    winning_commit: &WinningCommitSummary,
+) -> Result<(), CommitConflictError> {
+    let is_active = |protocol: &Protocol, metadata: &Metadata| {
+        let configuration = metadata.configuration();
+        protocol.supports_writer_feature(&TableFeature::RowTracking)
+            && row_tracking_enabled(configuration)
+            && !row_tracking_suspended(configuration)
+    };
+    if is_active(read_snapshot.protocol(), read_snapshot.metadata()) {
+        return Ok(());
+    }
+    let Some((protocol, metadata)) =
+        effective_protocol_and_metadata_for_commit(actions, Some(read_snapshot))
+    else {
+        return Ok(());
+    };
+    let enabling_row_tracking = is_active(protocol, metadata)
+        || (!read_snapshot
+            .protocol()
+            .supports_writer_feature(&TableFeature::RowTracking)
+            && protocol.supports_writer_feature(&TableFeature::RowTracking)
+            && !row_tracking_suspended(metadata.configuration()));
+    if enabling_row_tracking && !winning_commit.added_files().is_empty() {
+        return Err(CommitConflictError::ConcurrentAppend);
+    }
+    Ok(())
+}
+
+/// Checks the transaction for conflicts against a winning commit summary.
 fn check_winning_commit_conflicts(
+    read_snapshot: &DeltaSnapshot,
     transaction_info: &TransactionInfo<'_>,
+    actions: &[CommitAction],
     operation: &DeltaOperation,
     summary: WinningCommitSummary,
 ) -> Result<(), TransactionError> {
+    check_row_tracking_concurrent_append(read_snapshot, actions, &summary)
+        .map_err(TransactionError::CommitConflict)?;
     ConflictChecker::new(transaction_info, summary, Some(operation))
         .check_conflicts()
         .map_err(TransactionError::CommitConflict)
@@ -2066,7 +2104,13 @@ pub(crate) async fn check_catalog_managed_commit_conflicts(
             None => store.get(&published_path).await?.bytes().await?,
         };
         let summary = WinningCommitSummary::try_from_bytes(version, &bytes)?;
-        check_winning_commit_conflicts(&transaction_info, operation, summary)?;
+        check_winning_commit_conflicts(
+            read_snapshot,
+            &transaction_info,
+            actions,
+            operation,
+            summary,
+        )?;
     }
     Ok(())
 }
@@ -2645,15 +2689,13 @@ fn created_commit_from_actions(
     };
     let row_id_high_water_mark = match actions.iter().rev().find_map(|action| match action {
         CommitAction::DomainMetadata(domain)
-            if domain.domain == row_tracking::ROW_TRACKING_DOMAIN =>
+            if domain.domain == crate::spec::ROW_TRACKING_DOMAIN_NAME =>
         {
             Some(domain)
         }
         _ => None,
     }) {
-        Some(domain) if !domain.removed => {
-            Some(row_tracking::parse_row_id_high_water_mark(&domain.configuration)?)
-        }
+        Some(domain) if !domain.removed => Some(crate::spec::parse_row_id_high_water_mark(domain)?),
         _ => None,
     };
     let clustering_columns = clustering::clustering_columns_from_actions(actions)?;

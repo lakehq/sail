@@ -389,7 +389,9 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let table = table.to_string();
         // The catalog may have ratified the commit of a task that did not finish.
         self.handle
-            .spawn_detached(async move { inner.commit_delta_table(&database, &table, commit).await })
+            .spawn_detached(
+                async move { inner.commit_delta_table(&database, &table, commit).await },
+            )
             .await
             .unwrap_or_else(|e| {
                 Ok(DeltaCommitOutcome::Unknown(format!(

@@ -12,8 +12,8 @@ use crate::delta_log::{LogStoreRef, StorageConfig};
 use crate::snapshot::{DeltaSnapshot, DeltaSnapshotConfig};
 use crate::spec::{CommitAction, DeltaOperation};
 use crate::table::{
-    DeltaTable, catalog_managed_commit_context, create_logstore_with_object_store,
-    is_catalog_managed_commit, open_catalog_table, open_table_error,
+    DeltaTable, create_logstore_with_object_store, is_catalog_managed_commit, open_catalog_table,
+    open_table_error, resolved_delta_catalog_context,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 
@@ -29,7 +29,7 @@ pub(crate) async fn drop_check_constraint(
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .clone();
-    if catalog_managed_commit_context(lakehouse).is_none() {
+    if resolved_delta_catalog_context(lakehouse).is_none() {
         crate::lake_source::ensure_not_catalog_managed_delta(
             &snapshot,
             "ALTER TABLE DROP CONSTRAINT",
@@ -123,7 +123,7 @@ pub(crate) async fn replace_columns(
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .clone();
-    if catalog_managed_commit_context(lakehouse).is_none() {
+    if resolved_delta_catalog_context(lakehouse).is_none() {
         crate::lake_source::ensure_not_catalog_managed_delta(
             &snapshot,
             "ALTER TABLE REPLACE COLUMNS",
@@ -413,7 +413,7 @@ pub(crate) async fn alter_columns(
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .clone();
-    if catalog_managed_commit_context(lakehouse).is_none() {
+    if resolved_delta_catalog_context(lakehouse).is_none() {
         crate::lake_source::ensure_not_catalog_managed_delta(&snapshot, "ALTER TABLE COLUMNS")?;
     }
     let current = StructType::try_from(snapshot.schema())?;
@@ -775,7 +775,7 @@ where
     crate::table::ensure_not_upgrading_to_catalog_managed(Some(snapshot.as_ref()), &actions)?;
     let session_config = ctx.session_config();
     let commit_properties = CommitProperties::from_session_config(&session_config)?;
-    let Some(lakehouse) = catalog_managed_commit_context(lakehouse)
+    let Some(lakehouse) = resolved_delta_catalog_context(lakehouse)
         .filter(|_| is_catalog_managed_commit(Some(snapshot.as_ref()), &actions))
     else {
         return CommitBuilder::from(commit_properties)
