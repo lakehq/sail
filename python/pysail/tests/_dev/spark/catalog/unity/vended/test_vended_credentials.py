@@ -1081,3 +1081,56 @@ def test_vended_credentials_default_disabled_skips_uc_vending_and_uses_ambient_c
         with pytest.raises(Exception, match=r"(?i)403|access denied|forbidden|missing|credential|denied"):
             session.sql(f"SELECT * FROM {table}").collect()
         assert proxy_no_ambient.snapshot_credential_requests() == [], proxy_no_ambient.snapshot_credential_requests()
+
+
+def test_external_delta_empty_replace_skips_vended_credentials_request(
+    sail_mode: SailMode,
+    vended_storage: VendedStorage,
+    vended_unity_url: str,
+):
+    """Empty DDL CREATE OR REPLACE TABLE / REPLACE TABLE on an external Unity Catalog Delta table
+    with `vended_credentials = true` must issue 0 `/credentials` requests and use ambient credentials."""
+    table = _table()
+    ext_prefix = f"ext/replace_ext_{uuid.uuid4().hex[:8]}"
+    location = f"s3://unity/{ext_prefix}"
+
+    with (
+        unity_rbac_proxy(vended_unity_url) as proxy,
+        unity_vended_server(
+            proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            ambient_credentials=(STORE_USER, STORE_PASSWORD),
+            vended_credentials=True,
+        ) as remote_ext,
+        spark_session_factory(remote_ext) as sessions,
+    ):
+        session = sessions.create()
+        session.sql(f"CREATE TABLE {table} (id INT, val STRING) USING DELTA LOCATION '{location}'").collect()
+        session.sql(f"INSERT INTO {table} VALUES (1, 'init')").collect()
+        assert session.sql(f"SELECT id, val FROM {table}").collect() == [(1, "init")]
+
+        # Empty DDL CREATE OR REPLACE TABLE and REPLACE TABLE on the external table must not
+        # request storage credentials from Unity Catalog.
+        proxy.clear_requests()
+        mark = _mark(vended_storage)
+        session.sql(
+            f"CREATE OR REPLACE TABLE {table} (id INT, val STRING) USING DELTA "
+            f"LOCATION '{location}' TBLPROPERTIES ('phase' = 'cor')"
+        ).collect()
+        assert session.sql(f"SELECT id, val FROM {table}").collect() == []
+        session.sql(
+            f"REPLACE TABLE {table} (id INT, val STRING) USING DELTA "
+            f"LOCATION '{location}' TBLPROPERTIES ('phase' = 'rep')"
+        ).collect()
+        assert proxy.snapshot_credential_requests() == [], proxy.snapshot_credential_requests()
+
+        session.sql(f"INSERT INTO {table} VALUES (2, 'replaced')").collect()
+        assert session.sql(f"SELECT id, val FROM {table}").collect() == [(2, "replaced")]
+        assert proxy.snapshot_credential_requests() == [], proxy.snapshot_credential_requests()
+
+        issued, sent = _usage(vended_storage, f"{ext_prefix}/", mark)
+        assert issued == [], f"expected no STS credentials issued for external table {table}, got {issued}"
+        assert sent, f"expected ambient storage requests for external table {table}"
+        assert {entry[3] for entry in sent} == {STORE_USER}, sent
+        session.sql(f"DROP TABLE {table}").collect()

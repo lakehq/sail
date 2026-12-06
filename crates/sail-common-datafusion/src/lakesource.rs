@@ -62,6 +62,21 @@ pub struct LakeSourceCreateTableColumn {
     pub identity: Option<crate::catalog::CatalogTableColumnIdentity>,
 }
 
+impl From<&crate::catalog::TableColumnStatus> for LakeSourceCreateTableColumn {
+    fn from(column: &crate::catalog::TableColumnStatus) -> Self {
+        Self {
+            metadata: column.metadata.clone(),
+            name: column.name.clone(),
+            data_type: column.data_type.clone(),
+            nullable: column.nullable,
+            comment: column.comment.clone(),
+            default: column.default.clone(),
+            generated_always_as: column.generated_always_as.clone(),
+            identity: column.identity.clone(),
+        }
+    }
+}
+
 /// Delta-specific staging and in-place replacement metadata passed to
 /// [`LakeSource::create_table_metadata`] or [`crate::datasource::SinkMode::CreateStagedTable`].
 #[derive(

@@ -249,10 +249,14 @@ impl UnityCatalogProvider {
             )?;
         }
 
-        let (existing_status, existing_execution) = match existing {
+        let (existing_status, existing_execution, initial_credentials) = match existing {
             Some(ExistingDeltaReplaceTarget { status, execution }) => {
                 ensure_table_access(&status)?;
-                (*status, *execution)
+                (
+                    *status,
+                    *execution,
+                    TableStorageCredentialsUpdate::NotLoaded,
+                )
             }
             None => {
                 let status = match self.get_table(database, table).await {
@@ -278,7 +282,7 @@ impl UnityCatalogProvider {
                         },
                     )
                     .await?;
-                (status, resolved.execution)
+                (status, resolved.execution, resolved.initial_credentials)
             }
         };
 
@@ -386,6 +390,7 @@ impl UnityCatalogProvider {
             location: existing_location,
             execution,
             existing_catalog_schema,
+            initial_credentials,
         }))
     }
 

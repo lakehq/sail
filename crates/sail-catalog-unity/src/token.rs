@@ -90,7 +90,8 @@ impl<T: Clone + Send> TokenCache<T> {
         let refresh_at = cached.expiry.map(|expiry| {
             let ttl = expiry.saturating_duration_since(now);
             let margin = MAX_REFRESH_MARGIN.min(ttl / 4);
-            now + ttl.saturating_sub(margin)
+            now.checked_add(ttl.saturating_sub(margin))
+                .unwrap_or(expiry)
         });
         let token = cached.token.clone();
         *locked = Some(CachedToken {

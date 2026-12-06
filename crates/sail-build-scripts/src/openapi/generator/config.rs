@@ -26,11 +26,12 @@ pub struct OpenApiConfig {
     /// Use this for parameters whose values are already-encoded path fragments supplied by the
     /// server, such as the Iceberg REST `prefix` returned by `/v1/config`.
     pub raw_path_parameters: BTreeSet<String>,
-    /// Optional Rust module path providing shared OpenAPI runtime types (`ApiError`,
-    /// `ErrorResponse`, `RequestSigner`, `Response`) and helper functions.
+    /// Rust module path providing shared OpenAPI runtime types (`ApiError`,
+    /// `ErrorResponse`, `RequestSigner`, `Response`), `INVALID_RESPONSE_BODY_MESSAGE`,
+    /// and helper functions.
     ///
-    /// When set, the generated code re-exports the runtime types from this module instead of
-    /// generating duplicate inline definitions.
+    /// Must be set to a non-empty valid Rust module path; generated code re-exports
+    /// the runtime types from this module.
     pub runtime_module: Option<String>,
 }
 

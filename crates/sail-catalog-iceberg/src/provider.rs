@@ -4282,26 +4282,9 @@ mod tests {
 
     async fn load_merged_test_config(
         defaults: HashMap<String, String>,
-        client_props: HashMap<String, String>,
-        overrides: HashMap<String, String>,
-        expected_config_warehouse: Option<&str>,
-    ) -> CatalogConfig<'static> {
-        load_merged_test_config_with_vended_credentials(
-            defaults,
-            client_props,
-            overrides,
-            expected_config_warehouse,
-            false,
-        )
-        .await
-    }
-
-    async fn load_merged_test_config_with_vended_credentials(
-        defaults: HashMap<String, String>,
         mut client_props: HashMap<String, String>,
         overrides: HashMap<String, String>,
         expected_config_warehouse: Option<&str>,
-        vended_credentials: bool,
     ) -> CatalogConfig<'static> {
         let server = MockServer::start().await;
         let response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -4331,11 +4314,9 @@ mod tests {
             .entry(REST_CATALOG_PROP_URI.to_string())
             .or_insert_with(|| server.uri());
 
-        let catalog = IcebergRestCatalogProvider::new(
-            "test".to_string(),
-            test_options_with_vended_credentials(client_props, vended_credentials),
-        )
-        .unwrap();
+        let catalog =
+            IcebergRestCatalogProvider::new("test".to_string(), test_options(client_props))
+                .unwrap();
 
         let config = catalog.resolved_catalog_config().await.unwrap();
         config.clone()
@@ -8241,171 +8222,5 @@ mod tests {
             !debug_headers.contains("Basic ") && !debug_headers.contains("super-secret-pass"),
             "Authorization header leaked in Debug: {debug_headers}"
         );
-    }
-
-    #[tokio::test]
-    async fn vended_credentials_disabled_by_default_ignores_config_delegation_and_unsolicited_credentials()
-     {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/v1/config"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "defaults": {
-                    "access-delegation": "vended-credentials",
-                    "header.x-iceberg-access-delegation": "vended-credentials"
-                },
-                "overrides": {
-                    "access-delegation": "remote-signing",
-                    "header.X-Iceberg-Access-Delegation": "vended-credentials"
-                }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let mut payload = create_table_response_with_access_session_hints();
-        payload["config"] = serde_json::json!({
-            "s3.access-key-id": "LEGACY-AK",
-            "s3.secret-access-key": "LEGACY-SK",
-            "s3.endpoint": "not-a-valid-url"
-        });
-        payload["storage-credentials"] = serde_json::json!([{
-            "prefix": "s3://bucket/table",
-            "config": {
-                "s3.access-key-id": "UNSOLICITED-AK",
-                "s3.secret-access-key": "UNSOLICITED-SK",
-                "s3.endpoint": "not-a-valid-url"
-            }
-        }]);
-
-        Mock::given(method("GET"))
-            .and(path("/v1/namespaces/db1/tables/t1"))
-            .and(|request: &Request| !request.headers.contains_key("X-Iceberg-Access-Delegation"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(payload.clone()))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/v1/namespaces/db1/tables"))
-            .and(|request: &Request| !request.headers.contains_key("X-Iceberg-Access-Delegation"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(payload))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let props = HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.uri())]);
-        let catalog =
-            IcebergRestCatalogProvider::new("rest".to_string(), test_options(props)).unwrap();
-
-        assert!(!catalog.vended_credentials_enabled());
-        assert_eq!(
-            catalog
-                .resolved_catalog_config()
-                .await
-                .unwrap()
-                .access_delegation(),
-            None
-        );
-
-        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
-        let (_, resolved) = catalog
-            .get_lakehouse_table(
-                &namespace,
-                "t1",
-                sail_catalog::lakehouse::ResolveLakehouseTableRequest {
-                    catalog_table: vec!["rest".into(), "db1".into(), "t1".into()],
-                    operation: LakehouseOperation::Read,
-                    requested_format: Some(LakehouseFormat::Iceberg),
-                    options: vec![],
-                },
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            resolved.initial_credentials,
-            TableStorageCredentialsUpdate::NotLoaded
-        ));
-
-        let (_, created_credentials) = catalog
-            .create_table_with_credentials(&namespace, "t2", simple_create_table_options())
-            .await
-            .unwrap();
-        assert!(matches!(
-            created_credentials,
-            TableStorageCredentialsUpdate::NotLoaded
-        ));
-
-        let unused_props = HashMap::from([(
-            REST_CATALOG_PROP_URI.to_string(),
-            "http://127.0.0.1:1".to_string(),
-        )]);
-        let unused_catalog =
-            IcebergRestCatalogProvider::new("rest".to_string(), test_options(unused_props))
-                .unwrap();
-        let credentials = unused_catalog
-            .get_table_storage_credentials(
-                &namespace,
-                "t1",
-                TableStorageCredentialsRequest {
-                    location: "s3://bucket/table".to_string(),
-                    access: sail_common_datafusion::catalog::StorageAccess::Read,
-                    staging_table_id: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(credentials.is_none());
-    }
-
-    #[tokio::test]
-    async fn vended_credentials_enabled_defaults_access_delegation_unless_overridden() {
-        let catalog = IcebergRestCatalogProvider::new(
-            "rest".to_string(),
-            test_options_with_vended_credentials(HashMap::new(), true),
-        )
-        .unwrap();
-        assert!(catalog.vended_credentials_enabled());
-        assert!(
-            catalog
-                .lakehouse_capabilities()
-                .contains(&LakehouseCapability::CredentialVending)
-        );
-
-        let prop = |k: &str, v: &str| HashMap::from([(k.to_string(), v.to_string())]);
-        let empty = HashMap::new;
-        let key = REST_CATALOG_PROP_ACCESS_DELEGATION;
-        let hdr = REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION;
-        let vended = REST_ACCESS_DELEGATION_VENDED_CREDENTIALS;
-        let none = REST_ACCESS_DELEGATION_NONE;
-        for (defaults, client, overrides, expected) in [
-            (empty(), empty(), empty(), Some(vended)),
-            (empty(), prop(key, ""), empty(), None),
-            (empty(), prop(key, none), empty(), None),
-            (
-                empty(),
-                prop(key, "remote-signing"),
-                empty(),
-                Some("remote-signing"),
-            ),
-            (
-                prop(key, "remote-signing"),
-                empty(),
-                empty(),
-                Some("remote-signing"),
-            ),
-            (prop(key, none), empty(), empty(), None),
-            (
-                prop(key, vended),
-                prop(key, vended),
-                prop(hdr, "remote-signing"),
-                Some("remote-signing"),
-            ),
-        ] {
-            let cfg = load_merged_test_config_with_vended_credentials(
-                defaults, client, overrides, None, true,
-            )
-            .await;
-            assert_eq!(cfg.access_delegation(), expected);
-        }
     }
 }

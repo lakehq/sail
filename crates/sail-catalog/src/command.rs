@@ -418,7 +418,7 @@ impl CatalogCommand {
                         Some(&plan.location),
                         &plan.execution,
                         None,
-                        TableStorageCredentialsUpdate::FetchOnDemand,
+                        plan.initial_credentials,
                     )
                     .await?;
                     let info = LakeSourceCreateTableInfo {
@@ -426,7 +426,7 @@ impl CatalogCommand {
                         columns: options
                             .columns
                             .iter()
-                            .map(lake_source_create_table_column)
+                            .map(LakeSourceCreateTableColumn::from)
                             .collect(),
                         comment: options.comment,
                         partition_by: options.partition_by,
@@ -1528,12 +1528,12 @@ async fn prepare_created_table_storage_metadata(
     let columns = if !original_columns.is_empty() {
         original_columns
             .iter()
-            .map(lake_source_create_table_column)
+            .map(LakeSourceCreateTableColumn::from)
             .collect()
     } else {
         columns
             .iter()
-            .map(lake_source_create_table_column)
+            .map(LakeSourceCreateTableColumn::from)
             .collect()
     };
     materialize_lake_source_create_metadata(
@@ -1614,7 +1614,7 @@ fn lake_source_create_table_info(
         columns: options
             .columns
             .iter()
-            .map(lake_source_create_table_column)
+            .map(LakeSourceCreateTableColumn::from)
             .collect(),
         comment: options.comment.clone(),
         partition_by: options.partition_by.clone(),
@@ -1623,98 +1623,6 @@ fn lake_source_create_table_info(
         lakehouse_table,
         delta_create,
     })
-}
-
-fn lake_source_create_table_column(
-    column: &impl CreateTableColumnView,
-) -> LakeSourceCreateTableColumn {
-    LakeSourceCreateTableColumn {
-        metadata: column.metadata().clone(),
-        name: column.name().to_string(),
-        data_type: column.data_type().clone(),
-        nullable: column.nullable(),
-        comment: column.comment().cloned(),
-        default: column.default().cloned(),
-        generated_always_as: column.generated_always_as().cloned(),
-        identity: column.identity().cloned(),
-    }
-}
-
-trait CreateTableColumnView {
-    fn metadata(&self) -> &std::collections::BTreeMap<String, String>;
-    fn name(&self) -> &str;
-    fn data_type(&self) -> &datafusion::arrow::datatypes::DataType;
-    fn nullable(&self) -> bool;
-    fn comment(&self) -> Option<&String>;
-    fn default(&self) -> Option<&String>;
-    fn generated_always_as(&self) -> Option<&String>;
-    fn identity(&self) -> Option<&sail_common_datafusion::catalog::CatalogTableColumnIdentity>;
-}
-
-impl CreateTableColumnView for crate::provider::CreateTableColumnOptions {
-    fn metadata(&self) -> &std::collections::BTreeMap<String, String> {
-        &self.metadata
-    }
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn data_type(&self) -> &datafusion::arrow::datatypes::DataType {
-        &self.data_type
-    }
-
-    fn nullable(&self) -> bool {
-        self.nullable
-    }
-
-    fn comment(&self) -> Option<&String> {
-        self.comment.as_ref()
-    }
-
-    fn default(&self) -> Option<&String> {
-        self.default.as_ref()
-    }
-
-    fn generated_always_as(&self) -> Option<&String> {
-        self.generated_always_as.as_ref()
-    }
-
-    fn identity(&self) -> Option<&sail_common_datafusion::catalog::CatalogTableColumnIdentity> {
-        self.identity.as_ref()
-    }
-}
-
-impl CreateTableColumnView for sail_common_datafusion::catalog::TableColumnStatus {
-    fn metadata(&self) -> &std::collections::BTreeMap<String, String> {
-        &self.metadata
-    }
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn data_type(&self) -> &datafusion::arrow::datatypes::DataType {
-        &self.data_type
-    }
-
-    fn nullable(&self) -> bool {
-        self.nullable
-    }
-
-    fn comment(&self) -> Option<&String> {
-        self.comment.as_ref()
-    }
-
-    fn default(&self) -> Option<&String> {
-        self.default.as_ref()
-    }
-
-    fn generated_always_as(&self) -> Option<&String> {
-        self.generated_always_as.as_ref()
-    }
-
-    fn identity(&self) -> Option<&sail_common_datafusion::catalog::CatalogTableColumnIdentity> {
-        self.identity.as_ref()
-    }
 }
 
 /// Resolves a table location to the local directory that Sail's own table I/O reads and writes:

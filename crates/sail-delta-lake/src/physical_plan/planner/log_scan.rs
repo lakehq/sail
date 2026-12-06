@@ -162,6 +162,9 @@ async fn head_many(
         .await
 }
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/metadata.rs#L450-L509
 fn promote_rle_to_dictionary_schema(metadata: &ParquetMetaData, schema: Schema) -> Schema {
     let schema_descr = metadata.file_metadata().schema_descr();
     let dict_cols: HashSet<String> = metadata
@@ -215,10 +218,12 @@ fn promote_rle_to_dictionary_schema(metadata: &ParquetMetaData, schema: Schema) 
         .collect();
     Schema::new_with_metadata(promoted, schema.metadata().clone())
 }
+// SPDX-SnippetEnd
 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/bdd86f1da39949d09e915ca46c95f32a253689db/datafusion/datasource-parquet/src/file_format.rs#L451-L549
+// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/metadata.rs#L435-L448
 /// Infers the merged schema of Parquet checkpoint files and optionally inspects `add.stats_parsed`
 /// fallback requirements in a single footer pass through the file metadata cache scoped to
 /// `object_store_url` and `state`.
@@ -884,7 +889,7 @@ mod tests {
 
         let ctx = SessionContext::new();
         let state = ctx.state();
-        // DataFusion 55.2 gives the same schema here as the DataFusion commit credited above, since
+        // DataFusion 56.0 gives the same schema here as the DataFusion commit credited above, since
         // the files have no extension type metadata and every field is nullable.
         let expected = ParquetFormat::default()
             .infer_schema(&state, &store, &objects)

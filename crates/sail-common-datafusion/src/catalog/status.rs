@@ -266,11 +266,6 @@ impl TableKind {
 }
 
 impl TableStatus {
-    pub fn with_catalog_metadata(mut self, catalog_metadata: Vec<(String, String)>) -> Self {
-        self.catalog_metadata = catalog_metadata;
-        self
-    }
-
     pub fn catalog_metadata_value(&self, key: &str) -> Option<&str> {
         self.catalog_metadata
             .iter()
@@ -833,13 +828,12 @@ mod tests {
                 properties: vec![("custom.key".to_string(), "val".to_string())],
                 is_external: false,
             },
-            catalog_metadata: vec![],
-        }
-        .with_catalog_metadata(vec![
-            ("owner".to_string(), "alice".to_string()),
-            ("table_type".to_string(), "MANAGED".to_string()),
-            ("table_id".to_string(), "tbl-123".to_string()),
-        ]);
+            catalog_metadata: vec![
+                ("owner".to_string(), "alice".to_string()),
+                ("table_type".to_string(), "MANAGED".to_string()),
+                ("table_id".to_string(), "tbl-123".to_string()),
+            ],
+        };
 
         assert_eq!(status.catalog_metadata_value("OWNER"), Some("alice"));
         assert_eq!(status.catalog_metadata_value("table_id"), Some("tbl-123"));

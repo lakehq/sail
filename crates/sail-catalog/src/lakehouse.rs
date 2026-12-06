@@ -347,12 +347,12 @@ pub struct DeltaInPlaceReplaceRequest {
 
 /// Plan for replacing an existing Delta table in place without dropping or recreating
 /// its catalog entry.
-#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct DeltaInPlaceReplacePlan {
     pub location: String,
     pub execution: LakehouseExecutionContext,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing_catalog_schema: Option<ExistingCatalogSchema>,
+    pub initial_credentials: TableStorageCredentialsUpdate,
 }
 
 pub fn resolve_lakehouse_table_status(

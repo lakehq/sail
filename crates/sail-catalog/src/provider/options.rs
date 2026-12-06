@@ -153,6 +153,23 @@ impl From<&Field> for CreateTableColumnOptions {
     }
 }
 
+impl From<&CreateTableColumnOptions>
+    for sail_common_datafusion::lakesource::LakeSourceCreateTableColumn
+{
+    fn from(column: &CreateTableColumnOptions) -> Self {
+        Self {
+            metadata: column.metadata.clone(),
+            name: column.name.clone(),
+            data_type: column.data_type.clone(),
+            nullable: column.nullable,
+            comment: column.comment.clone(),
+            default: column.default.clone(),
+            generated_always_as: column.generated_always_as.clone(),
+            identity: column.identity.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct DropTableOptions {
     pub if_exists: bool,

@@ -378,14 +378,6 @@ pub fn collect_url_secrets(url: &Url) -> Vec<SensitiveSecret> {
     secrets
 }
 
-/// Collects outbound secrets from an HTTP [`HeaderMap`].
-pub fn collect_header_secrets(headers: &HeaderMap) -> Vec<SensitiveSecret> {
-    let mut secrets = Vec::new();
-    collect_header_secrets_into(headers, &mut secrets);
-    finalize_secrets(&mut secrets);
-    secrets
-}
-
 /// Sorts secrets longest-first (preferring scheme-qualified entries on ties) and deduplicates.
 pub fn finalize_secrets(secrets: &mut Vec<SensitiveSecret>) {
     secrets.sort_by(|a, b| {

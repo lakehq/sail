@@ -285,10 +285,7 @@ pub(super) struct OperationDefinition {
 }
 
 impl OperationDefinition {
-    pub(super) fn method_tokens(
-        &self,
-        runtime_path: Option<&syn::Path>,
-    ) -> BuildResult<TokenStream> {
+    pub(super) fn method_tokens(&self, runtime_path: &syn::Path) -> BuildResult<TokenStream> {
         let method_name = value_name(&self.operation_id);
         let error_type = operation_error_type_name(&self.operation_id);
         let path = generate_path_expression(&self.path, &self.parameters, runtime_path)?;
@@ -490,18 +487,15 @@ fn json_content_schema(
     Ok(schema)
 }
 
-fn runtime_call(runtime_path: Option<&syn::Path>, name: &str) -> TokenStream {
+fn runtime_call(runtime_path: &syn::Path, name: &str) -> TokenStream {
     let ident = RustName::new(name);
-    match runtime_path {
-        Some(path) => quote! { #path::#ident },
-        None => quote! { #ident },
-    }
+    quote! { #runtime_path::#ident }
 }
 
 fn generate_path_expression(
     path: &str,
     parameters: &[OperationParameter],
-    runtime_path: Option<&syn::Path>,
+    runtime_path: &syn::Path,
 ) -> BuildResult<TokenStream> {
     let eager_percent_encode = runtime_call(runtime_path, "eager_percent_encode");
     let mut expression = String::new();
@@ -683,7 +677,7 @@ fn generate_headers(parameters: &[OperationParameter]) -> Vec<TokenStream> {
 
 fn generate_response_body_expression(
     rust_type: &RustType,
-    runtime_path: Option<&syn::Path>,
+    runtime_path: &syn::Path,
 ) -> TokenStream {
     if rust_type.is_unit() {
         quote! { () }
@@ -697,9 +691,9 @@ fn generate_response_body_expression(
                         inner: (),
                         status,
                         headers: #filter_response_headers(&headers),
-                        body: "invalid response body".to_string(),
+                        body: #runtime_path::INVALID_RESPONSE_BODY_MESSAGE.to_string(),
                         error_type: None,
-                        message: Some("invalid response body".to_string()),
+                        message: Some(#runtime_path::INVALID_RESPONSE_BODY_MESSAGE.to_string()),
                     })));
                 };
                 value

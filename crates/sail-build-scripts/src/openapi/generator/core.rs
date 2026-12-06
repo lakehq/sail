@@ -42,20 +42,24 @@ impl<'a> OpenApiGenerator<'a> {
     }
 
     pub(super) fn generate_client(&self) -> BuildResult<TokenStream> {
-        let runtime_path = self
+        let runtime_module = self
             .config
             .runtime_module
             .as_deref()
-            .map(|module| {
-                syn::parse_str::<syn::Path>(module).map_err(|e| {
-                    BuildError::InvalidInput(format!("invalid runtime_module `{module}`: {e}"))
-                })
-            })
-            .transpose()?;
+            .map(str::trim)
+            .filter(|module| !module.is_empty())
+            .ok_or_else(|| {
+                BuildError::InvalidInput(
+                    "OpenApiConfig.runtime_module must be a non-empty Rust module path".to_owned(),
+                )
+            })?;
+        let runtime_path = syn::parse_str::<syn::Path>(runtime_module).map_err(|e| {
+            BuildError::InvalidInput(format!("invalid runtime_module `{runtime_module}`: {e}"))
+        })?;
         let operations = self.operation_definitions()?;
         let methods = operations
             .iter()
-            .map(|operation| operation.method_tokens(runtime_path.as_ref()))
+            .map(|operation| operation.method_tokens(&runtime_path))
             .collect::<Result<Vec<_>, _>>()?;
         let errors = operations
             .iter()
@@ -67,15 +71,8 @@ impl<'a> OpenApiGenerator<'a> {
             .map(SchemaDefinition::tokens)
             .collect::<BuildResult<Vec<_>>>()?;
 
-        let runtime = match &runtime_path {
-            Some(path) => quote! {
-                pub use #path::{ApiError, ErrorResponse, RequestSigner, Response};
-            },
-            None => inline_runtime_tokens(),
-        };
-
         Ok(quote! {
-            #runtime
+            pub use #runtime_path::{ApiError, ErrorResponse, RequestSigner, Response};
 
             #[derive(Debug)]
             pub struct ApiClient {
@@ -214,302 +211,18 @@ pub(super) fn component_name<'a>(reference: &'a str, component: &str) -> BuildRe
         .ok_or_else(|| BuildError::InvalidInput(format!("unsupported reference: {reference}")))
 }
 
-fn inline_runtime_tokens() -> TokenStream {
-    quote! {
-        pub trait RequestSigner: std::fmt::Debug + Send + Sync {
-            fn sign(
-                &self,
-                request: &mut reqwest::Request,
-            ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
-        }
-
-        #[derive(Debug)]
-        pub struct Response<T> {
-            pub inner: T,
-            pub status: reqwest::StatusCode,
-            pub headers: reqwest::header::HeaderMap,
-        }
-
-        pub struct ErrorResponse<T> {
-            pub inner: T,
-            pub status: reqwest::StatusCode,
-            pub headers: reqwest::header::HeaderMap,
-            pub body: String,
-            pub error_type: Option<String>,
-            pub message: Option<String>,
-        }
-
-        impl<T> std::fmt::Debug for ErrorResponse<T> {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.debug_struct("ErrorResponse")
-                    .field("status", &self.status)
-                    .field("error_type", &self.error_type)
-                    .field("message", &self.message)
-                    .field("body_len", &self.body.len())
-                    .finish_non_exhaustive()
-            }
-        }
-
-        impl<T> ErrorResponse<T> {
-            fn body_suffix(&self) -> String {
-                match self.message.as_deref().map(str::trim) {
-                    Some(text) if !text.is_empty() => format!(": {text}"),
-                    _ => String::new(),
-                }
-            }
-        }
-
-        #[derive(Debug, thiserror::Error)]
-        pub enum ApiError<E> {
-            #[error("request signing error: {0}")]
-            Sign(#[source] Box<dyn std::error::Error + Send + Sync>),
-            #[error("request error: {0}")]
-            Request(#[source] reqwest::Error),
-            #[error("response error: status code {}{}", .0.status, .0.body_suffix())]
-            Response(Box<ErrorResponse<E>>),
-            #[error("unknown error: status code {}{}", .0.status, .0.body_suffix())]
-            Unknown(Box<ErrorResponse<()>>),
-        }
-
-        impl<E> From<reqwest::Error> for ApiError<E> {
-            fn from(error: reqwest::Error) -> Self {
-                Self::Request(sanitize_reqwest_error(error))
-            }
-        }
-
-        impl<E> ApiError<E> {
-            pub fn status(&self) -> Option<reqwest::StatusCode> {
-                match self {
-                    Self::Sign(_) => None,
-                    Self::Request(error) => error.status(),
-                    Self::Response(response) => Some(response.status),
-                    Self::Unknown(response) => Some(response.status),
-                }
-            }
-
-            pub fn headers(&self) -> Option<&reqwest::header::HeaderMap> {
-                match self {
-                    Self::Response(response) => Some(&response.headers),
-                    Self::Unknown(response) => Some(&response.headers),
-                    Self::Sign(_) | Self::Request(_) => None,
-                }
-            }
-
-            pub fn body(&self) -> Option<&str> {
-                match self {
-                    Self::Response(response) => Some(response.body.as_str()),
-                    Self::Unknown(response) => Some(response.body.as_str()),
-                    Self::Sign(_) | Self::Request(_) => None,
-                }
-            }
-
-            pub fn error_type(&self) -> Option<&str> {
-                match self {
-                    Self::Response(response) => response.error_type.as_deref(),
-                    Self::Unknown(response) => response.error_type.as_deref(),
-                    Self::Sign(_) | Self::Request(_) => None,
-                }
-            }
-
-            pub fn message(&self) -> Option<&str> {
-                match self {
-                    Self::Response(response) => response.message.as_deref(),
-                    Self::Unknown(response) => response.message.as_deref(),
-                    Self::Sign(_) | Self::Request(_) => None,
-                }
-            }
-        }
-
-        pub struct PreparedErrorResponse {
-            pub body: String,
-            pub error_type: Option<String>,
-            pub message: Option<String>,
-            pub sanitized_json: Option<serde_json::Value>,
-        }
-
-        const MAX_ERROR_BODY_LENGTH: usize = 1024 * 1024;
-        const MAX_ERROR_MESSAGE_BODY_LENGTH: usize = 4096;
-
-        pub fn sanitize_reqwest_error(mut err: reqwest::Error) -> reqwest::Error {
-            let strip_url = match err.url_mut() {
-                Some(url) => {
-                    let username_ok = url.set_username("").is_ok();
-                    let password_ok = url.set_password(None).is_ok();
-                    url.set_query(None);
-                    url.set_fragment(None);
-                    !(username_ok
-                        && password_ok
-                        && url.username().is_empty()
-                        && url.password().is_none()
-                        && url.query().is_none()
-                        && url.fragment().is_none())
-                }
-                None => false,
-            };
-            if strip_url {
-                err.without_url()
-            } else {
-                err
-            }
-        }
-
-        pub fn filter_response_headers(
-            headers: &reqwest::header::HeaderMap,
-        ) -> reqwest::header::HeaderMap {
-            let mut filtered = reqwest::header::HeaderMap::new();
-            for (name, value) in headers {
-                if [
-                    "retry-after",
-                    "content-type",
-                    "x-request-id",
-                    "x-amzn-requestid",
-                    "x-amzn-errortype",
-                ]
-                .iter()
-                .any(|allowed| name.as_str().eq_ignore_ascii_case(allowed))
-                {
-                    filtered.append(name.clone(), value.clone());
-                }
-            }
-            filtered
-        }
-
-        pub async fn read_error_body(mut response: reqwest::Response) -> Vec<u8> {
-            let mut body = Vec::new();
-            while body.len() < MAX_ERROR_BODY_LENGTH {
-                match response.chunk().await {
-                    Ok(Some(chunk)) => {
-                        let length = chunk
-                            .len()
-                            .min(MAX_ERROR_BODY_LENGTH.saturating_sub(body.len()));
-                        if let Some(slice) = chunk.get(..length) {
-                            body.extend_from_slice(slice);
-                        }
-                    }
-                    Ok(None) | Err(_) => break,
-                }
-            }
-            body
-        }
-
-        pub fn collect_request_secrets(request: &reqwest::Request) -> Vec<String> {
-            let mut secrets = Vec::new();
-            extend_request_secrets(request, &mut secrets);
-            secrets
-        }
-
-        pub fn extend_request_secrets(request: &reqwest::Request, secrets: &mut Vec<String>) {
-            for (name, value) in request.headers() {
-                if value.is_sensitive()
-                    || [
-                        "authorization",
-                        "proxy-authorization",
-                        "cookie",
-                        "x-amz-security-token",
-                        "original-authorization",
-                        "original-x-amz-security-token",
-                        "x-api-key",
-                    ]
-                    .iter()
-                    .any(|sensitive| name.as_str().eq_ignore_ascii_case(sensitive))
-                    && let Ok(raw) = value.to_str()
-                {
-                    let trimmed = raw.trim();
-                    if trimmed.len() >= 4 {
-                        secrets.push(trimmed.to_string());
-                    }
-                }
-            }
-            secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-            secrets.dedup();
-        }
-
-        pub fn prepare_error_response(
-            body: &[u8],
-            signed: bool,
-            secrets: &[String],
-        ) -> PreparedErrorResponse {
-            if signed {
-                return PreparedErrorResponse {
-                    body: String::new(),
-                    error_type: None,
-                    message: None,
-                    sanitized_json: None,
-                };
-            }
-            let raw = String::from_utf8_lossy(body);
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return PreparedErrorResponse {
-                    body: String::new(),
-                    error_type: None,
-                    message: None,
-                    sanitized_json: None,
-                };
-            }
-            let mut scrubbed = trimmed.to_string();
-            for secret in secrets {
-                scrubbed = scrubbed.replace(secret.as_str(), "[REDACTED]");
-            }
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&scrubbed) {
-                let error_type = value
-                    .get("error")
-                    .and_then(|e| e.get("type"))
-                    .or_else(|| value.get("type"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let message = value
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .or_else(|| value.get("message"))
-                    .or_else(|| value.get("error_description"))
-                    .or_else(|| value.get("error_code"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|text| {
-                        if text.len() <= MAX_ERROR_MESSAGE_BODY_LENGTH {
-                            text.to_string()
-                        } else {
-                            let mut end = MAX_ERROR_MESSAGE_BODY_LENGTH;
-                            while end > 0 && !text.is_char_boundary(end) {
-                                end = end.saturating_sub(1);
-                            }
-                            format!("{}...", text.get(..end).unwrap_or(""))
-                        }
-                    });
-                return PreparedErrorResponse {
-                    body: serde_json::to_string(&value).unwrap_or_default(),
-                    error_type,
-                    message,
-                    sanitized_json: Some(value),
-                };
-            }
-            PreparedErrorResponse {
-                body: scrubbed,
-                error_type: None,
-                message: None,
-                sanitized_json: None,
-            }
-        }
-
-        pub fn eager_percent_encode(value: impl AsRef<str>) -> String {
-            percent_encoding::utf8_percent_encode(
-                value.as_ref(),
-                percent_encoding::NON_ALPHANUMERIC,
-            )
-            .to_string()
-        }
-    }
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::openapi::spec::OpenApi;
+
+    fn test_config() -> OpenApiConfig {
+        OpenApiConfig {
+            runtime_module: Some("sail_catalog::openapi".to_owned()),
+            ..Default::default()
+        }
+    }
 
     fn generate(yaml: &str, config: OpenApiConfig) -> String {
         let openapi: OpenApi = serde_yaml::from_str(yaml).unwrap();
@@ -578,6 +291,7 @@ components:
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
+            .replace(" .", ".")
             .replace("( ", "(")
             .replace(", )", ")")
             .replace(" )", ")")
@@ -606,12 +320,33 @@ components:
                 .contains("sail_catalog::openapi::prepare_error_response(&body, signed, &secrets)"),
             "{generated}"
         );
+        assert!(
+            compact.contains("sail_catalog::openapi::INVALID_RESPONSE_BODY_MESSAGE.to_string()"),
+            "{generated}"
+        );
         // Required-only scalar query parameter must NOT emit `let mut query`.
         assert!(
             compact.contains("let query: Vec<(String, String)> = vec!["),
             "{generated}"
         );
         assert!(!compact.contains("let mut query"), "{generated}");
+
+        let openapi: OpenApi = serde_yaml::from_str(yaml).unwrap();
+        for missing in [None, Some(String::new()), Some("   ".to_owned())] {
+            let err = OpenApiGenerator::new(
+                &openapi,
+                OpenApiConfig {
+                    runtime_module: missing,
+                    ..Default::default()
+                },
+            )
+            .generate_client()
+            .unwrap_err();
+            assert!(
+                matches!(err, BuildError::InvalidInput(_)),
+                "expected InvalidInput for missing/blank runtime_module, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -680,7 +415,7 @@ components:
             OpenApiConfig {
                 excluded_operations: ["getToken".to_owned()].into_iter().collect(),
                 excluded_schemas: ["ReportMetricsRequest".to_owned()].into_iter().collect(),
-                ..Default::default()
+                ..test_config()
             },
         );
         assert!(
@@ -722,7 +457,7 @@ components:
         _placeholder:
           type: object
 "#;
-        let generated = generate(yaml, OpenApiConfig::default());
+        let generated = generate(yaml, test_config());
         assert!(
             generated.contains("pub struct DeltaStructFieldMetadata"),
             "{generated}"
@@ -771,7 +506,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/ScanTasks'
 "#;
-        let generated = generate(yaml, OpenApiConfig::default());
+        let generated = generate(yaml, test_config());
         assert!(
             generated.contains("pub struct FetchScanTasksResult {\n"),
             "expected FetchScanTasksResult to stay a struct:\n{generated}"
@@ -830,7 +565,7 @@ components:
             yaml,
             OpenApiConfig {
                 open_enums: ["Status".to_owned()].into_iter().collect(),
-                ..Default::default()
+                ..test_config()
             },
         );
         assert!(ok.contains("#[serde(untagged)]"), "{ok}");
@@ -849,7 +584,7 @@ components:
         assert_invalid(
             OpenApiConfig {
                 open_enums: ["DoesNotExist".to_owned()].into_iter().collect(),
-                ..Default::default()
+                ..test_config()
             },
             "unknown open enum schema",
         );
@@ -857,21 +592,21 @@ components:
             OpenApiConfig {
                 excluded_schemas: ["Status".to_owned()].into_iter().collect(),
                 open_enums: ["Status".to_owned()].into_iter().collect(),
-                ..Default::default()
+                ..test_config()
             },
             "cannot also be excluded",
         );
         assert_invalid(
             OpenApiConfig {
                 open_enums: ["OrphanEnum".to_owned()].into_iter().collect(),
-                ..Default::default()
+                ..test_config()
             },
             "not reachable",
         );
         assert_invalid(
             OpenApiConfig {
                 open_enums: ["CollidingStatus".to_owned()].into_iter().collect(),
-                ..Default::default()
+                ..test_config()
             },
             "already defines an `Unknown` variant",
         );

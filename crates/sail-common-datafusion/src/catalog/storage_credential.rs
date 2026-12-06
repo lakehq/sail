@@ -430,12 +430,6 @@ impl StorageLocationPrefix {
     }
 }
 
-/// Normalizes an explicit storage URL or absolute local filesystem path into a
-/// canonical storage location string.
-pub fn normalize_storage_location(raw: &str) -> Result<String, String> {
-    StorageLocationPrefix::parse_location(raw).map(|prefix| prefix.to_canonical_string())
-}
-
 /// Returns whether two storage locations (explicit URLs or absolute local paths)
 /// resolve to the exact same canonical `(scheme, authority, decoded_segments)`.
 /// Returns `false` if either input is invalid.
@@ -693,9 +687,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     use super::{
-        StorageLocationPrefix, TableAccessCleanup, TableAccessCleanupGuard,
-        normalize_storage_location, same_storage_location,
+        StorageLocationPrefix, TableAccessCleanup, TableAccessCleanupGuard, same_storage_location,
     };
+
+    fn normalize_storage_location(raw: &str) -> Result<String, String> {
+        StorageLocationPrefix::parse_location(raw).map(|prefix| prefix.to_canonical_string())
+    }
 
     fn hash_of<T: Hash>(value: &T) -> u64 {
         let mut hasher = DefaultHasher::new();

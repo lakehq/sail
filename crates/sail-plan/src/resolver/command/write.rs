@@ -85,21 +85,6 @@ struct ResolvedTableInfo {
     execution: LakehouseExecutionContext,
 }
 
-fn lake_source_create_table_column(
-    column: &CreateTableColumnOptions,
-) -> LakeSourceCreateTableColumn {
-    LakeSourceCreateTableColumn {
-        metadata: column.metadata.clone(),
-        name: column.name.clone(),
-        data_type: column.data_type.clone(),
-        nullable: column.nullable,
-        comment: column.comment.clone(),
-        default: column.default.clone(),
-        generated_always_as: column.generated_always_as.clone(),
-        identity: column.identity.clone(),
-    }
-}
-
 fn apply_existing_table_to_sink(
     existing: &TableInfo,
     table: &spec::ObjectName,
@@ -796,7 +781,7 @@ impl PlanResolver<'_> {
                                 columns: create_options
                                     .columns
                                     .iter()
-                                    .map(lake_source_create_table_column)
+                                    .map(LakeSourceCreateTableColumn::from)
                                     .collect(),
                                 comment: create_options.comment.clone(),
                                 properties: replace_table_properties.clone().unwrap_or_default(),
@@ -922,23 +907,27 @@ impl PlanResolver<'_> {
                                                     error_if_absent: false
                                                 }
                                         )
-                                        && sink_info
-                                            .lakehouse_table
-                                            .as_ref()
-                                            .and_then(|binding| {
+                                        && sink_info.lakehouse_table.as_ref().is_some_and(
+                                            |binding| {
                                                 manager
-                                                    .catalog_capabilities(
+                                                    .catalog_vended_credentials_enabled(
                                                         &binding.catalog_provider_id.0,
                                                     )
-                                                    .ok()
-                                            })
-                                            .is_some_and(|capabilities| {
-                                                capabilities.contains(
-                                                    &LakehouseCapability::CredentialVending,
-                                                ) && capabilities.contains(
-                                                    &LakehouseCapability::CatalogManagedCreate,
-                                                )
-                                            })));
+                                                    .unwrap_or(false)
+                                                    && manager
+                                                        .catalog_capabilities(
+                                                            &binding.catalog_provider_id.0,
+                                                        )
+                                                        .ok()
+                                                        .is_some_and(|capabilities| {
+                                                            capabilities.contains(
+                                                                &LakehouseCapability::CredentialVending,
+                                                            ) && capabilities.contains(
+                                                                &LakehouseCapability::CatalogManagedCreate,
+                                                            )
+                                                        })
+                                            },
+                                        )));
                             let mut existing_append = false;
                             if stage_iceberg_write {
                                 let mut stage_options = create_options.clone();
@@ -1047,7 +1036,7 @@ impl PlanResolver<'_> {
                                         columns: create_options
                                             .columns
                                             .iter()
-                                            .map(lake_source_create_table_column)
+                                            .map(LakeSourceCreateTableColumn::from)
                                             .collect(),
                                         comment: create_options.comment.clone(),
                                         properties,
