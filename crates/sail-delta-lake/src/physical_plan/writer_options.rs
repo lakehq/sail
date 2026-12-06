@@ -45,7 +45,7 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
             merge_change_data_preimage: None,
             change_data_row_tags: false,
             merge_on_read: false,
-            overwrite_schema: options.overwrite_schema,
+            overwrite_schema: options.overwrite_schema_enabled(),
             replace_where: options.replace_where,
             generation_expressions: HashMap::new(),
             default_expressions: HashMap::new(),

@@ -489,7 +489,6 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             options,
             lakehouse_table,
             sql_insert: _,
-            replace_table: _,
             identity_columns_to_track: _,
             snapshot_pins: _,
         } = info;
@@ -517,7 +516,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 false
             }
             SinkMode::Append => false,
-            SinkMode::Overwrite => true,
+            SinkMode::Overwrite | SinkMode::ReplaceTableDefinition(_) => true,
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         };
         let write_format = T::write(ctx, options)?;

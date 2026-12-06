@@ -290,13 +290,8 @@ impl ProtocolChecker {
     }
 
     pub fn supports_variant_schema(&self, protocol: &Protocol) -> bool {
-        protocol.min_reader_version() >= 3
-            && protocol.min_writer_version() >= 7
-            && [TableFeature::VariantType, TableFeature::VariantTypePreview]
-                .iter()
-                .any(|feature| {
-                    protocol.has_reader_feature(feature) && protocol.has_writer_feature(feature)
-                })
+        protocol.supports_reader_writer_feature(&TableFeature::VariantType)
+            || protocol.supports_reader_writer_feature(&TableFeature::VariantTypePreview)
     }
 
     pub fn check_can_write_variant_shredding_to_protocol(
@@ -328,15 +323,7 @@ impl ProtocolChecker {
     pub fn can_write_to_protocol(&self, protocol: &Protocol) -> Result<(), TransactionError> {
         self.validate_feature_lists(protocol)?;
         // NOTE: writers must always support all required reader features
-        let mut reader_diff = self.unsupported_reader_features(protocol)?;
-        // catalogManaged is unsafe for data reads until catalog-ratified commits are replayed,
-        // but writes can proceed through the catalog-managed commit path when the protocol also
-        // declares the matching writer feature.
-        if protocol.has_writer_feature(&TableFeature::CatalogManaged)
-            && self.writer_features.contains(&TableFeature::CatalogManaged)
-        {
-            reader_diff.retain(|feature| feature != &TableFeature::CatalogManaged);
-        }
+        let reader_diff = self.unsupported_reader_features(protocol)?;
         if !reader_diff.is_empty() {
             return Err(TransactionError::UnsupportedTableFeatures(reader_diff));
         }
