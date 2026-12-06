@@ -65,6 +65,7 @@ impl WriteFormat for CsvWriteFormat {
             ("header".to_string(), self.options.header.to_string()),
             ("nullValue".to_string(), self.options.null_value.clone()),
             ("lineSep".to_string(), "\n".to_string()),
+            ("comment".to_string(), String::new()),
             ("compression".to_string(), compression),
         ]
     }

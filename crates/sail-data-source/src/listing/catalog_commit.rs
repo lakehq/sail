@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::staging::{is_staged_name, staged_file_path};
+use crate::listing::utils::matches_path_glob_filter;
+use crate::url::PathGlobFilter;
 
 /// Chunk size used when streaming an object between two different object stores.
 const CROSS_STORE_COPY_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -237,6 +239,12 @@ pub(crate) async fn prepare_catalog_commit(
         .map_err(|e| exec_datafusion_err!("invalid table URL {}: {e}", config.table_url))?;
     let table_origin = &parsed_table_url[..Position::BeforePath];
     let table_store_id = canonical_store_identity(table_store_url);
+    let path_glob_filter = config
+        .path_glob_filter
+        .as_deref()
+        .map(PathGlobFilter::parse)
+        .transpose()?
+        .map(Arc::new);
     let success_file = success_file_name.map(|name| table_path.clone().join(name));
     let mut stores: BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>> = BTreeMap::new();
     let table_store = ensure_store(context, &mut stores, table_store_url)?;
@@ -247,6 +255,14 @@ pub(crate) async fn prepare_catalog_commit(
     };
 
     if let Some(replace_json) = &config.replace_table_json {
+        if !config.table_options.is_empty() {
+            validate_format_partition_options(
+                &config.write_format,
+                &[],
+                &config.table_options,
+                &config.write_options,
+            )?;
+        }
         let create_options: CreateTableOptions = serde_json::from_str(replace_json)
             .map_err(|e| exec_datafusion_err!("invalid table replacement options: {e}"))?;
         let mut destinations = Vec::with_capacity(rel_files.len());
@@ -310,9 +326,14 @@ pub(crate) async fn prepare_catalog_commit(
             && !pins_read_compression(&config.write_format, &config.table_options)
             && let Some(writer_compression) =
                 find_compression_option(&config.write_format, &config.write_options)
-            && let Some(existing_compression) =
-                infer_partition_compression(&table_store, table_path, &config.write_format, &[])
-                    .await?
+            && let Some(existing_compression) = infer_partition_compression(
+                &table_store,
+                table_path,
+                &config.write_format,
+                &[],
+                path_glob_filter.as_deref(),
+            )
+            .await?
         {
             let expected = canonical_compression_name(existing_compression);
             let actual = normalize_compression_option(writer_compression);
@@ -502,6 +523,7 @@ pub(crate) async fn prepare_catalog_commit(
                         &resolved_dir.1,
                         &config.write_format,
                         values,
+                        path_glob_filter.as_deref(),
                     )
                     .await?
                 {
@@ -618,7 +640,7 @@ pub(crate) async fn prepare_catalog_commit(
                 let store_id = canonical_store_identity(&store_url);
                 // For newly created CSV partitions, we conservatively match untouched partitions
                 // whose writer-compatible non-compression options match the write, since read-only
-                // options (such as `multiLine` or `comment`) are not carried in `CatalogFileCommit`.
+                // options (such as `multiLine`) are not carried in `CatalogFileCommit`.
                 let shares_scan_group = if is_csv {
                     unpinned_existing_written.iter().any(|(ws, w_opts)| {
                         *ws == store_id && *w_opts == existing_partition.read_options.as_slice()
@@ -648,9 +670,15 @@ pub(crate) async fn prepare_catalog_commit(
                 .map(|(store, dir_path, values)| {
                     let format = format.clone();
                     let actual = actual.clone();
+                    let path_glob_filter = path_glob_filter.clone();
                     async move {
                         validate_untouched_partition_compression(
-                            &store, &dir_path, &format, &values, &actual,
+                            &store,
+                            &dir_path,
+                            &format,
+                            &values,
+                            &actual,
+                            path_glob_filter.as_deref(),
                         )
                         .await
                     }
@@ -665,8 +693,8 @@ pub(crate) async fn prepare_catalog_commit(
 
     // Locations of existing partitions untouched by this write must not be overwritten,
     // shared, or nested inside/outside a written partition location.
-    type StorePartitionDirs = HashMap<(String, String), Vec<(Path, Vec<String>)>>;
-    let mut protected_dirs: StorePartitionDirs = HashMap::new();
+    type StorePathTries = HashMap<(String, String), PathTrie<Vec<String>>>;
+    let mut protected_dirs: StorePathTries = HashMap::new();
     for (values, existing_partition) in &existing_by_values {
         if written_partitions.contains_key(values) || to_drop_set.contains(values) {
             continue;
@@ -679,18 +707,17 @@ pub(crate) async fn prepare_catalog_commit(
         protected_dirs
             .entry(store_id)
             .or_default()
-            .push((dir_path, values.clone()));
+            .insert(&dir_path, values.clone());
     }
 
     // Reject writes whose resolved destination directory equals or overlaps with an untouched
     // partition location or another partition written in the same commit.
-    let mut claimed_destinations: StorePartitionDirs = HashMap::new();
+    let mut claimed_destinations: StorePathTries = HashMap::new();
     for (values, (dest_store_url, dest_dir)) in &resolved_written_dirs {
         let store_id = canonical_store_identity(dest_store_url);
-        if let Some(dirs) = protected_dirs.get(&store_id)
-            && let Some((_, owner)) = dirs.iter().find(|(protected_dir, _)| {
-                is_under_prefix(dest_dir, protected_dir) || is_under_prefix(protected_dir, dest_dir)
-            })
+        if let Some(owner) = protected_dirs
+            .get(&store_id)
+            .and_then(|trie| trie.find_overlapping(dest_dir))
         {
             return exec_err!(
                 "cannot write partition {:?} to location '{}/{}' because it is already owned by partition {:?}",
@@ -701,9 +728,7 @@ pub(crate) async fn prepare_catalog_commit(
             );
         }
         let claimed = claimed_destinations.entry(store_id).or_default();
-        if let Some((_, other)) = claimed.iter().find(|(claimed_dir, _)| {
-            is_under_prefix(dest_dir, claimed_dir) || is_under_prefix(claimed_dir, dest_dir)
-        }) {
+        if let Some(other) = claimed.find_overlapping(dest_dir) {
             return exec_err!(
                 "cannot write partitions {:?} and {:?} to overlapping location '{}/{}'",
                 other,
@@ -712,7 +737,7 @@ pub(crate) async fn prepare_catalog_commit(
                 dest_dir
             );
         }
-        claimed.push((dest_dir.clone(), values.clone()));
+        claimed.insert(dest_dir, values.clone());
     }
 
     // On multipart object stores, relocating a partition to a custom location completes the
@@ -726,10 +751,9 @@ pub(crate) async fn prepare_catalog_commit(
             if same_physical_store(dest_store_url, table_store_url) && dest_dir == default_dir {
                 continue;
             }
-            if let Some(dirs) = protected_dirs.get(&table_store_id)
-                && dirs
-                    .iter()
-                    .any(|(protected_dir, _)| is_under_prefix(default_dir, protected_dir))
+            if protected_dirs
+                .get(&table_store_id)
+                .is_some_and(|trie| trie.find_ancestor_or_eq(default_dir).is_some())
             {
                 return exec_err!(
                     "cannot relocate multipart upload for partition {:?} because its default path \
@@ -739,20 +763,19 @@ pub(crate) async fn prepare_catalog_commit(
                     default_dir
                 );
             }
-            for (other_values, (other_store_url, other_dir)) in &resolved_written_dirs {
-                if other_values != values
-                    && same_physical_store(other_store_url, table_store_url)
-                    && is_under_prefix(default_dir, other_dir)
-                {
-                    return exec_err!(
-                        "cannot relocate multipart upload for partition {:?} because its default path \
-                        '{}/{}' falls inside partition {:?} location",
-                        values,
-                        table_store_url.as_str().trim_end_matches('/'),
-                        default_dir,
-                        other_values
-                    );
-                }
+            if let Some(other_values) = claimed_destinations
+                .get(&table_store_id)
+                .and_then(|trie| trie.find_ancestor_or_eq(default_dir))
+                && other_values != values
+            {
+                return exec_err!(
+                    "cannot relocate multipart upload for partition {:?} because its default path \
+                    '{}/{}' falls inside partition {:?} location",
+                    values,
+                    table_store_url.as_str().trim_end_matches('/'),
+                    default_dir,
+                    other_values
+                );
             }
         }
     }
@@ -798,14 +821,15 @@ pub(crate) async fn prepare_catalog_commit(
                         insert_clear_dir(store_url, dir);
                     }
                 }
-                if !is_full_static || written_partitions.is_empty() {
-                    let static_target = if prefix.as_ref().is_empty() {
-                        table_path.clone()
-                    } else {
-                        join_raw_path(table_path, prefix.as_ref())?
-                    };
-                    insert_clear_dir(table_store_url.clone(), static_target);
-                }
+                // Clear the default static partition directory as well as any custom location
+                // so stale files under the table root do not remain visible to path readers.
+                // Untouched partitions owning the default path are still protected below.
+                let static_target = if prefix.as_ref().is_empty() {
+                    table_path.clone()
+                } else {
+                    join_raw_path(table_path, prefix.as_ref())?
+                };
+                insert_clear_dir(table_store_url.clone(), static_target);
             }
             FileWriteOverwriteMode::Full => {
                 insert_clear_dir(table_store_url.clone(), table_path.clone());
@@ -826,21 +850,9 @@ pub(crate) async fn prepare_catalog_commit(
         let mut seen_old: HashMap<(String, String), HashSet<Path>> = HashMap::new();
         for ((store_id, dir), store_url) in dirs_to_clear {
             let protected = protected_dirs.get(&store_id);
-            if protected.is_some_and(|dirs| {
-                dirs.iter()
-                    .any(|(protected_dir, _)| is_under_prefix(&dir, protected_dir))
-            }) {
+            if protected.is_some_and(|trie| trie.find_ancestor_or_eq(&dir).is_some()) {
                 continue;
             }
-            let overlapping_protected: Vec<&Path> = protected
-                .map(|dirs| {
-                    dirs.iter()
-                        .filter_map(|(protected_dir, _)| {
-                            is_under_prefix(protected_dir, &dir).then_some(protected_dir)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
             let store = ensure_store(context, &mut stores, &store_url)?;
             let own = own_by_store.get(&store_id);
             let seen = seen_old.entry(store_id.clone()).or_default();
@@ -860,9 +872,8 @@ pub(crate) async fn prepare_catalog_commit(
                 if own.is_some_and(|set| set.contains(&object.location)) {
                     continue;
                 }
-                if overlapping_protected
-                    .iter()
-                    .any(|protected_dir| is_under_prefix(&object.location, protected_dir))
+                if protected
+                    .is_some_and(|trie| trie.find_ancestor_or_eq(&object.location).is_some())
                 {
                     continue;
                 }
@@ -1118,6 +1129,9 @@ async fn remove_empty_local_dirs_for_paths(
 }
 
 /// Restores old files moved aside before publication across all affected stores.
+///
+/// Any backup that cannot be renamed back is preserved on storage and reported in the
+/// returned error so the caller can include its path in a commit-state-unknown error.
 pub(crate) async fn restore_moved_aside_by_store(
     stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
     context: &TaskContext,
@@ -1125,10 +1139,12 @@ pub(crate) async fn restore_moved_aside_by_store(
     moved_aside: BTreeMap<ObjectStoreUrl, Vec<(Path, Path)>>,
 ) -> Result<()> {
     let mut first_error: Option<DataFusionError> = None;
+    let mut unmended_backups: Vec<String> = Vec::new();
     for (store_url, entries) in moved_aside {
         if entries.is_empty() {
             continue;
         }
+        let store_prefix = store_url.as_str().trim_end_matches('/');
         let store = match stores.get(&store_url) {
             Some(store) => Arc::clone(store),
             None => match context.runtime_env().object_store(&store_url) {
@@ -1137,12 +1153,16 @@ pub(crate) async fn restore_moved_aside_by_store(
                     if first_error.is_none() {
                         first_error = Some(err);
                     }
+                    for (original, aside) in entries.into_iter().rev() {
+                        unmended_backups.push(format!(
+                            "{store_prefix}/{aside} (for {store_prefix}/{original})"
+                        ));
+                    }
                     continue;
                 }
             },
         };
         let is_local = store_url.as_str() == "file:///";
-        let mut unmended = Vec::new();
         for (original, aside) in entries.into_iter().rev() {
             let mut outcome = store.rename(&aside, &original).await;
             if let Err(err) = &outcome
@@ -1156,16 +1176,46 @@ pub(crate) async fn restore_moved_aside_by_store(
                 if first_error.is_none() {
                     first_error = Some(err.into());
                 }
-                unmended.push(aside);
+                unmended_backups.push(format!(
+                    "{store_prefix}/{aside} (for {store_prefix}/{original})"
+                ));
             }
-        }
-        if !unmended.is_empty() {
-            let _ = delete_store_paths(&store, unmended).await;
         }
     }
     match first_error {
+        Some(err) if !unmended_backups.is_empty() => Err(exec_datafusion_err!(
+            "{err}. Preserved unrestored backups: {}",
+            unmended_backups.join(", ")
+        )),
         Some(err) => Err(err),
         None => Ok(()),
+    }
+}
+
+/// Combines rollback failures so preserved backup paths in `restored_aside` are never
+/// dropped when deletion or destination probing also failed.
+pub(crate) fn combine_rollback_errors(
+    deleted: Result<()>,
+    restored_aside: Result<()>,
+    probe_error: Option<DataFusionError>,
+) -> Result<()> {
+    let mut errors: Vec<DataFusionError> = Vec::new();
+    if let Some(err) = probe_error {
+        errors.push(err);
+    }
+    if let Err(err) = deleted {
+        errors.push(err);
+    }
+    if let Err(err) = restored_aside {
+        errors.push(err);
+    }
+    match errors.len() {
+        0 => Ok(()),
+        1 => Err(errors.remove(0)),
+        _ => {
+            let details: Vec<String> = errors.into_iter().map(|e| e.to_string()).collect();
+            Err(exec_datafusion_err!("{}", details.join(". ")))
+        }
     }
 }
 
@@ -1283,9 +1333,10 @@ async fn validate_untouched_partition_compression(
     format: &str,
     values: &[String],
     actual: &str,
+    path_glob_filter: Option<&PathGlobFilter>,
 ) -> Result<()> {
     if let Some(existing_compression) =
-        infer_partition_compression(store, dir_path, format, values).await?
+        infer_partition_compression(store, dir_path, format, values, path_glob_filter).await?
     {
         let expected = canonical_compression_name(existing_compression);
         if expected != actual {
@@ -1304,9 +1355,11 @@ async fn infer_partition_compression(
     dir: &Path,
     format: &str,
     values: &[String],
+    path_glob_filter: Option<&PathGlobFilter>,
 ) -> Result<Option<CompressionTypeVariant>> {
     // Match `list_partition_files` by listing direct children and skipping directory
-    // marker objects (`location == dir`), staged objects, and hidden entries.
+    // marker objects (`location == dir`), staged objects, hidden entries, and
+    // filenames excluded by `pathGlobFilter`.
     let listed = match store.list_with_delimiter(Some(dir)).await {
         Ok(listed) => listed,
         Err(err) if is_not_found_or_not_dir_error(&err) => return Ok(None),
@@ -1321,6 +1374,9 @@ async fn infer_partition_compression(
             continue;
         };
         if filename.starts_with('.') || filename.starts_with('_') {
+            continue;
+        }
+        if !matches_path_glob_filter(path_glob_filter, &object.location) {
             continue;
         }
         let path_bytes = object.location.as_ref().as_bytes();
@@ -1366,6 +1422,7 @@ fn canonical_writer_option_key(format: &str, key: &str) -> Option<&'static str> 
             "header" => Some("header"),
             "nullvalue" | "null_value" => Some("nullValue"),
             "linesep" | "line_sep" | "terminator" => Some("lineSep"),
+            "comment" => Some("comment"),
             "compression" | "codec" => Some("compression"),
             _ => None,
         }
@@ -1492,7 +1549,7 @@ fn csv_options_compatible_ignoring_compression(
     true
 }
 
-fn validate_format_partition_options(
+pub(crate) fn validate_format_partition_options(
     format: &str,
     values: &[String],
     partition_options: &[(String, String)],
@@ -1613,8 +1670,69 @@ fn matches_static_filter(values: &[String], filter: &[Option<String>]) -> bool {
             .all(|(expected, actual)| expected.as_ref().is_none_or(|v| v == actual))
 }
 
-fn is_under_prefix(path: &Path, prefix: &Path) -> bool {
-    path == prefix || path.prefix_match(prefix).is_some()
+#[derive(Debug)]
+struct PathTrie<T> {
+    value: Option<T>,
+    children: BTreeMap<String, PathTrie<T>>,
+}
+
+impl<T> Default for PathTrie<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            children: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> PathTrie<T> {
+    fn insert(&mut self, path: &Path, value: T) {
+        let mut node = self;
+        for part in path.parts() {
+            node = node.children.entry(part.as_ref().to_string()).or_default();
+        }
+        node.value = Some(value);
+    }
+
+    /// Returns the first stored value at `path` or any ancestor of `path`.
+    fn find_ancestor_or_eq(&self, path: &Path) -> Option<&T> {
+        let mut node = self;
+        if let Some(value) = &node.value {
+            return Some(value);
+        }
+        for part in path.parts() {
+            node = node.children.get(part.as_ref())?;
+            if let Some(value) = &node.value {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// Returns a stored value at `path`, an ancestor of `path`, or a descendant of `path`.
+    fn find_overlapping(&self, path: &Path) -> Option<&T> {
+        let mut node = self;
+        if let Some(value) = &node.value {
+            return Some(value);
+        }
+        for part in path.parts() {
+            node = node.children.get(part.as_ref())?;
+            if let Some(value) = &node.value {
+                return Some(value);
+            }
+        }
+        node.first_value()
+    }
+
+    fn first_value(&self) -> Option<&T> {
+        let mut node = self;
+        loop {
+            if let Some(value) = &node.value {
+                return Some(value);
+            }
+            node = node.children.values().next()?;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1810,7 +1928,7 @@ mod tests {
             .unwrap();
         store.put(&cjk, b"b\n".as_slice().into()).await.unwrap();
 
-        let inferred = super::infer_partition_compression(&store, &dir, "csv", &["1".into()])
+        let inferred = super::infer_partition_compression(&store, &dir, "csv", &["1".into()], None)
             .await
             .unwrap();
         assert_eq!(
@@ -1838,9 +1956,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let gz_inferred = super::infer_partition_compression(&store, &gz_dir, "csv", &["2".into()])
-            .await
-            .unwrap();
+        let gz_inferred =
+            super::infer_partition_compression(&store, &gz_dir, "csv", &["2".into()], None)
+                .await
+                .unwrap();
         assert_eq!(
             gz_inferred,
             Some(datafusion_common::parsers::CompressionTypeVariant::GZIP)
@@ -1859,5 +1978,153 @@ mod tests {
             )
             .is_ok()
         );
+
+        // Non-empty CSV comment markers are rejected when the writer does not protect them.
+        assert!(
+            super::validate_format_partition_options(
+                "csv",
+                &["1".into()],
+                &[("comment".into(), "#".into())],
+                &[("comment".into(), "".into())],
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_format_partition_options(
+                "csv",
+                &["1".into()],
+                &[("comment".into(), "".into())],
+                &[("comment".into(), "".into())],
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn infer_partition_compression_honors_path_glob_filter() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let dir = Path::from("tbl/p=1");
+        store
+            .put(&Path::from("tbl/p=1/data.csv.gz"), b"gz".as_slice().into())
+            .await
+            .unwrap();
+        store
+            .put(&Path::from("tbl/p=1/notes.txt"), b"note".as_slice().into())
+            .await
+            .unwrap();
+
+        // Without a glob filter, the uncompressed notes file causes a mixed-compression error.
+        assert!(
+            super::infer_partition_compression(&store, &dir, "csv", &["1".into()], None)
+                .await
+                .is_err()
+        );
+
+        // With `*.csv.gz`, the ignored file is skipped and GZIP is inferred.
+        let filter = crate::url::PathGlobFilter::parse("*.csv.gz").unwrap();
+        let inferred =
+            super::infer_partition_compression(&store, &dir, "csv", &["1".into()], Some(&filter))
+                .await
+                .unwrap();
+        assert_eq!(
+            inferred,
+            Some(datafusion_common::parsers::CompressionTypeVariant::GZIP)
+        );
+    }
+
+    #[test]
+    fn path_trie_detects_overlaps_and_avoids_prefix_false_positives() {
+        let mut trie: super::PathTrie<Vec<String>> = super::PathTrie::default();
+        trie.insert(&Path::from("warehouse/t/p=1"), vec!["1".into()]);
+        trie.insert(&Path::from("warehouse/t/p=10"), vec!["10".into()]);
+        trie.insert(&Path::from("warehouse/t/p=1-2"), vec!["1-2".into()]);
+
+        assert_eq!(
+            trie.find_overlapping(&Path::from("warehouse/t/p=1")),
+            Some(&vec!["1".to_string()])
+        );
+        assert_eq!(
+            trie.find_overlapping(&Path::from("warehouse/t/p=1/sub=a")),
+            Some(&vec!["1".to_string()])
+        );
+        assert_eq!(
+            trie.find_overlapping(&Path::from("warehouse/t")),
+            Some(&vec!["1".to_string()])
+        );
+        assert_eq!(trie.find_overlapping(&Path::from("warehouse/t/p=2")), None);
+        assert_eq!(
+            trie.find_ancestor_or_eq(&Path::from("warehouse/t/p=10/file.parquet")),
+            Some(&vec!["10".to_string()])
+        );
+        assert_eq!(
+            trie.find_ancestor_or_eq(&Path::from("warehouse/t/p=100")),
+            None
+        );
+
+        // Root path matches all descendants.
+        let mut root_trie: super::PathTrie<Vec<String>> = super::PathTrie::default();
+        root_trie.insert(&Path::default(), vec!["root".into()]);
+        assert_eq!(
+            root_trie.find_ancestor_or_eq(&Path::from("any/path")),
+            Some(&vec!["root".to_string()])
+        );
+        assert_eq!(
+            root_trie.find_overlapping(&Path::from("any/path")),
+            Some(&vec!["root".to_string()])
+        );
+
+        // Many disjoint partitions insert and check quickly without pairwise scans.
+        let mut large: super::PathTrie<usize> = super::PathTrie::default();
+        for i in 0..10_000 {
+            let p = Path::from(format!("bucket/table/p={i}"));
+            assert!(large.find_overlapping(&p).is_none());
+            large.insert(&p, i);
+        }
+        assert_eq!(
+            large.find_overlapping(&Path::from("bucket/table/p=9999/child")),
+            Some(&9999)
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_moved_aside_by_store_preserves_unmended_backup_and_reports_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let local = Arc::new(object_store::local::LocalFileSystem::new());
+        let store_url = ObjectStoreUrl::parse("file:///").unwrap();
+
+        let original_fs = temp_dir.path().join("p=1");
+        let aside_fs = temp_dir.path().join("_staged-backup");
+        // Simulate a concurrent write that left a non-empty directory at the original path.
+        std::fs::create_dir_all(&original_fs).unwrap();
+        std::fs::write(original_fs.join("concurrent.parquet"), b"other").unwrap();
+        std::fs::write(&aside_fs, b"original-data").unwrap();
+
+        let original = Path::from_filesystem_path(&original_fs).unwrap();
+        let aside = Path::from_filesystem_path(&aside_fs).unwrap();
+
+        let mut stores: std::collections::BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>> =
+            std::collections::BTreeMap::new();
+        stores.insert(
+            store_url.clone(),
+            Arc::clone(&local) as Arc<dyn ObjectStore>,
+        );
+
+        let mut moved_aside = std::collections::BTreeMap::new();
+        moved_aside.insert(store_url.clone(), vec![(original.clone(), aside.clone())]);
+
+        let ctx = datafusion::execution::TaskContext::default();
+        let err = super::restore_moved_aside_by_store(&stores, &ctx, &[], moved_aside)
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains(aside.as_ref()),
+            "expected preserved backup path in error: {message}"
+        );
+        assert!(
+            aside_fs.exists(),
+            "unmended backup must not be deleted on failed restore"
+        );
+        assert_eq!(std::fs::read(&aside_fs).unwrap(), b"original-data");
     }
 }

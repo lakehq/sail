@@ -1169,6 +1169,7 @@ message CatalogFileCommit {
   repeated CatalogWriteOption write_options = 7;
   repeated CatalogWriteOption table_options = 8;
   bool is_existing_table = 9;
+  optional string path_glob_filter = 10;
 }
 
 message StreamCollectorExecNode {

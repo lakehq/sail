@@ -30,6 +30,7 @@ use sail_common_datafusion::schema_evolution::StructFieldMatching;
 use url::Url;
 use uuid::Uuid;
 
+use crate::listing::catalog_commit::validate_format_partition_options;
 use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::partition::{
     boolean_option, read_option, resolve_base_path, schema_names_match, split_discovered_partitions,
@@ -556,36 +557,62 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             }
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         };
-        let table_only_options = catalog_commit
-            .as_ref()
-            .is_some_and(|commit| commit.is_existing_table)
-            .then(|| {
+        let catalog_table_layers = catalog_commit.as_ref().map(|commit| {
+            if commit.is_existing_table {
                 options
                     .iter()
                     .filter(|layer| matches!(layer, OptionLayer::TablePropertyList { .. }))
                     .cloned()
                     .collect::<Vec<_>>()
-            });
+            } else {
+                // When creating or replacing a table, write options are persisted as
+                // table properties, so validate the proposed table options before publish.
+                options.clone()
+            }
+        });
+        let proposed_table_layers =
+            (catalog_commit.is_none() && catalog_managed).then(|| options.clone());
         let write_format = T::write(ctx, options)?;
         let mut catalog_commit = catalog_commit;
+        let write_options = write_format.catalog_write_options();
         if let Some(commit) = catalog_commit.as_mut() {
-            let write_options = write_format.catalog_write_options();
-            if let Some(table_only_options) = table_only_options
-                && !write_options.is_empty()
-            {
-                let has_explicit_compression = table_only_options.iter().any(|layer| {
-                    matches!(layer, OptionLayer::TablePropertyList { items } if items.iter().any(|(k, _)| {
-                        k.eq_ignore_ascii_case("option.compression")
-                            || k.eq_ignore_ascii_case("option.codec")
-                    }))
-                });
-                let mut table_options = T::catalog_table_options(ctx, table_only_options)?;
-                if !has_explicit_compression {
-                    table_options.retain(|(k, _)| !k.eq_ignore_ascii_case("compression"));
+            if let Some(table_layers) = catalog_table_layers {
+                commit.path_glob_filter = extract_table_path_glob_filter(&table_layers);
+                if !write_options.is_empty() {
+                    let has_explicit_compression = table_layers.iter().any(|layer| match layer {
+                        OptionLayer::TablePropertyList { items } => items.iter().any(|(k, _)| {
+                            k.eq_ignore_ascii_case("option.compression")
+                                || k.eq_ignore_ascii_case("option.codec")
+                        }),
+                        OptionLayer::OptionList { items } if !commit.is_existing_table => {
+                            items.iter().any(|(k, _)| {
+                                k.eq_ignore_ascii_case("compression")
+                                    || k.eq_ignore_ascii_case("codec")
+                            })
+                        }
+                        _ => false,
+                    });
+                    let mut table_options = T::catalog_table_options(ctx, table_layers)?;
+                    if !has_explicit_compression {
+                        table_options.retain(|(k, _)| !k.eq_ignore_ascii_case("compression"));
+                    }
+                    if !commit.is_existing_table {
+                        validate_format_partition_options(
+                            T::name(),
+                            &[],
+                            &table_options,
+                            &write_options,
+                        )?;
+                    }
+                    commit.table_options = table_options;
                 }
-                commit.table_options = table_options;
             }
             commit.write_options = write_options;
+        } else if let Some(proposed_layers) = proposed_table_layers
+            && !write_options.is_empty()
+        {
+            let table_options = T::catalog_table_options(ctx, proposed_layers)?;
+            validate_format_partition_options(T::name(), &[], &table_options, &write_options)?;
         }
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(FileWriteNode::new(
@@ -601,6 +628,23 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             )),
         }))
     }
+}
+
+fn extract_table_path_glob_filter(layers: &[OptionLayer]) -> Option<String> {
+    let mut filter = None;
+    for layer in layers {
+        let OptionLayer::TablePropertyList { items } = layer else {
+            continue;
+        };
+        for (key, value) in items {
+            if key.eq_ignore_ascii_case("option.pathGlobFilter")
+                || key.eq_ignore_ascii_case("option.path_glob_filter")
+            {
+                filter = (!value.is_empty()).then(|| value.clone());
+            }
+        }
+    }
+    filter
 }
 
 async fn listing_target_exists(ctx: &dyn Session, url: &Url) -> Result<bool> {

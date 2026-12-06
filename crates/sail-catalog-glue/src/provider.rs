@@ -588,7 +588,16 @@ fn canonical_csv_option_name(key: &str) -> Option<&'static str> {
 fn is_csv_writer_compatible_option(key: &str) -> bool {
     matches!(
         canonical_csv_option_name(key),
-        Some("delimiter" | "quote" | "escape" | "header" | "nullValue" | "lineSep" | "compression")
+        Some(
+            "delimiter"
+                | "quote"
+                | "escape"
+                | "header"
+                | "nullValue"
+                | "lineSep"
+                | "comment"
+                | "compression"
+        )
     )
 }
 
@@ -1844,6 +1853,8 @@ impl CatalogProvider for GlueCatalogProvider {
         const BATCH_SIZE: usize = 100;
         let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
+        // TODO: Carry the planned table format and partition keys into partition registration
+        // and reject descriptor changes before registering partitions against a replaced table.
         let glue_table = self.fetch_table(database, table).await?;
         let inherit_lazy_simple = table_uses_placeholder_lazy_simple(&glue_table);
         let expected_table_format = canonical_file_format(&table_format(&glue_table));

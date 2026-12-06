@@ -951,6 +951,7 @@ impl PlanResolver<'_> {
                 partition_columns,
                 static_partition: static_partition_filter,
                 replace_table_json: deferred_replace_table_json,
+                path_glob_filter: None,
             });
         }
         let plan = data_source

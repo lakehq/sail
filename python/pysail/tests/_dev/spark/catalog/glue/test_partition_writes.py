@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime
+import gzip
 from decimal import Decimal
 
 import boto3
@@ -1606,4 +1607,305 @@ def test_unicode_case_insensitive_partition_by_column_resolution(spark, moto_end
         assert rows == [(1, "x"), (2, "y"), (3, "z")]
     finally:
         spark.conf.set(conf_key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_csv_comment_option_incompatibility_rejected(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    table_name = "csv_comment_table"
+    table = f"test_db.{table_name}"
+    table_dir = tmp_path / table_name
+    part_dir = table_dir / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.csv").write_text("#skipped,0\nalpha,1\n", encoding="utf-8")
+
+    try:
+        glue.create_table(
+            DatabaseName="test_db",
+            TableInput={
+                "Name": table_name,
+                "TableType": "EXTERNAL_TABLE",
+                "Parameters": {"classification": "csv"},
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "label", "Type": "string"},
+                        {"Name": "id", "Type": "int"},
+                    ],
+                    "Location": f"file://{table_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ",", "comment": "#"},
+                    },
+                },
+                "PartitionKeys": [{"Name": "p", "Type": "int"}],
+            },
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=table_name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "label", "Type": "string"},
+                        {"Name": "id", "Type": "int"},
+                    ],
+                    "Location": f"file://{part_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ",", "comment": "#"},
+                    },
+                },
+            },
+        )
+        assert sorted(spark.table(table).collect()) == [("alpha", 1, 1)]
+        with pytest.raises(Exception, match="incompatible option 'comment'"):
+            spark.sql(f"INSERT INTO {table} VALUES ('#new', 2, 2)")
+        assert not (table_dir / "p=2").exists()
+        assert {tuple(p["Values"]) for p in _list_glue_partitions(glue, table_name)} == {("1",)}
+        assert sorted(spark.table(table).collect()) == [("alpha", 1, 1)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+    # Partition-level SerDe comment override must also be rejected when table has no comment marker.
+    part_table_name = "csv_comment_partition"
+    part_table = f"test_db.{part_table_name}"
+    part_table_dir = tmp_path / part_table_name
+    p1_dir = part_table_dir / "p=1"
+    p1_dir.mkdir(parents=True)
+    (p1_dir / "data.csv").write_text("#ignored,0\nbeta,2\n", encoding="utf-8")
+
+    try:
+        spark.sql(
+            f"CREATE TABLE {part_table} (label STRING, id INT, p INT) USING csv "
+            f"PARTITIONED BY (p) LOCATION '{part_table_dir.as_uri()}'"
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=part_table_name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "label", "Type": "string"},
+                        {"Name": "id", "Type": "int"},
+                    ],
+                    "Location": f"file://{p1_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ",", "comment": "#"},
+                    },
+                },
+            },
+        )
+        with pytest.raises(Exception, match="incompatible option 'comment'"):
+            spark.sql(f"INSERT INTO {part_table} VALUES ('#new', 3, 1)")
+        assert sorted(p.name for p in p1_dir.iterdir()) == ["data.csv"]
+        assert sorted(spark.table(part_table).collect()) == [("beta", 2, 1)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {part_table}")
+
+
+def test_csv_replace_and_create_rejects_unsupported_line_sep_and_comment(spark, tmp_path):
+    table_name = "csv_replace_validate"
+    table = f"test_db.{table_name}"
+    location = tmp_path / table_name
+
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, label STRING, p INT) USING csv "
+            f"PARTITIONED BY (p) LOCATION '{location.as_uri()}'"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'alpha', 1)")
+        df = spark.createDataFrame([(2, "beta", 1)], "id INT, label STRING, p INT")
+
+        with pytest.raises(Exception, match="incompatible option 'lineSep'"):
+            (
+                df.write.format("csv")
+                .partitionBy("p")
+                .option("path", location.as_uri())
+                .option("lineSep", "|")
+                .mode("overwrite")
+                .saveAsTable(table)
+            )
+        assert sorted(spark.table(table).collect()) == [(1, "alpha", 1)]
+
+        with pytest.raises(Exception, match="incompatible option 'comment'"):
+            (
+                df.write.format("csv")
+                .partitionBy("p")
+                .option("path", location.as_uri())
+                .option("comment", "#")
+                .mode("overwrite")
+                .saveAsTable(table)
+            )
+        assert sorted(spark.table(table).collect()) == [(1, "alpha", 1)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+    new_name = "csv_ctas_linesep_rejected"
+    new_table = f"test_db.{new_name}"
+    new_location = tmp_path / new_name
+    try:
+        df = spark.createDataFrame([(1, "alpha")], "id INT, label STRING")
+        with pytest.raises(Exception, match="incompatible option 'lineSep'"):
+            (
+                df.write.format("csv")
+                .option("path", new_location.as_uri())
+                .option("lineSep", "|")
+                .mode("error")
+                .saveAsTable(new_table)
+            )
+        assert not new_location.exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {new_table}")
+
+
+def test_static_overwrite_clears_default_dir_for_custom_partition_location(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "static_overwrite_custom_default_clear"
+    table = f"test_db.{name}"
+    table_dir = tmp_path / name
+    custom_p1 = tmp_path / f"{name}_custom_p1"
+    default_p1 = table_dir / "p=1"
+    custom_p1.mkdir(parents=True)
+    default_p1.mkdir(parents=True)
+    pq.write_table(pa.table({"id": pa.array([1], type=pa.int32())}), custom_p1 / "old_custom.parquet")
+    pq.write_table(pa.table({"id": pa.array([99], type=pa.int32())}), default_p1 / "stale_default.parquet")
+
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, p INT) USING parquet PARTITIONED BY (p) LOCATION '{table_dir.as_uri()}'"
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {
+                    "Columns": [{"Name": "id", "Type": "int"}],
+                    "Location": f"file://{custom_p1}",
+                    "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+                    },
+                },
+            },
+        )
+
+        spark.sql(f"INSERT OVERWRITE {table} PARTITION (p = 1) VALUES (10)")
+        assert sorted(spark.table(table).collect()) == [(10, 1)]
+        assert not (custom_p1 / "old_custom.parquet").exists()
+        assert not (default_p1 / "stale_default.parquet").exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+    # An untouched partition registered at the default `p=1` directory must still be protected.
+    protected_name = "static_overwrite_custom_protected_default"
+    protected_table = f"test_db.{protected_name}"
+    protected_dir = tmp_path / protected_name
+    custom_p1_b = tmp_path / f"{protected_name}_custom_p1"
+    owned_by_p2 = protected_dir / "p=1"
+    custom_p1_b.mkdir(parents=True)
+    owned_by_p2.mkdir(parents=True)
+    pq.write_table(pa.table({"id": pa.array([1], type=pa.int32())}), custom_p1_b / "old_p1.parquet")
+    pq.write_table(pa.table({"id": pa.array([2], type=pa.int32())}), owned_by_p2 / "keep_p2.parquet")
+
+    try:
+        spark.sql(
+            f"CREATE TABLE {protected_table} (id INT, p INT) USING parquet "
+            f"PARTITIONED BY (p) LOCATION '{protected_dir.as_uri()}'"
+        )
+        for val, loc in [("1", custom_p1_b), ("2", owned_by_p2)]:
+            glue.create_partition(
+                DatabaseName="test_db",
+                TableName=protected_name,
+                PartitionInput={
+                    "Values": [val],
+                    "StorageDescriptor": {
+                        "Columns": [{"Name": "id", "Type": "int"}],
+                        "Location": f"file://{loc}",
+                        "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+                        "OutputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+                        "SerdeInfo": {
+                            "SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+                        },
+                    },
+                },
+            )
+        spark.sql(f"INSERT OVERWRITE {protected_table} PARTITION (p = 1) VALUES (10)")
+        assert (owned_by_p2 / "keep_p2.parquet").exists()
+        assert sorted(spark.table(protected_table).collect()) == [(2, 2), (10, 1)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {protected_table}")
+
+
+def test_compression_validation_honors_path_glob_filter(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    name = "csv_path_glob_filter_compression"
+    table = f"test_db.{name}"
+    table_dir = tmp_path / name
+    p1_dir = table_dir / "p=1"
+    p1_dir.mkdir(parents=True)
+    (p1_dir / "data.csv.gz").write_bytes(gzip.compress(b"1,alpha\n"))
+    (p1_dir / "notes.txt").write_text("ignored uncompressed note\n", encoding="utf-8")
+
+    try:
+        glue.create_table(
+            DatabaseName="test_db",
+            TableInput={
+                "Name": name,
+                "TableType": "EXTERNAL_TABLE",
+                "Parameters": {"classification": "csv"},
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "id", "Type": "int"},
+                        {"Name": "label", "Type": "string"},
+                    ],
+                    "Location": f"file://{table_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ",", "pathGlobFilter": "*.csv.gz"},
+                    },
+                },
+                "PartitionKeys": [{"Name": "p", "Type": "int"}],
+            },
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "id", "Type": "int"},
+                        {"Name": "label", "Type": "string"},
+                    ],
+                    "Location": f"file://{p1_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ","},
+                    },
+                },
+            },
+        )
+        assert sorted(spark.table(table).collect()) == [(1, "alpha", 1)]
+
+        df_same = spark.createDataFrame([(2, "beta", 1)], "id INT, label STRING, p INT")
+        df_same.write.format("csv").option("compression", "gzip").mode("append").insertInto(table)
+        df_new = spark.createDataFrame([(3, "gamma", 2)], "id INT, label STRING, p INT")
+        df_new.write.format("csv").option("compression", "gzip").mode("append").insertInto(table)
+        assert sorted(spark.table(table).collect()) == [(1, "alpha", 1), (2, "beta", 1), (3, "gamma", 2)]
+    finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

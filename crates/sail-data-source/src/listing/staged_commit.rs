@@ -36,11 +36,12 @@ use url::{Position, Url};
 use uuid::Uuid;
 
 use crate::listing::catalog_commit::{
-    PreparedCatalogCommit, PublishMoveOutcome, canonical_store_identity, delete_objects_by_store,
-    delete_store_paths, execute_catalog_table_replace, finalize_catalog_partitions,
-    is_commit_state_unknown, is_not_found_or_not_dir_error, is_staged_object, join_raw_path,
-    prepare_catalog_commit, probe_uncertain_destinations, publish_object_to_store,
-    resolve_effective_store, restore_moved_aside_by_store, stage_aside_blockers_by_store,
+    PreparedCatalogCommit, PublishMoveOutcome, canonical_store_identity, combine_rollback_errors,
+    delete_objects_by_store, delete_store_paths, execute_catalog_table_replace,
+    finalize_catalog_partitions, is_commit_state_unknown, is_not_found_or_not_dir_error,
+    is_staged_object, join_raw_path, prepare_catalog_commit, probe_uncertain_destinations,
+    publish_object_to_store, resolve_effective_store, restore_moved_aside_by_store,
+    stage_aside_blockers_by_store,
 };
 use crate::listing::commit::{
     FileWriteOverwriteMode, WriteCommitGate, WriteCommitGates, commit_state_unknown, count_schema,
@@ -1260,25 +1261,26 @@ async fn publish_staged_commit(
         let deleted = delete_objects_by_store(&stores, context, &published).await;
         let restored_aside =
             restore_moved_aside_by_store(&stores, context, &destinations, moved_aside).await;
-        if let Some(probe_err) = probe_error {
-            return Err(commit_state_unknown(
-                format!(
-                    "the files of the write could not be published ({err}), \
-                    and the destination state could not be verified"
-                ),
-                probe_err,
-            ));
-        }
-        return Err(match deleted.and(restored_aside) {
-            Ok(()) => err,
-            Err(restore_err) => commit_state_unknown(
-                format!(
-                    "the files of the write could not be published ({err}), \
-                    and the partial publication could not be undone"
-                ),
-                restore_err,
-            ),
-        });
+        let had_probe_error = probe_error.is_some();
+        return Err(
+            match combine_rollback_errors(deleted, restored_aside, probe_error) {
+                Ok(()) => err,
+                Err(restore_err) => {
+                    let context_msg = if had_probe_error {
+                        format!(
+                            "the files of the write could not be published ({err}), \
+                            and the destination state could not be verified"
+                        )
+                    } else {
+                        format!(
+                            "the files of the write could not be published ({err}), \
+                            and the partial publication could not be undone"
+                        )
+                    };
+                    commit_state_unknown(context_msg, restore_err)
+                }
+            },
+        );
     }
 
     // Execute any deferred catalog table replacement before synchronizing partitions or deleting old files.
@@ -1335,7 +1337,7 @@ async fn rollback_staged_publish(
 ) -> datafusion_common::DataFusionError {
     let deleted = delete_objects_by_store(stores, context, published).await;
     let restored = restore_moved_aside_by_store(stores, context, destinations, moved_aside).await;
-    match deleted.and(restored) {
+    match combine_rollback_errors(deleted, restored, None) {
         Ok(()) => error,
         Err(restore_err) => commit_state_unknown(
             format!(

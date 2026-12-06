@@ -1766,6 +1766,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .map(|item| item.value)
                         .collect(),
                     replace_table_json: commit.replace_table_json,
+                    path_glob_filter: commit.path_glob_filter,
                 });
                 Ok(Arc::new(
                     FileWriteCommitExec::new(input, object_store_url, table_path, write_id)
@@ -1845,6 +1846,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .map(|item| item.value)
                         .collect(),
                     replace_table_json: commit.replace_table_json,
+                    path_glob_filter: commit.path_glob_filter,
                 });
                 Ok(Arc::new(StagedFileWriteCommitExec::new(
                     input,
@@ -4383,6 +4385,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     })
                     .collect(),
                 replace_table_json: c.replace_table_json.clone(),
+                path_glob_filter: c.path_glob_filter.clone(),
             });
             NodeKind::FileWriteCommit(r#gen::FileWriteCommitExecNode {
                 input: try_encode_physical_plan_with_converter(
@@ -4455,6 +4458,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     })
                     .collect(),
                 replace_table_json: c.replace_table_json.clone(),
+                path_glob_filter: c.path_glob_filter.clone(),
             });
             NodeKind::StagedFileWriteCommit(r#gen::StagedFileWriteCommitExecNode {
                 input: try_encode_physical_plan_with_converter(
@@ -11005,6 +11009,7 @@ mod tests {
             partition_columns: vec!["p1".into(), "p2".into()],
             static_partition: vec![Some("1".into()), None],
             replace_table_json: Some("{\"mode\":\"CreateOrReplace\"}".into()),
+            path_glob_filter: Some("*.csv.gz".into()),
         };
 
         for mode in [

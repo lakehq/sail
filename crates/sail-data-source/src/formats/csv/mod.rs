@@ -111,16 +111,23 @@ impl FormatFactory for CsvFormatFactory {
         let mut table_options = Self::write(ctx, options.clone())?.catalog_write_options();
         let read_format = Self::read(ctx, options)?;
         if let Some(line_sep) = read_format.options.line_sep {
-            if let Some((_, existing)) = table_options
-                .iter_mut()
-                .find(|(k, _)| k.eq_ignore_ascii_case("lineSep"))
-            {
-                *existing = line_sep.to_string();
-            } else {
-                table_options.push(("lineSep".to_string(), line_sep.to_string()));
-            }
+            upsert_catalog_option(&mut table_options, "lineSep", line_sep.to_string());
+        }
+        if let Some(comment) = read_format.options.comment {
+            upsert_catalog_option(&mut table_options, "comment", comment.to_string());
         }
         Ok(table_options)
+    }
+}
+
+fn upsert_catalog_option(options: &mut Vec<(String, String)>, key: &str, value: String) {
+    if let Some((_, existing)) = options
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+    {
+        *existing = value;
+    } else {
+        options.push((key.to_string(), value));
     }
 }
 

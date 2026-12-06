@@ -37,7 +37,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::listing::catalog_commit::{
-    PreparedCatalogCommit, PublishMoveOutcome, delete_objects_by_store,
+    PreparedCatalogCommit, PublishMoveOutcome, combine_rollback_errors, delete_objects_by_store,
     execute_catalog_table_replace, finalize_catalog_partitions, has_io_error_kind,
     is_commit_state_unknown, is_staged_object, prepare_catalog_commit,
     probe_uncertain_destinations, publish_object_to_store, resolve_effective_store,
@@ -686,8 +686,8 @@ impl WriteCommit {
         if moved_aside.is_empty() {
             return Ok(());
         }
-        let mut result: Result<()> = Ok(());
-        let mut unmended = vec![];
+        let mut first_error: Option<DataFusionError> = None;
+        let mut unmended_backups: Vec<String> = Vec::new();
         for (original, aside) in moved_aside.into_iter().rev() {
             let mut outcome = store.rename(&aside, &original).await;
             if let Err(e) = &outcome
@@ -698,14 +698,20 @@ impl WriteCommit {
                 outcome = store.rename(&aside, &original).await;
             }
             if let Err(e) = outcome {
-                result = result.and(Err(e.into()));
-                unmended.push(aside);
+                if first_error.is_none() {
+                    first_error = Some(e.into());
+                }
+                unmended_backups.push(format!("{aside} (for {original})"));
             }
         }
-        if !unmended.is_empty() {
-            let _ = delete_files(store, unmended).await;
+        match first_error {
+            Some(err) if !unmended_backups.is_empty() => Err(exec_datafusion_err!(
+                "{err}. Preserved unrestored backups: {}",
+                unmended_backups.join(", ")
+            )),
+            Some(err) => Err(err),
+            None => Ok(()),
         }
-        result
     }
 
     /// Publishes the files. Returns the indices of the files that are not
@@ -1389,14 +1395,14 @@ async fn rollback_catalog_publish(
     let deleted = delete_objects_by_store(stores, context, published).await;
     let restored_aside =
         restore_moved_aside_by_store(stores, context, destinations, moved_aside).await;
-    let restored = match (deleted.and(restored_aside), probe_error, had_success_file) {
-        (Ok(()), None, true) => table_store
+    let combined = combine_rollback_errors(deleted, restored_aside, probe_error);
+    let restored = match (combined, had_success_file) {
+        (Ok(()), true) => table_store
             .put(success_file, PutPayload::default())
             .await
             .map(|_| ())
             .map_err(DataFusionError::from),
-        (Ok(()), Some(probe_err), _) => Err(probe_err),
-        (other, _, _) => other,
+        (other, _) => other,
     };
     match restored {
         Ok(()) => error,

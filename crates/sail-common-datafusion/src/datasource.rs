@@ -330,6 +330,8 @@ pub struct CatalogFileCommit {
     pub static_partition: Vec<Option<String>>,
     /// JSON-serialized `CreateTableOptions` when replacing a Hive-style table on commit.
     pub replace_table_json: Option<String>,
+    /// Optional table-level `pathGlobFilter` applied when inspecting existing partition files.
+    pub path_glob_filter: Option<String>,
 }
 
 /// Information required to create a data writer.
