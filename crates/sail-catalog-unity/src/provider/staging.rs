@@ -533,10 +533,7 @@ impl UnityCatalogProvider {
                         StorageAccess::ReadWrite,
                     ) {
                         Ok(Some(credentials)) => TableStorageCredentialsUpdate::Provided(vec![
-                            ScopedTableStorageCredentials {
-                                location: location.clone(),
-                                credentials,
-                            },
+                            ScopedTableStorageCredentials::vended(location.clone(), credentials),
                         ]),
                         Ok(None) => TableStorageCredentialsUpdate::NoneIssued,
                         Err(CatalogError::CredentialUnavailable(reason)) => {

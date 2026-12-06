@@ -195,7 +195,7 @@ impl CanonicalPlace {
 }
 
 /// Typed wire and session representation of how reads and writes are handled for a
-/// storage route across all 5 distinct states.
+/// storage route.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub enum StorageRouteMode {
     /// Reads and writes use vended credentials requested from the driver.
@@ -215,6 +215,9 @@ pub enum StorageRouteMode {
         read_reason: String,
         write_reason: String,
     },
+    /// Reads and writes authoritatively route to the environment's default object store,
+    /// overriding any broader vended ancestor prefix without falling back to it.
+    DefaultStore,
 }
 
 /// Secret-free description of the storage backend and endpoint configuration that a
@@ -306,13 +309,36 @@ pub type StorageCredentialFetch = Arc<
         + Sync,
 >;
 
-/// A single storage route and its initial vended credentials to install into
-/// [`super::VendedObjectStores`].
+/// How a [`ScopedRouteInstall`] route should be served.
+#[derive(Clone)]
+pub enum ScopedRouteInstallKind {
+    Vended {
+        initial: TableStorageCredentials,
+        fetch: StorageCredentialFetch,
+    },
+    /// Authoritatively route the prefix to the environment's default object store,
+    /// overriding any broader vended ancestor prefix.
+    DefaultStore,
+}
+
+impl fmt::Debug for ScopedRouteInstallKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Vended { initial, .. } => f
+                .debug_struct("Vended")
+                .field("initial", initial)
+                .field("fetch", &"<fn>")
+                .finish(),
+            Self::DefaultStore => f.write_str("DefaultStore"),
+        }
+    }
+}
+
+/// A single storage route to install into [`super::VendedObjectStores`].
 #[derive(Clone)]
 pub struct ScopedRouteInstall {
     pub target: StorageRouteTarget,
-    pub initial: TableStorageCredentials,
-    pub fetch: StorageCredentialFetch,
+    pub kind: ScopedRouteInstallKind,
 }
 
 impl ScopedRouteInstall {
@@ -323,8 +349,14 @@ impl ScopedRouteInstall {
     ) -> Self {
         Self {
             target,
-            initial,
-            fetch,
+            kind: ScopedRouteInstallKind::Vended { initial, fetch },
+        }
+    }
+
+    pub fn default_store(target: StorageRouteTarget) -> Self {
+        Self {
+            target,
+            kind: ScopedRouteInstallKind::DefaultStore,
         }
     }
 }
@@ -333,8 +365,7 @@ impl fmt::Debug for ScopedRouteInstall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScopedRouteInstall")
             .field("target", &self.target)
-            .field("initial", &self.initial)
-            .field("fetch", &"<fn>")
+            .field("kind", &self.kind)
             .finish()
     }
 }

@@ -416,3 +416,85 @@ async fn read_cache_seq_prevents_aba_on_shadow_unshadow_without_inverting_priori
         "descendant unshadow must bump ancestor read_cache_seq: before={parent_token_1:?} after={parent_token_2:?}"
     );
 }
+
+#[tokio::test]
+async fn default_store_shadow_route_cache_policy_and_cross_route_isolation() {
+    let default = Arc::new(InMemory::new());
+    let vended_root = Arc::new(InMemory::new());
+    let vended_sub = Arc::new(InMemory::new());
+    let routing = PrefixRoutingObjectStore::new(Arc::clone(&default) as Arc<dyn ObjectStore>);
+
+    let table_owner = owner("rs_shadow_tbl");
+    let meta_file = Path::from("tbl/metadata/v1.json");
+    let data_file = Path::from("tbl/data/part.parquet");
+    let sub_file = Path::from("tbl/data/sub/part.parquet");
+    vended_root
+        .put(&meta_file, "vended-meta".into())
+        .await
+        .unwrap();
+    default
+        .put(&data_file, "ambient-data".into())
+        .await
+        .unwrap();
+    vended_sub
+        .put(&sub_file, "vended-sub".into())
+        .await
+        .unwrap();
+
+    routing.set_route(
+        Path::from("tbl"),
+        table_owner.clone(),
+        live_vended_read(Arc::clone(&vended_root) as Arc<dyn ObjectStore>),
+        vended_write(Arc::clone(&vended_root) as Arc<dyn ObjectStore>),
+    );
+    let root_list_before = routing.listing_route_cache_policy(1, &Path::from("tbl"));
+
+    routing.set_route(
+        Path::from("tbl/data"),
+        table_owner.clone(),
+        ReadRouteSpec::DefaultStore,
+        WriteRouteSpec::DefaultStore,
+    );
+    assert_eq!(
+        routing.read_route_cache_policy(1, &data_file),
+        RouteCachePolicy::Ambient
+    );
+    assert_eq!(
+        routing.listing_route_cache_policy(1, &Path::from("tbl/data")),
+        RouteCachePolicy::Ambient
+    );
+    let root_list_with_shadow = routing.listing_route_cache_policy(1, &Path::from("tbl"));
+    assert_ne!(root_list_before, root_list_with_shadow);
+
+    // 3-level: Vended -> DefaultStore -> Vended
+    routing.set_route(
+        Path::from("tbl/data/sub"),
+        table_owner,
+        live_vended_read(Arc::clone(&vended_sub) as Arc<dyn ObjectStore>),
+        vended_write(Arc::clone(&vended_sub) as Arc<dyn ObjectStore>),
+    );
+    assert_eq!(read_bytes(&routing, &meta_file).await, b"vended-meta");
+    assert_eq!(read_bytes(&routing, &data_file).await, b"ambient-data");
+    assert_eq!(read_bytes(&routing, &sub_file).await, b"vended-sub");
+    assert!(matches!(
+        routing.listing_route_cache_policy(1, &Path::from("tbl/data")),
+        RouteCachePolicy::Scoped(RouteCacheScope::Subtree { matching: None, .. })
+    ));
+
+    // Cross-route copy and rename between Vended and DefaultStore are rejected.
+    for (from, to) in [
+        (&meta_file, &data_file),
+        (&data_file, &meta_file),
+        (&data_file, &sub_file),
+        (&sub_file, &data_file),
+    ] {
+        assert!(matches!(
+            routing.copy(from, to).await,
+            Err(object_store::Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            routing.rename(from, to).await,
+            Err(object_store::Error::NotSupported { .. })
+        ));
+    }
+}

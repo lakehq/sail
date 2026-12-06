@@ -44,6 +44,9 @@ message SplitNotIssuedRouteMode {
   string write_reason = 2;
 }
 
+message DefaultStoreRouteMode {
+}
+
 // A storage location that the worker accesses in the same way as the session of the driver.
 message StorageRoute {
   // Canonical object store URL (`scheme://authority`) without the table prefix path.
@@ -60,6 +63,7 @@ message StorageRoute {
     VendedReadWriteNotIssuedRouteMode vended_read_write_not_issued = 6;
     NotIssuedRouteMode not_issued = 7;
     SplitNotIssuedRouteMode split_not_issued = 8;
+    DefaultStoreRouteMode default_store = 9;
   }
 }
 

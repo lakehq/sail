@@ -6,7 +6,8 @@ use std::time::Duration;
 use object_store::path::Path;
 use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, ReplacementAuthority,
-    ScopedTableStorageCredentials, StorageAccess, TableAccessCleanup, TableStorageCredentials,
+    ScopedStorageCredentials, ScopedTableStorageCredentials, StorageAccess, TableAccessCleanup,
+    TableStorageCredentials,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_object_store::{
@@ -380,8 +381,15 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                 .into_iter()
                 .filter_map(|entry| {
                     let target = storage_route_target(&entry.location, &execution.format)?;
-                    let fetch = make_fetch(entry.location, staging_table_id.clone());
-                    Some(ScopedRouteInstall::new(target, entry.credentials, fetch))
+                    match entry.credentials {
+                        ScopedStorageCredentials::Vended(credentials) => {
+                            let fetch = make_fetch(entry.location, staging_table_id.clone());
+                            Some(ScopedRouteInstall::new(target, credentials, fetch))
+                        }
+                        ScopedStorageCredentials::DefaultStore => {
+                            Some(ScopedRouteInstall::default_store(target))
+                        }
+                    }
                 })
                 .collect::<Vec<_>>();
             if prepared.is_empty() {
@@ -979,16 +987,16 @@ mod tests {
         });
         let (ctx, manager, vended) = test_session(Arc::clone(&provider));
 
-        let entry = ScopedTableStorageCredentials {
-            location: LOCATION.to_string(),
-            credentials: TableStorageCredentials {
+        let entry = ScopedTableStorageCredentials::vended(
+            LOCATION,
+            TableStorageCredentials {
                 credential: StorageCredential::GcsOauth {
                     token: "unused".to_string(),
                 },
                 expires_at_ms: None,
                 access: StorageAccess::Read,
             },
-        };
+        );
         install_table_storage_credentials(
             &ctx,
             &reference,

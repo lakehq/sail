@@ -116,6 +116,7 @@ impl From<&StorageRouteMode> for worker::storage_route::Mode {
                 read_reason: read_reason.clone(),
                 write_reason: write_reason.clone(),
             }),
+            StorageRouteMode::DefaultStore => Self::DefaultStore(worker::DefaultStoreRouteMode {}),
         }
     }
 }
@@ -146,6 +147,9 @@ impl TryFrom<worker::storage_route::Mode> for StorageRouteMode {
                 read_reason,
                 write_reason,
             }),
+            worker::storage_route::Mode::DefaultStore(worker::DefaultStoreRouteMode {}) => {
+                Ok(Self::DefaultStore)
+            }
         }
     }
 }
@@ -424,6 +428,12 @@ mod tests {
                         read_reason: "read 403".to_string(),
                         write_reason: "write 403".to_string(),
                     },
+                },
+                StorageRoute {
+                    owner: owner("t"),
+                    target: StorageRouteTarget::new(bucket.clone(), Path::from("table/data")),
+                    version: 5,
+                    mode: StorageRouteMode::DefaultStore,
                 },
             ],
         };

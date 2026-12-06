@@ -873,18 +873,44 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             .len()
             .saturating_add(usize::from(best_table_match.is_some())),
     );
-    if let Some((_, ExtractedCredential::Vended(credentials))) = best_table_match {
-        result.push(ScopedTableStorageCredentials {
-            location: trimmed_table_location.to_string(),
-            credentials,
-        });
+    let mut vended_prefixes: Vec<StorageLocationPrefix> = Vec::new();
+    let mut remote_signing_routes: Vec<(StorageLocationPrefix, String)> = Vec::new();
+
+    if let Some((_, extracted)) = best_table_match {
+        match extracted {
+            ExtractedCredential::Vended(credentials) => {
+                vended_prefixes.push(table_prefix.clone());
+                result.push(ScopedTableStorageCredentials::vended(
+                    trimmed_table_location,
+                    credentials,
+                ));
+            }
+            ExtractedCredential::RemoteSigning => {
+                remote_signing_routes
+                    .push((table_prefix.clone(), trimmed_table_location.to_string()));
+            }
+            ExtractedCredential::None => {}
+        }
     }
-    for (_, _, location, extracted) in additional {
-        if let ExtractedCredential::Vended(credentials) = extracted {
-            result.push(ScopedTableStorageCredentials {
-                location,
-                credentials,
-            });
+    for (prefix, _, location, extracted) in additional {
+        match extracted {
+            ExtractedCredential::Vended(credentials) => {
+                vended_prefixes.push(prefix);
+                result.push(ScopedTableStorageCredentials::vended(location, credentials));
+            }
+            ExtractedCredential::RemoteSigning => {
+                remote_signing_routes.push((prefix, location));
+            }
+            ExtractedCredential::None => {}
+        }
+    }
+
+    // Emit authoritative default-store shadow routes for any `s3.remote-signing-enabled = true`
+    // prefix covered by an emitted vended ancestor prefix so `PrefixRoutingObjectStore` does not
+    // sign requests under the sub-prefix with the broader ancestor's vended credentials.
+    for (prefix, location) in remote_signing_routes {
+        if vended_prefixes.iter().any(|vended| vended.covers(&prefix)) {
+            result.push(ScopedTableStorageCredentials::default_store(location));
         }
     }
 
@@ -898,10 +924,10 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
     if let ExtractedCredential::Vended(credentials) =
         extract_legacy_table_config_credential(&table_prefix, catalog_props, table_config, None)?
     {
-        result.push(ScopedTableStorageCredentials {
-            location: trimmed_table_location.to_string(),
+        result.push(ScopedTableStorageCredentials::vended(
+            trimmed_table_location,
             credentials,
-        });
+        ));
         let mut legacy_extra_prefixes: Vec<StorageLocationPrefix> = Vec::new();
         for (trimmed_extra, extra_prefix) in &parsed_additional_locations {
             if matches!(
@@ -924,10 +950,10 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
                 )?
             {
                 legacy_extra_prefixes.push(extra_prefix.clone());
-                result.push(ScopedTableStorageCredentials {
-                    location: (*trimmed_extra).to_string(),
-                    credentials: extra_creds,
-                });
+                result.push(ScopedTableStorageCredentials::vended(
+                    *trimmed_extra,
+                    extra_creds,
+                ));
             }
         }
     }

@@ -63,6 +63,8 @@ enum WorkerRouteAction {
         write: Arc<dyn ObjectStore>,
         write_multipart: Option<Arc<dyn MultipartStore>>,
     },
+    /// Authoritative ambient default-store shadow route overriding a broader vended prefix.
+    DefaultStore,
 }
 
 struct BuiltWorkerRoute {
@@ -226,6 +228,7 @@ impl VendedObjectStores {
                     Some(self.policy_change_callback()),
                 )),
             },
+            StorageRouteMode::DefaultStore => WorkerRouteAction::DefaultStore,
             StorageRouteMode::Vended | StorageRouteMode::VendedReadWriteNotIssued { .. } => {
                 let cred_fetch: StorageCredentialFetch = {
                     let fetch = Arc::clone(fetch);
@@ -488,6 +491,15 @@ impl VendedObjectStores {
                     );
                     SessionRouteKind::Vended { driver: None }
                 }
+                WorkerRouteAction::DefaultStore => {
+                    routing_store.set_route(
+                        item.target.prefix.clone(),
+                        item.owner,
+                        ReadRouteSpec::DefaultStore,
+                        WriteRouteSpec::DefaultStore,
+                    );
+                    SessionRouteKind::DefaultStore
+                }
             };
             session.routes.insert(
                 item.session_key,
@@ -515,7 +527,7 @@ impl VendedObjectStores {
         let mut failed = Vec::new();
         for ((owner, _), route) in &session.routes {
             match &route.kind {
-                SessionRouteKind::Vended { .. } => {}
+                SessionRouteKind::Vended { .. } | SessionRouteKind::DefaultStore => {}
                 SessionRouteKind::VendedReadWriteNotIssued { write, .. } => {
                     if write.state.take_unreported() {
                         failed.push(FailedNotIssuedRoute {
@@ -596,7 +608,7 @@ impl VendedObjectStores {
                     continue;
                 }
                 match (&route.kind, failed.access) {
-                    (SessionRouteKind::Vended { .. }, _)
+                    (SessionRouteKind::Vended { .. } | SessionRouteKind::DefaultStore, _)
                     | (SessionRouteKind::VendedReadWriteNotIssued { .. }, StorageAccess::Read) => {}
                     (
                         SessionRouteKind::VendedReadWriteNotIssued { write, .. },
