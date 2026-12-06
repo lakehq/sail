@@ -822,3 +822,118 @@ def test_read_csv_serde_multiline_option_preserved(spark, moto_endpoint, tmp_pat
         ]
     finally:
         glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_read_csv_rejects_unsupported_skip_header_line_count(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+
+    table_name = "csv_skip_header_two_table"
+    table_dir = tmp_path / table_name
+    part_dir = table_dir / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.csv").write_text("meta1,meta2\nid,label\n1,one\n")
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": table_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "classification": "csv",
+                "skip.header.line.count": "2",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "label", "Type": "string"},
+                ],
+                "Location": f"file://{table_dir}",
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                    "Parameters": {"field.delim": ","},
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=table_name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {"Location": f"file://{part_dir}"},
+            },
+        )
+        with pytest.raises(Exception, match=r"unsupported skip\.header\.line\.count=2"):
+            spark.table(f"test_db.{table_name}").collect()
+        with pytest.raises(Exception, match=r"unsupported skip\.header\.line\.count=2"):
+            spark.sql(f"INSERT INTO test_db.{table_name} VALUES (2, 'two', 2)")  # noqa: S608
+        assert not (table_dir / "p=2").exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS test_db.{table_name}")
+
+    part_table_name = "csv_skip_header_two_partition"
+    part_table_dir = tmp_path / part_table_name
+    p1_dir = part_table_dir / "p=1"
+    p2_dir = part_table_dir / "p=2"
+    p1_dir.mkdir(parents=True)
+    p2_dir.mkdir(parents=True)
+    (p1_dir / "data.csv").write_text("id,label\n1,one\n")
+    (p2_dir / "data.csv").write_text("meta1,meta2\nid,label\n2,two\n")
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": part_table_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "classification": "csv",
+                "skip.header.line.count": "1",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "label", "Type": "string"},
+                ],
+                "Location": f"file://{part_table_dir}",
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                    "Parameters": {"field.delim": ","},
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=part_table_name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {"Location": f"file://{p1_dir}"},
+            },
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=part_table_name,
+            PartitionInput={
+                "Values": ["2"],
+                "Parameters": {"skip.header.line.count": "2"},
+                "StorageDescriptor": {"Location": f"file://{p2_dir}"},
+            },
+        )
+        assert spark.sql(f"SELECT id, label, p FROM test_db.{part_table_name} WHERE p = 1").collect() == [  # noqa: S608
+            (1, "one", 1)
+        ]
+        with pytest.raises(Exception, match=r"unsupported skip\.header\.line\.count=2"):
+            spark.table(f"test_db.{part_table_name}").collect()
+        with pytest.raises(Exception, match="incompatible option 'header'"):
+            spark.sql(f"INSERT INTO test_db.{part_table_name} VALUES (3, 'three', 2)")  # noqa: S608
+        assert sorted(p.name for p in p2_dir.iterdir()) == ["data.csv"]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS test_db.{part_table_name}")

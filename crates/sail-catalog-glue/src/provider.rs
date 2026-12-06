@@ -799,11 +799,20 @@ fn csv_read_options(
         && !options
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("header"))
+        && !params
+            .keys()
+            .any(|k| csv_table_property_matches_option(k, "header"))
     {
-        match skip_header.trim() {
-            "1" => options.push(("header".to_string(), "true".to_string())),
-            "0" => options.push(("header".to_string(), "false".to_string())),
-            _ => {}
+        let trimmed = skip_header.trim();
+        if !trimmed.is_empty() {
+            match trimmed.parse::<usize>() {
+                Ok(0) => options.push(("header".to_string(), "false".to_string())),
+                Ok(1) => options.push(("header".to_string(), "true".to_string())),
+                _ => options.push((
+                    "header".to_string(),
+                    format!("unsupported skip.header.line.count={trimmed}"),
+                )),
+            }
         }
     }
 
@@ -2729,6 +2738,24 @@ mod tests {
         let params = HashMap::from([("skip.header.line.count".to_string(), "0".to_string())]);
         let options = super::csv_read_options(None, Some(&params), true);
         assert!(options.contains(&("header".to_string(), "false".to_string())));
+
+        let multi = HashMap::from([("skip.header.line.count".to_string(), "2".to_string())]);
+        let options = super::csv_read_options(None, Some(&multi), true);
+        assert!(options.contains(&(
+            "header".to_string(),
+            "unsupported skip.header.line.count=2".to_string(),
+        )));
+
+        let overridden = HashMap::from([
+            ("skip.header.line.count".to_string(), "2".to_string()),
+            ("option.header".to_string(), "true".to_string()),
+        ]);
+        let options = super::csv_read_options(None, Some(&overridden), true);
+        assert!(
+            !options
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("header"))
+        );
     }
 
     #[test]

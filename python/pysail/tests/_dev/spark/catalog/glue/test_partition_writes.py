@@ -1909,3 +1909,138 @@ def test_compression_validation_honors_path_glob_filter(spark, moto_endpoint, tm
         assert sorted(spark.table(table).collect()) == [(1, "alpha", 1), (2, "beta", 1), (3, "gamma", 2)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_csv_null_value_round_trip_string_and_typed(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+
+    def _row_sort_key(row):
+        return tuple((v is None, 0 if v is None else v) for v in row)
+
+    typed_name = "csv_null_value_typed"
+    typed_table = f"test_db.{typed_name}"
+    typed_dir = tmp_path / typed_name
+    typed_p1 = typed_dir / "p=1"
+    typed_p1.mkdir(parents=True)
+    (typed_p1 / "data.csv").write_text("1,BANANA\nNA,NA\n", encoding="utf-8")
+
+    try:
+        glue.create_table(
+            DatabaseName="test_db",
+            TableInput={
+                "Name": typed_name,
+                "TableType": "EXTERNAL_TABLE",
+                "Parameters": {"classification": "csv"},
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "id", "Type": "int"},
+                        {"Name": "label", "Type": "string"},
+                    ],
+                    "Location": f"file://{typed_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ",", "nullValue": "NA"},
+                    },
+                },
+                "PartitionKeys": [{"Name": "p", "Type": "int"}],
+            },
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=typed_name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "id", "Type": "int"},
+                        {"Name": "label", "Type": "string"},
+                    ],
+                    "Location": f"file://{typed_p1}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ",", "nullValue": "NA"},
+                    },
+                },
+            },
+        )
+
+        assert sorted(spark.table(typed_table).collect(), key=_row_sort_key) == sorted(
+            [(1, "BANANA", 1), (None, None, 1)],
+            key=_row_sort_key,
+        )
+
+        spark.sql(f"INSERT INTO {typed_table} VALUES (2, NULL, 1), (NULL, 'OK', 2)")
+        assert sorted(spark.table(typed_table).collect(), key=_row_sort_key) == sorted(
+            [(1, "BANANA", 1), (2, None, 1), (None, None, 1), (None, "OK", 2)],
+            key=_row_sort_key,
+        )
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {typed_table}")
+
+    str_name = "csv_null_value_all_string"
+    str_table = f"test_db.{str_name}"
+    str_dir = tmp_path / str_name
+    str_p1 = str_dir / "p=1"
+    str_p1.mkdir(parents=True)
+    (str_p1 / "data.csv").write_text("a,BANANA\nNA,NA\n", encoding="utf-8")
+
+    try:
+        glue.create_table(
+            DatabaseName="test_db",
+            TableInput={
+                "Name": str_name,
+                "TableType": "EXTERNAL_TABLE",
+                "Parameters": {"classification": "csv"},
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "k", "Type": "string"},
+                        {"Name": "v", "Type": "string"},
+                    ],
+                    "Location": f"file://{str_dir}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ",", "nullValue": "NA"},
+                    },
+                },
+                "PartitionKeys": [{"Name": "p", "Type": "string"}],
+            },
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=str_name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {
+                    "Columns": [
+                        {"Name": "k", "Type": "string"},
+                        {"Name": "v", "Type": "string"},
+                    ],
+                    "Location": f"file://{str_p1}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": ",", "nullValue": "NA"},
+                    },
+                },
+            },
+        )
+
+        assert sorted(spark.table(str_table).collect(), key=_row_sort_key) == sorted(
+            [("a", "BANANA", "1"), (None, None, "1")],
+            key=_row_sort_key,
+        )
+
+        spark.sql(f"INSERT INTO {str_table} VALUES ('b', NULL, '1'), (NULL, 'c', '2')")
+        assert sorted(spark.table(str_table).collect(), key=_row_sort_key) == sorted(
+            [("a", "BANANA", "1"), ("b", None, "1"), (None, None, "1"), (None, "c", "2")],
+            key=_row_sort_key,
+        )
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {str_table}")

@@ -2975,8 +2975,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_register_abort_cleanups_tracks_staged_writer_stages()
+    #[tokio::test]
+    async fn test_register_abort_cleanups_tracks_staged_writer_stages()
     -> crate::error::ExecutionResult<()> {
         use std::num::NonZeroUsize;
         use std::sync::Arc;
