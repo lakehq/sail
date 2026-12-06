@@ -18,7 +18,7 @@ use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
-use sail_cache::scope::listing_table_ref;
+use sail_cache::scope::try_listing_table_ref;
 use sail_common_datafusion::schema_evolution::{StructFieldIndex, StructFieldMatching};
 use sail_common_datafusion::session::config::SessionConfigService;
 
@@ -622,17 +622,26 @@ pub async fn list_all_files<'a>(
             None => store.list(Some(url.prefix())),
             Some(cache) => {
                 // This key must match the one DataFusion uses when listing for a scan.
-                let key = TableScopedPath {
-                    table: Some(listing_table_ref(url, ctx)),
-                    path: url.prefix().clone(),
-                };
-                if let Some(res) = cache.get(&key) {
+                let cached = try_listing_table_ref(url, ctx).and_then(|table_ref| {
+                    let key = TableScopedPath {
+                        table: Some(table_ref),
+                        path: url.prefix().clone(),
+                    };
+                    cache.get(&key)
+                });
+                if let Some(res) = cached {
                     debug!("Hit list all files cache");
                     futures::stream::iter(res.files.as_ref().clone().into_iter().map(Ok)).boxed()
                 } else {
                     let list_res = store.list(Some(url.prefix()));
                     let vec = list_res.try_collect::<Vec<ObjectMeta>>().await?;
-                    cache.put(&key, CachedFileList::new(vec.clone()));
+                    if let Some(table_ref) = try_listing_table_ref(url, ctx) {
+                        let key = TableScopedPath {
+                            table: Some(table_ref),
+                            path: url.prefix().clone(),
+                        };
+                        cache.put(&key, CachedFileList::new(vec.clone()));
+                    }
                     futures::stream::iter(vec.into_iter().map(Ok)).boxed()
                 }
             }

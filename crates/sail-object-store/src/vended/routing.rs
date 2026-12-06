@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::ops::Range;
@@ -19,12 +20,26 @@ use sail_common_datafusion::catalog::StorageAccess;
 use tokio::sync::OnceCell;
 use tonic::codegen::Bytes;
 
+use super::credentials::CredentialCacheState;
 use super::{read_unpoisoned, write_unpoisoned};
 
 /// The number of locations that are grouped by object store when they are deleted.
 const DELETE_GROUP_SIZE: usize = 1000;
 
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Identifies a specific active read route and its live credential epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RouteReadToken {
+    pub read_seq: u64,
+    pub credential_epoch: u64,
+}
+
+impl fmt::Display for RouteReadToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.read_seq, self.credential_epoch)
+    }
+}
 
 /// Cache isolation scope identifying the active vended route (or subtree of routes)
 /// selected by a [`PrefixRoutingObjectStore`] within a session's [`super::VendedObjectStores`].
@@ -33,13 +48,13 @@ pub enum RouteCacheScope {
     Route {
         instance_id: u64,
         store_id: u64,
-        read_seq: u64,
+        token: RouteReadToken,
     },
     Subtree {
         instance_id: u64,
         store_id: u64,
-        matching: Option<u64>,
-        descendants: Vec<u64>,
+        matching: Option<RouteReadToken>,
+        descendants: Vec<RouteReadToken>,
     },
 }
 
@@ -49,8 +64,8 @@ impl fmt::Display for RouteCacheScope {
             Self::Route {
                 instance_id,
                 store_id,
-                read_seq,
-            } => write!(f, "vended {instance_id}:{store_id}:{read_seq}"),
+                token,
+            } => write!(f, "vended {instance_id}:{store_id}:{token}"),
             Self::Subtree {
                 instance_id,
                 store_id,
@@ -58,20 +73,32 @@ impl fmt::Display for RouteCacheScope {
                 descendants,
             } => {
                 write!(f, "vended {instance_id}:{store_id}:sub:")?;
-                if let Some(seq) = matching {
-                    write!(f, "{seq}")?;
+                if let Some(token) = matching {
+                    write!(f, "{token}")?;
                 }
                 write!(f, ":")?;
-                for (idx, seq) in descendants.iter().enumerate() {
+                for (idx, token) in descendants.iter().enumerate() {
                     if idx > 0 {
                         write!(f, ",")?;
                     }
-                    write!(f, "{seq}")?;
+                    write!(f, "{token}")?;
                 }
                 Ok(())
             }
         }
     }
+}
+
+/// Cache isolation decision for a path or listing prefix in [`super::VendedObjectStores`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RouteCachePolicy {
+    /// Served by the ambient default store with no active route covering or beneath the path.
+    Ambient,
+    /// Scoped to the active route (or subtree of routes) and live credential epoch(s).
+    Scoped(RouteCacheScope),
+    /// Must bypass caches (cold uninitialized worker route, expired or invalidated credential,
+    /// or tripped `NotIssued` fallback).
+    Bypass,
 }
 
 pub(super) type StorePair = (Arc<dyn ObjectStore>, Option<Arc<dyn MultipartStore>>);
@@ -514,7 +541,10 @@ impl MultipartStore for NotIssued<Arc<dyn MultipartStore>> {
 
 #[derive(Clone)]
 enum ReadRouteSide {
-    Vended(Arc<dyn ObjectStore>),
+    Vended {
+        store: Arc<dyn ObjectStore>,
+        cache_state: Option<Arc<CredentialCacheState>>,
+    },
     NotIssued {
         store: Arc<dyn ObjectStore>,
         failed: Arc<AtomicBool>,
@@ -526,12 +556,12 @@ enum ReadRouteSide {
 
 impl ReadRouteSide {
     fn is_vended(&self) -> bool {
-        matches!(self, Self::Vended(_))
+        matches!(self, Self::Vended { .. })
     }
 
     fn store(&self) -> &Arc<dyn ObjectStore> {
         match self {
-            Self::Vended(store) | Self::NotIssued { store, .. } => store,
+            Self::Vended { store, .. } | Self::NotIssued { store, .. } => store,
         }
     }
 }
@@ -539,7 +569,11 @@ impl ReadRouteSide {
 impl fmt::Debug for ReadRouteSide {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Vended(store) => f.debug_tuple("Vended").field(store).finish(),
+            Self::Vended { store, cache_state } => f
+                .debug_struct("Vended")
+                .field("store", store)
+                .field("cache_state", cache_state)
+                .finish(),
             Self::NotIssued {
                 store,
                 failed,
@@ -667,6 +701,36 @@ fn select_route<'a>(routes: &'a [Route], location: &Path) -> Option<&'a Route> {
         .find(|route| location.prefix_matches(&route.prefix))
 }
 
+fn resolve_route_token(route: &Route, now_ms: &mut Option<i64>) -> Option<RouteReadToken> {
+    match &route.read {
+        ReadRouteSide::Vended {
+            cache_state: Some(cs),
+            ..
+        } => cs
+            .live_epoch(now_ms)
+            .map(|credential_epoch| RouteReadToken {
+                read_seq: route.read_seq,
+                credential_epoch,
+            }),
+        ReadRouteSide::Vended {
+            cache_state: None, ..
+        } => Some(RouteReadToken {
+            read_seq: route.read_seq,
+            credential_epoch: 1,
+        }),
+        ReadRouteSide::NotIssued { failed, .. } => {
+            if failed.load(Ordering::Acquire) {
+                None
+            } else {
+                Some(RouteReadToken {
+                    read_seq: route.read_seq,
+                    credential_epoch: 0,
+                })
+            }
+        }
+    }
+}
+
 fn build_route_table(mut read_routes: Vec<Route>) -> RouteTable {
     let mut write_routes = read_routes.clone();
     read_routes.sort_by(|a, b| {
@@ -737,42 +801,71 @@ impl PrefixRoutingObjectStore {
         }
     }
 
-    pub(super) fn read_route_cache_scope(
+    pub(super) fn read_route_cache_policy(
         &self,
         instance_id: u64,
         path: &Path,
-    ) -> Option<RouteCacheScope> {
+    ) -> RouteCachePolicy {
         let table = read_unpoisoned(&self.routes);
-        let route = select_route(&table.read, path)?;
-        Some(RouteCacheScope::Route {
-            instance_id,
-            store_id: self.store_id,
-            read_seq: route.read_seq,
-        })
+        let Some(route) = select_route(&table.read, path) else {
+            return RouteCachePolicy::Ambient;
+        };
+        let mut now_ms = None;
+        match resolve_route_token(route, &mut now_ms) {
+            Some(token) => RouteCachePolicy::Scoped(RouteCacheScope::Route {
+                instance_id,
+                store_id: self.store_id,
+                token,
+            }),
+            None => RouteCachePolicy::Bypass,
+        }
     }
 
-    pub(super) fn listing_route_cache_scope(
+    pub(super) fn listing_route_cache_policy(
         &self,
         instance_id: u64,
         prefix: &Path,
-    ) -> Option<RouteCacheScope> {
+    ) -> RouteCachePolicy {
         let table = read_unpoisoned(&self.routes);
-        let matching = select_route(&table.read, prefix).map(|route| route.read_seq);
-        let mut descendants: Vec<u64> = table
-            .read
-            .iter()
-            .filter(|route| route.prefix != *prefix && route.prefix.prefix_matches(prefix))
-            .map(|route| route.read_seq)
-            .collect();
+        let mut now_ms = None;
+        let matching = match select_route(&table.read, prefix) {
+            Some(route) => match resolve_route_token(route, &mut now_ms) {
+                Some(token) => Some(token),
+                None => return RouteCachePolicy::Bypass,
+            },
+            None => None,
+        };
+
+        let mut seen_prefixes: HashSet<&Path> = HashSet::new();
+        let mut descendants: Vec<RouteReadToken> = Vec::new();
+        for route in table.read.iter() {
+            if route.prefix == *prefix || !route.prefix.prefix_matches(prefix) {
+                continue;
+            }
+            // `table.read` is priority-sorted by `(prefix_len DESC, read.is_vended() DESC,
+            // read_seq DESC)`, so the first route for a given `prefix` is the active winner;
+            // shadowed routes at the same prefix cannot serve reads or trigger bypasses.
+            if !seen_prefixes.insert(&route.prefix) {
+                continue;
+            }
+            let Some(token) = resolve_route_token(route, &mut now_ms) else {
+                return RouteCachePolicy::Bypass;
+            };
+            descendants.push(token);
+        }
+
         if descendants.is_empty() {
-            matching.map(|read_seq| RouteCacheScope::Route {
-                instance_id,
-                store_id: self.store_id,
-                read_seq,
-            })
+            match matching {
+                Some(token) => RouteCachePolicy::Scoped(RouteCacheScope::Route {
+                    instance_id,
+                    store_id: self.store_id,
+                    token,
+                }),
+                None => RouteCachePolicy::Ambient,
+            }
         } else {
             descendants.sort_unstable();
-            Some(RouteCacheScope::Subtree {
+            RouteCachePolicy::Scoped(RouteCacheScope::Subtree {
                 instance_id,
                 store_id: self.store_id,
                 matching,
@@ -854,7 +947,7 @@ impl PrefixRoutingObjectStore {
         read: Arc<dyn ObjectStore>,
         write: Arc<dyn ObjectStore>,
     ) {
-        self.set_route_with_multipart(prefix, owner, read, write, None);
+        self.set_route_with_multipart(prefix, owner, read, None, write, None);
     }
 
     /// Registers vended read and write object stores (plus optional [`MultipartStore`])
@@ -864,6 +957,7 @@ impl PrefixRoutingObjectStore {
         prefix: Path,
         owner: &str,
         read: Arc<dyn ObjectStore>,
+        read_cache_state: Option<Arc<CredentialCacheState>>,
         write: Arc<dyn ObjectStore>,
         write_multipart: Option<Arc<dyn MultipartStore>>,
     ) {
@@ -875,7 +969,10 @@ impl PrefixRoutingObjectStore {
             owner: owner.to_string(),
             read_seq: seq,
             write_seq: seq,
-            read: ReadRouteSide::Vended(read),
+            read: ReadRouteSide::Vended {
+                store: read,
+                cache_state: read_cache_state,
+            },
             write: WriteRouteSide::Vended {
                 store: write,
                 multipart: write_multipart,
@@ -889,6 +986,7 @@ impl PrefixRoutingObjectStore {
         prefix: Path,
         owner: &str,
         read: Arc<dyn ObjectStore>,
+        read_cache_state: Option<Arc<CredentialCacheState>>,
         write_reason: &str,
         write_failed: Arc<AtomicBool>,
     ) {
@@ -901,7 +999,10 @@ impl PrefixRoutingObjectStore {
             owner: owner.to_string(),
             read_seq: seq,
             write_seq: seq,
-            read: ReadRouteSide::Vended(read),
+            read: ReadRouteSide::Vended {
+                store: read,
+                cache_state: read_cache_state,
+            },
             write,
         });
     }
