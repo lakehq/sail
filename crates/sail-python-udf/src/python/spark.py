@@ -462,13 +462,19 @@ class StructConverter(Converter):
             self._fields = [data_type.field(i) for i in range(data_type.num_fields)]
         self._field_converters = [_get_converter(f.type) for f in self._fields]
         self._spark_data_type = from_arrow_type(data_type)
+        self._row = Row(*self._spark_data_type.names)
 
     def to_pyspark(self, array: pa.Array) -> Sequence[Any]:
         if not isinstance(array, pa.StructArray):
             msg = f"invalid data type for struct: {type(array)}"
             raise TypeError(msg)
         columns = [c.to_pyspark(col) for col, c in zip(array.flatten(), self._field_converters, strict=True)]
-        return [self._spark_data_type.fromInternal(x) for x in zip(*columns, strict=True)]
+        # Child converters already return Python values. Building the Row directly
+        # preserves field order and duplicate names without converting values again.
+        return [
+            self._row(*values) if valid else None
+            for valid, *values in zip(array.is_valid().to_pylist(), *columns, strict=True)
+        ]
 
     def from_pyspark(self, data: Sequence[Any]) -> pa.Array:
         n = len(self._fields)
