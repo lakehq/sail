@@ -8041,6 +8041,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tonic",
+ "url",
 ]
 
 [[package]]

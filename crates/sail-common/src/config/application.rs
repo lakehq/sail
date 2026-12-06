@@ -1051,7 +1051,14 @@ impl TelemetryConfig {
                 ));
             }
         }
-        if !self.exporter.otlp.signals.is_empty() && self.exporter.otlp.endpoint.is_none() {
+        if !self.exporter.otlp.signals.is_empty()
+            && self
+                .exporter
+                .otlp
+                .endpoint
+                .as_deref()
+                .is_none_or(|endpoint| endpoint.trim().is_empty())
+        {
             return Err(CommonError::InvalidArgument(
                 "telemetry.exporter.otlp.endpoint must be set when telemetry.exporter.otlp.signals is non-empty".to_string(),
             ));
@@ -1233,6 +1240,9 @@ mod tests {
         assert!(!config.export_logs());
 
         config.exporter.otlp.signals = vec![TelemetrySignal::Traces];
+        assert!(config.validate().is_err());
+
+        config.exporter.otlp.endpoint = Some("   ".to_string());
         assert!(config.validate().is_err());
 
         config.exporter.otlp.endpoint = Some("http://localhost:4317".to_string());

@@ -25,6 +25,7 @@ use sail_common::config::{
     TelemetryOtlpExporterConfig, TelemetrySignal,
 };
 use sail_system_store::{SystemStoreHandle, SystemStoreReader};
+use url::Url;
 
 use crate::error::{TelemetryError, TelemetryResult};
 use crate::events::{SystemEventLogProcessor, SystemEventReporter};
@@ -134,11 +135,18 @@ fn init_traces(
     resource: &ResourceOptions,
 ) -> TelemetryResult<()> {
     if config.exporter.otlp.exports_signal(TelemetrySignal::Traces) {
-        let endpoint = config.exporter.otlp.endpoint.as_deref().ok_or_else(|| {
-            TelemetryError::invalid(
-                "telemetry.exporter.otlp.endpoint must be set when exporting traces via OTLP",
-            )
-        })?;
+        let endpoint = config
+            .exporter
+            .otlp
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|endpoint| !endpoint.is_empty())
+            .ok_or_else(|| {
+                TelemetryError::invalid(
+                    "telemetry.exporter.otlp.endpoint must be set when exporting traces via OTLP",
+                )
+            })?;
         let exporter = build_otlp_span_exporter(endpoint, &config.exporter.otlp)?;
         let reporter = OpenTelemetryReporter::new(
             exporter,
@@ -191,11 +199,18 @@ fn init_metrics(
             provider = provider.with_reader(system_reader);
         }
         if export_otlp {
-            let endpoint = config.exporter.otlp.endpoint.as_deref().ok_or_else(|| {
-                TelemetryError::invalid(
-                    "telemetry.exporter.otlp.endpoint must be set when exporting metrics via OTLP",
-                )
-            })?;
+            let endpoint = config
+                .exporter
+                .otlp
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|endpoint| !endpoint.is_empty())
+                .ok_or_else(|| {
+                    TelemetryError::invalid(
+                        "telemetry.exporter.otlp.endpoint must be set when exporting metrics via OTLP",
+                    )
+                })?;
             let exporter = build_otlp_metric_exporter(endpoint, &config.exporter.otlp)?;
             let reader = PeriodicReader::builder(exporter)
                 .with_interval(Duration::from_secs(
@@ -244,11 +259,18 @@ fn init_logs(
 
     let export_otlp_logs = config.exporter.otlp.exports_signal(TelemetrySignal::Logs);
     if export_otlp_logs {
-        let endpoint = config.exporter.otlp.endpoint.as_deref().ok_or_else(|| {
-            TelemetryError::invalid(
-                "telemetry.exporter.otlp.endpoint must be set when exporting logs via OTLP",
-            )
-        })?;
+        let endpoint = config
+            .exporter
+            .otlp
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|endpoint| !endpoint.is_empty())
+            .ok_or_else(|| {
+                TelemetryError::invalid(
+                    "telemetry.exporter.otlp.endpoint must be set when exporting logs via OTLP",
+                )
+            })?;
         let exporter = build_otlp_log_exporter(endpoint, &config.exporter.otlp)?;
         let batch_config = BatchConfigBuilder::default()
             .with_scheduled_delay(Duration::from_secs(config.logs_export_interval_secs.get()))
@@ -377,12 +399,15 @@ fn build_otlp_span_exporter(
             config,
         )
         .build()?,
-        OtlpProtocol::HttpBinary | OtlpProtocol::HttpJson => configure_http_exporter(
-            opentelemetry_otlp::SpanExporter::builder().with_http(),
-            &build_http_signal_endpoint(endpoint, "/v1/traces"),
-            config,
-        )
-        .build()?,
+        OtlpProtocol::HttpBinary | OtlpProtocol::HttpJson => {
+            let endpoint = build_http_signal_endpoint(endpoint, "/v1/traces")?;
+            configure_http_exporter(
+                opentelemetry_otlp::SpanExporter::builder().with_http(),
+                &endpoint,
+                config,
+            )
+            .build()?
+        }
     };
     Ok(exporter)
 }
@@ -391,23 +416,26 @@ fn build_otlp_metric_exporter(
     endpoint: &str,
     config: &TelemetryOtlpExporterConfig,
 ) -> TelemetryResult<opentelemetry_otlp::MetricExporter> {
+    // Emit only active metrics. Since metrics may have attributes for sessions or jobs,
+    // we do not want to emit metrics after the session or job has ended.
     let exporter = match config.protocol {
         OtlpProtocol::Grpc => configure_tonic_exporter(
             opentelemetry_otlp::MetricExporter::builder().with_tonic(),
             endpoint,
             config,
         )
-        // Emit only active metrics. Since metrics may have attributes for sessions or jobs,
-        // we do not want to emit metrics after the session or job has ended.
         .with_temporality(Temporality::Delta)
         .build()?,
-        OtlpProtocol::HttpBinary | OtlpProtocol::HttpJson => configure_http_exporter(
-            opentelemetry_otlp::MetricExporter::builder().with_http(),
-            &build_http_signal_endpoint(endpoint, "/v1/metrics"),
-            config,
-        )
-        .with_temporality(Temporality::Delta)
-        .build()?,
+        OtlpProtocol::HttpBinary | OtlpProtocol::HttpJson => {
+            let endpoint = build_http_signal_endpoint(endpoint, "/v1/metrics")?;
+            configure_http_exporter(
+                opentelemetry_otlp::MetricExporter::builder().with_http(),
+                &endpoint,
+                config,
+            )
+            .with_temporality(Temporality::Delta)
+            .build()?
+        }
     };
     Ok(exporter)
 }
@@ -421,19 +449,34 @@ fn build_otlp_log_exporter(
             configure_tonic_exporter(LogExporter::builder().with_tonic(), endpoint, config)
                 .build()?
         }
-        OtlpProtocol::HttpBinary | OtlpProtocol::HttpJson => configure_http_exporter(
-            LogExporter::builder().with_http(),
-            &build_http_signal_endpoint(endpoint, "/v1/logs"),
-            config,
-        )
-        .build()?,
+        OtlpProtocol::HttpBinary | OtlpProtocol::HttpJson => {
+            let endpoint = build_http_signal_endpoint(endpoint, "/v1/logs")?;
+            configure_http_exporter(LogExporter::builder().with_http(), &endpoint, config)
+                .build()?
+        }
     };
     Ok(exporter)
 }
 
-fn build_http_signal_endpoint(endpoint: &str, signal_path: &str) -> String {
-    let base = endpoint.trim().trim_end_matches('/');
-    format!("{base}{signal_path}")
+fn build_http_signal_endpoint(endpoint: &str, signal_path: &str) -> TelemetryResult<String> {
+    let trimmed = endpoint.trim();
+    let mut url = Url::parse(trimmed).map_err(|e| {
+        TelemetryError::invalid(format!("invalid OTLP HTTP endpoint '{trimmed}': {e}"))
+    })?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(TelemetryError::invalid(format!(
+            "invalid OTLP HTTP endpoint '{trimmed}': expected an http or https URL with a host"
+        )));
+    }
+    let base_path = url.path().trim_end_matches('/');
+    let signal_path = signal_path.trim_start_matches('/');
+    let path = if base_path.is_empty() {
+        format!("/{signal_path}")
+    } else {
+        format!("{base_path}/{signal_path}")
+    };
+    url.set_path(&path);
+    Ok(url.into())
 }
 
 fn configure_tonic_exporter<B>(
@@ -444,6 +487,7 @@ fn configure_tonic_exporter<B>(
 where
     B: WithExportConfig + WithTonicConfig,
 {
+    let endpoint = endpoint.trim();
     let builder = builder
         .with_endpoint(endpoint.to_string())
         .with_protocol(get_otlp_protocol(&config.protocol))
@@ -509,15 +553,43 @@ mod tests {
     }
 
     #[test]
-    fn test_build_http_signal_endpoint() {
+    fn test_build_http_signal_endpoint() -> TelemetryResult<()> {
         assert_eq!(
-            build_http_signal_endpoint("http://localhost:4318", "/v1/traces"),
+            build_http_signal_endpoint("http://localhost:4318", "/v1/traces")?,
             "http://localhost:4318/v1/traces"
         );
         assert_eq!(
-            build_http_signal_endpoint("https://collector.example.com/otlp/", "/v1/metrics"),
+            build_http_signal_endpoint("https://collector.example.com/otlp/", "/v1/metrics")?,
             "https://collector.example.com/otlp/v1/metrics"
         );
+        assert_eq!(
+            build_http_signal_endpoint(
+                "  https://collector.example.com/otlp?token=abc  ",
+                "/v1/logs"
+            )?,
+            "https://collector.example.com/otlp/v1/logs?token=abc"
+        );
+        assert_eq!(
+            build_http_signal_endpoint(
+                "https://collector.example.com/otlp/?token=abc",
+                "/v1/metrics"
+            )?,
+            "https://collector.example.com/otlp/v1/metrics?token=abc"
+        );
+        for invalid in [
+            "",
+            "   ",
+            "/v1/traces",
+            "localhost:4318",
+            "ftp://localhost:4318",
+            "http://",
+        ] {
+            assert!(
+                build_http_signal_endpoint(invalid, "/v1/traces").is_err(),
+                "expected invalid endpoint to fail: {invalid:?}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -540,7 +612,7 @@ mod tests {
             };
             for endpoint in [
                 "http://localhost:4317",
-                "https://otel-collector.example.com:4317",
+                "  https://otel-collector.example.com:4317  ",
             ] {
                 let _span = build_otlp_span_exporter(endpoint, &config)?;
                 let _metrics = build_otlp_metric_exporter(endpoint, &config)?;
