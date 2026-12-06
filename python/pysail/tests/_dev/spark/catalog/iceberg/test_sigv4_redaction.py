@@ -22,6 +22,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
 
+@pytest.fixture(scope="module", autouse=True)
+def spark_doctest() -> None:
+    """Skip default `spark` / `remote` autouse fixture; tests manage isolated servers directly."""
+
+
 class _IcebergFaultProxy:
     """Thin HTTP reverse proxy over real `apache/iceberg-rest-fixture:1.10.1` with one-shot fault injection."""
 
@@ -43,15 +48,7 @@ class _IcebergFaultProxy:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length) if length > 0 else b""
                 auth = self.headers.get("Authorization")
-                path_only = urlsplit(self.path).path
-                fault_factory: Callable[[str | None], tuple[int, str, bytes]] | None = None
-                with proxy._lock:
-                    proxy.records.append((self.command, self.path, auth))
-                    for idx, (method, pred, factory) in enumerate(proxy._faults):
-                        if method == self.command and pred(path_only):
-                            fault_factory = factory
-                            proxy._faults.pop(idx)
-                            break
+                fault_factory = proxy.record_and_pop_fault(self.command, self.path, auth)
 
                 if fault_factory is not None:
                     status, content_type, payload = fault_factory(auth)
@@ -72,7 +69,7 @@ class _IcebergFaultProxy:
                 }
                 resp = requests.request(
                     method=self.command,
-                    url=f"{proxy._target}{self.path}",
+                    url=f"{proxy.target}{self.path}",
                     headers=forward_headers,
                     data=body or None,
                     timeout=30,
@@ -101,8 +98,27 @@ class _IcebergFaultProxy:
         self._thread.start()
 
     @property
+    def target(self) -> str:
+        return self._target
+
+    @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self._server.server_port}"
+
+    def record_and_pop_fault(
+        self,
+        command: str,
+        path: str,
+        auth: str | None,
+    ) -> Callable[[str | None], tuple[int, str, bytes]] | None:
+        path_only = urlsplit(path).path
+        with self._lock:
+            self.records.append((command, path, auth))
+            for idx, (method, pred, factory) in enumerate(self._faults):
+                if method == command and pred(path_only):
+                    self._faults.pop(idx)
+                    return factory
+        return None
 
     def add_fault(
         self,
@@ -226,6 +242,7 @@ def test_iceberg_non_sigv4_bearer_and_basic_redaction(
                 mode="local",
                 envs={
                     "SAIL_CATALOG__LIST": catalog_list,
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "bearer_ice",
                     "AWS_ACCESS_KEY_ID": "admin",
                     "AWS_SECRET_ACCESS_KEY": "password",
                     "AWS_REGION": "us-east-1",

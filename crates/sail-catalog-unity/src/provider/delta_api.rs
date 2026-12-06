@@ -548,12 +548,16 @@ pub(super) fn is_delta_already_exists_error<E>(error: &delta_gen::ApiError<E>) -
         Some(reqwest::StatusCode::BAD_REQUEST) => false,
         _ => return false,
     };
-    delta_error_type(error)
-        .or_else(|| {
-            let body = serde_json::from_str::<serde_json::Value>(error.body()?).ok()?;
-            body.get("error_code")?.as_str().map(str::to_string)
-        })
-        .as_deref()
+    let Some(body) = error
+        .body()
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+    else {
+        return false;
+    };
+    body.get("error")
+        .and_then(|error| error.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| body.get("error_code").and_then(serde_json::Value::as_str))
         .is_some_and(|t| is_delta_already_exists_type(t, allow_generic_code))
 }
 

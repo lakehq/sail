@@ -122,11 +122,11 @@ fn format_sanitized_error_detail(body: &str, message: Option<&str>) -> Option<St
         })
         .filter(|s| !s.is_empty());
     let message = message.map(str::trim).filter(|s| !s.is_empty());
-    let detail = match (error_type.as_deref(), message) {
+    let detail = match (error_type, message) {
         (None, None) => return None,
-        (Some(error_type), None) => error_type.to_string(),
+        (Some(error_type), None) => error_type,
         (None, Some(message)) => message.to_string(),
-        (Some(error_type), Some(message)) if error_type == message => message.to_string(),
+        (Some(error_type), Some(message)) if error_type == message => error_type,
         (Some(error_type), Some(message)) => format!("{error_type}: {message}"),
     };
     if detail.len() <= MAX_ERROR_DETAIL_BYTES {

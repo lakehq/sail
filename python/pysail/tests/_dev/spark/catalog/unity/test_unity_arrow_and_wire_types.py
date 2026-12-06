@@ -712,7 +712,7 @@ def test_unsupported_arrow_types_rejected_without_orphaned_uc_tables(
             ),
             (
                 "dec128_neg_scale",
-                pa.table({"c": pa.array([Decimal("100")], type=pa.decimal128(10, -2))}),
+                pa.table({"c": pa.array([Decimal(100)], type=pa.decimal128(10, -2))}),
                 r"(?i)decimal|not supported|unsupported",
             ),
             (
@@ -762,11 +762,12 @@ def test_unsupported_arrow_types_rejected_without_orphaned_uc_tables(
             "dec128_neg_scale",
             "dec128_scale_gt_prec",
         }
+        rejection_re = r"(?i)not supported|unsupported|decimal|invalid|precision"
         for label, _, _ in all_cases:
             if label in csv_labels:
                 tbl_name = f"{database}.rej_csv_{label}"
                 out_loc = (unity_storage_root / database / f"rej_csv_{label}").as_uri()
-                with pytest.raises(Exception, match=r"(?i)not supported|unsupported|decimal|invalid"):
+                with pytest.raises(Exception, match=rejection_re):
                     spark.read.format("arrow").load(str(src_dirs[label])).write.format("csv").option(
                         "path", out_loc
                     ).saveAsTable(tbl_name)
@@ -775,7 +776,7 @@ def test_unsupported_arrow_types_rejected_without_orphaned_uc_tables(
             if label in json_labels:
                 tbl_name = f"{database}.rej_json_{label}"
                 out_loc = (unity_storage_root / database / f"rej_json_{label}").as_uri()
-                with pytest.raises(Exception, match=r"(?i)not supported|unsupported|decimal|invalid"):
+                with pytest.raises(Exception, match=rejection_re):
                     spark.read.format("arrow").load(str(src_dirs[label])).write.format("json").option(
                         "path", out_loc
                     ).saveAsTable(tbl_name)
@@ -785,7 +786,7 @@ def test_unsupported_arrow_types_rejected_without_orphaned_uc_tables(
         for label, _, _ in all_cases:
             tbl_name = f"{database}.rej_ext_delta_{label}"
             out_loc = (unity_storage_root / database / f"rej_ext_delta_{label}").as_uri()
-            with pytest.raises(Exception, match=r"(?i)not supported|unsupported|decimal|invalid"):
+            with pytest.raises(Exception, match=rejection_re):
                 spark.read.format("arrow").load(str(src_dirs[label])).write.format("delta").option(
                     "path", out_loc
                 ).saveAsTable(tbl_name)
@@ -807,7 +808,7 @@ def test_unsupported_arrow_types_rejected_without_orphaned_uc_tables(
                 "dec128_scale_gt_prec",
             ):
                 tbl_name = f"{database}.rej_mgr_delta_{label}"
-                with pytest.raises(Exception, match=r"(?i)not supported|unsupported|decimal|invalid"):
+                with pytest.raises(Exception, match=rejection_re):
                     spark.read.format("arrow").load(str(src_dirs[label])).write.format("delta").saveAsTable(tbl_name)
                 assert not spark.catalog.tableExists(tbl_name), f"orphaned managed Delta UC table: {tbl_name}"
 

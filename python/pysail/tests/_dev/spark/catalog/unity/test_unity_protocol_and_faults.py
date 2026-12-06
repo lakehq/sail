@@ -1831,7 +1831,7 @@ def test_pagination_loop_guard_large_404_bearer_redaction_and_commit_errors(
 
 
 def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
-    spark: SparkSession,
+    remote: str,
     unity_rest_url: str,
     unity_storage_root: Path,
     unity_fault_proxy: UnityFaultProxy,
@@ -1848,7 +1848,9 @@ def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
         create_uc_schema(unity_rest_url, redact_cat, "db")
         seed_delta_v1_table_with_rows(unity_rest_url, redact_cat, "db", "t1", {"id": [1], "val": ["ok"]})
 
-        fqn = f"bearer_cat.{redact_cat}.db.t1"
+        # Use an isolated session whose default catalog is `bearer_cat` so the fresh Unity
+        # catalog table uses a valid 3-part Spark SQL table reference (`<uc_catalog>.db.t1`).
+        fqn = f"{redact_cat}.db.t1"
         escaped_bearer = _BEARER_SECRET.replace("-", r"\u002d")
         canary_plain_500 = "CANARY_UC_PLAIN_500_LEAK"
         canary_extra_500 = "CANARY_UC_EXTRA_SECRET_500"
@@ -1887,150 +1889,155 @@ def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
         ).encode("utf-8")
         plain_500_body = f"plain crash echoing Bearer {_BEARER_SECRET} {canary_plain_500}".encode()
 
-        # 1. GET /delta/v1/config (uncached fresh catalog): plain-text 500 & structured DeltaErrorResponse 500.
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="bearer_cat",
-                method="GET",
-                path_predicate=_is_config,
-                action="respond",
-                status=500,
-                headers={"Content-Type": "text/plain"},
-                body=plain_500_body,
-                remaining=None,
+        with spark_session_factory(remote) as sessions:
+            bearer_spark = sessions.create()
+            bearer_spark.sql("USE CATALOG bearer_cat").collect()
+            unity_fault_proxy.reset()
+
+            # 1. GET /delta/v1/config (uncached fresh catalog): plain-text 500 & structured DeltaErrorResponse 500.
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="bearer_cat",
+                    method="GET",
+                    path_predicate=_is_config,
+                    action="respond",
+                    status=500,
+                    headers={"Content-Type": "text/plain"},
+                    body=plain_500_body,
+                    remaining=None,
+                )
             )
-        )
-        with pytest.raises(Exception, match=r"500") as exc_cfg_plain:
-            spark.sql(f"SELECT id, val FROM {fqn}").collect()
-        _assert_clean(str(exc_cfg_plain.value))
-        unity_fault_proxy.reset()
+            with pytest.raises(Exception, match=r"500") as exc_cfg_plain:
+                bearer_spark.sql(f"SELECT id, val FROM {fqn}").collect()
+            _assert_clean(str(exc_cfg_plain.value))
+            unity_fault_proxy.reset()
 
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="bearer_cat",
-                method="GET",
-                path_predicate=_is_config,
-                action="respond",
-                status=500,
-                body=structured_500_body,
-                remaining=None,
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="bearer_cat",
+                    method="GET",
+                    path_predicate=_is_config,
+                    action="respond",
+                    status=500,
+                    body=structured_500_body,
+                    remaining=None,
+                )
             )
-        )
-        with pytest.raises(Exception, match=r"500") as exc_cfg_json:
-            spark.sql(f"SELECT id, val FROM {fqn}").collect()
-        cfg_json_msg = str(exc_cfg_json.value)
-        assert "[REDACTED]" in cfg_json_msg, cfg_json_msg
-        _assert_clean(cfg_json_msg)
-        unity_fault_proxy.reset()
+            with pytest.raises(Exception, match=r"500") as exc_cfg_json:
+                bearer_spark.sql(f"SELECT id, val FROM {fqn}").collect()
+            cfg_json_msg = str(exc_cfg_json.value)
+            assert "[REDACTED]" in cfg_json_msg, cfg_json_msg
+            _assert_clean(cfg_json_msg)
+            unity_fault_proxy.reset()
 
-        # Warm the V1 capability cache for `redact_cat` against the real uc-0.7.0 container.
-        assert _rows(spark, f"SELECT id, val FROM {fqn}") == [(1, "ok")]
+            # Warm the V1 capability cache for `redact_cat` against the real uc-0.7.0 container.
+            assert _rows(bearer_spark, f"SELECT id, val FROM {fqn}") == [(1, "ok")]
 
-        # 2. GET /tables/{catalog}.{schema}.{table}: plain-text 500, structured 500, and malformed 200 JSON.
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="bearer_cat",
-                method="GET",
-                path_predicate=_is_legacy_get_table,
-                action="respond",
-                status=500,
-                headers={"Content-Type": "text/plain"},
-                body=plain_500_body,
-                remaining=1,
+            # 2. GET /tables/{catalog}.{schema}.{table}: plain-text 500, structured 500, and malformed 200 JSON.
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="bearer_cat",
+                    method="GET",
+                    path_predicate=_is_legacy_get_table,
+                    action="respond",
+                    status=500,
+                    headers={"Content-Type": "text/plain"},
+                    body=plain_500_body,
+                    remaining=1,
+                )
             )
-        )
-        with pytest.raises(Exception, match=r"500") as exc_tbl_plain:
-            spark.sql(f"SELECT id, val FROM {fqn}").collect()
-        _assert_clean(str(exc_tbl_plain.value))
+            with pytest.raises(Exception, match=r"500") as exc_tbl_plain:
+                bearer_spark.sql(f"SELECT id, val FROM {fqn}").collect()
+            _assert_clean(str(exc_tbl_plain.value))
 
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="bearer_cat",
-                method="GET",
-                path_predicate=_is_legacy_get_table,
-                action="respond",
-                status=500,
-                body=structured_500_body,
-                remaining=1,
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="bearer_cat",
+                    method="GET",
+                    path_predicate=_is_legacy_get_table,
+                    action="respond",
+                    status=500,
+                    body=structured_500_body,
+                    remaining=1,
+                )
             )
-        )
-        with pytest.raises(Exception, match=r"500") as exc_tbl_json:
-            spark.sql(f"SELECT id, val FROM {fqn}").collect()
-        tbl_json_msg = str(exc_tbl_json.value)
-        assert "[REDACTED]" in tbl_json_msg, tbl_json_msg
-        _assert_clean(tbl_json_msg)
+            with pytest.raises(Exception, match=r"500") as exc_tbl_json:
+                bearer_spark.sql(f"SELECT id, val FROM {fqn}").collect()
+            tbl_json_msg = str(exc_tbl_json.value)
+            assert "[REDACTED]" in tbl_json_msg, tbl_json_msg
+            _assert_clean(tbl_json_msg)
 
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="bearer_cat",
-                method="GET",
-                path_predicate=_is_legacy_get_table,
-                action="respond",
-                status=200,
-                body=json.dumps({"name": "t1", "columns": canary_table_200}).encode("utf-8"),
-                remaining=1,
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="bearer_cat",
+                    method="GET",
+                    path_predicate=_is_legacy_get_table,
+                    action="respond",
+                    status=200,
+                    body=json.dumps({"name": "t1", "columns": canary_table_200}).encode("utf-8"),
+                    remaining=1,
+                )
             )
-        )
-        with pytest.raises(Exception, match=r"(?i)invalid response body") as exc_tbl_200:
-            spark.sql(f"SELECT id, val FROM {fqn}").collect()
-        _assert_clean(str(exc_tbl_200.value))
+            with pytest.raises(Exception, match=r"(?i)invalid response body") as exc_tbl_200:
+                bearer_spark.sql(f"SELECT id, val FROM {fqn}").collect()
+            _assert_clean(str(exc_tbl_200.value))
 
-        # 3. GET /delta/v1/.../tables/t1: plain-text 500, structured DeltaErrorResponse 500, and malformed 200 JSON.
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="bearer_cat",
-                method="GET",
-                path_predicate=_is_delta_load_table,
-                action="respond",
-                status=500,
-                headers={"Content-Type": "text/plain"},
-                body=plain_500_body,
-                remaining=None,
+            # 3. GET /delta/v1/.../tables/t1: plain-text 500, structured DeltaErrorResponse 500, and malformed 200 JSON.
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="bearer_cat",
+                    method="GET",
+                    path_predicate=_is_delta_load_table,
+                    action="respond",
+                    status=500,
+                    headers={"Content-Type": "text/plain"},
+                    body=plain_500_body,
+                    remaining=None,
+                )
             )
-        )
-        with pytest.raises(Exception, match=r"500") as exc_delta_plain:
-            spark.sql(f"SELECT id, val FROM {fqn}").collect()
-        _assert_clean(str(exc_delta_plain.value))
-        unity_fault_proxy.reset()
+            with pytest.raises(Exception, match=r"500") as exc_delta_plain:
+                bearer_spark.sql(f"SELECT id, val FROM {fqn}").collect()
+            _assert_clean(str(exc_delta_plain.value))
+            unity_fault_proxy.reset()
 
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="bearer_cat",
-                method="GET",
-                path_predicate=_is_delta_load_table,
-                action="respond",
-                status=500,
-                body=structured_500_body,
-                remaining=None,
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="bearer_cat",
+                    method="GET",
+                    path_predicate=_is_delta_load_table,
+                    action="respond",
+                    status=500,
+                    body=structured_500_body,
+                    remaining=None,
+                )
             )
-        )
-        with pytest.raises(Exception, match=r"500") as exc_delta_json:
-            spark.sql(f"SELECT id, val FROM {fqn}").collect()
-        delta_json_msg = str(exc_delta_json.value)
-        assert "[REDACTED]" in delta_json_msg, delta_json_msg
-        _assert_clean(delta_json_msg)
-        unity_fault_proxy.reset()
+            with pytest.raises(Exception, match=r"500") as exc_delta_json:
+                bearer_spark.sql(f"SELECT id, val FROM {fqn}").collect()
+            delta_json_msg = str(exc_delta_json.value)
+            assert "[REDACTED]" in delta_json_msg, delta_json_msg
+            _assert_clean(delta_json_msg)
+            unity_fault_proxy.reset()
 
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="bearer_cat",
-                method="GET",
-                path_predicate=_is_delta_load_table,
-                action="respond",
-                status=200,
-                body=json.dumps({"metadata": canary_delta_200}).encode("utf-8"),
-                remaining=1,
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="bearer_cat",
+                    method="GET",
+                    path_predicate=_is_delta_load_table,
+                    action="respond",
+                    status=200,
+                    body=json.dumps({"metadata": canary_delta_200}).encode("utf-8"),
+                    remaining=1,
+                )
             )
-        )
-        with pytest.raises(Exception, match=r"(?i)invalid response body") as exc_delta_200:
-            spark.sql(f"SELECT id, val FROM {fqn}").collect()
-        _assert_clean(str(exc_delta_200.value))
+            with pytest.raises(Exception, match=r"(?i)invalid response body") as exc_delta_200:
+                bearer_spark.sql(f"SELECT id, val FROM {fqn}").collect()
+            _assert_clean(str(exc_delta_200.value))
 
-        # Confirm bearer Authorization header was sent and the table remains healthy afterward.
-        assert _rows(spark, f"SELECT id, val FROM {fqn}") == [(1, "ok")]
-        bearer_reqs = unity_fault_proxy.records("bearer_cat")
-        assert bearer_reqs
-        assert all(r.authorization == f"Bearer {_BEARER_SECRET}" for r in bearer_reqs), bearer_reqs
+            # Confirm bearer Authorization header was sent and the table remains healthy afterward.
+            assert _rows(bearer_spark, f"SELECT id, val FROM {fqn}") == [(1, "ok")]
+            bearer_reqs = unity_fault_proxy.records("bearer_cat")
+            assert bearer_reqs
+            assert all(r.authorization == f"Bearer {_BEARER_SECRET}" for r in bearer_reqs), bearer_reqs
     finally:
         unity_fault_proxy.reset()
         delete_uc_catalog(unity_rest_url, redact_cat)

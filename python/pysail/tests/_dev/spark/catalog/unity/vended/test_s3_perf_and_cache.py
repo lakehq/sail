@@ -879,20 +879,37 @@ def test_uc_vended_cache_ttl_expiry_revocation_and_bg_refresh(
         assert _parquet_gets(s3_proxy, hit_prefix) == 0, s3_proxy.records()
         assert _cred_call_count(uc_proxy, "t_hit") == hit_creds_before, uc_proxy.snapshot_credential_requests()
 
-        hit_v0_key = f"{hit_prefix}/_delta_log/00000000000000000000.json"
+        # On a SQL-created v1 catalog-managed table, `DeltaTableCache::get` uses the `.crc`
+        # checksum fast path (`000...000.crc` + v1 staged commit, never `000...000.json`), so a
+        # warm `DeltaTableCache` hit drops `000...000.crc` GETs from 1 -> 0 and v1 staged-commit
+        # GETs by 1. In `local-cluster`, the eager `WHERE id = 999` scan warmed the worker's
+        # `FileMetadataCache` footer-only (`PageIndexPolicy::Skip`) before pruning the row group,
+        # so the first `DeltaScanByAddsExec` (`load_parquet_scan_metadata`, `PageIndexPolicy::Optional`)
+        # performs at most 1 range GET to upgrade that worker cache entry with the page index,
+        # after which subsequent `metadataAsDataRead=true` reads perform 0 Parquet GETs.
+        hit_crc_key = f"{hit_prefix}/_delta_log/00000000000000000000.crc"
+        hit_staged_prefix = f"{hit_prefix}/_delta_log/_staged_commits/"
         s3_proxy.clear()
         assert _read_mad_miss(hit_sess, f"{db}.t_hit") == []
-        cold_hit_v0_gets = s3_proxy.count(method="GET", key=hit_v0_key)
-        assert cold_hit_v0_gets >= 2, s3_proxy.records()
-        assert _parquet_gets(s3_proxy, hit_prefix) == 0, s3_proxy.records()
+        cold_hit_crc_gets = s3_proxy.count(method="GET", key=hit_crc_key)
+        cold_hit_v1_gets = s3_proxy.count(method="GET", key_prefix=hit_staged_prefix)
+        assert cold_hit_crc_gets == 1, s3_proxy.records()
+        assert cold_hit_v1_gets >= 3, s3_proxy.records()
+        if sail_mode == "local":
+            assert _parquet_gets(s3_proxy, hit_prefix) == 0, s3_proxy.records()
+        else:
+            assert _parquet_gets(s3_proxy, hit_prefix) <= 1, s3_proxy.records()
 
         s3_proxy.clear()
         assert _read_mad_miss(hit_sess, f"{db}.t_hit") == []
-        warm_hit_v0_gets = s3_proxy.count(method="GET", key=hit_v0_key)
-        assert warm_hit_v0_gets == cold_hit_v0_gets - 1, (
-            f"expected DeltaTableCache hit ({cold_hit_v0_gets - 1} GETs), got {warm_hit_v0_gets}"
+        warm_hit_crc_gets = s3_proxy.count(method="GET", key=hit_crc_key)
+        warm_hit_v1_gets = s3_proxy.count(method="GET", key_prefix=hit_staged_prefix)
+        assert warm_hit_crc_gets == 0, s3_proxy.records()
+        assert warm_hit_v1_gets == cold_hit_v1_gets - 1, (
+            f"expected DeltaTableCache hit ({cold_hit_v1_gets - 1} staged v1 GETs), got {warm_hit_v1_gets}"
         )
         assert _parquet_gets(s3_proxy, hit_prefix) == 0, s3_proxy.records()
+        assert _cred_call_count(uc_proxy, "t_hit") == hit_creds_before, uc_proxy.snapshot_credential_requests()
 
         # In `local-cluster`, stagger worker warm-up by >=8s after driver warm-up so the worker's
         # own REFRESH_INTERVAL (30s) has not elapsed when the driver triggers proactive refresh,

@@ -286,9 +286,8 @@ impl<'a> OpenApiGenerator<'a> {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if let Some(ws_idx) = trimmed.find([' ', '\t']) {
-                        let scheme = trimmed.get(..ws_idx).unwrap_or("");
-                        let payload = trimmed.get(ws_idx..).unwrap_or("").trim_start();
+                    if let Some((scheme, rest)) = trimmed.split_once([' ', '\t']) {
+                        let payload = rest.trim_start();
                         if !scheme.is_empty() && !payload.is_empty() {
                             secrets.push(SensitiveSecret {
                                 scheme: Some(scheme.to_string()),
@@ -662,7 +661,7 @@ components:
         let generated = generate_minimal_client();
         assert!(
             generated.contains("text.get(..end).unwrap_or(text)"),
-            "expected checked string slicing in body_suffix:\n{generated}"
+            "expected checked string slicing in truncate_error_message:\n{generated}"
         );
         assert!(
             generated.contains("if let Some(slice) = chunk.get(..length)"),
