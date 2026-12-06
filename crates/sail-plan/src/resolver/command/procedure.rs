@@ -717,7 +717,6 @@ async fn resolve_procedure_table_planning(
     let access = sail_catalog::storage_credentials::begin_table_access_and_install_credentials(
         ctx,
         table,
-        resolved.status.location.as_deref(),
         None,
         binding.clone(),
         procedure_access_purpose(access),

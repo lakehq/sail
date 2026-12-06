@@ -4,13 +4,16 @@ use std::sync::Arc;
 
 use datafusion::common::Result;
 use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::object_store::ObjectStoreRegistry;
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use sail_common::config::AppConfig;
 use sail_common::runtime::RuntimeHandle;
+use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
 use sail_delta_lake::session_extension::DeltaTableCache;
-use sail_object_store::VendedObjectStores;
+use sail_object_store::{DynamicObjectStoreRegistry, VendedObjectStores, VendedRegistryTarget};
 
 use crate::runtime::RuntimeEnvFactory;
 use crate::session_factory::SessionFactory;
@@ -30,46 +33,89 @@ impl WorkerSessionFactory {
             runtime,
         }
     }
-}
 
-impl SessionFactory<()> for WorkerSessionFactory {
-    fn create(&mut self, _info: ()) -> Result<SessionContext> {
-        let (runtime, multipart, registry) = self.runtime_env.create_with_registry(Ok)?;
+    /// Creates an isolated per-worker session that shares the session's memory pool,
+    /// disk manager, and file caches from `base_runtime` while isolating its
+    /// [`DynamicObjectStoreRegistry`], [`MultipartStoreProvider`], [`VendedObjectStores`],
+    /// and [`DeltaTableCache`].
+    pub(crate) fn create_with_base_runtime(
+        config: &AppConfig,
+        runtime: &RuntimeHandle,
+        base_runtime: &Arc<RuntimeEnv>,
+    ) -> Result<SessionContext> {
+        let registry = Arc::new(DynamicObjectStoreRegistry::new(runtime.clone()));
+        let multipart = {
+            let registry = Arc::clone(&registry);
+            Arc::new(MultipartStoreProvider::new_for_path(move |url, path| {
+                registry.multipart_store_for_path(url, path)
+            }))
+        };
+        let runtime_env = RuntimeEnvBuilder::from_runtime_env(base_runtime)
+            .with_object_store_registry(Arc::clone(&registry) as Arc<dyn ObjectStoreRegistry>)
+            .build_arc()?;
+        Ok(Self::build_session(
+            config,
+            runtime,
+            runtime_env,
+            Some(multipart),
+            VendedRegistryTarget::Dynamic(registry),
+        ))
+    }
+
+    fn build_session(
+        app_config: &AppConfig,
+        runtime: &RuntimeHandle,
+        runtime_env: Arc<RuntimeEnv>,
+        multipart: Option<Arc<MultipartStoreProvider>>,
+        registry_target: VendedRegistryTarget,
+    ) -> SessionContext {
         // We still add default features for the worker session
         // since we need built-in functions to be available for the codec
         // when decoding the execution plan.
         let mut config = SessionConfig::default()
             .with_extension(Arc::new(DeltaTableCache::default()))
-            .with_extension(multipart)
             .with_extension(Arc::new(RepartitionBufferConfig::new(
-                self.config.cluster.task_stream_buffer,
+                app_config.cluster.task_stream_buffer,
             )))
             .with_extension(Arc::new(ShuffleWriteConfig::new(
-                self.config.cluster.shuffle_write_buffer_size,
+                app_config.cluster.shuffle_write_buffer_size,
             )))
-            // Carried on the base worker session as the store factory template;
-            // each worker binds an isolated `VendedObjectStores` to its own
-            // `DynamicObjectStoreRegistry` when driver storage routes arrive.
-            .with_extension(Arc::new(VendedObjectStores::with_registry(
-                self.runtime.clone(),
-                registry,
+            .with_extension(Arc::new(VendedObjectStores::new(
+                runtime.clone(),
+                registry_target,
             )));
+        if let Some(multipart) = multipart {
+            config.set_extension(multipart);
+        }
         // Tasks run with the options of the driver session, so only the options that stay
-        // worker-local are set here (see `create_job_context` in `sail-execution`).
+        // worker-local are set here (see `create_job_context_with_storage` in `sail-execution`).
         config.options_mut().execution.spill_compression =
-            super::temporary_file_compression(self.config.runtime.temporary_files.compression);
-        // Overwritten per job in `create_job_context`, kept disabled here defensively.
+            super::temporary_file_compression(app_config.runtime.temporary_files.compression);
+        // Overwritten per job in `create_job_context_with_storage`, kept disabled here defensively.
         config
             .options_mut()
             .execution
             .enable_nlj_coordinated_fallback = false;
         let state = SessionStateBuilder::new()
             .with_config(config)
-            .with_runtime_env(runtime)
+            .with_runtime_env(runtime_env)
             .with_default_features()
             .build();
-        let session = SessionContext::new_with_state(state);
-        Ok(session)
+        SessionContext::new_with_state(state)
+    }
+}
+
+impl SessionFactory<()> for WorkerSessionFactory {
+    fn create(&mut self, _info: ()) -> Result<SessionContext> {
+        let (runtime_env, multipart, registry_target) =
+            self.runtime_env.create_with_registry(Ok)?;
+        Ok(Self::build_session(
+            &self.config,
+            &self.runtime,
+            runtime_env,
+            multipart,
+            registry_target,
+        ))
     }
 }
 

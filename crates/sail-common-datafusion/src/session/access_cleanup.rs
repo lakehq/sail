@@ -16,7 +16,9 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
     ReplaceChildrenOptions,
 };
-use datafusion_common::{DFSchemaRef, Result, internal_datafusion_err, plan_datafusion_err, plan_err};
+use datafusion_common::{
+    DFSchemaRef, Result, internal_datafusion_err, plan_datafusion_err, plan_err,
+};
 use datafusion_expr::{Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 use futures::Stream;
 use pin_project_lite::pin_project;
@@ -511,8 +513,10 @@ mod tests {
         // 1. Runs before EOF (None) is returned.
         let eof_count = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&eof_count);
-        let inner: SendableRecordBatchStream =
-            Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), stream::empty()));
+        let inner: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            stream::empty(),
+        ));
         let mut s = AccessCleanupStream::wrap(
             inner,
             vec![TableAccessCleanup::new(move || {

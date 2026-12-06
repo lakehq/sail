@@ -49,6 +49,7 @@ from botocore.exceptions import ClientError
 
 from pysail.testing._dev.containers.cloud_storage import (
     namespaced_s3_proxy,
+    read_request_body,
     s3_passthrough_proxy,
     serve_local_http,
 )
@@ -1041,6 +1042,76 @@ def _virtual_hosted_s3_proxy(
         port = urllib.parse.urlsplit(url).port
         assert port is not None
         yield port, observed_hosts
+
+
+@contextmanager
+def _with_start_after_prefix(upstream_endpoint: str, virtual_bucket: str, backend_prefix: str) -> Iterator[str]:
+    """Prefix S3 ``start-after`` query params and strip ``<StartAfter>`` in XML for ``namespaced_s3_proxy``."""
+    prefix_with_slash = f"{backend_prefix.strip('/')}/"
+    v_prefix = f"/{virtual_bucket}"
+
+    class StartAfterHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def _handle(self) -> None:
+            split = urllib.parse.urlsplit(self.path)
+            query = split.query
+            if split.path in {v_prefix, f"{v_prefix}/"} and query:
+                params = urllib.parse.parse_qsl(query, keep_blank_values=True)
+                rewritten = [
+                    (
+                        k,
+                        v if v.startswith(prefix_with_slash) else f"{prefix_with_slash}{v.lstrip('/')}",
+                    )
+                    if k == "start-after" and v
+                    else (k, v)
+                    for k, v in params
+                ]
+                query = urllib.parse.urlencode(rewritten)
+            upstream_url = f"{upstream_endpoint.rstrip('/')}{split.path}"
+            if query:
+                upstream_url = f"{upstream_url}?{query}"
+
+            req_body = read_request_body(self) or None
+            fwd_headers = {
+                k: v
+                for k, v in self.headers.items()
+                if k.lower() not in {"host", "content-length", "transfer-encoding", "connection", "keep-alive"}
+            }
+            resp = requests.request(
+                self.command,
+                upstream_url,
+                data=req_body,
+                headers=fwd_headers,
+                timeout=30,
+            )
+            content = resp.content
+            if self.command == "GET" and resp.status_code == 200 and split.path in {v_prefix, f"{v_prefix}/"}:
+                content = content.replace(f"<StartAfter>{prefix_with_slash}".encode(), b"<StartAfter>")
+            is_head = self.command == "HEAD"
+            self.send_response(resp.status_code)
+            for k, v in resp.headers.items():
+                lower = k.lower()
+                if lower in {"transfer-encoding", "connection"} or (lower == "content-length" and not is_head):
+                    continue
+                self.send_header(k, v)
+            if not is_head:
+                self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            if not is_head and content:
+                self.wfile.write(content)
+
+        do_GET = _handle  # noqa: N815
+        do_PUT = _handle  # noqa: N815
+        do_POST = _handle  # noqa: N815
+        do_DELETE = _handle  # noqa: N815
+        do_HEAD = _handle  # noqa: N815
+
+    with serve_local_http(StartAfterHandler) as endpoint:
+        yield endpoint
 
 
 @contextmanager
@@ -2860,27 +2931,32 @@ def test_vended_cache_isolation_multi_endpoint_and_cross_session(
     tbl_a = f"{ns}.{tbl_a_name}"
     tbl_b = f"{ns}.{tbl_b_name}"
 
+    ep_a_prefix = f"zzz_cache_iso_{uid}/ep_a"
+    ep_b_prefix = f"zzz_cache_iso_{uid}/ep_b"
+
     with (
         namespaced_s3_proxy(
             seaweedfs_host_endpoint,
             _BUCKET,
             virtual_bucket,
-            f"cache_iso_{uid}/ep_a",
+            ep_a_prefix,
             _VALID_ACCESS_KEY,
             upstream_access_key=_VALID_ACCESS_KEY,
             upstream_secret_key=_VALID_SECRET_KEY,
             region=_REGION,
-        ) as ep_a,
+        ) as raw_ep_a,
+        _with_start_after_prefix(raw_ep_a, virtual_bucket, ep_a_prefix) as ep_a,
         namespaced_s3_proxy(
             seaweedfs_host_endpoint,
             _BUCKET,
             virtual_bucket,
-            f"cache_iso_{uid}/ep_b",
+            ep_b_prefix,
             _VALID_ACCESS_KEY,
             upstream_access_key=_VALID_ACCESS_KEY,
             upstream_secret_key=_VALID_SECRET_KEY,
             region=_REGION,
-        ) as ep_b,
+        ) as raw_ep_b,
+        _with_start_after_prefix(raw_ep_b, virtual_bucket, ep_b_prefix) as ep_b,
         _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
         _vended_server(
             proxy.url,
@@ -3191,7 +3267,7 @@ def test_clamping_remote_signing_eviction_and_raw_paths(
             assert len(_load_table_requests(vending_catalog, refresh_start)) == 1
 
         # 4. Raw space (`my table`) and raw UTF-8 (`café`) Iceberg `write.data.path` locations and
-        # credential prefixes route cleanly through `storage_route_url` on both write and read.
+        # credential prefixes route cleanly through `StorageRouteTarget` on both write and read.
         for tbl_name, tbl_fqn, data_loc, val in (
             (raw_space_name, raw_space_tbl, f"s3://{_BUCKET}/demo/my table_{uid}", 31),
             (raw_utf8_name, raw_utf8_tbl, f"s3://{_BUCKET}/demo/café_{uid}", 32),
@@ -3339,7 +3415,7 @@ def test_namespace_and_table_409_error_classification_and_utf8_truncation(
     vending_catalog: _VendingProxy,
 ) -> None:
     """Verify namespace IF NOT EXISTS 409->404 external error, plain-catalog 409 detail formatting
-    (blank fields and >4096B multi-byte UTF-8 truncation), non-AlreadyExists 409 rejection on
+    (blank fields and >1024B multi-byte UTF-8 truncation), non-AlreadyExists 409 rejection on
     CREATE TABLE IF NOT EXISTS, and AlreadyExists error-type classification on CREATE TABLE and register_table."""
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {NAMESPACE}").collect()
 
@@ -3411,8 +3487,8 @@ def test_namespace_and_table_409_error_classification_and_utf8_truncation(
         assert "HTTP 409 Conflict:" not in blank_msg, blank_msg
         assert "already exists" not in blank_msg.lower(), blank_msg
 
-        # 2(c). Plain catalog 409 with >4096B multi-byte UTF-8 message ("é" * 3000) truncates cleanly
-        # on a char boundary without panicking (bounded below 5500 chars/bytes).
+        # 2(c). Plain catalog 409 with >1024B multi-byte UTF-8 message ("é" * 3000) truncates cleanly
+        # on a char boundary without panicking (bounded below 2000 chars/bytes for 1024B cap + prefix).
         long_utf8 = "é" * 3000
         vending_catalog.set_policy(
             utf8_name,
@@ -3431,8 +3507,8 @@ def test_namespace_and_table_409_error_classification_and_utf8_truncation(
         utf8_msg = str(exc_utf8.value)
         assert "HTTP 409 Conflict: LocationAlreadyTaken: " in utf8_msg, utf8_msg
         assert "é" in utf8_msg, utf8_msg
-        assert len(utf8_msg) < 5500, len(utf8_msg)
-        assert len(utf8_msg.encode("utf-8")) < 5500, len(utf8_msg.encode("utf-8"))
+        assert len(utf8_msg) < 2000, len(utf8_msg)
+        assert len(utf8_msg.encode("utf-8")) < 2000, len(utf8_msg.encode("utf-8"))
 
         # 2(d). Unstructured 409 and 409 CommitFailedException on CREATE TABLE IF NOT EXISTS fail
         # rather than silently succeeding as AlreadyExists.
@@ -3610,41 +3686,41 @@ def test_vended_subpartition_listing_cache_isolation(
             ambient_before = sessions.create()
             rows_ambient_before = [
                 (r.id, r.src, r.p)
-                for r in ambient_before.read.parquet(table_base).filter("p = 2").orderBy("id").collect()
+                for r in ambient_before.read.parquet(table_base).filter("p = '2'").orderBy("id").collect()
             ]
-            assert rows_ambient_before == [(20, "base_p2", 2)], rows_ambient_before
+            assert rows_ambient_before == [(20, "base_p2", "2")], rows_ambient_before
 
             # 2. On `sess` with live sub-partition vended route R (`part_tbl/p=2 -> ep_sub`):
-            #    (a) `filter("p < 2")` lists `table_base` and populates `ListFilesCache` under
+            #    (a) `filter("p < '2'")` lists `table_base` and populates `ListFilesCache` under
             #        `Subtree` with ep_base's files (`p=1` + single `p=2` file).
-            #    (b) `filter("p = 2")` MUST skip `table_base`'s cached `Subtree` entry and list
+            #    (b) `filter("p = '2'")` MUST skip `table_base`'s cached `Subtree` entry and list
             #        `ep_sub` directly, returning BOTH files from `ep_sub`.
             sess = sessions.create()
             sess.sql(f"SELECT id FROM {sub_tbl}").collect()
             rows_p1 = [
-                (r.id, r.src, r.p) for r in sess.read.parquet(table_base).filter("p < 2").orderBy("id").collect()
+                (r.id, r.src, r.p) for r in sess.read.parquet(table_base).filter("p < '2'").orderBy("id").collect()
             ]
-            assert rows_p1 == [(10, "base_p1", 1)], rows_p1
+            assert rows_p1 == [(10, "base_p1", "1")], rows_p1
 
             rows_p2_vended = [
-                (r.id, r.src, r.p) for r in sess.read.parquet(table_base).filter("p = 2").orderBy("id").collect()
+                (r.id, r.src, r.p) for r in sess.read.parquet(table_base).filter("p = '2'").orderBy("id").collect()
             ]
-            assert rows_p2_vended == [(20, "base_p2", 2), (201, "sub_p2_only", 2)], rows_p2_vended
+            assert rows_p2_vended == [(20, "base_p2", "2"), (201, "sub_p2_only", "2")], rows_p2_vended
 
             # 3. Evicting R via DROP TABLE returns `sess` to Ambient (ep_base), and neither `sess`
             #    nor a fresh Ambient session sees R's listing in the global Ambient listing cache.
             sess.sql(f"DROP TABLE {sub_tbl}").collect()
             rows_p2_after_evict = [
-                (r.id, r.src, r.p) for r in sess.read.parquet(table_base).filter("p = 2").orderBy("id").collect()
+                (r.id, r.src, r.p) for r in sess.read.parquet(table_base).filter("p = '2'").orderBy("id").collect()
             ]
-            assert rows_p2_after_evict == [(20, "base_p2", 2)], rows_p2_after_evict
+            assert rows_p2_after_evict == [(20, "base_p2", "2")], rows_p2_after_evict
 
             ambient_after = sessions.create()
             rows_ambient_after = [
                 (r.id, r.src, r.p)
-                for r in ambient_after.read.parquet(table_base).filter("p = 2").orderBy("id").collect()
+                for r in ambient_after.read.parquet(table_base).filter("p = '2'").orderBy("id").collect()
             ]
-            assert rows_ambient_after == [(20, "base_p2", 2)], rows_ambient_after
+            assert rows_ambient_after == [(20, "base_p2", "2")], rows_ambient_after
         finally:
             proxy.clear_policy(sub_tbl_name)
             seeder_sub.sql(f"DROP TABLE IF EXISTS {sub_tbl}").collect()

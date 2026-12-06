@@ -855,7 +855,10 @@ mod tests {
                 ("Type".to_string(), "MANAGED".to_string()),
                 ("Provider".to_string(), "delta".to_string()),
                 ("Comment".to_string(), "table doc".to_string()),
-                ("Table Properties".to_string(), "[custom.key=val]".to_string()),
+                (
+                    "Table Properties".to_string(),
+                    "[custom.key=val]".to_string()
+                ),
                 ("Location".to_string(), "s3://bucket/items".to_string()),
             ]
         );

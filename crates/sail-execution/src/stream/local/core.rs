@@ -150,6 +150,10 @@ impl LocalStreamManager {
         }
     }
 
+    pub fn task_stream_creation_timeout(&self) -> Duration {
+        self.options.task_stream_creation_timeout
+    }
+
     pub fn register_task(&mut self, key: TaskKey, channels: usize) {
         self.tasks.insert(key, LocalTaskState::Pending { channels });
     }

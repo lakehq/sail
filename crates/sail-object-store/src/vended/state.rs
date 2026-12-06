@@ -312,7 +312,9 @@ fn validate_initial_credential(credential: &StorageCredential) -> DataFusionResu
     Ok(())
 }
 
-fn prepare_install_entries(entries: Vec<ScopedRouteInstall>) -> DataFusionResult<Vec<PreparedEntry>> {
+fn prepare_install_entries(
+    entries: Vec<ScopedRouteInstall>,
+) -> DataFusionResult<Vec<PreparedEntry>> {
     let mut prepared = Vec::with_capacity(entries.len());
     let mut place_indices: HashMap<CanonicalPlace, usize> = HashMap::new();
     for entry in entries {
@@ -344,18 +346,12 @@ fn make_credential_change_hook(
     expected_creds_weak: Weak<SessionCredentials>,
 ) -> CredentialChangeCallback {
     Arc::new(move || {
-        let (
-            Some(session_lock),
-            Some(routes_version),
-            Some(policy_version),
-            Some(expected_creds),
-        ) = (
+        let (Some(session_lock), Some(routes_version), Some(policy_version), Some(expected_creds)) = (
             session_weak.upgrade(),
             routes_version_weak.upgrade(),
             policy_version_weak.upgrade(),
             expected_creds_weak.upgrade(),
-        )
-        else {
+        ) else {
             return;
         };
         let mut session_guard = lock_unpoisoned(&session_lock);
@@ -552,7 +548,7 @@ impl VendedObjectStores {
             return Ok(self.owner_generation(owner).unwrap_or(0));
         }
         let prepared = prepare_install_entries(entries)?;
-        self.install_entries(owner, prepared, true, None)
+        self.install_entries(owner, prepared, None)
     }
 
     pub(super) fn install_read_with_write_not_issued_impl(
@@ -564,7 +560,7 @@ impl VendedObjectStores {
     ) -> DataFusionResult<u64> {
         read_entry.initial.access = StorageAccess::Read;
         let prepared = prepare_install_entries(vec![read_entry])?;
-        self.install_entries(owner, prepared, false, Some((write_reason, ttl)))
+        self.install_entries(owner, prepared, Some((write_reason, ttl)))
     }
 
     pub(super) fn install_split_not_issued_impl(
@@ -641,17 +637,24 @@ impl VendedObjectStores {
         if !had_storage_changed {
             match access {
                 StorageAccess::ReadWrite => {
-                    let matches_existing_vended = session_guard.routes.iter().any(
-                        |((route_owner, route_place), route)| {
-                            route_owner == owner
-                                && route.is_vended_driver()
-                                && (*route_place == place
-                                    || (route_place.scheme == place.scheme
-                                        && route_place.authority == place.authority
-                                        && (route.target.prefix.prefix_matches(&target.prefix)
-                                            || target.prefix.prefix_matches(&route.target.prefix))))
-                        },
-                    );
+                    let matches_existing_vended =
+                        session_guard
+                            .routes
+                            .iter()
+                            .any(|((route_owner, route_place), route)| {
+                                route_owner == owner
+                                    && route.is_vended_driver()
+                                    && (*route_place == place
+                                        || (route_place.scheme == place.scheme
+                                            && route_place.authority == place.authority
+                                            && (route
+                                                .target
+                                                .prefix
+                                                .prefix_matches(&target.prefix)
+                                                || target
+                                                    .prefix
+                                                    .prefix_matches(&route.target.prefix))))
+                            });
                     if matches_existing_vended {
                         // Overlay `Write` `NotIssued` onto all active vended routes of `owner`,
                         // sharing one `NotIssuedState` without touching warm vended `Read` stores.
@@ -850,8 +853,8 @@ impl VendedObjectStores {
                 } => {
                     let cred_changed = driver.credentials.update_initial(entry.initial.clone());
                     driver.credentials.set_fetch(Arc::clone(&entry.fetch));
-                    let restore =
-                        entry.initial.access == StorageAccess::ReadWrite || !write.state.is_active();
+                    let restore = entry.initial.access == StorageAccess::ReadWrite
+                        || !write.state.is_active();
                     (cred_changed, Some((restore, driver.clone())))
                 }
                 _ => continue,
@@ -950,12 +953,9 @@ impl VendedObjectStores {
         });
 
         let store_location = target_store_location(&target);
-        let (read, write, write_multipart) = self.factory.build_driver_stores(
-            &store_location,
-            &kind,
-            initial,
-            &credentials,
-        )?;
+        let (read, write, write_multipart) =
+            self.factory
+                .build_driver_stores(&store_location, &kind, initial, &credentials)?;
         Ok(BuiltDriverRoute {
             target,
             place,
@@ -972,11 +972,9 @@ impl VendedObjectStores {
         &self,
         owner: &TableOwnerKey,
         prepared: Vec<PreparedEntry>,
-        reuse_if_compatible: bool,
         explicit_write_not_issued: Option<(String, Option<Duration>)>,
     ) -> DataFusionResult<u64> {
-        if reuse_if_compatible
-            && explicit_write_not_issued.is_none()
+        if explicit_write_not_issued.is_none()
             && let Some(generation) = self.try_reuse_compatible_routes(owner, &prepared)
         {
             return Ok(generation);
@@ -1187,7 +1185,10 @@ impl VendedObjectStores {
                     },
                     StorageAccess::ReadWrite,
                 )
-                | (SessionRouteKind::SplitNotIssued { read: entry, .. }, StorageAccess::ReadWrite)
+                | (
+                    SessionRouteKind::SplitNotIssued { read: entry, .. },
+                    StorageAccess::ReadWrite,
+                )
                 | (
                     SessionRouteKind::NotIssued {
                         access: StorageAccess::ReadWrite,

@@ -21,7 +21,12 @@ pub const INVALID_RESPONSE_BODY_MESSAGE: &str = "invalid response body";
 pub const MAX_ERROR_BODY_LENGTH: usize = 1024 * 1024;
 
 /// The maximum length of the sanitized error message kept for display.
-pub const MAX_ERROR_MESSAGE_BODY_LENGTH: usize = 4096;
+///
+/// Bounded to 1 KiB because worst-case 100% multi-byte non-ASCII UTF-8 expands ~3x via
+/// percent-encoding in `grpc-message` plus ~1.33x via base64 in `grpc-status-details-bin`
+/// (~4.33x total), so `1024` bytes stays safely under HTTP/2's 8 KiB
+/// `SETTINGS_MAX_HEADER_LIST_SIZE` across both local and cluster Spark Connect responses.
+pub const MAX_ERROR_MESSAGE_BODY_LENGTH: usize = 1024;
 
 /// Minimum byte length of a standalone secret eligible for scrubbing, so short
 /// tokens do not corrupt unrelated error fields.
@@ -471,12 +476,14 @@ pub fn prepare_error_response(
     }
 
     if signed {
-        let sanitized_json = serde_json::from_str::<Value>(trimmed).ok().and_then(|mut v| {
-            // Scrub before allowlisting so alphanumeric secrets (e.g. AWS AKIDs) become
-            // `[REDACTED]` and are rejected by the fail-closed token allowlist.
-            scrub_json_value(&mut v, secrets);
-            rebuild_signed_error_json(&v)
-        });
+        let sanitized_json = serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|mut v| {
+                // Scrub before allowlisting so alphanumeric secrets (e.g. AWS AKIDs) become
+                // `[REDACTED]` and are rejected by the fail-closed token allowlist.
+                scrub_json_value(&mut v, secrets);
+                rebuild_signed_error_json(&v)
+            });
         let error_type = sanitized_json
             .as_ref()
             .and_then(extract_structured_error_type)
@@ -596,7 +603,12 @@ fn is_sensitive_query_param(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "pagetoken" | "page_token" | "page-token" | "next_page_token" | "next-page-token" | "nextpagetoken"
+        "pagetoken"
+            | "page_token"
+            | "page-token"
+            | "next_page_token"
+            | "next-page-token"
+            | "nextpagetoken"
     ) {
         return false;
     }
@@ -823,7 +835,8 @@ fn parse_auth_params(input: &str) -> Vec<(&str, &str)> {
             (start, i)
         };
 
-        if let (Some(key), Some(val)) = (input.get(key_start..key_end), input.get(val_start..val_end))
+        if let (Some(key), Some(val)) =
+            (input.get(key_start..key_end), input.get(val_start..val_end))
             && !key.is_empty()
             && !val.is_empty()
         {
@@ -910,7 +923,11 @@ fn next_literal_or_escaped_candidate(rest: &str, first_char: char) -> Option<usi
     }
 }
 
-fn scheme_prefix_start(before: &str, scheme: Option<&str>, allow_encoded_ws: bool) -> Option<usize> {
+fn scheme_prefix_start(
+    before: &str,
+    scheme: Option<&str>,
+    allow_encoded_ws: bool,
+) -> Option<usize> {
     let scheme = scheme?;
     let trimmed_before = if allow_encoded_ws {
         strip_encoded_ws_suffix(before)
@@ -1287,7 +1304,9 @@ fn rebuild_signed_error_json(value: &Value) -> Option<Value> {
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use reqwest::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue, RETRY_AFTER, SET_COOKIE};
+    use reqwest::header::{
+        AUTHORIZATION, COOKIE, HeaderName, HeaderValue, RETRY_AFTER, SET_COOKIE,
+    };
 
     use super::*;
 
@@ -1343,7 +1362,9 @@ mod tests {
         );
 
         // Non-http scheme where `set_username("")` fails -> `.without_url()` fallback.
-        let file_req = client.get("file:///tmp/nonexistent?sig=file_secret").build();
+        let file_req = client
+            .get("file:///tmp/nonexistent?sig=file_secret")
+            .build();
         if let Ok(req) = file_req {
             let err = rt.block_on(client.execute(req)).unwrap_err();
             let sanitized = sanitize_reqwest_error(err);
@@ -1451,7 +1472,8 @@ mod tests {
         );
 
         // Top-level ErrorModel (without wrapper) also preserved cleanly.
-        let top_level = br#"{"type":"NotFoundException","code":404,"message":"secret","stack":["x"]}"#;
+        let top_level =
+            br#"{"type":"NotFoundException","code":404,"message":"secret","stack":["x"]}"#;
         let prepared_top = prepare_error_response(top_level, true, &[]);
         assert_eq!(
             prepared_top.error_type.as_deref(),
@@ -1510,5 +1532,19 @@ mod tests {
         assert!(!scrubbed.contains("my Secret"), "{scrubbed}");
         assert!(!scrubbed.contains("Val*1"), "{scrubbed}");
         assert_eq!(scrubbed, "form=[REDACTED] lower=[REDACTED] json=[REDACTED]");
+    }
+
+    #[test]
+    fn truncate_error_message_bounds_multibyte_utf8_for_grpc_headers() {
+        // 3-byte UTF-8 character (`€`): 1000 chars = 3000 bytes > MAX_ERROR_MESSAGE_BODY_LENGTH.
+        let long_msg = "€".repeat(1000);
+        let body = serde_json::json!({ "message": long_msg }).to_string();
+        let prepared = prepare_error_response(body.as_bytes(), false, &[]);
+        let message = prepared.message.unwrap();
+        assert!(message.ends_with("..."));
+        let prefix = message.strip_suffix("...").unwrap();
+        assert!(prefix.len() <= MAX_ERROR_MESSAGE_BODY_LENGTH);
+        assert!(prefix.len() > MAX_ERROR_MESSAGE_BODY_LENGTH - 3);
+        assert!(prefix.chars().all(|c| c == '€'));
     }
 }

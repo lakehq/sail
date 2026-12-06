@@ -1405,7 +1405,8 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
     use crate::driver::r#gen::driver_service_server::{DriverService, DriverServiceServer};
     use crate::driver::r#gen::{
         GetStorageCredentialsRequest, GetStorageCredentialsResponse, RegisterWorkerRequest,
-        RegisterWorkerResponse, ReportMetricsRequest, ReportMetricsResponse,
+        RegisterWorkerResponse, ReportFailedStorageRoutesRequest,
+        ReportFailedStorageRoutesResponse, ReportMetricsRequest, ReportMetricsResponse,
         ReportTaskStatusRequest, ReportTaskStatusResponse, ReportWorkerHeartbeatRequest,
         ReportWorkerHeartbeatResponse, ReportWorkerKnownPeersRequest,
         ReportWorkerKnownPeersResponse,
@@ -1460,6 +1461,13 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
             _request: Request<GetStorageCredentialsRequest>,
         ) -> Result<Response<GetStorageCredentialsResponse>, Status> {
             Err(Status::unimplemented("storage credentials not configured"))
+        }
+
+        async fn report_failed_storage_routes(
+            &self,
+            _request: Request<ReportFailedStorageRoutesRequest>,
+        ) -> Result<Response<ReportFailedStorageRoutesResponse>, Status> {
+            Ok(Response::new(ReportFailedStorageRoutesResponse {}))
         }
     }
 

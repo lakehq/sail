@@ -683,7 +683,10 @@ components:
                 ..Default::default()
             },
         );
-        assert!(!generated.contains("enum ReportMetricsRequest"), "{generated}");
+        assert!(
+            !generated.contains("enum ReportMetricsRequest"),
+            "{generated}"
+        );
         assert!(generated.contains("pub struct ScanReport"), "{generated}");
         assert!(generated.contains("pub struct CommitReport"), "{generated}");
         assert!(generated.contains("pub struct Metrics"), "{generated}");
@@ -720,8 +723,14 @@ components:
           type: object
 "#;
         let generated = generate(yaml, OpenApiConfig::default());
-        assert!(generated.contains("pub struct DeltaStructFieldMetadata"), "{generated}");
-        assert!(generated.contains("#[serde(default, flatten)]"), "{generated}");
+        assert!(
+            generated.contains("pub struct DeltaStructFieldMetadata"),
+            "{generated}"
+        );
+        assert!(
+            generated.contains("#[serde(default, flatten)]"),
+            "{generated}"
+        );
         assert!(
             generated.contains(
                 "pub additional_properties: std::collections::HashMap<String, serde_json::Value>"

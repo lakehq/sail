@@ -37,8 +37,7 @@ async fn credential_provider_fetches_missing_and_expiring_credentials() {
 
     // A missing credential is fetched once for the access level of the provider.
     let (fetch, requests) = counting_fetch(Some(now_ms() + 3_600_000));
-    let provider =
-        VendedCredentialProvider::new(StorageAccess::ReadWrite, None, fetch, None, None);
+    let provider = VendedCredentialProvider::new(StorageAccess::ReadWrite, None, fetch, None, None);
     assert_eq!(key_id(&provider).await, "ReadWrite-1");
     assert_eq!(key_id(&provider).await, "ReadWrite-1");
     assert_eq!(*requests.lock().unwrap(), vec![StorageAccess::ReadWrite]);
@@ -209,9 +208,14 @@ async fn vended_credential_adapter_shares_single_provider_without_double_wrappin
         Some(on_policy),
         Some(on_mismatch),
     );
-    let write_adapter =
-        VendedCredentialAdapter::<AwsCredential>::new(session_creds.provider(StorageAccess::ReadWrite));
-    let err = write_adapter.get_credential().await.unwrap_err().to_string();
+    let write_adapter = VendedCredentialAdapter::<AwsCredential>::new(
+        session_creds.provider(StorageAccess::ReadWrite),
+    );
+    let err = write_adapter
+        .get_credential()
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("another storage"), "{err}");
     assert_eq!(mismatches.load(Ordering::SeqCst), 1);
     assert!(session_creds.write.cache_state().is_invalidated());
@@ -389,7 +393,10 @@ async fn short_ttl_ratio_clamped_refresh_skew_margin_and_unbounded_vs_bounded_le
                 if n == 1 {
                     Err("transient refresh failure".to_string())
                 } else {
-                    Ok(s3_credentials("short-20-refreshed", Some(now_ms() + 3_600_000)))
+                    Ok(s3_credentials(
+                        "short-20-refreshed",
+                        Some(now_ms() + 3_600_000),
+                    ))
                 }
             })
         })

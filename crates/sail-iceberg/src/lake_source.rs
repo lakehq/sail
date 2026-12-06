@@ -23,7 +23,7 @@ use sail_common_datafusion::catalog::{
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     BucketBy, DataSource, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
-    create_sort_order, find_path_in_options, run_write_access_cleanups,
+    create_sort_order, find_path_in_options,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureProvider;
@@ -137,26 +137,8 @@ impl DataSource for IcebergLakeSource {
         Ok(())
     }
 
-    fn supports_staged_ctas(&self, ctx: &dyn Session, options: &[OptionLayer]) -> Result<bool> {
-        let has_explicit_branch = options.iter().any(|layer| match layer {
-            OptionLayer::OptionList { items } => items
-                .iter()
-                .any(|(key, _)| key.eq_ignore_ascii_case("branch")),
-            _ => false,
-        });
-        if has_explicit_branch {
-            return Ok(false);
-        }
-        let wap = crate::wap::SessionWapConfig::from_session(ctx)?;
-        Ok(wap.wap_branch.is_none() && wap.wap_id.is_none())
-    }
-
-    async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
-        self.validate_write_options(
-            ctx,
-            &info.options,
-            matches!(info.mode, SinkMode::ReplaceTable(_)),
-        )?;
+    async fn create_writer(&self, _ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
+        crate::options::snapshot_properties_from_options(&info.options)?;
         let Some(path) = find_path_in_options(&info.options) else {
             return plan_err!("missing path in Iceberg table options");
         };
@@ -361,6 +343,20 @@ impl LakeSource for IcebergLakeSource {
             items: options.to_vec(),
         }])
         .is_ok_and(|resolved| !iceberg_options_select_table_version(&resolved))
+    }
+
+    fn supports_staged_ctas(&self, ctx: &dyn Session, options: &[OptionLayer]) -> Result<bool> {
+        let has_explicit_branch = options.iter().any(|layer| match layer {
+            OptionLayer::OptionList { items } => items
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("branch")),
+            _ => false,
+        });
+        if has_explicit_branch {
+            return Ok(false);
+        }
+        let wap = crate::wap::SessionWapConfig::from_session(ctx)?;
+        Ok(wap.wap_branch.is_none() && wap.wap_id.is_none())
     }
 
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
@@ -973,22 +969,6 @@ fn validate_scoped_overwrite_table(mode: &PhysicalSinkMode, table_exists: bool) 
 }
 
 pub(crate) async fn plan_iceberg_write(
-    ctx: &dyn Session,
-    logical_input: &LogicalPlan,
-    physical_input: Arc<dyn ExecutionPlan>,
-    node: &IcebergWriteNode,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let result = plan_iceberg_write_inner(ctx, logical_input, physical_input, node).await;
-    if result.is_err() {
-        run_write_access_cleanups(
-            node.options().lakehouse_table.as_ref(),
-            &node.options().mode,
-        );
-    }
-    result
-}
-
-async fn plan_iceberg_write_inner(
     ctx: &dyn Session,
     logical_input: &LogicalPlan,
     physical_input: Arc<dyn ExecutionPlan>,

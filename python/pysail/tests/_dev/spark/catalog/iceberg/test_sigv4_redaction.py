@@ -12,7 +12,7 @@ import uuid
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import pytest
 import requests
@@ -130,7 +130,7 @@ class _IcebergFaultProxy:
         auth: str | None,
         security_token: str | None,
     ) -> _FaultFactory | None:
-        path_only = urlsplit(path).path
+        path_only = unquote(urlsplit(path).path)
         with self._lock:
             self.records.append((command, path, auth, security_token))
             for idx, (method, pred, factory) in enumerate(self._faults):

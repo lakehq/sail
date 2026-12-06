@@ -25,7 +25,7 @@ use url::Url;
 use self::builders::StoreFactory;
 use self::credentials::PolicyChangeCallback;
 pub(crate) use self::routing::PrefixRoutingObjectStore;
-pub use self::routing::{RouteCachePolicy, RouteCacheScope, RouteReadToken};
+pub use self::routing::{ColdReadRouteToken, RouteCachePolicy, RouteCacheScope, RouteReadToken};
 use self::state::{SessionRoutes, StoreMap};
 pub use self::types::*;
 use crate::s3::BucketRegions;
@@ -141,20 +141,34 @@ impl VendedObjectStores {
         self.routes_version.load(Ordering::Acquire)
     }
 
-    /// Returns the cache isolation policy for reading `path` under `url` in this session.
-    pub fn read_route_cache_policy(&self, url: &Url, path: &Path) -> RouteCachePolicy {
-        if self.policy_version.load(Ordering::Acquire) & 1 == 1 {
-            return RouteCachePolicy::Bypass;
+    /// Atomically captures the session `policy_version`, read cache isolation policy, and
+    /// optional cold uninitialized route token for `path` under `url` in a single lock pass.
+    pub fn read_route_cache_snapshot(
+        &self,
+        url: &Url,
+        path: &Path,
+    ) -> (u64, RouteCachePolicy, Option<ColdReadRouteToken>) {
+        let version = self.policy_version.load(Ordering::Acquire);
+        if version & 1 == 1 {
+            return (version, RouteCachePolicy::Bypass, None);
         }
-        if self.routes_version.load(Ordering::Acquire) == 0 {
-            return RouteCachePolicy::Ambient;
+        if self.routes_version() == 0 {
+            return (version, RouteCachePolicy::Ambient, None);
         }
         let stores = read_unpoisoned(&self.stores);
-        stores
-            .get_by_url(url)
-            .map_or(RouteCachePolicy::Ambient, |store| {
-                store.read_route_cache_policy(self.instance_id, path)
-            })
+        match stores.get_by_url(url) {
+            Some(store) => {
+                let (policy, cold) =
+                    store.read_route_cache_policy_with_cold_token(self.instance_id, path);
+                (version, policy, cold)
+            }
+            None => (version, RouteCachePolicy::Ambient, None),
+        }
+    }
+
+    /// Returns the cache isolation policy for reading `path` under `url` in this session.
+    pub fn read_route_cache_policy(&self, url: &Url, path: &Path) -> RouteCachePolicy {
+        self.read_route_cache_snapshot(url, path).1
     }
 
     /// Returns the cache isolation policy for listing `prefix` under `url` in this session,

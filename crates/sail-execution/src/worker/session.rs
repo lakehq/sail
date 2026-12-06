@@ -8,13 +8,15 @@
 //! (see [`create_job_context_with_storage`]).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use datafusion::common::config::{ConfigField, ConfigOptions, ParquetOptions};
 use datafusion::common::{Result, internal_datafusion_err, internal_err};
 use datafusion::execution::TaskContext;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion_proto::generated::datafusion_common as gen_datafusion_common;
+use log::warn;
 use prost::Message;
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::config::builtin_config_entries;
@@ -24,8 +26,10 @@ use sail_common_datafusion::session::time_zone::{
 };
 use sail_object_store::{
     DynamicObjectStoreRegistry, FailedNotIssuedRoute, SessionStorageCredentialFetch, StorageRoutes,
-    VendedObjectStores,
+    VendedObjectStores, VendedRegistryTarget,
 };
+use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::time::Instant;
 
 use crate::driver::DriverClient;
 use crate::error::{ExecutionError, ExecutionResult};
@@ -34,6 +38,16 @@ use crate::worker::r#gen::JobSession;
 
 const DATAFUSION_PREFIX: &str = "datafusion.";
 const PARQUET_PREFIX: &str = "datafusion.execution.parquet.";
+
+const CREDENTIAL_FETCH_MAX_ATTEMPTS: usize = 5;
+const CREDENTIAL_FETCH_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const CREDENTIAL_FETCH_MAX_BACKOFF: Duration = Duration::from_secs(2);
+const CREDENTIAL_FETCH_BUDGET: Duration = Duration::from_secs(30);
+
+const FAILED_ROUTES_FLUSH_MAX_ATTEMPTS: usize = 3;
+const FAILED_ROUTES_FLUSH_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+const FAILED_ROUTES_FLUSH_MAX_BACKOFF: Duration = Duration::from_millis(500);
+const FAILED_ROUTES_FLUSH_BUDGET: Duration = Duration::from_secs(4);
 
 /// The value of each built-in DataFusion option in its default configuration.
 static DEFAULT_ENTRIES: LazyLock<BTreeMap<String, Option<String>>> =
@@ -136,105 +150,350 @@ impl JobSession {
     }
 }
 
-/// Builds the callback that fetches temporary storage credentials from the driver.
-pub(crate) fn storage_credential_fetch(driver: DriverClient) -> SessionStorageCredentialFetch {
+fn is_transient_driver_rpc_error(error: &ExecutionError) -> bool {
+    match error {
+        ExecutionError::TonicTransportError(_) => true,
+        ExecutionError::TonicStatusError(status) => matches!(
+            status.code(),
+            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Aborted
+        ),
+        _ => false,
+    }
+}
+
+fn format_credential_fetch_error(error: ExecutionError) -> String {
+    match error {
+        // The message of the driver is not a secret.
+        ExecutionError::TonicStatusError(status) => format!(
+            "failed to get storage credentials from the driver: {}",
+            status.message()
+        ),
+        error => format!("failed to get storage credentials from the driver: {error}"),
+    }
+}
+
+/// Builds the callback that fetches temporary storage credentials from the driver,
+/// retrying transient transport/gRPC errors within [`CREDENTIAL_FETCH_BUDGET`] while
+/// never retrying `PermissionDenied` or `FailedPrecondition`.
+fn storage_credential_fetch(driver: DriverClient) -> SessionStorageCredentialFetch {
     Arc::new(move |request| {
         let driver = driver.clone();
         Box::pin(async move {
-            driver
-                .get_storage_credentials(request)
+            let deadline = Instant::now() + CREDENTIAL_FETCH_BUDGET;
+            let mut backoff = CREDENTIAL_FETCH_INITIAL_BACKOFF;
+            let mut attempt = 0usize;
+            loop {
+                attempt = attempt.saturating_add(1);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(
+                        "failed to get storage credentials from the driver: timed out".to_string(),
+                    );
+                }
+                let result = match tokio::time::timeout(
+                    remaining,
+                    driver.get_storage_credentials(request.clone()),
+                )
                 .await
-                .map_err(|e| match e {
-                    // The message of the driver is not a secret.
-                    ExecutionError::TonicStatusError(status) => format!(
-                        "failed to get storage credentials from the driver: {}",
-                        status.message()
-                    ),
-                    e => format!("failed to get storage credentials from the driver: {e}"),
-                })
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Err(
+                            "failed to get storage credentials from the driver: timed out"
+                                .to_string(),
+                        );
+                    }
+                };
+                match result {
+                    Ok(credentials) => return Ok(credentials),
+                    Err(error)
+                        if attempt < CREDENTIAL_FETCH_MAX_ATTEMPTS
+                            && is_transient_driver_rpc_error(&error) =>
+                    {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(format_credential_fetch_error(error));
+                        }
+                        tokio::time::sleep(backoff.min(remaining)).await;
+                        backoff = backoff.saturating_mul(2).min(CREDENTIAL_FETCH_MAX_BACKOFF);
+                    }
+                    Err(error) => return Err(format_credential_fetch_error(error)),
+                }
+            }
         })
     })
 }
 
-/// Isolated per-session storage environment on a worker.
+struct PendingFailedRoutes {
+    token: Option<Arc<[u8]>>,
+    routes: Vec<FailedNotIssuedRoute>,
+    in_flight: usize,
+}
+
+/// Serializes worker-wide `ReportFailedStorageRoutes` RPCs and buffers drained
+/// [`FailedNotIssuedRoute`] entries (preserving each route's original `version`) across
+/// transient RPC failures.
+struct FailedStorageRoutesFlusher {
+    driver: DriverClient,
+    pending: Mutex<PendingFailedRoutes>,
+    rpc_lock: AsyncMutex<()>,
+}
+
+struct InFlightGuard {
+    flusher: Arc<FailedStorageRoutesFlusher>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut pending = self
+            .flusher
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pending.in_flight = pending.in_flight.saturating_sub(1);
+    }
+}
+
+fn merge_failed_routes(
+    pending: &mut PendingFailedRoutes,
+    token: Arc<[u8]>,
+    routes: Vec<FailedNotIssuedRoute>,
+) {
+    if pending.token.as_ref() != Some(&token) {
+        pending.token = Some(token);
+        pending.routes.clear();
+    }
+    for route in routes {
+        if !pending.routes.contains(&route) {
+            pending.routes.push(route);
+        }
+    }
+}
+
+impl FailedStorageRoutesFlusher {
+    fn new(driver: DriverClient) -> Self {
+        Self {
+            driver,
+            pending: Mutex::new(PendingFailedRoutes {
+                token: None,
+                routes: Vec::new(),
+                in_flight: 0,
+            }),
+            rpc_lock: AsyncMutex::new(()),
+        }
+    }
+
+    /// Drains any newly failed `NotIssued` routes from `stores` and, if any routes are
+    /// pending or a prior flush is still in flight, spawns a serialized flush barrier
+    /// and returns a clonable completion receiver. Returns `None` immediately when no
+    /// failed routes are buffered and no flush is in flight.
+    fn trigger_flush(
+        self: &Arc<Self>,
+        stores: Option<Arc<VendedObjectStores>>,
+    ) -> Option<watch::Receiver<bool>> {
+        let drained = stores
+            .as_ref()
+            .and_then(|stores| stores.take_failed_not_issued_routes());
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((token, routes)) = drained {
+                merge_failed_routes(&mut pending, token, routes);
+            }
+            if pending.routes.is_empty() && pending.in_flight == 0 {
+                return None;
+            }
+            pending.in_flight = pending.in_flight.saturating_add(1);
+        }
+        let (tx, rx) = watch::channel(false);
+        let flusher = Arc::clone(self);
+        tokio::spawn(async move {
+            {
+                let _guard = InFlightGuard {
+                    flusher: Arc::clone(&flusher),
+                };
+                flusher.run_serialized_flush(stores).await;
+            }
+            let _ = tx.send(true);
+        });
+        Some(rx)
+    }
+
+    async fn run_serialized_flush(&self, stores: Option<Arc<VendedObjectStores>>) {
+        let _rpc_guard = self.rpc_lock.lock().await;
+        let deadline = Instant::now() + FAILED_ROUTES_FLUSH_BUDGET;
+        loop {
+            if let Some((token, routes)) = stores
+                .as_ref()
+                .and_then(|stores| stores.take_failed_not_issued_routes())
+            {
+                let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                merge_failed_routes(&mut pending, token, routes);
+            }
+            let batch = {
+                let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                match (&pending.token, pending.routes.is_empty()) {
+                    (Some(token), false) => Some((Arc::clone(token), pending.routes.clone())),
+                    _ => None,
+                }
+            };
+            let Some((token, routes)) = batch else {
+                break;
+            };
+            match self.send_with_retry(token, &routes, deadline).await {
+                Ok(()) => {
+                    let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                    pending.routes.retain(|route| !routes.contains(route));
+                }
+                Err(error) if is_transient_driver_rpc_error(&error) => {
+                    // Retain buffered routes (preserving original `version`) for retry on the
+                    // next flush without blocking task status reporting indefinitely.
+                    warn!("failed to report failed storage routes (buffered for retry): {error}");
+                    break;
+                }
+                Err(error) => {
+                    warn!("driver rejected failed storage route report: {error}");
+                    let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                    pending.routes.retain(|route| !routes.contains(route));
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn send_with_retry(
+        &self,
+        token: Arc<[u8]>,
+        routes: &[FailedNotIssuedRoute],
+        deadline: Instant,
+    ) -> ExecutionResult<()> {
+        let mut backoff = FAILED_ROUTES_FLUSH_INITIAL_BACKOFF;
+        let mut attempt = 0usize;
+        loop {
+            attempt = attempt.saturating_add(1);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ExecutionError::TonicStatusError(
+                    tonic::Status::deadline_exceeded("timed out reporting failed storage routes"),
+                ));
+            }
+            let result = match tokio::time::timeout(
+                remaining,
+                self.driver
+                    .report_failed_storage_routes(Arc::clone(&token), routes.to_vec()),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(ExecutionError::TonicStatusError(
+                    tonic::Status::deadline_exceeded("timed out reporting failed storage routes"),
+                )),
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if attempt < FAILED_ROUTES_FLUSH_MAX_ATTEMPTS
+                        && is_transient_driver_rpc_error(&error) =>
+                {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(backoff.min(remaining)).await;
+                    backoff = backoff
+                        .saturating_mul(2)
+                        .min(FAILED_ROUTES_FLUSH_MAX_BACKOFF);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// Active vended storage binding on a worker for its single bound driver session.
 pub(crate) struct WorkerStorageSession {
     stores: Arc<VendedObjectStores>,
-    runtime_env: Arc<RuntimeEnv>,
-    multipart: Arc<MultipartStoreProvider>,
+    /// Populated only in the fallback path when the base worker `TaskContext` did not
+    /// carry a pre-built [`VendedObjectStores`] extension.
+    override_env: Option<(Arc<RuntimeEnv>, Arc<MultipartStoreProvider>)>,
 }
 
 impl WorkerStorageSession {
-    pub(crate) fn runtime_env(&self) -> &Arc<RuntimeEnv> {
-        &self.runtime_env
-    }
-
-    pub(crate) fn take_failed_not_issued_routes(&self) -> Vec<FailedNotIssuedRoute> {
-        self.stores.take_failed_not_issued_routes()
+    pub(crate) fn runtime_env(&self) -> Option<&Arc<RuntimeEnv>> {
+        self.override_env.as_ref().map(|(env, _)| env)
     }
 }
 
-/// Isolated storage state on a worker for its single bound driver session.
+/// Storage state on a worker for its single bound driver session.
 ///
-/// Each worker is strictly 1:1 with one driver session and lazily initializes a single
-/// [`WorkerStorageSession`] with its own [`VendedObjectStores`],
-/// [`DynamicObjectStoreRegistry`], [`RuntimeEnv`] (sharing the worker's memory pool,
-/// disk manager, and caches), and [`MultipartStoreProvider`]. This isolates the bound
-/// session from the base worker runtime environment without allowing routes from a
-/// foreign session token to be accepted or hijacked.
+/// Each worker is strictly 1:1 with one driver session. In production (both local-cluster
+/// and Kubernetes worker pods), the worker session already owns an isolated
+/// `(DynamicObjectStoreRegistry, MultipartStoreProvider, VendedObjectStores)`, so driver
+/// routes are applied directly in place. When a test constructs a bare worker context
+/// without [`VendedObjectStores`], a clean per-worker fallback environment is built lazily.
 pub(crate) struct WorkerStorageState {
     session: Option<WorkerStorageSession>,
     runtime: RuntimeHandle,
     storage_credentials: SessionStorageCredentialFetch,
+    flusher: Arc<FailedStorageRoutesFlusher>,
 }
 
 impl WorkerStorageState {
-    pub(crate) fn new(
-        runtime: RuntimeHandle,
-        storage_credentials: SessionStorageCredentialFetch,
-    ) -> Self {
+    pub(crate) fn new(runtime: RuntimeHandle, driver: DriverClient) -> Self {
+        let storage_credentials = storage_credential_fetch(driver.clone());
+        let flusher = Arc::new(FailedStorageRoutesFlusher::new(driver));
         Self {
             session: None,
             runtime,
             storage_credentials,
+            flusher,
         }
     }
 
-    /// Applies storage routes from the worker's driver session, lazily creating the
-    /// isolated [`WorkerStorageSession`] on the first valid batch. Subsequent batches
-    /// with a foreign session token are rejected by [`VendedObjectStores::apply_routes`].
+    /// Applies storage routes from the worker's driver session directly to the worker's
+    /// [`VendedObjectStores`] (falling back to a lazy isolated environment only when the
+    /// worker context lacks `VendedObjectStores`). Foreign session tokens are rejected by
+    /// [`VendedObjectStores::apply_routes`].
     pub(crate) fn apply(
         &mut self,
         worker: &TaskContext,
         routes: &StorageRoutes,
     ) -> ExecutionResult<&WorkerStorageSession> {
         if self.session.is_none() {
-            let registry = Arc::new(DynamicObjectStoreRegistry::new(self.runtime.clone()));
-            let stores = self.create_stores(worker, Arc::clone(&registry));
-            let multipart = {
-                let registry = Arc::clone(&registry);
-                Arc::new(MultipartStoreProvider::new(move |url| {
-                    registry.multipart_store(url)
-                }))
+            let session = if let Some(stores) = worker
+                .session_config()
+                .get_extension::<VendedObjectStores>()
+            {
+                stores.apply_routes(routes, &self.storage_credentials)?;
+                WorkerStorageSession {
+                    stores,
+                    override_env: None,
+                }
+            } else {
+                let registry = Arc::new(DynamicObjectStoreRegistry::new(self.runtime.clone()));
+                let stores = Arc::new(VendedObjectStores::new(
+                    self.runtime.clone(),
+                    VendedRegistryTarget::Dynamic(Arc::clone(&registry)),
+                ));
+                let multipart = {
+                    let registry = Arc::clone(&registry);
+                    Arc::new(MultipartStoreProvider::new_for_path(move |url, path| {
+                        registry.multipart_store_for_path(url, path)
+                    }))
+                };
+                let runtime_env = RuntimeEnvBuilder::from_runtime_env(&worker.runtime_env())
+                    .with_object_store_registry(registry)
+                    .build_arc()?;
+                stores.apply_routes(routes, &self.storage_credentials)?;
+                WorkerStorageSession {
+                    stores,
+                    override_env: Some((runtime_env, multipart)),
+                }
             };
-            let runtime_env = RuntimeEnvBuilder::from_runtime_env(&worker.runtime_env())
-                .with_object_store_registry(registry)
-                .build_arc()?;
-            stores.apply_routes(
-                runtime_env.object_store_registry.as_ref(),
-                routes,
-                &self.storage_credentials,
-            )?;
-            self.session = Some(WorkerStorageSession {
-                stores,
-                runtime_env,
-                multipart,
-            });
+            self.session = Some(session);
         } else if let Some(session) = self.session.as_ref() {
-            session.stores.apply_routes(
-                session.runtime_env.object_store_registry.as_ref(),
-                routes,
-                &self.storage_credentials,
-            )?;
+            session
+                .stores
+                .apply_routes(routes, &self.storage_credentials)?;
         }
         self.session.as_ref().ok_or_else(|| {
             ExecutionError::InternalError(
@@ -247,21 +506,12 @@ impl WorkerStorageState {
         self.session.as_ref()
     }
 
-    fn create_stores(
-        &self,
-        worker: &TaskContext,
-        registry: Arc<DynamicObjectStoreRegistry>,
-    ) -> Arc<VendedObjectStores> {
-        if let Some(base) = worker
-            .session_config()
-            .get_extension::<VendedObjectStores>()
-        {
-            return Arc::new(base.new_with_same_factory_and_registry(registry));
-        }
-        Arc::new(VendedObjectStores::with_registry(
-            self.runtime.clone(),
-            registry,
-        ))
+    pub(crate) fn trigger_failed_routes_flush(&self) -> Option<watch::Receiver<bool>> {
+        let stores = self
+            .session
+            .as_ref()
+            .map(|session| Arc::clone(&session.stores));
+        self.flusher.trigger_flush(stores)
     }
 }
 
@@ -273,13 +523,16 @@ impl WorkerStorageState {
 /// * The runtime environment (memory pool, spill and temporary files, object stores and file
 ///   caches), the session extensions (multipart store provider, shuffle and repartition buffers,
 ///   Delta table cache), the functions, and the session ID, which scopes cache entries to the
-///   object stores of the worker. When the session uses catalog storage credentials, the object
-///   store registry, [`VendedObjectStores`], and [`MultipartStoreProvider`] come from that
-///   session's isolated [`WorkerStorageSession`] instead of mutating the base worker environment.
-///   Extensions that only the driver session has (such as the Spark configuration and the
-///   catalog manager) do not exist on workers, so operators that run on workers read query
-///   settings from the options only. Built-in functions are not reconfigured with the options
-///   of the job, so operators must not rely on `ScalarUDFImpl::with_updated_config` on workers.
+///   object stores of the worker. When the session uses catalog storage credentials,
+///   [`WorkerStorageState::apply`] applies driver storage routes in place on the worker's
+///   per-worker [`VendedObjectStores`] (already isolated to the worker's single bound driver
+///   session), falling back to [`WorkerStorageSession`]'s `override_env` (replacing the runtime
+///   environment, [`VendedObjectStores`], and [`MultipartStoreProvider`]) only when the worker's
+///   `SessionConfig` lacks [`VendedObjectStores`]. Extensions that only the driver session has
+///   (such as the Spark configuration and the catalog manager) do not exist on workers, so
+///   operators that run on workers read query settings from the options only. Built-in functions
+///   are not reconfigured with the options of the job, so operators must not rely on
+///   `ScalarUDFImpl::with_updated_config` on workers.
 /// * `datafusion.execution.target_partitions` and `datafusion.execution.planning_concurrency`,
 ///   which size concurrency to the worker. The partitioning of a task is fixed in its plan.
 ///   An option whose DataFusion default depends on the host (today those that default to
@@ -291,11 +544,6 @@ impl WorkerStorageState {
 ///   that the driver reads when it plans the job are not affected.
 ///
 /// Every other option follows the driver session, including options that DataFusion adds later.
-#[cfg(test)]
-pub(crate) fn create_job_context(worker: &TaskContext, options: ConfigOptions) -> TaskContext {
-    create_job_context_with_storage(worker, options, None)
-}
-
 pub(crate) fn create_job_context_with_storage(
     worker: &TaskContext,
     mut options: ConfigOptions,
@@ -308,11 +556,16 @@ pub(crate) fn create_job_context_with_storage(
     apply_cluster_constraints(&mut options);
     let mut config = worker.session_config().clone();
     *config.options_mut() = options;
-    let runtime_env = match storage {
-        Some(storage) => {
-            config.set_extension(Arc::clone(&storage.stores));
-            config.set_extension(Arc::clone(&storage.multipart));
-            Arc::clone(&storage.runtime_env)
+    let runtime_env = match storage.and_then(|storage| {
+        storage
+            .override_env
+            .as_ref()
+            .map(|(runtime_env, multipart)| (&storage.stores, runtime_env, multipart))
+    }) {
+        Some((stores, runtime_env, multipart)) => {
+            config.set_extension(Arc::clone(stores));
+            config.set_extension(Arc::clone(multipart));
+            Arc::clone(runtime_env)
         }
         None => worker.runtime_env(),
     };
@@ -326,6 +579,11 @@ pub(crate) fn create_job_context_with_storage(
         worker.window_functions().clone(),
         runtime_env,
     )
+}
+
+#[cfg(test)]
+pub(crate) fn create_job_context(worker: &TaskContext, options: ConfigOptions) -> TaskContext {
+    create_job_context_with_storage(worker, options, None)
 }
 
 #[cfg(test)]

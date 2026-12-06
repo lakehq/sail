@@ -9,8 +9,8 @@ use sail_catalog::lakehouse::{
     BeginTableAccessRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, TableAccessSession,
-    TableStorageCredentialsRequest,
+    LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, StagedTableReplacement,
+    TableAccessSession, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
@@ -23,7 +23,7 @@ use sail_catalog_iceberg::{
 };
 use sail_catalog_unity::{UnityCatalogOptions, UnityCatalogProvider};
 use sail_common_datafusion::catalog::{
-    DatabaseStatus, ScopedTableStorageCredentials, TableKind, TableStatus, TableStorageCredentials,
+    DatabaseStatus, TableKind, TableStatus, TableStorageCredentials,
 };
 use tokio::sync::OnceCell;
 use url::Url;
@@ -292,7 +292,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
         database: &Namespace,
         table: &str,
         options: CreateTableOptions,
-    ) -> CatalogResult<(TableStatus, Option<Vec<ScopedTableStorageCredentials>>)> {
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         let (status, credentials) = self
             .inner
             .create_table_with_credentials(database, table, options)
@@ -316,7 +316,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         self.inner
             .stage_table_replacement(database, table, options)
             .await
@@ -614,7 +614,7 @@ mod tests {
             database: &Namespace,
             table: &str,
             _options: StageTableOptions,
-        ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+        ) -> CatalogResult<Option<StagedTableReplacement>> {
             self.calls.lock().unwrap().push((
                 database.clone(),
                 table.into(),
@@ -622,26 +622,28 @@ mod tests {
                 "stage".into(),
             ));
             self.result.lock().unwrap().take().unwrap()?;
-            Ok(sail_common_datafusion::catalog::TableReplacement {
-                migration_backup: None,
-                catalog_table: vec!["onelake".into(), database.head.to_string(), table.into()],
-                authority: sail_common_datafusion::catalog::ReplacementAuthority::Path {
-                    catalog_generation: 1,
-                    database_generation: 1,
-                    table_generation: 1,
+            Ok(Some(StagedTableReplacement::without_credentials(
+                sail_common_datafusion::catalog::TableReplacement {
+                    migration_backup: None,
+                    catalog_table: vec!["onelake".into(), database.head.to_string(), table.into()],
+                    authority: sail_common_datafusion::catalog::ReplacementAuthority::Path {
+                        catalog_generation: 1,
+                        database_generation: 1,
+                        table_generation: 1,
+                    },
+                    require_existing: false,
+                    existing: false,
+                    columns: vec![],
+                    location: "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/t"
+                        .into(),
+                    format: "iceberg".into(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    properties: vec![],
+                    property_updates: vec![],
+                    is_external: false,
                 },
-                require_existing: false,
-                existing: false,
-                columns: vec![],
-                location: "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/t".into(),
-                format: "iceberg".into(),
-                partition_by: vec![],
-                sort_by: vec![],
-                properties: vec![],
-                property_updates: vec![],
-                is_external: false,
-                initial_credentials: None,
-            })
+            )))
         }
 
         async fn publish_table_replacement(
@@ -762,13 +764,14 @@ mod tests {
             is_external: false,
             is_write_precondition: true,
         });
-        let replacement = provider
+        let staged = provider
             .stage_table_replacement(&database, "orders", options)
             .await
+            .unwrap()
             .unwrap();
         *inner.result.lock().unwrap() = Some(Ok(()));
         provider
-            .publish_table_replacement(replacement, Box::pin(async { Ok(()) }))
+            .publish_table_replacement(staged.replacement, Box::pin(async { Ok(()) }))
             .await
             .unwrap();
         assert_eq!(

@@ -21,9 +21,7 @@ use datafusion_common::{DataFusionError, Result, internal_err};
 use futures::StreamExt;
 use futures::stream::once;
 use object_store::ObjectStoreExt;
-use sail_common_datafusion::catalog::{
-    LakehouseExecutionContext, TableAccessCleanup, TableAccessCleanupGuard,
-};
+use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::command::CommandOutput;
 use url::Url;
 
@@ -305,18 +303,6 @@ impl IcebergCommitExec {
 
     pub fn lakehouse_table(&self) -> Option<&LakehouseExecutionContext> {
         self.lakehouse_table.as_ref()
-    }
-
-    pub fn access_cleanup(&self) -> Option<&TableAccessCleanup> {
-        self.table_replacement
-            .as_ref()
-            .and_then(|replacement| replacement.catalog.authority.execution())
-            .and_then(|execution| execution.access_cleanup.as_ref())
-            .or_else(|| {
-                self.lakehouse_table
-                    .as_ref()
-                    .and_then(|execution| execution.access_cleanup.as_ref())
-            })
     }
 
     pub fn snapshot_update_kind(&self) -> SnapshotUpdateKind {
@@ -782,8 +768,6 @@ impl ExecutionPlan for IcebergCommitExec {
                 "IcebergCommitExec requires exactly one input partition, got {input_partitions}"
             );
         }
-
-        let mut staged_cleanup = TableAccessCleanupGuard::new(self.access_cleanup().cloned());
 
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
@@ -1480,12 +1464,6 @@ impl ExecutionPlan for IcebergCommitExec {
                     removed_delete_files_count,
                 );
             }
-        };
-
-        let future = async move {
-            let result = future.await;
-            staged_cleanup.run_now();
-            result
         };
 
         let stream = once(future);

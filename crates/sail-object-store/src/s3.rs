@@ -601,7 +601,10 @@ pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
 
     let url_region = parsed_url.region.as_deref().filter(|r| !r.is_empty());
     let env_region = env.effective_region();
-    let config_region = config.region().map(|r| r.as_ref()).filter(|r| !r.is_empty());
+    let config_region = config
+        .region()
+        .map(|r| r.as_ref())
+        .filter(|r| !r.is_empty());
     let configured_region = url_region.or(env_region).or(config_region);
     let has_custom_endpoint = active_endpoint.is_some();
     let s3_express = parsed_url.s3_express || env.s3_express()?;
@@ -702,14 +705,13 @@ pub(crate) async fn get_s3_object_store_with_vended_credentials(
     };
 
     let has_custom_endpoint = active_endpoint.is_some();
-    let should_discover = should_resolve_bucket_region_info(
-        url,
-        &parsed_url,
-        has_custom_endpoint,
-        parsed_url.s3_express,
-    ) || (configured_region.is_none()
-        && !has_custom_endpoint
-        && url.scheme() != "oss");
+    let should_discover =
+        should_resolve_bucket_region_info(
+            url,
+            &parsed_url,
+            has_custom_endpoint,
+            parsed_url.s3_express,
+        ) || (configured_region.is_none() && !has_custom_endpoint && url.scheme() != "oss");
 
     if should_discover {
         let region = discover_bucket_region(
@@ -1344,7 +1346,9 @@ mod tests {
             true,
             parsed.s3_express,
         ));
-        assert!(!should_resolve_bucket_region_info(&url, &parsed, false, true));
+        assert!(!should_resolve_bucket_region_info(
+            &url, &parsed, false, true
+        ));
     }
 
     #[test]
@@ -1739,13 +1743,9 @@ mod tests {
             token: None,
         }));
         // Succeeds without attempting network bucket region discovery for the nonexistent bucket.
-        let store = get_s3_object_store_with_vended_credentials(
-            &url,
-            credentials,
-            None,
-            Some(&endpoint),
-        )
-        .await;
+        let store =
+            get_s3_object_store_with_vended_credentials(&url, credentials, None, Some(&endpoint))
+                .await;
         assert!(store.is_ok(), "{store:?}");
     }
 

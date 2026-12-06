@@ -9983,11 +9983,8 @@ async fn test_write_and_commit_honor_per_path_multipart_store_resolution() -> Re
     for (prefix, expect_multipart) in [("table_multipart", true), ("table_rename", false)] {
         store.clear_requests();
         let table_path = Path::from(prefix);
-        let input = MemorySourceConfig::try_new_exec(
-            &[vec![batch.clone()]],
-            Arc::clone(&schema),
-            None,
-        )?;
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], Arc::clone(&schema), None)?;
         let writer = Arc::new(ParquetWriteExec::try_new(
             input,
             url.clone(),

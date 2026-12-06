@@ -10,9 +10,10 @@ use futures::TryStreamExt;
 use log::{debug, error, info, warn};
 use sail_celeborn::lifecycle::{LifecycleManagerActor, LocalLifecycleManager};
 use sail_common::actor::{ActorAction, ActorContext, ActorHandle};
+use sail_common_datafusion::catalog::TableAccessCleanup;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_data_source::listing::commit::AbortedWriteCleanup;
-use sail_object_store::{FailedNotIssuedRoute, StorageRoutes, VendedObjectStores};
+use sail_object_store::{StorageRoutes, VendedObjectStores};
 use sail_physical_plan::range_split::range_split_from_batches;
 use sail_python_udf::error::PyErrExtractor;
 use tokio::sync::oneshot;
@@ -39,7 +40,6 @@ pub(super) struct TaskStatusUpdate {
     pub(super) status: TaskStatus,
     pub(super) message: Option<String>,
     pub(super) cause: Option<CommonErrorCause>,
-    pub(super) failed_not_issued_routes: Vec<FailedNotIssuedRoute>,
     pub(super) sequence: Option<u64>,
 }
 
@@ -238,15 +238,19 @@ impl DriverActor {
         ctx: &mut ActorContext<Self>,
         plan: Arc<dyn ExecutionPlan>,
         context: Arc<TaskContext>,
+        access_cleanups: Vec<TableAccessCleanup>,
         result: oneshot::Sender<ExecutionResult<SendableRecordBatchStream>>,
     ) -> ActorAction {
-        if self.vended_object_stores.is_none() {
-            // All jobs of the driver are from the same session.
-            self.vended_object_stores = context
+        if self.vended_object_stores.get().is_none()
+            && let Some(stores) = context
                 .session_config()
-                .get_extension::<VendedObjectStores>();
+                .get_extension::<VendedObjectStores>()
+        {
+            let _ = self.vended_object_stores.set(stores);
         }
-        let out = self.job_scheduler.accept_job(ctx, plan, context);
+        let out = self
+            .job_scheduler
+            .accept_job(ctx, plan, context, access_cleanups);
         if let Ok((job_id, _)) = &out {
             self.refresh_job(ctx, *job_id);
             self.run_tasks(ctx);
@@ -278,7 +282,6 @@ impl DriverActor {
             status,
             message,
             cause,
-            failed_not_issued_routes,
             sequence,
         } = update;
         if let Some(sequence) = sequence {
@@ -308,12 +311,6 @@ impl DriverActor {
                 self.reconcile_worker_demands(ctx);
             }
             TaskStatus::Failed => {
-                if !failed_not_issued_routes.is_empty()
-                    && let Some(stores) = self.vended_object_stores.as_ref()
-                    && stores.routes_version() > 0
-                {
-                    stores.invalidate_not_issued_routes(&failed_not_issued_routes);
-                }
                 // Some canceled tasks may report failed status due to closed streams,
                 // but it is fine to handle them as failed tasks again.
                 self.job_scheduler
@@ -400,7 +397,6 @@ impl DriverActor {
                     status: TaskStatus::Failed,
                     message: Some(message),
                     cause: Some(cause),
-                    failed_not_issued_routes: Vec::new(),
                     sequence: None,
                 })
             }
@@ -489,7 +485,6 @@ impl DriverActor {
                             status: TaskStatus::Failed,
                             message: Some(e.to_string()),
                             cause: Some(CommonErrorCause::new::<PyErrExtractor>(&e)),
-                            failed_not_issued_routes: Vec::new(),
                             sequence: None,
                         });
                     }
@@ -770,7 +765,6 @@ impl DriverActor {
                         status: TaskStatus::Failed,
                         message: Some("task region not found".into()),
                         cause: None,
-                        failed_not_issued_routes: Vec::new(),
                         sequence: None,
                     });
                     continue;
@@ -786,7 +780,7 @@ impl DriverActor {
         // session's current route version.
         let routes_version = self
             .vended_object_stores
-            .as_ref()
+            .get()
             .map_or(0, |stores| stores.routes_version());
         let mut storage_routes_snapshot: Option<Arc<StorageRoutes>> = None;
         for ((job_id, _, stage, worker_id), keys) in batches {
@@ -818,7 +812,6 @@ impl DriverActor {
                             status: TaskStatus::Failed,
                             message: Some(message.clone()),
                             cause: Some(cause.clone()),
-                            failed_not_issued_routes: Vec::new(),
                             sequence: None,
                         });
                     }
@@ -845,7 +838,7 @@ impl DriverActor {
                     if storage_routes_snapshot.is_none() {
                         storage_routes_snapshot = self
                             .vended_object_stores
-                            .as_ref()
+                            .get()
                             .and_then(|stores| stores.routes());
                     }
                     storage_routes_snapshot.clone()
@@ -901,7 +894,6 @@ impl DriverActor {
                                     status: TaskStatus::Failed,
                                     message: Some(error.to_string()),
                                     cause: Some(CommonErrorCause::new::<PyErrExtractor>(&error)),
-                                    failed_not_issued_routes: Vec::new(),
                                     sequence: None,
                                 })
                                 .await;
@@ -1015,7 +1007,7 @@ mod tests {
         let (job_id, _output) =
             actor
                 .job_scheduler
-                .accept_job(&mut ctx, plan, session.task_ctx())?;
+                .accept_job(&mut ctx, plan, session.task_ctx(), Vec::new())?;
         actor.refresh_job(&mut ctx, job_id);
         assert!(
             actor
@@ -1086,7 +1078,6 @@ mod tests {
                     status,
                     message: None,
                     cause: None,
-                    failed_not_issued_routes: Vec::new(),
                     sequence: Some(seq),
                 },
             );
@@ -1326,7 +1317,7 @@ mod tests {
         let (job_id, _output) =
             actor
                 .job_scheduler
-                .accept_job(&mut ctx, plan, session.task_ctx())?;
+                .accept_job(&mut ctx, plan, session.task_ctx(), Vec::new())?;
         actor.refresh_job(&mut ctx, job_id);
 
         let stage_object = |suffix: &str| {
@@ -1402,7 +1393,6 @@ mod tests {
                     status: statuses[i % statuses.len()],
                     message: None,
                     cause: None,
-                    failed_not_issued_routes: Vec::new(),
                     sequence: None,
                 },
             );
@@ -1428,7 +1418,6 @@ mod tests {
                     status: statuses[i % statuses.len()],
                     message: None,
                     cause: None,
-                    failed_not_issued_routes: Vec::new(),
                     sequence: None,
                 },
             );
@@ -1450,7 +1439,6 @@ mod tests {
                     status: statuses[i % statuses.len()],
                     message: None,
                     cause: None,
-                    failed_not_issued_routes: Vec::new(),
                     sequence: None,
                 },
             );

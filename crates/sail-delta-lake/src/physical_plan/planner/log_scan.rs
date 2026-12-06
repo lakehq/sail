@@ -11,14 +11,15 @@ use datafusion::datasource::file_format::ensure_unique_field_names;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::object_store::ObjectStoreUrl;
-use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{
-    CachedParquetFileReaderFactory, transform_binary_to_string, transform_schema_to_view,
+    Int96Coercer, transform_binary_to_string, transform_schema_to_view,
 };
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
+use datafusion::parquet::arrow::parquet_to_arrow_schema;
+use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::union::UnionExec;
@@ -26,7 +27,7 @@ use datafusion_common::extensions::Extensions;
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
-use sail_cache::scope::scoped_file_metadata_cache;
+use sail_cache::scope::{ScopedParquetFileReaderFactory, fetch_scoped_parquet_metadata};
 use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema::{clear_metadata, mark_partially_present_fields_nullable};
 
@@ -153,18 +154,73 @@ async fn head_many(
         .await
 }
 
+fn promote_rle_to_dictionary_schema(metadata: &ParquetMetaData, schema: Schema) -> Schema {
+    let schema_descr = metadata.file_metadata().schema_descr();
+    let dict_cols: HashSet<String> = metadata
+        .row_groups()
+        .iter()
+        .flat_map(|rg| {
+            rg.columns()
+                .iter()
+                .enumerate()
+                .filter_map(|(col_idx, col)| {
+                    col.dictionary_page_offset()?;
+                    let col_desc = schema_descr.columns().get(col_idx)?;
+                    match col_desc.path().parts() {
+                        [name] => Some(name.clone()),
+                        _ => None,
+                    }
+                })
+        })
+        .collect();
+    if dict_cols.is_empty() {
+        return schema;
+    }
+    let promoted: Vec<_> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if !dict_cols.contains(field.name()) {
+                return Arc::clone(field);
+            }
+            let dict_value_type = match field.data_type() {
+                DataType::Utf8 => Some(DataType::Utf8),
+                DataType::LargeUtf8 => Some(DataType::LargeUtf8),
+                DataType::Binary => Some(DataType::Binary),
+                DataType::LargeBinary => Some(DataType::LargeBinary),
+                _ => None,
+            };
+            dict_value_type.map_or_else(
+                || Arc::clone(field),
+                |value_type| {
+                    Arc::new(
+                        Field::new(
+                            field.name(),
+                            DataType::Dictionary(Box::new(DataType::Int32), Box::new(value_type)),
+                            field.is_nullable(),
+                        )
+                        .with_metadata(field.metadata().clone()),
+                    )
+                },
+            )
+        })
+        .collect();
+    Schema::new_with_metadata(promoted, schema.metadata().clone())
+}
+
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/bdd86f1da39949d09e915ca46c95f32a253689db/datafusion/datasource-parquet/src/file_format.rs#L451-L549
 /// Infers the merged schema of Parquet checkpoint files, reading the footers through the given
-/// file metadata cache.
+/// file metadata cache scoped to `object_store_url` and `state`.
 ///
 /// This mirrors `ParquetFormat::infer_schema()` at the DataFusion commit credited above, with the
 /// default format options except the session's metadata size hint. It reads the footers through
-/// `file_metadata_cache` instead of the runtime's unscoped file metadata cache.
+/// [`fetch_scoped_parquet_metadata`] instead of the runtime's unscoped file metadata cache.
 async fn infer_parquet_checkpoint_schema(
     state: &dyn Session,
     store: &Arc<dyn ObjectStore>,
+    object_store_url: &ObjectStoreUrl,
     file_metadata_cache: &Arc<FileMetadataCache>,
     objects: &[ObjectMeta],
 ) -> Result<SchemaRef> {
@@ -177,23 +233,44 @@ async fn infer_parquet_checkpoint_schema(
         .coerce_int96_tz
         .as_ref()
         .map(|tz| Arc::<str>::from(tz.as_str()));
+    let metadata_size_hint = format.metadata_size_hint();
+    let enable_rle_to_dictionary = format.options().global.enable_rle_to_dictionary;
 
     let mut schemas: Vec<_> = futures::stream::iter(objects)
-        .map(|object| async {
-            // If Parquet encryption is ever enabled, port `get_file_decryption_properties` and
-            // uncomment these lines.
-            // let file_decryption_properties =
-            //     get_file_decryption_properties(state, format.options(), &object.location).await?;
-            let meta = DFParquetMetadata::new(store.as_ref(), object)
-                .with_metadata_size_hint(format.metadata_size_hint())
-                // .with_decryption_properties(file_decryption_properties)
-                .with_file_metadata_cache(Some(Arc::clone(file_metadata_cache)))
-                .with_coerce_int96(coerce_int96)
-                .with_coerce_int96_tz(coerce_int96_tz.clone())
-                .with_enable_rle_to_dictionary(format.options().global.enable_rle_to_dictionary);
-            // Body of `fetch_schema_with_location()` (crate-private in DataFusion 55.2 and 56).
-            let result = (object.location.clone(), meta.fetch_schema().await?);
-            Ok::<_, DataFusionError>(result)
+        .map(|object| {
+            let coerce_int96_tz = coerce_int96_tz.clone();
+            async move {
+                let metadata = fetch_scoped_parquet_metadata(
+                    store.as_ref(),
+                    object_store_url,
+                    state,
+                    file_metadata_cache.as_ref(),
+                    object,
+                    metadata_size_hint,
+                    None,
+                    None,
+                )
+                .await?;
+                let file_metadata = metadata.file_metadata();
+                let schema = parquet_to_arrow_schema(
+                    file_metadata.schema_descr(),
+                    file_metadata.key_value_metadata(),
+                )?;
+                let schema = coerce_int96
+                    .as_ref()
+                    .and_then(|time_unit| {
+                        Int96Coercer::new(file_metadata.schema_descr(), &schema, time_unit)
+                            .with_timezone(coerce_int96_tz)
+                            .coerce()
+                    })
+                    .unwrap_or(schema);
+                let schema = if enable_rle_to_dictionary {
+                    promote_rle_to_dictionary_schema(&metadata, schema)
+                } else {
+                    schema
+                };
+                Ok::<_, DataFusionError>((object.location.clone(), schema))
+            }
         })
         .boxed() // Workaround https://github.com/rust-lang/rust/issues/64552
         // fetch schemas concurrently, if requested
@@ -388,17 +465,14 @@ pub async fn build_delta_log_datasource_scans_with_options(
         DataFusionError::External(Box::<dyn std::error::Error + Send + Sync>::from(e))
     })?;
 
-    // The checkpoint footers are cached under keys scoped to the object store, both for schema
-    // inference and for the scan, so that the two share cache entries. Workers rebuild the scan
-    // with a cache scoped the same way, in their own session.
-    let metadata_cache = scoped_file_metadata_cache(
-        ctx.session()
-            .runtime_env()
-            .cache_manager
-            .get_file_metadata_cache(),
-        &object_store_url,
-        ctx.session(),
-    );
+    // The checkpoint footers are cached under keys scoped to the object store and active vended
+    // read route, both for schema inference and for the scan, so that the two share cache entries.
+    // Workers rebuild the scan with a reader factory scoped the same way, in their own session.
+    let metadata_cache = ctx
+        .session()
+        .runtime_env()
+        .cache_manager
+        .get_file_metadata_cache();
 
     // Commit/checkpoint lists are expected to be selected by the planner log-segment resolver.
     // This builder only materializes datasource scans from those resolved filenames.
@@ -440,6 +514,7 @@ pub async fn build_delta_log_datasource_scans_with_options(
             infer_parquet_checkpoint_schema(
                 ctx.session(),
                 &store,
+                &object_store_url,
                 &metadata_cache,
                 &all_parquet_metas,
             )
@@ -511,8 +586,10 @@ pub async fn build_delta_log_datasource_scans_with_options(
             .metadata_size_hint;
         let mut source =
             with_parquet_options(ParquetSource::new(table_schema.clone()), parquet_options)
-                .with_parquet_file_reader_factory(Arc::new(CachedParquetFileReaderFactory::new(
+                .with_parquet_file_reader_factory(Arc::new(ScopedParquetFileReaderFactory::new(
                     Arc::clone(&store),
+                    &object_store_url,
+                    ctx.session(),
                     metadata_cache,
                 )));
         if let Some(predicate) = &options.parquet_predicate {
@@ -666,12 +743,14 @@ mod tests {
         let shared =
             CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
         let url = ObjectStoreUrl::parse("memory://")?;
-        let scoped = scoped_file_metadata_cache(Arc::clone(&shared), &url, &state);
-        let actual = infer_parquet_checkpoint_schema(&state, &store, &scoped, &objects).await?;
+        let actual =
+            infer_parquet_checkpoint_schema(&state, &store, &url, &shared, &objects).await?;
 
         assert_eq!(actual, expected);
         for object in &objects {
-            assert!(scoped.contains_key(&object.location));
+            let scoped_key = sail_cache::scope::try_scoped_path(&url, &state, &object.location)
+                .ok_or_else(|| DataFusionError::Internal("expected scoped path".to_string()))?;
+            assert!(shared.contains_key(&scoped_key));
             assert!(!shared.contains_key(&object.location));
         }
         Ok(())

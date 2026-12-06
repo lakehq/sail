@@ -23,9 +23,7 @@ use futures::stream::{self, StreamExt};
 use log::warn;
 use object_store::{Error as ObjectStoreError, ObjectStoreExt, PutMode, PutOptions};
 use sail_catalog::manager::CatalogManager;
-use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, TableAccessCleanup,
-};
+use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext};
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -238,12 +236,6 @@ impl DeltaCommitExec {
 
     pub fn lakehouse_table(&self) -> Option<&LakehouseExecutionContext> {
         self.lakehouse_table.as_ref()
-    }
-
-    pub fn access_cleanup(&self) -> Option<&TableAccessCleanup> {
-        self.lakehouse_table
-            .as_ref()
-            .and_then(|execution| execution.access_cleanup.as_ref())
     }
 
     async fn load_catalog_managed_table(

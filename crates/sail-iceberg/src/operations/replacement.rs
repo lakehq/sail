@@ -1433,7 +1433,6 @@ mod tests {
             properties: vec![("owner".into(), "old".into())],
             property_updates: vec![("owner".into(), "new".into())],
             is_external: true,
-            initial_credentials: None,
         }
     }
 
@@ -2142,7 +2141,9 @@ mod tests {
                 };
                 let staged = manager
                     .stage_table_replacement(&["t"], options.clone())
-                    .await?;
+                    .await?
+                    .ok_or("expected staged replacement")?
+                    .replacement;
                 let replacement = prepare_replacement(
                     &url,
                     staged,
@@ -2470,7 +2471,11 @@ mod tests {
             if let Some(codec) = replacement_codec {
                 options.properties.push(("write.metadata.compression-codec".into(), codec.into()));
             }
-            let staged = manager.stage_table_replacement(&["t"], options).await?;
+            let staged = manager
+                .stage_table_replacement(&["t"], options)
+                .await?
+                .ok_or("expected staged replacement")?
+                .replacement;
             let input = ArrowSchema::new(vec![Field::new("replacement", DataType::Int64, false)]);
             let replacement = prepare_replacement(
                 &url,

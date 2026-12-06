@@ -49,7 +49,8 @@ pub fn canonical_storage_key(url: &Url) -> (String, String) {
     (scheme, authority)
 }
 
-fn is_valid_scheme(scheme: &str) -> bool {
+/// Returns whether `scheme` is a syntactically valid RFC 3986 URI scheme.
+pub fn is_valid_storage_scheme(scheme: &str) -> bool {
     let mut bytes = scheme.bytes();
     let Some(first) = bytes.next() else {
         return false;
@@ -77,7 +78,9 @@ fn validate_and_split_raw_url_path(raw_path: &str) -> Result<(Vec<String>, Vec<S
     let mut decoded_segments = Vec::new();
     for segment in stripped.split('/') {
         if segment.is_empty() {
-            return Err("storage location path must not contain empty segments or '//'".to_string());
+            return Err(
+                "storage location path must not contain empty segments or '//'".to_string(),
+            );
         }
         if segment == "." || segment == ".." {
             return Err("storage location path must not contain '.' or '..' segments".to_string());
@@ -201,13 +204,11 @@ impl StorageLocationPrefix {
         let (raw_segments, decoded_segments) = if let Some((raw_scheme, rest)) =
             trimmed.split_once("://")
         {
-            if !is_valid_scheme(raw_scheme) {
+            if !is_valid_storage_scheme(raw_scheme) {
                 return Err(format!("invalid storage location scheme '{raw_scheme}'"));
             }
             if rest.contains(['?', '#', '\\']) {
-                return Err(
-                    "storage location URL must not contain '?', '#', or '\\'".to_string()
-                );
+                return Err("storage location URL must not contain '?', '#', or '\\'".to_string());
             }
             let canonical_scheme = canonical_storage_scheme(raw_scheme);
             let (raw_authority, raw_path) = if canonical_scheme == "file" {
@@ -220,31 +221,24 @@ impl StorageLocationPrefix {
             validate_raw_authority(raw_authority, canonical_scheme.as_ref())?;
             validate_and_split_raw_url_path(raw_path)?
         } else if let Some((raw_scheme, rest)) = trimmed.split_once(':') {
-            if !is_valid_scheme(raw_scheme) {
+            if !is_valid_storage_scheme(raw_scheme) {
                 return Err("storage location must be a valid URL".to_string());
             }
             if !raw_scheme.eq_ignore_ascii_case("file") {
-                return Err(
-                    "storage location URL must use 'scheme://authority' format".to_string()
-                );
+                return Err("storage location URL must use 'scheme://authority' format".to_string());
             }
             let Some(raw_path) = rest.strip_prefix('/') else {
-                return Err(
-                    "file storage location URL must use an absolute path".to_string(),
-                );
+                return Err("file storage location URL must use an absolute path".to_string());
             };
             if rest.contains(['?', '#', '\\']) {
-                return Err(
-                    "storage location URL must not contain '?', '#', or '\\'".to_string()
-                );
+                return Err("storage location URL must not contain '?', '#', or '\\'".to_string());
             }
             validate_and_split_raw_url_path(raw_path)?
         } else {
             return Err("storage location must be an explicit URL with a scheme".to_string());
         };
 
-        let url =
-            Url::parse(trimmed).map_err(|e| format!("invalid storage location URL: {e}"))?;
+        let url = Url::parse(trimmed).map_err(|e| format!("invalid storage location URL: {e}"))?;
         if url.cannot_be_a_base() {
             return Err("storage location URL must be hierarchical".to_string());
         }
@@ -315,7 +309,9 @@ impl StorageLocationPrefix {
         let mut decoded_segments = Vec::new();
         for segment in stripped.split('/') {
             if segment.is_empty() {
-                return Err("local storage path must not contain empty segments or '//'".to_string());
+                return Err(
+                    "local storage path must not contain empty segments or '//'".to_string()
+                );
             }
             if segment == "." || segment == ".." {
                 return Err("local storage path must not contain '.' or '..' segments".to_string());
@@ -359,7 +355,7 @@ impl StorageLocationPrefix {
         let looks_like_url = trimmed.contains("://")
             || trimmed
                 .split_once(':')
-                .is_some_and(|(scheme, _)| is_valid_scheme(scheme));
+                .is_some_and(|(scheme, _)| is_valid_storage_scheme(scheme));
         if looks_like_url {
             Self::parse_credential_prefix(raw)
         } else {
@@ -560,29 +556,6 @@ impl fmt::Debug for StorageCredential {
             Self::GcsOauth { .. } => "GcsOauth",
         };
         write!(f, "StorageCredential::{kind}(<redacted>)")
-    }
-}
-
-impl StorageCredential {
-    /// The S3-compatible storage that the credential is for, if any.
-    pub fn s3_endpoint(&self) -> Option<Cow<'_, S3Endpoint>> {
-        match self {
-            Self::S3 { endpoint, .. } => endpoint.as_ref().map(Cow::Borrowed),
-            Self::S3Environment { endpoint } => Some(Cow::Owned(S3Endpoint::from(endpoint))),
-            Self::AzureSas { .. } | Self::GcsOauth { .. } => None,
-        }
-    }
-
-    /// Whether an object store that is created for the other credential can be used
-    /// with this credential.
-    pub fn is_for_storage_of(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::S3 { endpoint: a, .. }, Self::S3 { endpoint: b, .. }) => a == b,
-            (Self::S3Environment { endpoint: a }, Self::S3Environment { endpoint: b }) => a == b,
-            (Self::AzureSas { .. }, Self::AzureSas { .. })
-            | (Self::GcsOauth { .. }, Self::GcsOauth { .. }) => true,
-            _ => false,
-        }
     }
 }
 

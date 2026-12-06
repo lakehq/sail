@@ -33,7 +33,9 @@ use crate::layers::lazy::{LazyObjectStore, StorePairObjectStore};
 use crate::layers::logging::LoggingObjectStore;
 use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
-use crate::registry::{canonical_object_store_url, rewrite_url_scheme};
+use crate::registry::{
+    canonical_object_store_url, is_path_style_https_cloud_host, rewrite_url_scheme, with_multipart,
+};
 use crate::s3::{
     BucketRegions, apply_env_client_options, get_s3_object_store_for_endpoint_with_env_credentials,
     get_s3_object_store_with_vended_credentials,
@@ -127,33 +129,10 @@ pub(super) fn session_fetch_callback(
     })
 }
 
-fn lazy_store_pair(store: impl ObjectStore + MultipartStore) -> StoreWithMultipart {
-    let store = Arc::new(store);
-    (store.clone(), Some(store))
-}
-
 fn canonical_url_string(location: &Url) -> String {
     canonical_object_store_url(location)
         .unwrap_or_else(|| location.clone())
         .to_string()
-}
-
-fn is_path_style_https_cloud_host(host: &str) -> bool {
-    host.ends_with("dfs.core.windows.net")
-        || host.ends_with("blob.core.windows.net")
-        || host.ends_with("dfs.fabric.microsoft.com")
-        || host.ends_with("blob.fabric.microsoft.com")
-        || host.ends_with("r2.cloudflarestorage.com")
-        || (host.ends_with("amazonaws.com")
-            && matches!(
-                host.split('.').collect::<Vec<_>>().as_slice(),
-                ["s3", "amazonaws", "com"] | ["s3", _, "amazonaws", "com"]
-            ))
-        || (host.ends_with("aliyuncs.com")
-            && matches!(
-                host.split('.').collect::<Vec<_>>().as_slice(),
-                ["s3", region, "aliyuncs", "com"] if region.starts_with("oss-")
-            ))
 }
 
 /// Returns the store-construction URL for `target`.
@@ -270,7 +249,7 @@ pub(super) fn create_vended_store(
                     let url = location.clone();
                     let regions = Arc::clone(regions);
                     let endpoint = endpoint.clone();
-                    lazy_store_pair(LazyObjectStore::new(move || {
+                    with_multipart(LazyObjectStore::new(move || {
                         let url = url.clone();
                         let aws_provider = Arc::clone(&aws_provider);
                         let regions = Arc::clone(&regions);
@@ -291,7 +270,7 @@ pub(super) fn create_vended_store(
                     // when the catalog only names an S3-compatible endpoint.
                     let url = location.clone();
                     let endpoint = endpoint.clone();
-                    lazy_store_pair(LazyObjectStore::new(move || {
+                    with_multipart(LazyObjectStore::new(move || {
                         let url = url.clone();
                         let endpoint = endpoint.clone();
                         async move {
@@ -304,7 +283,7 @@ pub(super) fn create_vended_store(
                     let azure_provider: AzureCredentialProvider =
                         Arc::new(VendedCredentialAdapter::<AzureCredential>::new(provider));
                     let location = location.clone();
-                    lazy_store_pair(LazyObjectStore::new(move || {
+                    with_multipart(LazyObjectStore::new(move || {
                         let location = location.clone();
                         let azure_provider = Arc::clone(&azure_provider);
                         async move { build_vended_azure_store(&location, azure_provider) }
@@ -314,7 +293,7 @@ pub(super) fn create_vended_store(
                     let gcp_provider: GcpCredentialProvider =
                         Arc::new(VendedCredentialAdapter::<GcpCredential>::new(provider));
                     let location = location.clone();
-                    lazy_store_pair(LazyObjectStore::new(move || {
+                    with_multipart(LazyObjectStore::new(move || {
                         let location = location.clone();
                         let gcp_provider = Arc::clone(&gcp_provider);
                         async move { build_vended_gcs_store(&location, gcp_provider) }

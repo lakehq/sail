@@ -12,7 +12,9 @@ use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     CreateTableColumnOptions, CreateTableMode, CreateTableOptions, StageTableOptions,
 };
-use sail_common_datafusion::catalog::{LakehouseExecutionContext, TableKind, TableReplacement};
+use sail_common_datafusion::catalog::{
+    LakehouseExecutionContext, TableAccessCleanupGuard, TableKind, TableReplacement,
+};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureCall;
 
@@ -272,10 +274,24 @@ pub(crate) async fn execute(
     } else {
         StageTableOptions::Definition(options)
     };
-    let replacement = manager
+    let Some(mut staged) = manager
         .stage_table_replacement(&destination, stage)
         .await
-        .map_err(catalog_error)?;
+        .map_err(catalog_error)?
+    else {
+        return Err(catalog_error(CatalogError::UnsupportedCapability(
+            "atomic Iceberg table replacement".to_string(),
+        )));
+    };
+    let cleanup = sail_catalog::storage_credentials::install_replacement_storage_credentials(
+        ctx.as_ref(),
+        &destination,
+        &mut staged,
+    )
+    .await
+    .map_err(catalog_error)?;
+    let mut cleanup_guard = TableAccessCleanupGuard::new(cleanup);
+    let replacement = staged.replacement;
     let url = catalog_directory_url(replacement.location.clone())?;
     if location.as_ref() != Some(&url) {
         check_location(migrate, &source_url, &url)?;
@@ -296,9 +312,21 @@ pub(crate) async fn execute(
     )
     .await?;
     if let Some(execution) = replacement.authority.execution().cloned() {
-        publish_rest_import(ctx, &store, replacement, execution, metadata, prepared).await
+        publish_rest_import(
+            ctx,
+            &store,
+            replacement,
+            execution,
+            metadata,
+            prepared,
+            cleanup_guard,
+        )
+        .await
     } else {
-        publish_path_import(&manager, store, url, replacement, metadata, prepared).await
+        let result =
+            publish_path_import(&manager, store, url, replacement, metadata, prepared).await;
+        cleanup_guard.run_now();
+        result
     }
 }
 
@@ -309,6 +337,7 @@ async fn publish_rest_import(
     execution: LakehouseExecutionContext,
     metadata: TableMetadata,
     prepared: PreparedSnapshotOperation,
+    mut access_cleanup: TableAccessCleanupGuard,
 ) -> Result<RecordBatch> {
     use crate::catalog_support::commit::{CatalogCommitOutcome, IcebergCatalogCommitCoordinator};
     let (requirements, mut updates) =
@@ -320,7 +349,7 @@ async fn publish_rest_import(
         let coordinator =
             IcebergCatalogCommitCoordinator::new(ctx.as_ref(), &replacement.catalog_table);
         cleanup.publication_started();
-        match coordinator.commit(&execution, requirements, updates).await {
+        let result = match coordinator.commit(&execution, requirements, updates).await {
             Ok(CatalogCommitOutcome::Committed(response))
                 if response.metadata_location().is_some() =>
             {
@@ -341,7 +370,9 @@ async fn publish_rest_import(
                 }
                 Err(error)
             }
-        }
+        };
+        access_cleanup.run_now();
+        result
     };
     tokio::spawn(publish).await.map_err(|error| {
         catalog_error(CatalogError::CommitStateUnknown(error.to_string().into()))

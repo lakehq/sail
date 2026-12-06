@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNode;
@@ -13,7 +13,10 @@ use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::SessionContext;
 use futures::{StreamExt, TryStreamExt, stream};
 use sail_common::actor::ActorSystem;
-use sail_common_datafusion::session::job::{JobRunner, QueryCancellation};
+use sail_common_datafusion::catalog::{TableAccessCleanup, TableAccessCleanupGuard};
+use sail_common_datafusion::session::job::{
+    AccessCleanupStream, JobRunner, QueryCancellation, extract_access_cleanups,
+};
 use sail_physical_plan::range_repartition::{RangeRepartitionExec, resolve_range_partitions};
 use sail_telemetry::telemetry::global_metrics;
 use sail_telemetry::{TracingExecOptions, trace_execution_plan};
@@ -28,6 +31,7 @@ fn explain_job_graph(
     plan: Arc<dyn ExecutionPlan>,
     shuffle_backend: ShuffleBackendKind,
 ) -> Result<String> {
+    let (plan, _cleanups) = extract_access_cleanups(plan)?;
     JobGraph::try_new(plan, JobGraphOptions { shuffle_backend })
         .map(|graph| graph.to_string())
         .map_err(|e| DataFusionError::External(Box::new(e)))
@@ -74,6 +78,8 @@ impl JobRunner for LocalJobRunner {
         ctx: &SessionContext,
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<SendableRecordBatchStream> {
+        let (plan, cleanups) = extract_access_cleanups(plan)?;
+        let mut cleanup_guard = TableAccessCleanupGuard::new(cleanups);
         if self.stopped.load(Ordering::Relaxed) {
             return internal_err!("job runner is stopped");
         }
@@ -111,7 +117,8 @@ impl JobRunner for LocalJobRunner {
         })
         .flatten();
         let stream = Box::pin(RecordBatchStreamAdapter::new(schema, output));
-        Ok(QueryCancellation::cancel_stream_on_shutdown(ctx, stream))
+        let stream = QueryCancellation::cancel_stream_on_shutdown(ctx, stream);
+        Ok(AccessCleanupStream::wrap(stream, cleanup_guard.take()))
     }
 
     async fn stop(&self) {
@@ -168,7 +175,11 @@ impl ClusterJobRunner {
         components: DriverComponents,
     ) -> Self {
         let shuffle_backend = options.shuffle_backend.clone();
-        let driver = DriverHandle::new(system.spawn::<DriverActor>((options, components)));
+        let vended_object_stores = Arc::new(OnceLock::new());
+        let driver = DriverHandle::new(
+            system.spawn::<DriverActor>((options, components, Arc::clone(&vended_object_stores))),
+            vended_object_stores,
+        );
         Self {
             driver,
             shuffle_backend,
@@ -192,8 +203,11 @@ impl JobRunner for ClusterJobRunner {
         ctx: &SessionContext,
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<SendableRecordBatchStream> {
-        let stream = execute_job(&self.driver, plan, ctx.task_ctx()).await?;
-        Ok(QueryCancellation::cancel_stream_on_shutdown(ctx, stream))
+        let (plan, cleanups) = extract_access_cleanups(plan)?;
+        let mut cleanup_guard = TableAccessCleanupGuard::new(cleanups.clone());
+        let stream = execute_job(&self.driver, plan, ctx.task_ctx(), cleanups).await?;
+        let stream = QueryCancellation::cancel_stream_on_shutdown(ctx, stream);
+        Ok(AccessCleanupStream::wrap(stream, cleanup_guard.take()))
     }
 
     async fn stop(&self) {
@@ -205,12 +219,14 @@ async fn execute_job(
     driver: &DriverHandle,
     plan: Arc<dyn ExecutionPlan>,
     context: Arc<TaskContext>,
+    access_cleanups: Vec<TableAccessCleanup>,
 ) -> Result<SendableRecordBatchStream> {
     let (tx, rx) = oneshot::channel();
     driver
         .send(DriverMessage::ExecuteJob {
             plan,
             context,
+            access_cleanups,
             result: tx,
         })
         .await
@@ -573,7 +589,7 @@ mod tests {
                 tasks,
                 definition,
                 session,
-                storage_routes: storage_routes.map(Into::into),
+                storage_routes: storage_routes.map(TryInto::try_into).transpose()?,
                 peers,
             })
         }

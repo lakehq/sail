@@ -62,6 +62,14 @@ fn now_unix_ms() -> i64 {
         .unwrap_or(i64::MAX)
 }
 
+/// Lock-free classification of a credential's cache validity state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CredentialCacheEpoch {
+    Live(u64),
+    Uninitialized,
+    Bypass,
+}
+
 /// Lock-free, tear-free credential cache validity and epoch state shared with
 /// [`super::routing::PrefixRoutingObjectStore`].
 ///
@@ -190,12 +198,20 @@ impl CredentialCacheState {
         self.read_snapshot().2
     }
 
-    /// Returns the live credential epoch when the credential is initialized, non-expired,
-    /// and not invalidated, or `None` when caches must be bypassed.
-    pub(super) fn live_epoch(&self, now: &mut Option<tokio::time::Instant>) -> Option<u64> {
+    /// Classifies the credential cache state in a single lock-free snapshot:
+    /// `Live(epoch)` when initialized, non-expired, and not invalidated;
+    /// `Uninitialized` for a cold route (`epoch == 0 && !invalidated`);
+    /// `Bypass` when invalidated or expired.
+    pub(super) fn cache_epoch(
+        &self,
+        now: &mut Option<tokio::time::Instant>,
+    ) -> CredentialCacheEpoch {
         let (epoch, valid_until_ms, invalidated) = self.read_snapshot();
-        if invalidated || epoch == 0 {
-            return None;
+        if invalidated {
+            return CredentialCacheEpoch::Bypass;
+        }
+        if epoch == 0 {
+            return CredentialCacheEpoch::Uninitialized;
         }
         if valid_until_ms != NO_EXPIRY_OFFSET_MS {
             let now_instant = *now.get_or_insert_with(tokio::time::Instant::now);
@@ -206,10 +222,19 @@ impl CredentialCacheState {
             )
             .unwrap_or(u64::MAX);
             if elapsed_ms >= valid_until_ms {
-                return None;
+                return CredentialCacheEpoch::Bypass;
             }
         }
-        Some(epoch)
+        CredentialCacheEpoch::Live(epoch)
+    }
+
+    /// Returns the live credential epoch when the credential is initialized, non-expired,
+    /// and not invalidated, or `None` when caches must be bypassed.
+    pub(super) fn live_epoch(&self, now: &mut Option<tokio::time::Instant>) -> Option<u64> {
+        match self.cache_epoch(now) {
+            CredentialCacheEpoch::Live(epoch) => Some(epoch),
+            _ => None,
+        }
     }
 }
 
@@ -344,9 +369,7 @@ impl CurrentCredential {
         let age = now.saturating_duration_since(self.fetched_at);
         match (self.expires_at, self.lifetime) {
             (Some(exp), Some(lifetime)) => {
-                let min_age = REFRESH_INTERVAL
-                    .min(lifetime / 4)
-                    .max(MIN_REFRESH_INTERVAL);
+                let min_age = REFRESH_INTERVAL.min(lifetime / 4).max(MIN_REFRESH_INTERVAL);
                 let margin = REFRESH_MARGIN.min(lifetime / 2);
                 let remaining = exp.saturating_duration_since(now);
                 age >= min_age && remaining <= margin
@@ -395,15 +418,14 @@ impl CredentialState {
         let Some((at, _)) = self.failure.as_ref() else {
             return true;
         };
-        let cooldown = self
-            .current
-            .as_ref()
-            .and_then(|c| c.remaining(now))
-            .map_or(REFRESH_INTERVAL, |remaining| {
+        let cooldown = self.current.as_ref().and_then(|c| c.remaining(now)).map_or(
+            REFRESH_INTERVAL,
+            |remaining| {
                 REFRESH_INTERVAL
                     .min(remaining / 3)
                     .max(MIN_REFRESH_INTERVAL)
-            });
+            },
+        );
         now.saturating_duration_since(*at) >= cooldown
     }
 
@@ -757,8 +779,7 @@ impl VendedCredentialProvider {
                 },
             };
             if should_replace {
-                let (changed, _) =
-                    state.set_current(new_current, &self.source.cache_state, now);
+                let (changed, _) = state.set_current(new_current, &self.source.cache_state, now);
                 (changed, true)
             } else {
                 (false, false)

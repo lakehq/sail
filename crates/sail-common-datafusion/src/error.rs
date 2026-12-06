@@ -597,9 +597,8 @@ mod tests {
         )));
         assert!(NonRetryableError::is_non_retryable(&unknown));
 
-        let replan = DataFusionError::External(Box::new(CommitRequiresReplanningError(
-            "stale".to_string(),
-        )));
+        let replan =
+            DataFusionError::External(Box::new(CommitRequiresReplanningError("stale".to_string())));
         assert!(NonRetryableError::is_non_retryable(&replan));
 
         let aborted_retryable = DataFusionError::External(Box::new(StreamAbortedError(None)));

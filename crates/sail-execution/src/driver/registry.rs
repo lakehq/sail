@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use sail_celeborn::lifecycle::LifecycleManagerActor;
 use sail_common::actor::{ActorHandle, ActorSendError};
@@ -22,11 +22,22 @@ use crate::id::DriverId;
 #[derive(Clone)]
 pub struct DriverHandle {
     handle: ActorHandle<DriverActor>,
+    vended_object_stores: Arc<OnceLock<Arc<VendedObjectStores>>>,
 }
 
 impl DriverHandle {
-    pub(crate) fn new(handle: ActorHandle<DriverActor>) -> Self {
-        Self { handle }
+    pub(crate) fn new(
+        handle: ActorHandle<DriverActor>,
+        vended_object_stores: Arc<OnceLock<Arc<VendedObjectStores>>>,
+    ) -> Self {
+        Self {
+            handle,
+            vended_object_stores,
+        }
+    }
+
+    pub fn bind_vended_object_stores(&self, stores: Arc<VendedObjectStores>) {
+        let _ = self.vended_object_stores.set(stores);
     }
 
     pub(crate) async fn send(
@@ -46,14 +57,8 @@ impl DriverHandle {
         receiver.await.map_err(ExecutionError::from)
     }
 
-    pub(crate) async fn vended_object_stores(
-        &self,
-    ) -> ExecutionResult<Option<Arc<VendedObjectStores>>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(DriverMessage::GetVendedObjectStores { result })
-            .await
-            .map_err(ExecutionError::from)?;
-        receiver.await.map_err(ExecutionError::from)
+    pub(crate) fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
+        self.vended_object_stores.get().cloned()
     }
 
     pub async fn activate(&self) -> ExecutionResult<()> {

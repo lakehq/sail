@@ -79,9 +79,10 @@ impl<'a> OpenApiGenerator<'a> {
         if !visited.insert(name.to_owned()) {
             return Ok(());
         }
-        let target = self.openapi.components.schemas.get(name).ok_or_else(|| {
-            BuildError::InvalidInput(format!("unknown schema reference: {name}"))
-        })?;
+        let target =
+            self.openapi.components.schemas.get(name).ok_or_else(|| {
+                BuildError::InvalidInput(format!("unknown schema reference: {name}"))
+            })?;
         self.visit_schema_maybe_ref(target, visited)
     }
 

@@ -12,8 +12,8 @@ pub use path::{
 };
 pub use registry::{DynamicObjectStoreRegistry, StoreWithMultipart};
 pub use vended::{
-    CanonicalPlace, FailedNotIssuedRoute, RouteCachePolicy, RouteCacheScope, RouteReadToken,
-    ScopedRouteInstall, SessionStorageCredentialFetch, StorageCredentialFetch,
+    CanonicalPlace, ColdReadRouteToken, FailedNotIssuedRoute, RouteCachePolicy, RouteCacheScope,
+    RouteReadToken, ScopedRouteInstall, SessionStorageCredentialFetch, StorageCredentialFetch,
     StorageCredentialsError, StorageCredentialsRequest, StorageKind, StorageRoute,
     StorageRouteMode, StorageRouteTarget, StorageRoutes, TableOwnerKey, VendedObjectStores,
     VendedRegistryTarget, VendedStoreFactory, VendedStoreRequest,

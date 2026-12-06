@@ -538,8 +538,7 @@ fn generate_path_expression(
                 quote! { #eager_percent_encode(#value) }
             }
         };
-        let optional_segment =
-            !required && expression.ends_with('/') && after_end.starts_with('/');
+        let optional_segment = !required && expression.ends_with('/') && after_end.starts_with('/');
         if optional_segment {
             expression.pop();
         }

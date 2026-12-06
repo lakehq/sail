@@ -263,7 +263,7 @@ fn without_multipart(store: impl ObjectStore) -> StoreWithMultipart {
     (Arc::new(store), None)
 }
 
-fn with_multipart(store: impl ObjectStore + MultipartStore) -> StoreWithMultipart {
+pub(crate) fn with_multipart(store: impl ObjectStore + MultipartStore) -> StoreWithMultipart {
     let store = Arc::new(store);
     (store.clone(), Some(store))
 }
@@ -292,7 +292,7 @@ fn lazy_gcs_store(url: Url) -> StoreWithMultipart {
     with_multipart(store)
 }
 
-fn is_path_style_https_cloud_host(host: &str) -> bool {
+pub(crate) fn is_path_style_https_cloud_host(host: &str) -> bool {
     host.ends_with("dfs.core.windows.net")
         || host.ends_with("blob.core.windows.net")
         || host.ends_with("dfs.fabric.microsoft.com")
@@ -302,6 +302,11 @@ fn is_path_style_https_cloud_host(host: &str) -> bool {
             && matches!(
                 host.split('.').collect::<Vec<_>>().as_slice(),
                 ["s3", "amazonaws", "com"] | ["s3", _, "amazonaws", "com"]
+            ))
+        || (host.ends_with("aliyuncs.com")
+            && matches!(
+                host.split('.').collect::<Vec<_>>().as_slice(),
+                ["s3", region, "aliyuncs", "com"] if region.starts_with("oss-")
             ))
 }
 
@@ -455,12 +460,30 @@ mod tests {
             ("s3n://bucket/dir//file%ZZ", true),
             ("gcs://bucket/dir//file%ZZ", true),
             ("gs://bucket/dir//file%ZZ", true),
-            ("wasb://container@account.blob.core.windows.net/dir//file%ZZ", true),
-            ("wasbs://container@account.blob.core.windows.net/dir//file%ZZ", true),
-            ("abfss://container@account.dfs.core.windows.net/dir//file%ZZ", true),
-            ("https://s3.us-east-1.amazonaws.com/bucket/dir//file%ZZ", true),
-            ("https://account.r2.cloudflarestorage.com/bucket/dir//file%ZZ", true),
-            ("https://account.blob.core.windows.net/container/dir//file%ZZ", true),
+            (
+                "wasb://container@account.blob.core.windows.net/dir//file%ZZ",
+                true,
+            ),
+            (
+                "wasbs://container@account.blob.core.windows.net/dir//file%ZZ",
+                true,
+            ),
+            (
+                "abfss://container@account.dfs.core.windows.net/dir//file%ZZ",
+                true,
+            ),
+            (
+                "https://s3.us-east-1.amazonaws.com/bucket/dir//file%ZZ",
+                true,
+            ),
+            (
+                "https://account.r2.cloudflarestorage.com/bucket/dir//file%ZZ",
+                true,
+            ),
+            (
+                "https://account.blob.core.windows.net/container/dir//file%ZZ",
+                true,
+            ),
             ("memory:///dir//file%ZZ", true),
             ("file:///tmp/dir//100%ZZ", false),
             ("https://example.com/dir//file%ZZ", false),

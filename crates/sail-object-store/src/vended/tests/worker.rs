@@ -468,7 +468,9 @@ async fn split_not_issued_read_expiry_and_worker_read_failure_unblock_write_retr
     let (token, failed) = worker.take_failed_not_issued_routes().unwrap();
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].access, StorageAccess::Read);
-    driver.invalidate_not_issued_routes(&token, &failed).unwrap();
+    driver
+        .invalidate_not_issued_routes(&token, &failed)
+        .unwrap();
     assert!(!driver.is_not_issued(&table, &location_target, StorageAccess::Read));
     assert!(!driver.is_not_issued(&table, &location_target, StorageAccess::ReadWrite));
 
@@ -1036,7 +1038,9 @@ async fn worker_not_issued_read_cache_policy_stays_bypass_after_draining_failure
         RouteCachePolicy::Bypass
     );
 
-    driver.invalidate_not_issued_routes(&token, &failed).unwrap();
+    driver
+        .invalidate_not_issued_routes(&token, &failed)
+        .unwrap();
     assert_eq!(
         driver.read_route_cache_policy(&location, &file_path),
         RouteCachePolicy::Bypass
@@ -1141,7 +1145,8 @@ async fn worker_not_issued_read_cache_policy_stays_bypass_after_draining_failure
 }
 
 #[tokio::test(start_paused = true)]
-async fn policy_version_advances_monotonically_by_two_across_mutations_credentials_and_not_issued() {
+async fn policy_version_advances_monotonically_by_two_across_mutations_credentials_and_not_issued()
+{
     let (location, route_target) = target_of("memory:///warehouse/policy_ver");
     let file_path = Path::from("warehouse/policy_ver/part-0.parquet");
     let (ni_loc, ni_target) = target_of("memory:///warehouse/policy_ni");
@@ -1213,7 +1218,10 @@ async fn policy_version_advances_monotonically_by_two_across_mutations_credentia
     assert_eq!(pv_before_rotate & 1, 0);
     age(REFRESH_INTERVAL).await;
     let rotated = driver.credentials(&req).await.unwrap();
-    assert_eq!(rotated.credential, s3_credentials("Read-1", None).credential);
+    assert_eq!(
+        rotated.credential,
+        s3_credentials("Read-1", None).credential
+    );
     let pv_after_rotate = driver.policy_version();
     assert!(pv_after_rotate >= pv_before_rotate + 2);
     assert_eq!(pv_after_rotate & 1, 0);
@@ -1288,7 +1296,9 @@ async fn policy_version_advances_monotonically_by_two_across_mutations_credentia
     let (token, failed) = worker.take_failed_not_issued_routes().unwrap();
     let pv_before_invalidate = driver.policy_version();
     assert_eq!(pv_before_invalidate & 1, 0);
-    driver.invalidate_not_issued_routes(&token, &failed).unwrap();
+    driver
+        .invalidate_not_issued_routes(&token, &failed)
+        .unwrap();
     let pv_after_invalidate = driver.policy_version();
     assert!(pv_after_invalidate >= pv_before_invalidate + 2);
     assert_eq!(pv_after_invalidate & 1, 0);

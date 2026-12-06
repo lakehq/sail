@@ -5,7 +5,10 @@ use std::sync::Arc;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result};
 use moka::future::Cache as FutureCache;
-use sail_cache::scope::{TableCacheScope, vended_table_cache_scope};
+use sail_cache::scope::{
+    RouteCachePolicy, RouteCacheScope, can_cache_after_policy_check,
+    vended_table_cache_scope_with_version,
+};
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use url::Url;
 
@@ -23,7 +26,7 @@ pub(crate) struct TableCacheKey {
     pub(crate) table_url: String,
     pub(crate) version: i64,
     pub(crate) lakehouse_table: Option<LakehouseExecutionContext>,
-    pub(crate) vended_scope: Option<String>,
+    pub(crate) vended_scope: Option<RouteCacheScope>,
 }
 
 impl TableCacheKey {
@@ -31,7 +34,7 @@ impl TableCacheKey {
         table_url: &Url,
         version: i64,
         lakehouse_table: Option<&LakehouseExecutionContext>,
-        vended_scope: Option<String>,
+        vended_scope: Option<RouteCacheScope>,
     ) -> Self {
         Self {
             table_url: table_url.to_string(),
@@ -65,28 +68,35 @@ impl DeltaTableCache {
         lakehouse_table: Option<&LakehouseExecutionContext>,
     ) -> Result<Arc<CachedTable>> {
         let lakehouse_table = catalog_managed_commit_context(lakehouse_table);
-        let cache_scope = || match vended_table_cache_scope(context, table_url) {
-            TableCacheScope::Ambient => Some(None),
-            TableCacheScope::Scoped(scope) => Some(Some(scope)),
-            TableCacheScope::Bypass => None,
+        let (pre_version, pre_policy) =
+            vended_table_cache_scope_with_version(context.session_config(), table_url);
+        let pre_key = match &pre_policy {
+            RouteCachePolicy::Ambient => Some(TableCacheKey::new(
+                table_url,
+                version,
+                lakehouse_table,
+                None,
+            )),
+            RouteCachePolicy::Scoped(scope) => Some(TableCacheKey::new(
+                table_url,
+                version,
+                lakehouse_table,
+                Some(scope.clone()),
+            )),
+            RouteCachePolicy::Bypass => None,
         };
-        if let Some(vended_scope) = cache_scope() {
-            let key = TableCacheKey::new(table_url, version, lakehouse_table, vended_scope);
-            let table_url = table_url.clone();
-            let lakehouse_table = lakehouse_table.cloned();
-            return self
-                .cache
-                .try_get_with(key, async move {
-                    load_table_uncached(context, &table_url, version, lakehouse_table.as_ref())
-                        .await
-                })
-                .await
-                .map_err(|e| DataFusionError::External(Box::new(e)));
+        if let Some(key) = pre_key.as_ref()
+            && let Some(cached) = self.cache.get(key).await
+        {
+            return Ok(cached);
         }
         let loaded = load_table_uncached(context, table_url, version, lakehouse_table).await?;
-        if let Some(vended_scope) = cache_scope() {
-            let key = TableCacheKey::new(table_url, version, lakehouse_table, vended_scope);
-            self.cache.insert(key, Arc::clone(&loaded)).await;
+        if let Some(key) = pre_key {
+            let (post_version, post_policy) =
+                vended_table_cache_scope_with_version(context.session_config(), table_url);
+            if can_cache_after_policy_check(pre_version, &pre_policy, post_version, &post_policy) {
+                self.cache.insert(key, Arc::clone(&loaded)).await;
+            }
         }
         Ok(loaded)
     }
@@ -231,20 +241,6 @@ mod tests {
         assert_ne!(
             TableCacheKey::new(&url, 7, Some(&session_a), None),
             TableCacheKey::new(&url, 7, Some(&session_b), None)
-        );
-    }
-
-    #[test]
-    fn table_cache_key_separates_vended_scopes() {
-        let url = Url::parse("s3://bucket/table").unwrap();
-
-        assert_ne!(
-            TableCacheKey::new(&url, 7, None, Some("vended 1:1:1".to_string())),
-            TableCacheKey::new(&url, 7, None, Some("vended 1:1:2".to_string()))
-        );
-        assert_ne!(
-            TableCacheKey::new(&url, 7, None, Some("vended 1:1:1".to_string())),
-            TableCacheKey::new(&url, 7, None, None)
         );
     }
 }

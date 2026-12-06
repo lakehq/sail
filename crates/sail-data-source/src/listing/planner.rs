@@ -38,7 +38,9 @@ use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use object_store::ObjectStore;
-use sail_cache::scope::try_scoped_path;
+use sail_cache::scope::{
+    can_cache_after_policy_check, read_route_cache_policy_with_version, try_scoped_path_with_policy,
+};
 use sail_common_datafusion::datasource::create_sort_order;
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
@@ -615,23 +617,29 @@ async fn do_collect_statistics_and_ordering(
         )
     });
 
-    if let (Some(cache), Some(table)) = (file_statistic_cache.as_ref(), stats_table.as_ref())
-        && let Some(path) = try_scoped_path(object_store_url, ctx, &meta.location)
-    {
-        let pre_key = TableScopedPath {
-            table: Some(table.clone()),
-            // Scope the path by object store and active vended read route.
-            path,
-        };
-        if let Some(cached) = cache.get(&pre_key) {
-            // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
-            if cached.is_valid_for(meta, &schema_fingerprint)
-                && cached.statistics.column_statistics.len() == file_schema.fields().len()
-            {
-                return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
+    let pre_cache_state =
+        if let (Some(cache), Some(table)) = (file_statistic_cache.as_ref(), stats_table.as_ref()) {
+            let (pre_version, pre_policy, pre_path) =
+                try_scoped_path_with_policy(object_store_url, ctx, &meta.location);
+            if let Some(path) = pre_path.as_ref() {
+                let pre_key = TableScopedPath {
+                    table: Some(table.clone()),
+                    // Scope the path by object store and active vended read route.
+                    path: path.clone(),
+                };
+                if let Some(cached) = cache.get(&pre_key) {
+                    // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
+                    if cached.is_valid_for(meta, &schema_fingerprint)
+                        && cached.statistics.column_statistics.len() == file_schema.fields().len()
+                    {
+                        return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
+                    }
+                }
             }
-        }
-    }
+            Some((pre_version, pre_policy, pre_path))
+        } else {
+            None
+        };
 
     let file_meta = source
         .config()
@@ -647,22 +655,26 @@ async fn do_collect_statistics_and_ordering(
         .await?;
     let statistics = Arc::new(file_meta.statistics);
 
-    if let (Some(cache), Some(table)) = (file_statistic_cache.as_ref(), stats_table)
-        && let Some(path) = try_scoped_path(object_store_url, ctx, &meta.location)
+    if let (Some(cache), Some(table), Some((pre_version, pre_policy, Some(pre_path)))) =
+        (file_statistic_cache.as_ref(), stats_table, pre_cache_state)
     {
-        let post_key = TableScopedPath {
-            table: Some(table),
-            path,
-        };
-        cache.put(
-            &post_key,
-            CachedFileMetadata::new(
-                meta.clone(),
-                schema_fingerprint,
-                Arc::clone(&statistics),
-                file_meta.ordering.clone(),
-            ),
-        );
+        let (post_version, post_policy) =
+            read_route_cache_policy_with_version(object_store_url, ctx, &meta.location);
+        if can_cache_after_policy_check(pre_version, &pre_policy, post_version, &post_policy) {
+            let post_key = TableScopedPath {
+                table: Some(table),
+                path: pre_path,
+            };
+            cache.put(
+                &post_key,
+                CachedFileMetadata::new(
+                    meta.clone(),
+                    schema_fingerprint,
+                    Arc::clone(&statistics),
+                    file_meta.ordering.clone(),
+                ),
+            );
+        }
     }
 
     Ok((statistics, file_meta.ordering))

@@ -26,6 +26,7 @@ use datafusion_expr::{
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
+use sail_catalog::storage_credentials::split_fqn_table;
 use sail_catalog::utils::quote_name_if_needed;
 use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY};
 use sail_common_datafusion::catalog::{TableKind, TableStatus};
@@ -41,7 +42,6 @@ use sail_function::scalar::r#struct::struct_rename::{
 use super::read::{CatalogTableRead, not_format_table_error, rename_source};
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::lakehouse::split_fqn_database_and_table;
 use crate::resolver::state::{CatalogTableLookup, PlanResolverState, ViewDefinitionReads, arc_id};
 use crate::shared_cte::{transform_cte_definitions_up, visit_scans};
 
@@ -606,7 +606,7 @@ impl PlanResolver<'_> {
         if let Some(lookup) = state.get_catalog_table_lookup(catalog_id, name) {
             return Ok(lookup);
         }
-        let (database, table) = split_fqn_database_and_table(name)?;
+        let (_, database, table) = split_fqn_table(name)?;
         let request = Self::catalog_table_lookup_request(name);
         let (status, resolved) = provider
             .get_lakehouse_table(&database, table, request)
@@ -1088,6 +1088,7 @@ mod tests {
                 properties: vec![],
                 is_external: false,
             },
+            catalog_metadata: vec![],
         }
     }
 

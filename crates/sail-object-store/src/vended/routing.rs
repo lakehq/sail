@@ -18,7 +18,7 @@ use object_store::{
 };
 use tonic::codegen::Bytes;
 
-use super::credentials::{CredentialCacheState, PolicyChangeCallback};
+use super::credentials::{CredentialCacheEpoch, CredentialCacheState, PolicyChangeCallback};
 use super::types::TableOwnerKey;
 use super::{read_unpoisoned, write_unpoisoned};
 
@@ -40,6 +40,14 @@ impl fmt::Display for RouteReadToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.read_cache_seq, self.credential_epoch)
     }
+}
+
+/// Identifies a cold uninitialized vended read route (`epoch == 0 && !invalidated`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ColdReadRouteToken {
+    pub instance_id: u64,
+    pub store_id: u64,
+    pub read_cache_seq: u64,
 }
 
 /// Cache isolation scope identifying the active vended route (or subtree of routes)
@@ -100,12 +108,6 @@ pub enum RouteCachePolicy {
     /// Must bypass caches (cold uninitialized worker route, expired or invalidated credential,
     /// odd in-flight transition, or tripped `NotIssued` fallback).
     Bypass,
-}
-
-fn multipart_route_not_supported() -> object_store::Error {
-    object_store::Error::NotSupported {
-        source: "multipart upload is not supported for this storage route".into(),
-    }
 }
 
 /// Shared atomic state for a `NotIssued` ambient fallback route, owned directly by
@@ -614,12 +616,14 @@ fn resolve_route_token(
     now: &mut Option<tokio::time::Instant>,
 ) -> Option<RouteReadToken> {
     match &route.read {
-        ReadRouteSide::Vended { cache_state, .. } => cache_state
-            .live_epoch(now)
-            .map(|credential_epoch| RouteReadToken {
-                read_cache_seq: route.read_cache_seq,
-                credential_epoch,
-            }),
+        ReadRouteSide::Vended { cache_state, .. } => {
+            cache_state
+                .live_epoch(now)
+                .map(|credential_epoch| RouteReadToken {
+                    read_cache_seq: route.read_cache_seq,
+                    credential_epoch,
+                })
+        }
         ReadRouteSide::NotIssued { state, .. } => {
             if state.is_failed() {
                 None
@@ -713,24 +717,67 @@ impl PrefixRoutingObjectStore {
         }
     }
 
+    pub(super) fn read_route_cache_policy_with_cold_token(
+        &self,
+        instance_id: u64,
+        path: &Path,
+    ) -> (RouteCachePolicy, Option<ColdReadRouteToken>) {
+        let table = read_unpoisoned(&self.routes);
+        let Some(route) = select_route(&table.read, path) else {
+            return (RouteCachePolicy::Ambient, None);
+        };
+        let mut now = None;
+        match &route.read {
+            ReadRouteSide::Vended { cache_state, .. } => match cache_state.cache_epoch(&mut now) {
+                CredentialCacheEpoch::Live(credential_epoch) => (
+                    RouteCachePolicy::Scoped(RouteCacheScope::Route {
+                        instance_id,
+                        store_id: self.store_id,
+                        token: RouteReadToken {
+                            read_cache_seq: route.read_cache_seq,
+                            credential_epoch,
+                        },
+                    }),
+                    None,
+                ),
+                CredentialCacheEpoch::Uninitialized => (
+                    RouteCachePolicy::Bypass,
+                    Some(ColdReadRouteToken {
+                        instance_id,
+                        store_id: self.store_id,
+                        read_cache_seq: route.read_cache_seq,
+                    }),
+                ),
+                CredentialCacheEpoch::Bypass => (RouteCachePolicy::Bypass, None),
+            },
+            ReadRouteSide::NotIssued { state, .. } => {
+                if state.is_failed() {
+                    (RouteCachePolicy::Bypass, None)
+                } else {
+                    (
+                        RouteCachePolicy::Scoped(RouteCacheScope::Route {
+                            instance_id,
+                            store_id: self.store_id,
+                            token: RouteReadToken {
+                                read_cache_seq: route.read_cache_seq,
+                                credential_epoch: 0,
+                            },
+                        }),
+                        None,
+                    )
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn read_route_cache_policy(
         &self,
         instance_id: u64,
         path: &Path,
     ) -> RouteCachePolicy {
-        let table = read_unpoisoned(&self.routes);
-        let Some(route) = select_route(&table.read, path) else {
-            return RouteCachePolicy::Ambient;
-        };
-        let mut now = None;
-        match resolve_route_token(route, &mut now) {
-            Some(token) => RouteCachePolicy::Scoped(RouteCacheScope::Route {
-                instance_id,
-                store_id: self.store_id,
-                token,
-            }),
-            None => RouteCachePolicy::Bypass,
-        }
+        self.read_route_cache_policy_with_cold_token(instance_id, path)
+            .0
     }
 
     pub(super) fn listing_route_cache_policy(
@@ -1058,24 +1105,6 @@ impl PrefixRoutingObjectStore {
             }),
         }
     }
-
-    fn multipart_writer(&self, location: &Path) -> Result<Arc<dyn MultipartStore>> {
-        let table = read_unpoisoned(&self.routes);
-        match select_route(&table.write, location) {
-            Some(route) => route
-                .write
-                .multipart()
-                .cloned()
-                .ok_or_else(multipart_route_not_supported),
-            None => {
-                self.default_multipart
-                    .clone()
-                    .ok_or_else(|| object_store::Error::NotSupported {
-                        source: "multipart upload is not supported for this object store".into(),
-                    })
-            }
-        }
-    }
 }
 
 impl fmt::Display for PrefixRoutingObjectStore {
@@ -1188,50 +1217,5 @@ impl ObjectStore for PrefixRoutingObjectStore {
         self.same_route_writer(from, to, "rename")?
             .rename_opts(from, to, options)
             .await
-    }
-}
-
-#[async_trait::async_trait]
-#[warn(clippy::missing_trait_methods)]
-impl MultipartStore for PrefixRoutingObjectStore {
-    async fn create_multipart(&self, path: &Path) -> Result<MultipartId> {
-        self.multipart_writer(path)?.create_multipart(path).await
-    }
-
-    async fn create_multipart_opts(
-        &self,
-        path: &Path,
-        opts: PutMultipartOptions,
-    ) -> Result<MultipartId> {
-        self.multipart_writer(path)?
-            .create_multipart_opts(path, opts)
-            .await
-    }
-
-    async fn put_part(
-        &self,
-        path: &Path,
-        id: &MultipartId,
-        part_idx: usize,
-        data: PutPayload,
-    ) -> Result<PartId> {
-        self.multipart_writer(path)?
-            .put_part(path, id, part_idx, data)
-            .await
-    }
-
-    async fn complete_multipart(
-        &self,
-        path: &Path,
-        id: &MultipartId,
-        parts: Vec<PartId>,
-    ) -> Result<PutResult> {
-        self.multipart_writer(path)?
-            .complete_multipart(path, id, parts)
-            .await
-    }
-
-    async fn abort_multipart(&self, path: &Path, id: &MultipartId) -> Result<()> {
-        self.multipart_writer(path)?.abort_multipart(path, id).await
     }
 }
