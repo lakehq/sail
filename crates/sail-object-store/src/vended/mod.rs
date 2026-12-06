@@ -14,8 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
+use datafusion::execution::object_store::ObjectStoreRegistry;
 use datafusion_common::Result as DataFusionResult;
 use log::warn;
+use object_store::ObjectStore;
 use object_store::path::Path;
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::{StorageAccess, TableStorageCredentials};
@@ -29,6 +31,7 @@ pub use self::routing::{ColdReadRouteToken, RouteCachePolicy, RouteCacheScope, R
 use self::state::{SessionRoutes, StoreMap};
 pub use self::types::*;
 use crate::s3::BucketRegions;
+use crate::{DynamicObjectStoreRegistry, StoreWithMultipart};
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -113,6 +116,42 @@ impl VendedObjectStores {
             policy_version: Arc::new(AtomicU64::new(0)),
             token: Arc::from(rand::random::<[u8; 32]>()),
         }
+    }
+
+    /// Returns the bound [`DynamicObjectStoreRegistry`] when this instance targets one.
+    pub(crate) fn dynamic_registry(&self) -> Option<&Arc<DynamicObjectStoreRegistry>> {
+        self.registry.as_dynamic()
+    }
+
+    /// Returns whether `self` is bound to `registry`.
+    fn is_bound_to_registry(&self, registry: &dyn ObjectStoreRegistry) -> bool {
+        std::ptr::addr_eq(
+            std::ptr::from_ref(self.registry.as_registry()),
+            std::ptr::from_ref(registry),
+        )
+    }
+
+    /// If `store` is a [`PrefixRoutingObjectStore`] installed by `self` into `registry`,
+    /// returns its ambient default store and multipart interface instead.
+    pub(crate) fn unwrap_routing_store(
+        &self,
+        registry: &dyn ObjectStoreRegistry,
+        matched_url: &Url,
+        store: &Arc<dyn ObjectStore>,
+    ) -> Option<StoreWithMultipart> {
+        if !self.is_bound_to_registry(registry) {
+            return None;
+        }
+        let stores = read_unpoisoned(&self.stores);
+        let store_ptr = Arc::as_ptr(store);
+        let matches_store = |routing: &&Arc<PrefixRoutingObjectStore>| {
+            std::ptr::addr_eq(Arc::as_ptr(*routing), store_ptr)
+        };
+        let routing = stores
+            .get_by_url(matched_url)
+            .filter(matches_store)
+            .or_else(|| stores.values().find(matches_store))?;
+        Some(routing.default_store_with_multipart())
     }
 
     fn session(&self) -> MutexGuard<'_, SessionRoutes> {

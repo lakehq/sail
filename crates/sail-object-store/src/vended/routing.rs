@@ -21,6 +21,7 @@ use tonic::codegen::Bytes;
 use super::credentials::{CredentialCacheEpoch, CredentialCacheState, PolicyChangeCallback};
 use super::types::TableOwnerKey;
 use super::{read_unpoisoned, write_unpoisoned};
+use crate::StoreWithMultipart;
 
 /// The number of locations that are grouped by object store when they are deleted.
 const DELETE_GROUP_SIZE: usize = 1000;
@@ -705,6 +706,12 @@ impl PrefixRoutingObjectStore {
             next_seq: AtomicU64::new(1),
             next_read_cache_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Returns the ambient default object store and its multipart upload interface
+    /// without inspecting or exposing any vended prefix routes.
+    pub(crate) fn default_store_with_multipart(&self) -> StoreWithMultipart {
+        (Arc::clone(&self.default), self.default_multipart.clone())
     }
 
     /// Returns the [`MultipartStore`] active for writes under `path`, or `None` when

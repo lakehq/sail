@@ -26,8 +26,7 @@ use datafusion_expr::{
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
-use sail_catalog::storage_credentials::split_fqn_table;
-use sail_catalog::utils::quote_name_if_needed;
+use sail_catalog::utils::{quote_name_if_needed, split_fqn_table};
 use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY};
 use sail_common_datafusion::catalog::{TableKind, TableStatus};
 use sail_common_datafusion::datasource::DataSourceRegistry;

@@ -9968,7 +9968,7 @@ async fn test_write_and_commit_honor_per_path_multipart_store_resolution() -> Re
     let multipart_store = Arc::clone(&store);
     let config = SessionConfig::new().with_extension(Arc::new(
         MultipartStoreProvider::new_for_path(move |_, path| {
-            let enabled = path.as_ref() == "table_multipart";
+            let enabled = path.prefix_matches(&Path::from("table_multipart"));
             Ok(enabled.then(|| Arc::clone(&multipart_store) as Arc<dyn MultipartStore>))
         }),
     ));

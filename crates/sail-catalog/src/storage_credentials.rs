@@ -22,6 +22,7 @@ use crate::lakehouse::{
 };
 use crate::manager::CatalogManager;
 use crate::provider::{CatalogProvider, Namespace};
+use crate::utils::split_fqn_table;
 
 /// How long the session does not ask the catalog again for the storage credentials
 /// of a table, after the catalog did not issue them.
@@ -31,23 +32,6 @@ const NOT_ISSUED_TTL: Duration = Duration::from_secs(300);
 /// of a table, after the catalog failed to issue them (e.g. a server or network error),
 /// which may be resolved soon.
 const FAILED_TTL: Duration = Duration::from_secs(15);
-
-/// Splits a fully qualified table name (`[catalog, database..., table]`) into its
-/// `(catalog, database, table)` components.
-pub fn split_fqn_table(table: &[String]) -> CatalogResult<(&str, Namespace, &str)> {
-    let [catalog, db @ .., name] = table else {
-        return Err(CatalogError::Internal(format!(
-            "expected fully qualified table name [catalog, database..., table], got: {table:?}"
-        )));
-    };
-    if db.is_empty() {
-        return Err(CatalogError::Internal(format!(
-            "expected fully qualified table name [catalog, database..., table], got: {table:?}"
-        )));
-    }
-    let database = Namespace::try_from(db.to_vec())?;
-    Ok((catalog.as_str(), database, name.as_str()))
-}
 
 /// Builds the decoupled `(store_url, prefix)` route target registered with
 /// [`VendedObjectStores`] so the route prefix matches the exact

@@ -19,6 +19,8 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreScheme};
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::{canonical_storage_key, canonical_storage_scheme};
+use sail_common_datafusion::session::multipart::MultipartStoreProvider;
+use tokio::runtime::Handle;
 use url::Url;
 
 use crate::hugging_face::HuggingFaceObjectStore;
@@ -27,7 +29,7 @@ use crate::layers::logging::LoggingObjectStore;
 use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
 use crate::s3::get_s3_object_store;
-use crate::vended::PrefixRoutingObjectStore;
+use crate::vended::{PrefixRoutingObjectStore, VendedObjectStores};
 
 /// An object store and its multipart upload interface if it has one.
 pub type StoreWithMultipart = (Arc<dyn ObjectStore>, Option<Arc<dyn MultipartStore>>);
@@ -60,6 +62,13 @@ enum StoreMultipart {
 }
 
 impl StoreMultipart {
+    fn fixed(multipart: Option<Arc<dyn MultipartStore>>) -> Self {
+        match multipart {
+            Some(multipart) => Self::Fixed(multipart),
+            None => Self::None,
+        }
+    }
+
     fn is_present(&self) -> bool {
         !matches!(self, Self::None)
     }
@@ -103,27 +112,162 @@ impl fmt::Debug for StoreEntry {
     }
 }
 
+/// Ambient object-store fallback used by [`DynamicObjectStoreRegistry::with_fallback`]
+/// to inherit pre-registered custom or ambient stores from a parent session without
+/// mutating the parent registry or leaking vended credential routes.
+#[derive(Clone)]
+pub struct AmbientObjectStoreFallback {
+    registry: Arc<dyn ObjectStoreRegistry>,
+    multipart: Option<Arc<MultipartStoreProvider>>,
+    vended: Option<Arc<VendedObjectStores>>,
+}
+
+impl AmbientObjectStoreFallback {
+    /// Creates an ambient fallback backed by `registry`.
+    ///
+    /// Pass the parent session's `vended` whenever `registry` is a
+    /// [`DynamicObjectStoreRegistry`] so fallback lookups stay read-only, unwrap
+    /// vended routes, and avoid double-wrapping stores already bound to `primary`.
+    pub fn new(
+        registry: Arc<dyn ObjectStoreRegistry>,
+        multipart: Option<Arc<MultipartStoreProvider>>,
+        vended: Option<Arc<VendedObjectStores>>,
+    ) -> Self {
+        Self {
+            registry,
+            multipart,
+            vended,
+        }
+    }
+}
+
+impl fmt::Debug for AmbientObjectStoreFallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AmbientObjectStoreFallback")
+            .field("registry", &"<ObjectStoreRegistry>")
+            .field("multipart", &self.multipart.is_some())
+            .field("vended", &self.vended.is_some())
+            .finish()
+    }
+}
+
+fn local_file_entry() -> StoreEntry {
+    // LocalFileSystem uses blocking file descriptors rather than async network sockets,
+    // so it skips RuntimeAwareObjectStore and preserves GetResultPayload::File directly.
+    StoreEntry::new(Arc::new(LoggingObjectStore::new(Arc::new(
+        LocalFileSystem::new(),
+    ))))
+}
+
+fn wrap_entry(
+    is_local_file: bool,
+    store: Arc<dyn ObjectStore>,
+    multipart: Option<Arc<dyn MultipartStore>>,
+    primary: &Handle,
+) -> StoreEntry {
+    if is_local_file {
+        StoreEntry {
+            store,
+            multipart: StoreMultipart::fixed(multipart),
+        }
+    } else {
+        StoreEntry {
+            store: Arc::new(RuntimeAwareObjectStore::new(store, primary.clone())),
+            multipart: StoreMultipart::fixed(multipart.map(|multipart| {
+                Arc::new(RuntimeAwareMultipartStore::new(multipart, primary.clone()))
+                    as Arc<dyn MultipartStore>
+            })),
+        }
+    }
+}
+
+fn create_default_entry(
+    url: &Url,
+    is_local_file: bool,
+    primary: &Handle,
+) -> object_store::Result<StoreEntry> {
+    if is_local_file {
+        return Ok(local_file_entry());
+    }
+    let mut multipart = None;
+    let store = RuntimeAwareObjectStore::try_new(
+        || {
+            let (store, store_multipart) = get_dynamic_object_store(url)?;
+            multipart = store_multipart;
+            Ok(store)
+        },
+        primary.clone(),
+    )?;
+    Ok(StoreEntry {
+        store: Arc::new(store),
+        multipart: StoreMultipart::fixed(multipart.map(|multipart| {
+            Arc::new(RuntimeAwareMultipartStore::new(multipart, primary.clone()))
+                as Arc<dyn MultipartStore>
+        })),
+    })
+}
+
+fn lookup_generic_fallback(
+    registry: &dyn ObjectStoreRegistry,
+    url: &Url,
+) -> Option<(Url, Arc<dyn ObjectStore>)> {
+    let try_url = |candidate: &Url| -> Option<(Url, Arc<dyn ObjectStore>)> {
+        let store = registry.get_store(candidate).ok()?;
+        Some((candidate.clone(), store))
+    };
+
+    if let Some(found) = try_url(url) {
+        return Some(found);
+    }
+    let canonical = rewrite_url_scheme(url, &canonical_storage_scheme(url.scheme()));
+    if let Some(canonical) = canonical.as_ref()
+        && let Some(found) = try_url(canonical)
+    {
+        return Some(found);
+    }
+    if let Some(object_store_url) = canonical_object_store_url(url)
+        && canonical.as_ref() != Some(&object_store_url)
+    {
+        return try_url(&object_store_url);
+    }
+    None
+}
+
 #[derive(Debug)]
 pub struct DynamicObjectStoreRegistry {
     stores: DashMap<ObjectStoreKey, StoreEntry>,
     runtime: RuntimeHandle,
+    fallback: Option<AmbientObjectStoreFallback>,
 }
 
 impl DynamicObjectStoreRegistry {
     pub fn new(runtime: RuntimeHandle) -> Self {
         let stores: DashMap<ObjectStoreKey, StoreEntry> = DashMap::new();
-        // LocalFileSystem uses blocking file descriptors rather than async network sockets,
-        // so it skips RuntimeAwareObjectStore and preserves GetResultPayload::File directly.
         stores.insert(
             ObjectStoreKey {
                 scheme: "file".to_string(),
                 authority: String::new(),
             },
-            StoreEntry::new(Arc::new(LoggingObjectStore::new(Arc::new(
-                LocalFileSystem::new(),
-            )))),
+            local_file_entry(),
         );
-        Self { stores, runtime }
+        Self {
+            stores,
+            runtime,
+            fallback: None,
+        }
+    }
+
+    /// Creates a dynamic object store registry that falls back to `fallback` on cache
+    /// misses before constructing default dynamic stores.
+    ///
+    /// Unlike [`Self::new`], this intentionally does not pre-insert `file://` so a custom
+    /// `file://` store registered on the fallback registry is preserved.
+    pub fn with_fallback(runtime: RuntimeHandle, fallback: AmbientObjectStoreFallback) -> Self {
+        Self {
+            stores: DashMap::new(),
+            runtime,
+            fallback: Some(fallback),
+        }
     }
 
     /// Returns the multipart upload interface of the object store for the URL,
@@ -165,6 +309,10 @@ impl DynamicObjectStoreRegistry {
 
     fn entry(&self, url: &Url) -> Result<StoreEntry> {
         let key = ObjectStoreKey::new(url);
+        if let Some(entry) = self.stores.get(&key).map(|entry| entry.value().clone()) {
+            return Ok(entry);
+        }
+        let is_local_file = key.is_local_file();
 
         // Use entry API for atomic get-or-insert, dropping the shard guard before returning.
         let entry = {
@@ -172,29 +320,69 @@ impl DynamicObjectStoreRegistry {
                 .entry(key)
                 .or_try_insert_with(|| -> object_store::Result<StoreEntry> {
                     let primary = self.runtime.primary();
-                    let mut multipart = None;
-                    let store = RuntimeAwareObjectStore::try_new(
-                        || {
-                            let (store, store_multipart) = get_dynamic_object_store(url)?;
-                            multipart = store_multipart;
-                            Ok(store)
-                        },
-                        primary.clone(),
-                    )?;
-                    Ok(StoreEntry {
-                        store: Arc::new(store),
-                        multipart: match multipart {
-                            Some(x) => StoreMultipart::Fixed(Arc::new(
-                                RuntimeAwareMultipartStore::new(x, primary.clone()),
-                            )),
-                            None => StoreMultipart::None,
-                        },
-                    })
+                    if let Some(entry) = self.resolve_fallback(url, is_local_file, primary) {
+                        return Ok(entry);
+                    }
+                    create_default_entry(url, is_local_file, primary)
                 })?
                 .clone()
         };
 
         Ok(entry)
+    }
+
+    fn ambient_store_if_registered(&self, url: &Url, primary: &Handle) -> Option<StoreEntry> {
+        let key = ObjectStoreKey::new(url);
+        let entry = self.stores.get(&key).map(|entry| entry.value().clone());
+        match entry {
+            Some(entry) => Some(match entry.multipart {
+                StoreMultipart::Routing(routing) => {
+                    let (store, multipart) = routing.default_store_with_multipart();
+                    StoreEntry {
+                        store,
+                        multipart: StoreMultipart::fixed(multipart),
+                    }
+                }
+                StoreMultipart::Fixed(_) | StoreMultipart::None => entry,
+            }),
+            None => self.resolve_fallback(url, key.is_local_file(), primary),
+        }
+    }
+
+    fn resolve_fallback(
+        &self,
+        url: &Url,
+        is_local_file: bool,
+        primary: &Handle,
+    ) -> Option<StoreEntry> {
+        let fallback = self.fallback.as_ref()?;
+        if std::ptr::addr_eq(std::ptr::from_ref(self), Arc::as_ptr(&fallback.registry)) {
+            return None;
+        }
+        if let Some(parent) = fallback
+            .vended
+            .as_ref()
+            .and_then(|vended| vended.dynamic_registry())
+            .filter(|parent| {
+                std::ptr::addr_eq(Arc::as_ptr(*parent), Arc::as_ptr(&fallback.registry))
+            })
+        {
+            return parent.ambient_store_if_registered(url, primary);
+        }
+        let (matched_url, store) = lookup_generic_fallback(fallback.registry.as_ref(), url)?;
+        let (store, multipart) = if let Some(default) =
+            fallback.vended.as_ref().and_then(|vended| {
+                vended.unwrap_routing_store(fallback.registry.as_ref(), &matched_url, &store)
+            }) {
+            default
+        } else {
+            let multipart = fallback
+                .multipart
+                .as_ref()
+                .and_then(|provider| provider.multipart_store(&matched_url).ok().flatten());
+            (store, multipart)
+        };
+        Some(wrap_entry(is_local_file, store, multipart, primary))
     }
 
     /// Registers an object store together with an optional multipart upload interface.
@@ -205,26 +393,12 @@ impl DynamicObjectStoreRegistry {
         multipart: Option<Arc<dyn MultipartStore>>,
     ) -> Option<Arc<dyn ObjectStore>> {
         let key = ObjectStoreKey::new(url);
-        let entry = if key.is_local_file() {
-            StoreEntry {
-                store,
-                multipart: match multipart {
-                    Some(multipart) => StoreMultipart::Fixed(multipart),
-                    None => StoreMultipart::None,
-                },
-            }
-        } else {
-            let primary = self.runtime.primary();
-            StoreEntry {
-                store: Arc::new(RuntimeAwareObjectStore::new(store, primary.clone())),
-                multipart: match multipart {
-                    Some(multipart) => StoreMultipart::Fixed(Arc::new(
-                        RuntimeAwareMultipartStore::new(multipart, primary.clone()),
-                    )),
-                    None => StoreMultipart::None,
-                },
-            }
-        };
+        let entry = wrap_entry(
+            key.is_local_file(),
+            store,
+            multipart,
+            self.runtime.primary(),
+        );
         self.stores.insert(key, entry).map(|x| x.store)
     }
 
@@ -458,17 +632,38 @@ pub async fn get_http_object_store(url: String) -> object_store::Result<HttpStor
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::execution::object_store::ObjectStoreRegistry;
-    use object_store::ObjectStoreExt;
+    use datafusion::execution::object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry};
     use object_store::memory::InMemory;
+    use object_store::multipart::MultipartStore;
     use object_store::path::Path;
+    use object_store::{GetResultPayload, ObjectStore, ObjectStoreExt};
     use sail_common::runtime::RuntimeHandle;
+    use sail_common_datafusion::catalog::{
+        StorageAccess, StorageCredential, TableStorageCredentials,
+    };
     use url::Url;
 
-    use super::{DynamicObjectStoreRegistry, is_aliyun_oss_url};
+    use super::{
+        AmbientObjectStoreFallback, DynamicObjectStoreRegistry, ObjectStoreKey, is_aliyun_oss_url,
+    };
+    use crate::vended::{
+        ScopedRouteInstall, StorageCredentialFetch, StorageRouteTarget, TableOwnerKey,
+        VendedObjectStores, VendedRegistryTarget, VendedStoreFactory,
+    };
 
     fn test_registry() -> DynamicObjectStoreRegistry {
         DynamicObjectStoreRegistry::new(RuntimeHandle::current())
+    }
+
+    async fn get_bytes(store: &dyn ObjectStore, path: &str) -> Vec<u8> {
+        store
+            .get(&Path::from(path))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec()
     }
 
     #[tokio::test]
@@ -563,8 +758,7 @@ mod tests {
             .complete_multipart(&path, &id, parts)
             .await
             .unwrap();
-        let data = store.get(&path).await.unwrap().bytes().await.unwrap();
-        assert_eq!(data.as_ref(), b"abcd");
+        assert_eq!(get_bytes(store.as_ref(), "table/file").await, b"abcd");
 
         let id = multipart.create_multipart(&path).await.unwrap();
         multipart.abort_multipart(&path, &id).await.unwrap();
@@ -588,5 +782,214 @@ mod tests {
         assert!(!is_aliyun_oss_url(
             &Url::parse("https://bucket.oss-cn-hangzhou.aliyuncs.com/path").unwrap()
         ));
+    }
+
+    fn test_install(prefix_url: &str, credential: StorageCredential) -> ScopedRouteInstall {
+        let target = StorageRouteTarget::from_url(&Url::parse(prefix_url).unwrap()).unwrap();
+        let initial = TableStorageCredentials {
+            credential,
+            expires_at_ms: None,
+            access: StorageAccess::Read,
+        };
+        let fetch: StorageCredentialFetch =
+            Arc::new(|_| Box::pin(async { Err("unused".to_string()) }));
+        ScopedRouteInstall::new(target, initial, fetch)
+    }
+
+    fn test_s3_install(prefix_url: &str) -> ScopedRouteInstall {
+        test_install(
+            prefix_url,
+            StorageCredential::S3 {
+                access_key_id: "key".to_string(),
+                secret_access_key: "secret".to_string(),
+                session_token: None,
+                endpoint: None,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn fallback_dynamic_parent_inherits_ambient_without_vended_leak_or_mutation() {
+        let runtime = RuntimeHandle::current();
+        let parent = Arc::new(DynamicObjectStoreRegistry::new(runtime.clone()));
+
+        let ambient_s3 = Arc::new(InMemory::new());
+        ambient_s3
+            .put(&Path::from("ambient/ok"), "ambient-s3".into())
+            .await
+            .unwrap();
+        let s3_url = Url::parse("s3://bucket/").unwrap();
+        parent.register_store_with_multipart(
+            &s3_url,
+            Arc::clone(&ambient_s3) as Arc<dyn ObjectStore>,
+            Some(Arc::clone(&ambient_s3) as Arc<dyn MultipartStore>),
+        );
+
+        let custom_file = Arc::new(InMemory::new());
+        custom_file
+            .put(&Path::from("local/file"), "custom-file".into())
+            .await
+            .unwrap();
+        parent.register_store(
+            &Url::parse("file:///").unwrap(),
+            Arc::clone(&custom_file) as Arc<dyn ObjectStore>,
+        );
+
+        let vended_store = Arc::new(InMemory::new());
+        vended_store
+            .put(&Path::from("vended/secret"), "secret".into())
+            .await
+            .unwrap();
+        let factory: VendedStoreFactory = {
+            let vended_store = Arc::clone(&vended_store);
+            Arc::new(move |_| Ok(Arc::clone(&vended_store) as Arc<dyn ObjectStore>))
+        };
+        let parent_vended = Arc::new(VendedObjectStores::with_factory(
+            VendedRegistryTarget::Dynamic(Arc::clone(&parent)),
+            factory,
+        ));
+        let owner = TableOwnerKey::new("catalog", ["db"], "tbl", false);
+        parent_vended
+            .install_all(&owner, vec![test_s3_install("s3://bucket/vended/")])
+            .unwrap();
+
+        // Parent sees the vended route.
+        let parent_s3 = parent.get_store(&s3_url).unwrap();
+        assert_eq!(
+            get_bytes(parent_s3.as_ref(), "vended/secret").await,
+            b"secret"
+        );
+
+        let child = DynamicObjectStoreRegistry::with_fallback(
+            runtime,
+            AmbientObjectStoreFallback::new(
+                Arc::clone(&parent) as Arc<dyn ObjectStoreRegistry>,
+                None,
+                Some(Arc::clone(&parent_vended)),
+            ),
+        );
+
+        // Child inherits the ambient S3 store and its multipart interface, without leaking
+        // the parent's vended prefix route.
+        let child_s3 = child.get_store(&s3_url).unwrap();
+        assert_eq!(
+            get_bytes(child_s3.as_ref(), "ambient/ok").await,
+            b"ambient-s3"
+        );
+        assert!(child_s3.get(&Path::from("vended/secret")).await.is_err());
+        assert!(child.multipart_store(&s3_url).unwrap().is_some());
+
+        // Child preserves parent's custom `file://` store.
+        let child_file = child
+            .get_store(&Url::parse("file:///local/file").unwrap())
+            .unwrap();
+        assert_eq!(
+            get_bytes(child_file.as_ref(), "local/file").await,
+            b"custom-file"
+        );
+
+        // Cache misses on child do not mutate the parent registry.
+        let child_only = Url::parse("https://child-only.example.com/data").unwrap();
+        assert!(child.get_store(&child_only).is_ok());
+        assert!(
+            !parent
+                .stores
+                .contains_key(&ObjectStoreKey::new(&child_only))
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_generic_parent_unwraps_vended_and_preserves_local_file_payload() {
+        let runtime = RuntimeHandle::current();
+        let parent = Arc::new(DefaultObjectStoreRegistry::new());
+
+        let ambient_s3 = Arc::new(InMemory::new());
+        ambient_s3
+            .put(&Path::from("ambient/ok"), "ambient-generic".into())
+            .await
+            .unwrap();
+        parent.register_store(
+            &Url::parse("s3://gen-bucket/").unwrap(),
+            Arc::clone(&ambient_s3) as Arc<dyn ObjectStore>,
+        );
+
+        let ambient_azure = Arc::new(InMemory::new());
+        ambient_azure
+            .put(&Path::from("ambient/ok"), "ambient-azure".into())
+            .await
+            .unwrap();
+        parent.register_store(
+            &Url::parse("abfs://container@acct/").unwrap(),
+            Arc::clone(&ambient_azure) as Arc<dyn ObjectStore>,
+        );
+
+        let vended_store = Arc::new(InMemory::new());
+        vended_store
+            .put(&Path::from("vended/secret"), "secret".into())
+            .await
+            .unwrap();
+        let factory: VendedStoreFactory = {
+            let vended_store = Arc::clone(&vended_store);
+            Arc::new(move |_| Ok(Arc::clone(&vended_store) as Arc<dyn ObjectStore>))
+        };
+        let parent_vended = Arc::new(VendedObjectStores::with_factory(
+            VendedRegistryTarget::Generic(Arc::clone(&parent) as Arc<dyn ObjectStoreRegistry>),
+            factory,
+        ));
+        let owner = TableOwnerKey::new("catalog", ["db"], "tbl", false);
+        parent_vended
+            .install_all(&owner, vec![test_s3_install("s3://gen-bucket/vended/")])
+            .unwrap();
+        let azure_owner = TableOwnerKey::new("catalog", ["db"], "azure_tbl", false);
+        parent_vended
+            .install_all(
+                &azure_owner,
+                vec![test_install(
+                    "abfss://container@acct/vended/",
+                    StorageCredential::AzureSas {
+                        token: "sas".to_string(),
+                    },
+                )],
+            )
+            .unwrap();
+
+        let child = DynamicObjectStoreRegistry::with_fallback(
+            runtime,
+            AmbientObjectStoreFallback::new(
+                Arc::clone(&parent) as Arc<dyn ObjectStoreRegistry>,
+                None,
+                Some(parent_vended),
+            ),
+        );
+
+        // Generic parent routing store is unwrapped via `unwrap_routing_store` even through
+        // scheme aliases (`s3a://`, `wasbs://` -> `abfs://`), without leaking vended routes
+        // or wrapping `PrefixRoutingObjectStore`.
+        let child_s3 = child
+            .get_store(&Url::parse("s3a://gen-bucket/ambient/ok").unwrap())
+            .unwrap();
+        assert_eq!(
+            get_bytes(child_s3.as_ref(), "ambient/ok").await,
+            b"ambient-generic"
+        );
+        assert!(child_s3.get(&Path::from("vended/secret")).await.is_err());
+
+        let child_wasbs = child
+            .get_store(&Url::parse("wasbs://container@acct/vended/secret").unwrap())
+            .unwrap();
+        assert_eq!(
+            get_bytes(child_wasbs.as_ref(), "ambient/ok").await,
+            b"ambient-azure"
+        );
+        assert!(child_wasbs.get(&Path::from("vended/secret")).await.is_err());
+        assert!(!child_wasbs.to_string().contains("PrefixRoutingObjectStore"));
+
+        // Default `file://` stays unwrapped so `GetResultPayload::File` is preserved.
+        let cargo_toml = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let file_url = Url::from_file_path(&cargo_toml).unwrap();
+        let file_path = Path::from_url_path(file_url.path()).unwrap();
+        let file_store = child.get_store(&file_url).unwrap();
+        let result = file_store.get(&file_path).await.unwrap();
+        assert!(matches!(result.payload, GetResultPayload::File(_, _)));
     }
 }

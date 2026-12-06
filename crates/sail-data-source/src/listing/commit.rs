@@ -1734,7 +1734,7 @@ mod tests {
     use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 
     use super::*;
-    use crate::listing::staging::Publish;
+    use crate::listing::staging::{MultipartTarget, Publish};
     use crate::listing::testing::{FaultStore, Mode};
 
     const WRITE_ID: Uuid = Uuid::from_u128(1);
@@ -1784,7 +1784,7 @@ mod tests {
             let location = Path::from(path);
             // The file has two parts.
             let mut upload =
-                publisher.upload(&Path::from("table"), write_id, location.clone(), 2, 4);
+                publisher.upload(&Path::from("table"), write_id, location.clone(), 2, 4)?;
             upload.put(Bytes::from_static(data.as_bytes())).await?;
             let publish = upload.finish().await?;
             Ok(StagedFile {
@@ -2555,9 +2555,10 @@ mod tests {
                 // after `complete_multipart` has materialized `table/a.parquet`.
                 if mode == Mode::Multipart {
                     let mut write = TestWrite::new(Mode::Multipart);
+                    let multipart = Arc::new(OkAbortMultipart(Arc::clone(&write.store)));
                     write.publisher = Publisher::Multipart {
                         store: Arc::clone(&write.store) as Arc<dyn ObjectStore>,
-                        multipart: Arc::new(OkAbortMultipart(Arc::clone(&write.store))),
+                        multipart: MultipartTarget::Fixed(multipart),
                         runtime: RuntimeHandle::try_current().ok(),
                     };
                     let old = ["table/_SUCCESS", "table/old.parquet"];
@@ -2678,7 +2679,7 @@ mod tests {
                     async move {
                         let location = resolve_location(&table, rel)?;
                         let mut upload =
-                            publisher.upload(&table, &WRITE_ID, location.clone(), 4, 2);
+                            publisher.upload(&table, &WRITE_ID, location.clone(), 4, 2)?;
                         upload.put(Bytes::from_static(data.as_bytes())).await?;
                         let publish = upload.finish().await?;
                         Ok::<_, DataFusionError>(StagedFile {
@@ -2778,7 +2779,7 @@ mod tests {
             let table = table.clone();
             async move {
                 let location = resolve_location(&table, rel)?;
-                let mut upload = publisher.upload(&table, &WRITE_ID, location.clone(), 4, 2);
+                let mut upload = publisher.upload(&table, &WRITE_ID, location.clone(), 4, 2)?;
                 upload.put(Bytes::from_static(data.as_bytes())).await?;
                 let publish = upload.finish().await?;
                 Ok::<_, DataFusionError>(StagedFile {
@@ -3142,7 +3143,7 @@ mod tests {
                 Path::from("table/a.parquet"),
                 2,
                 4,
-            );
+            )?;
             zombie.put(Bytes::from_static(b"zom")).await?;
             write.commit(vec![a]).await?;
             let committed = vec!["table/_SUCCESS", "table/a.parquet"];

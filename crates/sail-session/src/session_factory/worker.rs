@@ -21,16 +21,14 @@ use crate::session_factory::SessionFactory;
 pub struct WorkerSessionFactory {
     runtime_env: RuntimeEnvFactory,
     config: Arc<AppConfig>,
-    runtime: RuntimeHandle,
 }
 
 impl WorkerSessionFactory {
     pub fn new(config: Arc<AppConfig>, runtime: RuntimeHandle) -> Self {
-        let runtime_env = RuntimeEnvFactory::new(Arc::clone(&config), runtime.clone());
+        let runtime_env = RuntimeEnvFactory::new(Arc::clone(&config), runtime);
         Self {
             runtime_env,
             config,
-            runtime,
         }
     }
 
@@ -112,7 +110,7 @@ impl SessionFactory<()> for WorkerSessionFactory {
             self.runtime_env.create_with_registry(Ok)?;
         Ok(Self::build_session(
             &self.config,
-            &self.runtime,
+            self.runtime_env.runtime(),
             runtime_env,
             multipart,
             registry_target,
