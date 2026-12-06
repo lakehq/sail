@@ -6,6 +6,7 @@ import io
 import json
 import time
 from contextlib import redirect_stdout
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -245,6 +246,7 @@ def dataframe_for(case, spark):
         "cast of a double to decimal to string": lambda: (
             spark.range(1).select(F.lit(0.145).alias("d")).select(F.col("d").cast("decimal(10,2)").cast("string"))
         ),
+        "empty columns": lambda: spark.range(2).select(),
     }
     try:
         return cases[case]()
@@ -314,6 +316,90 @@ def dataframe_error(error, dataframe):
 def dataframe_is_empty(dataframe):
     """Collect the DataFrame and verify that it has no rows."""
     assert dataframe.collect() == []
+
+
+def _format_arrow_value(value) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, bytes):
+        return f"0x{value.hex()}"
+    if isinstance(value, list):
+        return "[" + ", ".join(_format_arrow_value(v) for v in value) + "]"
+    if isinstance(value, tuple):
+        return "(" + ", ".join(_format_arrow_value(v) for v in value) + ")"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{k}: {_format_arrow_value(v)}" for k, v in value.items()) + "}"
+    return str(value)
+
+
+def _assert_arrow_column_types(table, datatable) -> None:
+    import pyarrow as pa  # noqa: PLC0415
+
+    assert isinstance(table, pa.Table)
+    header, *columns = datatable
+    assert header == ["column", "type"]
+    actual = [[field.name, str(field.type)] for field in table.schema]
+    assert actual == columns
+
+
+def _assert_arrow_result(table, datatable, *, ordered: bool) -> None:
+    import pyarrow as pa  # noqa: PLC0415
+
+    assert isinstance(table, pa.Table)
+    expected_header, *expected_rows = datatable
+    assert expected_header == table.column_names
+    columns = [table.column(i).to_pylist() for i in range(table.num_columns)]
+    actual = [[_format_arrow_value(value) for value in row] for row in zip(*columns, strict=True)]
+    if ordered:
+        assert actual == expected_rows
+    else:
+        assert sorted(actual) == sorted(expected_rows)
+
+
+@then("dataframe arrow column types")
+def dataframe_arrow_column_types(datatable, dataframe):
+    """Convert the DataFrame with toArrow() and compare ordered column names and Arrow types."""
+    _assert_arrow_column_types(dataframe.toArrow(), datatable)
+
+
+@then(parsers.re("dataframe arrow result(?P<ordered>( ordered)?)"))
+def dataframe_arrow_result(datatable, ordered, dataframe):
+    """Convert the DataFrame with toArrow() and compare result rows with expected data table."""
+    _assert_arrow_result(dataframe.toArrow(), datatable, ordered=bool(ordered))
+
+
+@then("dataframe arrow is empty")
+def dataframe_arrow_is_empty(dataframe):
+    """Convert the DataFrame with toArrow() and require zero columns and zero rows."""
+    import pyarrow as pa  # noqa: PLC0415
+
+    table = dataframe.toArrow()
+    assert isinstance(table, pa.Table)
+    assert table.num_columns == 0
+    assert table.num_rows == 0
+
+
+@then("query arrow column types")
+def query_arrow_column_types(datatable, query, spark):
+    """Execute the SQL query with toArrow() and compare ordered column names and Arrow types."""
+    _assert_arrow_column_types(spark.sql(query).toArrow(), datatable)
+
+
+@then(parsers.re("query arrow result(?P<ordered>( ordered)?)"))
+def query_arrow_result(datatable, ordered, query, spark):
+    """Execute the SQL query with toArrow() and compare result rows with expected data table."""
+    _assert_arrow_result(spark.sql(query).toArrow(), datatable, ordered=bool(ordered))
+
+
+@then(parsers.parse("query arrow error {error}"))
+def query_arrow_error(error, query, spark):
+    """Execute the SQL query with toArrow() and expect it to fail with an error (regex match)."""
+    with pytest.raises(Exception, match=error):
+        _ = spark.sql(query).toArrow()
 
 
 def assert_schema_tree(df, docstring):
