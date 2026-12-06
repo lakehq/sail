@@ -12,6 +12,7 @@ Every expected value here was measured against Spark JVM 4.2.0 with
 """
 
 import contextlib
+from decimal import Decimal
 
 import pytest
 
@@ -109,3 +110,123 @@ def test_to_arrow_rejects_year_month_interval(arrow_spark):
 def test_to_arrow_struct_field_nullability(arrow_spark):
     table = arrow_spark.sql("SELECT named_struct('a',1,'b',CAST(NULL AS INT)) AS c").toArrow()
     assert str(table.schema.field(0).type) == "struct<a: int32 not null, b: int32>"
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_type", "expected_value"),
+    [
+        pytest.param(
+            "SELECT avg(v) AS c FROM VALUES (CAST(1.00 AS DECIMAL(35, 2))), (CAST(2.00 AS DECIMAL(35, 2))) AS t(v)",
+            "decimal128(38, 6)",
+            Decimal("1.500000"),
+            id="avg_decimal_35_2",
+        ),
+        pytest.param(
+            "SELECT mean(v) AS c FROM VALUES (CAST(1.00 AS DECIMAL(35, 2))), (CAST(2.00 AS DECIMAL(35, 2))) AS t(v)",
+            "decimal128(38, 6)",
+            Decimal("1.500000"),
+            id="mean_decimal_35_2",
+        ),
+        pytest.param(
+            "SELECT avg(v) AS c FROM VALUES (CAST(1.00 AS DECIMAL(38, 2))), (CAST(2.00 AS DECIMAL(38, 2))) AS t(v)",
+            "decimal128(38, 6)",
+            Decimal("1.500000"),
+            id="avg_decimal_38_2",
+        ),
+        pytest.param(
+            "SELECT mean(v) AS c FROM VALUES (CAST(1.00 AS DECIMAL(38, 2))), (CAST(2.00 AS DECIMAL(38, 2))) AS t(v)",
+            "decimal128(38, 6)",
+            Decimal("1.500000"),
+            id="mean_decimal_38_2",
+        ),
+        pytest.param(
+            "SELECT avg(v) AS c FROM VALUES (CAST(0.10 AS DECIMAL(38, 35))), (CAST(0.20 AS DECIMAL(38, 35))) AS t(v)",
+            "decimal128(38, 38)",
+            Decimal("0.15000000000000000000000000000000000000"),
+            id="avg_decimal_38_35",
+        ),
+        pytest.param(
+            "SELECT mean(v) AS c FROM VALUES (CAST(0.10 AS DECIMAL(38, 35))), (CAST(0.20 AS DECIMAL(38, 35))) AS t(v)",
+            "decimal128(38, 38)",
+            Decimal("0.15000000000000000000000000000000000000"),
+            id="mean_decimal_38_35",
+        ),
+        pytest.param(
+            "SELECT avg(v) AS c FROM VALUES (CAST(0.10 AS DECIMAL(38, 38))), (CAST(0.20 AS DECIMAL(38, 38))) AS t(v)",
+            "decimal128(38, 38)",
+            Decimal("0.15000000000000000000000000000000000000"),
+            id="avg_decimal_38_38",
+        ),
+        pytest.param(
+            "SELECT mean(v) AS c FROM VALUES (CAST(0.10 AS DECIMAL(38, 38))), (CAST(0.20 AS DECIMAL(38, 38))) AS t(v)",
+            "decimal128(38, 38)",
+            Decimal("0.15000000000000000000000000000000000000"),
+            id="mean_decimal_38_38",
+        ),
+        pytest.param(
+            "SELECT avg(DISTINCT v) AS c FROM VALUES "
+            "(CAST(1.00 AS DECIMAL(38, 2))), (CAST(2.00 AS DECIMAL(38, 2))), "
+            "(CAST(2.00 AS DECIMAL(38, 2))), (CAST(NULL AS DECIMAL(38, 2))) AS t(v)",
+            "decimal128(38, 6)",
+            Decimal("1.500000"),
+            id="avg_distinct_decimal_38_2",
+        ),
+        pytest.param(
+            "SELECT CASE "
+            "WHEN (SELECT count(*) FROM VALUES (1), (2) AS c(x)) > 1 "
+            "THEN (SELECT avg(v) FROM VALUES (CAST(1.00 AS DECIMAL(38, 2))), (CAST(3.00 AS DECIMAL(38, 2))) AS t1(v)) "
+            "ELSE (SELECT avg(v) FROM VALUES (CAST(10.00 AS DECIMAL(38, 2))), (CAST(20.00 AS DECIMAL(38, 2))) AS t2(v)) "
+            "END AS c",
+            "decimal128(38, 6)",
+            Decimal("2.000000"),
+            id="case_when_scalar_subquery_avg_decimal_38_2",
+        ),
+    ],
+)
+def test_to_arrow_bounded_decimal_avg(arrow_spark, query, expected_type, expected_value):
+    """High-precision decimal `avg()` stays within `DECIMAL(38, 38)` on `toArrow()`."""
+    table = arrow_spark.sql(query).toArrow()
+    assert str(table.schema.field(0).type) == expected_type
+    assert table.column(0)[0].as_py() == expected_value
+
+
+@pytest.mark.parametrize("precision", [28, 38], ids=["decimal_28_2", "decimal_38_2"])
+def test_to_arrow_window_avg_over_sum_decimal(arrow_spark, precision):
+    """TPC-DS Q47/Q53/Q57/Q63/Q89 pattern: `avg(sum(v)) OVER (...)` on high-precision decimals."""
+    table = arrow_spark.sql(
+        f"""
+        SELECT
+          k,
+          avg(sum_v) OVER (PARTITION BY p) AS avg_sum
+        FROM (
+          SELECT p, k, sum(v) AS sum_v
+          FROM VALUES
+            ('p1', 'k1', CAST(1.00 AS DECIMAL({precision}, 2))),
+            ('p1', 'k1', CAST(2.00 AS DECIMAL({precision}, 2))),
+            ('p1', 'k2', CAST(5.00 AS DECIMAL({precision}, 2)))
+            AS t(p, k, v)
+          GROUP BY p, k
+        ) s
+        ORDER BY k
+        """
+    ).toArrow()
+    assert str(table.schema.field("avg_sum").type) == "decimal128(38, 6)"
+    assert table.column("avg_sum").to_pylist() == [Decimal("4.000000"), Decimal("4.000000")]
+
+
+def test_to_arrow_describe_and_summary_decimal_38_2(arrow_spark):
+    """`describe()` and `summary()` on `DECIMAL(38, 2)` convert cleanly via `toArrow()`."""
+    df = arrow_spark.sql("SELECT CAST(v AS DECIMAL(38, 2)) AS v FROM VALUES (1.00), (2.00), (3.00) AS t(v)")
+    describe_table = df.describe("v").toArrow()
+    describe_map = dict(zip(describe_table.column("summary").to_pylist(), describe_table.column("v").to_pylist()))
+    assert describe_map["count"] == "3"
+    assert describe_map["mean"] == "2.000000"
+
+    summary_table = df.summary("count", "mean", "min", "max").toArrow()
+    summary_map = dict(zip(summary_table.column("summary").to_pylist(), summary_table.column("v").to_pylist()))
+    assert summary_map == {
+        "count": "3",
+        "mean": "2.000000",
+        "min": "1.00",
+        "max": "3.00",
+    }
