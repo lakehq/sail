@@ -970,6 +970,10 @@ fn fill_directory_root_path(mut path: String) -> Result<String> {
 }
 
 pub fn resolve_listing_writer_url(path: String) -> Result<Url> {
+    let path = match hadoop_local_uri_path(&path) {
+        Some(local) => format!("file://{}", local.replace('%', "%25").replace('#', "%23")),
+        None => path,
+    };
     let path = fill_directory_root_path(path)?;
     let Ok(GlobUrl { mut base, glob }) = GlobUrl::parse(&path)?.one() else {
         return plan_err!("exactly one URL should be provided for writing: {path}");
@@ -1507,6 +1511,21 @@ mod tests {
         let url = resolve_table_url("file:/tmp/table%20name".into())?;
         assert_eq!(url, resolve_table_url("file:///tmp/table%20name".into())?);
         assert_eq!(url.as_str(), "file:///tmp/table%20name/");
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_listing_writer_url_preserves_literal_hadoop_file_escapes() -> Result<()> {
+        let url = resolve_listing_writer_url("file:/tmp/glue%20dataset".into())?;
+        assert_eq!(url.as_str(), "file:///tmp/glue%2520dataset/");
+        assert_eq!(url, resolve_base_directory_url("file:/tmp/glue%20dataset")?);
+
+        let hash_url = resolve_listing_writer_url("file:/tmp/glue#dataset".into())?;
+        assert_eq!(hash_url.as_str(), "file:///tmp/glue%23dataset/");
+        assert_eq!(
+            hash_url,
+            resolve_base_directory_url("file:/tmp/glue#dataset")?
+        );
         Ok(())
     }
 
