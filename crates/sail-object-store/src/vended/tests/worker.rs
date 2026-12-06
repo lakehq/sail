@@ -7,14 +7,19 @@ use datafusion::execution::object_store::ObjectStoreRegistry;
 use futures::StreamExt;
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
-use sail_common_datafusion::catalog::StorageAccess;
+use sail_common_datafusion::catalog::{
+    S3Endpoint, StorageAccess, StorageCredential, TableStorageCredentials,
+};
 use url::Url;
 
-use super::{age, counting_fetch, provider_stores, registry, s3_credentials, session_fetch};
-use crate::vended::credentials::{FAILURE_BACKOFF, FETCH_TIMEOUT};
+use super::{
+    age, counting_fetch, now_ms, provider_stores, registry, s3_credentials, session_fetch,
+};
+use crate::vended::credentials::{FAILURE_BACKOFF, FETCH_TIMEOUT, REFRESH_INTERVAL};
 use crate::vended::{
-    SessionStorageCredentialFetch, StorageCredentialsError, StorageCredentialsRequest,
-    StorageRoute, StorageRoutes, VendedObjectStores,
+    RouteCachePolicy, RouteCacheScope, RouteReadToken, SessionStorageCredentialFetch,
+    StorageCredentialsError, StorageCredentialsRequest, StorageRoute, StorageRoutes,
+    VendedObjectStores,
 };
 
 #[tokio::test]
@@ -766,4 +771,238 @@ async fn global_not_issued_pruning_does_not_preserve_expired_write_overlay_on_re
         )
         .unwrap();
     assert_eq!(route_for(&driver, "table_a").write_not_issued, None);
+}
+
+#[track_caller]
+fn assert_route_epoch(policy: &RouteCachePolicy, expected_epoch: u64) {
+    assert!(
+        matches!(
+            policy,
+            RouteCachePolicy::Scoped(RouteCacheScope::Route {
+                token: RouteReadToken {
+                    credential_epoch,
+                    ..
+                },
+                ..
+            }) if *credential_epoch == expected_epoch
+        ),
+        "expected route epoch {expected_epoch}, got {policy:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn driver_on_change_storage_changed_and_worker_cold_bypass_lifecycle() {
+    let location = Url::parse("memory:///warehouse/cache_iso").unwrap();
+    let file_path = Path::from("warehouse/cache_iso/part-0.parquet");
+    let long_expiry = now_ms() + 3_600_000;
+    let (catalog, _) = counting_fetch(Some(long_expiry));
+    let driver = provider_stores();
+    let driver_registry = registry();
+
+    driver
+        .install(
+            &driver_registry,
+            &location,
+            "table",
+            s3_credentials("k1", Some(now_ms() + 60_000)),
+            catalog.clone(),
+        )
+        .unwrap();
+    let v1 = driver.routes().unwrap();
+    assert_eq!(v1.version, 1);
+
+    assert_route_epoch(&driver.read_route_cache_policy(&location, &file_path), 1);
+
+    // 1. Worker starts cold (`Bypass`) before first I/O, then moves to `Scoped(epoch 1)` after I/O.
+    let worker = provider_stores();
+    let worker_registry = registry();
+    let fetch = session_fetch(&driver);
+    worker.apply_routes(&worker_registry, &v1, &fetch).unwrap();
+    assert_eq!(
+        worker.read_route_cache_policy(&location, &file_path),
+        RouteCachePolicy::Bypass
+    );
+    let worker_store = worker_registry.get_store(&location).unwrap();
+    let _ = worker_store.get(&file_path).await;
+    let worker_policy_1 = worker.read_route_cache_policy(&location, &file_path);
+    assert_route_epoch(&worker_policy_1, 1);
+
+    // 2. Driver `fetch()` rotating k1 -> Read-1 fires `on_change`, bumping driver epoch 1 -> 2
+    //    AND bumping `routes_version` so workers replace the route on the next `apply_routes`.
+    age(REFRESH_INTERVAL).await;
+    let req = StorageCredentialsRequest {
+        token: Arc::from(v1.token.as_slice()),
+        owner: "table".to_string(),
+        location: location.to_string(),
+        access: StorageAccess::Read,
+    };
+    let refreshed = driver.credentials(&req).await.unwrap();
+    assert_eq!(refreshed, s3_credentials("Read-1", Some(long_expiry)));
+    assert_eq!(driver.routes_version(), 2);
+    assert_route_epoch(&driver.read_route_cache_policy(&location, &file_path), 2);
+
+    let v2 = driver.routes().unwrap();
+    assert_eq!(v2.version, 2);
+    worker.apply_routes(&worker_registry, &v2, &fetch).unwrap();
+    assert_eq!(
+        worker.read_route_cache_policy(&location, &file_path),
+        RouteCachePolicy::Bypass
+    );
+    let _ = worker_store.get(&file_path).await;
+    let worker_policy_2 = worker.read_route_cache_policy(&location, &file_path);
+    assert!(matches!(worker_policy_2, RouteCachePolicy::Scoped(_)));
+    assert_ne!(worker_policy_2, worker_policy_1);
+
+    // 3. `install_all` reuse with shorter-TTL different cred bumps epoch & version;
+    //    with identical unexpired cred leaves epoch & version unchanged;
+    //    with expired incoming cred preserves the live route (epoch & version unchanged),
+    //    while an already-expired route stays in `Bypass`.
+    driver
+        .install_all(
+            &driver_registry,
+            "table",
+            vec![(
+                location.clone(),
+                s3_credentials("shorter-ttl-key", Some(now_ms() + 900_000)),
+                catalog.clone(),
+            )],
+        )
+        .unwrap();
+    assert_eq!(driver.routes_version(), 3);
+    assert_route_epoch(&driver.read_route_cache_policy(&location, &file_path), 3);
+
+    driver
+        .install_all(
+            &driver_registry,
+            "table",
+            vec![(
+                location.clone(),
+                s3_credentials("shorter-ttl-key", Some(now_ms() + 1_800_000)),
+                catalog.clone(),
+            )],
+        )
+        .unwrap();
+    assert_eq!(driver.routes_version(), 3);
+
+    driver
+        .install_all(
+            &driver_registry,
+            "table",
+            vec![(
+                location.clone(),
+                s3_credentials("expired-incoming", Some(now_ms() - 1)),
+                catalog.clone(),
+            )],
+        )
+        .unwrap();
+    assert_eq!(driver.routes_version(), 3);
+    assert_route_epoch(&driver.read_route_cache_policy(&location, &file_path), 3);
+
+    driver
+        .install(
+            &driver_registry,
+            &location,
+            "table",
+            s3_credentials("expired-initial", Some(now_ms() - 1)),
+            catalog.clone(),
+        )
+        .unwrap();
+    let expired_version = driver.routes_version();
+    assert_eq!(
+        driver.read_route_cache_policy(&location, &file_path),
+        RouteCachePolicy::Bypass
+    );
+    driver
+        .install_all(
+            &driver_registry,
+            "table",
+            vec![(
+                location.clone(),
+                s3_credentials("expired-incoming-again", Some(now_ms() - 1)),
+                catalog.clone(),
+            )],
+        )
+        .unwrap();
+    assert_eq!(driver.routes_version(), expired_version);
+    assert_eq!(
+        driver.read_route_cache_policy(&location, &file_path),
+        RouteCachePolicy::Bypass
+    );
+
+    // 4. `Arc::ptr_eq` guard: a refresh completing on a superseded `SessionCredentials`
+    //    must NOT bump `routes_version` of the newer route.
+    driver
+        .install(
+            &driver_registry,
+            &location,
+            "table",
+            s3_credentials("superseded-k", Some(now_ms() + 60_000)),
+            catalog.clone(),
+        )
+        .unwrap();
+    let old_creds = driver
+        .session()
+        .routes
+        .values()
+        .find(|r| r.location == location)
+        .and_then(|r| r.credentials.clone())
+        .unwrap();
+    driver
+        .install(
+            &driver_registry,
+            &location,
+            "table",
+            s3_credentials("replacement-k", Some(long_expiry)),
+            catalog.clone(),
+        )
+        .unwrap();
+    let version_after_replace = driver.routes_version();
+    age(REFRESH_INTERVAL).await;
+    let stale_refreshed = old_creds.get(StorageAccess::Read).await.unwrap();
+    assert_ne!(
+        stale_refreshed.credential,
+        s3_credentials("superseded-k", Some(long_expiry)).credential
+    );
+    assert_eq!(driver.routes_version(), version_after_replace);
+
+    // 5. `storage_changed` during refresh immediately marks `CredentialCacheState` invalidated,
+    //    forcing `Bypass` even for direct path queries.
+    let changed_endpoint_fetch: crate::vended::StorageCredentialFetch = Arc::new(move |_| {
+        Box::pin(async move {
+            Ok(TableStorageCredentials {
+                credential: StorageCredential::S3 {
+                    access_key_id: "new-ep-key".to_string(),
+                    secret_access_key: "secret".to_string(),
+                    session_token: None,
+                    endpoint: Some(S3Endpoint {
+                        url: "http://127.0.0.1:9999".to_string(),
+                        region: Some("us-east-1".to_string()),
+                        path_style_access: Some(true),
+                    }),
+                },
+                expires_at_ms: Some(long_expiry),
+                access: StorageAccess::Read,
+            })
+        })
+    });
+    driver
+        .install(
+            &driver_registry,
+            &location,
+            "table",
+            s3_credentials("before-ep-change", Some(now_ms() + 60_000)),
+            changed_endpoint_fetch,
+        )
+        .unwrap();
+    assert!(matches!(
+        driver.read_route_cache_policy(&location, &file_path),
+        RouteCachePolicy::Scoped(_)
+    ));
+    age(REFRESH_INTERVAL).await;
+    // `get_fresh()` triggers `fetch()`, which sees the different endpoint and marks invalidated.
+    let _ = driver.credentials(&req).await;
+    assert_eq!(
+        driver.read_route_cache_policy(&location, &file_path),
+        RouteCachePolicy::Bypass
+    );
 }

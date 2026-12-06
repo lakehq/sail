@@ -38,7 +38,7 @@ use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use object_store::ObjectStore;
-use sail_cache::scope::{scoped_listing_url, scoped_path};
+use sail_cache::scope::{is_vended_bypass_table_ref, scoped_listing_url, try_scoped_path};
 use sail_common_datafusion::datasource::create_sort_order;
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
@@ -611,26 +611,30 @@ async fn do_collect_statistics_and_ordering(
     let file_schema = source.config().schema.file_schema();
     let schema_fingerprint = Arc::new(SchemaFingerprint::from_schema(file_schema.as_ref()));
     let file_statistic_cache = ctx.runtime_env().cache_manager.get_file_statistic_cache();
-    let cache_key = TableScopedPath {
-        table: Some(statistics_cache_table_ref(
+    let stats_table = file_statistic_cache.as_ref().and_then(|_| {
+        statistics_cache_table_ref(
             part_file.table_reference.as_ref(),
             file_schema.as_ref(),
             source.config().read_format.statistics_field_matching(),
-        )),
-        // Scope the path explicitly, since the store in the table reference above depends on
-        // DataFusion's `pruned_partition_list` copying it from the scoped listing URL.
-        path: scoped_path(object_store_url, ctx, &meta.location),
-    };
+        )
+    });
 
-    if let Some(cached) = file_statistic_cache
-        .as_ref()
-        .and_then(|x| x.get(&cache_key))
+    if let (Some(cache), Some(table)) = (file_statistic_cache.as_ref(), stats_table.as_ref())
+        && let Some(path) = try_scoped_path(object_store_url, ctx, &meta.location)
     {
-        // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
-        if cached.is_valid_for(meta, &schema_fingerprint)
-            && cached.statistics.column_statistics.len() == file_schema.fields().len()
-        {
-            return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
+        let pre_key = TableScopedPath {
+            table: Some(table.clone()),
+            // Scope the path explicitly, since the store in the table reference above depends on
+            // DataFusion's `pruned_partition_list` copying it from the scoped listing URL.
+            path,
+        };
+        if let Some(cached) = cache.get(&pre_key) {
+            // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
+            if cached.is_valid_for(meta, &schema_fingerprint)
+                && cached.statistics.column_statistics.len() == file_schema.fields().len()
+            {
+                return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
+            }
         }
     }
 
@@ -648,17 +652,23 @@ async fn do_collect_statistics_and_ordering(
         .await?;
     let statistics = Arc::new(file_meta.statistics);
 
-    file_statistic_cache.as_ref().map(|x| {
-        x.put(
-            &cache_key,
+    if let (Some(cache), Some(table)) = (file_statistic_cache.as_ref(), stats_table)
+        && let Some(path) = try_scoped_path(object_store_url, ctx, &meta.location)
+    {
+        let post_key = TableScopedPath {
+            table: Some(table),
+            path,
+        };
+        cache.put(
+            &post_key,
             CachedFileMetadata::new(
                 meta.clone(),
                 schema_fingerprint,
                 Arc::clone(&statistics),
                 file_meta.ordering.clone(),
             ),
-        )
-    });
+        );
+    }
 
     Ok((statistics, file_meta.ordering))
 }
@@ -667,7 +677,10 @@ fn statistics_cache_table_ref(
     table: Option<&datafusion_common::TableReference>,
     schema: &arrow::datatypes::Schema,
     matching: StructFieldMatching,
-) -> datafusion_common::TableReference {
+) -> Option<datafusion_common::TableReference> {
+    if is_vended_bypass_table_ref(table) {
+        return None;
+    }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
 
     std::hash::Hash::hash(&matching, &mut hasher);
@@ -681,10 +694,10 @@ fn statistics_cache_table_ref(
         .map(ToString::to_string)
         .unwrap_or_else(|| "listing".to_string());
 
-    datafusion_common::TableReference::bare(format!(
+    Some(datafusion_common::TableReference::bare(format!(
         "{table}_{:016x}",
         std::hash::Hasher::finish(&hasher)
-    ))
+    )))
 }
 
 async fn get_files_with_limit(

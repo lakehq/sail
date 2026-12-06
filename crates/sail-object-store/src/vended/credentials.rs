@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -57,9 +58,79 @@ fn credential_error_message(error: object_store::Error) -> String {
     }
 }
 
+/// Sentinel `expires_at_ms` value indicating no expiry enforcement in [`CredentialCacheState`].
+const NO_EXPIRY_MS: i64 = i64::MAX;
+
+/// Callback invoked when a [`VendedCredentialProvider`] replaces an existing credential during `fetch`.
+pub(super) type CredentialChangeCallback = Arc<dyn Fn() + Send + Sync>;
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|x| i64::try_from(x.as_millis()).ok())
+        .unwrap_or(i64::MAX)
+}
+
+/// Lock-free, tear-free credential cache validity and epoch state shared with
+/// [`super::routing::PrefixRoutingObjectStore`].
+#[derive(Debug)]
+pub(super) struct CredentialCacheState {
+    epoch: AtomicU64,
+    expires_at_ms: AtomicI64,
+    invalidated: AtomicBool,
+}
+
+impl CredentialCacheState {
+    fn new(epoch: u64, expires_at_ms: i64) -> Self {
+        Self {
+            epoch: AtomicU64::new(epoch),
+            expires_at_ms: AtomicI64::new(expires_at_ms),
+            invalidated: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn mark_invalidated(&self) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_invalidated(&self) -> bool {
+        self.invalidated.load(Ordering::Acquire)
+    }
+
+    /// Returns the live credential epoch when the credential is initialized, non-expired,
+    /// and not invalidated, or `None` when caches must be bypassed.
+    pub(super) fn live_epoch(&self, now_ms: &mut Option<i64>) -> Option<u64> {
+        if self.invalidated.load(Ordering::Acquire) {
+            return None;
+        }
+        // Tear-free reader order: load `expires_at_ms` BEFORE `epoch` (paired with writer
+        // storing `epoch` BEFORE `expires_at_ms`), so a reader can never pair a new valid
+        // expiry with an old expired epoch.
+        let exp = self.expires_at_ms.load(Ordering::Acquire);
+        let epoch = self.epoch.load(Ordering::Acquire);
+        if epoch == 0 {
+            return None;
+        }
+        if exp != NO_EXPIRY_MS {
+            let now = *now_ms.get_or_insert_with(now_unix_ms);
+            if now >= exp {
+                return None;
+            }
+        }
+        Some(epoch)
+    }
+}
+
 /// A credential of an object store that is created from a storage credential.
-pub(super) trait VendedCredential: Sized + Send + Sync + 'static {
+pub(super) trait VendedCredential: Sized + PartialEq + Send + Sync + 'static {
     fn try_from_credential(credential: StorageCredential) -> Option<Self>;
+    /// Whether this credential carries a vended secret refreshed via [`VendedCredentialProvider`].
+    /// Ambient endpoint-only routes (such as `StorageCredential::S3Environment`) return `false`
+    /// so they never enter a permanent expired-bypass state.
+    fn has_vended_secret(&self) -> bool {
+        true
+    }
 }
 
 impl VendedCredential for AwsCredential {
@@ -120,6 +191,20 @@ impl VendedCredential for StorageCredential {
     fn try_from_credential(credential: StorageCredential) -> Option<Self> {
         Some(credential)
     }
+
+    fn has_vended_secret(&self) -> bool {
+        !matches!(self, Self::S3Environment { .. })
+    }
+}
+
+fn encode_expiry<C: VendedCredential>(current: &CurrentCredential<C>) -> i64 {
+    if !current.credential.has_vended_secret() {
+        return NO_EXPIRY_MS;
+    }
+    match current.expires_at_ms {
+        Some(ms) => ms.min(NO_EXPIRY_MS - 1),
+        None => NO_EXPIRY_MS,
+    }
 }
 
 struct CurrentCredential<C> {
@@ -131,11 +216,7 @@ struct CurrentCredential<C> {
 impl<C> CurrentCredential<C> {
     /// Returns the time until the credential expires, or nothing if it does not expire.
     fn remaining(&self) -> Option<Duration> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|x| i64::try_from(x.as_millis()).ok())
-            .unwrap_or(i64::MAX);
+        let now = now_unix_ms();
         self.expires_at_ms.map(|expires_at_ms| {
             Duration::from_millis(u64::try_from(expires_at_ms.saturating_sub(now)).unwrap_or(0))
         })
@@ -160,6 +241,7 @@ impl<C> CurrentCredential<C> {
 struct CredentialState<C> {
     fetch: StorageCredentialFetch,
     current: Option<CurrentCredential<C>>,
+    epoch: u64,
     /// The time and the error of the last fetch, if it failed.
     failure: Option<(tokio::time::Instant, String)>,
 }
@@ -174,9 +256,40 @@ impl<C> CredentialState<C> {
     }
 }
 
+impl<C: VendedCredential> CredentialState<C> {
+    /// Updates the current credential and publishes the new epoch and expiry to `cache_state`
+    /// in tear-free writer order (`epoch` BEFORE `expires_at_ms`).
+    ///
+    /// Returns `(changed, replaced_existing)`.
+    fn set_current(
+        &mut self,
+        new_current: CurrentCredential<C>,
+        cache_state: &CredentialCacheState,
+    ) -> (bool, bool) {
+        let prev_was_some = self.current.is_some();
+        let changed = match self.current.as_ref() {
+            None => true,
+            Some(existing) if existing.is_expired() => true,
+            Some(existing) => existing.credential.as_ref() != new_current.credential.as_ref(),
+        };
+        if changed {
+            self.epoch = self.epoch.saturating_add(1);
+            cache_state.epoch.store(self.epoch, Ordering::Release);
+        }
+        cache_state
+            .expires_at_ms
+            .store(encode_expiry(&new_current), Ordering::Release);
+        self.current = Some(new_current);
+        self.failure = None;
+        (changed, prev_was_some && changed)
+    }
+}
+
 pub(super) struct CredentialSource<C> {
     access: StorageAccess,
     state: Mutex<CredentialState<C>>,
+    cache_state: Arc<CredentialCacheState>,
+    on_change: Option<CredentialChangeCallback>,
     /// Held while the credential is fetched, so that it is fetched once at a time.
     pub(super) refresh: Arc<tokio::sync::Mutex<()>>,
 }
@@ -216,19 +329,25 @@ impl<C: VendedCredential> CredentialSource<C> {
                 FETCH_TIMEOUT.as_secs()
             )),
         };
-        let mut state = self.state();
-        match fetched {
-            Ok(fetched) => {
-                let credential = (Arc::clone(&fetched.credential), fetched.expires_at_ms);
-                state.current = Some(fetched);
-                state.failure = None;
-                Ok(credential)
+        let (result, notify) = {
+            let mut state = self.state();
+            match fetched {
+                Ok(fetched) => {
+                    let credential = (Arc::clone(&fetched.credential), fetched.expires_at_ms);
+                    let (_changed, replaced_existing) =
+                        state.set_current(fetched, &self.cache_state);
+                    (Ok(credential), replaced_existing)
+                }
+                Err(message) => {
+                    state.failure = Some((tokio::time::Instant::now(), message.clone()));
+                    (Err(credential_error(message)), false)
+                }
             }
-            Err(message) => {
-                state.failure = Some((tokio::time::Instant::now(), message.clone()));
-                Err(credential_error(message))
-            }
+        };
+        if notify && let Some(on_change) = &self.on_change {
+            on_change();
         }
+        result
     }
 }
 
@@ -247,26 +366,73 @@ impl<C> Clone for VendedCredentialProvider<C> {
 }
 
 impl<C: VendedCredential> VendedCredentialProvider<C> {
-    pub(super) fn try_new(
+    fn from_current(
         access: StorageAccess,
-        initial: Option<TableStorageCredentials>,
+        current: Option<CurrentCredential<C>>,
         fetch: StorageCredentialFetch,
-    ) -> Result<Self> {
-        let current = initial
-            .map(CredentialSource::current)
-            .transpose()
-            .map_err(credential_error)?;
-        Ok(Self {
+        on_change: Option<CredentialChangeCallback>,
+    ) -> Self {
+        let (epoch, expires_at_ms) = match current.as_ref() {
+            Some(cur) => (1, encode_expiry(cur)),
+            None => (0, NO_EXPIRY_MS),
+        };
+        Self {
             source: Arc::new(CredentialSource {
                 access,
                 state: Mutex::new(CredentialState {
                     fetch,
                     current,
+                    epoch,
                     failure: None,
                 }),
+                cache_state: Arc::new(CredentialCacheState::new(epoch, expires_at_ms)),
+                on_change,
                 refresh: Arc::new(tokio::sync::Mutex::new(())),
             }),
-        })
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_new(
+        access: StorageAccess,
+        initial: Option<TableStorageCredentials>,
+        fetch: StorageCredentialFetch,
+    ) -> Result<Self> {
+        Self::try_new_with_on_change(access, initial, fetch, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_new_with_on_change(
+        access: StorageAccess,
+        initial: Option<TableStorageCredentials>,
+        fetch: StorageCredentialFetch,
+        on_change: Option<CredentialChangeCallback>,
+    ) -> Result<Self> {
+        let current = initial
+            .map(CredentialSource::current)
+            .transpose()
+            .map_err(credential_error)?;
+        Ok(Self::from_current(access, current, fetch, on_change))
+    }
+
+    pub(super) fn cache_state(&self) -> Arc<CredentialCacheState> {
+        Arc::clone(&self.source.cache_state)
+    }
+}
+
+impl VendedCredentialProvider<StorageCredential> {
+    pub(super) fn new_storage(
+        access: StorageAccess,
+        initial: Option<TableStorageCredentials>,
+        fetch: StorageCredentialFetch,
+        on_change: Option<CredentialChangeCallback>,
+    ) -> Self {
+        let current = initial.map(|credentials| CurrentCredential {
+            credential: Arc::new(credentials.credential),
+            expires_at_ms: credentials.expires_at_ms,
+            fetched_at: tokio::time::Instant::now(),
+        });
+        Self::from_current(access, current, fetch, on_change)
     }
 }
 
@@ -356,16 +522,18 @@ impl<C: VendedCredential> VendedCredentialProvider<C> {
         self.source.state().fetch = fetch;
     }
 
-    /// Updates the cached credential in place when `credentials` is valid and at least
-    /// as fresh as the currently cached credential.
+    /// Updates the cached credential in place and returns `true` when the active
+    /// credential changed (advancing the cache epoch).
     ///
-    /// Returns `true` when the active credential changed (including replacing a missing
-    /// or expired credential), and `false` when the cached credential was left unchanged
-    /// or refreshed with the same credential value.
-    fn update_if_newer(&self, credentials: TableStorageCredentials) -> bool
-    where
-        C: PartialEq,
-    {
+    /// - Returns `false` when `credentials` is already expired or unusable for this
+    ///   credential type, preserving any valid refreshed credential while keeping an
+    ///   already-expired route expired so the next I/O triggers a refresh.
+    /// - Always accepts and replaces the credential when missing, expired, or carrying
+    ///   different unexpired credential material (even when the incoming TTL is shorter),
+    ///   advancing the cache epoch and returning `true`.
+    /// - When the same unexpired credential is presented, updates expiry in place when
+    ///   fresher without bumping the cache epoch and returns `false`.
+    pub(super) fn update_if_newer(&self, credentials: TableStorageCredentials) -> bool {
         let Ok(new_current) = CredentialSource::<C>::current(credentials) else {
             return false;
         };
@@ -373,23 +541,24 @@ impl<C: VendedCredential> VendedCredentialProvider<C> {
             return false;
         }
         let mut state = self.source.state();
-        let (should_replace, changed) = match state.current.as_ref() {
-            None => (true, true),
-            Some(existing) if existing.is_expired() => (true, true),
-            Some(existing) => {
-                let fresher = match (new_current.expires_at_ms, existing.expires_at_ms) {
-                    (Some(new_exp), Some(old_exp)) => new_exp >= old_exp,
-                    _ => true,
-                };
-                let diff = existing.credential.as_ref() != new_current.credential.as_ref();
-                (fresher, fresher && diff)
+        let should_replace = match state.current.as_ref() {
+            None => true,
+            Some(existing) if existing.is_expired() => true,
+            Some(existing) if existing.credential.as_ref() != new_current.credential.as_ref() => {
+                true
             }
+            Some(existing) => match (new_current.expires_at_ms, existing.expires_at_ms) {
+                (Some(new_exp), Some(old_exp)) => new_exp >= old_exp,
+                (Some(_), None) | (None, None) => true,
+                (None, Some(_)) => false,
+            },
         };
         if should_replace {
-            state.current = Some(new_current);
-            state.failure = None;
+            let (changed, _) = state.set_current(new_current, &self.source.cache_state);
+            changed
+        } else {
+            false
         }
-        changed
     }
 }
 
@@ -441,6 +610,7 @@ impl<C: VendedCredential> CredentialProvider for VendedCredentialAdapter<C> {
         if let Some(expected) = &self.expected_kind
             && !credential.is_for_storage_of(expected)
         {
+            self.inner.cache_state().mark_invalidated();
             return Err(credential_error(
                 "the storage credential is for another storage than before".to_string(),
             ));
@@ -535,15 +705,15 @@ impl SessionCredentials {
         self.write.set_fetch(fetch);
     }
 
-    /// Updates cached initial credentials in place and returns whether any active
-    /// credential changed.
+    /// Updates cached initial credentials in place and returns `true` when any active
+    /// credential changed (advancing its cache epoch).
     pub(super) fn update_initial(&self, initial: TableStorageCredentials) -> bool {
-        let read_changed = self.read.update_if_newer(initial.clone());
-        let write_changed = if initial.access == StorageAccess::ReadWrite {
-            self.write.update_if_newer(initial)
+        if initial.access == StorageAccess::ReadWrite {
+            let read_changed = self.read.update_if_newer(initial.clone());
+            let write_changed = self.write.update_if_newer(initial);
+            read_changed || write_changed
         } else {
-            false
-        };
-        read_changed || write_changed
+            self.read.update_if_newer(initial)
+        }
     }
 }

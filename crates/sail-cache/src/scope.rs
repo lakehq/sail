@@ -12,15 +12,17 @@
 //! entries, even though the caches themselves can be shared across sessions.
 //!
 //! When a session has active catalog-vended storage routes registered in [`VendedObjectStores`],
-//! the scope also incorporates the active route's [`RouteCacheScope`] (session store instance,
-//! routing store, and route sequence / subtree). That isolates cache entries across sessions
-//! holding different credentials or permissions, prevents cross-endpoint collisions when two
-//! tables share a bucket name on different endpoints, and immediately invalidates stale entries
-//! when a route is replaced or evicted while leaving ambient (non-vended) sessions on the shared
-//! URL scope with zero extra allocation.
+//! the scope also incorporates the active route's [`RouteCachePolicy`] (session store instance,
+//! routing store, route sequence, and live credential epoch / subtree). That isolates cache
+//! entries across sessions holding different credentials or permissions, prevents cross-endpoint
+//! collisions when two tables share a bucket name on different endpoints, immediately invalidates
+//! stale entries on credential rotation, expiry, or route replacement, and bypasses caches when a
+//! route is uninitialized, expired, or invalidated, while leaving ambient (non-vended) sessions on
+//! the shared URL scope with zero extra allocation.
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use datafusion::catalog::Session;
@@ -31,8 +33,39 @@ use datafusion::execution::cache::{Cache, CacheEntryInfo};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::{SessionState, TaskContext};
 use object_store::path::{Path, PathPart};
-use sail_object_store::{RouteCacheScope, VendedObjectStores};
+use sail_object_store::{RouteCachePolicy, VendedObjectStores};
 use url::Url;
+
+/// Prefix of synthetic [`TableReference`] markers attached by [`scoped_listing_url`]
+/// when a listing prefix must bypass file listing and statistics caches.
+pub const VENDED_BYPASS_TABLE_PREFIX: &str = "vended-bypass:";
+
+static NEXT_BYPASS_TABLE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Returns whether `table` is a synthetic cache-bypass marker produced by [`scoped_listing_url`].
+pub fn is_vended_bypass_table_ref(table: Option<&TableReference>) -> bool {
+    matches!(
+        table,
+        Some(TableReference::Bare { table }) if table.starts_with(VENDED_BYPASS_TABLE_PREFIX)
+    )
+}
+
+fn next_bypass_table_ref() -> TableReference {
+    let id = NEXT_BYPASS_TABLE_ID.fetch_add(1, Ordering::Relaxed);
+    TableReference::bare(format!("{VENDED_BYPASS_TABLE_PREFIX}{id}"))
+}
+
+/// Cache isolation decision for a table-level cache (such as Delta table snapshots).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TableCacheScope {
+    /// Served by the ambient default store without any active vended route.
+    Ambient,
+    /// Scoped to the active vended route (or subtree) token string.
+    Scoped(String),
+    /// Must bypass the cache (cold uninitialized route, expired or invalidated credential,
+    /// or tripped `NotIssued` route).
+    Bypass,
+}
 
 /// Session or task context used to compute cache isolation scopes.
 pub trait CacheScopeContext {
@@ -104,28 +137,39 @@ fn base_cache_scope<'a, C: CacheScopeContext + ?Sized>(
     }
 }
 
-fn compose_cache_scope<'a>(base: Cow<'a, str>, vended: Option<RouteCacheScope>) -> Cow<'a, str> {
-    match vended {
-        Some(route) => Cow::Owned(format!("{base} {route}")),
-        None => base,
+#[inline]
+fn resolve_cache_scope<'a, C: CacheScopeContext + ?Sized>(
+    object_store_url: &'a ObjectStoreUrl,
+    ctx: &C,
+    policy: RouteCachePolicy,
+) -> Option<Cow<'a, str>> {
+    match policy {
+        RouteCachePolicy::Ambient => Some(base_cache_scope(object_store_url, ctx)),
+        RouteCachePolicy::Scoped(route) => {
+            let base = base_cache_scope(object_store_url, ctx);
+            Some(Cow::Owned(format!("{base} {route}")))
+        }
+        RouteCachePolicy::Bypass => None,
     }
 }
 
 /// Returns a cache key for `path` in the object store at `object_store_url` in `ctx`,
-/// isolated by any active vended read route covering `path`.
+/// isolated by any active vended read route covering `path`, or `None` when the cache
+/// must be bypassed.
 ///
 /// This scopes the file statistics cache (DataFusion's `FileStatisticsCache`) keys.
-pub fn scoped_path<C: CacheScopeContext + ?Sized>(
+pub fn try_scoped_path<C: CacheScopeContext + ?Sized>(
     object_store_url: &ObjectStoreUrl,
     ctx: &C,
     path: &Path,
-) -> Path {
-    let base = base_cache_scope(object_store_url, ctx);
-    let vended = ctx
+) -> Option<Path> {
+    let policy = ctx
         .vended_object_stores()
-        .and_then(|stores| stores.read_route_cache_scope(object_store_url.as_ref(), path));
-    let scope = compose_cache_scope(base, vended);
-    prefixed(PathPart::from(scope.as_ref()), path)
+        .map_or(RouteCachePolicy::Ambient, |stores| {
+            stores.read_route_cache_policy(object_store_url.as_ref(), path)
+        });
+    let scope = resolve_cache_scope(object_store_url, ctx, policy)?;
+    Some(prefixed(PathPart::from(scope.as_ref()), path))
 }
 
 /// Returns `path` with `scope` as its first part.
@@ -134,46 +178,57 @@ fn prefixed(scope: PathPart<'_>, path: &Path) -> Path {
 }
 
 /// Returns the table reference that scopes the file listing cache entries of `url` to its
-/// object store and active vended routing subtree in `ctx`.
+/// object store and active vended routing subtree in `ctx`, or `None` when the listing cache
+/// must be bypassed.
 ///
 /// DataFusion keys its file listing cache by the table reference of the listing URL and the
 /// listing prefix, so every listing of a prefix must use this reference for the same store.
 /// This scopes the list files cache (DataFusion's `ListFilesCache`) keys.
-pub fn listing_table_ref<C: CacheScopeContext + ?Sized>(
+pub fn try_listing_table_ref<C: CacheScopeContext + ?Sized>(
     url: &ListingTableUrl,
     ctx: &C,
-) -> TableReference {
+) -> Option<TableReference> {
     let object_store_url = url.object_store();
-    let base = base_cache_scope(&object_store_url, ctx);
-    let vended = ctx.vended_object_stores().and_then(|stores| {
-        stores.listing_route_cache_scope(object_store_url.as_ref(), url.prefix())
-    });
-    let scope = compose_cache_scope(base, vended);
-    TableReference::bare(scope.as_ref())
+    let policy = ctx
+        .vended_object_stores()
+        .map_or(RouteCachePolicy::Ambient, |stores| {
+            stores.listing_route_cache_policy(object_store_url.as_ref(), url.prefix())
+        });
+    let scope = resolve_cache_scope(&object_store_url, ctx, policy)?;
+    Some(TableReference::bare(scope.as_ref()))
 }
 
 /// Returns `url` with the table reference that scopes its file listing cache entries to its
-/// object store and active vended routing subtree in `ctx`. DataFusion uses this reference when
-/// it lists files for a scan.
-/// This scopes the list files cache (DataFusion's `ListFilesCache`) keys.
+/// object store and active vended routing subtree in `ctx`. When the route policy requires
+/// bypassing caches, attaches a unique monotonic bypass [`TableReference`] that short-circuits
+/// `MokaFileListingCache` and cannot collide in any `ListFilesCache` implementation.
+///
+/// DataFusion uses this reference when it lists files for a scan.
 pub fn scoped_listing_url<C: CacheScopeContext + ?Sized>(
     url: &ListingTableUrl,
     ctx: &C,
 ) -> ListingTableUrl {
-    url.clone().with_table_ref(listing_table_ref(url, ctx))
+    let table_ref = try_listing_table_ref(url, ctx).unwrap_or_else(next_bypass_table_ref);
+    url.clone().with_table_ref(table_ref)
 }
 
-/// Returns the active vended cache scope string for a table root URL in `ctx`, or `None`
-/// when no vended route covers or lies beneath `table_url`.
+/// Returns the active vended cache isolation decision for a table root URL in `ctx`.
 pub fn vended_table_cache_scope<C: CacheScopeContext + ?Sized>(
     ctx: &C,
     table_url: &Url,
-) -> Option<String> {
-    let vended = ctx.vended_object_stores()?;
+) -> TableCacheScope {
+    let Some(vended) = ctx.vended_object_stores() else {
+        return TableCacheScope::Ambient;
+    };
+    if vended.routes_version() == 0 {
+        return TableCacheScope::Ambient;
+    }
     let prefix = Path::from_url_path(table_url.path()).unwrap_or_default();
-    vended
-        .listing_route_cache_scope(table_url, &prefix)
-        .map(|scope| scope.to_string())
+    match vended.listing_route_cache_policy(table_url, &prefix) {
+        RouteCachePolicy::Ambient => TableCacheScope::Ambient,
+        RouteCachePolicy::Scoped(scope) => TableCacheScope::Scoped(scope.to_string()),
+        RouteCachePolicy::Bypass => TableCacheScope::Bypass,
+    }
 }
 
 /// Returns a view of the shared file metadata cache whose keys are scoped to one object store
@@ -208,20 +263,24 @@ struct ObjectStoreScopedFileMetadataCache {
 }
 
 impl ObjectStoreScopedFileMetadataCache {
-    fn scope_part_for(&self, key: &Path) -> PathPart<'_> {
-        match self
-            .vended
-            .as_ref()
-            .and_then(|v| v.read_route_cache_scope(self.object_store_url.as_ref(), key))
-        {
-            Some(route) => PathPart::from(format!("{} {route}", self.base_scope_raw)),
-            None => PathPart::parse(self.base_scope.as_ref())
-                .unwrap_or_else(|_| self.base_scope.clone()),
+    fn scope_part_for(&self, key: &Path) -> Option<PathPart<'_>> {
+        let policy = self.vended.as_ref().map_or(RouteCachePolicy::Ambient, |v| {
+            v.read_route_cache_policy(self.object_store_url.as_ref(), key)
+        });
+        match policy {
+            RouteCachePolicy::Ambient => Some(
+                PathPart::parse(self.base_scope.as_ref())
+                    .unwrap_or_else(|_| self.base_scope.clone()),
+            ),
+            RouteCachePolicy::Scoped(route) => {
+                Some(PathPart::from(format!("{} {route}", self.base_scope_raw)))
+            }
+            RouteCachePolicy::Bypass => None,
         }
     }
 
-    fn scoped(&self, key: &Path) -> Path {
-        prefixed(self.scope_part_for(key), key)
+    fn scoped_key_for(&self, key: &Path) -> Option<Path> {
+        Some(prefixed(self.scope_part_for(key)?, key))
     }
 
     fn unscoped(&self, key: &Path) -> Option<Path> {
@@ -237,25 +296,30 @@ impl ObjectStoreScopedFileMetadataCache {
             return None;
         }
         let rest: Path = parts.collect();
-        (first == self.scope_part_for(&rest)).then_some(rest)
+        let expected = self.scope_part_for(&rest)?;
+        (first == expected).then_some(rest)
     }
 }
 
 impl Cache<Path, CachedFileMetadataEntry> for ObjectStoreScopedFileMetadataCache {
     fn get(&self, key: &Path) -> Option<CachedFileMetadataEntry> {
-        self.inner.get(&self.scoped(key))
+        let scoped = self.scoped_key_for(key)?;
+        self.inner.get(&scoped)
     }
 
     fn put(&self, key: &Path, value: CachedFileMetadataEntry) -> Option<CachedFileMetadataEntry> {
-        self.inner.put(&self.scoped(key), value)
+        let scoped = self.scoped_key_for(key)?;
+        self.inner.put(&scoped, value)
     }
 
     fn remove(&self, key: &Path) -> Option<CachedFileMetadataEntry> {
-        self.inner.remove(&self.scoped(key))
+        let scoped = self.scoped_key_for(key)?;
+        self.inner.remove(&scoped)
     }
 
     fn contains_key(&self, key: &Path) -> bool {
-        self.inner.contains_key(&self.scoped(key))
+        self.scoped_key_for(key)
+            .is_some_and(|scoped| self.inner.contains_key(&scoped))
     }
 
     fn len(&self) -> usize {
@@ -381,6 +445,36 @@ mod tests {
         )
     }
 
+    fn s3_creds_and_fetch(
+        key: &str,
+        secret: &str,
+        endpoint_url: &str,
+        expires_at_ms: Option<i64>,
+    ) -> (TableStorageCredentials, StorageCredentialFetch) {
+        let creds = TableStorageCredentials {
+            credential: StorageCredential::S3 {
+                access_key_id: key.to_string(),
+                secret_access_key: secret.to_string(),
+                session_token: None,
+                endpoint: Some(S3Endpoint {
+                    url: endpoint_url.to_string(),
+                    region: Some("us-east-1".to_string()),
+                    path_style_access: Some(true),
+                }),
+            },
+            expires_at_ms,
+            access: StorageAccess::Read,
+        };
+        let fetch: StorageCredentialFetch = Arc::new({
+            let creds = creds.clone();
+            move |_| {
+                let creds = creds.clone();
+                Box::pin(async move { Ok(creds) })
+            }
+        });
+        (creds, fetch)
+    }
+
     fn vended_stores_with_route(
         bucket_url: &Url,
         route_url: &Url,
@@ -392,25 +486,7 @@ mod tests {
         let factory: VendedStoreFactory =
             Arc::new(|_| Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>));
         let stores = Arc::new(VendedObjectStores::with_factory(factory));
-        let creds = TableStorageCredentials {
-            credential: StorageCredential::S3 {
-                access_key_id: "key".to_string(),
-                secret_access_key: "secret".to_string(),
-                session_token: None,
-                endpoint: Some(S3Endpoint {
-                    url: endpoint_url.to_string(),
-                    region: Some("us-east-1".to_string()),
-                    path_style_access: Some(true),
-                }),
-            },
-            expires_at_ms: None,
-            access: StorageAccess::Read,
-        };
-        let initial = creds.clone();
-        let fetch: StorageCredentialFetch = Arc::new(move |_| {
-            let creds = creds.clone();
-            Box::pin(async move { Ok(creds) })
-        });
+        let (initial, fetch) = s3_creds_and_fetch("key", "secret", endpoint_url, None);
         stores
             .install(&registry, route_url, owner, initial, fetch)
             .unwrap();
@@ -425,18 +501,18 @@ mod tests {
         let other = Path::from("warehouse/table/other.parquet");
         let s = TestScope::new("s");
         assert_eq!(
-            scoped_path(&bucket_a, &s, &path),
-            scoped_path(&bucket_a, &s, &path)
+            try_scoped_path(&bucket_a, &s, &path),
+            try_scoped_path(&bucket_a, &s, &path)
         );
         assert_ne!(
-            scoped_path(&bucket_a, &s, &path),
-            scoped_path(&bucket_b, &s, &path)
+            try_scoped_path(&bucket_a, &s, &path),
+            try_scoped_path(&bucket_b, &s, &path)
         );
         assert_ne!(
-            scoped_path(&bucket_a, &s, &path),
-            scoped_path(&bucket_a, &s, &other)
+            try_scoped_path(&bucket_a, &s, &path),
+            try_scoped_path(&bucket_a, &s, &other)
         );
-        assert_ne!(scoped_path(&bucket_a, &s, &path), path);
+        assert_ne!(try_scoped_path(&bucket_a, &s, &path).unwrap(), path);
         Ok(())
     }
 
@@ -447,11 +523,11 @@ mod tests {
         let s = TestScope::new("s");
         assert_eq!(
             scoped_listing_url(&bucket_a, &s).get_table_ref(),
-            &Some(listing_table_ref(&bucket_a, &s))
+            &try_listing_table_ref(&bucket_a, &s)
         );
         assert_ne!(
-            listing_table_ref(&bucket_a, &s),
-            listing_table_ref(&bucket_b, &s)
+            try_listing_table_ref(&bucket_a, &s),
+            try_listing_table_ref(&bucket_b, &s)
         );
         Ok(())
     }
@@ -463,28 +539,28 @@ mod tests {
         let a = TestScope::new("a");
         let b = TestScope::new("b");
         assert_eq!(
-            scoped_path(&memory, &a, &path),
-            scoped_path(&memory, &a, &path)
+            try_scoped_path(&memory, &a, &path),
+            try_scoped_path(&memory, &a, &path)
         );
         assert_ne!(
-            scoped_path(&memory, &a, &path),
-            scoped_path(&memory, &b, &path)
+            try_scoped_path(&memory, &a, &path),
+            try_scoped_path(&memory, &b, &path)
         );
         let memory = ListingTableUrl::parse("memory:///data/")?;
         assert_ne!(
-            listing_table_ref(&memory, &a),
-            listing_table_ref(&memory, &b)
+            try_listing_table_ref(&memory, &a),
+            try_listing_table_ref(&memory, &b)
         );
         for url in ["s3://bucket", "file:///"] {
             let object_store_url = ObjectStoreUrl::parse(url)?;
             assert_eq!(
-                scoped_path(&object_store_url, &a, &path),
-                scoped_path(&object_store_url, &b, &path)
+                try_scoped_path(&object_store_url, &a, &path),
+                try_scoped_path(&object_store_url, &b, &path)
             );
             let listing_url = ListingTableUrl::parse(format!("{url}/data/"))?;
             assert_eq!(
-                listing_table_ref(&listing_url, &a),
-                listing_table_ref(&listing_url, &b)
+                try_listing_table_ref(&listing_url, &a),
+                try_listing_table_ref(&listing_url, &b)
             );
         }
         Ok(())
@@ -549,37 +625,40 @@ mod tests {
 
         // Vended sessions isolate from each other and from ambient for the routed path.
         assert_ne!(
-            scoped_path(&object_store_url, &scope_a, &file_path),
-            scoped_path(&object_store_url, &ambient, &file_path)
+            try_scoped_path(&object_store_url, &scope_a, &file_path),
+            try_scoped_path(&object_store_url, &ambient, &file_path)
         );
         assert_ne!(
-            scoped_path(&object_store_url, &scope_a, &file_path),
-            scoped_path(&object_store_url, &scope_b, &file_path)
+            try_scoped_path(&object_store_url, &scope_a, &file_path),
+            try_scoped_path(&object_store_url, &scope_b, &file_path)
         );
         // Unrouted sibling path still shares ambient scope.
         assert_eq!(
-            scoped_path(&object_store_url, &scope_a, &sibling_path),
-            scoped_path(&object_store_url, &ambient, &sibling_path)
+            try_scoped_path(&object_store_url, &scope_a, &sibling_path),
+            try_scoped_path(&object_store_url, &ambient, &sibling_path)
         );
 
         // Listing scope isolates both table prefix and parent subtree containing descendant route.
         assert_ne!(
-            listing_table_ref(&table_listing_url, &scope_a),
-            listing_table_ref(&table_listing_url, &ambient)
+            try_listing_table_ref(&table_listing_url, &scope_a),
+            try_listing_table_ref(&table_listing_url, &ambient)
         );
         assert_ne!(
-            listing_table_ref(&table_listing_url, &scope_a),
-            listing_table_ref(&table_listing_url, &scope_b)
+            try_listing_table_ref(&table_listing_url, &scope_a),
+            try_listing_table_ref(&table_listing_url, &scope_b)
         );
         assert_ne!(
-            listing_table_ref(&parent_listing_url, &scope_a),
-            listing_table_ref(&parent_listing_url, &ambient)
+            try_listing_table_ref(&parent_listing_url, &scope_a),
+            try_listing_table_ref(&parent_listing_url, &ambient)
         );
         assert_ne!(
             vended_table_cache_scope(&scope_a, &table_url),
             vended_table_cache_scope(&scope_b, &table_url)
         );
-        assert_eq!(vended_table_cache_scope(&ambient, &table_url), None);
+        assert_eq!(
+            vended_table_cache_scope(&ambient, &table_url),
+            TableCacheScope::Ambient
+        );
 
         // Shared FileMetadataCache isolates entries across sessions and across route replacement.
         let shared =
@@ -615,42 +694,151 @@ mod tests {
             vec![sibling_path.clone()]
         );
 
+        // Same-endpoint reload with IDENTICAL unexpired credential preserves epoch and cache hits.
+        let before_same_scope = vended_table_cache_scope(&scope_a, &table_url);
+        let (same_creds, same_fetch) =
+            s3_creds_and_fetch("key", "secret", "http://127.0.0.1:9001", None);
+        vended_a
+            .install_all(
+                &registry_a,
+                "cat.db.tbl",
+                vec![(table_url.clone(), same_creds, same_fetch)],
+            )
+            .unwrap();
+        assert!(meta_a.contains_key(&file_path));
+        assert_eq!(
+            vended_table_cache_scope(&scope_a, &table_url),
+            before_same_scope
+        );
+
+        // Same-endpoint rotation to DIFFERENT credential via `install_all` reuse bumps
+        // `credential_epoch` and immediately invalidates FileMetadataCache, statistics, listing,
+        // and Delta table scopes even without changing the endpoint or `read_seq`.
+        let (rotated_creds, rotated_fetch) = s3_creds_and_fetch(
+            "rotated-key",
+            "rotated-secret",
+            "http://127.0.0.1:9001",
+            None,
+        );
+        vended_a
+            .install_all(
+                &registry_a,
+                "cat.db.tbl",
+                vec![(table_url.clone(), rotated_creds, rotated_fetch)],
+            )
+            .unwrap();
+        assert!(!meta_a.contains_key(&file_path));
+        assert_ne!(
+            vended_table_cache_scope(&scope_a, &table_url),
+            before_same_scope
+        );
+
         // Replacing the route on session A (e.g. different endpoint) changes its read_seq and
         // immediately stops seeing the prior endpoint's cached footer and table scope.
         let before_scope = vended_table_cache_scope(&scope_a, &table_url);
-        let new_creds = TableStorageCredentials {
-            credential: StorageCredential::S3 {
-                access_key_id: "key2".to_string(),
-                secret_access_key: "secret2".to_string(),
-                session_token: None,
-                endpoint: Some(S3Endpoint {
-                    url: "http://127.0.0.1:9003".to_string(),
-                    region: Some("us-east-1".to_string()),
-                    path_style_access: Some(true),
-                }),
-            },
-            expires_at_ms: None,
-            access: StorageAccess::Read,
-        };
-        let fetch: StorageCredentialFetch = Arc::new({
-            let new_creds = new_creds.clone();
-            move |_| {
-                let new_creds = new_creds.clone();
-                Box::pin(async move { Ok(new_creds) })
-            }
-        });
+        let (new_creds, fetch) =
+            s3_creds_and_fetch("key2", "secret2", "http://127.0.0.1:9003", None);
         vended_a
             .install(&registry_a, &table_url, "cat.db.tbl", new_creds, fetch)
             .unwrap();
         assert!(!meta_a.contains_key(&file_path));
-        assert_ne!(vended_table_cache_scope(&scope_a, &table_url), before_scope);
+        let live_scope = vended_table_cache_scope(&scope_a, &table_url);
+        assert!(matches!(live_scope, TableCacheScope::Scoped(_)));
+        assert_ne!(live_scope, before_scope);
+        let live_scoped_path = try_scoped_path(&object_store_url, &scope_a, &file_path);
+        assert!(live_scoped_path.is_some());
+        let live_table_listing_ref = try_listing_table_ref(&table_listing_url, &scope_a);
+        assert!(live_table_listing_ref.is_some());
+        let live_parent_listing_ref = try_listing_table_ref(&parent_listing_url, &scope_a);
+        assert!(live_parent_listing_ref.is_some());
+
+        // Installing an already-expired credential on top of an active live route on the same
+        // endpoint preserves the live route instead of downgrading it to Bypass.
+        let (expired_creds, expired_fetch) = s3_creds_and_fetch(
+            "expired-key",
+            "expired-secret",
+            "http://127.0.0.1:9003",
+            Some(1),
+        );
+        vended_a
+            .install_all(
+                &registry_a,
+                "cat.db.tbl",
+                vec![(
+                    table_url.clone(),
+                    expired_creds.clone(),
+                    Arc::clone(&expired_fetch),
+                )],
+            )
+            .unwrap();
+        assert_eq!(
+            try_scoped_path(&object_store_url, &scope_a, &file_path),
+            live_scoped_path
+        );
+        assert_eq!(
+            try_listing_table_ref(&table_listing_url, &scope_a),
+            live_table_listing_ref
+        );
+        assert_eq!(
+            try_listing_table_ref(&parent_listing_url, &scope_a),
+            live_parent_listing_ref
+        );
+        assert_eq!(vended_table_cache_scope(&scope_a, &table_url), live_scope);
+
+        // Cold-installing an expired credential puts all cache helpers into Bypass without
+        // polluting FileMetadataCache.
+        vended_a.remove("cat.db.tbl");
+        vended_a
+            .install_all(
+                &registry_a,
+                "cat.db.tbl",
+                vec![(table_url.clone(), expired_creds, expired_fetch)],
+            )
+            .unwrap();
+        assert_eq!(
+            try_scoped_path(&object_store_url, &scope_a, &file_path),
+            None
+        );
+        assert_eq!(try_listing_table_ref(&table_listing_url, &scope_a), None);
+        assert_eq!(try_listing_table_ref(&parent_listing_url, &scope_a), None);
+        assert_eq!(
+            vended_table_cache_scope(&scope_a, &table_url),
+            TableCacheScope::Bypass
+        );
+        let bypass_url_1 = scoped_listing_url(&table_listing_url, &scope_a);
+        let bypass_url_2 = scoped_listing_url(&table_listing_url, &scope_a);
+        assert!(is_vended_bypass_table_ref(
+            bypass_url_1.get_table_ref().as_ref()
+        ));
+        assert!(is_vended_bypass_table_ref(
+            bypass_url_2.get_table_ref().as_ref()
+        ));
+        assert_ne!(bypass_url_1.get_table_ref(), bypass_url_2.get_table_ref());
+
+        let entries_before = shared.len();
+        assert!(
+            meta_a
+                .put(&file_path, test_metadata_entry(&file_path))
+                .is_none()
+        );
+        assert_eq!(shared.len(), entries_before);
+        assert!(meta_a.get(&file_path).is_none());
+        assert!(!meta_a.contains_key(&file_path));
+        assert!(meta_a.remove(&file_path).is_none());
+        assert_eq!(
+            meta_a.list_entries().into_keys().collect::<Vec<_>>(),
+            vec![sibling_path.clone()]
+        );
 
         // Removing the route reverts session A to ambient scope.
         vended_a.remove("cat.db.tbl");
-        assert_eq!(vended_table_cache_scope(&scope_a, &table_url), None);
         assert_eq!(
-            scoped_path(&object_store_url, &scope_a, &file_path),
-            scoped_path(&object_store_url, &ambient, &file_path)
+            vended_table_cache_scope(&scope_a, &table_url),
+            TableCacheScope::Ambient
+        );
+        assert_eq!(
+            try_scoped_path(&object_store_url, &scope_a, &file_path),
+            try_scoped_path(&object_store_url, &ambient, &file_path)
         );
         Ok(())
     }

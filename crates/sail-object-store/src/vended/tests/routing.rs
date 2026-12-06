@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use sail_common_datafusion::catalog::StorageAccess;
+use sail_common_datafusion::catalog::{StorageAccess, StorageCredential};
 
-use super::read_bytes;
-use crate::vended::routing::PrefixRoutingObjectStore;
+use super::{counting_fetch, now_ms, read_bytes, s3_credentials};
+use crate::vended::credentials::VendedCredentialProvider;
+use crate::vended::routing::{
+    PrefixRoutingObjectStore, RouteCachePolicy, RouteCacheScope, RouteReadToken,
+};
 
 #[tokio::test]
 async fn routing_store_rejects_cross_route_copy_and_rename() {
@@ -122,4 +125,99 @@ async fn same_route_writer_allows_not_issued_and_default_copy_rename_but_blocks_
         routing.rename(&p_v, &p_def).await,
         Err(object_store::Error::NotSupported { .. })
     ));
+}
+
+#[test]
+fn listing_route_cache_policy_deduplicates_shadowed_descendants_and_respects_not_issued_failure() {
+    let default_store = Arc::new(InMemory::new());
+    let store_old = Arc::new(InMemory::new());
+    let store_new = Arc::new(InMemory::new());
+    let routing = PrefixRoutingObjectStore::new(Arc::clone(&default_store) as Arc<dyn ObjectStore>);
+
+    let (fetch, _) = counting_fetch(None);
+    let expired_provider = VendedCredentialProvider::<StorageCredential>::new_storage(
+        StorageAccess::Read,
+        Some(s3_credentials("expired", Some(now_ms() - 1))),
+        Arc::clone(&fetch),
+        None,
+    );
+    let live_provider = VendedCredentialProvider::<StorageCredential>::new_storage(
+        StorageAccess::Read,
+        Some(s3_credentials("live", Some(now_ms() + 3_600_000))),
+        fetch,
+        None,
+    );
+
+    let child_prefix = Path::from("warehouse/t1");
+    routing.set_route_with_multipart(
+        child_prefix.clone(),
+        "owner_old",
+        Arc::clone(&store_old) as Arc<dyn ObjectStore>,
+        Some(expired_provider.cache_state()),
+        Arc::clone(&store_old) as Arc<dyn ObjectStore>,
+        None,
+    );
+    routing.set_route_with_multipart(
+        child_prefix.clone(),
+        "owner_new",
+        Arc::clone(&store_new) as Arc<dyn ObjectStore>,
+        Some(live_provider.cache_state()),
+        Arc::clone(&store_new) as Arc<dyn ObjectStore>,
+        None,
+    );
+
+    // Shadowed expired `owner_old` must NOT trigger a spurious Bypass when `owner_new` wins.
+    let parent_policy = routing.listing_route_cache_policy(7, &Path::from("warehouse"));
+    assert!(
+        matches!(
+            parent_policy,
+            RouteCachePolicy::Scoped(RouteCacheScope::Subtree {
+                instance_id: 7,
+                matching: None,
+                ref descendants,
+                ..
+            }) if descendants.len() == 1 && descendants[0].credential_epoch == 1
+        ),
+        "unexpected parent policy: {parent_policy:?}"
+    );
+
+    // Removing the winning owner promotes the expired descendant -> parent listing MUST Bypass!
+    routing.remove_routes("owner_new");
+    assert_eq!(
+        routing.listing_route_cache_policy(7, &Path::from("warehouse")),
+        RouteCachePolicy::Bypass
+    );
+    assert_eq!(
+        routing.read_route_cache_policy(7, &Path::from("warehouse/t1/part-0.parquet")),
+        RouteCachePolicy::Bypass
+    );
+
+    // `NotIssued` route starts Scoped (epoch 0) and switches to Bypass once `failed` trips.
+    let ni_failed = Arc::new(AtomicBool::new(false));
+    routing.set_not_issued_route(
+        Path::from("declined/t2"),
+        "owner_ni",
+        StorageAccess::Read,
+        "catalog declined",
+        Arc::clone(&ni_failed),
+    );
+    assert!(matches!(
+        routing.read_route_cache_policy(7, &Path::from("declined/t2/file.parquet")),
+        RouteCachePolicy::Scoped(RouteCacheScope::Route {
+            token: RouteReadToken {
+                credential_epoch: 0,
+                ..
+            },
+            ..
+        })
+    ));
+    ni_failed.store(true, Ordering::Release);
+    assert_eq!(
+        routing.read_route_cache_policy(7, &Path::from("declined/t2/file.parquet")),
+        RouteCachePolicy::Bypass
+    );
+    assert_eq!(
+        routing.listing_route_cache_policy(7, &Path::from("declined")),
+        RouteCachePolicy::Bypass
+    );
 }

@@ -63,6 +63,97 @@ const LOAD_CREDENTIALS_ENDPOINT: &str =
     "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials";
 const LOAD_CREDENTIALS_ENDPOINT_NO_PREFIX: &str =
     "GET /v1/namespaces/{namespace}/tables/{table}/credentials";
+const MAX_ERROR_DETAIL_BYTES: usize = 4096;
+
+trait IcebergErrorDetail {
+    fn error_model(&self) -> Option<&crate::r#gen::ErrorModel>;
+}
+
+impl IcebergErrorDetail for crate::r#gen::CreateTableError {
+    fn error_model(&self) -> Option<&crate::r#gen::ErrorModel> {
+        match self {
+            Self::BadRequest(err)
+            | Self::Unauthorized(err)
+            | Self::Forbidden(err)
+            | Self::NotFound(err)
+            | Self::Conflict(err)
+            | Self::AuthenticationTimeout(err)
+            | Self::ServiceUnavailable(err)
+            | Self::ServerError(err) => Some(err.error.as_ref()),
+        }
+    }
+}
+
+impl IcebergErrorDetail for crate::r#gen::RegisterTableError {
+    fn error_model(&self) -> Option<&crate::r#gen::ErrorModel> {
+        match self {
+            Self::BadRequest(err)
+            | Self::Unauthorized(err)
+            | Self::Forbidden(err)
+            | Self::NotFound(err)
+            | Self::Conflict(err)
+            | Self::AuthenticationTimeout(err)
+            | Self::ServiceUnavailable(err)
+            | Self::ServerError(err) => Some(err.error.as_ref()),
+        }
+    }
+}
+
+impl IcebergErrorDetail for crate::r#gen::LoadTableError {
+    fn error_model(&self) -> Option<&crate::r#gen::ErrorModel> {
+        match self {
+            Self::NotModified => None,
+            Self::BadRequest(err)
+            | Self::Unauthorized(err)
+            | Self::Forbidden(err)
+            | Self::NotFound(err)
+            | Self::AuthenticationTimeout(err)
+            | Self::ServiceUnavailable(err)
+            | Self::ServerError(err) => Some(err.error.as_ref()),
+        }
+    }
+}
+
+impl IcebergErrorDetail for crate::r#gen::LoadCredentialsError {
+    fn error_model(&self) -> Option<&crate::r#gen::ErrorModel> {
+        match self {
+            Self::BadRequest(err)
+            | Self::Unauthorized(err)
+            | Self::Forbidden(err)
+            | Self::NotFound(err)
+            | Self::AuthenticationTimeout(err)
+            | Self::ServiceUnavailable(err)
+            | Self::ServerError(err) => Some(err.error.as_ref()),
+        }
+    }
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    value.get(..end).unwrap_or("")
+}
+
+fn format_error_model(model: &crate::r#gen::ErrorModel) -> Option<String> {
+    let error_type = model.r#type.trim();
+    let message = model.message.trim();
+    let detail = match (error_type.is_empty(), message.is_empty()) {
+        (true, true) => return None,
+        (false, true) => error_type.to_string(),
+        (true, false) => message.to_string(),
+        (false, false) => format!("{error_type}: {message}"),
+    };
+    if detail.len() <= MAX_ERROR_DETAIL_BYTES {
+        Some(detail)
+    } else {
+        Some(truncate_utf8_bytes(&detail, MAX_ERROR_DETAIL_BYTES).to_string())
+    }
+}
 
 fn normalize_catalog_endpoint(raw: &str) -> Option<String> {
     let mut parts = raw.split_whitespace();
@@ -603,7 +694,7 @@ impl IcebergRestCatalogProvider {
                 "Failed to load table {}.{}: {}",
                 quote_namespace_if_needed(database),
                 quote_name_if_needed(table),
-                Self::sanitized_api_error(&error)
+                self.sanitized_api_error(&error)
             );
             Self::map_http_status_error(error.status(), message)
         })
@@ -675,9 +766,34 @@ impl IcebergRestCatalogProvider {
         }
     }
 
+    fn is_table_already_exists_error_type(error_type: &str) -> bool {
+        let error_type = error_type.trim();
+        error_type.eq_ignore_ascii_case("AlreadyExistsException")
+            || error_type.eq_ignore_ascii_case("TableAlreadyExistsException")
+            || error_type.eq_ignore_ascii_case("TableAlreadyExists")
+            || error_type.eq_ignore_ascii_case("TabularAlreadyExists")
+    }
+
+    fn is_table_already_exists_conflict<E: IcebergErrorDetail>(error: &ApiError<E>) -> bool {
+        if error.status() != Some(reqwest::StatusCode::CONFLICT) {
+            return false;
+        }
+        let ApiError::Response(response) = error else {
+            return false;
+        };
+        response
+            .inner
+            .error_model()
+            .is_some_and(|model| Self::is_table_already_exists_error_type(&model.r#type))
+    }
+
     /// Formats an API error from a credential-returning endpoint without leaking raw response
     /// bodies or `serde_json` parse values that may contain vended secrets.
-    fn sanitized_api_error<E>(error: &ApiError<E>) -> String {
+    ///
+    /// For parsed non-2xx Iceberg `ErrorModel` responses on non-SigV4 catalogs, appends the
+    /// trimmed error type and message (bounded to `MAX_ERROR_DETAIL_BYTES`) so catalog errors
+    /// such as `LocationAlreadyTaken` remain actionable while preserving SigV4 redaction.
+    fn sanitized_api_error<E: IcebergErrorDetail>(&self, error: &ApiError<E>) -> String {
         let format_status = |status: reqwest::StatusCode| {
             if status.is_success() {
                 format!("HTTP {status}: invalid response body")
@@ -688,7 +804,17 @@ impl IcebergRestCatalogProvider {
         match error {
             ApiError::Sign(error) => format!("request signing error: {error}"),
             ApiError::Request(error) => format!("request error: {error}"),
-            ApiError::Response(response) => format_status(response.status),
+            ApiError::Response(response) => {
+                if response.status.is_success() {
+                    format_status(response.status)
+                } else if self.options.sigv4.is_none()
+                    && let Some(detail) = response.inner.error_model().and_then(format_error_model)
+                {
+                    format!("HTTP {}: {detail}", response.status)
+                } else {
+                    format_status(response.status)
+                }
+            }
             ApiError::Unknown(response) => format_status(response.status),
         }
     }
@@ -956,20 +1082,20 @@ impl IcebergRestCatalogProvider {
         .await?
         .map(|response| response.inner)
         .map_err(|error| {
-            if error.status() == Some(reqwest::StatusCode::CONFLICT) {
+            if Self::is_table_already_exists_conflict(&error) {
                 CatalogError::AlreadyExists(CatalogObject::Table, table.to_owned())
             } else if Self::commit_state_is_unknown(&error) {
                 CatalogError::CommitStateUnknown(
                     format!(
                         "Failed to confirm Iceberg table registration: {}",
-                        Self::sanitized_api_error(&error)
+                        self.sanitized_api_error(&error)
                     )
                     .into(),
                 )
             } else {
                 CatalogError::External(format!(
                     "Failed to register Iceberg table: {}",
-                    Self::sanitized_api_error(&error)
+                    self.sanitized_api_error(&error)
                 ))
             }
         })
@@ -1598,7 +1724,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 })
             }
             Err(e) if e.status() == Some(reqwest::StatusCode::CONFLICT) && if_not_exists => {
-                self.get_database(database).await
+                match self.get_database(database).await {
+                    Ok(status) => Ok(status),
+                    Err(CatalogError::NotFound(CatalogObject::Namespace, _)) => Err(
+                        CatalogError::External(format!("Failed to create namespace: {e}")),
+                    ),
+                    Err(err) => Err(err),
+                }
             }
             Err(e) => Err(CatalogError::External(format!(
                 "Failed to create namespace: {e}"
@@ -1967,12 +2099,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .await?
             .map(|response| response.inner)
             .map_err(|error| {
-                if error.status() == Some(reqwest::StatusCode::CONFLICT) {
+                if Self::is_table_already_exists_conflict(&error) {
                     CatalogError::AlreadyExists(CatalogObject::Table, table.to_string())
                 } else {
                     CatalogError::External(format!(
                         "Failed to create table: {}",
-                        Self::sanitized_api_error(&error)
+                        self.sanitized_api_error(&error)
                     ))
                 }
             })?;
@@ -2096,17 +2228,17 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     })
                     .await?
                     .map_err(|error| {
-                        if error.status() == Some(reqwest::StatusCode::CONFLICT) {
+                        if Self::is_table_already_exists_conflict(&error) {
                             CatalogError::AlreadyExists(CatalogObject::Table, table.to_string())
                         } else if Self::is_stage_create_unsupported(&error) {
                             CatalogError::UnsupportedCapability(format!(
                                 "Staged Iceberg table creation is not supported by the catalog: {}",
-                                Self::sanitized_api_error(&error)
+                                self.sanitized_api_error(&error)
                             ))
                         } else {
                             CatalogError::External(format!(
                                 "Failed to stage Iceberg table: {}",
-                                Self::sanitized_api_error(&error)
+                                self.sanitized_api_error(&error)
                             ))
                         }
                     })?;
@@ -2660,7 +2792,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                             "Failed to load storage credentials for table {}.{}: {}",
                             quote_namespace_if_needed(database),
                             quote_name_if_needed(table),
-                            Self::sanitized_api_error(&error)
+                            self.sanitized_api_error(&error)
                         );
                         return Err(Self::map_http_status_error(error.status(), message));
                     }
@@ -6739,6 +6871,54 @@ mod tests {
         test_create_database_impl(Some("test")).await;
     }
 
+    #[tokio::test]
+    async fn create_database_if_not_exists_409_followed_by_404_returns_external_error() {
+        let ctx = TestContext::new(Some("rest")).await;
+        Mock::given(method("POST"))
+            .and(path(ctx.path("/namespaces").as_str()))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Location already taken",
+                    "type": "LocationAlreadyTaken",
+                    "code": 409
+                }
+            })))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/dbconflict").as_str()))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Namespace does not exist",
+                    "type": "NoSuchNamespaceException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        let namespace = Namespace::try_from(vec!["dbconflict".to_string()]).unwrap();
+        let err = ctx
+            .catalog
+            .create_database(
+                &namespace,
+                CreateDatabaseOptions {
+                    if_not_exists: true,
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CatalogError::External(msg) if msg.contains("Failed to create namespace:") && msg.contains("409 Conflict")),
+            "expected External error instead of NotFound: {err:?}"
+        );
+    }
+
     async fn test_get_database_impl(name: Option<&str>) {
         let ctx = TestContext::new(name).await;
         let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
@@ -7779,5 +7959,129 @@ mod tests {
             !debug_headers.contains("Basic ") && !debug_headers.contains("super-secret-pass"),
             "Authorization header leaked in Debug: {debug_headers}"
         );
+    }
+
+    #[test]
+    fn sanitized_api_error_redacts_sigv4_and_bounds_utf8_detail() {
+        let make_conflict = |error_type: &str, message: &str| {
+            ApiError::Response(Box::new(crate::r#gen::Response {
+                inner: crate::r#gen::CreateTableError::Conflict(
+                    crate::r#gen::IcebergErrorResponse {
+                        error: Box::new(crate::r#gen::ErrorModel {
+                            code: 409,
+                            message: message.to_string(),
+                            stack: None,
+                            r#type: error_type.to_string(),
+                        }),
+                    },
+                ),
+                status: reqwest::StatusCode::CONFLICT,
+                headers: reqwest::header::HeaderMap::new(),
+            }))
+        };
+
+        let plain_catalog = IcebergRestCatalogProvider::new(
+            "plain".to_string(),
+            test_options(HashMap::from([(
+                REST_CATALOG_PROP_URI.to_string(),
+                "http://catalog.example.com".to_string(),
+            )])),
+        )
+        .unwrap();
+        let sigv4_catalog = IcebergRestCatalogProvider::new(
+            "sigv4".to_string(),
+            IcebergRestCatalogOptions {
+                credentials: Arc::new(EmptyCatalogCredentials),
+                properties: HashMap::from([(
+                    REST_CATALOG_PROP_URI.to_string(),
+                    "https://catalog.example.com".to_string(),
+                )]),
+                sigv4: Some(SigV4Options {
+                    region: Some("us-east-1".to_string()),
+                    service: "execute-api".to_string(),
+                }),
+            },
+        )
+        .unwrap();
+
+        let location_err = make_conflict("LocationAlreadyTaken", "Location s3://b/t is taken");
+        assert!(!IcebergRestCatalogProvider::is_table_already_exists_conflict(&location_err));
+        assert_eq!(
+            plain_catalog.sanitized_api_error(&location_err),
+            "HTTP 409 Conflict: LocationAlreadyTaken: Location s3://b/t is taken"
+        );
+        assert_eq!(
+            sigv4_catalog.sanitized_api_error(&location_err),
+            "HTTP 409 Conflict"
+        );
+
+        let empty_err = make_conflict("   ", "  ");
+        assert!(!IcebergRestCatalogProvider::is_table_already_exists_conflict(&empty_err));
+        assert_eq!(
+            plain_catalog.sanitized_api_error(&empty_err),
+            "HTTP 409 Conflict"
+        );
+
+        // Multi-byte UTF-8 message exceeding 4096 bytes truncates cleanly on a char boundary.
+        let long_utf8 = "é".repeat(3000);
+        let long_err = make_conflict("LocationAlreadyTaken", &long_utf8);
+        let formatted = plain_catalog.sanitized_api_error(&long_err);
+        let detail = formatted.strip_prefix("HTTP 409 Conflict: ").unwrap();
+        assert!(detail.len() <= MAX_ERROR_DETAIL_BYTES);
+        assert!(detail.starts_with("LocationAlreadyTaken: "));
+
+        // Malformed 200 stays redacted without exposing body content.
+        let malformed_200: ApiError<crate::r#gen::LoadTableError> =
+            ApiError::Unknown(Box::new(crate::r#gen::Response {
+                inner: (),
+                status: reqwest::StatusCode::OK,
+                headers: reqwest::header::HeaderMap::new(),
+            }));
+        assert_eq!(
+            plain_catalog.sanitized_api_error(&malformed_200),
+            "HTTP 200 OK: invalid response body"
+        );
+
+        // Unstructured 409 and non-already-exists conflict types do not classify as AlreadyExists.
+        let unknown_409: ApiError<crate::r#gen::CreateTableError> =
+            ApiError::Unknown(Box::new(crate::r#gen::Response {
+                inner: (),
+                status: reqwest::StatusCode::CONFLICT,
+                headers: reqwest::header::HeaderMap::new(),
+            }));
+        assert!(!IcebergRestCatalogProvider::is_table_already_exists_conflict(&unknown_409));
+        let commit_err = make_conflict("CommitFailedException", "commit conflict");
+        assert!(!IcebergRestCatalogProvider::is_table_already_exists_conflict(&commit_err));
+
+        for accepted in [
+            "AlreadyExistsException",
+            " tablealreadyexistsexception ",
+            "TableAlreadyExists",
+            "TabularAlreadyExists",
+        ] {
+            let err = make_conflict(accepted, "table exists");
+            assert!(
+                IcebergRestCatalogProvider::is_table_already_exists_conflict(&err),
+                "expected {accepted} to classify as AlreadyExists"
+            );
+            let reg_err = ApiError::Response(Box::new(crate::r#gen::Response {
+                inner: crate::r#gen::RegisterTableError::Conflict(
+                    crate::r#gen::IcebergErrorResponse {
+                        error: Box::new(crate::r#gen::ErrorModel {
+                            code: 409,
+                            message: "table exists".to_string(),
+                            stack: None,
+                            r#type: accepted.to_string(),
+                        }),
+                    },
+                ),
+                status: reqwest::StatusCode::CONFLICT,
+                headers: reqwest::header::HeaderMap::new(),
+            }));
+            assert!(
+                IcebergRestCatalogProvider::is_table_already_exists_conflict(&reg_err),
+                "expected register_table {accepted} to classify as AlreadyExists"
+            );
+        }
     }
 }

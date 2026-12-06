@@ -24,6 +24,7 @@ webhooks) and real ``apache/iceberg-rest-fixture:1.10.1`` (``ResolvingFileIO``):
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import re
@@ -36,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, Protocol
 
 import boto3
+import pyarrow.parquet as pq
 import pytest
 import requests
 from botocore.exceptions import ClientError
@@ -67,7 +69,7 @@ from pysail.testing._dev.containers.silo_sts import (
     pull_image,
     silo_sts_service,
 )
-from pysail.testing._dev.isolated_server import isolated_spark_connect_server
+from pysail.testing._dev.isolated_server import SailMode, isolated_spark_connect_server
 from pysail.testing.resources import resource
 from pysail.testing.spark.session import spark_session_factory
 from pysail.tests._dev.spark.catalog.iceberg._multicloud_helpers import (
@@ -146,6 +148,15 @@ def _bogus_s3_entry(prefix: str, *, endpoint: str, region: str = SILO_REGION) ->
 def _strip_s3_props(props: dict[str, Any]) -> None:
     for key in [k for k in props if k.startswith(_STRIP_CONFIG_PREFIXES)]:
         props.pop(key, None)
+
+
+class _VendingHttpError(Exception):
+    """Signals the thin vending proxy to return a specific Iceberg REST HTTP error status."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
 
 
 class _SiloVendingProxy:
@@ -261,7 +272,18 @@ def _silo_vending_proxy(target: str, default_resolver: SiloVendResolver) -> Iter
                     }
                     self._send_json(404, json.dumps(err).encode())
                     return
-                creds = proxy.resolve_credentials(ns, tbl, loc, is_refresh=True) or []
+                try:
+                    creds = proxy.resolve_credentials(ns, tbl, loc, is_refresh=True) or []
+                except _VendingHttpError as exc:
+                    err = {
+                        "error": {
+                            "message": exc.message,
+                            "type": "ForbiddenException",
+                            "code": exc.status,
+                        }
+                    }
+                    self._send_json(exc.status, json.dumps(err).encode())
+                    return
                 self._send_json(200, json.dumps({"storage-credentials": creds}).encode())
                 return
 
@@ -311,7 +333,18 @@ def _silo_vending_proxy(target: str, default_resolver: SiloVendResolver) -> Iter
                         if isinstance(loc, str):
                             proxy.remember_location(ns, tbl, loc)
                         if delegation == VENDED_ACCESS_DELEGATION and isinstance(loc, str):
-                            creds = proxy.resolve_credentials(ns, tbl, loc, is_refresh=False)
+                            try:
+                                creds = proxy.resolve_credentials(ns, tbl, loc, is_refresh=False)
+                            except _VendingHttpError as exc:
+                                err = {
+                                    "error": {
+                                        "message": exc.message,
+                                        "type": "ForbiddenException",
+                                        "code": exc.status,
+                                    }
+                                }
+                                self._send_json(exc.status, json.dumps(err).encode())
+                                return
                             if creds:
                                 payload["storage-credentials"] = creds
                             else:
@@ -1304,3 +1337,332 @@ def test_percent_encoded_location_isolation_and_strict_sts_scope(
             for name in (t_seed_name, t_pct_name, t_ctas_name):
                 proxy.clear_table_resolver(ns, name)
             spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns} CASCADE").collect()
+
+
+def _assume_silo_list_and_metadata_only_role(
+    silo_endpoint: str,
+    bucket: str,
+    table_prefix: str,
+    *,
+    duration_seconds: int = 900,
+) -> dict[str, Any]:
+    """Issue a real Silo STS credential allowing ListBucket + metadata/* GetObject, denying data/*."""
+    norm = table_prefix.strip("/")
+    policy = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Action": ["s3:GetBucketLocation"], "Resource": f"arn:aws:s3:::{bucket}"},
+            {
+                "Effect": "Allow",
+                "Action": ["s3:ListBucket"],
+                "Resource": f"arn:aws:s3:::{bucket}",
+                "Condition": {"StringLike": {"s3:prefix": [norm, f"{norm}/*"]}},
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["s3:GetObject"],
+                "Resource": [f"arn:aws:s3:::{bucket}/{norm}/metadata/*"],
+            },
+        ],
+    }
+    sts = boto3.client(
+        "sts",
+        endpoint_url=silo_endpoint,
+        aws_access_key_id=SILO_ADMIN_USER,
+        aws_secret_access_key=SILO_ADMIN_PASSWORD,
+        region_name=SILO_REGION,
+    )
+    creds = sts.assume_role(
+        RoleArn="arn:aws:iam::000000000000:role/sail-vended-list-only",
+        RoleSessionName="sail-list-only",
+        Policy=json.dumps(policy),
+        DurationSeconds=duration_seconds,
+    )["Credentials"]
+    return {
+        "access_key_id": creds["AccessKeyId"],
+        "secret_access_key": creds["SecretAccessKey"],
+        "session_token": creds["SessionToken"],
+        "expiration_ms": int(creds["Expiration"].timestamp() * 1000),
+    }
+
+
+def _s3_client_for_sts(endpoint: str, sts: dict[str, Any]) -> Any:
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        aws_access_key_id=sts["access_key_id"],
+        aws_secret_access_key=sts["secret_access_key"],
+        aws_session_token=sts["session_token"],
+        region_name=SILO_REGION,
+    )
+
+
+def _assert_two_row_group_gap_parquet(admin_s3: Any, bucket: str, data_prefix: str, gap_id: int) -> str:
+    """Verify the written Parquet file has >= 2 row groups whose bounds exclude ``gap_id`` while file bounds span it."""
+    listing = admin_s3.list_objects_v2(Bucket=bucket, Prefix=f"{data_prefix}/")
+    parquet_keys = [obj["Key"] for obj in listing.get("Contents", []) if obj["Key"].endswith(".parquet")]
+    assert len(parquet_keys) == 1, f"expected single data parquet file under {data_prefix}/, got {parquet_keys}"
+    key = parquet_keys[0]
+    raw = admin_s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+    pf = pq.ParquetFile(io.BytesIO(raw))
+    assert pf.num_row_groups >= 2, f"expected >= 2 row groups in {key}, got {pf.num_row_groups}"
+    rg_bounds: list[tuple[int, int]] = []
+    for idx in range(pf.num_row_groups):
+        stats = pf.metadata.row_group(idx).column(0).statistics
+        assert stats is not None, f"missing id stats on row group {idx}"
+        assert stats.has_min_max, f"missing id stats on row group {idx}"
+        rg_bounds.append((int(stats.min), int(stats.max)))
+    overall_min = min(lo for lo, _ in rg_bounds)
+    overall_max = max(hi for _, hi in rg_bounds)
+    assert overall_min < gap_id < overall_max, (gap_id, rg_bounds)
+    assert all(not (lo <= gap_id <= hi) for lo, hi in rg_bounds), (gap_id, rg_bounds)
+    return key
+
+
+@pytest.mark.parametrize("mode", ["local", "local-cluster"])
+def test_vended_cache_isolation_rotation_expiry_and_hit_rate(
+    silo_iceberg_stack: _SiloIcebergStack,
+    mode: SailMode,
+) -> None:
+    """Verify credential-epoch cache isolation, shorter-TTL revocation, expiry bypass, and positive hit rate.
+
+    Exercises real Silo STS + real Iceberg REST fixture with all three global caches enabled
+    (``ListFilesCache``, ``FileStatisticsCache``, ``FileMetadataCache``) in both ``local`` and
+    ``local-cluster`` modes:
+    1. 2-row-group Iceberg Parquet (``WHERE id = 50`` footer pruning): same-endpoint reload with
+       identical unexpired STS credential preserves ``FileMetadataCache`` (0 extra S3 data GETs),
+       then same-endpoint rotation ``allow (3600s) -> deny_data (900s shorter TTL)`` fails closed
+       with 403.
+    2. Direct ``parquet.`s3://...` `` under vended route: warm all 3 global caches under
+       ``sts_allow`` and verify 0 extra S3 calls on re-read, then rotate ``List+Get -> List-ONLY``
+       (``COUNT(*)``, ``MIN/MAX``, ``WHERE id = 999`` all fail with 403) and rotate to
+       ``DENY ALL`` with global ``ListFilesCache`` enabled (all fail with 403).
+    3. Expired-credential zero-S3-call bypass: warm all 3 global caches under short TTL,
+       sleep past expiry while catalog returns 403 on ``/credentials``, and verify
+       ``COUNT(*)``, ``MIN/MAX``, and ``WHERE id = 999`` all fail.
+    """
+    silo = silo_iceberg_stack.silo
+    s3_proxy = silo_iceberg_stack.s3_proxy
+    proxy = silo_iceberg_stack.catalog_proxy
+    uid = uuid.uuid4().hex[:8]
+    ns = f"cache_iso_{mode.replace('-', '_')}_{uid}"
+    t_rot = f"t_rot_{uid}"
+    t_exp = f"t_exp_{uid}"
+    p_rot = f"cache_iso/{uid}/rot"
+    p_exp = f"cache_iso/{uid}/exp"
+    rot_loc = f"s3://{_BUCKET}/{p_rot}"
+    exp_loc = f"s3://{_BUCKET}/{p_exp}"
+    rot_data_loc = f"{rot_loc}/data/"
+    exp_data_loc = f"{exp_loc}/data/"
+
+    # Real Silo STS credentials on the exact same endpoint (`s3_proxy.endpoint`).
+    sts_allow = assume_silo_role(silo.host_endpoint, _BUCKET, prefix=p_rot, writable=True, duration_seconds=3600)
+    sts_list_only = _assume_silo_list_and_metadata_only_role(silo.host_endpoint, _BUCKET, p_rot, duration_seconds=900)
+    sts_deny_all = assume_silo_role(
+        silo.host_endpoint, _BUCKET, prefix=f"unrelated_denied/{uid}", writable=False, duration_seconds=900
+    )
+    sts_exp_init = assume_silo_role(silo.host_endpoint, _BUCKET, prefix=p_exp, writable=True, duration_seconds=3600)
+    assert (
+        len(
+            {
+                sts_allow["access_key_id"],
+                sts_list_only["access_key_id"],
+                sts_deny_all["access_key_id"],
+                sts_exp_init["access_key_id"],
+            }
+        )
+        == 4
+    )
+    assert sts_list_only["expiration_ms"] < sts_allow["expiration_ms"]
+
+    rot_active: dict[str, dict[str, Any]] = {"sts": sts_allow}
+    proxy.set_table_resolver(
+        ns,
+        t_rot,
+        lambda _n, _t, loc, **_kw: [_sts_entry(loc, rot_active["sts"], endpoint=s3_proxy.endpoint)],
+    )
+
+    exp_state: dict[str, Any] = {"short_ttl": False, "stamped_exp": None}
+
+    def _exp_resolver(_n: str, _t: str, loc: str, *, is_refresh: bool) -> list[dict[str, Any]]:
+        if is_refresh:
+            raise _VendingHttpError(403, "vended credentials revoked on refresh")
+        if not exp_state["short_ttl"]:
+            return [_sts_entry(loc, sts_exp_init, endpoint=s3_proxy.endpoint)]
+        if exp_state["stamped_exp"] is None:
+            exp_state["stamped_exp"] = int(time.time() * 1000) + 3_500
+        return [
+            _sts_entry(
+                loc,
+                sts_exp_init,
+                endpoint=s3_proxy.endpoint,
+                expires_ms=exp_state["stamped_exp"],
+            )
+        ]
+
+    proxy.set_table_resolver(ns, t_exp, _exp_resolver)
+
+    catalog_list = (
+        f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", access_delegation="{VENDED_ACCESS_DELEGATION}"}}]'
+    )
+    envs = {
+        "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+        "SAIL_CATALOG__LIST": catalog_list,
+        "SAIL_EXECUTION__FILE_LISTING_CACHE__TYPE": "global",
+        "SAIL_PARQUET__FILE_STATISTICS_CACHE__TYPE": "global",
+        "SAIL_PARQUET__FILE_METADATA_CACHE__TYPE": "global",
+        "SAIL_EXECUTION__BATCH_SIZE": "20",
+    }
+    if mode == "local-cluster":
+        envs["SAIL_CLUSTER__WORKER_INITIAL_COUNT"] = "1"
+
+    admin_s3 = _admin_s3_client(silo.host_endpoint)
+    access_denied_re = r"(?i)403|AccessDenied|Forbidden|Permission|Unauthorized|denied|revoked"
+
+    with (
+        isolated_spark_connect_server(mode=mode, envs=envs) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        setup = sessions.create()
+        setup.sql(f"CREATE NAMESPACE sail.{ns}").collect()
+        try:
+            for tbl, loc in ((t_rot, rot_loc), (t_exp, exp_loc)):
+                setup.sql(
+                    f"CREATE TABLE sail.{ns}.{tbl} (id BIGINT, pad STRING) USING iceberg "
+                    f"LOCATION '{loc}' "
+                    "TBLPROPERTIES ("
+                    "'write.parquet.compression-codec'='uncompressed', "
+                    "'write.parquet.row-group-size-bytes'='2048', "
+                    "'write.parquet.page-size-bytes'='1024', "
+                    "'write.parquet.dict-size-bytes'='512')"
+                ).collect()
+                setup.sql(
+                    f"INSERT INTO sail.{ns}.{tbl} "
+                    "SELECT id, concat(CAST(id AS STRING), '_', repeat('x', 256)) AS pad FROM ("
+                    "  SELECT CAST(id AS BIGINT) AS id FROM range(1, 15) "
+                    "  UNION ALL "
+                    "  SELECT CAST(id AS BIGINT) AS id FROM range(100, 114)"
+                    ") ORDER BY id"
+                ).collect()
+
+            parquet_key = _assert_two_row_group_gap_parquet(admin_s3, _BUCKET, f"{p_rot}/data", gap_id=50)
+
+            # Confirm on real Silo that `sts_list_only` allows ListBucket on data/ and denies GetObject with 403.
+            list_only_s3 = _s3_client_for_sts(silo.host_endpoint, sts_list_only)
+            listed = list_only_s3.list_objects_v2(Bucket=_BUCKET, Prefix=f"{p_rot}/data/")
+            assert any(obj["Key"] == parquet_key for obj in listed.get("Contents", [])), listed
+            with pytest.raises(ClientError) as list_only_get_err:
+                list_only_s3.get_object(Bucket=_BUCKET, Key=parquet_key)
+            assert list_only_get_err.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+
+            # Confirm on real Silo that `sts_deny_all` returns 403 on ListBucket for data/.
+            deny_all_s3 = _s3_client_for_sts(silo.host_endpoint, sts_deny_all)
+            with pytest.raises(ClientError) as deny_all_list_err:
+                deny_all_s3.list_objects_v2(Bucket=_BUCKET, Prefix=f"{p_rot}/data/")
+            assert deny_all_list_err.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+
+            # --- 1. Iceberg hit-rate & shorter-TTL rotation (`3600s allow -> 900s deny_data`) ---
+            # Warm Iceberg `FileMetadataCache` under `sts_allow` without interleaving direct
+            # `parquet.` scans (which carry real S3 `ObjectMeta` vs Iceberg's synthetic `ObjectMeta`).
+            sess = sessions.create()
+            assert sess.sql(f"SELECT id FROM sail.{ns}.{t_rot} WHERE id = 50").collect() == []
+
+            # Positive Iceberg hit-rate: identical unexpired reload hits `FileMetadataCache` (0 data GETs).
+            s3_proxy.clear()
+            assert sess.sql(f"SELECT id FROM sail.{ns}.{t_rot} WHERE id = 50").collect() == []
+            assert s3_proxy.count(method="GET", bucket=_BUCKET, key_prefix=f"{p_rot}/data/") == 0, s3_proxy.records()
+
+            # Same-endpoint shorter-TTL rotation (`3600s allow -> 900s deny_data`) invalidates cache & returns 403.
+            rot_active["sts"] = sts_list_only
+            s3_proxy.clear()
+            with pytest.raises(Exception, match=access_denied_re):
+                sess.sql(f"SELECT id FROM sail.{ns}.{t_rot} WHERE id = 50").collect()
+            assert s3_proxy.count(method="GET", bucket=_BUCKET, key_prefix=f"{p_rot}/data/", status=403) >= 1, (
+                s3_proxy.records()
+            )
+
+            # --- 2. Direct `parquet.`s3://...` ` hit-rate, `List-ONLY` rotation, and `DENY ALL` rotation ---
+            # Restore `sts_allow` on `sess`, then warm all 3 direct Parquet global caches.
+            rot_active["sts"] = sts_allow
+            assert sess.sql(f"SELECT id FROM sail.{ns}.{t_rot} WHERE id = 50").collect() == []
+            assert sess.sql(f"SELECT COUNT(*) AS c FROM parquet.`{rot_data_loc}`").collect()[0].c == 28
+            minmax = sess.sql(f"SELECT MIN(id) AS mn, MAX(id) AS mx FROM parquet.`{rot_data_loc}`").collect()[0]
+            assert (minmax.mn, minmax.mx) == (1, 113)
+            assert sess.sql(f"SELECT id FROM parquet.`{rot_data_loc}` WHERE id = 999").collect() == []
+
+            # Positive direct Parquet hit-rate: re-reading all 3 queries makes 0 S3 calls.
+            s3_proxy.clear()
+            assert sess.sql(f"SELECT COUNT(*) AS c FROM parquet.`{rot_data_loc}`").collect()[0].c == 28
+            minmax = sess.sql(f"SELECT MIN(id) AS mn, MAX(id) AS mx FROM parquet.`{rot_data_loc}`").collect()[0]
+            assert (minmax.mn, minmax.mx) == (1, 113)
+            assert sess.sql(f"SELECT id FROM parquet.`{rot_data_loc}` WHERE id = 999").collect() == []
+            assert s3_proxy.count(bucket=_BUCKET) == 0, s3_proxy.records()
+
+            # 2a. Rotate route to `List-ONLY` (`sts_list_only`): table load installs the rotated credential
+            # before the Iceberg data read fails with 403, then all 3 direct Parquet queries fail with 403.
+            rot_active["sts"] = sts_list_only
+            with pytest.raises(Exception, match=access_denied_re):
+                sess.sql(f"SELECT id FROM sail.{ns}.{t_rot} WHERE id = 50").collect()
+            s3_proxy.clear()
+            with pytest.raises(Exception, match=access_denied_re):
+                sess.sql(f"SELECT COUNT(*) FROM parquet.`{rot_data_loc}`").collect()
+            with pytest.raises(Exception, match=access_denied_re):
+                sess.sql(f"SELECT MIN(id), MAX(id) FROM parquet.`{rot_data_loc}`").collect()
+            with pytest.raises(Exception, match=access_denied_re):
+                sess.sql(f"SELECT id FROM parquet.`{rot_data_loc}` WHERE id = 999").collect()
+            assert s3_proxy.count(method="GET", bucket=_BUCKET, key_prefix=f"{p_rot}/data/", status=403) >= 1, (
+                s3_proxy.records()
+            )
+
+            # 2b. Rotate route to `DENY ALL` (`sts_deny_all`) with global `ListFilesCache`: all 3 fail with 403.
+            rot_active["sts"] = sts_deny_all
+            with pytest.raises(Exception, match=access_denied_re):
+                sess.sql(f"SELECT id FROM sail.{ns}.{t_rot} WHERE id = 50").collect()
+            s3_proxy.clear()
+            with pytest.raises(Exception, match=access_denied_re):
+                sess.sql(f"SELECT COUNT(*) FROM parquet.`{rot_data_loc}`").collect()
+            with pytest.raises(Exception, match=access_denied_re):
+                sess.sql(f"SELECT MIN(id), MAX(id) FROM parquet.`{rot_data_loc}`").collect()
+            with pytest.raises(Exception, match=access_denied_re):
+                sess.sql(f"SELECT id FROM parquet.`{rot_data_loc}` WHERE id = 999").collect()
+            assert s3_proxy.count(method="GET", bucket=_BUCKET, key="", status=403) >= 1, s3_proxy.records()
+
+            # --- 3. Expired-credential zero-S3-call bypass test ---
+            exp_state["short_ttl"] = True
+            exp_state["stamped_exp"] = None
+            exp_sess = sessions.create()
+            assert exp_sess.sql(f"SELECT id FROM sail.{ns}.{t_exp} WHERE id = 50").collect() == []
+            assert exp_sess.sql(f"SELECT COUNT(*) AS c FROM parquet.`{exp_data_loc}`").collect()[0].c == 28
+            minmax_exp = exp_sess.sql(f"SELECT MIN(id) AS mn, MAX(id) AS mx FROM parquet.`{exp_data_loc}`").collect()[0]
+            assert (minmax_exp.mn, minmax_exp.mx) == (1, 113)
+            assert exp_sess.sql(f"SELECT id FROM parquet.`{exp_data_loc}` WHERE id = 999").collect() == []
+
+            # Confirm caches are hot before expiry (0 S3 calls).
+            assert exp_state["stamped_exp"] is not None
+            if int(time.time() * 1000) + 500 < exp_state["stamped_exp"]:
+                s3_proxy.clear()
+                assert exp_sess.sql(f"SELECT COUNT(*) AS c FROM parquet.`{exp_data_loc}`").collect()[0].c == 28
+                minmax_exp = exp_sess.sql(
+                    f"SELECT MIN(id) AS mn, MAX(id) AS mx FROM parquet.`{exp_data_loc}`"
+                ).collect()[0]
+                assert (minmax_exp.mn, minmax_exp.mx) == (1, 113)
+                assert exp_sess.sql(f"SELECT id FROM parquet.`{exp_data_loc}` WHERE id = 999").collect() == []
+                assert s3_proxy.count(bucket=_BUCKET) == 0, s3_proxy.records()
+
+            # Sleep past expiry while catalog returns HTTP 403 on `/credentials` refresh.
+            _wait_past_ms(exp_state["stamped_exp"])
+            proxy.clear_credentials_calls()
+            s3_proxy.clear()
+
+            with pytest.raises(Exception, match=access_denied_re):
+                exp_sess.sql(f"SELECT COUNT(*) FROM parquet.`{exp_data_loc}`").collect()
+            with pytest.raises(Exception, match=access_denied_re):
+                exp_sess.sql(f"SELECT MIN(id), MAX(id) FROM parquet.`{exp_data_loc}`").collect()
+            with pytest.raises(Exception, match=access_denied_re):
+                exp_sess.sql(f"SELECT id FROM parquet.`{exp_data_loc}` WHERE id = 999").collect()
+            assert (ns, t_exp) in proxy.credentials_calls(), proxy.credentials_calls()
+        finally:
+            s3_proxy.clear_hooks()
+            for name in (t_rot, t_exp):
+                proxy.clear_table_resolver(ns, name)
+            setup.sql(f"DROP NAMESPACE IF EXISTS sail.{ns} CASCADE").collect()
