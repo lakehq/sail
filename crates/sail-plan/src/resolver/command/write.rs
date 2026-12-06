@@ -943,15 +943,17 @@ impl PlanResolver<'_> {
                         .iter()
                         .find(|field| field.name() == col_name)
                         .or_else(|| {
-                            let target = col_name.to_lowercase();
-                            fields
-                                .iter()
-                                .find(|field| field.name().to_lowercase() == target)
+                            (!self.config.case_sensitive).then(|| {
+                                fields.iter().find(|field| {
+                                    spark_case_insensitive_name_eq(field.name(), col_name)
+                                })
+                            })?
                         })
                         .map(|field| field.data_type().clone())
                         .ok_or_else(|| {
-                            PlanError::internal(format!(
-                                "partition column missing from write input schema: {col_name}"
+                            PlanError::invalid(format!(
+                                "partition column '{col_name}' does not exist in schema {}",
+                                sink_info.input.schema()
                             ))
                         })
                 })
