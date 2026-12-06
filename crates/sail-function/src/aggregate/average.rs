@@ -23,7 +23,8 @@ use arrow::datatypes::{
 };
 use datafusion_common::types::{NativeType, logical_float64};
 use datafusion_common::{
-    Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, not_impl_err,
+    Result, ScalarValue, exec_datafusion_err, exec_err, internal_datafusion_err, internal_err,
+    not_impl_err,
 };
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
@@ -605,7 +606,9 @@ impl Accumulator for AvgAccumulator {
         let values = values[0].as_primitive::<Float64Type>();
         self.count -= (values.len() - values.null_count()) as u64;
         if let Some(x) = sum(values) {
-            let v = self.sum.unwrap_or_default();
+            let v = self.sum.ok_or_else(|| {
+                internal_datafusion_err!("Cannot retract from AvgAccumulator with no sum")
+            })?;
             self.sum = Some(v - x);
         }
         Ok(())
@@ -901,8 +904,13 @@ impl Accumulator for DurationAvgAccumulator {
         };
 
         if let Some(x) = sum_value {
-            let v = self.sum.unwrap_or_default();
-            self.sum = Some(v.wrapping_sub(x));
+            let v = self.sum.ok_or_else(|| {
+                internal_datafusion_err!("Cannot retract from DurationAvgAccumulator with no sum")
+            })?;
+            let new_sum = v.checked_sub(x).ok_or_else(|| {
+                exec_datafusion_err!("Arithmetic overflow in DurationAvgAccumulator")
+            })?;
+            self.sum = Some(new_sum);
         }
         Ok(())
     }
