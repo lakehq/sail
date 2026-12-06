@@ -5,28 +5,29 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion_common::{DataFusionError, Result};
+use sail_common_datafusion::catalog::delta::unity_table_id_value;
 use sail_common_datafusion::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY;
 use sail_common_datafusion::datasource::{
-    MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode,
+    MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode, TableDefinitionReplace,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::conversion::DeltaTypeConverter;
 use crate::delta_log::LogStore;
+use crate::lake_source::{DeltaTableDefinitionInput, build_delta_table_definition};
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::schema::{
-    add_type_widening_metadata, annotate_for_column_mapping, collect_type_changes,
-    compute_max_column_id, evolve_schema, format_type_change_path, get_physical_schema,
-    inject_default_expressions, inject_generation_expressions, inject_identity_columns,
-    is_supported_type_change_for_schema_evolution, metadata_for_create_with_struct_type,
-    normalize_delta_schema, protocol_can_write_type_widening, protocol_for_metadata,
-    schema_contains_type_widening_metadata, strip_column_mapping_metadata,
+    add_type_widening_metadata, collect_type_changes, evolve_schema, format_type_change_path,
+    get_physical_schema, inject_default_expressions, inject_generation_expressions,
+    inject_identity_columns, is_supported_type_change_for_schema_evolution, normalize_delta_schema,
+    protocol_can_write_type_widening, schema_contains_type_widening_metadata,
+    strip_column_mapping_metadata,
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
-    Action, ColumnMappingMode, DeltaOperation, DomainMetadata, Metadata, Protocol, SaveMode,
-    StructType, Transaction,
+    Action, ColumnMappingMode, DeltaOperation, DomainMetadata, Metadata, MetadataValue, Protocol,
+    SaveMode, StructField, StructType, TableFeature, Transaction, WriteOverwriteScope,
 };
 use crate::table::DeltaSnapshot;
 
@@ -112,6 +113,90 @@ pub struct DeltaWriteContext {
 }
 
 impl DeltaWriteContext {
+    /// Validates a Delta write target's protocol, clustering, and row-tracking invariants
+    /// at planning time before any Parquet files are written.
+    pub(crate) fn validate_write_target(
+        read_snapshot: Option<&Arc<DeltaSnapshot>>,
+        protocol: &Protocol,
+        metadata: &Metadata,
+        schema: &StructType,
+        operation: &DeltaOperation,
+    ) -> Result<()> {
+        crate::transaction::PROTOCOL
+            .can_write_to_protocol(protocol)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        crate::transaction::clustering::validate_clustering_write_target(
+            read_snapshot.map(|snapshot| snapshot.protocol()),
+            protocol,
+            Some(metadata),
+            operation.is_table_replace(),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        crate::transaction::row_tracking::validate_row_tracking(
+            read_snapshot,
+            protocol,
+            metadata,
+            schema,
+            operation,
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Ok(())
+    }
+
+    /// Validates an existing Delta snapshot as a write target before planning or writing files.
+    pub(crate) fn validate_snapshot_write_target(
+        snapshot: &Arc<DeltaSnapshot>,
+        operation: &DeltaOperation,
+    ) -> Result<()> {
+        let target_schema = snapshot
+            .metadata()
+            .parse_schema()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Self::validate_write_target(
+            Some(snapshot),
+            snapshot.protocol(),
+            snapshot.metadata(),
+            &target_schema,
+            operation,
+        )
+    }
+
+    pub fn effective_protocol_and_metadata(&self) -> (Option<&Protocol>, Option<&Metadata>) {
+        let protocol = self
+            .schema_actions
+            .iter()
+            .rev()
+            .chain(self.initial_actions.iter().rev())
+            .find_map(|action| match action {
+                Action::Protocol(protocol) => Some(protocol),
+                _ => None,
+            })
+            .or_else(|| {
+                self.commit_context
+                    .base_snapshot
+                    .as_ref()
+                    .map(|snapshot| &snapshot.protocol)
+            });
+
+        let metadata = self
+            .schema_actions
+            .iter()
+            .rev()
+            .chain(self.initial_actions.iter().rev())
+            .find_map(|action| match action {
+                Action::Metadata(metadata) => Some(metadata),
+                _ => None,
+            })
+            .or_else(|| {
+                self.commit_context
+                    .base_snapshot
+                    .as_ref()
+                    .map(|snapshot| &snapshot.metadata)
+            });
+
+        (protocol, metadata)
+    }
+
     pub fn final_schema_ref(&self) -> Result<SchemaRef> {
         Ok(Arc::new(
             Schema::try_from(&self.final_schema)
@@ -146,7 +231,7 @@ enum SchemaMode {
 #[expect(clippy::too_many_arguments)]
 pub fn prepare_delta_write_context(
     table_url: &Url,
-    table_snapshot: Option<&DeltaSnapshot>,
+    table_snapshot: Option<&Arc<DeltaSnapshot>>,
     options: &DeltaWriterExecOptions,
     metadata_configuration: &HashMap<String, String>,
     partition_columns: &[String],
@@ -154,6 +239,7 @@ pub fn prepare_delta_write_context(
     table_exists: bool,
     input_schema: &SchemaRef,
     operation_override: Option<DeltaOperation>,
+    table_definition_replace: Option<&TableDefinitionReplace>,
 ) -> Result<DeltaWriteContext> {
     let input_schema =
         strip_column_mapping_metadata(&normalize_delta_schema(&apply_target_nullability(
@@ -164,101 +250,114 @@ pub fn prepare_delta_write_context(
             &options.target_nullability,
         )));
     let mut initial_actions: Vec<Action> = Vec::new();
+    let mut schema_actions: Vec<Action> = Vec::new();
     let planned_operation = operation_for_sink_mode(table_url, partition_columns, sink_mode);
+    let is_table_replace = table_definition_replace.is_some();
+    let replaces_metadata = table_definition_replace.is_some_and(|r| r.replace_metadata);
 
-    let (final_schema, schema_actions) = if table_exists {
-        let snapshot = table_snapshot.ok_or_else(|| {
-            DataFusionError::Internal(
-                "Delta write planning requires a pinned table snapshot for existing tables"
-                    .to_string(),
-            )
-        })?;
-        let save_mode = match &planned_operation {
-            Some(DeltaOperation::Write { mode, .. }) => *mode,
-            Some(DeltaOperation::Create { mode, .. }) => *mode,
-            _ => SaveMode::Append,
-        };
-        let schema_mode = get_schema_mode(options, save_mode, sink_mode)?;
-        let (schema, mut metadata) =
-            handle_schema_evolution(snapshot, &input_schema, schema_mode, partition_columns)?;
-        if matches!(sink_mode, PhysicalSinkMode::Overwrite)
-            && let Some(comment) = metadata_configuration.get("comment")
-            && snapshot.metadata().description() != Some(comment.as_str())
-        {
-            metadata = Some(
-                metadata
-                    .unwrap_or_else(|| snapshot.metadata().clone())
-                    .with_description(Some(comment.clone())),
-            );
-        }
-        (schema, metadata.into_iter().map(Action::Metadata).collect())
-    } else {
-        (input_schema.clone(), Vec::new())
-    };
-    let final_schema = normalize_delta_schema(&final_schema);
-
-    let effective_mode = if let Some(snapshot) = table_snapshot {
-        snapshot.effective_column_mapping_mode()
-    } else {
-        metadata_configuration
-            .get("delta.columnMapping.mode")
-            .and_then(|v| ColumnMappingMode::try_from(v.as_str()).ok())
-            .unwrap_or_default()
-    };
-
-    let mut operation = planned_operation;
-    let mut annotated_schema_opt: Option<StructType> = None;
-    if !table_exists {
-        let mut kernel_schema = StructType::try_from(final_schema.as_ref())
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        if !options.generation_expressions.is_empty() {
+    let (final_schema, effective_mode, operation, annotated_schema_opt) =
+        if !table_exists || replaces_metadata {
+            let existing_snapshot = if table_exists {
+                Some(table_snapshot.ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "Delta write planning requires a pinned table snapshot for existing tables"
+                            .to_string(),
+                    )
+                })?)
+            } else {
+                None
+            };
+            let final_schema = normalize_delta_schema(&input_schema);
+            let mut kernel_schema = StructType::try_from(final_schema.as_ref())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
             kernel_schema =
-                inject_generation_expressions(kernel_schema, &options.generation_expressions);
-        }
-        if !options.default_expressions.is_empty() {
-            kernel_schema = inject_default_expressions(kernel_schema, &options.default_expressions);
-        }
-        if !options.identity_columns.is_empty() {
-            kernel_schema = inject_identity_columns(kernel_schema, &options.identity_columns);
-        }
-
-        let mut configuration = metadata_configuration.clone();
-        let metadata_schema = if !matches!(effective_mode, ColumnMappingMode::None) {
-            let annotated_schema = annotate_for_column_mapping(&kernel_schema);
-            configuration.insert(
-                "delta.columnMapping.mode".to_string(),
-                effective_mode.as_ref().to_string(),
-            );
-            configuration.insert(
-                "delta.columnMapping.maxColumnId".to_string(),
-                compute_max_column_id(&annotated_schema).to_string(),
-            );
-            annotated_schema_opt = Some(annotated_schema.clone());
-            annotated_schema
+                apply_column_features_for_create(kernel_schema, options, table_definition_replace)?;
+            let catalog_managed_table_id = existing_snapshot
+                .filter(|snapshot| {
+                    snapshot
+                        .protocol()
+                        .has_writer_feature(&TableFeature::CatalogManaged)
+                })
+                .and_then(|snapshot| {
+                    unity_table_id_value(
+                        snapshot
+                            .metadata()
+                            .configuration()
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str())),
+                    )
+                });
+            let built = build_delta_table_definition(DeltaTableDefinitionInput {
+                kernel_schema,
+                partition_columns: partition_columns.to_vec(),
+                configuration: metadata_configuration.clone(),
+                comment: table_definition_replace.and_then(|r| r.comment.clone()),
+                existing_snapshot: existing_snapshot.map(|snapshot| snapshot.as_ref()),
+                catalog_managed_table_id,
+                created_time: chrono::Utc::now().timestamp_millis(),
+            })?;
+            if table_exists {
+                if built.emit_protocol {
+                    schema_actions.push(Action::Protocol(built.protocol.clone()));
+                }
+                schema_actions.push(Action::Metadata(built.metadata.clone()));
+            } else {
+                initial_actions.push(Action::Protocol(built.protocol.clone()));
+                initial_actions.push(Action::Metadata(built.metadata.clone()));
+            }
+            let op = Some(DeltaOperation::Create {
+                mode: if is_table_replace {
+                    SaveMode::Overwrite
+                } else {
+                    SaveMode::ErrorIfExists
+                },
+                location: table_url.to_string(),
+                protocol: Box::new(built.protocol),
+                metadata: Box::new(built.metadata),
+            });
+            (
+                final_schema,
+                built.effective_column_mapping_mode,
+                op,
+                built.annotated_schema,
+            )
         } else {
-            kernel_schema
+            let snapshot = table_snapshot.ok_or_else(|| {
+                DataFusionError::Internal(
+                    "Delta write planning requires a pinned table snapshot for existing tables"
+                        .to_string(),
+                )
+            })?;
+            let save_mode = match &planned_operation {
+                Some(DeltaOperation::Write { mode, .. }) => *mode,
+                Some(DeltaOperation::Create { mode, .. }) => *mode,
+                _ => SaveMode::Append,
+            };
+            let schema_mode = get_schema_mode(options, save_mode, sink_mode)?;
+            let (schema, mut metadata) = handle_schema_evolution(
+                snapshot.as_ref(),
+                &input_schema,
+                schema_mode,
+                partition_columns,
+            )?;
+            if matches!(sink_mode, PhysicalSinkMode::Overwrite)
+                && let Some(comment) = metadata_configuration.get("comment")
+                && snapshot.metadata().description() != Some(comment.as_str())
+            {
+                metadata = Some(
+                    metadata
+                        .unwrap_or_else(|| snapshot.metadata().clone())
+                        .with_description(Some(comment.clone())),
+                );
+            }
+            schema_actions = metadata.into_iter().map(Action::Metadata).collect();
+            (
+                normalize_delta_schema(&schema),
+                snapshot.effective_column_mapping_mode(),
+                planned_operation,
+                None,
+            )
         };
-
-        let metadata = metadata_for_create_with_struct_type(
-            metadata_schema,
-            partition_columns.to_vec(),
-            chrono::Utc::now().timestamp_millis(),
-            configuration,
-        )
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let protocol =
-            protocol_for_metadata(&metadata).map_err(|e| DataFusionError::External(Box::new(e)))?;
-
-        initial_actions.push(Action::Protocol(protocol.clone()));
-        initial_actions.push(Action::Metadata(metadata.clone()));
-
-        operation = Some(DeltaOperation::Create {
-            mode: SaveMode::ErrorIfExists,
-            location: table_url.to_string(),
-            protocol: Box::new(protocol),
-            metadata: Box::new(metadata),
-        });
-    }
 
     let (physical_partition_columns, logical_kernel_for_mapping) =
         if !matches!(effective_mode, ColumnMappingMode::None) {
@@ -307,10 +406,10 @@ pub fn prepare_delta_write_context(
     let final_schema = StructType::try_from(final_schema.as_ref())
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let commit_context = table_snapshot
-        .map(DeltaCommitContext::from_snapshot)
+        .map(|snapshot| DeltaCommitContext::from_snapshot(snapshot.as_ref()))
         .unwrap_or_default();
 
-    Ok(DeltaWriteContext {
+    let context = DeltaWriteContext {
         commit_context,
         final_schema,
         effective_column_mapping_mode: effective_mode,
@@ -319,7 +418,103 @@ pub fn prepare_delta_write_context(
         operation: operation_override.or(operation),
         logical_kernel_for_mapping,
         physical_partition_columns,
-    })
+    };
+
+    let (effective_protocol, effective_metadata) = context.effective_protocol_and_metadata();
+    if let (Some(protocol), Some(metadata), Some(operation)) = (
+        effective_protocol,
+        effective_metadata,
+        context.operation.as_ref(),
+    ) {
+        let effective_schema = metadata
+            .parse_schema()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        DeltaWriteContext::validate_write_target(
+            table_snapshot,
+            protocol,
+            metadata,
+            &effective_schema,
+            operation,
+        )?;
+    }
+
+    Ok(context)
+}
+
+fn apply_column_features_for_create(
+    mut kernel_schema: StructType,
+    options: &DeltaWriterExecOptions,
+    table_definition_replace: Option<&TableDefinitionReplace>,
+) -> Result<StructType> {
+    let mut generation_expressions = options.generation_expressions.clone();
+    let mut default_expressions = options.default_expressions.clone();
+    let mut identity_columns = options.identity_columns.clone();
+    let mut column_comments = HashMap::new();
+
+    if let Some(replace) = table_definition_replace {
+        for column in &replace.columns {
+            if let Some(expr) = &column.generated_always_as {
+                generation_expressions
+                    .entry(column.name.clone())
+                    .or_insert_with(|| expr.clone());
+            }
+            if let Some(expr) = &column.default {
+                default_expressions
+                    .entry(column.name.clone())
+                    .or_insert_with(|| expr.clone());
+            }
+            if let Some(identity) = &column.identity {
+                identity_columns
+                    .entry(column.name.clone())
+                    .or_insert_with(|| identity.clone());
+            }
+            if let Some(comment) = &column.comment {
+                column_comments.insert(column.name.clone(), comment.clone());
+            }
+        }
+    }
+
+    if !column_comments.is_empty() {
+        let fields = kernel_schema
+            .into_fields()
+            .map(|field| {
+                if let Some(comment) = column_comments.get(field.name())
+                    && !field.metadata().contains_key("comment")
+                {
+                    let StructField {
+                        name,
+                        data_type,
+                        nullable,
+                        mut metadata,
+                    } = field;
+                    metadata.insert(
+                        "comment".to_string(),
+                        MetadataValue::String(comment.clone()),
+                    );
+                    StructField {
+                        name,
+                        data_type,
+                        nullable,
+                        metadata,
+                    }
+                } else {
+                    field
+                }
+            })
+            .collect::<Vec<_>>();
+        kernel_schema =
+            StructType::try_new(fields).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    }
+    if !generation_expressions.is_empty() {
+        kernel_schema = inject_generation_expressions(kernel_schema, &generation_expressions);
+    }
+    if !default_expressions.is_empty() {
+        kernel_schema = inject_default_expressions(kernel_schema, &default_expressions);
+    }
+    if !identity_columns.is_empty() {
+        kernel_schema = inject_identity_columns(kernel_schema, &identity_columns);
+    }
+    Ok(kernel_schema)
 }
 
 fn is_writer_metric_column(name: &str) -> bool {
@@ -389,16 +584,19 @@ fn operation_for_sink_mode(
             mode: SaveMode::Append,
             partition_by,
             predicate: None,
+            overwrite_scope: None,
         }),
         PhysicalSinkMode::Overwrite => Some(DeltaOperation::Write {
             mode: SaveMode::Overwrite,
             partition_by,
             predicate: None,
+            overwrite_scope: Some(WriteOverwriteScope::FullTable),
         }),
         PhysicalSinkMode::OverwriteIf { source, .. } => Some(DeltaOperation::Write {
             mode: SaveMode::Overwrite,
             partition_by,
             predicate: source.clone(),
+            overwrite_scope: Some(WriteOverwriteScope::Partial),
         }),
         PhysicalSinkMode::ErrorIfExists | PhysicalSinkMode::IgnoreIfExists => None,
         PhysicalSinkMode::OverwritePartitions => {

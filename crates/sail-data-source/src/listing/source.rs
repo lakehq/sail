@@ -516,7 +516,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 false
             }
             SinkMode::Append => false,
-            SinkMode::Overwrite => true,
+            SinkMode::Overwrite | SinkMode::ReplaceTableDefinition(_) => true,
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         };
         let write_format = T::write(ctx, options)?;

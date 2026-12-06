@@ -999,6 +999,9 @@ pub(crate) async fn plan_iceberg_write(
     };
     let mut mode = match mode {
         SinkMode::ReplaceTable(_) => PhysicalSinkMode::Overwrite,
+        SinkMode::ReplaceTableDefinition(_) => {
+            return plan_err!("Iceberg table replacement requires staged table replacement");
+        }
         SinkMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
         SinkMode::IgnoreIfExists => PhysicalSinkMode::IgnoreIfExists,
         SinkMode::Append => PhysicalSinkMode::Append,

@@ -28,9 +28,11 @@ use sail_common_datafusion::column_features::{
     ColumnFeatures, ColumnFeaturesBuilder, SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY,
 };
 use sail_common_datafusion::datasource::{
-    BucketBy, DataSourceRegistry, OptionLayer, SinkInfo, SinkMode, SourceInfo, find_path_in_options,
+    BucketBy, DataSourceRegistry, OptionLayer, SinkInfo, SinkMode, SourceInfo,
+    TableDefinitionReplace, find_path_in_options,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::lakesource::LakeSourceCreateTableColumn;
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
@@ -361,6 +363,7 @@ impl PlanResolver<'_> {
         let mut preconditions = vec![];
         let mut skip_preconditions_on_empty_exec = false;
         let mut table_replacement = None;
+        let mut table_definition_replace = None;
         let mut access_cleanups = TableAccessCleanupGuard::default();
         match target {
             WriteTarget::DataSource => {
@@ -426,6 +429,10 @@ impl PlanResolver<'_> {
                         state,
                     )
                     .await?;
+                // `REPLACE TABLE ... AS SELECT` and DataFrameWriterV2 `replace` / `createOrReplace`
+                // replace the table's definition together with its data; V1 `saveAsTable(overwrite)`
+                // replaces only the data.
+                let is_table_replace = matches!(mode, WriteMode::Replace { .. });
                 let mode = match mode {
                     WriteMode::SaveAsTableOverwrite { replace_where } => {
                         let conditional_delta = info.as_ref().is_some_and(|info| {
@@ -533,6 +540,8 @@ impl PlanResolver<'_> {
                     .then(|| sink_info.options.clone());
                     let write_options_had_location =
                         find_path_in_options(&sink_info.options).is_some();
+                    let replace_table_properties =
+                        is_table_replace.then(|| table_properties.clone());
                     sink_info.options.insert(
                         0,
                         OptionLayer::TablePropertyList {
@@ -870,6 +879,28 @@ impl PlanResolver<'_> {
                         }
                     }
                     if !existing_append && table_replacement.is_none() {
+                        if let Some(properties) = replace_table_properties {
+                            table_definition_replace = Some(TableDefinitionReplace {
+                                columns: create_options
+                                    .columns
+                                    .iter()
+                                    .map(|column| LakeSourceCreateTableColumn {
+                                        metadata: column.metadata.clone(),
+                                        name: column.name.clone(),
+                                        data_type: column.data_type.clone(),
+                                        nullable: column.nullable,
+                                        comment: column.comment.clone(),
+                                        default: column.default.clone(),
+                                        generated_always_as: column.generated_always_as.clone(),
+                                        identity: column.identity.clone(),
+                                    })
+                                    .collect(),
+                                comment: create_options.comment.clone(),
+                                properties,
+                                partition_by: create_options.partition_by.clone(),
+                                replace_metadata: true,
+                            });
+                        }
                         // A retried Delta overwrite may be a no-op. In that case
                         // preserve the existing catalog entry as well as the data.
                         skip_preconditions_on_empty_exec = info.is_some()
@@ -892,6 +923,8 @@ impl PlanResolver<'_> {
 
                 sink_info.mode = if let Some(replacement) = table_replacement {
                     SinkMode::ReplaceTable(Box::new(replacement))
+                } else if let Some(replacement) = table_definition_replace {
+                    SinkMode::ReplaceTableDefinition(Box::new(replacement))
                 } else if let Some(predicate) = partition_predicate {
                     SinkMode::OverwriteIf {
                         condition: Box::new(ExprWithSource::new(predicate, None)),

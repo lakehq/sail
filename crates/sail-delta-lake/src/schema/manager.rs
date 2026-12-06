@@ -446,6 +446,17 @@ pub fn protocol_for_create(
         }
     }
 
+    // `delta.enableRowTracking = "true"` activates RowTracking. Both RowTracking and
+    // Clustering depend on DomainMetadata (`PROTOCOL.md`).
+    if table_properties.enable_row_tracking() {
+        writer_features.insert(TableFeature::RowTracking);
+    }
+    if writer_features.contains(&TableFeature::RowTracking)
+        || writer_features.contains(&TableFeature::Clustering)
+    {
+        writer_features.insert(TableFeature::DomainMetadata);
+    }
+
     // `delta.checkpointPolicy = "v2"` implicitly activates V2Checkpoint
     if table_properties.checkpoint_policy() == CheckpointPolicy::V2 {
         reader_features.insert(TableFeature::V2Checkpoint);

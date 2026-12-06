@@ -34,6 +34,19 @@ pub enum SaveMode {
     Ignore,
 }
 
+/// Explicit overwrite scope for [`DeltaOperation::Write`] when `mode == SaveMode::Overwrite`.
+///
+/// Decouples overwrite semantics (row-tracking preservation, enablement safety, clustering
+/// resets) from whether a human-readable SQL `predicate` string happened to be captured.
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WriteOverwriteScope {
+    /// Unconditionally replaces the entire table (`INSERT OVERWRITE`, `df.write.mode("overwrite")`).
+    FullTable,
+    /// Replaces only a subset of rows (`replaceWhere`, `DataFrameWriterV2.overwrite(condition)`).
+    Partial,
+}
+
 impl std::str::FromStr for SaveMode {
     type Err = DeltaTableError;
 
@@ -97,6 +110,8 @@ pub enum DeltaOperation {
         partition_by: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         predicate: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overwrite_scope: Option<WriteOverwriteScope>,
     },
     Delete {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -277,6 +292,7 @@ impl DeltaOperation {
                 mode,
                 partition_by,
                 predicate,
+                overwrite_scope: _,
             } => {
                 parameters.insert("mode".to_string(), format!("{mode:?}"));
                 if let Some(partition_by) = partition_by {
@@ -347,6 +363,30 @@ impl DeltaOperation {
                 .map(|(key, value)| (key, Value::String(value)))
                 .collect()
         })
+    }
+
+    /// Whether this operation replaces an existing table (`REPLACE TABLE` / `CREATE OR REPLACE TABLE`).
+    pub fn is_table_replace(&self) -> bool {
+        matches!(
+            self,
+            Self::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            }
+        )
+    }
+
+    /// Whether this operation unconditionally overwrites the entire table
+    /// (e.g., `INSERT OVERWRITE` or `df.write.mode("overwrite")`).
+    pub fn is_unconditional_overwrite(&self) -> bool {
+        matches!(
+            self,
+            Self::Write {
+                mode: SaveMode::Overwrite,
+                overwrite_scope: Some(WriteOverwriteScope::FullTable),
+                ..
+            }
+        )
     }
 
     pub fn changes_data(&self) -> bool {

@@ -40,7 +40,8 @@ use crate::schema::{
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
     ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata, MetadataValue, SaveMode,
-    StructField, StructType, TableFeature, commit_path,
+    StructField, StructType, TableFeature, WriteOverwriteScope, commit_path,
+    update_materialized_row_tracking_column_names,
 };
 use crate::table::{
     create_delta_table_with_object_store, load_catalog_managed_commits_for_snapshot,
@@ -394,22 +395,32 @@ impl DeltaCommitExec {
     ) -> DeltaOperation {
         let partition_by = (!partition_columns.is_empty()).then(|| partition_columns.to_vec());
         match sink_mode {
-            PhysicalSinkMode::Overwrite
-            | PhysicalSinkMode::OverwriteIf { .. }
-            | PhysicalSinkMode::OverwritePartitions => DeltaOperation::Write {
+            PhysicalSinkMode::Overwrite => DeltaOperation::Write {
                 mode: SaveMode::Overwrite,
                 partition_by,
                 predicate: None,
+                overwrite_scope: Some(WriteOverwriteScope::FullTable),
             },
+            PhysicalSinkMode::OverwriteIf { source, .. } => DeltaOperation::Write {
+                mode: SaveMode::Overwrite,
+                partition_by,
+                predicate: source.clone(),
+                overwrite_scope: Some(WriteOverwriteScope::Partial),
+            },
+            PhysicalSinkMode::OverwritePartitions => {
+                DeltaOperation::DynamicPartitionOverwrite { partition_by }
+            }
             PhysicalSinkMode::IgnoreIfExists => DeltaOperation::Write {
                 mode: SaveMode::Ignore,
                 partition_by,
                 predicate: None,
+                overwrite_scope: None,
             },
             PhysicalSinkMode::Append | PhysicalSinkMode::ErrorIfExists => DeltaOperation::Write {
                 mode: SaveMode::Append,
                 partition_by,
                 predicate: None,
+                overwrite_scope: None,
             },
         }
     }
@@ -448,22 +459,11 @@ impl DeltaCommitExec {
         if let Some(metadata) = actions.iter().find_map(|action| match action {
             CommitAction::Metadata(metadata) => Some(metadata),
             _ => None,
-        }) {
-            let create_schema = metadata
-                .parse_schema()
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let existing_schema = snapshot
-                .metadata()
-                .parse_schema()
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let metadata_matches = create_schema == existing_schema
-                && metadata.partition_columns() == snapshot.metadata().partition_columns()
-                && metadata.configuration() == snapshot.metadata().configuration();
-            if !metadata_matches {
-                return Err(DataFusionError::Plan(
-                    "Delta table already exists with different metadata".to_string(),
-                ));
-            }
+        }) && !crate::transaction::create_metadata_matches(snapshot.metadata(), metadata)
+        {
+            return Err(DataFusionError::Plan(
+                "Delta table already exists with different metadata".to_string(),
+            ));
         }
 
         Ok(Some(Arc::new(snapshot)))
@@ -812,6 +812,17 @@ impl ExecutionPlan for DeltaCommitExec {
                             "Delta table creation requires a Protocol action".to_string(),
                         )
                     })?;
+                for action in &mut create_actions {
+                    if let CommitAction::Metadata(metadata) = action {
+                        let mut configuration = metadata.configuration().clone();
+                        update_materialized_row_tracking_column_names(
+                            &protocol,
+                            Some(metadata.configuration()),
+                            &mut configuration,
+                        );
+                        *metadata = metadata.clone().with_configuration(configuration);
+                    }
+                }
                 let metadata = create_actions
                     .iter()
                     .find_map(|action| match action {
@@ -823,9 +834,13 @@ impl ExecutionPlan for DeltaCommitExec {
                             "Delta table creation requires a Metadata action".to_string(),
                         )
                     })?;
+                let create_mode = match &operation {
+                    Some(DeltaOperation::Create { mode, .. }) => *mode,
+                    _ => SaveMode::ErrorIfExists,
+                };
                 (
                     DeltaOperation::Create {
-                        mode: SaveMode::ErrorIfExists,
+                        mode: create_mode,
                         location: table_url.to_string(),
                         protocol: Box::new(protocol),
                         metadata: Box::new(metadata),
@@ -834,14 +849,8 @@ impl ExecutionPlan for DeltaCommitExec {
                 )
             } else {
                 (
-                    operation.clone().unwrap_or(DeltaOperation::Write {
-                        mode: SaveMode::Append,
-                        partition_by: if partition_columns.is_empty() {
-                            None
-                        } else {
-                            Some(partition_columns.to_vec())
-                        },
-                        predicate: None,
+                    operation.clone().unwrap_or_else(|| {
+                        Self::write_operation_for_sink_mode(&partition_columns, &sink_mode)
                     }),
                     final_actions,
                 )
@@ -850,7 +859,9 @@ impl ExecutionPlan for DeltaCommitExec {
             let needs_full_snapshot = final_actions
                 .iter()
                 .any(|action| matches!(action, CommitAction::Remove(_)))
-                || operation.read_whole_table();
+                || operation.read_whole_table()
+                || operation.is_table_replace()
+                || operation.is_unconditional_overwrite();
 
             let table = create_delta_table_with_object_store(
                 table_url.clone(),

@@ -76,14 +76,14 @@ pub(crate) async fn plan(
     }
     if snapshot
         .protocol()
-        .has_writer_feature(&TableFeature::Clustering)
+        .supports_writer_feature(&TableFeature::Clustering)
     {
         // TODO: Implement liquid-clustering rewrites and maintain their domain metadata.
         return not_impl_err!("OPTIMIZE liquid-clustered tables is not implemented");
     }
     if snapshot
         .protocol()
-        .has_writer_feature(&TableFeature::RowTracking)
+        .supports_writer_feature(&TableFeature::RowTracking)
     {
         // TODO: Preserve row IDs and row commit versions across OPTIMIZE rewrites.
         return not_impl_err!("OPTIMIZE row-tracking preservation is not implemented");
@@ -113,11 +113,7 @@ pub(crate) async fn plan(
     let mut partitions: BTreeMap<BTreeMap<String, Option<String>>, Vec<Add>> = BTreeMap::new();
     for add in candidates {
         let dv_rewrite = add.deletion_vector.as_ref().is_some_and(|dv| {
-            let records = add
-                .get_stats()
-                .ok()
-                .flatten()
-                .map(|stats| stats.num_records);
+            let records = add.num_records().ok().flatten();
             records.is_none_or(|records| {
                 records <= 0 || dv.cardinality as f64 / records as f64 > ratio
             })
@@ -188,6 +184,7 @@ pub(crate) async fn plan(
         true,
         &schema,
         Some(operation.clone()),
+        None,
     )?;
     let num_bins = bins.len();
     let parallelism = session
@@ -756,6 +753,7 @@ mod tests {
                         mode: SaveMode::Append,
                         partition_by: None,
                         predicate: None,
+                        overwrite_scope: None,
                     },
                 )
                 .await?;
