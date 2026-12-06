@@ -76,7 +76,7 @@ pub(super) struct DriverVendedState {
     pub(super) vended_write: StoreWithMultipart,
 }
 
-/// Typed session-route representation spanning all 5 route states with zero lossy
+/// Typed session-route representation spanning all route states with zero lossy
 /// encoding and single-owner [`Arc<NotIssuedState>`] handles shared directly with
 /// [`PrefixRoutingObjectStore`].
 #[derive(Clone)]

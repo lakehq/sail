@@ -3986,7 +3986,7 @@ def test_default_disabled_iceberg_ctas_skips_stage_create(
             cleanup.sql(f"DROP TABLE IF EXISTS {src}").collect()
 
 
-def test_vended_s3_ignores_ambient_endpoint_and_virtual_hosted_env(
+def test_vended_s3_endpoint_isolation_and_ambient_fallback(
     iceberg_rest_endpoint: str,
     seaweedfs_host_endpoint: str,
     sail_mode: SailMode,
