@@ -3,10 +3,8 @@
 use std::sync::Arc;
 
 use datafusion::arrow::compute::can_cast_types;
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::Result;
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::CastExpr;
 use datafusion_common::DataFusionError;
 use indexmap::IndexMap;
 
@@ -15,31 +13,6 @@ use indexmap::IndexMap;
 pub struct DeltaTypeConverter;
 
 impl DeltaTypeConverter {
-    pub fn can_promote_types(from_type: &DataType, to_type: &DataType) -> bool {
-        if from_type == to_type {
-            return true;
-        }
-
-        if let (Some((from_precision, from_scale)), Some((to_precision, to_scale))) = (
-            decimal_precision_scale(from_type),
-            decimal_precision_scale(to_type),
-        ) {
-            return decimal_widening_supported(from_precision, from_scale, to_precision, to_scale);
-        }
-
-        match (from_type, to_type) {
-            (
-                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            ) => true,
-            (
-                DataType::Binary | DataType::BinaryView | DataType::LargeBinary,
-                DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
-            ) => true,
-            (from_dt, to_dt) => can_cast_types(from_dt, to_dt) || can_cast_types(to_dt, from_dt),
-        }
-    }
-
     pub fn promote_field_types(table_field: &Field, input_field: &Field) -> Result<Field> {
         let table_type = table_field.data_type();
         let input_type = input_field.data_type();
@@ -66,37 +39,20 @@ impl DeltaTypeConverter {
                 let merged_children: Vec<Field> = merged_fields.into_values().collect();
                 Some(DataType::Struct(merged_children.into()))
             }
-            (DataType::List(table_elem), DataType::List(input_elem)) => {
-                let merged_elem =
-                    Self::promote_field_types(table_elem.as_ref(), input_elem.as_ref())?;
-                Some(DataType::List(Arc::new(merged_elem)))
-            }
-            (DataType::LargeList(table_elem), DataType::LargeList(input_elem)) => {
-                let merged_elem =
-                    Self::promote_field_types(table_elem.as_ref(), input_elem.as_ref())?;
-                Some(DataType::LargeList(Arc::new(merged_elem)))
-            }
-            (
-                DataType::FixedSizeList(table_elem, t_len),
-                DataType::FixedSizeList(input_elem, i_len),
-            ) => {
-                if t_len != i_len {
-                    return Err(DataFusionError::Plan(format!(
-                        "Schema evolution failed: incompatible sizes for fixed-size list field '{}': {t_len} vs {i_len}",
-                        table_field.name()
-                    )));
-                }
-                let merged_elem =
-                    Self::promote_field_types(table_elem.as_ref(), input_elem.as_ref())?;
-                Some(DataType::FixedSizeList(Arc::new(merged_elem), *t_len))
-            }
             (DataType::Map(table_kv, t_sorted), DataType::Map(input_kv, i_sorted)) => {
                 let t_kv_dt = table_kv.data_type();
                 let i_kv_dt = input_kv.data_type();
                 let (t_key, t_val) = match t_kv_dt {
-                    DataType::Struct(children) if children.len() == 2 => {
-                        (&children[0], &children[1])
-                    }
+                    DataType::Struct(children) => match children.as_ref() {
+                        [key, val] => (key, val),
+                        _ => {
+                            return Err(DataFusionError::Plan(format!(
+                                "Unexpected map child layout for field '{}': {:?}",
+                                table_field.name(),
+                                t_kv_dt
+                            )));
+                        }
+                    },
                     _ => {
                         return Err(DataFusionError::Plan(format!(
                             "Unexpected map child layout for field '{}': {:?}",
@@ -106,9 +62,16 @@ impl DeltaTypeConverter {
                     }
                 };
                 let (i_key, i_val) = match i_kv_dt {
-                    DataType::Struct(children) if children.len() == 2 => {
-                        (&children[0], &children[1])
-                    }
+                    DataType::Struct(children) => match children.as_ref() {
+                        [key, val] => (key, val),
+                        _ => {
+                            return Err(DataFusionError::Plan(format!(
+                                "Unexpected map child layout for input field '{}': {:?}",
+                                table_field.name(),
+                                i_kv_dt
+                            )));
+                        }
+                    },
                     _ => {
                         return Err(DataFusionError::Plan(format!(
                             "Unexpected map child layout for input field '{}': {:?}",
@@ -133,7 +96,32 @@ impl DeltaTypeConverter {
                 DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
             ) => Some(input_type.clone()),
             (table_dt, input_dt) => {
-                if let (
+                if let (Some(table_elem), Some(input_elem)) =
+                    (arrow_list_element(table_dt), arrow_list_element(input_dt))
+                {
+                    let merged_elem = Arc::new(Self::promote_field_types(
+                        table_elem.as_ref(),
+                        input_elem.as_ref(),
+                    )?);
+                    let merged = match (table_dt, input_dt) {
+                        (DataType::LargeList(_), DataType::LargeList(_)) => {
+                            DataType::LargeList(merged_elem)
+                        }
+                        (DataType::ListView(_), DataType::ListView(_)) => {
+                            DataType::ListView(merged_elem)
+                        }
+                        (DataType::LargeListView(_), DataType::LargeListView(_)) => {
+                            DataType::LargeListView(merged_elem)
+                        }
+                        (DataType::FixedSizeList(_, t_len), DataType::FixedSizeList(_, i_len))
+                            if t_len == i_len =>
+                        {
+                            DataType::FixedSizeList(merged_elem, *t_len)
+                        }
+                        _ => DataType::List(merged_elem),
+                    };
+                    Some(merged)
+                } else if let (
                     Some((table_precision, table_scale)),
                     Some((input_precision, input_scale)),
                 ) = (
@@ -185,18 +173,82 @@ impl DeltaTypeConverter {
         }
     }
 
-    pub fn create_cast_expr(
-        expr: Arc<dyn PhysicalExpr>,
-        target_type: &DataType,
-    ) -> Result<Arc<dyn PhysicalExpr>> {
-        Ok(Arc::new(CastExpr::new(expr, target_type.clone(), None)))
-    }
-
     pub fn validate_cast_safety(
         from_type: &DataType,
         to_type: &DataType,
         field_name: &str,
     ) -> Result<()> {
+        if from_type == to_type {
+            return Ok(());
+        }
+
+        match (from_type, to_type) {
+            (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
+                for source_field in source_fields {
+                    let Some(target_field) = target_fields
+                        .iter()
+                        .find(|field| field.name() == source_field.name())
+                    else {
+                        return Err(DataFusionError::Plan(format!(
+                            "Unsafe cast for field '{field_name}': source field '{}' is not present in target struct",
+                            source_field.name()
+                        )));
+                    };
+                    Self::validate_cast_safety(
+                        source_field.data_type(),
+                        target_field.data_type(),
+                        &format!("{field_name}.{}", target_field.name()),
+                    )?;
+                }
+                return Ok(());
+            }
+            (DataType::Map(source_kv, _), DataType::Map(target_kv, _)) => {
+                let (DataType::Struct(source_entries), DataType::Struct(target_entries)) =
+                    (source_kv.data_type(), target_kv.data_type())
+                else {
+                    return Err(DataFusionError::Plan(format!(
+                        "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
+                    )));
+                };
+                let ([source_key, source_val], [target_key, target_val]) =
+                    (source_entries.as_ref(), target_entries.as_ref())
+                else {
+                    return Err(DataFusionError::Plan(format!(
+                        "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
+                    )));
+                };
+                Self::validate_cast_safety(
+                    source_key.data_type(),
+                    target_key.data_type(),
+                    &format!("{field_name}{{}}.key"),
+                )?;
+                return Self::validate_cast_safety(
+                    source_val.data_type(),
+                    target_val.data_type(),
+                    &format!("{field_name}{{}}.value"),
+                );
+            }
+            _ => {}
+        }
+
+        if let (Some(from_elem), Some(to_elem)) =
+            (arrow_list_element(from_type), arrow_list_element(to_type))
+        {
+            if let (DataType::FixedSizeList(_, from_len), DataType::FixedSizeList(_, to_len)) =
+                (from_type, to_type)
+                && from_len != to_len
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
+                )));
+            }
+            return Self::validate_cast_safety(
+                from_elem.data_type(),
+                to_elem.data_type(),
+                &format!("{field_name}[]"),
+            );
+        }
+
         if !can_cast_types(from_type, to_type) {
             return Err(DataFusionError::Plan(format!(
                 "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
@@ -206,7 +258,7 @@ impl DeltaTypeConverter {
         if let (Some((from_precision, from_scale)), Some((to_precision, to_scale))) = (
             decimal_precision_scale(from_type),
             decimal_precision_scale(to_type),
-        ) && (from_precision > to_precision || from_scale > to_scale)
+        ) && !decimal_widening_supported(from_precision, from_scale, to_precision, to_scale)
         {
             return Err(DataFusionError::Plan(format!(
                 "Potential precision loss in decimal cast for field '{field_name}': from Decimal({from_precision},{from_scale}) to Decimal({to_precision},{to_scale})"
@@ -215,37 +267,16 @@ impl DeltaTypeConverter {
 
         Ok(())
     }
+}
 
-    pub fn get_wider_type(type1: &DataType, type2: &DataType) -> Option<DataType> {
-        if type1 == type2 {
-            return Some(type1.clone());
-        }
-
-        match (type1, type2) {
-            // Integer promotions
-            (DataType::Int8, DataType::Int16 | DataType::Int32 | DataType::Int64)
-            | (DataType::Int16, DataType::Int32 | DataType::Int64)
-            | (DataType::Int32, DataType::Int64) => Some(type2.clone()),
-            (DataType::Int16 | DataType::Int32 | DataType::Int64, DataType::Int8)
-            | (DataType::Int32 | DataType::Int64, DataType::Int16)
-            | (DataType::Int64, DataType::Int32) => Some(type1.clone()),
-
-            // Float promotions
-            (DataType::Float32, DataType::Float64) | (DataType::Float64, DataType::Float32) => {
-                Some(DataType::Float64)
-            }
-
-            // String promotions
-            (DataType::Utf8, DataType::LargeUtf8) | (DataType::LargeUtf8, DataType::Utf8) => {
-                Some(DataType::LargeUtf8)
-            }
-
-            // Binary promotions
-            (DataType::Binary, DataType::LargeBinary)
-            | (DataType::LargeBinary, DataType::Binary) => Some(DataType::LargeBinary),
-
-            _ => None,
-        }
+fn arrow_list_element(dt: &DataType) -> Option<&FieldRef> {
+    match dt {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _) => Some(field),
+        _ => None,
     }
 }
 
@@ -275,26 +306,6 @@ mod tests {
     use datafusion::arrow::datatypes::Field;
 
     use super::*;
-
-    #[test]
-    fn test_can_promote_types() {
-        assert!(DeltaTypeConverter::can_promote_types(
-            &DataType::Int32,
-            &DataType::Int32
-        ));
-        assert!(DeltaTypeConverter::can_promote_types(
-            &DataType::Utf8,
-            &DataType::LargeUtf8
-        ));
-        assert!(DeltaTypeConverter::can_promote_types(
-            &DataType::Decimal128(10, 2),
-            &DataType::Decimal128(12, 2)
-        ));
-        assert!(DeltaTypeConverter::can_promote_types(
-            &DataType::Int32,
-            &DataType::Int64
-        ));
-    }
 
     #[test]
     fn test_promote_field_types() {
@@ -369,42 +380,9 @@ mod tests {
     }
 
     #[test]
-    fn test_get_wider_type() {
-        assert_eq!(
-            DeltaTypeConverter::get_wider_type(&DataType::Int32, &DataType::Int64),
-            Some(DataType::Int64)
-        );
-        assert_eq!(
-            DeltaTypeConverter::get_wider_type(&DataType::Float32, &DataType::Float64),
-            Some(DataType::Float64)
-        );
-        assert_eq!(
-            DeltaTypeConverter::get_wider_type(&DataType::Utf8, &DataType::Int32),
-            None
-        );
-    }
-
-    #[test]
     fn test_narrow_arrow_decimal_table_source_promotion_and_cast_safety() -> Result<()> {
         // Delta always decodes persisted table decimals to Decimal128, so cases with
         // Decimal32/Decimal64 as the existing table/target type are verified here directly.
-        assert!(DeltaTypeConverter::can_promote_types(
-            &DataType::Decimal32(9, 2),
-            &DataType::Decimal64(15, 2)
-        ));
-        assert!(DeltaTypeConverter::can_promote_types(
-            &DataType::Decimal64(15, 2),
-            &DataType::Decimal256(20, 4)
-        ));
-        assert!(!DeltaTypeConverter::can_promote_types(
-            &DataType::Decimal128(10, 2),
-            &DataType::Decimal32(9, 2)
-        ));
-        assert!(!DeltaTypeConverter::can_promote_types(
-            &DataType::Decimal64(15, 2),
-            &DataType::Decimal32(9, 2)
-        ));
-
         let widened_64 = DeltaTypeConverter::promote_field_types(
             &Field::new("amount", DataType::Decimal32(9, 2), false),
             &Field::new("amount", DataType::Decimal64(15, 2), true),
@@ -426,6 +404,8 @@ mod tests {
         for (from, to) in [
             (DataType::Decimal128(10, 2), DataType::Decimal32(9, 2)),
             (DataType::Decimal32(9, 3), DataType::Decimal64(12, 2)),
+            // Integer digits narrow from 7 to 5 even though precision and scale both increase.
+            (DataType::Decimal32(9, 2), DataType::Decimal64(10, 5)),
         ] {
             let err = DeltaTypeConverter::validate_cast_safety(&from, &to, "amount");
             assert!(
@@ -439,6 +419,27 @@ mod tests {
         ] {
             DeltaTypeConverter::validate_cast_safety(&from, &to, "amount")?;
         }
+
+        // FixedSizeList length mismatch falls back to Delta's canonical List on merge,
+        // while direct FixedSizeList -> FixedSizeList cast safety rejects mismatched lengths.
+        let elem_i32 = Arc::new(Field::new("element", DataType::Int32, true));
+        let elem_i64 = Arc::new(Field::new("element", DataType::Int64, true));
+        let merged_fixed = DeltaTypeConverter::promote_field_types(
+            &Field::new("xs", DataType::FixedSizeList(Arc::clone(&elem_i32), 2), true),
+            &Field::new("xs", DataType::FixedSizeList(Arc::clone(&elem_i64), 3), true),
+        )?;
+        assert_eq!(
+            merged_fixed.data_type(),
+            &DataType::List(Arc::clone(&elem_i64))
+        );
+        assert!(
+            DeltaTypeConverter::validate_cast_safety(
+                &DataType::FixedSizeList(Arc::clone(&elem_i32), 2),
+                &DataType::FixedSizeList(Arc::clone(&elem_i64), 3),
+                "xs",
+            )
+            .is_err()
+        );
         Ok(())
     }
 }
