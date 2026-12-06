@@ -135,6 +135,17 @@ impl TableS3DefaultsCache {
         guard.entries.insert(key, value);
     }
 
+    fn record_if_present(
+        &self,
+        database: &Namespace,
+        table: &str,
+        table_config: Option<&HashMap<String, String>>,
+    ) {
+        if extract_table_s3_defaults(table_config).is_some() {
+            self.record(database, table, table_config);
+        }
+    }
+
     fn remove_table(&self, database: &Namespace, table: &str) {
         let key = Self::key(database, table);
         let mut guard = self
@@ -799,7 +810,7 @@ impl IcebergRestCatalogProvider {
                 );
                 Self::map_http_status_error(error.status(), message)
             })?;
-        if self.options.vended_credentials {
+        if self.options.vended_credentials && access_delegation.is_some() {
             self.table_s3_defaults
                 .record(database, table, result.config.as_ref());
         }
@@ -1205,8 +1216,13 @@ impl IcebergRestCatalogProvider {
             Ok(response) => {
                 let result = response.inner;
                 if self.options.vended_credentials {
-                    self.table_s3_defaults
-                        .record(database, table, result.config.as_ref());
+                    // `register_table` does not send `X-Iceberg-Access-Delegation`; only cache
+                    // explicitly returned S3 defaults without recording `KnownNone`.
+                    self.table_s3_defaults.record_if_present(
+                        database,
+                        table,
+                        result.config.as_ref(),
+                    );
                 }
                 Ok(result)
             }
@@ -2293,7 +2309,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let result = match response {
             Ok(response) => {
                 let result = response.inner;
-                if self.options.vended_credentials {
+                if self.options.vended_credentials && access_delegation.is_some() {
                     self.table_s3_defaults
                         .record(database, table, result.config.as_ref());
                 }
@@ -2449,7 +2465,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 let staged_result = match response {
                     Ok(response) => {
                         let result = response.inner;
-                        if self.options.vended_credentials {
+                        if self.options.vended_credentials && access_delegation.is_some() {
                             self.table_s3_defaults
                                 .record(database, table, result.config.as_ref());
                         }

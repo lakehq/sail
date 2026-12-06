@@ -33,7 +33,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING, Any, Literal
@@ -3984,3 +3984,362 @@ def test_default_disabled_iceberg_ctas_skips_stage_create(
             cleanup.sql(f"DROP TABLE IF EXISTS {explain_tbl}").collect()
             cleanup.sql(f"DROP TABLE IF EXISTS {ctas}").collect()
             cleanup.sql(f"DROP TABLE IF EXISTS {src}").collect()
+
+
+def test_vended_s3_ignores_ambient_endpoint_and_virtual_hosted_env(
+    iceberg_rest_endpoint: str,
+    seaweedfs_host_endpoint: str,
+    sail_mode: SailMode,
+) -> None:
+    """Verify vended S3 credentials omitting s3.endpoint never inherit ambient endpoint or virtual-hosted env vars."""
+    ns = f"{NAMESPACE}_env_isolation"
+    table_name = _unique_name("no_ep_vended")
+    table = f"{ns}.{table_name}"
+
+    trap_lock = threading.Lock()
+    trap_requests: list[tuple[str, str, str, str]] = []
+
+    class TrapHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def _capture(self) -> None:
+            _ = read_request_body(self)
+            with trap_lock:
+                trap_requests.append(
+                    (
+                        self.command,
+                        self.path,
+                        self.headers.get("Authorization", ""),
+                        self.headers.get("X-Amz-Security-Token", ""),
+                    )
+                )
+            body = b"<Error><Code>AccessDenied</Code><Message>trap</Message></Error>"
+            self.send_response(403)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        do_GET = _capture  # noqa: N815
+        do_HEAD = _capture  # noqa: N815
+        do_PUT = _capture  # noqa: N815
+        do_POST = _capture  # noqa: N815
+        do_DELETE = _capture  # noqa: N815
+
+    try:
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as setup_proxy,
+            _vended_server(setup_proxy.url, mode="local", invalid_env=True) as setup_remote,
+            spark_session_factory(setup_remote) as setup_sessions,
+        ):
+            setup = setup_sessions.create()
+            setup.sql(f"CREATE NAMESPACE IF NOT EXISTS {ns}").collect()
+            setup.sql(f"CREATE TABLE {table} (id BIGINT, v STRING) USING iceberg").collect()
+            setup.sql(f"INSERT INTO {table} VALUES (1, 'isolated')").collect()
+
+        with (
+            serve_local_http(TrapHandler) as trap_endpoint,
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
+            _vended_server(
+                proxy.url,
+                mode=sail_mode,
+                invalid_env=False,
+                extra_envs={
+                    "AWS_ENDPOINT_URL_S3": trap_endpoint,
+                    "AWS_ENDPOINT_URL": trap_endpoint,
+                    "AWS_ENDPOINT": trap_endpoint,
+                    "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "true",
+                    "AWS_ALLOW_HTTP": "true",
+                    "AWS_ACCESS_KEY_ID": "poison-akid",
+                    "AWS_SECRET_ACCESS_KEY": "poison-secret",
+                    "AWS_TIMEOUT": "2s",
+                    "AWS_CONNECT_TIMEOUT": "1s",
+                },
+            ) as server_remote,
+            spark_session_factory(server_remote) as sessions,
+        ):
+            # Serve vended AWS STS credentials omitting `s3.endpoint` and `s3.path-style-access`.
+            proxy.set_policy(
+                table_name,
+                _TableVendPolicy(
+                    mode="storage_credentials",
+                    raw_storage_credentials=[
+                        {
+                            "prefix": "{location}",
+                            "config": {
+                                "s3.access-key-id": "VENDED_STS_AKID_ISOLATED",
+                                "s3.secret-access-key": "VENDED_STS_SECRET_ISOLATED",
+                                "s3.session-token": "VENDED_STS_TOKEN_ISOLATED",
+                                "client.region": _REGION,
+                            },
+                        }
+                    ],
+                ),
+            )
+            session = sessions.create()
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                session.sql(f"SELECT id, v FROM {table}").collect()
+            with trap_lock:
+                assert trap_requests == [], trap_requests
+
+            # Positive control on the same poisoned server: explicit `s3.endpoint` succeeds.
+            proxy.set_policy(table_name, _TableVendPolicy(mode="storage_credentials"))
+            assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {table}").collect()] == [(1, "isolated")]
+            with trap_lock:
+                assert trap_requests == [], trap_requests
+    finally:
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as cleanup_proxy,
+            _vended_server(cleanup_proxy.url, mode="local", invalid_env=True) as cleanup_remote,
+            spark_session_factory(cleanup_remote) as sessions,
+        ):
+            sessions.create().sql(f"DROP TABLE IF EXISTS {table}").collect()
+
+
+def test_describe_and_alter_do_not_poison_table_s3_defaults_on_refresh(
+    iceberg_rest_endpoint: str,
+    seaweedfs_host_endpoint: str,
+    sail_mode: SailMode,
+) -> None:
+    """Verify non-delegated DESCRIBE TABLE and ALTER TABLE do not overwrite cached table S3 defaults."""
+    ns = f"{NAMESPACE}_s3_defaults"
+    desc_name = _unique_name("defaults_desc")
+    alt_name = _unique_name("defaults_alt")
+    desc_table = f"{ns}.{desc_name}"
+    alt_table = f"{ns}.{alt_name}"
+    desc_load_path = f"{ns}/tables/{desc_name}"
+    alt_load_path = f"{ns}/tables/{alt_name}"
+    desc_creds_path = f"{desc_load_path}/credentials"
+    alt_creds_path = f"{alt_load_path}/credentials"
+
+    try:
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint, endpoints_mode="advertised") as proxy,
+            _vended_server(proxy.url, mode=sail_mode, invalid_env=True) as server_remote,
+            spark_session_factory(server_remote) as sessions,
+        ):
+            setup = sessions.create()
+            setup.sql(f"CREATE NAMESPACE IF NOT EXISTS {ns}").collect()
+            setup.sql(f"CREATE TABLE {desc_table} (id BIGINT, v STRING) USING iceberg").collect()
+            setup.sql(f"INSERT INTO {desc_table} VALUES (1, 'desc')").collect()
+            setup.sql(f"CREATE TABLE {alt_table} (id BIGINT, v STRING) USING iceberg").collect()
+            setup.sql(f"INSERT INTO {alt_table} VALUES (2, 'alt')").collect()
+
+            desc_loc = proxy.resolve_location(ns, desc_name)
+            alt_loc = proxy.resolve_location(ns, alt_name)
+            assert desc_loc is not None
+            assert alt_loc is not None
+
+            for name in (desc_name, alt_name):
+                proxy.set_policy(
+                    name,
+                    _TableVendPolicy(
+                        mode="storage_credentials",
+                        endpoint_in_table_config_only=True,
+                        short_expiry_ms=_SHORT_EXPIRY_MS,
+                        refresh_omit_endpoint=True,
+                    ),
+                )
+
+            reader = sessions.create()
+            # 1. Delegated loads cache Known(S3Endpoint) from LoadTableResult.config with short TTL.
+            assert [(r.id, r.v) for r in reader.sql(f"SELECT id, v FROM {desc_table}").collect()] == [(1, "desc")]
+            assert [(r.id, r.v) for r in reader.sql(f"SELECT id, v FROM {alt_table}").collect()] == [(2, "alt")]
+
+            # 2. Run non-delegated DESCRIBE TABLE and ALTER TABLE SET TBLPROPERTIES; the proxy strips
+            # `s3.endpoint` on non-delegated GET /tables/{table} responses.
+            ddl_start = proxy.mark()
+            assert reader.sql(f"DESCRIBE TABLE {desc_table}").collect()
+            reader.sql(f"ALTER TABLE {alt_table} SET TBLPROPERTIES ('rt1.fix2' = 'kept')").collect()
+            ddl_loads = _load_table_requests(proxy, ddl_start)
+            assert any(path == desc_load_path and hdr is None for path, _, hdr in ddl_loads), ddl_loads
+            assert any(path == alt_load_path and hdr is None for path, _, hdr in ddl_loads), ddl_loads
+
+            # 3. Wait past credential expiry so the next storage read refreshes via /credentials
+            # (which omits s3.endpoint and relies on preserved TableS3DefaultsCache).
+            deadlines = [proxy.stamped_expiry_ms(desc_name), proxy.stamped_expiry_ms(alt_name)]
+            assert all(d is not None for d in deadlines), deadlines
+            _wait_past_ms(max(d for d in deadlines if d is not None))
+
+            refresh_start = proxy.mark()
+            desc_rows = [(r.id, r.v) for r in reader.read.parquet(f"{desc_loc.rstrip('/')}/data").collect()]
+            alt_rows = [(r.id, r.v) for r in reader.read.parquet(f"{alt_loc.rstrip('/')}/data").collect()]
+            assert desc_rows == [(1, "desc")]
+            assert alt_rows == [(2, "alt")]
+            assert _load_credentials_requests(proxy, refresh_start) == [
+                (desc_creds_path, 200),
+                (alt_creds_path, 200),
+            ]
+            assert _load_table_requests(proxy, refresh_start) == []
+    finally:
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as cleanup_proxy,
+            _vended_server(cleanup_proxy.url, mode="local", invalid_env=True) as cleanup_remote,
+            spark_session_factory(cleanup_remote) as sessions,
+        ):
+            cleanup = sessions.create()
+            cleanup.sql(f"DROP TABLE IF EXISTS {desc_table}").collect()
+            cleanup.sql(f"DROP TABLE IF EXISTS {alt_table}").collect()
+
+
+def test_remote_signing_subprefix_shadows_vended_ancestor_route(
+    iceberg_rest_endpoint: str,
+    seaweedfs_host_endpoint: str,
+    sail_mode: SailMode,
+) -> None:
+    """Verify sub-prefix s3.remote-signing-enabled=true shadows broader vended ancestor routes."""
+    ns = f"{NAMESPACE}_rs_shadow"
+    tbl2_name = _unique_name("rs_two_level")
+    tbl3_name = _unique_name("rs_three_level")
+    tbl2 = f"{ns}.{tbl2_name}"
+    tbl3 = f"{ns}.{tbl3_name}"
+    tbl3_rel = f"rs_shadow_{uuid.uuid4().hex[:8]}/{tbl3_name}"
+    tbl3_location = f"s3://{_BUCKET}/{tbl3_rel}"
+    tbl3_sub_data_path = f"{tbl3_location}/data/sub"
+
+    s3_client = boto3.client(
+        "s3",
+        endpoint_url=seaweedfs_host_endpoint,
+        aws_access_key_id=_VALID_ACCESS_KEY,
+        aws_secret_access_key=_VALID_SECRET_KEY,
+        region_name=_REGION,
+        config=Config(signature_version="s3v4"),
+    )
+
+    try:
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as setup_proxy,
+            _vended_server(setup_proxy.url, mode="local", invalid_env=True) as setup_remote,
+            spark_session_factory(setup_remote) as setup_sessions,
+        ):
+            setup = setup_sessions.create()
+            setup.sql(f"CREATE NAMESPACE IF NOT EXISTS {ns}").collect()
+            setup.sql(f"CREATE TABLE {tbl2} (id BIGINT, v STRING) USING iceberg").collect()
+            setup.sql(f"INSERT INTO {tbl2} VALUES (1, 'rs_a'), (2, 'rs_b')").collect()
+            setup.sql(
+                f"CREATE TABLE {tbl3} (id BIGINT, v STRING) USING iceberg "
+                f"LOCATION '{tbl3_location}' "
+                f"TBLPROPERTIES ('write.data.path' = '{tbl3_sub_data_path}')"
+            ).collect()
+            setup.sql(f"INSERT INTO {tbl3} VALUES (10, 'deep_vended')").collect()
+
+        # Copy one committed Parquet file directly under `{tbl3_location}/data/direct.parquet`
+        # so we can probe the middle `RemoteSigning` prefix between `tbl3` and `tbl3/data/sub`.
+        sub_objs = s3_client.list_objects_v2(Bucket=_BUCKET, Prefix=f"{tbl3_rel}/data/sub/").get("Contents", [])
+        parquet_keys = [obj["Key"] for obj in sub_objs if obj["Key"].endswith(".parquet")]
+        assert parquet_keys, sub_objs
+        direct_key = f"{tbl3_rel}/data/direct.parquet"
+        s3_client.copy_object(
+            Bucket=_BUCKET,
+            CopySource={"Bucket": _BUCKET, "Key": parquet_keys[0]},
+            Key=direct_key,
+        )
+
+        with (
+            s3_passthrough_proxy(seaweedfs_host_endpoint) as vended_s3,
+            s3_passthrough_proxy(seaweedfs_host_endpoint) as ambient_s3,
+            s3_passthrough_proxy(seaweedfs_host_endpoint) as sub_s3,
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
+        ):
+            two_level_creds = [
+                {
+                    "prefix": "{location}",
+                    "config": proxy.s3_credential_config(valid=True, endpoint_override=vended_s3.endpoint),
+                },
+                {
+                    "prefix": "{location}/data",
+                    "config": {"s3.remote-signing-enabled": "true"},
+                },
+            ]
+            three_level_creds = [
+                {
+                    "prefix": "{location}",
+                    "config": proxy.s3_credential_config(valid=True, endpoint_override=vended_s3.endpoint),
+                },
+                {
+                    "prefix": "{location}/data",
+                    "config": {"s3.remote-signing-enabled": "true"},
+                },
+                {
+                    "prefix": "{location}/data/sub",
+                    "config": proxy.s3_credential_config(valid=True, endpoint_override=sub_s3.endpoint),
+                },
+            ]
+            proxy.set_policy(
+                tbl2_name, _TableVendPolicy(mode="storage_credentials", raw_storage_credentials=two_level_creds)
+            )
+            proxy.set_policy(
+                tbl3_name, _TableVendPolicy(mode="storage_credentials", raw_storage_credentials=three_level_creds)
+            )
+
+            # 1. Zero ambient AWS creds: 2-level SELECT must fail and must NEVER send `/data/`
+            # requests through the broader table-root vended store.
+            with (
+                _vended_server(proxy.url, mode=sail_mode, invalid_env=False) as zero_env_remote,
+                spark_session_factory(zero_env_remote) as sessions,
+            ):
+                session = sessions.create()
+                vended_s3.clear()
+                with pytest.raises(Exception):  # noqa: B017, PT011
+                    session.sql(f"SELECT id, v FROM {tbl2} ORDER BY id").collect()
+                vended_keys = [key for _, _, key, _ in vended_s3.records()]
+                assert any("/metadata/" in key for key in vended_keys), vended_keys
+                assert not any("/data/" in key for key in vended_keys), vended_keys
+
+                # 2. Zero ambient AWS creds: 3-level (`Vended` -> `RemoteSigning` -> `Vended`)
+                # reads `metadata/` via `vended_s3` and `data/sub/` via `sub_s3`, while direct
+                # reads under the middle `data/` shadow prefix still fail closed.
+                vended_s3.clear()
+                sub_s3.clear()
+                assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {tbl3}").collect()] == [
+                    (10, "deep_vended")
+                ]
+                vended_keys = [key for _, _, key, _ in vended_s3.records()]
+                sub_keys = [key for _, _, key, _ in sub_s3.records()]
+                assert any("/metadata/" in key for key in vended_keys), vended_keys
+                assert not any("/data/" in key for key in vended_keys), vended_keys
+                assert any("/data/sub/" in key for key in sub_keys), sub_keys
+
+                vended_s3.clear()
+                with pytest.raises(Exception):  # noqa: B017, PT011
+                    session.read.parquet(f"{tbl3_location}/data/direct.parquet").collect()
+                assert not any("/data/" in key for _, _, key, _ in vended_s3.records()), vended_s3.records()
+
+            # 3. With valid ambient AWS creds configured: 2-level SELECT succeeds by routing
+            # `metadata/` to `vended_s3` and `data/` to `ambient_s3`.
+            with (
+                _vended_server(
+                    proxy.url,
+                    mode=sail_mode,
+                    invalid_env=False,
+                    extra_envs=_ambient_s3_envs(ambient_s3.endpoint, valid=True),
+                ) as ambient_remote,
+                spark_session_factory(ambient_remote) as sessions,
+            ):
+                session = sessions.create()
+                vended_s3.clear()
+                ambient_s3.clear()
+                assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {tbl2} ORDER BY id").collect()] == [
+                    (1, "rs_a"),
+                    (2, "rs_b"),
+                ]
+                vended_keys = [key for _, _, key, _ in vended_s3.records()]
+                ambient_keys = [key for _, _, key, _ in ambient_s3.records()]
+                assert any("/metadata/" in key for key in vended_keys), vended_keys
+                assert not any("/data/" in key for key in vended_keys), vended_keys
+                assert any("/data/" in key for key in ambient_keys), ambient_keys
+    finally:
+        with suppress(ClientError):
+            s3_client.delete_object(Bucket=_BUCKET, Key=f"{tbl3_rel}/data/direct.parquet")
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as cleanup_proxy,
+            _vended_server(cleanup_proxy.url, mode="local", invalid_env=True) as cleanup_remote,
+            spark_session_factory(cleanup_remote) as sessions,
+        ):
+            cleanup = sessions.create()
+            cleanup.sql(f"DROP TABLE IF EXISTS {tbl2}").collect()
+            cleanup.sql(f"DROP TABLE IF EXISTS {tbl3}").collect()

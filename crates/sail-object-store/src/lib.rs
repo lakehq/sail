@@ -13,8 +13,8 @@ pub use path::{
 pub use registry::{AmbientObjectStoreFallback, DynamicObjectStoreRegistry, StoreWithMultipart};
 pub use vended::{
     CanonicalPlace, ColdReadRouteToken, FailedNotIssuedRoute, RouteCachePolicy, RouteCacheScope,
-    RouteReadToken, ScopedRouteInstall, SessionStorageCredentialFetch, StorageCredentialFetch,
-    StorageCredentialsError, StorageCredentialsRequest, StorageKind, StorageRoute,
-    StorageRouteMode, StorageRouteTarget, StorageRoutes, TableOwnerKey, VendedObjectStores,
-    VendedRegistryTarget, VendedStoreFactory, VendedStoreRequest,
+    RouteReadToken, ScopedRouteInstall, ScopedRouteInstallKind, SessionStorageCredentialFetch,
+    StorageCredentialFetch, StorageCredentialsError, StorageCredentialsRequest, StorageKind,
+    StorageRoute, StorageRouteMode, StorageRouteTarget, StorageRoutes, TableOwnerKey,
+    VendedObjectStores, VendedRegistryTarget, VendedStoreFactory, VendedStoreRequest,
 };

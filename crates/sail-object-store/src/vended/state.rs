@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use datafusion_common::Result as DataFusionResult;
+use datafusion_common::{Result as DataFusionResult, plan_datafusion_err};
 use object_store::ObjectStore;
 use object_store::multipart::MultipartStore;
 use sail_common_datafusion::catalog::{
@@ -18,8 +18,8 @@ use super::builders::{PendingRoutingStores, target_store_location};
 use super::credentials::{CredentialChangeCallback, SessionCredentials};
 use super::routing::{NotIssuedState, PrefixRoutingObjectStore, ReadRouteSpec, WriteRouteSpec};
 use super::types::{
-    CanonicalPlace, ScopedRouteInstall, StorageCredentialFetch, StorageKind, StorageRoute,
-    StorageRouteMode, StorageRouteTarget, StorageRoutes, TableOwnerKey,
+    CanonicalPlace, ScopedRouteInstall, ScopedRouteInstallKind, StorageCredentialFetch,
+    StorageKind, StorageRoute, StorageRouteMode, StorageRouteTarget, StorageRoutes, TableOwnerKey,
 };
 use super::{VendedObjectStores, lock_unpoisoned, read_unpoisoned, write_unpoisoned};
 use crate::StoreWithMultipart;
@@ -98,6 +98,8 @@ pub(super) enum SessionRouteKind {
         read: NotIssuedEntry,
         write: NotIssuedEntry,
     },
+    /// Authoritative ambient default-store shadow route overriding a broader vended prefix.
+    DefaultStore,
 }
 
 #[derive(Clone)]
@@ -125,6 +127,7 @@ impl SessionRoute {
                 read_reason: read.state.reason().to_string(),
                 write_reason: write.state.reason().to_string(),
             },
+            SessionRouteKind::DefaultStore => StorageRouteMode::DefaultStore,
         }
     }
 
@@ -154,6 +157,7 @@ impl SessionRoute {
                 entry,
             } => Some(entry),
             SessionRouteKind::Vended { .. }
+            | SessionRouteKind::DefaultStore
             | SessionRouteKind::NotIssued {
                 access: StorageAccess::Read,
                 ..
@@ -265,22 +269,42 @@ impl Drop for PolicyTransitionGuard<'_> {
     }
 }
 
+enum PreparedEntryKind {
+    Vended {
+        initial: TableStorageCredentials,
+        fetch: StorageCredentialFetch,
+    },
+    DefaultStore,
+}
+
 struct PreparedEntry {
     target: StorageRouteTarget,
     place: CanonicalPlace,
-    initial: TableStorageCredentials,
-    fetch: StorageCredentialFetch,
+    kind: PreparedEntryKind,
 }
 
-struct BuiltDriverRoute {
-    target: StorageRouteTarget,
-    place: CanonicalPlace,
-    initial_access: StorageAccess,
-    kind: StorageKind,
-    credentials: Arc<SessionCredentials>,
-    read: Arc<dyn ObjectStore>,
-    write: Arc<dyn ObjectStore>,
-    write_multipart: Option<Arc<dyn MultipartStore>>,
+enum BuiltDriverRoute {
+    Vended {
+        target: StorageRouteTarget,
+        place: CanonicalPlace,
+        initial_access: StorageAccess,
+        kind: StorageKind,
+        credentials: Arc<SessionCredentials>,
+        read: Arc<dyn ObjectStore>,
+        write: Arc<dyn ObjectStore>,
+        write_multipart: Option<Arc<dyn MultipartStore>>,
+    },
+    DefaultStore {
+        target: StorageRouteTarget,
+    },
+}
+
+impl BuiltDriverRoute {
+    fn target(&self) -> &StorageRouteTarget {
+        match self {
+            Self::Vended { target, .. } | Self::DefaultStore { target } => target,
+        }
+    }
 }
 
 struct SplitNotIssuedOverlay<'a> {
@@ -318,13 +342,18 @@ fn prepare_install_entries(
     let mut prepared = Vec::with_capacity(entries.len());
     let mut place_indices: HashMap<CanonicalPlace, usize> = HashMap::new();
     for entry in entries {
-        validate_initial_credential(&entry.initial.credential)?;
+        let kind = match entry.kind {
+            ScopedRouteInstallKind::Vended { initial, fetch } => {
+                validate_initial_credential(&initial.credential)?;
+                PreparedEntryKind::Vended { initial, fetch }
+            }
+            ScopedRouteInstallKind::DefaultStore => PreparedEntryKind::DefaultStore,
+        };
         let place = entry.target.canonical_place();
         let item = PreparedEntry {
             target: entry.target,
             place: place.clone(),
-            initial: entry.initial,
-            fetch: entry.fetch,
+            kind,
         };
         if let Some(&idx) = place_indices.get(&place) {
             if let Some(slot) = prepared.get_mut(idx) {
@@ -558,7 +587,16 @@ impl VendedObjectStores {
         write_reason: String,
         ttl: Option<Duration>,
     ) -> DataFusionResult<u64> {
-        read_entry.initial.access = StorageAccess::Read;
+        match &mut read_entry.kind {
+            ScopedRouteInstallKind::Vended { initial, .. } => {
+                initial.access = StorageAccess::Read;
+            }
+            ScopedRouteInstallKind::DefaultStore => {
+                return Err(plan_datafusion_err!(
+                    "cannot install a default-store shadow route with a write-not-issued overlay"
+                ));
+            }
+        }
         let prepared = prepare_install_entries(vec![read_entry])?;
         self.install_entries(owner, prepared, Some((write_reason, ttl)))
     }
@@ -800,28 +838,36 @@ impl VendedObjectStores {
             let Some(route) = session_guard.routes.get(&key) else {
                 return false;
             };
-            let (driver, has_write_overlay) = match &route.kind {
-                SessionRouteKind::Vended {
-                    driver: Some(driver),
-                } => (driver, false),
-                SessionRouteKind::VendedReadWriteNotIssued {
-                    driver: Some(driver),
-                    ..
-                } => (driver, true),
-                _ => return false,
-            };
-            if driver.credentials.read.cache_state().is_invalidated()
-                || !driver.kind.matches(&entry.initial.credential)
-            {
-                return false;
-            }
             let Some(store) = stores.get_by_url(&entry.target.store_url) else {
                 return false;
             };
-            if !store.is_active_read_route(&entry.target.prefix, owner) {
-                return false;
+            match &entry.kind {
+                PreparedEntryKind::DefaultStore => {
+                    matches!(route.kind, SessionRouteKind::DefaultStore)
+                        && store.is_active_default_store_route(&entry.target.prefix, owner)
+                }
+                PreparedEntryKind::Vended { initial, .. } => {
+                    let (driver, has_write_overlay) = match &route.kind {
+                        SessionRouteKind::Vended {
+                            driver: Some(driver),
+                        } => (driver, false),
+                        SessionRouteKind::VendedReadWriteNotIssued {
+                            driver: Some(driver),
+                            ..
+                        } => (driver, true),
+                        _ => return false,
+                    };
+                    if driver.credentials.read.cache_state().is_invalidated()
+                        || !driver.kind.matches(&initial.credential)
+                    {
+                        return false;
+                    }
+                    if !store.is_active_read_route(&entry.target.prefix, owner) {
+                        return false;
+                    }
+                    has_write_overlay || store.is_active_write_route(&entry.target.prefix, owner)
+                }
             }
-            has_write_overlay || store.is_active_write_route(&entry.target.prefix, owner)
         });
         if !compatible {
             return None;
@@ -832,6 +878,9 @@ impl VendedObjectStores {
         let mut any_write_not_issued_remaining = false;
 
         for entry in prepared {
+            let PreparedEntryKind::Vended { initial, fetch } = &entry.kind else {
+                continue;
+            };
             let key = (owner.clone(), entry.place.clone());
             let Some(store) = stores.get_by_url(&entry.target.store_url) else {
                 continue;
@@ -843,18 +892,18 @@ impl VendedObjectStores {
                 SessionRouteKind::Vended {
                     driver: Some(driver),
                 } => {
-                    let cred_changed = driver.credentials.update_initial(entry.initial.clone());
-                    driver.credentials.set_fetch(Arc::clone(&entry.fetch));
+                    let cred_changed = driver.credentials.update_initial(initial.clone());
+                    driver.credentials.set_fetch(Arc::clone(fetch));
                     (cred_changed, None)
                 }
                 SessionRouteKind::VendedReadWriteNotIssued {
                     driver: Some(driver),
                     write,
                 } => {
-                    let cred_changed = driver.credentials.update_initial(entry.initial.clone());
-                    driver.credentials.set_fetch(Arc::clone(&entry.fetch));
-                    let restore = entry.initial.access == StorageAccess::ReadWrite
-                        || !write.state.is_active();
+                    let cred_changed = driver.credentials.update_initial(initial.clone());
+                    driver.credentials.set_fetch(Arc::clone(fetch));
+                    let restore =
+                        initial.access == StorageAccess::ReadWrite || !write.state.is_active();
                     (cred_changed, Some((restore, driver.clone())))
                 }
                 _ => continue,
@@ -919,9 +968,14 @@ impl VendedObjectStores {
         let PreparedEntry {
             target,
             place,
-            initial,
-            fetch,
+            kind,
         } = entry;
+        let (initial, fetch) = match kind {
+            PreparedEntryKind::Vended { initial, fetch } => (initial, fetch),
+            PreparedEntryKind::DefaultStore => {
+                return Ok(BuiltDriverRoute::DefaultStore { target });
+            }
+        };
         let initial_access = initial.access;
         let kind = StorageKind::from_credential(&initial.credential);
         let session_weak = Arc::downgrade(&self.session);
@@ -957,7 +1011,7 @@ impl VendedObjectStores {
         let (read, write, write_multipart) =
             self.factory
                 .build_driver_stores(&store_location, &kind, initial, &credentials)?;
-        Ok(BuiltDriverRoute {
+        Ok(BuiltDriverRoute::Vended {
             target,
             place,
             initial_access,
@@ -991,7 +1045,7 @@ impl VendedObjectStores {
         let mut pending = PendingRoutingStores::new();
         let mut resolved = Vec::with_capacity(built.len());
         for item in built {
-            let routing_store = pending.resolve(self, &stores, &item.target)?;
+            let routing_store = pending.resolve(self, &stores, item.target())?;
             resolved.push((item, routing_store));
         }
 
@@ -999,9 +1053,12 @@ impl VendedObjectStores {
         let mut session = PolicyTransitionGuard::enter(&self.policy_version, &mut session_guard);
         pending.commit(self, &mut stores);
         let had_storage_changed = lock_unpoisoned(&self.storage_changed).remove(owner);
-        let all_read_only = resolved
-            .iter()
-            .all(|(item, _)| item.initial_access == StorageAccess::Read);
+        let all_read_only = resolved.iter().all(|(item, _)| match item {
+            BuiltDriverRoute::Vended { initial_access, .. } => {
+                *initial_access == StorageAccess::Read
+            }
+            BuiltDriverRoute::DefaultStore { .. } => true,
+        });
 
         // When upgrading a write-declined `NotIssued` route to a vended `Read` route via
         // `install_all(Read)`, preserve active `write_not_issued` (and its shared
@@ -1020,7 +1077,10 @@ impl VendedObjectStores {
                 })
             } else if !had_storage_changed && all_read_only {
                 resolved.iter().find_map(|(item, _)| {
-                    let key = (owner.clone(), item.place.clone());
+                    let BuiltDriverRoute::Vended { target, place, .. } = item else {
+                        return None;
+                    };
+                    let key = (owner.clone(), place.clone());
                     let matched = session
                         .routes
                         .get(&key)
@@ -1031,11 +1091,11 @@ impl VendedObjectStores {
                                 .iter()
                                 .filter(|((route_owner, route_place), _)| {
                                     route_owner == owner
-                                        && route_place.scheme == item.place.scheme
-                                        && route_place.authority == item.place.authority
+                                        && route_place.scheme == place.scheme
+                                        && route_place.authority == place.authority
                                 })
                                 .find_map(|(_, route)| {
-                                    if item.target.prefix.prefix_matches(&route.target.prefix) {
+                                    if target.prefix.prefix_matches(&route.target.prefix) {
                                         route.write_not_issued_entry()
                                     } else {
                                         None
@@ -1053,49 +1113,75 @@ impl VendedObjectStores {
         let preserved_any_write = preserved_write.is_some();
         let mut session_routes = Vec::with_capacity(resolved.len());
         for (item, routing_store) in resolved {
-            let read_spec = ReadRouteSpec::Vended {
-                store: item.read,
-                cache_state: item.credentials.read.cache_state(),
-            };
-            let vended_write = (Arc::clone(&item.write), item.write_multipart.clone());
-            let driver = DriverVendedState {
-                kind: item.kind,
-                credentials: item.credentials,
-                vended_write,
-            };
-            let kind = match &preserved_write {
-                Some(write_entry) => {
+            match item {
+                BuiltDriverRoute::DefaultStore { target } => {
                     routing_store.set_route(
-                        item.target.prefix.clone(),
+                        target.prefix.clone(),
                         owner.clone(),
-                        read_spec,
-                        WriteRouteSpec::NotIssued(Arc::clone(&write_entry.state)),
+                        ReadRouteSpec::DefaultStore,
+                        WriteRouteSpec::DefaultStore,
                     );
-                    SessionRouteKind::VendedReadWriteNotIssued {
-                        driver: Some(driver),
-                        write: write_entry.clone(),
-                    }
+                    session_routes.push(SessionRoute {
+                        target,
+                        version: 0,
+                        kind: SessionRouteKind::DefaultStore,
+                    });
                 }
-                None => {
-                    routing_store.set_route(
-                        item.target.prefix.clone(),
-                        owner.clone(),
-                        read_spec,
-                        WriteRouteSpec::Vended {
-                            store: item.write,
-                            multipart: item.write_multipart,
-                        },
-                    );
-                    SessionRouteKind::Vended {
-                        driver: Some(driver),
-                    }
+                BuiltDriverRoute::Vended {
+                    target,
+                    place: _,
+                    initial_access: _,
+                    kind,
+                    credentials,
+                    read,
+                    write,
+                    write_multipart,
+                } => {
+                    let read_spec = ReadRouteSpec::Vended {
+                        store: read,
+                        cache_state: credentials.read.cache_state(),
+                    };
+                    let vended_write = (Arc::clone(&write), write_multipart.clone());
+                    let driver = DriverVendedState {
+                        kind,
+                        credentials,
+                        vended_write,
+                    };
+                    let route_kind = match &preserved_write {
+                        Some(write_entry) => {
+                            routing_store.set_route(
+                                target.prefix.clone(),
+                                owner.clone(),
+                                read_spec,
+                                WriteRouteSpec::NotIssued(Arc::clone(&write_entry.state)),
+                            );
+                            SessionRouteKind::VendedReadWriteNotIssued {
+                                driver: Some(driver),
+                                write: write_entry.clone(),
+                            }
+                        }
+                        None => {
+                            routing_store.set_route(
+                                target.prefix.clone(),
+                                owner.clone(),
+                                read_spec,
+                                WriteRouteSpec::Vended {
+                                    store: write,
+                                    multipart: write_multipart,
+                                },
+                            );
+                            SessionRouteKind::Vended {
+                                driver: Some(driver),
+                            }
+                        }
+                    };
+                    session_routes.push(SessionRoute {
+                        target,
+                        version: 0,
+                        kind: route_kind,
+                    });
                 }
-            };
-            session_routes.push(SessionRoute {
-                target: item.target,
-                version: 0,
-                kind,
-            });
+            }
         }
         Self::record_owner_routes_locked(&mut session, &self.routes_version, owner, session_routes);
         let generation = session.bump_owner_generation(owner);
@@ -1132,7 +1218,7 @@ impl VendedObjectStores {
                 let key = (owner.clone(), route.target.canonical_place());
                 route.version = version;
                 match &mut route.kind {
-                    SessionRouteKind::Vended { .. } => {}
+                    SessionRouteKind::Vended { .. } | SessionRouteKind::DefaultStore => {}
                     SessionRouteKind::VendedReadWriteNotIssued { write, .. } => {
                         if write.version == 0 {
                             write.version = version;

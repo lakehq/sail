@@ -625,8 +625,8 @@ pub async fn get_s3_object_store(url: &Url) -> object_store::Result<AmazonS3> {
 }
 
 /// Creates an S3 object store using explicit vended credentials, isolated from
-/// ambient AWS secrets, encryption headers, request-payer, checksum, bucket, and
-/// skip-signature settings.
+/// ambient AWS secrets, encryption headers, request-payer, checksum, bucket,
+/// endpoint, addressing, and skip-signature settings.
 pub(crate) async fn get_s3_object_store_with_vended_credentials(
     url: &Url,
     credentials: AwsCredentialProvider,
@@ -670,13 +670,14 @@ pub(crate) async fn get_s3_object_store_with_vended_credentials(
         .build();
     }
 
-    let env_endpoint = env.endpoint_spec()?;
-    let active_endpoint = parsed_url.endpoint.as_ref().or(env_endpoint.as_ref());
+    // Never inherit ambient endpoint or virtual-hosted-style env overrides when the
+    // catalog omits `s3.endpoint`, or vended STS credentials would be sent to the
+    // ambient endpoint.
+    let active_endpoint = parsed_url.endpoint.as_ref();
     let requested_vh = endpoint
         .and_then(|e| e.path_style_access)
         .map(|path_style| !path_style)
         .or(parsed_url.virtual_hosted_style)
-        .or(env.virtual_hosted_style()?)
         .unwrap_or(false);
     let (mut builder, effective_vh) =
         apply_endpoint_and_addressing(builder, bucket, active_endpoint, requested_vh)?;

@@ -460,7 +460,7 @@ pub struct S3Endpoint {
     pub region: Option<String>,
     /// Whether to use path-style addressing (`Some(true)`) or virtual-hosted-style
     /// addressing (`Some(false)`). When `None`, custom endpoints default to path-style
-    /// addressing and AWS S3 keeps the default of the environment/client.
+    /// addressing and AWS S3 defaults to path-style addressing unless specified by the URL.
     pub path_style_access: Option<bool>,
 }
 
@@ -565,15 +565,41 @@ pub struct TableStorageCredentials {
     pub access: StorageAccess,
 }
 
-/// Temporary storage credentials issued by a catalog for a specific storage location
-/// prefix of a table.
+/// How a catalog-scoped storage location prefix should be accessed.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum ScopedStorageCredentials {
+    /// Access the prefix using vended credentials issued by the catalog.
+    Vended(TableStorageCredentials),
+    /// Authoritatively route the prefix to the environment's default object store,
+    /// overriding any broader vended ancestor prefix without falling back to it.
+    DefaultStore,
+}
+
+/// Temporary storage credentials (or an explicit default-store override) issued by a
+/// catalog for a specific storage location prefix of a table.
 ///
 /// Like [`TableStorageCredentials`], this type is not serializable and its secret
 /// values are redacted when formatted with [`fmt::Debug`].
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ScopedTableStorageCredentials {
     pub location: String,
-    pub credentials: TableStorageCredentials,
+    pub credentials: ScopedStorageCredentials,
+}
+
+impl ScopedTableStorageCredentials {
+    pub fn vended(location: impl Into<String>, credentials: TableStorageCredentials) -> Self {
+        Self {
+            location: location.into(),
+            credentials: ScopedStorageCredentials::Vended(credentials),
+        }
+    }
+
+    pub fn default_store(location: impl Into<String>) -> Self {
+        Self {
+            location: location.into(),
+            credentials: ScopedStorageCredentials::DefaultStore,
+        }
+    }
 }
 
 struct TableAccessCleanupInner {

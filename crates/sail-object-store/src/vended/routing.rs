@@ -452,6 +452,7 @@ pub(super) enum ReadRouteSpec {
         cache_state: Arc<CredentialCacheState>,
     },
     NotIssued(Arc<NotIssuedState>),
+    DefaultStore,
 }
 
 /// Caller specification for installing or updating the write side of a prefix route.
@@ -462,6 +463,7 @@ pub(super) enum WriteRouteSpec {
         multipart: Option<Arc<dyn MultipartStore>>,
     },
     NotIssued(Arc<NotIssuedState>),
+    DefaultStore,
 }
 
 #[derive(Clone)]
@@ -474,6 +476,9 @@ enum ReadRouteSide {
         store: Arc<dyn ObjectStore>,
         state: Arc<NotIssuedState>,
     },
+    DefaultStore {
+        store: Arc<dyn ObjectStore>,
+    },
 }
 
 impl ReadRouteSide {
@@ -483,7 +488,9 @@ impl ReadRouteSide {
 
     fn store(&self) -> &Arc<dyn ObjectStore> {
         match self {
-            Self::Vended { store, .. } | Self::NotIssued { store, .. } => store,
+            Self::Vended { store, .. }
+            | Self::NotIssued { store, .. }
+            | Self::DefaultStore { store } => store,
         }
     }
 }
@@ -501,6 +508,10 @@ impl fmt::Debug for ReadRouteSide {
                 .field("store", store)
                 .field("state", state)
                 .finish(),
+            Self::DefaultStore { store } => f
+                .debug_struct("DefaultStore")
+                .field("store", store)
+                .finish(),
         }
     }
 }
@@ -515,6 +526,10 @@ enum WriteRouteSide {
         store: Arc<dyn ObjectStore>,
         multipart: Option<Arc<dyn MultipartStore>>,
     },
+    DefaultStore {
+        store: Arc<dyn ObjectStore>,
+        multipart: Option<Arc<dyn MultipartStore>>,
+    },
 }
 
 impl WriteRouteSide {
@@ -524,15 +539,17 @@ impl WriteRouteSide {
 
     fn store(&self) -> &Arc<dyn ObjectStore> {
         match self {
-            Self::Vended { store, .. } | Self::NotIssued { store, .. } => store,
+            Self::Vended { store, .. }
+            | Self::NotIssued { store, .. }
+            | Self::DefaultStore { store, .. } => store,
         }
     }
 
     fn multipart(&self) -> Option<&Arc<dyn MultipartStore>> {
         match self {
-            Self::Vended { multipart, .. } | Self::NotIssued { multipart, .. } => {
-                multipart.as_ref()
-            }
+            Self::Vended { multipart, .. }
+            | Self::NotIssued { multipart, .. }
+            | Self::DefaultStore { multipart, .. } => multipart.as_ref(),
         }
     }
 }
@@ -547,6 +564,11 @@ impl fmt::Debug for WriteRouteSide {
                 .finish(),
             Self::NotIssued { store, multipart } => f
                 .debug_struct("NotIssued")
+                .field("store", store)
+                .field("multipart", &multipart.is_some())
+                .finish(),
+            Self::DefaultStore { store, multipart } => f
+                .debug_struct("DefaultStore")
                 .field("store", store)
                 .field("multipart", &multipart.is_some())
                 .finish(),
@@ -612,29 +634,32 @@ fn select_route<'a>(routes: &'a [Route], location: &Path) -> Option<&'a Route> {
         .find(|route| location.prefix_matches(&route.prefix))
 }
 
-fn resolve_route_token(
-    route: &Route,
-    now: &mut Option<tokio::time::Instant>,
-) -> Option<RouteReadToken> {
+enum ResolvedReadToken {
+    Ambient,
+    Scoped(RouteReadToken),
+    Bypass,
+}
+
+fn resolve_route_token(route: &Route, now: &mut Option<tokio::time::Instant>) -> ResolvedReadToken {
     match &route.read {
-        ReadRouteSide::Vended { cache_state, .. } => {
-            cache_state
-                .live_epoch(now)
-                .map(|credential_epoch| RouteReadToken {
-                    read_cache_seq: route.read_cache_seq,
-                    credential_epoch,
-                })
-        }
+        ReadRouteSide::Vended { cache_state, .. } => match cache_state.live_epoch(now) {
+            Some(credential_epoch) => ResolvedReadToken::Scoped(RouteReadToken {
+                read_cache_seq: route.read_cache_seq,
+                credential_epoch,
+            }),
+            None => ResolvedReadToken::Bypass,
+        },
         ReadRouteSide::NotIssued { state, .. } => {
             if state.is_failed() {
-                None
+                ResolvedReadToken::Bypass
             } else {
-                Some(RouteReadToken {
+                ResolvedReadToken::Scoped(RouteReadToken {
                     read_cache_seq: route.read_cache_seq,
                     credential_epoch: 0,
                 })
             }
         }
+        ReadRouteSide::DefaultStore { .. } => ResolvedReadToken::Ambient,
     }
 }
 
@@ -774,6 +799,7 @@ impl PrefixRoutingObjectStore {
                     )
                 }
             }
+            ReadRouteSide::DefaultStore { .. } => (RouteCachePolicy::Ambient, None),
         }
     }
 
@@ -796,8 +822,9 @@ impl PrefixRoutingObjectStore {
         let mut now = None;
         let matching = match select_route(&table.read, prefix) {
             Some(route) => match resolve_route_token(route, &mut now) {
-                Some(token) => Some(token),
-                None => return RouteCachePolicy::Bypass,
+                ResolvedReadToken::Scoped(token) => Some(token),
+                ResolvedReadToken::Ambient => None,
+                ResolvedReadToken::Bypass => return RouteCachePolicy::Bypass,
             },
             None => None,
         };
@@ -814,10 +841,18 @@ impl PrefixRoutingObjectStore {
             if !seen_prefixes.insert(&route.prefix) {
                 continue;
             }
-            let Some(token) = resolve_route_token(route, &mut now) else {
-                return RouteCachePolicy::Bypass;
-            };
-            descendants.push(token);
+            match resolve_route_token(route, &mut now) {
+                ResolvedReadToken::Scoped(token) => descendants.push(token),
+                ResolvedReadToken::Ambient => {
+                    if matching.is_some() {
+                        descendants.push(RouteReadToken {
+                            read_cache_seq: route.read_cache_seq,
+                            credential_epoch: 0,
+                        });
+                    }
+                }
+                ResolvedReadToken::Bypass => return RouteCachePolicy::Bypass,
+            }
         }
 
         if descendants.is_empty() {
@@ -871,6 +906,9 @@ impl PrefixRoutingObjectStore {
                 });
                 ReadRouteSide::NotIssued { store, state }
             }
+            ReadRouteSpec::DefaultStore => ReadRouteSide::DefaultStore {
+                store: Arc::clone(&self.default),
+            },
         }
     }
 
@@ -892,6 +930,10 @@ impl PrefixRoutingObjectStore {
                 });
                 WriteRouteSide::NotIssued { store, multipart }
             }
+            WriteRouteSpec::DefaultStore => WriteRouteSide::DefaultStore {
+                store: Arc::clone(&self.default),
+                multipart: self.default_multipart.clone(),
+            },
         }
     }
 
@@ -980,18 +1022,18 @@ impl PrefixRoutingObjectStore {
 
     fn push_route(&self, route: Route) {
         let mut guard = write_unpoisoned(&self.routes);
-        let mut vended_downgraded = false;
+        let mut bump_covering = matches!(route.read, ReadRouteSide::DefaultStore { .. });
         let mut updated: Vec<Route> = Vec::with_capacity(guard.read.len() + 1);
         for existing in guard.read.iter() {
             if existing.prefix == route.prefix && existing.owner == route.owner {
                 if existing.read.is_vended() && !route.read.is_vended() {
-                    vended_downgraded = true;
+                    bump_covering = true;
                 }
             } else {
                 updated.push(existing.clone());
             }
         }
-        if vended_downgraded {
+        if bump_covering {
             self.bump_read_cache_seq_for_prefix(&mut updated, &route.prefix);
         }
         updated.push(route);
@@ -1059,6 +1101,24 @@ impl PrefixRoutingObjectStore {
         })
     }
 
+    /// Whether `prefix` currently resolves to an active `DefaultStore` shadow route owned by `owner`.
+    pub(super) fn is_active_default_store_route(
+        &self,
+        prefix: &Path,
+        owner: &TableOwnerKey,
+    ) -> bool {
+        let table = read_unpoisoned(&self.routes);
+        select_route(&table.read, prefix).is_some_and(|route| {
+            matches!(route.read, ReadRouteSide::DefaultStore { .. })
+                && &route.prefix == prefix
+                && &route.owner == owner
+        }) && select_route(&table.write, prefix).is_some_and(|route| {
+            matches!(route.write, WriteRouteSide::DefaultStore { .. })
+                && &route.prefix == prefix
+                && &route.owner == owner
+        })
+    }
+
     fn reader(&self, location: Option<&Path>) -> Arc<dyn ObjectStore> {
         let table = read_unpoisoned(&self.routes);
         select_route(&table.read, location.unwrap_or(&Path::ROOT)).map_or_else(
@@ -1102,7 +1162,11 @@ impl PrefixRoutingObjectStore {
             (Some(a), None) if !a.write.is_vended() => Ok(Arc::clone(a.write.store())),
             (None, Some(b)) if !b.write.is_vended() => Ok(Arc::clone(b.write.store())),
             (Some(a), Some(b)) if !a.write.is_vended() && !b.write.is_vended() => {
-                Ok(Arc::clone(b.write.store()))
+                if matches!(b.write, WriteRouteSide::DefaultStore { .. }) {
+                    Ok(Arc::clone(a.write.store()))
+                } else {
+                    Ok(Arc::clone(b.write.store()))
+                }
             }
             _ => Err(object_store::Error::NotSupported {
                 source: format!(
