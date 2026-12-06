@@ -1451,8 +1451,8 @@ def test_vended_cache_isolation_rotation_expiry_and_hit_rate(
     p_exp = f"cache_iso/{uid}/exp"
     rot_loc = f"s3://{_BUCKET}/{p_rot}"
     exp_loc = f"s3://{_BUCKET}/{p_exp}"
-    rot_data_loc = f"{rot_loc}/data"
-    exp_data_loc = f"{exp_loc}/data"
+    rot_data_loc = f"{rot_loc}/data/"
+    exp_data_loc = f"{exp_loc}/data/"
 
     # Real Silo STS credentials on the exact same endpoint (`s3_proxy.endpoint`).
     sts_allow = assume_silo_role(silo.host_endpoint, _BUCKET, prefix=p_rot, writable=True, duration_seconds=3600)
