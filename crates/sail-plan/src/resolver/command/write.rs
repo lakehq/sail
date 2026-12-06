@@ -763,21 +763,23 @@ impl PlanResolver<'_> {
                                             error_if_absent: false
                                         }
                                 )
-                                && sink_info
-                                    .lakehouse_table
-                                    .as_ref()
-                                    .and_then(|binding| {
-                                        manager
+                                && sink_info.lakehouse_table.as_ref().is_some_and(|binding| {
+                                    manager
+                                        .catalog_vended_credentials_enabled(
+                                            &binding.catalog_provider_id.0,
+                                        )
+                                        .unwrap_or(false)
+                                        && manager
                                             .catalog_capabilities(&binding.catalog_provider_id.0)
                                             .ok()
-                                    })
-                                    .is_some_and(|capabilities| {
-                                        capabilities
-                                            .contains(&LakehouseCapability::CredentialVending)
-                                            && capabilities.contains(
-                                                &LakehouseCapability::CatalogManagedCreate,
-                                            )
-                                    })));
+                                            .is_some_and(|capabilities| {
+                                                capabilities.contains(
+                                                    &LakehouseCapability::CredentialVending,
+                                                ) && capabilities.contains(
+                                                    &LakehouseCapability::CatalogManagedCreate,
+                                                )
+                                            })
+                                })));
                     let mut existing_append = false;
                     if stage_iceberg_write {
                         let mut stage_options = create_options.clone();

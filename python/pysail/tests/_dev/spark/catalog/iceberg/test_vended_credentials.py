@@ -1153,7 +1153,7 @@ def _vended_server(
         # `vended_credentials=False` omits the option to exercise the default.
         if vended_credentials:
             options += ", vended_credentials=true"
-        if access_delegation:
+        if access_delegation is not None:
             options += f', access_delegation="{access_delegation}"'
         catalogs_toml = f'[{{name="sail", type="iceberg-rest", uri="{uri}"{options}}}]'
     envs: dict[str, str] = {"SAIL_CATALOG__LIST": catalogs_toml}
@@ -2473,6 +2473,21 @@ def test_access_delegation_layer_precedence(
             start = proxy.mark()
             assert [r.id for r in session.sql(f"SELECT id FROM {table}").collect()] == [77]
             assert any(hdr == DELEGATION_VALUE for _, _, hdr in _load_table_requests(proxy, start))
+
+        # 5. Client `access_delegation=""` overrides Sail's `vended_credentials=true` default
+        # and omits `X-Iceberg-Access-Delegation`.
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
+            _vended_server(proxy.url, mode=sail_mode, invalid_env=True, access_delegation="") as server_remote,
+            spark_session_factory(server_remote) as sessions,
+        ):
+            session = sessions.create()
+            start = proxy.mark()
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                session.sql(f"SELECT id FROM {table}").collect()
+            loads = _load_table_requests(proxy, start)
+            assert loads
+            assert all(hdr is None for _, _, hdr in loads), loads
     finally:
         with (
             _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as cleanup_proxy,
@@ -3769,9 +3784,15 @@ def test_vended_credentials_disabled_by_default_ignores_unsolicited_credentials(
     try:
         # 1. Default `vended_credentials` omitted (`false`) with valid ambient SeaweedFS creds,
         # `/v1/config` advertising delegation defaults and overrides, and proxy unconditionally
-        # returning poisoned `storage-credentials` (invalid key + unreachable endpoint) on
-        # loadTable and createTable: full DDL/DML lifecycle succeeds via ambient credentials
-        # with zero `X-Iceberg-Access-Delegation` headers and zero `/credentials` calls.
+        # returning both poisoned legacy `LoadTableResult.config` credentials and poisoned
+        # `storage-credentials` (invalid key + unreachable endpoint) on loadTable and createTable:
+        # full DDL/DML lifecycle succeeds via ambient credentials with zero
+        # `X-Iceberg-Access-Delegation` headers and zero `/credentials` calls.
+        poisoned_legacy_config = {
+            "s3.access-key-id": "LEGACY-AK",
+            "s3.secret-access-key": "LEGACY-SK",
+            "s3.endpoint": "not-a-valid-url",
+        }
         with (
             _vending_proxy(
                 iceberg_rest_endpoint,
@@ -3791,6 +3812,14 @@ def test_vended_credentials_disabled_by_default_ignores_unsolicited_credentials(
             ) as server_remote,
             spark_session_factory(server_remote) as sessions,
         ):
+            proxy.set_policy(
+                table_name,
+                _TableVendPolicy(root_valid=False, extra_table_config=poisoned_legacy_config),
+            )
+            proxy.set_policy(
+                ctas_name,
+                _TableVendPolicy(root_valid=False, extra_table_config=poisoned_legacy_config),
+            )
             session = sessions.create()
             start = proxy.mark()
             session.sql(f"CREATE NAMESPACE IF NOT EXISTS {ns}").collect()
@@ -3876,3 +3905,82 @@ def test_vended_credentials_disabled_by_default_ignores_unsolicited_credentials(
             cleanup = sessions.create()
             cleanup.sql(f"DROP TABLE IF EXISTS {ctas}").collect()
             cleanup.sql(f"DROP TABLE IF EXISTS {table}").collect()
+
+
+def test_default_disabled_iceberg_ctas_skips_stage_create(
+    iceberg_rest_endpoint: str,
+    seaweedfs_host_endpoint: str,
+    sail_mode: SailMode,
+) -> None:
+    """Verify default `vended_credentials=false` non-replace Iceberg CTAS never stages creation."""
+    ns = f"{NAMESPACE}_disabled_ctas"
+    src_name = _unique_name("ctas_src")
+    explain_name = _unique_name("ctas_explain")
+    ctas_name = _unique_name("ctas_dst")
+    src = f"{ns}.{src_name}"
+    explain_tbl = f"{ns}.{explain_name}"
+    ctas = f"{ns}.{ctas_name}"
+
+    ambient_envs = _ambient_s3_envs(seaweedfs_host_endpoint)
+    reject_stage_create = (400, "BadRequestException", "stage-create is not supported")
+
+    try:
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
+            _vended_server(
+                proxy.url,
+                mode=sail_mode,
+                invalid_env=False,
+                vended_credentials=False,
+                access_delegation=None,
+                extra_envs=ambient_envs,
+            ) as server_remote,
+            spark_session_factory(server_remote) as sessions,
+        ):
+            proxy.set_policy(explain_name, _TableVendPolicy(fail_stage_create_error=reject_stage_create))
+            proxy.set_policy(ctas_name, _TableVendPolicy(fail_stage_create_error=reject_stage_create))
+
+            session = sessions.create()
+            session.sql(f"CREATE NAMESPACE IF NOT EXISTS {ns}").collect()
+            session.sql(f"CREATE TABLE {src} (id BIGINT, v STRING) USING iceberg").collect()
+            session.sql(f"INSERT INTO {src} VALUES (1, 'a'), (2, 'b')").collect()
+
+            # (a) EXPLAIN CTAS must issue zero POST /tables (zero stage-create) requests.
+            explain_start = proxy.mark()
+            plan_rows = session.sql(
+                f"EXPLAIN CREATE TABLE {explain_tbl} USING iceberg AS SELECT id, v FROM {src}"
+            ).collect()
+            assert plan_rows
+            assert _create_table_requests(proxy, explain_start) == []
+
+            # (b) Non-replace CTAS must succeed without stage-create: true even when the server
+            # rejects any stage-create: true POST /tables with HTTP 400.
+            ctas_start = proxy.mark()
+            session.sql(f"CREATE TABLE {ctas} USING iceberg AS SELECT id, v FROM {src}").collect()
+            assert [(r.id, r.v) for r in session.sql(f"SELECT id, v FROM {ctas} ORDER BY id").collect()] == [
+                (1, "a"),
+                (2, "b"),
+            ]
+            creates = _create_table_requests(proxy, ctas_start)
+            assert creates
+            assert all(not staged for _, _, staged, _, _ in creates), creates
+            assert any(name == ctas_name and not staged and status == 200 for _, name, staged, status, _ in creates), (
+                creates
+            )
+    finally:
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as cleanup_proxy,
+            _vended_server(
+                cleanup_proxy.url,
+                mode="local",
+                invalid_env=False,
+                vended_credentials=False,
+                access_delegation=None,
+                extra_envs=ambient_envs,
+            ) as cleanup_remote,
+            spark_session_factory(cleanup_remote) as sessions,
+        ):
+            cleanup = sessions.create()
+            cleanup.sql(f"DROP TABLE IF EXISTS {explain_tbl}").collect()
+            cleanup.sql(f"DROP TABLE IF EXISTS {ctas}").collect()
+            cleanup.sql(f"DROP TABLE IF EXISTS {src}").collect()

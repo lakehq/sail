@@ -192,10 +192,6 @@ impl CanonicalPlace {
             prefix: target.prefix.clone(),
         }
     }
-
-    pub fn store_key(&self) -> (String, String) {
-        (self.scheme.clone(), self.authority.clone())
-    }
 }
 
 /// Typed wire and session representation of how reads and writes are handled for a
