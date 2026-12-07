@@ -1848,18 +1848,54 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 };
                 let prefix = config.prefix().map(ToOwned::to_owned);
                 let namespace = config.namespace_string(database)?;
-                let response = self
+                let staged = self
                     .with_auth_retry(|client| {
                         let prefix = prefix.clone();
                         let namespace = namespace.clone();
                         let request = request.clone();
                         async move { client.create_table(prefix, namespace, None, request).await }
                     })
-                    .await?
-                    .map_err(|error| {
-                        CatalogError::External(format!("Failed to stage Iceberg table: {error}"))
-                    })?;
-                (response.inner, false)
+                    .await?;
+                match staged {
+                    Ok(response) => (response.inner, false),
+                    Err(error)
+                        if matches!(
+                            error.status(),
+                            Some(
+                                reqwest::StatusCode::BAD_REQUEST
+                                    | reqwest::StatusCode::NOT_ACCEPTABLE
+                                    | reqwest::StatusCode::NOT_IMPLEMENTED
+                            )
+                        ) =>
+                    {
+                        // Some Iceberg REST servers (e.g. Microsoft Fabric OneLake) reject
+                        // `stage-create: true`. Fall back to creating the table immediately
+                        // and publishing the replacement against the newly created metadata.
+                        let mut fallback = request;
+                        fallback.stage_create = Some(false);
+                        let response = self
+                            .with_auth_retry(|client| {
+                                let prefix = prefix.clone();
+                                let namespace = namespace.clone();
+                                let fallback = fallback.clone();
+                                async move {
+                                    client.create_table(prefix, namespace, None, fallback).await
+                                }
+                            })
+                            .await?
+                            .map_err(|fallback_error| {
+                                CatalogError::External(format!(
+                                    "Failed to stage Iceberg table: {error} (fallback create failed: {fallback_error})"
+                                ))
+                            })?;
+                        (response.inner, true)
+                    }
+                    Err(error) => {
+                        return Err(CatalogError::External(format!(
+                            "Failed to stage Iceberg table: {error}"
+                        )));
+                    }
+                }
             }
             Err(error) => return Err(error),
         };
@@ -3438,6 +3474,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn stage_table_replacement_falls_back_when_stage_create_rejected() {
+        let context = TestContext::new(Some("rest")).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/db1/tables/table1"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "not found",
+                    "type": "NoSuchTableException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&context.server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/tables"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"stage-create": true}),
+            ))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Malformed request",
+                    "type": "BadRequestException",
+                    "code": 400
+                }
+            })))
+            .expect(1)
+            .mount(&context.server)
+            .await;
+        let mut response = create_table_response_with_access_session_hints();
+        response["metadata"]["last-updated-ms"] = serde_json::json!(1);
+        response["metadata"]["last-column-id"] = serde_json::json!(101);
+        response["metadata"]["schemas"][0]["fields"][0]["id"] = serde_json::json!(101);
+        response["metadata"]["partition-specs"] =
+            serde_json::json!([{"spec-id": 0, "fields": []}]);
+        response["metadata"]["default-spec-id"] = serde_json::json!(0);
+        response["metadata"]["last-partition-id"] = serde_json::json!(999);
+        response["metadata"]["last-sequence-number"] = serde_json::json!(0);
+        response["metadata"]["sort-orders"] =
+            serde_json::json!([{"order-id": 0, "fields": []}]);
+        response["metadata"]["default-sort-order-id"] = serde_json::json!(0);
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/tables"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"stage-create": false}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&context.server)
+            .await;
+
+        let mut options = simple_create_table_options();
+        options.mode = spec::CreateTableMode::CreateOrReplace;
+        let replacement = context
+            .catalog
+            .stage_table_replacement(
+                &Namespace::try_from(vec!["db1"]).unwrap(),
+                "table1",
+                options.into(),
+            )
+            .await
+            .unwrap();
+        assert!(replacement.existing);
+        assert_eq!(replacement.location, "s3://bucket/table");
+        assert!(matches!(
+            replacement.authority,
+            sail_common_datafusion::catalog::ReplacementAuthority::IcebergRestExisting {
+                ref metadata_location,
+                ..
+            } if metadata_location == "s3://bucket/table/metadata/v1.metadata.json"
+        ));
     }
 
     fn create_table_response_with_access_session_hints() -> serde_json::Value {
