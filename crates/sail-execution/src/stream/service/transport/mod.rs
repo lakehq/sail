@@ -86,11 +86,10 @@ impl FlightTransport {
         http.set_nodelay(true);
         let connector = if options.enable_tls {
             http.enforce_http(false);
-            // Match Tonic's provider selection and native trust roots. Do not load certificates
-            // for plaintext cluster connections.
+            // Honor the process-wide provider and use native trust roots for TLS connections.
             let provider = rustls::crypto::CryptoProvider::get_default()
                 .cloned()
-                .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+                .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
             Connector::Https(
                 HttpsConnectorBuilder::new()
                     .with_provider_and_native_roots(provider)?
