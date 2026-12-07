@@ -38,10 +38,12 @@ pub use crate::spec::{CommitConflictError, TransactionError};
 use crate::table::DeltaSnapshot;
 pub use crate::transaction::conflict_checker::CommitReadScope;
 pub(crate) use crate::transaction::conflict_checker::{
-    ConflictChecker, TransactionInfo, WinningCommitSummary, effective_isolation_level,
+    PreparedConflictChecker, WinningCommitSummary, effective_isolation_level,
 };
+pub(crate) use crate::transaction::partition_predicate::extract_add_partition_key;
 
 mod conflict_checker;
+mod partition_predicate;
 mod protocol;
 
 pub use protocol::INSTANCE as PROTOCOL;
@@ -1499,6 +1501,12 @@ impl std::future::IntoFuture for PreparedCommit {
                             let conflict_snapshot = initial_read_snapshot
                                 .as_deref()
                                 .unwrap_or(snapshot.as_ref());
+                            let conflict_checker = PreparedConflictChecker::new(
+                                conflict_snapshot,
+                                &local_actions,
+                                &read_scope,
+                                Some(&this.data.operation),
+                            );
                             // Need to check for conflicts with each version between the read_snapshot and the latest
                             for v in (snapshot.version() + 1)..=latest_version {
                                 let summary = WinningCommitSummary::try_new(
@@ -1507,22 +1515,9 @@ impl std::future::IntoFuture for PreparedCommit {
                                     v,
                                 )
                                 .await?;
-                                let transaction_info = TransactionInfo::try_new(
-                                    conflict_snapshot,
-                                    &local_actions,
-                                    &read_scope,
-                                )?;
-                                let conflict_checker = ConflictChecker::new(
-                                    transaction_info,
-                                    summary,
-                                    Some(&this.data.operation),
-                                );
 
-                                match conflict_checker.check_conflicts() {
-                                    Ok(_) => {}
-                                    Err(err) => {
-                                        return Err(TransactionError::CommitConflict(err).into());
-                                    }
+                                if let Err(err) = conflict_checker.check_winning_commit(&summary) {
+                                    return Err(TransactionError::CommitConflict(err).into());
                                 }
                             }
                             // Update snapshot to latest version after successful conflict check
@@ -1703,7 +1698,6 @@ impl PreparedCommit {
                 file_modification_timestamp: meta.last_modified.timestamp_millis(),
                 in_commit_timestamp,
                 staged_path,
-                metrics: CommitMetrics { num_retries: 0 },
             })
         })
     }
@@ -2168,8 +2162,6 @@ pub struct CatalogManagedStagedCommit {
     pub file_modification_timestamp: i64,
     pub in_commit_timestamp: i64,
     pub staged_path: object_store::path::Path,
-    #[expect(dead_code)]
-    pub metrics: CommitMetrics,
 }
 impl std::future::IntoFuture for PostCommit {
     type Output = DeltaResult<FinalizedCommit>;

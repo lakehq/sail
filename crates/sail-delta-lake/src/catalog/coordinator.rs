@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use datafusion_common::{DataFusionError, Result};
-use log::warn;
-use object_store::{Error as ObjectStoreError, ObjectStoreExt};
+use futures::TryStreamExt;
+use log::{debug, warn};
+use object_store::path::Path;
+use object_store::{Error as ObjectStoreError, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::lakehouse::{
     DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse, LakehouseCommitOutcome,
@@ -19,16 +21,15 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use url::Url;
 
 use crate::delta_log::LogStoreRef;
-use crate::physical_plan::DeltaCommitExec;
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
     CommitAction, DataType as DeltaDataType, DeltaError, DeltaOperation, Metadata, MetadataValue,
-    PrimitiveType, StructField, TransactionError, commit_path,
+    PrimitiveType, StructField, TransactionError, commit_path, parse_commit_version,
 };
 use crate::table::{DeltaSnapshot, load_catalog_managed_commits_for_snapshot};
 use crate::transaction::{
-    CatalogManagedStagedCommit, CommitBuilder, CommitProperties, CommitReadScope, ConflictChecker,
-    DEFAULT_RETRIES, TransactionInfo, WinningCommitSummary, commit_retry_backoff,
+    CatalogManagedStagedCommit, CommitBuilder, CommitProperties, CommitReadScope, DEFAULT_RETRIES,
+    PreparedConflictChecker, WinningCommitSummary, commit_retry_backoff,
 };
 
 #[derive(Debug, Clone)]
@@ -48,8 +49,6 @@ struct UnityCommitColumnType {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CatalogManagedCommitResult {
-    #[expect(dead_code)]
-    pub(crate) version: i64,
     pub(crate) num_retries: u64,
 }
 
@@ -58,6 +57,98 @@ enum StateUnknownReconciliation {
     Committed,
     Conflicted,
     Unknown,
+}
+
+enum CommitAttemptOutcome {
+    Committed,
+    RetryableConflict(String),
+    StateUnknown(CatalogError),
+    Fatal(Box<CatalogResult<LakehouseCommitOutcome>>),
+}
+
+impl CommitAttemptOutcome {
+    fn from_catalog_result(result: CatalogResult<LakehouseCommitOutcome>) -> Self {
+        match result {
+            Ok(LakehouseCommitOutcome::Committed { .. } | LakehouseCommitOutcome::Noop { .. }) => {
+                Self::Committed
+            }
+            Ok(LakehouseCommitOutcome::RetryableConflict { message })
+            | Err(CatalogError::Conflict(message)) => Self::RetryableConflict(message),
+            Ok(LakehouseCommitOutcome::StateUnknown { message }) => {
+                Self::StateUnknown(CatalogError::CommitStateUnknown(message.into()))
+            }
+            Err(err @ CatalogError::CommitStateUnknown(_)) => Self::StateUnknown(err),
+            other => Self::Fatal(Box::new(other)),
+        }
+    }
+}
+
+/// Publish a ratified staged commit into the standard `_delta_log/{version:020}.json` path.
+async fn publish_staged_commit(
+    log_store: &LogStoreRef,
+    staged: &CatalogManagedStagedCommit,
+) -> Result<()> {
+    let store = log_store.object_store(None);
+    let bytes = store
+        .get(&staged.staged_path)
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .bytes()
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    match store
+        .put_opts(
+            &commit_path(staged.version),
+            bytes.into(),
+            PutOptions {
+                mode: PutMode::Create,
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(_) | Err(ObjectStoreError::AlreadyExists { .. }) => Ok(()),
+        Err(err) => Err(DataFusionError::External(Box::new(err))),
+    }
+}
+
+/// Find the highest version `v <= end_version` such that every commit `0..=v` is published
+/// in `_delta_log/` using a single directory listing instead of `O(N)` sequential `HEAD` calls.
+async fn latest_published_backfilled_version(
+    log_store: &LogStoreRef,
+    end_version: i64,
+) -> Result<Option<i64>> {
+    if end_version < 0 {
+        return Ok(None);
+    }
+
+    let store = log_store.object_store(None);
+    let log_dir = Path::from("_delta_log");
+    let mut published = HashSet::new();
+    let mut stream = store.list(Some(&log_dir));
+    while let Some(meta) = stream
+        .try_next()
+        .await
+        .map_err(|err| DataFusionError::External(Box::new(err)))?
+    {
+        if let Some(rel) = meta.location.as_ref().strip_prefix("_delta_log/")
+            && !rel.contains('/')
+            && let Some(version) = parse_commit_version(rel)
+            && version <= end_version
+        {
+            published.insert(version);
+        }
+    }
+
+    let mut latest = None;
+    for version in 0..=end_version {
+        if published.contains(&version) {
+            latest = Some(version);
+        } else {
+            break;
+        }
+    }
+    Ok(latest)
 }
 
 pub(crate) struct DeltaCatalogCommitCoordinator<'a, C: SessionExtensionAccessor + ?Sized> {
@@ -258,6 +349,12 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
         let total_attempts = max_retries + 1;
         let effective_read_scope =
             read_scope.unwrap_or_else(|| CommitReadScope::infer(&actions, &operation));
+        let conflict_checker = PreparedConflictChecker::new(
+            initial_snapshot.as_ref(),
+            &actions,
+            &effective_read_scope,
+            Some(&operation),
+        );
 
         let mut current_snapshot = Arc::clone(&initial_snapshot);
 
@@ -299,14 +396,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                         .await?;
                     let summary = WinningCommitSummary::from_bytes(v, &bytes)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let txn_info = TransactionInfo::try_new(
-                        initial_snapshot.as_ref(),
-                        &actions,
-                        &effective_read_scope,
-                    )
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let checker = ConflictChecker::new(txn_info, summary, Some(&operation));
-                    if let Err(conflict) = checker.check_conflicts() {
+                    if let Err(conflict) = conflict_checker.check_winning_commit(&summary) {
                         return Err(DataFusionError::External(Box::new(
                             DeltaError::Transaction(TransactionError::CommitConflict(conflict)),
                         )));
@@ -336,12 +426,9 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                 current_snapshot = Arc::new(refreshed);
             }
 
-            let mut builder = CommitBuilder::from(commit_properties.clone())
+            let staged = CommitBuilder::from(commit_properties.clone())
                 .with_actions(actions.clone())
-                .with_read_scope(effective_read_scope.clone());
-            // Keep builder mut-free warning away if we don't reassign.
-            let _ = &mut builder;
-            let staged = builder
+                .with_read_scope(effective_read_scope.clone())
                 .build(
                     Some(Arc::clone(&current_snapshot)),
                     log_store.clone(),
@@ -352,10 +439,9 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
             let latest_backfilled_version =
-                DeltaCommitExec::latest_published_backfilled_version(log_store, staged.version - 1)
-                    .await?;
+                latest_published_backfilled_version(log_store, staged.version - 1).await?;
 
-            let outcome = self
+            let raw_outcome = self
                 .commit_staged_raw(
                     lakehouse_table,
                     table,
@@ -365,23 +451,22 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                 )
                 .await?;
 
-            match outcome {
-                Ok(LakehouseCommitOutcome::Committed { .. } | LakehouseCommitOutcome::Noop { .. }) => {
-                    if let Err(err) =
-                        DeltaCommitExec::publish_staged_commit(log_store, &staged).await
-                    {
+            match CommitAttemptOutcome::from_catalog_result(raw_outcome) {
+                CommitAttemptOutcome::Committed => {
+                    if let Err(err) = publish_staged_commit(log_store, &staged).await {
                         warn!(
                             "Failed to publish catalog-managed Delta commit version {} after catalog ratification: {err}",
                             staged.version
                         );
                     }
-                    return Ok(CatalogManagedCommitResult {
-                        version: staged.version,
-                        num_retries: (attempt_number - 1) as u64,
-                    });
+                    let num_retries = (attempt_number - 1) as u64;
+                    debug!(
+                        "Ratified catalog-managed Delta commit version {} after {} retries",
+                        staged.version, num_retries
+                    );
+                    return Ok(CatalogManagedCommitResult { num_retries });
                 }
-                Ok(LakehouseCommitOutcome::RetryableConflict { message })
-                | Err(CatalogError::Conflict(message)) => {
+                CommitAttemptOutcome::RetryableConflict(message) => {
                     Self::cleanup_staged_commit(log_store, &staged).await;
                     if attempt_number < total_attempts {
                         warn!(
@@ -397,22 +482,19 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                         )),
                     )));
                 }
-                Ok(LakehouseCommitOutcome::StateUnknown { message }) => {
+                CommitAttemptOutcome::StateUnknown(unknown_err) => {
                     match self
                         .reconcile_unknown_commit_state(lakehouse_table, table, log_store, &staged)
                         .await
                     {
                         StateUnknownReconciliation::Committed => {
-                            if let Err(err) =
-                                DeltaCommitExec::publish_staged_commit(log_store, &staged).await
-                            {
+                            if let Err(err) = publish_staged_commit(log_store, &staged).await {
                                 warn!(
                                     "Failed to publish reconciled catalog-managed Delta commit version {}: {err}",
                                     staged.version
                                 );
                             }
                             return Ok(CatalogManagedCommitResult {
-                                version: staged.version,
                                 num_retries: (attempt_number - 1) as u64,
                             });
                         }
@@ -430,54 +512,13 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                         }
                         StateUnknownReconciliation::Unknown => {
                             // Retain the staged file for external reconciliation.
-                            return Err(DataFusionError::External(Box::new(
-                                CatalogError::CommitStateUnknown(message.into()),
-                            )));
+                            return Err(DataFusionError::External(Box::new(unknown_err)));
                         }
                     }
                 }
-                Err(CatalogError::CommitStateUnknown(message)) => {
-                    match self
-                        .reconcile_unknown_commit_state(lakehouse_table, table, log_store, &staged)
-                        .await
-                    {
-                        StateUnknownReconciliation::Committed => {
-                            if let Err(err) =
-                                DeltaCommitExec::publish_staged_commit(log_store, &staged).await
-                            {
-                                warn!(
-                                    "Failed to publish reconciled catalog-managed Delta commit version {}: {err}",
-                                    staged.version
-                                );
-                            }
-                            return Ok(CatalogManagedCommitResult {
-                                version: staged.version,
-                                num_retries: (attempt_number - 1) as u64,
-                            });
-                        }
-                        StateUnknownReconciliation::Conflicted => {
-                            Self::cleanup_staged_commit(log_store, &staged).await;
-                            if attempt_number < total_attempts {
-                                commit_retry_backoff(attempt_number).await;
-                                continue;
-                            }
-                            return Err(DataFusionError::External(Box::new(
-                                DeltaError::Transaction(TransactionError::MaxCommitAttempts(
-                                    max_retries as i32,
-                                )),
-                            )));
-                        }
-                        StateUnknownReconciliation::Unknown => {
-                            return Err(DataFusionError::External(Box::new(
-                                CatalogError::CommitStateUnknown(message),
-                            )));
-                        }
-                    }
-                }
-                other => {
+                CommitAttemptOutcome::Fatal(other) => {
                     Self::cleanup_staged_commit(log_store, &staged).await;
-                    return map_commit_outcome(other).map(|()| CatalogManagedCommitResult {
-                        version: staged.version,
+                    return map_commit_outcome(*other).map(|()| CatalogManagedCommitResult {
                         num_retries: (attempt_number - 1) as u64,
                     });
                 }

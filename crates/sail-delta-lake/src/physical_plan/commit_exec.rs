@@ -17,10 +17,9 @@ use datafusion::physical_plan::{
     PlanProperties, SendableRecordBatchStream,
 };
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
+use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::stream::{self, StreamExt};
-use object_store::{Error as ObjectStoreError, ObjectStoreExt, PutMode, PutOptions};
 use sail_catalog::manager::CatalogManager;
 use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext};
 use sail_common_datafusion::command::CommandOutput;
@@ -39,14 +38,14 @@ use crate::schema::{
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
     ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata, MetadataValue, SaveMode,
-    StructField, StructType, TableFeature, commit_path,
+    StructField, StructType, TableFeature,
 };
 use crate::table::{
     create_delta_table_with_object_store, load_catalog_managed_commits_for_snapshot,
 };
 use crate::transaction::{
-    CatalogManagedStagedCommit, CommitBuilder, CommitProperties, CommitReadScope, FinalizedCommit,
-    Metrics as CommitFinalMetrics, OperationMetrics,
+    CommitBuilder, CommitProperties, CommitReadScope, FinalizedCommit,
+    Metrics as CommitFinalMetrics, OperationMetrics, extract_add_partition_key,
 };
 
 const METRIC_NUM_COMMIT_RETRIES: &str = "num_commit_retries";
@@ -420,55 +419,6 @@ impl DeltaCommitExec {
         Self::existing_create_bootstrap_snapshot(log_store, actions)
             .await
             .map(|snapshot| snapshot.is_some())
-    }
-
-    pub(crate) async fn publish_staged_commit(
-        log_store: &LogStoreRef,
-        staged: &CatalogManagedStagedCommit,
-    ) -> Result<()> {
-        let store = log_store.object_store(None);
-        let bytes = store
-            .get(&staged.staged_path)
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .bytes()
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        match store
-            .put_opts(
-                &commit_path(staged.version),
-                bytes.into(),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(ObjectStoreError::AlreadyExists { .. }) => Ok(()),
-            Err(err) => Err(DataFusionError::External(Box::new(err))),
-        }
-    }
-
-    pub(crate) async fn latest_published_backfilled_version(
-        log_store: &LogStoreRef,
-        end_version: i64,
-    ) -> Result<Option<i64>> {
-        if end_version < 0 {
-            return Ok(None);
-        }
-
-        let store = log_store.object_store(None);
-        let mut latest = None;
-        for version in 0..=end_version {
-            match store.head(&commit_path(version)).await {
-                Ok(_) => latest = Some(version),
-                Err(ObjectStoreError::NotFound { .. }) => break,
-                Err(err) => return Err(DataFusionError::External(Box::new(err))),
-            }
-        }
-        Ok(latest)
     }
 }
 
@@ -863,37 +813,20 @@ impl ExecutionPlan for DeltaCommitExec {
                         Ok((column.physical_name, field.data_type().clone()))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let partition_key = |add: &crate::spec::Add| -> Result<Vec<ScalarValue>> {
-                    partition_fields
-                        .iter()
-                        .map(|(name, data_type)| {
-                            crate::conversion::parse_optional_partition_value(
-                                add.partition_values
-                                    .get(name)
-                                    .and_then(|value| value.as_deref()),
-                                data_type,
-                            )
-                            // ScalarValue compares float bits, while Spark equates signed zeros.
-                            .map(|value| match value {
-                                ScalarValue::Float32(Some(0.0)) => ScalarValue::Float32(Some(0.0)),
-                                ScalarValue::Float64(Some(0.0)) => ScalarValue::Float64(Some(0.0)),
-                                value => value,
-                            })
-                            .map_err(|error| DataFusionError::External(Box::new(error)))
-                        })
-                        .collect()
-                };
                 let partitions = final_actions
                     .iter()
                     .filter_map(|action| match action {
-                        CommitAction::Add(add) => Some(partition_key(add)),
+                        CommitAction::Add(add) => {
+                            Some(extract_add_partition_key(add, &partition_fields))
+                        }
                         _ => None,
                     })
                     .collect::<Result<std::collections::HashSet<_>>>()?;
                 let removed = snapshot.adds().iter().try_fold(
                     Vec::new(),
                     |mut removed, add| -> Result<_> {
-                        if partitions.contains(&partition_key(add)?) {
+                        if partitions.contains(&extract_add_partition_key(add, &partition_fields)?)
+                        {
                             removed.push(add.clone());
                         }
                         Ok(removed)
