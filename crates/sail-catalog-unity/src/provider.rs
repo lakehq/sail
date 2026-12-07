@@ -220,64 +220,83 @@ impl UnityCatalogProvider {
         let schema = table_schema_name.unwrap_or(schema_name.to_string());
         let database = vec![catalog.clone(), schema];
 
-        let mut partition_by: Vec<String> = vec![];
-        // If all partition indices are 0, treat the table as unpartitioned.
-        // This can happen in the Unity Catalog endpoint in OneLake.
-        let columns = columns.unwrap_or_default();
-        let ignore_partition_index =
-            !columns.is_empty() && columns.iter().all(|col| col.partition_index == Some(0));
-        let columns = columns
-            .into_iter()
-            .map(|col| {
-                let r#gen::ColumnInfo {
-                    comment,
-                    name,
-                    nullable,
-                    partition_index,
-                    position: _,
-                    type_interval_type,
-                    type_json,
-                    type_name,
-                    type_precision,
-                    type_scale,
-                    type_text,
-                } = col;
-                let partition_index = if ignore_partition_index {
-                    None
-                } else {
-                    partition_index
-                };
-                if partition_index.is_some()
-                    && let Some(col_name) = &name
-                {
-                    partition_by.push(col_name.to_string());
-                }
-                Ok(TableColumnStatus {
-                    metadata: Default::default(),
-                    name: name.unwrap_or_default(),
-                    data_type: unity_type_to_data_type(
-                        type_name.map(|type_name| *type_name),
-                        type_json,
-                        type_text,
-                        type_precision,
-                        type_scale,
-                        type_interval_type,
-                    )?,
-                    nullable: nullable.unwrap_or(true),
-                    comment,
-                    default: None,
-                    generated_always_as: None,
-                    identity: None,
-                    is_partition: partition_index.is_some(),
-                    is_bucket: false,
-                    is_cluster: false,
-                })
-            })
-            .collect::<CatalogResult<Vec<_>>>()?;
-
         let format = data_source_format
             .map(|f| f.to_string().to_lowercase())
             .unwrap_or_else(|| "delta".to_string());
+
+        let mut partition_by: Vec<String> = vec![];
+        // If all partition indices are 0, treat the table as unpartitioned.
+        // This can happen in the Unity Catalog endpoint in OneLake.
+        let raw_columns = columns.unwrap_or_default();
+        let ignore_partition_index =
+            !raw_columns.is_empty() && raw_columns.iter().all(|col| col.partition_index == Some(0));
+        // OneLake's Unity Catalog endpoint omits `type_json` and `type_text` for complex columns
+        // (`array`, `map`, `struct`). For self-describing Delta tables, defer schema resolution
+        // to the Delta log when catalog column metadata is incomplete.
+        let has_incomplete_complex_column = format.eq_ignore_ascii_case("delta")
+            && raw_columns.iter().any(|col| {
+                matches!(
+                    col.type_name.as_deref(),
+                    Some(
+                        r#gen::ColumnTypeName::Array
+                            | r#gen::ColumnTypeName::Map
+                            | r#gen::ColumnTypeName::Struct
+                    )
+                ) && col.type_json.is_none()
+                    && col.type_text.is_none()
+            });
+        let columns = if has_incomplete_complex_column {
+            vec![]
+        } else {
+            raw_columns
+                .into_iter()
+                .map(|col| {
+                    let r#gen::ColumnInfo {
+                        comment,
+                        name,
+                        nullable,
+                        partition_index,
+                        position: _,
+                        type_interval_type,
+                        type_json,
+                        type_name,
+                        type_precision,
+                        type_scale,
+                        type_text,
+                    } = col;
+                    let partition_index = if ignore_partition_index {
+                        None
+                    } else {
+                        partition_index
+                    };
+                    if partition_index.is_some()
+                        && let Some(col_name) = &name
+                    {
+                        partition_by.push(col_name.to_string());
+                    }
+                    Ok(TableColumnStatus {
+                        metadata: Default::default(),
+                        name: name.unwrap_or_default(),
+                        data_type: unity_type_to_data_type(
+                            type_name.map(|type_name| *type_name),
+                            type_json,
+                            type_text,
+                            type_precision,
+                            type_scale,
+                            type_interval_type,
+                        )?,
+                        nullable: nullable.unwrap_or(true),
+                        comment,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                        is_partition: partition_index.is_some(),
+                        is_bucket: false,
+                        is_cluster: false,
+                    })
+                })
+                .collect::<CatalogResult<Vec<_>>>()?
+        };
 
         let mut properties: HashMap<String, String> = properties
             .map(|p| p.0.into_iter().collect())

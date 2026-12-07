@@ -500,11 +500,18 @@ pub(crate) fn unity_type_to_data_type(
             r#gen::ColumnTypeName::String | r#gen::ColumnTypeName::Char => Ok(DataType::Utf8),
             r#gen::ColumnTypeName::Binary => Ok(DataType::Binary),
             r#gen::ColumnTypeName::Null => Ok(DataType::Null),
+            r#gen::ColumnTypeName::DecimalWithParams(precision, scale) => {
+                Ok(DataType::Decimal128(precision, scale))
+            }
             r#gen::ColumnTypeName::Decimal => {
-                if let (Some(precision), Some(scale)) = (type_precision, type_scale) {
+                if let (Some(precision), Some(scale)) = (type_precision, type_scale)
+                    && precision > 0
+                {
                     Ok(DataType::Decimal128(precision as u8, scale as i8))
                 } else if let Some(type_json) = type_json {
                     parse_unity_type_json(&type_json)
+                } else if let Some(type_text) = type_text {
+                    parse_simple_type_from_string(&type_text)
                 } else {
                     Err(CatalogError::NotSupported(
                         "Unable to parse precision and scale for Decimal type".to_string(),
@@ -963,6 +970,42 @@ mod tests {
         assert_eq!(
             parse_simple_type_from_string("DECIMAL(10,2)")?,
             DataType::Decimal128(10, 2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deserialize_onelake_column_type_names() -> Result<(), Box<dyn std::error::Error>> {
+        let int_type: r#gen::ColumnTypeName = serde_json::from_str(r#""integer""#)?;
+        assert_eq!(int_type, r#gen::ColumnTypeName::Int);
+        assert_eq!(
+            unity_type_to_data_type(Some(int_type), None, None, Some(0), Some(0), None)?,
+            DataType::Int32
+        );
+
+        let dec_type: r#gen::ColumnTypeName = serde_json::from_str(r#""decimal(10,2)""#)?;
+        assert_eq!(dec_type, r#gen::ColumnTypeName::DecimalWithParams(10, 2));
+        assert_eq!(
+            unity_type_to_data_type(Some(dec_type), None, None, Some(0), Some(0), None)?,
+            DataType::Decimal128(10, 2)
+        );
+
+        let fallback_dec: r#gen::ColumnTypeName = serde_json::from_str(r#""decimal""#)?;
+        assert_eq!(
+            unity_type_to_data_type(
+                Some(fallback_dec),
+                None,
+                Some("decimal(12, 3)".to_string()),
+                Some(0),
+                Some(0),
+                None,
+            )?,
+            DataType::Decimal128(12, 3)
+        );
+
+        assert_eq!(
+            serde_json::to_string(&r#gen::ColumnTypeName::DecimalWithParams(10, 2))?,
+            r#""DECIMAL""#
         );
         Ok(())
     }

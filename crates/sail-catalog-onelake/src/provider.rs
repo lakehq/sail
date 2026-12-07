@@ -160,7 +160,9 @@ impl OneLakeCatalogProvider {
     }
 
     fn normalize_delta_database(&self, database: Vec<String>) -> Vec<String> {
-        if database.first().is_some_and(|x| x == &self.catalog_name()) {
+        if database.first().is_some_and(|x| x == &self.catalog_name())
+            || (self.config.item_type.is_none() && database.len() == 2)
+        {
             database.into_iter().skip(1).collect()
         } else {
             database
@@ -783,5 +785,42 @@ mod tests {
         // Degenerate inputs -> no conversion.
         assert_eq!(normalize_onelake_location("single-segment"), None);
         assert_eq!(normalize_onelake_location("ws/"), None);
+    }
+
+    #[test]
+    fn normalize_delta_database_strips_catalog_for_friendly_and_guid_configs() {
+        let make_provider = |item_name: &str, item_type: Option<&str>| OneLakeCatalogProvider {
+            name: "onelake".into(),
+            config: OneLakeCatalogConfig {
+                workspace: "ws".into(),
+                item_name: item_name.into(),
+                item_type: item_type.map(str::to_string),
+                api: OneLakeApiKind::Delta,
+            },
+            inner: Arc::new(RecordingCatalog {
+                calls: Mutex::new(Vec::new()),
+                result: Mutex::new(None),
+            }),
+        };
+
+        let friendly = make_provider("lh", Some("Lakehouse"));
+        assert_eq!(
+            friendly.normalize_delta_database(vec!["lh.Lakehouse".into(), "dbo".into()]),
+            vec!["dbo".to_string()],
+        );
+        assert_eq!(
+            friendly.normalize_delta_database(vec!["other.Lakehouse".into(), "dbo".into()]),
+            vec!["other.Lakehouse".to_string(), "dbo".to_string()],
+        );
+
+        let guid = make_provider("12345678-1234-1234-1234-123456789012", None);
+        assert_eq!(
+            guid.normalize_delta_database(vec!["my_lakehouse.Lakehouse".into(), "dbo".into()]),
+            vec!["dbo".to_string()],
+        );
+        assert_eq!(
+            guid.normalize_delta_database(vec!["dbo".into()]),
+            vec!["dbo".to_string()],
+        );
     }
 }
