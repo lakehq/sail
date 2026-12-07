@@ -1149,3 +1149,25 @@ def test_write_decimal_partition_directories(spark, tmp_path, partition):
     target = tmp_path / "data"
     data.write.partitionBy("p").parquet(str(target))
     assert {p.name for p in target.iterdir() if p.is_dir() and p.name.startswith("p=")} == {"p=0.00", "p=1.00"}
+
+
+def test_base_path_float_partition_rounds_from_double(spark, tmp_path):
+    write_json_partition(tmp_path, "p=1.0000000596046448")
+    df = spark.read.option("basePath", str(tmp_path)).schema("id INT, p FLOAT").json(str(tmp_path))
+    assert df.select("p").collect() == [(1.0,)]
+
+
+@pytest.mark.parametrize(("token", "ty"), [("1", "INTERVAL YEAR TO MONTH"), ("%31", "INT"), ("inf", "DOUBLE")])
+def test_base_path_rejects_legacy_arrow_tokens(spark, tmp_path, token, ty):
+    write_json_partition(tmp_path, f"p={token}")
+    reader = spark.read.option("basePath", str(tmp_path)).schema(f"id INT, p {ty}")
+    key = "spark.sql.sources.validatePartitionColumns"
+    previous = spark.conf.get(key)
+    try:
+        spark.conf.set(key, "true")
+        with pytest.raises(Exception, match=r"(?i)partition|interval"):
+            reader.json(str(tmp_path)).collect()
+        spark.conf.set(key, "false")
+        assert reader.json(str(tmp_path)).selectExpr("CAST(p AS STRING)").collect() == [(None,)]
+    finally:
+        spark.conf.set(key, previous)

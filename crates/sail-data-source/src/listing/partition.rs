@@ -871,7 +871,17 @@ pub(super) fn parse_partition_value(
     ) {
         return ScalarValue::Binary(Some(unescape_path_bytes(value))).cast_to(ty);
     }
-    let result = parse_text_partition_value(unescape_path_name(value), field, time_zone);
+    // Spark parses numeric, date, and boolean directory tokens as written. Ordinary
+    // listing reads also accept percent-encoded tokens produced by earlier writers.
+    let text = if !legacy_arrow_values
+        && (ty.is_numeric()
+            || matches!(ty, DataType::Boolean | DataType::Date32 | DataType::Date64))
+    {
+        Cow::Borrowed(value)
+    } else {
+        unescape_path_name(value)
+    };
+    let result = parse_text_partition_value(text, field, time_zone, legacy_arrow_values);
     if legacy_arrow_values && (ty.is_primitive() || *ty == DataType::Boolean) {
         // Ordinary listings historically used Arrow casts for primitives, including compact
         // dates, padded integers, and boolean aliases. basePath uses Spark validation.
@@ -896,19 +906,29 @@ fn parse_text_partition_value(
     decoded: Cow<'_, str>,
     field: &Field,
     time_zone: Option<&str>,
+    legacy_arrow_values: bool,
 ) -> Result<ScalarValue> {
     let ty = field.data_type();
     let value = decoded.as_ref();
     match ty {
-        DataType::Float16 | DataType::Float32 => {
+        DataType::Float16 | DataType::Float32 if legacy_arrow_values => {
             let number = java_float::<f32>(catalog_float_literal(value)).ok_or_else(|| {
                 plan_datafusion_err!("invalid floating-point partition value: {value}")
             })?;
             ScalarValue::Float32(Some(number)).cast_to(ty)
         }
-        DataType::Float64 => java_float::<f64>(catalog_float_literal(value))
-            .map(|number| ScalarValue::Float64(Some(number)))
-            .ok_or_else(|| plan_datafusion_err!("invalid floating-point partition value: {value}")),
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+            // Spark parses FloatType directory values as doubles before narrowing.
+            let literal = if legacy_arrow_values {
+                catalog_float_literal(value)
+            } else {
+                value
+            };
+            let number = java_float::<f64>(literal).ok_or_else(|| {
+                plan_datafusion_err!("invalid floating-point partition value: {value}")
+            })?;
+            ScalarValue::Float64(Some(number)).cast_to(ty)
+        }
         DataType::Timestamp(unit, zone) => {
             if *unit == TimeUnit::Nanosecond
                 && zone.is_none()
@@ -994,7 +1014,7 @@ fn parse_text_partition_value(
                 Ok(IntervalValue::Microsecond { microseconds, .. }) => {
                     Ok(ScalarValue::DurationMicrosecond(Some(microseconds)))
                 }
-                Err(_) => ScalarValue::try_from_string(decoded.into_owned(), ty),
+                Err(e) => plan_err!("invalid interval partition value {value}: {e}"),
                 _ => plan_err!("unexpected interval partition value: {value}"),
             }
         }
