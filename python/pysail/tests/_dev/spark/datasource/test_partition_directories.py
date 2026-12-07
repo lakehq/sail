@@ -500,3 +500,12 @@ def test_date_partitions_cover_full_epoch_day_range(spark, tmp_path, base_path):
     options = {"basePath": str(tmp_path)} if base_path else {}
     df = spark.read.options(**options).schema("id INT, k DATE").json(str(tmp_path))
     assert sorted(row.days for row in df.selectExpr("unix_date(k) AS days").collect()) == [days for _, days in dates]
+
+
+@pytest.mark.parametrize("file_format", _FORMATS)
+def test_empty_partition_column_name_on_write(spark, tmp_path, file_format):
+    path = tmp_path / "table"
+    spark.sql("SELECT 1 AS id, 2 AS ``").write.partitionBy("").format(file_format).save(str(path))
+    assert partition_directories(path) == {"=2"}
+    with pytest.raises(Exception, match=r"(?i)empty partition column name"):
+        spark.read.format(file_format).load(str(path)).collect()

@@ -190,9 +190,6 @@ pub(crate) fn can_partition_on(field: &Field) -> bool {
 
 /// Checks that `column` can be written in partition directory names for `format_name`.
 pub(crate) fn check_partition_column(column: &Field, format_name: &str) -> Result<()> {
-    if column.name().is_empty() {
-        return plan_err!("{format_name} write does not support an empty partition column name");
-    }
     if can_partition_on(column) {
         Ok(())
     } else {
