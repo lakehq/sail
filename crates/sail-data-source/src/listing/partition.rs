@@ -58,7 +58,7 @@ impl BasePathOptions {
     }
 }
 
-pub fn read_option<'a>(options: &'a [OptionLayer], name: &str) -> Option<&'a str> {
+pub(super) fn read_option<'a>(options: &'a [OptionLayer], name: &str) -> Option<&'a str> {
     let property = format!("option.{name}");
     options.iter().rev().find_map(|layer| {
         let (items, key) = match layer {

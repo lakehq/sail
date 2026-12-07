@@ -2315,6 +2315,16 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
             DataType::Dictionary(_, value_type) => {
                 (value_type.as_ref().clone(), cast(&values, value_type)?)
             }
+            // Spark reads a BINARY partition directly from the directory text.
+            DataType::Binary => (
+                DataType::Binary,
+                Arc::new(BinaryArray::from(vec![
+                    Some(b"a%3Ab".as_slice()),
+                    None,
+                    None,
+                    Some("héllo".as_bytes()),
+                ])) as ArrayRef,
+            ),
             _ => (data_type.clone(), Arc::clone(&values)),
         };
         let nulls = values.logical_nulls();

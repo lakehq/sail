@@ -719,3 +719,26 @@ def test_registered_timestamp_partition_serde_timezone(jvm_spark, spark, hms_s3_
     )
     query = f"SELECT id, unix_micros(k) FROM {table}"
     assert spark.sql(query).collect() == jvm_spark.sql(query).collect() == [(1, 946652400000000)]
+
+
+@pytest.mark.parametrize("custom_destination", [False, True])
+def test_static_timestamp_overwrite_with_writer_zone(jvm_spark, spark, hms_s3_database, custom_destination):
+    table = f"{hms_s3_database}.timestamp_overwrite_zone"
+    option = "spark.sql.session.timeZone"
+    previous = spark.conf.get(option)
+    try:
+        spark.conf.set(option, "UTC")
+        jvm_spark.sql(
+            f"CREATE TABLE {table} (id INT, k TIMESTAMP) USING parquet OPTIONS (timeZone 'Asia/Tokyo') PARTITIONED BY (k)"
+        )
+        path = _describe_extended_properties(jvm_spark, table)["Location"].rstrip("/")
+        if custom_destination:
+            jvm_spark.sql(f"ALTER TABLE {table} ADD PARTITION (k='1970-01-01 09:00:00') LOCATION '{path}_custom'")
+        jvm_spark.sql(f"INSERT INTO {table} VALUES (11, timestamp_micros(0)), (12, timestamp_micros(-32400000000))")
+        spark.sql(f"INSERT OVERWRITE TABLE {table} PARTITION (k=TIMESTAMP '1970-01-01 00:00:00') SELECT 13")
+        jvm_spark.catalog.refreshTable(table)
+        expected = [(11,)] if custom_destination else [(11,), (13,)]
+        assert jvm_spark.sql(f"SELECT id FROM {table} ORDER BY id").collect() == expected
+        assert (13,) in jvm_spark.read.parquet(path).select("id").collect()
+    finally:
+        spark.conf.set(option, previous)

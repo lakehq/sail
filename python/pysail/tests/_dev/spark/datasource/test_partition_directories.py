@@ -442,3 +442,25 @@ def test_static_decimal_overwrite(spark, tmp_path, ansi):
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
         spark.conf.set(option, previous)
+
+
+@pytest.mark.parametrize("file_format", _FORMATS)
+def test_static_timestamp_overwrite_with_writer_time_zone(spark, tmp_path, file_format):
+    table = f"static_timestamp_overwrite_{file_format}"
+    path = tmp_path / "table"
+    option = "spark.sql.session.timeZone"
+    previous = spark.conf.get(option)
+    try:
+        spark.conf.set(option, "UTC")
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, k TIMESTAMP) USING {file_format} OPTIONS (timeZone 'Asia/Tokyo') "
+            f"PARTITIONED BY (k) LOCATION '{path}'"
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (11, timestamp_micros(0)), (12, timestamp_micros(-32400000000))")  # noqa: S608
+        spark.sql(f"INSERT OVERWRITE TABLE {table} PARTITION (k=TIMESTAMP '1970-01-01 00:00:00') SELECT 13")
+        assert partition_directories(path) == {f"k=1970-01-01{_SPACE}09%3A00%3A00"}
+        df = spark.read.schema("id INT, k TIMESTAMP").format(file_format).load(str(path))
+        assert sorted(row.id for row in df.select("id").collect()) == [11, 13]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+        spark.conf.set(option, previous)

@@ -886,16 +886,15 @@ impl PlanResolver<'_> {
             .rewrite_delta_check_constraints_from_options(input, &write_format, &sink_info, state)
             .await?;
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
-        let partition_zone = sail_data_source::listing::read_option(&sink_info.options, "timeZone")
-            .unwrap_or(self.config.session_timezone.as_ref())
-            .to_owned();
+        // Spark resolves the static SQL spec in the session time zone. The writer can
+        // independently choose a different zone for the files it emits.
         let mut static_partition_filter = Vec::with_capacity(listing_static_values.len());
         for part in listing_static_values {
             let formatted = if let Some((field, value)) = part {
                 let value = format_partition_scalar_value(
                     &field,
                     &value,
-                    Some(&partition_zone),
+                    Some(&self.config.session_timezone),
                     self.config.ansi_mode,
                 )?;
                 if static_overwrite {

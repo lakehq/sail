@@ -485,12 +485,35 @@ pub(crate) async fn prepare_catalog_commit(
     let mut to_drop = Vec::new();
     let mut to_drop_indices: HashSet<usize> = HashSet::new();
     let mut new_partition_compression_checks: Vec<(Path, Vec<String>)> = Vec::new();
+    let replaces_written_partition = |values: &[String]| match overwrite {
+        FileWriteOverwriteMode::None => false,
+        FileWriteOverwriteMode::Static { .. } => {
+            matches_static_filter(values, &config.static_partition)
+        }
+        FileWriteOverwriteMode::Dynamic | FileWriteOverwriteMode::Full => true,
+    };
     let check_new_partition_compression = !rel_files.is_empty()
-        && matches!(overwrite, FileWriteOverwriteMode::None)
         && !pins_read_compression(&config.write_format, &config.table_options)
         && find_compression_option(&config.write_format, &config.write_options).is_some();
     for (values, (default_dir, default_hadoop_location)) in &written_partitions {
-        match existing_by_values.get(values.as_slice()) {
+        let existing = existing_by_values.get(values.as_slice()).copied();
+        // Spark only consults custom locations for catalog specs selected by the SQL
+        // partition clause. A different writer time zone can emit a spec outside it.
+        let mut destination_index = existing;
+        if let Some(index) = existing
+            && config.static_partition.iter().any(Option::is_some)
+            && !matches_static_filter(values, &config.static_partition)
+            && let Some(location) = &existing_partitions[index].location
+        {
+            let (store_url, dir) = parse_store_and_path(location)?;
+            if !same_physical_store(&store_url, table_store_url)
+                || canonicalize_store_path(&store_url, &dir)?
+                    != canonicalize_store_path(table_store_url, default_dir)?
+            {
+                destination_index = None;
+            }
+        }
+        match destination_index {
             None => {
                 if !config.table_options.is_empty() {
                     validate_format_partition_options(
@@ -500,20 +523,22 @@ pub(crate) async fn prepare_catalog_commit(
                         &config.write_options,
                     )?;
                 }
-                if check_new_partition_compression {
+                if check_new_partition_compression && !replaces_written_partition(values) {
                     new_partition_compression_checks.push((default_dir.clone(), values.clone()));
                 }
                 resolved_written_dirs.insert(
                     values.clone(),
                     (table_store_url.clone(), default_dir.clone()),
                 );
-                to_create.push(CreateFilePartitionOptions {
-                    values: values.clone(),
-                    location: Some(default_hadoop_location.clone()),
-                    expected_options: expected_partition_options.clone(),
-                });
+                if existing.is_none() {
+                    to_create.push(CreateFilePartitionOptions {
+                        values: values.clone(),
+                        location: Some(default_hadoop_location.clone()),
+                        expected_options: expected_partition_options.clone(),
+                    });
+                }
             }
-            Some(&index) => {
+            Some(index) => {
                 let existing_partition = &existing_partitions[index];
                 let existing_format = existing_partition.format.resolve(&config.write_format);
                 if !existing_format.eq_ignore_ascii_case(&config.write_format) {
@@ -559,7 +584,7 @@ pub(crate) async fn prepare_catalog_commit(
                 // validate against the compression of existing files in the partition directory
                 // so mixed compression types are never written into the same partition.
                 if !rel_files.is_empty()
-                    && matches!(overwrite, FileWriteOverwriteMode::None)
+                    && !replaces_written_partition(values)
                     && !pins_read_compression(&config.write_format, &effective_options)
                     && let Some(writer_compression) =
                         find_compression_option(&config.write_format, &config.write_options)
@@ -671,6 +696,7 @@ pub(crate) async fn prepare_catalog_commit(
         for values in written_partitions.keys() {
             match existing_by_values
                 .get(values.as_slice())
+                .filter(|idx| matched_existing_indices.contains(*idx))
                 .map(|&idx| &existing_partitions[idx])
             {
                 None => {
@@ -914,8 +940,10 @@ pub(crate) async fn prepare_catalog_commit(
                 }
             }
             FileWriteOverwriteMode::Static { prefix } => {
-                for (store_url, dir) in resolved_written_dirs.values() {
-                    insert_clear_dir(store_url.clone(), dir.clone())?;
+                for (values, (store_url, dir)) in &resolved_written_dirs {
+                    if replaces_written_partition(values) {
+                        insert_clear_dir(store_url.clone(), dir.clone())?;
+                    }
                 }
                 for &dropped_idx in &to_drop_indices {
                     if let Some(location) = &existing_partitions[dropped_idx].location {
