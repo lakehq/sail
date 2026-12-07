@@ -82,17 +82,25 @@ impl StatisticsProvider for WindowStatisticsProvider {
             return Ok(StatisticsResult::Delegate);
         };
         let schema = plan.schema();
+        let input_cols = plan
+            .children()
+            .first()
+            .map_or(child_base.column_statistics.len(), |c| {
+                c.schema().fields().len()
+            });
         let bytes = if schema_is_fixed_width(&schema) {
             rows.saturating_mul(estimated_row_width(&schema))
         } else if let Some(&in_bytes) = child_base.total_byte_size.get_value() {
-            let extra_width: usize = schema
+            let Some(extra_width) = schema
                 .fields()
                 .iter()
-                .skip(child_base.column_statistics.len())
-                .map(|f| {
-                    fixed_data_type_width(f.data_type()).unwrap_or(DEFAULT_VARIABLE_WIDTH_BYTES)
+                .skip(input_cols)
+                .try_fold(0usize, |acc, f| {
+                    fixed_data_type_width(f.data_type()).map(|w| acc.saturating_add(w))
                 })
-                .sum();
+            else {
+                return Ok(StatisticsResult::Delegate);
+            };
             in_bytes.saturating_add(rows.saturating_mul(extra_width))
         } else {
             return Ok(StatisticsResult::Delegate);
@@ -1202,6 +1210,67 @@ mod tests {
                 .get_value()
                 .is_some_and(|&b| b >= 150_000_000)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_window_statistics_delegates_on_variable_width_window_result() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let input = stats_exec_with_bytes(
+            Arc::clone(&schema),
+            20_000,
+            20_000 * 64,
+            vec![
+                ColumnStatistics::new_unknown(),
+                ColumnStatistics::new_unknown(),
+            ],
+        );
+
+        // Fixed-width window output (`ROW_NUMBER`) over a variable-width input
+        // preserves input bytes plus the fixed-width window column.
+        let fixed_window_expr = create_window_expr(
+            &datafusion_expr::WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+            "rn".to_string(),
+            &[],
+            &[],
+            &[],
+            Arc::new(WindowFrame::new(None)),
+            Arc::clone(&schema),
+            false,
+            false,
+            None,
+        )?;
+        let fixed_window =
+            WindowAggExec::try_new(vec![fixed_window_expr], Arc::clone(&input), false)?;
+        let ctx = StatisticsContext::new_with_registry(sail_statistics_registry());
+        let fixed_stats = ctx.compute(&fixed_window, &StatisticsArgs::new())?;
+        assert_eq!(
+            fixed_stats.total_byte_size,
+            Precision::Inexact(20_000 * 64 + 20_000 * 8)
+        );
+
+        // Variable-width window output (`FIRST_VALUE(s)`) delegates instead of
+        // synthesizing a 32-byte placeholder width.
+        let var_window_expr = create_window_expr(
+            &datafusion_expr::WindowFunctionDefinition::WindowUDF(
+                datafusion::functions_window::nth_value::first_value_udwf(),
+            ),
+            "first_s".to_string(),
+            &[Arc::new(Column::new("s", 1))],
+            &[],
+            &[],
+            Arc::new(WindowFrame::new(None)),
+            Arc::clone(&schema),
+            false,
+            false,
+            None,
+        )?;
+        let var_window = WindowAggExec::try_new(vec![var_window_expr], input, false)?;
+        let var_stats = ctx.compute(&var_window, &StatisticsArgs::new())?;
+        assert_eq!(var_stats.total_byte_size, Precision::Absent);
         Ok(())
     }
 }
