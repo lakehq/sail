@@ -875,6 +875,40 @@ pub(crate) fn create_metadata_matches(
             )))
 }
 
+/// Checks whether an existing table snapshot has domain metadata that conflicts with a pending
+/// creation commit: rejects colliding active `domainMetadata` domains and non-empty or malformed
+/// `delta.clustering` columns while allowing adoption of empty `delta.clustering` (`[]`).
+pub(crate) fn check_creation_domain_metadata_conflicts(
+    snapshot: &DeltaSnapshot,
+    actions: &[CommitAction],
+) -> Result<(), CommitConflictError> {
+    for action in actions {
+        if let CommitAction::DomainMetadata(domain) = action
+            && snapshot
+                .domain_metadata()
+                .get(&domain.domain)
+                .is_some_and(|existing| !existing.removed)
+        {
+            return Err(CommitConflictError::ConcurrentDomainMetadata(
+                domain.domain.clone(),
+            ));
+        }
+    }
+
+    let has_non_empty_clustering =
+        match clustering_columns(snapshot.protocol(), snapshot.domain_metadata()) {
+            Ok(columns) => !columns.is_empty(),
+            Err(_) => true,
+        };
+    if has_non_empty_clustering {
+        return Err(CommitConflictError::ConcurrentDomainMetadata(
+            CLUSTERING_DOMAIN_NAME.to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Returns the actions of an attempt to commit the actions at the version, on top of the
 /// read snapshot, which is the latest snapshot of the table.
 async fn finalize_attempt(
@@ -1704,51 +1738,8 @@ impl std::future::IntoFuture for PreparedCommit {
                                 .into());
                             }
 
-                            // Check domain metadata conflicts against the winning v0 snapshot:
-                            // reject colliding domains and non-empty clustering columns when we
-                            // add files (stats were computed without them) or emit delta.clustering,
-                            // while allowing adoption of empty delta.clustering (`[]`).
-                            for action in &local_actions {
-                                if let CommitAction::DomainMetadata(domain) = action
-                                    && snapshot
-                                        .domain_metadata()
-                                        .get(&domain.domain)
-                                        .is_some_and(|existing| !existing.removed)
-                                {
-                                    return Err(TransactionError::CommitConflict(
-                                        CommitConflictError::ConcurrentDomainMetadata(
-                                            domain.domain.clone(),
-                                        ),
-                                    )
-                                    .into());
-                                }
-                            }
-                            let has_non_empty_clustering = match clustering_columns(
-                                snapshot.protocol(),
-                                snapshot.domain_metadata(),
-                            ) {
-                                Ok(columns) => !columns.is_empty(),
-                                Err(_) => true,
-                            };
-                            let adds_files = local_actions
-                                .iter()
-                                .any(|action| matches!(action, CommitAction::Add(_)));
-                            let emits_clustering = this.data.operation.is_table_replace()
-                                || local_actions.iter().any(|action| {
-                                    matches!(
-                                        action,
-                                        CommitAction::DomainMetadata(domain)
-                                            if domain.domain == CLUSTERING_DOMAIN_NAME
-                                    )
-                                });
-                            if has_non_empty_clustering && (adds_files || emits_clustering) {
-                                return Err(TransactionError::CommitConflict(
-                                    CommitConflictError::ConcurrentDomainMetadata(
-                                        CLUSTERING_DOMAIN_NAME.to_string(),
-                                    ),
-                                )
-                                .into());
-                            }
+                            check_creation_domain_metadata_conflicts(snapshot, &local_actions)
+                                .map_err(TransactionError::CommitConflict)?;
 
                             if !creation_actions_stripped
                                 && local_actions.iter().any(|action| {

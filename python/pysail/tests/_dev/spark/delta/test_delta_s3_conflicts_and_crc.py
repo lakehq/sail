@@ -490,8 +490,8 @@ def test_s3_create_table_412_bootstrap_clustering_domain_metadata_conflict(
 ) -> None:
     """When a concurrent creator wins v0 (`412 Precondition Failed`) with matching protocol and
     metadata, `creation_intent` must reject non-empty `delta.clustering` domain metadata with a
-    domain-metadata conflict when the retrying writer adds files, while adopting an empty
-    `delta.clustering` (`[]`) bootstrap cleanly."""
+    domain-metadata conflict for both file-adding writes and empty `CREATE TABLE`, while adopting
+    an empty `delta.clustering` (`[]`) bootstrap cleanly."""
     s3, proxy, spark = clean_s3.s3, clean_s3.proxy, clean_s3.spark
     row_df = spark.createDataFrame([(1, 10)], "id BIGINT, key BIGINT").coalesce(1)
 
@@ -554,6 +554,54 @@ def test_s3_create_table_412_bootstrap_clustering_domain_metadata_conflict(
     v1_actions = _read_s3_commit_actions(s3, empty_prefix, 1)
     assert not any("protocol" in a or "metaData" in a for a in v1_actions)
     assert spark.read.format("delta").load(_s3_uri(empty_prefix)).collect() == [Row(id=1, key=10)]
+
+    # 3. Empty `CREATE TABLE` with `delta.feature.clustering = 'supported'` losing v0 to a
+    # concurrent winner with non-empty `delta.clustering` (`[["id"]]`) must reject cleanly without
+    # committing a spurious v1.
+    empty_ddl_conflict_prefix = f"boot_empty_ddl_conflict_{uuid.uuid4().hex[:8]}"
+    empty_ddl_conflict_v0_key = _log_key(empty_ddl_conflict_prefix, f"{0:020d}.json")
+    empty_ddl_conflict_table = _table_name("s3_boot_empty_ddl_conflict")
+
+    def inject_empty_ddl_non_empty_clustering(req_body: bytes) -> None:
+        _put_object(s3, empty_ddl_conflict_v0_key, _winner_v0_with_clustering(req_body, [["id"]]))
+
+    clean_s3.clear_proxy()
+    clean_s3.add_hook("PUT", empty_ddl_conflict_v0_key, inject_empty_ddl_non_empty_clustering)
+    try:
+        with pytest.raises(Exception, match=r"(?i)domain\s*metadata|delta\.clustering"):
+            spark.sql(
+                f"CREATE TABLE {empty_ddl_conflict_table} (id INT) USING delta "
+                f"LOCATION '{escape_sql_string_literal(_s3_uri(empty_ddl_conflict_prefix))}' "
+                "TBLPROPERTIES ('delta.feature.clustering' = 'supported')"
+            ).collect()
+        assert proxy.count(method="PUT", key=empty_ddl_conflict_v0_key, status=412) == 1
+        assert _get_object(s3, _log_key(empty_ddl_conflict_prefix, f"{1:020d}.json")) is None
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {empty_ddl_conflict_table}").collect()
+
+    # 4. Positive control for empty `CREATE TABLE`: winning v0 with empty `delta.clustering` (`[]`)
+    # and matching protocol/metadata is adopted cleanly with `clusteringColumns == []`.
+    empty_ddl_ok_prefix = f"boot_empty_ddl_ok_{uuid.uuid4().hex[:8]}"
+    empty_ddl_ok_v0_key = _log_key(empty_ddl_ok_prefix, f"{0:020d}.json")
+    empty_ddl_ok_table = _table_name("s3_boot_empty_ddl_ok")
+
+    def inject_empty_ddl_empty_clustering(req_body: bytes) -> None:
+        _put_object(s3, empty_ddl_ok_v0_key, _winner_v0_with_clustering(req_body, []))
+
+    clean_s3.clear_proxy()
+    clean_s3.add_hook("PUT", empty_ddl_ok_v0_key, inject_empty_ddl_empty_clustering)
+    try:
+        spark.sql(
+            f"CREATE TABLE {empty_ddl_ok_table} (id INT) USING delta "
+            f"LOCATION '{escape_sql_string_literal(_s3_uri(empty_ddl_ok_prefix))}' "
+            "TBLPROPERTIES ('delta.feature.clustering' = 'supported')"
+        ).collect()
+        assert proxy.count(method="PUT", key=empty_ddl_ok_v0_key, status=412) == 1
+        detail = spark.sql(f"DESCRIBE DETAIL {empty_ddl_ok_table}").first()
+        assert detail is not None
+        assert detail.clusteringColumns == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {empty_ddl_ok_table}").collect()
 
 
 def test_s3_crc_domain_metadata_empty_vs_omitted_and_fast_path(

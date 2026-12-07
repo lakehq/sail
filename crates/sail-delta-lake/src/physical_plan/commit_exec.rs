@@ -471,6 +471,14 @@ impl DeltaCommitExec {
             }
         }
 
+        crate::transaction::check_creation_domain_metadata_conflicts(&snapshot, actions).map_err(
+            |err| {
+                DataFusionError::External(Box::new(DeltaError::Transaction(
+                    crate::transaction::TransactionError::CommitConflict(err),
+                )))
+            },
+        )?;
+
         Ok(Some(Arc::new(snapshot)))
     }
 
