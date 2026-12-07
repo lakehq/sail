@@ -1852,7 +1852,8 @@ impl GraphBuilder {
 }
 
 fn overall_statistics(plan: &dyn ExecutionPlan) -> Result<datafusion::common::Statistics> {
-    let stats = StatisticsContext::new().compute(plan, &StatisticsArgs::new())?;
+    let stats = StatisticsContext::new_with_registry(crate::sail_statistics_registry())
+        .compute(plan, &StatisticsArgs::new())?;
     Ok(Arc::unwrap_or_clone(stats))
 }
 

@@ -24,7 +24,9 @@ use sail_common_datafusion::session::shared_cte::SharedCteConfig;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
 use sail_delta_lake::session_extension::DeltaTableCache;
 use sail_execution::job_runner::apply_cluster_constraints;
-use sail_physical_optimizer::{PhysicalOptimizerOptions, get_physical_optimizers};
+use sail_physical_optimizer::{
+    PhysicalOptimizerOptions, get_physical_optimizers, sail_statistics_registry,
+};
 use sail_telemetry::telemetry::global_system_store_reader;
 
 use crate::catalog::create_catalog_manager;
@@ -186,6 +188,7 @@ impl ServerSessionFactory {
                 enable_join_reorder: self.config.optimizer.enable_join_reorder,
                 ..Default::default()
             }))
+            .with_statistics_registry(sail_statistics_registry())
             .with_query_planner(new_query_planner());
         let builder = self.mutator.mutate_state(builder, info)?;
         Ok(builder.build())
@@ -227,6 +230,7 @@ impl ServerSessionFactory {
         optimizer.prefer_hash_join = self.config.optimizer.prefer_hash_join;
         optimizer.enable_window_topn = self.config.optimizer.enable_window_topn;
         optimizer.expand_views_at_output = self.config.optimizer.expand_views_at_output;
+        optimizer.hash_join_single_partition_threshold = 10 * 1024 * 1024;
         Ok(())
     }
 }
