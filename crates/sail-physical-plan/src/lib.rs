@@ -10,6 +10,7 @@ pub mod lake_procedure;
 pub mod map_partitions;
 pub mod merge_cardinality_check;
 pub mod monotonic_id;
+pub mod partition_layout;
 pub mod range;
 pub mod range_repartition;
 pub mod range_sample;

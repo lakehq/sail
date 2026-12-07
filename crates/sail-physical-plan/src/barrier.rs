@@ -78,6 +78,12 @@ impl ExecutionPlan for BarrierExec {
         vec![false; self.children().len()]
     }
 
+    fn maintains_input_order(&self) -> Vec<bool> {
+        let mut maintains = vec![false; self.preconditions.len()];
+        maintains.push(true);
+        maintains
+    }
+
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         self.preconditions
             .iter()
@@ -149,5 +155,36 @@ impl ExecutionPlan for BarrierExec {
         })
         .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, outer)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_expr::expressions::col;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion_common::internal_datafusion_err;
+
+    use super::*;
+
+    #[test]
+    fn test_barrier_maintains_actual_plan_input_order() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let ord = LexOrdering::new([PhysicalSortExpr::new_default(col("a", &schema)?)])
+            .ok_or_else(|| internal_datafusion_err!("expected non-empty ordering"))?;
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(
+            ord.clone(),
+            Arc::new(PlaceholderRowExec::new(Arc::clone(&schema))),
+        ));
+        let pre1: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let pre2: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+        let barrier = BarrierExec::new(vec![pre1, pre2], plan);
+
+        assert_eq!(barrier.maintains_input_order(), vec![false, false, true]);
+        assert_eq!(barrier.properties().output_ordering(), Some(&ord));
+        Ok(())
     }
 }

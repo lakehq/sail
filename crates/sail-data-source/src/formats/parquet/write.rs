@@ -67,7 +67,7 @@ impl WriteFormat for ParquetWriteFormat {
             .collect();
         // The ordering of each file is recorded in the file only when
         // the ordering was requested for the files of the table; implicit query
-        // sorts are analyzed after join selection in `ResolveWriterInputs`.
+        // sorts are analyzed after join selection in `PreserveQueryOrder`.
         let (explicit_ordering, write_sorting_columns) = match sort_order {
             Some(sort_order) => (Some(LexOrdering::from(sort_order)), true),
             None => (None, false),
@@ -111,7 +111,7 @@ impl WriteFormat for ParquetWriteFormat {
     }
 }
 
-/// Wraps the input of the writer in [`WriterInputExec`] so `ResolveWriterInputs`
+/// Wraps the input of the writer in [`WriterInputExec`] so `PreserveQueryOrder`
 /// decides how the rows are divided among tasks after join selection and filter
 /// pushdown, and right before `EnsureRequirements`.
 pub(super) fn plan_writer_input(

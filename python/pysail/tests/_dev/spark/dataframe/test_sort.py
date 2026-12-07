@@ -128,11 +128,6 @@ def test_sort_recovered_replacement_preserves_reference_scope(spark, operation):
     ],
     ids=["visible-attribute", "removed-attribute"],
 )
-@pytest.mark.xfail(
-    not is_jvm_spark(),
-    reason="The physical optimizer pushes sorts below the monotonically increasing ID generation",
-    strict=True,
-)
 def test_sort_keeps_monotonically_increasing_ids(sort_source, operation):
     assert operation(sort_source.coalesce(1)).collect() == [Row(id=2), Row(id=1), Row(id=0)]
 
