@@ -361,7 +361,7 @@ pub enum PartitionFileFormat {
     Explicit(String),
     /// Hive text input/output classes without a SerDe to distinguish CSV, JSON, or text.
     HiveText,
-    /// Hive text input/output classes with `LazySimpleSerDe`, compatible with CSV or text.
+    /// Hive text input/output classes with `LazySimpleSerDe`, readable as text but not as CSV.
     HiveLazySimple,
 }
 
@@ -370,8 +370,9 @@ impl PartitionFileFormat {
         let format = match self {
             Self::Explicit(format) => format.as_str(),
             Self::HiveText if !matches!(table_format, "csv" | "json") => "text",
-            Self::HiveLazySimple if table_format != "csv" => "text",
-            Self::HiveText | Self::HiveLazySimple | Self::Inherit => table_format,
+            Self::HiveLazySimple if table_format == "csv" => "LazySimpleSerDe",
+            Self::HiveLazySimple => "text",
+            Self::HiveText | Self::Inherit => table_format,
         };
         match format {
             "textfile" => "text".to_string(),

@@ -28,6 +28,7 @@ pub(crate) struct ValidatedHiveOptions {
     pub partition_by: Vec<String>,
     pub mode: CreateTableMode,
     pub properties: Vec<(String, String)>,
+    pub is_external: bool,
 }
 
 /// Creates a Hive-style table in AWS Glue using the TableInput API.
@@ -48,6 +49,7 @@ pub(crate) async fn create_hive_table(
         partition_by,
         mode,
         properties,
+        is_external,
     } = validate_hive_options(options)?;
 
     let format_info = HiveCatalogFormat::from_format(&format)?;
@@ -67,6 +69,7 @@ pub(crate) async fn create_hive_table(
         comment.as_deref(),
         properties,
         format_info.logical_format,
+        is_external,
     )?;
 
     if mode.is_replace() {
@@ -87,6 +90,7 @@ pub(crate) async fn create_hive_table(
                     table,
                     output.table(),
                     table_input,
+                    is_external,
                 )
                 .await;
             }
@@ -254,7 +258,8 @@ async fn replace_existing_hive_table(
     database_name: &str,
     table: &str,
     existing_table: Option<&aws_sdk_glue::types::Table>,
-    table_input: TableInput,
+    mut table_input: TableInput,
+    is_external: bool,
 ) -> CatalogResult<TableStatus> {
     let Some(existing_table) = existing_table else {
         return Err(CatalogError::External(format!(
@@ -266,6 +271,11 @@ async fn replace_existing_hive_table(
             CatalogObject::View,
             table.to_string(),
         ));
+    }
+    if !is_external
+        && let Some(existing_type) = existing_table.table_type().filter(|s| !s.is_empty())
+    {
+        table_input.table_type = Some(existing_type.to_string());
     }
 
     // When partition keys change (especially arity), AWS Glue requires deleting old
@@ -634,7 +644,7 @@ fn validate_hive_options(options: CreateTableOptions) -> CatalogResult<Validated
         bucket_by: _,
         mode,
         properties,
-        is_external: _,
+        is_external,
         is_write_precondition: _,
     } = options;
 
@@ -649,6 +659,7 @@ fn validate_hive_options(options: CreateTableOptions) -> CatalogResult<Validated
         partition_by: partition_columns,
         mode,
         properties,
+        is_external,
     })
 }
 
@@ -746,6 +757,7 @@ fn build_table_input(
     comment: Option<&str>,
     properties: Vec<(String, String)>,
     logical_format: &str,
+    is_external: bool,
 ) -> CatalogResult<TableInput> {
     let mut parameters: HashMap<String, String> = properties.into_iter().collect();
     if logical_format.eq_ignore_ascii_case("delta") || logical_format.eq_ignore_ascii_case("text") {
@@ -755,8 +767,14 @@ fn build_table_input(
         );
     }
 
+    let table_type = if is_external {
+        "EXTERNAL_TABLE"
+    } else {
+        "MANAGED_TABLE"
+    };
     let mut builder = TableInput::builder()
         .name(table_name)
+        .table_type(table_type)
         .storage_descriptor(storage_descriptor);
 
     if let Some(desc) = comment {
@@ -850,5 +868,18 @@ mod tests {
         let mut delta_precondition = precondition;
         delta_precondition.format = "delta".to_string();
         assert!(validate_hive_create_table_options(&delta_precondition).is_err());
+    }
+
+    #[test]
+    fn build_table_input_sets_table_type_from_is_external() {
+        let sd = aws_sdk_glue::types::StorageDescriptor::builder().build();
+        let external =
+            super::build_table_input("t", sd.clone(), vec![], None, vec![], "parquet", true)
+                .unwrap();
+        assert_eq!(external.table_type(), Some("EXTERNAL_TABLE"));
+
+        let managed =
+            super::build_table_input("t", sd, vec![], None, vec![], "parquet", false).unwrap();
+        assert_eq!(managed.table_type(), Some("MANAGED_TABLE"));
     }
 }

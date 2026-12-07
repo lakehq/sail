@@ -476,6 +476,11 @@ pub(crate) async fn prepare_catalog_commit(
     let mut to_create = Vec::new();
     let mut to_drop = Vec::new();
     let mut to_drop_indices: HashSet<usize> = HashSet::new();
+    let mut new_partition_compression_checks: Vec<(Path, Vec<String>)> = Vec::new();
+    let check_new_partition_compression = !rel_files.is_empty()
+        && matches!(overwrite, FileWriteOverwriteMode::None)
+        && !pins_read_compression(&config.write_format, &config.table_options)
+        && find_compression_option(&config.write_format, &config.write_options).is_some();
     for (values, (default_dir, default_hadoop_location)) in &written_partitions {
         let normalized = normalize_partition_values(
             values,
@@ -492,6 +497,9 @@ pub(crate) async fn prepare_catalog_commit(
                         &config.table_options,
                         &config.write_options,
                     )?;
+                }
+                if check_new_partition_compression {
+                    new_partition_compression_checks.push((default_dir.clone(), values.clone()));
                 }
                 resolved_written_dirs.insert(
                     values.clone(),
@@ -592,6 +600,48 @@ pub(crate) async fn prepare_catalog_commit(
                 resolved_written_dirs.insert(values.clone(), resolved_dir);
             }
         }
+    }
+
+    if !new_partition_compression_checks.is_empty()
+        && let Some(writer_compression) =
+            find_compression_option(&config.write_format, &config.write_options)
+    {
+        let actual = normalize_compression_option(writer_compression);
+        let format = config.write_format.clone();
+        let checks: Vec<_> = new_partition_compression_checks
+            .into_iter()
+            .map(|(dir_path, values)| {
+                let store = Arc::clone(&table_store);
+                let format = format.clone();
+                let actual = actual.clone();
+                let path_glob_filter = path_glob_filter.clone();
+                async move {
+                    if let Some(existing_compression) = infer_partition_compression(
+                        &store,
+                        &dir_path,
+                        &format,
+                        &values,
+                        path_glob_filter.as_deref(),
+                    )
+                    .await?
+                    {
+                        let expected = canonical_compression_name(existing_compression);
+                        if expected != actual {
+                            return exec_err!(
+                                "cannot write {format} data into partition {:?} with incompatible option 'compression' \
+                                (partition expects '{expected}', writer uses '{actual}')",
+                                values
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+            })
+            .collect();
+        stream::iter(checks)
+            .buffer_unordered(16)
+            .try_collect::<Vec<()>>()
+            .await?;
     }
 
     if matches!(

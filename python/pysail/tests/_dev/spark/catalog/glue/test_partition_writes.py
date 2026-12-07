@@ -579,9 +579,9 @@ def test_crawler_csv_table_write_uses_delimiter_and_header(spark, moto_endpoint,
                 "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
                 "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
                 "SerdeInfo": {
-                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
                     "Parameters": {
-                        "field.delim": "|",
+                        "separatorChar": "|",
                         "path": tmp_path.as_uri(),
                     },
                 },
@@ -2395,3 +2395,158 @@ def test_typed_glue_partition_matching_with_non_canonical_keys(spark, moto_endpo
         assert not [p for p in p007_b.iterdir() if p.suffix == ".parquet"]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {comp_table}")
+
+
+def test_unpartitioned_glue_table_literal_percent_location_roundtrip(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    for fmt, serde_lib, loc_prefix in [
+        ("json", "org.openx.data.jsonserde.JsonSerDe", "file:"),
+        ("json", "org.openx.data.jsonserde.JsonSerDe", "file://"),
+        ("parquet", "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe", "file:"),
+    ]:
+        table_name = f"literal_pct_{fmt}_{len(loc_prefix)}"
+        table = f"test_db.{table_name}"
+        table_dir = tmp_path / f"{table_name}_has%20pct"
+        table_dir.mkdir(parents=True)
+        glue.create_table(
+            DatabaseName="test_db",
+            TableInput={
+                "Name": table_name,
+                "TableType": "EXTERNAL_TABLE",
+                "Parameters": {"classification": fmt},
+                "StorageDescriptor": {
+                    "Columns": [{"Name": "id", "Type": "int"}, {"Name": "label", "Type": "string"}],
+                    "Location": f"{loc_prefix}{table_dir}",
+                    "InputFormat": (
+                        "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat"
+                        if fmt == "parquet"
+                        else "org.apache.hadoop.mapred.TextInputFormat"
+                    ),
+                    "OutputFormat": (
+                        "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat"
+                        if fmt == "parquet"
+                        else "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat"
+                    ),
+                    "SerdeInfo": {"SerializationLibrary": serde_lib},
+                },
+            },
+        )
+        try:
+            spark.sql(f"INSERT INTO {table} VALUES (1, 'one')")
+            assert any(table_dir.iterdir())
+            assert spark.table(table).collect() == [(1, "one")]
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_unregistered_partition_dir_mixed_compression_rejected(spark, moto_endpoint, tmp_path):
+    import gzip
+
+    glue = _glue_client(moto_endpoint)
+    table_name = "unregistered_dir_mixed_comp"
+    table = f"test_db.{table_name}"
+    table_dir = tmp_path / table_name
+    part_dir = table_dir / "p=a"
+    part_dir.mkdir(parents=True)
+    with gzip.open(part_dir / "existing.json.gz", "wt", encoding="utf-8") as f:
+        f.write('{"id": 1}\n')
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": table_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"classification": "json"},
+            "StorageDescriptor": {
+                "Columns": [{"Name": "id", "Type": "int"}],
+                "Location": f"file://{table_dir}",
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {"SerializationLibrary": "org.openx.data.jsonserde.JsonSerDe"},
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "string"}],
+        },
+    )
+    try:
+        with pytest.raises(Exception, match="incompatible option 'compression'"):
+            spark.sql(f"INSERT INTO {table} VALUES (2, 'a')")
+        assert [p.name for p in part_dir.iterdir()] == ["existing.json.gz"]
+        assert glue.get_partitions(DatabaseName="test_db", TableName=table_name)["Partitions"] == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_open_csv_partition_records_effective_delimiter_override(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    table_name = "open_csv_effective_delim"
+    table = f"test_db.{table_name}"
+    table_dir = tmp_path / table_name
+    table_dir.mkdir(parents=True)
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": table_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "classification": "csv",
+                "option.delimiter": ";",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "a", "Type": "string"},
+                    {"Name": "b", "Type": "string"},
+                ],
+                "Location": f"file://{table_dir}",
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                    "Parameters": {"separatorChar": "|"},
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "string"}],
+        },
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES ('one', 'two', 'k')")
+        part = glue.get_partition(DatabaseName="test_db", TableName=table_name, PartitionValues=["k"])["Partition"]
+        assert part["StorageDescriptor"]["SerdeInfo"]["Parameters"]["separatorChar"] == ";"
+        assert spark.table(table).collect() == [("one", "two", "k")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_save_as_table_overwrite_preserves_table_type(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    table_name = "preserve_external_table_type"
+    table = f"test_db.{table_name}"
+    table_dir = tmp_path / table_name
+    table_dir.mkdir(parents=True)
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": table_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"classification": "parquet"},
+            "StorageDescriptor": {
+                "Columns": [{"Name": "id", "Type": "int"}],
+                "Location": f"file://{table_dir}",
+                "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "string"}],
+        },
+    )
+    try:
+        df = spark.createDataFrame([(1, "a")], ["id", "p"])
+        df.write.format("parquet").partitionBy("p").mode("overwrite").saveAsTable(table)
+        updated = glue.get_table(DatabaseName="test_db", Name=table_name)["Table"]
+        assert updated.get("TableType") == "EXTERNAL_TABLE"
+        assert spark.table(table).collect() == [(1, "a")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

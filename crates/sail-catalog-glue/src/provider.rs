@@ -270,7 +270,7 @@ impl GlueCatalogProvider {
                 .or(serde_path)
                 .or(sd_location)
         }
-        .map(|s| s.to_string());
+        .map(|s| sail_catalog::hive_format::file_source_location(s.to_string()));
 
         let format = table_format(table);
 
@@ -729,7 +729,6 @@ fn csv_read_options(
 
     let mut options = Vec::new();
     let is_open_csv = serde_lib.is_none_or(|s| s == "org.apache.hadoop.hive.serde2.OpenCSVSerde");
-    let is_lazy_simple = serde_lib.is_some_and(is_lazy_simple_serde);
 
     if let Some(params) = serde_params {
         if is_open_csv {
@@ -739,19 +738,6 @@ fn csv_read_options(
                 ("escapeChar", "escape"),
             ] {
                 if let Some(value) = params.get(property) {
-                    options.push((option.to_string(), value.clone()));
-                }
-            }
-        }
-        if is_csv_table && (is_lazy_simple || serde_lib.is_none()) {
-            for (property, option) in [
-                ("field.delim", "delimiter"),
-                ("quoteChar", "quote"),
-                ("escape.delim", "escape"),
-            ] {
-                if let Some(value) = params.get(property)
-                    && !options.iter().any(|(k, _)| k.eq_ignore_ascii_case(option))
-                {
                     options.push((option.to_string(), value.clone()));
                 }
             }
@@ -820,6 +806,22 @@ fn csv_read_options(
     options
 }
 
+fn storage_uses_lazy_simple_serde(storage: Option<&StorageDescriptor>) -> bool {
+    let serde = storage.and_then(|sd| sd.serde_info());
+    let serde_lib = serde
+        .and_then(|si| si.serialization_library())
+        .filter(|s| !s.is_empty());
+    if serde_lib.is_some_and(is_lazy_simple_serde) {
+        return true;
+    }
+    serde_lib.is_none()
+        && serde.and_then(|si| si.parameters()).is_some_and(|params| {
+            params.contains_key("field.delim")
+                || params.contains_key("escape.delim")
+                || params.contains_key("serialization.null.format")
+        })
+}
+
 fn storage_uses_placeholder_lazy_simple(storage: Option<&StorageDescriptor>) -> bool {
     let serde = storage
         .and_then(|sd| sd.serde_info())
@@ -864,19 +866,33 @@ fn registered_file_partition(
         .filter(|s| !s.is_empty());
     let text = HiveStorageFormat::textfile();
     let format = if serde.is_none() && input.is_none() && output.is_none() {
-        PartitionFileFormat::Inherit
+        if storage_uses_lazy_simple_serde(storage) {
+            PartitionFileFormat::HiveLazySimple
+        } else {
+            PartitionFileFormat::Inherit
+        }
     } else if serde.is_none()
         && input.is_none_or(|i| i == text.input_format)
         && output.is_none_or(|o| o == text.output_format)
     {
         if let Some(classification) = table_classification_format(partition.parameters()) {
-            PartitionFileFormat::Explicit(classification)
+            if classification == "csv" && storage_uses_lazy_simple_serde(storage) {
+                PartitionFileFormat::Explicit("LazySimpleSerDe".to_string())
+            } else {
+                PartitionFileFormat::Explicit(classification)
+            }
+        } else if storage_uses_lazy_simple_serde(storage) {
+            PartitionFileFormat::HiveLazySimple
         } else {
             PartitionFileFormat::HiveText
         }
     } else if storage_uses_placeholder_lazy_simple(storage) {
         if let Some(classification) = table_classification_format(partition.parameters()) {
-            PartitionFileFormat::Explicit(classification)
+            if classification == "csv" && !inherit_lazy_simple {
+                PartitionFileFormat::Explicit("LazySimpleSerDe".to_string())
+            } else {
+                PartitionFileFormat::Explicit(classification)
+            }
         } else if inherit_lazy_simple {
             PartitionFileFormat::Inherit
         } else {
@@ -887,16 +903,18 @@ fn registered_file_partition(
         if matches!(detected.as_str(), "textfile" | "unknown")
             && let Some(classification) = table_classification_format(partition.parameters())
         {
-            PartitionFileFormat::Explicit(classification)
+            if classification == "csv" && storage_uses_lazy_simple_serde(storage) {
+                PartitionFileFormat::Explicit("LazySimpleSerDe".to_string())
+            } else {
+                PartitionFileFormat::Explicit(classification)
+            }
         } else {
             PartitionFileFormat::Explicit(detected)
         }
     };
     let allow_csv_options = matches!(
         &format,
-        PartitionFileFormat::Inherit
-            | PartitionFileFormat::HiveText
-            | PartitionFileFormat::HiveLazySimple
+        PartitionFileFormat::Inherit | PartitionFileFormat::HiveText
     ) || matches!(&format, PartitionFileFormat::Explicit(fmt) if is_csv_format(fmt));
     CatalogFilePartition {
         read_options: csv_read_options(storage, partition.parameters(), allow_csv_options),
@@ -952,7 +970,12 @@ fn table_format(table: &Table) -> String {
         if matches!(detected.as_str(), "textfile" | "unknown")
             && let Some(classification) = table_classification_format(table.parameters())
         {
-            classification
+            if classification == "csv" && storage_uses_lazy_simple_serde(table.storage_descriptor())
+            {
+                "LazySimpleSerDe".to_string()
+            } else {
+                classification
+            }
         } else {
             detected
         }
@@ -1932,17 +1955,42 @@ impl CatalogProvider for GlueCatalogProvider {
             .unwrap_or_else(|| StorageDescriptor::builder().build());
         if !csv_option_overrides.is_empty()
             && let Some(serde) = base_sd.serde_info.as_mut()
-            && let Some(params) = serde.parameters.as_mut()
         {
-            // Drop CSV SerDe parameters that are overridden by table `option.*` properties so
-            // newly registered partitions do not re-assert stale SerDe options on subsequent reads.
-            params.retain(|k, _| {
-                serde_key_canonical_csv_option(k).is_none_or(|canonical| {
-                    !csv_option_overrides
+            let is_open_csv = serde
+                .serialization_library()
+                .is_some_and(|s| s == "org.apache.hadoop.hive.serde2.OpenCSVSerde");
+            if let Some(params) = serde.parameters.as_mut() {
+                // Drop CSV SerDe parameters that are overridden by table `option.*` properties so
+                // newly registered partitions do not re-assert stale SerDe options on subsequent reads.
+                params.retain(|k, _| {
+                    serde_key_canonical_csv_option(k).is_none_or(|canonical| {
+                        !csv_option_overrides
+                            .iter()
+                            .any(|(ov, _)| ov.eq_ignore_ascii_case(canonical))
+                    })
+                });
+            }
+            if is_open_csv {
+                // Record effective OpenCSVSerde parameters so external Hive/Athena readers see
+                // the delimiter, quote, and escape characters actually used by the writer.
+                for (canonical, serde_key) in [
+                    ("delimiter", "separatorChar"),
+                    ("quote", "quoteChar"),
+                    ("escape", "escapeChar"),
+                ] {
+                    if let Some((_, value)) = csv_option_overrides
                         .iter()
-                        .any(|(ov, _)| ov.eq_ignore_ascii_case(canonical))
-                })
-            });
+                        .rev()
+                        .find(|(ov, _)| ov.eq_ignore_ascii_case(canonical))
+                        && !value.is_empty()
+                    {
+                        serde
+                            .parameters
+                            .get_or_insert_with(HashMap::new)
+                            .insert(serde_key.to_string(), value.clone());
+                    }
+                }
+            }
         }
         let partition_parameters = glue_table
             .parameters
@@ -2630,9 +2678,9 @@ mod tests {
     }
 
     #[test]
-    fn table_to_status_handles_hive_provider_and_crawler_csv_and_serde_path() {
+    fn table_to_status_rejects_lazy_simple_csv_and_handles_open_csv_and_serde_path() {
         let provider = GlueCatalogProvider::new("glue".to_string(), GlueCatalogConfig::default());
-        let storage = StorageDescriptor::builder()
+        let lazy_storage = StorageDescriptor::builder()
             .columns(view_column())
             .columns(
                 aws_sdk_glue::types::Column::builder()
@@ -2648,14 +2696,18 @@ mod tests {
                     .serialization_library("org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe")
                     .set_parameters(Some(HashMap::from([
                         ("field.delim".to_string(), "|".to_string()),
-                        ("path".to_string(), "s3://bucket/crawler_csv".to_string()),
+                        (
+                            "serialization.null.format".to_string(),
+                            "MISSING".to_string(),
+                        ),
+                        ("path".to_string(), "s3://bucket/crawler%20csv".to_string()),
                     ])))
                     .build(),
             )
             .build();
-        let table = Table::builder()
+        let lazy_table = Table::builder()
             .name("crawler_csv")
-            .storage_descriptor(storage)
+            .storage_descriptor(lazy_storage)
             .partition_keys(
                 aws_sdk_glue::types::Column::builder()
                     .name("p")
@@ -2674,7 +2726,7 @@ mod tests {
             .unwrap();
 
         let status = provider
-            .table_to_status(&vec!["db".to_string()].try_into().unwrap(), &table)
+            .table_to_status(&vec!["db".to_string()].try_into().unwrap(), &lazy_table)
             .unwrap();
         let TableKind::Table {
             format,
@@ -2686,8 +2738,8 @@ mod tests {
         else {
             panic!("expected table");
         };
-        assert_eq!(format, "csv");
-        assert_eq!(location.as_deref(), Some("s3://bucket/crawler_csv"));
+        assert_eq!(format, "LazySimpleSerDe");
+        assert_eq!(location.as_deref(), Some("s3://bucket/crawler%2520csv"));
         assert_eq!(
             columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
             vec!["id", "p"]
@@ -2699,13 +2751,57 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["p"]
         );
-        let options = super::csv_read_options(table.storage_descriptor(), table.parameters(), true);
+
+        let open_csv_storage = StorageDescriptor::builder()
+            .columns(view_column())
+            .input_format("org.apache.hadoop.mapred.TextInputFormat")
+            .output_format("org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat")
+            .serde_info(
+                SerDeInfo::builder()
+                    .serialization_library("org.apache.hadoop.hive.serde2.OpenCSVSerde")
+                    .set_parameters(Some(HashMap::from([
+                        ("separatorChar".to_string(), "|".to_string()),
+                        ("path".to_string(), "file:/tmp/has%20pct".to_string()),
+                    ])))
+                    .build(),
+            )
+            .build();
+        let open_csv_table = Table::builder()
+            .name("open_csv")
+            .storage_descriptor(open_csv_storage)
+            .set_parameters(Some(HashMap::from([
+                (
+                    hive::SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
+                    "hive".to_string(),
+                ),
+                ("classification".to_string(), "csv".to_string()),
+                ("skip.header.line.count".to_string(), "1".to_string()),
+            ])))
+            .build()
+            .unwrap();
+
+        let status = provider
+            .table_to_status(&vec!["db".to_string()].try_into().unwrap(), &open_csv_table)
+            .unwrap();
+        let TableKind::Table {
+            format, location, ..
+        } = status.kind
+        else {
+            panic!("expected table");
+        };
+        assert_eq!(format, "csv");
+        assert_eq!(location.as_deref(), Some("file:/tmp/has%2520pct"));
+        let options = super::csv_read_options(
+            open_csv_table.storage_descriptor(),
+            open_csv_table.parameters(),
+            true,
+        );
         assert!(options.contains(&("delimiter".to_string(), "|".to_string())));
         assert!(options.contains(&("header".to_string(), "true".to_string())));
     }
 
     #[test]
-    fn registered_file_partition_respects_classification_and_ignores_empty_strings() {
+    fn registered_file_partition_rejects_lazy_simple_csv_and_ignores_empty_strings() {
         let partition = aws_sdk_glue::types::Partition::builder()
             .values("2025")
             .storage_descriptor(
@@ -2733,12 +2829,7 @@ mod tests {
         let registered = super::registered_file_partition(partition, false);
         assert_eq!(registered.values, vec!["2025".to_string()]);
         assert_eq!(registered.location, None);
-        assert_eq!(registered.format.resolve("parquet"), "csv");
-        assert!(
-            registered
-                .read_options
-                .contains(&("delimiter".to_string(), ";".to_string()))
-        );
+        assert_eq!(registered.format.resolve("parquet"), "LazySimpleSerDe");
     }
 
     #[test]
@@ -2820,12 +2911,13 @@ mod tests {
             )
             .build();
         let registered = super::registered_file_partition(partition.clone(), false);
-        assert_eq!(registered.format.resolve("csv"), "csv");
+        assert_eq!(registered.format.resolve("csv"), "LazySimpleSerDe");
         assert_eq!(registered.format.resolve("json"), "text");
         assert_eq!(registered.format.resolve("parquet"), "text");
 
         let inherited = super::registered_file_partition(partition, true);
         assert_eq!(inherited.format.resolve("json"), "json");
+        assert_eq!(inherited.format.resolve("csv"), "csv");
     }
 
     #[test]

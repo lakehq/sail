@@ -38,7 +38,9 @@ use crate::listing::partition::{
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, RegisteredReadOptions};
 use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
-use crate::url::{PathGlobFilter, resolve_listing_writer_url, resolve_read_urls};
+use crate::url::{
+    PathGlobFilter, resolve_catalog_read_urls, resolve_listing_writer_url, resolve_read_urls,
+};
 
 /// A trait for creating format instances when reading and writing listing files.
 pub trait FormatFactory: Debug + Send + Sync + 'static {
@@ -212,7 +214,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
     ) -> Result<Arc<dyn TableSource>> {
         let SourceInfo {
             paths,
-            lakehouse_table: _,
+            lakehouse_table,
             schema,
             constraints,
             partition_by,
@@ -242,7 +244,11 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 sampling,
                 SchemaSampling::SingleParquet | SchemaSampling::MergeParquet { .. }
             );
-        let urls = resolve_read_urls(ctx, paths, hadoop_paths).await?;
+        let urls = if lakehouse_table.is_some() {
+            resolve_catalog_read_urls(ctx, paths, hadoop_paths).await?
+        } else {
+            resolve_read_urls(ctx, paths, hadoop_paths).await?
+        };
         let base_path = (hadoop_paths && !recursive)
             .then(|| resolve_base_path(ctx, read_case_sensitive, &options, &urls, path))
             .transpose()?;

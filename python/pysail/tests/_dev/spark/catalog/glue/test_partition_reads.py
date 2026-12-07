@@ -491,9 +491,9 @@ def test_view_over_one_scan_rejects_dropped_column_when_table_expands_to_several
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-def test_read_spark_hive_provider_and_crawler_csv_table(spark, moto_endpoint, tmp_path):
+def test_read_spark_hive_provider_open_csv_and_reject_lazy_simple_csv(spark, moto_endpoint, tmp_path):
     glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
-    name = "crawler_hive_csv"
+    name = "hive_open_csv"
     part_dir = tmp_path / "p=alpha"
     part_dir.mkdir(parents=True)
     (part_dir / "data.csv").write_text("id|label\n1|first\n2|second\n")
@@ -516,9 +516,9 @@ def test_read_spark_hive_provider_and_crawler_csv_table(spark, moto_endpoint, tm
                 "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
                 "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
                 "SerdeInfo": {
-                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
                     "Parameters": {
-                        "field.delim": "|",
+                        "separatorChar": "|",
                         "path": tmp_path.as_uri(),
                     },
                 },
@@ -535,7 +535,6 @@ def test_read_spark_hive_provider_and_crawler_csv_table(spark, moto_endpoint, tm
                 "StorageDescriptor": {"Location": f"file://{part_dir}"},
             },
         )
-        # Partition repeating the table LazySimpleSerDe descriptor without classification=csv.
         part_beta = tmp_path / "p=beta"
         part_beta.mkdir(parents=True)
         (part_beta / "data.csv").write_text("id|label\n3|third\n")
@@ -549,8 +548,8 @@ def test_read_spark_hive_provider_and_crawler_csv_table(spark, moto_endpoint, tm
                     "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
                     "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
                     "SerdeInfo": {
-                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
-                        "Parameters": {"field.delim": "|"},
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": "|"},
                     },
                 },
             },
@@ -561,8 +560,74 @@ def test_read_spark_hive_provider_and_crawler_csv_table(spark, moto_endpoint, tm
         assert spark.table(f"test_db.{name}").where("p = 'alpha'").count() == 2
         assert spark.table(f"test_db.{name}").where("p = 'beta'").collect() == [(3, "third", "beta")]
         assert spark.table(f"test_db.{name}").where("NULL").collect() == []
+
+        # A LazySimpleSerDe partition on a CSV table must be rejected when selected,
+        # while still allowing pruned reads of other partitions.
+        part_lazy = tmp_path / "p=lazy"
+        part_lazy.mkdir(parents=True)
+        (part_lazy / "data.csv").write_text('MISSING|"quoted"\n')
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["lazy"],
+                "StorageDescriptor": {
+                    "Location": f"file://{part_lazy}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                        "Parameters": {"field.delim": "|", "serialization.null.format": "MISSING"},
+                    },
+                },
+            },
+        )
+        assert spark.table(f"test_db.{name}").where("p = 'beta'").collect() == [(3, "third", "beta")]
+        with pytest.raises(Exception, match="LazySimpleSerDe"):
+            spark.table(f"test_db.{name}").where("p = 'lazy'").collect()
     finally:
         glue.delete_table(DatabaseName="test_db", Name=name)
+
+    # A LazySimpleSerDe table classified as CSV must be rejected rather than silently misreading
+    # null sentinels or stripping literal quotes.
+    lazy_name = "lazy_simple_csv_rejected"
+    lazy_dir = tmp_path / lazy_name
+    lazy_dir.mkdir(parents=True)
+    (lazy_dir / "data.csv").write_text('MISSING|"quoted"\n')
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": lazy_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "spark.sql.sources.provider": "hive",
+                "classification": "csv",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "a", "Type": "string"},
+                    {"Name": "b", "Type": "string"},
+                ],
+                "Location": f"file://{lazy_dir}",
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                    "Parameters": {
+                        "field.delim": "|",
+                        "serialization.null.format": "MISSING",
+                    },
+                },
+            },
+        },
+    )
+    try:
+        with pytest.raises(Exception, match="LazySimpleSerDe"):
+            spark.table(f"test_db.{lazy_name}").collect()
+        with pytest.raises(Exception, match="LazySimpleSerDe"):
+            spark.sql(f"INSERT INTO test_db.{lazy_name} VALUES ('x', 'y')")  # noqa: S608
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=lazy_name)
 
 
 def test_read_spark_csv_provider_alias_with_options(spark, moto_endpoint, tmp_path):
@@ -687,8 +752,8 @@ def test_read_csv_partition_explicit_zero_header_overrides_table_header(spark, m
                 "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
                 "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
                 "SerdeInfo": {
-                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
-                    "Parameters": {"field.delim": ","},
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                    "Parameters": {"separatorChar": ","},
                 },
             },
             "PartitionKeys": [{"Name": "p", "Type": "int"}],
@@ -851,8 +916,8 @@ def test_read_csv_rejects_unsupported_skip_header_line_count(spark, moto_endpoin
                 "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
                 "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
                 "SerdeInfo": {
-                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
-                    "Parameters": {"field.delim": ","},
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                    "Parameters": {"separatorChar": ","},
                 },
             },
             "PartitionKeys": [{"Name": "p", "Type": "int"}],
@@ -902,8 +967,8 @@ def test_read_csv_rejects_unsupported_skip_header_line_count(spark, moto_endpoin
                 "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
                 "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
                 "SerdeInfo": {
-                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
-                    "Parameters": {"field.delim": ","},
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                    "Parameters": {"separatorChar": ","},
                 },
             },
             "PartitionKeys": [{"Name": "p", "Type": "int"}],
