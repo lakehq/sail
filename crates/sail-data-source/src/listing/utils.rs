@@ -449,7 +449,11 @@ pub(super) async fn sample_listing_files<'a>(
                 if (partitioned || all_files) && (all_files || objects.len() < SAMPLE_SIZE) {
                     objects.push(file);
                 }
-                if base_path.is_none() && !all_files && objects.len() == SAMPLE_SIZE {
+                if base_path.is_none()
+                    && !all_files
+                    && objects.len() == SAMPLE_SIZE
+                    && !discovery.has_ambiguous_names()
+                {
                     break 'roots;
                 }
             }

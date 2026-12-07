@@ -21,7 +21,7 @@ use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
-use sail_common::utils::hive_partition::unescape_path_name;
+use sail_common::utils::hive_partition::partition_value_for_column;
 
 use crate::listing::partition::{
     BasePathOptions, cast_partition_value_with_null_name, resolve_partition_read_options,
@@ -259,14 +259,8 @@ where
 
     let mut part_values = vec![];
     for (part, expected_partition) in subpath.zip(table_partition_cols) {
-        match part.split_once('=') {
-            Some((name, val))
-                if !name.is_empty()
-                    && !val.is_empty()
-                    && unescape_path_name(name) == expected_partition =>
-            {
-                part_values.push(val);
-            }
+        match partition_value_for_column(part, expected_partition, true) {
+            Some(val) if !expected_partition.is_empty() => part_values.push(val),
             _ => {
                 debug!(
                     "Ignoring file: file_path='{file_path}', table_path='{table_path}', part='{part}', partition_col='{expected_partition}'",
@@ -403,7 +397,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_single_list_prefix_pruning_for_clean_and_escaped_partitions() -> Result<()> {
+    async fn test_partition_filters_use_a_single_table_listing() -> Result<()> {
         let store = CountingStore::new();
         let base = Path::from("table");
         for val in [
@@ -421,12 +415,12 @@ mod tests {
         }
         store.take_list_prefixes();
 
-        let state = SessionContext::new().state();
         let url = ListingTableUrl::parse("memory:///table/")?;
         let cols = vec![("k".to_string(), DataType::Utf8)];
 
         // Decoded values are filtered using the table listing.
         for query_val in ["\u{65e5}\u{672c}", "a@b.com"] {
+            let state = SessionContext::new().state();
             let filter = col("k").eq(lit(query_val));
             let files: Vec<PartitionedFile> =
                 pruned_partition_list(&state, &store, &url, &[filter], "", &cols)
@@ -446,6 +440,7 @@ mod tests {
         }
 
         // The null marker is interpreted before evaluating IS NULL.
+        let state = SessionContext::new().state();
         let null_filter = col("k").is_null();
         let null_files: Vec<PartitionedFile> =
             pruned_partition_list(&state, &store, &url, &[null_filter], "", &cols)
@@ -460,6 +455,7 @@ mod tests {
         );
 
         // `WHERE k = ''` skips prefix pruning and matches 0 files (`NULL = ''` is false).
+        let state = SessionContext::new().state();
         let empty_filter = col("k").eq(lit(""));
         let empty_files: Vec<PartitionedFile> =
             pruned_partition_list(&state, &store, &url, &[empty_filter], "", &cols)

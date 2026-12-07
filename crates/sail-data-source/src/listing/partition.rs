@@ -21,7 +21,7 @@ use object_store::path::Path;
 use regex::Regex;
 use sail_common::spec;
 use sail_common::utils::hive_partition::{
-    DEFAULT_PARTITION_NAME, unescape_path_bytes, unescape_path_name,
+    DEFAULT_PARTITION_NAME, partition_value_for_column, unescape_path_bytes, unescape_path_name,
 };
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::OptionLayer;
@@ -202,7 +202,7 @@ pub(super) fn qualified_partition_path(root: &ListingTableUrl, directory: &str) 
 
 struct PartitionPath<'a> {
     base: &'a str,
-    columns: Vec<(Cow<'a, str>, &'a str)>,
+    segments: Vec<&'a str>,
 }
 
 fn partition_path<'a>(
@@ -216,18 +216,19 @@ fn partition_path<'a>(
         })?;
         let mut directories = parts.collect::<Vec<_>>();
         directories.pop();
-        let columns = directories
+        let segments = directories
             .into_iter()
-            .filter_map(|part| part.split_once('='))
-            .filter(|(name, value)| !name.is_empty() && !value.is_empty())
-            .map(|(name, value)| (unescape_path_name(name), value))
+            .filter(|part| {
+                part.split_once('=')
+                    .is_some_and(|(name, _)| !name.is_empty())
+            })
             .collect();
-        return Ok(Some(PartitionPath { base: "", columns }));
+        return Ok(Some(PartitionPath { base: "", segments }));
     };
 
     let directory = parent_and_name(file.as_ref()).0;
     let mut base = directory;
-    let mut columns = Vec::new();
+    let mut segments = Vec::new();
     while !base.is_empty() {
         let (parent, part) = parent_and_name(base);
         if part.eq_ignore_ascii_case("_temporary") {
@@ -243,16 +244,16 @@ fn partition_path<'a>(
             if name.is_empty() || value.is_empty() {
                 return plan_err!("Empty partition column name or value in {file}: {part}");
             }
-            columns.push((unescape_path_name(name), value));
-        } else if !columns.is_empty() {
+            segments.push(part);
+        } else if !segments.is_empty() {
             break;
         }
         base = parent;
     }
-    columns.reverse();
+    segments.reverse();
     Ok(Some(PartitionPath {
-        base: if columns.is_empty() { directory } else { base },
-        columns,
+        base: if segments.is_empty() { directory } else { base },
+        segments,
     }))
 }
 
@@ -446,7 +447,9 @@ pub type BasePathPartitions = HashMap<String, Vec<ScalarValue>>;
 
 #[derive(Default)]
 pub(super) struct PartitionDiscovery {
-    columns: Option<Vec<(String, DataType)>>,
+    // Older writers left equals signs in column names and values unescaped.
+    // Each level keeps the splits consistent with every observed directory.
+    columns: Option<Vec<Vec<(String, DataType)>>>,
     base: Option<String>,
     conflicting_bases: bool,
     directories: HashMap<String, Vec<String>>,
@@ -467,7 +470,7 @@ impl PartitionDiscovery {
         let Some(path) = partition_path(root, file, options)? else {
             return Ok(false);
         };
-        let parts = path.columns;
+        let parts = path.segments;
         if let Some(options) = options {
             let base = qualified_partition_path(root, path.base);
             self.conflicting_bases |= !options.ignore_invalid_paths
@@ -479,7 +482,7 @@ impl PartitionDiscovery {
             if let Some(directory) = directory {
                 self.directories.insert(
                     directory,
-                    parts.iter().map(|(_, value)| (*value).to_owned()).collect(),
+                    parts.iter().map(|part| (*part).to_owned()).collect(),
                 );
             }
             if parts.is_empty() {
@@ -489,35 +492,45 @@ impl PartitionDiscovery {
         let columns = self.columns.get_or_insert_with(|| {
             parts
                 .iter()
-                .map(|(key, _)| (key.to_string(), DataType::Null))
+                .map(|part| {
+                    part.match_indices('=')
+                        .filter(|(i, _)| *i > 0 && (options.is_none() || *i + 1 < part.len()))
+                        .map(|(i, _)| (unescape_path_name(&part[..i]).into_owned(), DataType::Null))
+                        .collect()
+                })
                 .collect()
         });
         let case_sensitive = options.is_none_or(|o| o.case_sensitive);
-        if columns.len() != parts.len()
-            || columns
-                .iter()
-                .zip(&parts)
-                .any(|((key, _), (name, _))| !directory_names_match(key, name, case_sensitive))
-        {
+        if columns.len() != parts.len() {
             return plan_err!("found mixed partition columns at {file}: {columns:?} and {parts:?}");
         }
-        for ((_, ty), (_, value)) in columns.iter_mut().zip(parts) {
-            if *ty == DataType::Utf8 || (options.is_some() && value == DEFAULT_PARTITION_NAME) {
-                continue;
+        for (candidates, &part) in columns.iter_mut().zip(&parts) {
+            candidates.retain_mut(|(key, ty)| {
+                let Some(value) = partition_value_for_column(part, key, case_sensitive)
+                    .filter(|value| options.is_none() || !value.is_empty())
+                else {
+                    return false;
+                };
+                if *ty != DataType::Utf8 && (options.is_none() || value != DEFAULT_PARTITION_NAME) {
+                    *ty = if let Some(options) = options
+                        && let Some(timestamp_type) = &options.timestamp_type
+                    {
+                        infer_partition_type(
+                            ty,
+                            value,
+                            timestamp_type,
+                            options.supports_time,
+                            options.timestamp_parser(timestamp_type),
+                        )
+                    } else {
+                        DataType::Utf8
+                    };
+                }
+                true
+            });
+            if candidates.is_empty() {
+                return plan_err!("found mixed partition columns at {file}: {parts:?}");
             }
-            *ty = if let Some(options) = options
-                && let Some(timestamp_type) = &options.timestamp_type
-            {
-                infer_partition_type(
-                    ty,
-                    value,
-                    timestamp_type,
-                    options.supports_time,
-                    options.timestamp_parser(timestamp_type),
-                )
-            } else {
-                DataType::Utf8
-            };
         }
         Ok(true)
     }
@@ -528,10 +541,18 @@ impl PartitionDiscovery {
             .is_some_and(|columns| !columns.is_empty())
     }
 
+    pub(super) fn has_ambiguous_names(&self) -> bool {
+        self.columns
+            .iter()
+            .flatten()
+            .any(|candidates| candidates.len() > 1)
+    }
+
     pub(super) fn fields(
         &self,
         options: Option<&BasePathOptions>,
         schema: Option<&Schema>,
+        partition_by: &[String],
     ) -> Result<Vec<FieldRef>> {
         if self.conflicting_bases && self.columns.is_some() {
             return plan_err!("Conflicting partition directory structures below basePath");
@@ -540,16 +561,36 @@ impl PartitionDiscovery {
             .columns
             .iter()
             .flatten()
-            .map(|(key, ty)| {
+            .enumerate()
+            .filter_map(|(index, candidates)| {
+                let case_sensitive = options.is_none_or(|o| o.case_sensitive);
+                let (key, ty) = candidates
+                    .iter()
+                    .find(|(key, _)| {
+                        partition_by
+                            .get(index)
+                            .is_some_and(|name| directory_names_match(key, name, case_sensitive))
+                    })
+                    .or_else(|| {
+                        candidates.iter().find(|(key, _)| {
+                            schema.is_some_and(|schema| {
+                                schema
+                                    .fields
+                                    .iter()
+                                    .any(|f| directory_names_match(key, f.name(), case_sensitive))
+                            })
+                        })
+                    })
+                    .or_else(|| candidates.first())?;
                 // Spark looks up partition name and type overrides using lowercased directory keys.
                 if let Some((options, schema)) = options.zip(schema)
                     && let Some(field) = schema.fields().iter().find(|field| {
                         directory_names_match(key, field.name(), options.case_sensitive)
                     })
                 {
-                    return Arc::new(field.as_ref().clone().with_nullable(true));
+                    return Some(Arc::new(field.as_ref().clone().with_nullable(true)));
                 }
-                Arc::new(Field::new(key, ty.clone(), options.is_some()))
+                Some(Arc::new(Field::new(key, ty.clone(), options.is_some())))
             })
             .collect())
     }
@@ -566,7 +607,17 @@ impl PartitionDiscovery {
                 let values = fields
                     .iter()
                     .zip(values)
-                    .map(|(field, value)| cast_partition_value(options, &value, field))
+                    .map(|(field, part)| {
+                        let value =
+                            partition_value_for_column(&part, field.name(), options.case_sensitive)
+                                .ok_or_else(|| {
+                                    plan_datafusion_err!(
+                                        "missing partition column {} in {part}",
+                                        field.name()
+                                    )
+                                })?;
+                        cast_partition_value(options, value, field)
+                    })
                     .collect::<Result<_>>()?;
                 Ok((directory, values))
             })
@@ -872,15 +923,14 @@ pub(super) fn parse_partition_value(
                     end_field: spec::YearMonthIntervalField::Month,
                 },
             };
-            match parse_interval_with_qualifier(value, qualifier).map_err(|e| {
-                plan_datafusion_err!("invalid interval partition value {value}: {e}")
-            })? {
-                IntervalValue::YearMonth { months, .. } => {
+            match parse_interval_with_qualifier(value, qualifier) {
+                Ok(IntervalValue::YearMonth { months, .. }) => {
                     Ok(ScalarValue::IntervalYearMonth(Some(months)))
                 }
-                IntervalValue::Microsecond { microseconds, .. } => {
+                Ok(IntervalValue::Microsecond { microseconds, .. }) => {
                     Ok(ScalarValue::DurationMicrosecond(Some(microseconds)))
                 }
+                Err(_) => ScalarValue::try_from_string(decoded.into_owned(), ty),
                 _ => plan_err!("unexpected interval partition value: {value}"),
             }
         }
@@ -1039,7 +1089,7 @@ mod tests {
             assert!(discovery.observe(root, &file, Some(&options))?);
         }
         assert!(matches!(
-            discovery.fields(Some(&options), None),
+            discovery.fields(Some(&options), None, &[]),
             Err(datafusion_common::DataFusionError::Plan(message))
                 if message.contains("Conflicting partition directory structures")
         ));

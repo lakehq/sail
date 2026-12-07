@@ -317,3 +317,42 @@ def test_legacy_typed_partition_key(spark, tmp_path, token, ty, expected):
     directory.mkdir()
     (directory / "part.json").write_text('{"id": 3}', encoding="utf-8")
     assert spark.read.schema(f"id INT, k {ty}").json(str(tmp_path)).collect() == [(3, expected)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Reads legacy Sail partition column names")
+@pytest.mark.parametrize("base_path", [False, True])
+def test_legacy_equals_in_partition_name(spark, tmp_path, base_path):
+    legacy = tmp_path / "a=b=old=value"
+    legacy.mkdir()
+    (legacy / "part.json").write_text('{"id":1}', encoding="utf-8")
+    options = {"basePath": str(tmp_path)} if base_path else {}
+    declared = spark.read.options(**options).schema("id INT, `a=b` STRING")
+    assert declared.json(str(tmp_path)).collect() == [(1, "old=value")]
+
+    spark.sql("SELECT 2 AS id, 'new' AS `a=b`").write.mode("append").partitionBy("a=b").json(str(tmp_path))
+    inferred = spark.read.options(**options).json(str(tmp_path))
+    assert sorted(inferred.select("id", "a=b").collect()) == [(1, "old=value"), (2, "new")]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Reads legacy Arrow interval partition values")
+def test_overwrite_legacy_interval_partition(spark, tmp_path):
+    directory = tmp_path / "k=1 years 2 mons"
+    directory.mkdir()
+    (directory / "part.json").write_text('{"id":1}', encoding="utf-8")
+    reader = spark.read.schema("id INT, k INTERVAL YEAR TO MONTH")
+    assert reader.json(str(tmp_path)).selectExpr("id", "CAST(k AS STRING)").collect() == [
+        (1, "INTERVAL '1-2' YEAR TO MONTH")
+    ]
+    spark.sql("SELECT 2 AS id, INTERVAL '1-2' YEAR TO MONTH AS k").write.mode("overwrite").option(
+        "partitionOverwriteMode", "dynamic"
+    ).partitionBy("k").json(str(tmp_path))
+    assert reader.json(str(tmp_path)).select("id").collect() == [(2,)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Reads empty values from external Hive partition directories")
+def test_external_empty_string_partition(spark, tmp_path):
+    for value in ("", "ok"):
+        directory = tmp_path / f"k={value}"
+        directory.mkdir()
+        (directory / "part.json").write_text('{"id":1}', encoding="utf-8")
+    assert sorted(spark.read.json(str(tmp_path)).select("k").collect()) == [("",), ("ok",)]

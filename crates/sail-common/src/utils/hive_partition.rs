@@ -105,9 +105,14 @@ pub fn partition_value_for_column<'a>(
     column: &str,
     case_sensitive: bool,
 ) -> Option<&'a str> {
+    if !column.contains('%')
+        && let Some(value) = segment.strip_prefix(column).and_then(|s| s.strip_prefix('='))
+    {
+        return Some(value);
+    }
     segment.match_indices('=').find_map(|(i, _)| {
         let name = unescape_path_name(&segment[..i]);
-        (name == column || (!case_sensitive && name.eq_ignore_ascii_case(column)))
+        (name == column || (!case_sensitive && name.to_lowercase() == column.to_lowercase()))
             .then(|| &segment[i + 1..])
     })
 }

@@ -273,7 +273,8 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         )
         .await?;
         let explicit_schema = schema.filter(|s| !s.fields().is_empty());
-        let inferred = discovery.fields(base_path.as_ref(), explicit_schema.as_ref())?;
+        let inferred =
+            discovery.fields(base_path.as_ref(), explicit_schema.as_ref(), &partition_by)?;
         let inferred_names: Vec<_> = inferred.iter().map(|f| f.name().clone()).collect();
         let compression = read_format.infer_compression(ctx, &sampled_files).await?;
 
