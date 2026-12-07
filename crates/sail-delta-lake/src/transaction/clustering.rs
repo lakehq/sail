@@ -337,7 +337,7 @@ mod tests {
         let stripped_create_txn =
             TransactionInfo::try_new(&snapshot, &[], stripped_create_op.read_whole_table())?;
         let err = ConflictChecker::new(
-            stripped_create_txn,
+            &stripped_create_txn,
             winning_clustering_update(),
             Some(&stripped_create_op),
         )

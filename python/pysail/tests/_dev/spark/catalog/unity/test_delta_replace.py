@@ -1707,3 +1707,37 @@ def test_replace_table_column_mapping_metadata_and_commit_info_protocol(
         assert low not in ("delta.minreaderversion", "delta.minwriterversion")
         assert not low.startswith("delta.feature.")
     assert _rows(spark, rep_tbl, "id") == [(10,)]
+
+
+def test_overwrite_schema_false_on_new_managed_delta_table(
+    spark: SparkSession, unity_rest_url: str, database: str
+) -> None:
+    """V1 `saveAsTable(mode='overwrite')` accepts `overwriteSchema=false` on brand-new and existing
+    Unity Catalog managed Delta tables, while V2 `writeTo(...).createOrReplace()` and SQL
+    `CREATE OR REPLACE TABLE ... AS SELECT` still reject `overwriteSchema=false` on brand-new tables."""
+    v1_table = f"{database}.v1_overwrite_schema_false"
+    first = spark.createDataFrame([(1, "a"), (2, "b")], schema="id INT, v STRING")
+    first.write.format("delta").mode("overwrite").option("overwriteSchema", "false").saveAsTable(v1_table)
+    created = _unity_table_info(unity_rest_url, v1_table)
+    assert created["table_type"] == "MANAGED"
+    assert _rows(spark, v1_table, "id") == [(1, "a"), (2, "b")]
+
+    second = spark.createDataFrame([(3, "c")], schema="id INT, v STRING")
+    second.write.format("delta").mode("overwrite").option("overwriteSchema", "false").saveAsTable(v1_table)
+    assert _rows(spark, v1_table, "id") == [(3, "c")]
+
+    err_pattern = "The option 'overwriteSchema' cannot be set to 'false' when replacing a Delta table"
+    v2_table = f"{database}.v2_overwrite_schema_false"
+    with pytest.raises(Exception, match=err_pattern):
+        first.writeTo(v2_table).using("delta").option("overwriteSchema", "false").createOrReplace()
+    with pytest.raises(Exception, match=r"(?i)not found|does not exist|cannot be found"):
+        spark.table(v2_table).collect()
+
+    sql_table = f"{database}.sql_overwrite_schema_false"
+    with pytest.raises(Exception, match=err_pattern):
+        spark.sql(
+            f"CREATE OR REPLACE TABLE {sql_table} USING delta "
+            "OPTIONS ('overwriteSchema' = 'false') AS SELECT 1 AS id, 'a' AS v"
+        ).collect()
+    with pytest.raises(Exception, match=r"(?i)not found|does not exist|cannot be found"):
+        spark.table(sql_table).collect()

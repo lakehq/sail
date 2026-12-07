@@ -1027,6 +1027,7 @@ impl PlanResolver<'_> {
                                 );
                                 staged_create = Some(staged_lake_source_create_table_info(
                                     &create_options,
+                                    is_table_replace,
                                     create_plan.table.execution.clone(),
                                     staged,
                                 )?);

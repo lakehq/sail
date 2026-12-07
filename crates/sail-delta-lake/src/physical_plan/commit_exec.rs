@@ -422,10 +422,11 @@ impl DeltaCommitExec {
 
     /// Loads the table that exists where the create actions are to be committed.
     ///
-    /// The existing table must have the protocol and the metadata of the create actions.
+    /// The existing table must have the protocol and the metadata of the create actions,
+    /// and its domain metadata (including clustering columns) must not conflict with them.
     /// For a catalog-managed table, the catalog creates the table before the data is
     /// written and decides its protocol and configuration, so only the schema, the
-    /// column mapping and the partition columns must be the same.
+    /// column mapping and the partition columns must be the same alongside domain metadata.
     async fn existing_create_bootstrap_snapshot(
         log_store: &LogStoreRef,
         actions: &[CommitAction],

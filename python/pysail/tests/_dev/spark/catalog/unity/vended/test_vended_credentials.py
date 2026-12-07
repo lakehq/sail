@@ -1221,3 +1221,99 @@ def test_v1_missing_delta_log_s3_write_and_replace_leave_zero_objects(
         session.sql("SELECT 7 AS id").write.format("delta").mode("overwrite").saveAsTable(ext_table)
         assert session.sql(f"SELECT id FROM {ext_table}").collect() == [(7,)]
         session.sql(f"DROP TABLE {ext_table}").collect()
+
+
+def test_cold_shallow_clone_fetches_vended_read_credentials_for_non_cm_managed_delta_table(
+    spark: SparkSession,
+    sail_mode: SailMode,
+    vended_storage: VendedStorage,
+    vended_unity_url: str,
+):
+    """Cold-session `SHALLOW CLONE` from a Unity Catalog managed non-catalog-managed Delta table
+    with `vended_credentials = true` must fetch vended READ credentials for the source table,
+    while rejecting catalog-coordinated Delta tables with zero `/credentials` RPCs."""
+    run_id = uuid.uuid4().hex[:8]
+    db = f"vended_clone_{run_id}"
+    create_unity_schema(vended_unity_url, db)
+    s3_admin = vended_storage.client("s3")
+    try:
+        tid, stg_loc = stage_unity_table(vended_unity_url, db, "ncm_src")
+        _, src_prefix_no_slash = parse_bucket_prefix(stg_loc)
+        src_files = build_delta_v0_files(
+            catalog_managed=False,
+            table_id=None,
+            initial_rows={"id": [10, 20], "val": ["x", "y"]},
+            data_schema=SCHEMA_ID_VAL,
+        )
+        upload_files(
+            lambda k, b: s3_admin.put_object(Bucket="unity", Key=k, Body=b),
+            src_prefix_no_slash,
+            src_files,
+        )
+        finalize_unity_managed_delta_table(vended_unity_url, db, "ncm_src", tid, stg_loc)
+        src_prefix = f"{src_prefix_no_slash}/"
+
+        spark.sql(f"CREATE TABLE {db}.cm_src (id INT, val STRING) USING DELTA")
+
+        # OSS Unity Catalog v0.7.0 requires `io.unitycatalog.tableId` on `POST /tables` for managed
+        # tables; strip it from `properties` on `GET` for `ncm_src` so the test exercises a real
+        # UC managed non-catalog-coordinated Delta table while keeping `cm_src` untouched.
+        def _strip_ncm_table_id(path: str, data: dict[str, Any]) -> dict[str, Any]:
+            if path.endswith((".ncm_src", "/ncm_src")):
+                props = data.get("properties")
+                if isinstance(props, dict):
+                    data["properties"] = {k: v for k, v in props.items() if k.lower() != "io.unitycatalog.tableid"}
+            return data
+
+        # Ambient STS credentials cover only the clone destination prefix (zero access to `src_prefix`).
+        dst_prefix = f"clone_dst/{run_id}"
+        dst_sts = assume_silo_role(
+            vended_storage.endpoint,
+            "unity",
+            dst_prefix,
+            writable=True,
+            admin_user=STORE_USER,
+            admin_password=STORE_PASSWORD,
+            region=REGION,
+        )
+        with (
+            unity_rbac_proxy(vended_unity_url, table_response_transform=_strip_ncm_table_id) as proxy,
+            unity_vended_server(
+                proxy.unity_url,
+                mode=sail_mode,
+                aws_endpoint=vended_storage.endpoint,
+                ambient_credentials=(dst_sts["access_key_id"], dst_sts["secret_access_key"]),
+                extra_envs={"AWS_SESSION_TOKEN": dst_sts["session_token"]},
+                vended_credentials=True,
+            ) as clone_remote,
+            spark_session_factory(clone_remote) as sessions,
+        ):
+            session = sessions.create()
+            mark = _mark(vended_storage)
+            proxy.clear_requests()
+
+            clone_loc = f"s3://unity/{dst_prefix}/cold"
+            session.sql(f"CREATE TABLE delta.`{clone_loc}` SHALLOW CLONE {db}.ncm_src").collect()
+            rows = session.sql(f"SELECT id, val FROM delta.`{clone_loc}` ORDER BY id").collect()
+            assert [tuple(row) for row in rows] == [(10, "x"), (20, "y")]
+
+            cred_calls = proxy.snapshot_credential_requests()
+            assert any("ncm_src" in path and op == "READ" and status == 200 for path, op, status in cred_calls), (
+                cred_calls
+            )
+            issued, sent = _usage(vended_storage, src_prefix, mark)
+            assert [actions for _, actions, _ in issued] == [READ]
+            vended_read_key = issued[0][0]
+            assert vended_read_key != dst_sts["access_key_id"]
+            assert sent, f"expected storage requests on {src_prefix}"
+            assert {entry[3] for entry in sent} == {vended_read_key}, sent
+
+            # Catalog-coordinated Delta sources must fail before fetching any vended credentials.
+            proxy.clear_requests()
+            with pytest.raises(Exception, match="catalog-coordinated Delta tables"):
+                session.sql(
+                    f"CREATE TABLE delta.`s3://unity/{dst_prefix}/cm_rejected` SHALLOW CLONE {db}.cm_src"
+                ).collect()
+            assert proxy.snapshot_credential_requests() == [], proxy.snapshot_credential_requests()
+    finally:
+        spark.sql(f"DROP SCHEMA IF EXISTS {db} CASCADE")

@@ -1579,12 +1579,13 @@ async fn materialize_lake_source_create_metadata(
 /// creates at the staged location before the table is registered in the catalog.
 pub fn staged_lake_source_create_table_info(
     options: &CreateTableOptions,
+    replace: bool,
     lakehouse_table: LakehouseExecutionContext,
     staged: &StagedTableCreate,
 ) -> CatalogResult<LakeSourceCreateTableInfo> {
     lake_source_create_table_info(
         options,
-        options.mode.is_replace(),
+        replace,
         Some(lakehouse_table),
         Some(DeltaCreateOptions {
             staging_table_id: staged.staging_table_id.clone(),
