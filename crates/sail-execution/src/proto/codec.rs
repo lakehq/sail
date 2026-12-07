@@ -1729,58 +1729,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .map_err(|e| plan_datafusion_err!("invalid file write commit path: {e}"))?;
                 let write_id = uuid::Uuid::try_parse(&write_id)
                     .map_err(|e| plan_datafusion_err!("invalid file write commit ID: {e}"))?;
-                let overwrite_mode = match r#gen::FileWriteOverwriteMode::try_from(overwrite_mode)
-                    .map_err(|_| {
-                    plan_datafusion_err!("invalid file write overwrite mode: {overwrite_mode}")
-                })? {
-                    r#gen::FileWriteOverwriteMode::None if overwrite => {
-                        FileWriteOverwriteMode::Full
-                    }
-                    r#gen::FileWriteOverwriteMode::None => FileWriteOverwriteMode::None,
-                    r#gen::FileWriteOverwriteMode::Full => FileWriteOverwriteMode::Full,
-                    r#gen::FileWriteOverwriteMode::Static => FileWriteOverwriteMode::Static {
-                        prefix: object_store::path::Path::parse(overwrite_static_prefix).map_err(
-                            |e| plan_datafusion_err!("invalid static overwrite prefix: {e}"),
-                        )?,
-                    },
-                    r#gen::FileWriteOverwriteMode::Dynamic => FileWriteOverwriteMode::Dynamic,
-                };
-                let catalog_commit = catalog_commit
-                    .map(|commit| -> Result<_> {
-                        let partition_column_types = commit
-                            .partition_column_types
-                            .into_iter()
-                            .map(|bytes| self.try_decode_data_type(&bytes))
-                            .collect::<Result<Vec<_>>>()?;
-                        Ok(CatalogFileCommit {
-                            catalog_table: commit.catalog_table,
-                            table_url: commit.table_url,
-                            write_format: commit.write_format,
-                            write_options: commit
-                                .write_options
-                                .into_iter()
-                                .map(|opt| (opt.key, opt.value))
-                                .collect(),
-                            table_options: commit
-                                .table_options
-                                .into_iter()
-                                .map(|opt| (opt.key, opt.value))
-                                .collect(),
-                            is_existing_table: commit.is_existing_table,
-                            partition_columns: commit.partition_columns,
-                            partition_column_types,
-                            ansi_mode: commit.ansi_mode,
-                            session_timezone: commit.session_timezone,
-                            static_partition: commit
-                                .static_partition
-                                .into_iter()
-                                .map(|item| item.value)
-                                .collect(),
-                            replace_table_json: commit.replace_table_json,
-                            path_glob_filter: commit.path_glob_filter,
-                        })
-                    })
-                    .transpose()?;
+                let overwrite_mode = try_decode_file_write_overwrite_mode(
+                    overwrite_mode,
+                    overwrite_static_prefix,
+                    overwrite,
+                )?;
+                let catalog_commit = self.try_decode_catalog_file_commit(catalog_commit)?;
                 Ok(Arc::new(
                     FileWriteCommitExec::new(input, object_store_url, table_path, write_id)
                         .with_overwrite_mode(overwrite_mode)
@@ -1825,55 +1779,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let write_id = uuid::Uuid::try_parse(&write_id).map_err(|e| {
                     plan_datafusion_err!("invalid staged file write commit ID: {e}")
                 })?;
-                let overwrite_mode = match r#gen::FileWriteOverwriteMode::try_from(overwrite_mode)
-                    .map_err(|_| {
-                    plan_datafusion_err!("invalid file write overwrite mode: {overwrite_mode}")
-                })? {
-                    r#gen::FileWriteOverwriteMode::None => FileWriteOverwriteMode::None,
-                    r#gen::FileWriteOverwriteMode::Full => FileWriteOverwriteMode::Full,
-                    r#gen::FileWriteOverwriteMode::Static => FileWriteOverwriteMode::Static {
-                        prefix: object_store::path::Path::parse(overwrite_static_prefix).map_err(
-                            |e| plan_datafusion_err!("invalid static overwrite prefix: {e}"),
-                        )?,
-                    },
-                    r#gen::FileWriteOverwriteMode::Dynamic => FileWriteOverwriteMode::Dynamic,
-                };
-                let catalog_commit = catalog_commit
-                    .map(|commit| -> Result<_> {
-                        let partition_column_types = commit
-                            .partition_column_types
-                            .into_iter()
-                            .map(|bytes| self.try_decode_data_type(&bytes))
-                            .collect::<Result<Vec<_>>>()?;
-                        Ok(CatalogFileCommit {
-                            catalog_table: commit.catalog_table,
-                            table_url: commit.table_url,
-                            write_format: commit.write_format,
-                            write_options: commit
-                                .write_options
-                                .into_iter()
-                                .map(|opt| (opt.key, opt.value))
-                                .collect(),
-                            table_options: commit
-                                .table_options
-                                .into_iter()
-                                .map(|opt| (opt.key, opt.value))
-                                .collect(),
-                            is_existing_table: commit.is_existing_table,
-                            partition_columns: commit.partition_columns,
-                            partition_column_types,
-                            ansi_mode: commit.ansi_mode,
-                            session_timezone: commit.session_timezone,
-                            static_partition: commit
-                                .static_partition
-                                .into_iter()
-                                .map(|item| item.value)
-                                .collect(),
-                            replace_table_json: commit.replace_table_json,
-                            path_glob_filter: commit.path_glob_filter,
-                        })
-                    })
-                    .transpose()?;
+                let overwrite_mode = try_decode_file_write_overwrite_mode(
+                    overwrite_mode,
+                    overwrite_static_prefix,
+                    false,
+                )?;
+                let catalog_commit = self.try_decode_catalog_file_commit(catalog_commit)?;
                 Ok(Arc::new(StagedFileWriteCommitExec::new(
                     input,
                     object_store_url,
@@ -4366,66 +4277,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 max_records_per_file: write.max_records_per_file(),
             })
         } else if let Some(commit) = node.downcast_ref::<FileWriteCommitExec>() {
-            let (overwrite_mode, overwrite_static_prefix) = match commit.overwrite_mode() {
-                FileWriteOverwriteMode::None => {
-                    (r#gen::FileWriteOverwriteMode::None as i32, String::new())
-                }
-                FileWriteOverwriteMode::Full => {
-                    (r#gen::FileWriteOverwriteMode::Full as i32, String::new())
-                }
-                FileWriteOverwriteMode::Static { prefix } => (
-                    r#gen::FileWriteOverwriteMode::Static as i32,
-                    prefix.to_string(),
-                ),
-                FileWriteOverwriteMode::Dynamic => {
-                    (r#gen::FileWriteOverwriteMode::Dynamic as i32, String::new())
-                }
-            };
-            let catalog_commit = commit
-                .catalog_commit()
-                .map(|c| -> Result<_> {
-                    let partition_column_types = c
-                        .partition_column_types
-                        .iter()
-                        .map(|dt| self.try_encode_data_type(dt))
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok(r#gen::CatalogFileCommit {
-                        catalog_table: c.catalog_table.clone(),
-                        table_url: c.table_url.clone(),
-                        write_format: c.write_format.clone(),
-                        write_options: c
-                            .write_options
-                            .iter()
-                            .map(|(key, value)| r#gen::CatalogWriteOption {
-                                key: key.clone(),
-                                value: value.clone(),
-                            })
-                            .collect(),
-                        table_options: c
-                            .table_options
-                            .iter()
-                            .map(|(key, value)| r#gen::CatalogWriteOption {
-                                key: key.clone(),
-                                value: value.clone(),
-                            })
-                            .collect(),
-                        is_existing_table: c.is_existing_table,
-                        partition_columns: c.partition_columns.clone(),
-                        partition_column_types,
-                        ansi_mode: c.ansi_mode,
-                        session_timezone: c.session_timezone.clone(),
-                        static_partition: c
-                            .static_partition
-                            .iter()
-                            .map(|value| r#gen::OptionalPartitionValue {
-                                value: value.clone(),
-                            })
-                            .collect(),
-                        replace_table_json: c.replace_table_json.clone(),
-                        path_glob_filter: c.path_glob_filter.clone(),
-                    })
-                })
-                .transpose()?;
+            let (overwrite_mode, overwrite_static_prefix) =
+                encode_file_write_overwrite_mode(commit.overwrite_mode());
+            let catalog_commit = self.try_encode_catalog_file_commit(commit.catalog_commit())?;
             NodeKind::FileWriteCommit(Box::new(r#gen::FileWriteCommitExecNode {
                 input: try_encode_physical_plan_with_converter(
                     self,
@@ -4452,66 +4306,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 staging_path: writer.staging_path().to_string(),
             })
         } else if let Some(commit) = node.downcast_ref::<StagedFileWriteCommitExec>() {
-            let (overwrite_mode, overwrite_static_prefix) = match commit.overwrite_mode() {
-                FileWriteOverwriteMode::None => {
-                    (r#gen::FileWriteOverwriteMode::None as i32, String::new())
-                }
-                FileWriteOverwriteMode::Full => {
-                    (r#gen::FileWriteOverwriteMode::Full as i32, String::new())
-                }
-                FileWriteOverwriteMode::Static { prefix } => (
-                    r#gen::FileWriteOverwriteMode::Static as i32,
-                    prefix.to_string(),
-                ),
-                FileWriteOverwriteMode::Dynamic => {
-                    (r#gen::FileWriteOverwriteMode::Dynamic as i32, String::new())
-                }
-            };
-            let catalog_commit = commit
-                .catalog_commit()
-                .map(|c| -> Result<_> {
-                    let partition_column_types = c
-                        .partition_column_types
-                        .iter()
-                        .map(|dt| self.try_encode_data_type(dt))
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok(r#gen::CatalogFileCommit {
-                        catalog_table: c.catalog_table.clone(),
-                        table_url: c.table_url.clone(),
-                        write_format: c.write_format.clone(),
-                        write_options: c
-                            .write_options
-                            .iter()
-                            .map(|(key, value)| r#gen::CatalogWriteOption {
-                                key: key.clone(),
-                                value: value.clone(),
-                            })
-                            .collect(),
-                        table_options: c
-                            .table_options
-                            .iter()
-                            .map(|(key, value)| r#gen::CatalogWriteOption {
-                                key: key.clone(),
-                                value: value.clone(),
-                            })
-                            .collect(),
-                        is_existing_table: c.is_existing_table,
-                        partition_columns: c.partition_columns.clone(),
-                        partition_column_types,
-                        ansi_mode: c.ansi_mode,
-                        session_timezone: c.session_timezone.clone(),
-                        static_partition: c
-                            .static_partition
-                            .iter()
-                            .map(|value| r#gen::OptionalPartitionValue {
-                                value: value.clone(),
-                            })
-                            .collect(),
-                        replace_table_json: c.replace_table_json.clone(),
-                        path_glob_filter: c.path_glob_filter.clone(),
-                    })
-                })
-                .transpose()?;
+            let (overwrite_mode, overwrite_static_prefix) =
+                encode_file_write_overwrite_mode(commit.overwrite_mode());
+            let catalog_commit = self.try_encode_catalog_file_commit(commit.catalog_commit())?;
             NodeKind::StagedFileWriteCommit(Box::new(r#gen::StagedFileWriteCommitExecNode {
                 input: try_encode_physical_plan_with_converter(
                     self,
@@ -7530,6 +7327,131 @@ impl RemoteExecutionCodec {
 
     fn try_encode_statistics(&self, statistics: &Statistics) -> Result<Vec<u8>> {
         try_encode_message::<gen_datafusion_common::Statistics>(statistics.into())
+    }
+
+    fn try_decode_catalog_file_commit(
+        &self,
+        commit: Option<r#gen::CatalogFileCommit>,
+    ) -> Result<Option<CatalogFileCommit>> {
+        commit
+            .map(|commit| {
+                let partition_column_types = commit
+                    .partition_column_types
+                    .into_iter()
+                    .map(|bytes| self.try_decode_data_type(&bytes))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(CatalogFileCommit {
+                    catalog_table: commit.catalog_table,
+                    table_url: commit.table_url,
+                    write_format: commit.write_format,
+                    write_options: commit
+                        .write_options
+                        .into_iter()
+                        .map(|opt| (opt.key, opt.value))
+                        .collect(),
+                    table_options: commit
+                        .table_options
+                        .into_iter()
+                        .map(|opt| (opt.key, opt.value))
+                        .collect(),
+                    is_existing_table: commit.is_existing_table,
+                    partition_columns: commit.partition_columns,
+                    partition_column_types,
+                    ansi_mode: commit.ansi_mode,
+                    session_timezone: commit.session_timezone,
+                    static_partition: commit
+                        .static_partition
+                        .into_iter()
+                        .map(|item| item.value)
+                        .collect(),
+                    replace_table_json: commit.replace_table_json,
+                    path_glob_filter: commit.path_glob_filter,
+                })
+            })
+            .transpose()
+    }
+
+    fn try_encode_catalog_file_commit(
+        &self,
+        commit: Option<&CatalogFileCommit>,
+    ) -> Result<Option<r#gen::CatalogFileCommit>> {
+        commit
+            .map(|commit| {
+                let partition_column_types = commit
+                    .partition_column_types
+                    .iter()
+                    .map(|dt| self.try_encode_data_type(dt))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(r#gen::CatalogFileCommit {
+                    catalog_table: commit.catalog_table.clone(),
+                    table_url: commit.table_url.clone(),
+                    write_format: commit.write_format.clone(),
+                    write_options: commit
+                        .write_options
+                        .iter()
+                        .map(|(key, value)| r#gen::CatalogWriteOption {
+                            key: key.clone(),
+                            value: value.clone(),
+                        })
+                        .collect(),
+                    table_options: commit
+                        .table_options
+                        .iter()
+                        .map(|(key, value)| r#gen::CatalogWriteOption {
+                            key: key.clone(),
+                            value: value.clone(),
+                        })
+                        .collect(),
+                    is_existing_table: commit.is_existing_table,
+                    partition_columns: commit.partition_columns.clone(),
+                    partition_column_types,
+                    ansi_mode: commit.ansi_mode,
+                    session_timezone: commit.session_timezone.clone(),
+                    static_partition: commit
+                        .static_partition
+                        .iter()
+                        .map(|value| r#gen::OptionalPartitionValue {
+                            value: value.clone(),
+                        })
+                        .collect(),
+                    replace_table_json: commit.replace_table_json.clone(),
+                    path_glob_filter: commit.path_glob_filter.clone(),
+                })
+            })
+            .transpose()
+    }
+}
+
+fn try_decode_file_write_overwrite_mode(
+    overwrite_mode: i32,
+    overwrite_static_prefix: String,
+    legacy_overwrite: bool,
+) -> Result<FileWriteOverwriteMode> {
+    match r#gen::FileWriteOverwriteMode::try_from(overwrite_mode)
+        .map_err(|_| plan_datafusion_err!("invalid file write overwrite mode: {overwrite_mode}"))?
+    {
+        r#gen::FileWriteOverwriteMode::None if legacy_overwrite => Ok(FileWriteOverwriteMode::Full),
+        r#gen::FileWriteOverwriteMode::None => Ok(FileWriteOverwriteMode::None),
+        r#gen::FileWriteOverwriteMode::Full => Ok(FileWriteOverwriteMode::Full),
+        r#gen::FileWriteOverwriteMode::Static => Ok(FileWriteOverwriteMode::Static {
+            prefix: object_store::path::Path::parse(overwrite_static_prefix)
+                .map_err(|e| plan_datafusion_err!("invalid static overwrite prefix: {e}"))?,
+        }),
+        r#gen::FileWriteOverwriteMode::Dynamic => Ok(FileWriteOverwriteMode::Dynamic),
+    }
+}
+
+fn encode_file_write_overwrite_mode(mode: &FileWriteOverwriteMode) -> (i32, String) {
+    match mode {
+        FileWriteOverwriteMode::None => (r#gen::FileWriteOverwriteMode::None as i32, String::new()),
+        FileWriteOverwriteMode::Full => (r#gen::FileWriteOverwriteMode::Full as i32, String::new()),
+        FileWriteOverwriteMode::Static { prefix } => (
+            r#gen::FileWriteOverwriteMode::Static as i32,
+            prefix.to_string(),
+        ),
+        FileWriteOverwriteMode::Dynamic => {
+            (r#gen::FileWriteOverwriteMode::Dynamic as i32, String::new())
+        }
     }
 }
 
