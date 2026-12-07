@@ -684,3 +684,116 @@ def test_delta_add_stats_json_skipping_eligibility_and_decimals(spark, tmp_path:
     assert stats["maxValues"]["dec128"] == Decimal("987654321098765.43")
     assert stats["minValues"]["dec256"] == Decimal("-999999999999999999999.123456")
     assert stats["maxValues"]["dec256"] == Decimal("999999999999999999999.654321")
+
+
+def test_arrow_timestamp_variants_merge_schema(spark, tmp_path: Path) -> None:
+    """mergeSchema accepts same-kind Arrow timestamp unit/timezone representations while rejecting
+    cross-kind TIMESTAMP <-> TIMESTAMP_NTZ writes."""
+    ltz_path = tmp_path / "delta_arrow_ts_ltz"
+    ntz_path = tmp_path / "delta_arrow_ts_ntz"
+
+    src_ltz_base = _write_arrow_file(
+        tmp_path / "src_ltz_base",
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int32()),
+                "ts": pa.array(
+                    [datetime.datetime(2025, 1, 15, 12, 0, 0, tzinfo=datetime.timezone.utc)],
+                    type=pa.timestamp("us", tz="UTC"),
+                ),
+            }
+        ),
+    )
+    src_ntz_base = _write_arrow_file(
+        tmp_path / "src_ntz_base",
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int32()),
+                "ts": pa.array(
+                    [datetime.datetime(2025, 1, 15, 12, 0, 0)],  # noqa: DTZ001
+                    type=pa.timestamp("us"),
+                ),
+            }
+        ),
+    )
+    spark.read.format("arrow").load(str(src_ltz_base)).write.format("delta").save(str(ltz_path))
+    spark.read.format("arrow").load(str(src_ntz_base)).write.format("delta").save(str(ntz_path))
+
+    # Same-kind timezone-aware variants: Timestamp(Second, Some("UTC")) and Timestamp(Microsecond, Some("America/New_York")).
+    src_ltz_sec = _write_arrow_file(
+        tmp_path / "src_ltz_sec",
+        pa.table(
+            {
+                "id": pa.array([2], type=pa.int32()),
+                "ts": pa.array(
+                    [datetime.datetime(2025, 1, 16, 12, 0, 0, tzinfo=datetime.timezone.utc)],
+                    type=pa.timestamp("s", tz="UTC"),
+                ),
+            }
+        ),
+    )
+    src_ltz_ny = _write_arrow_file(
+        tmp_path / "src_ltz_ny",
+        pa.table(
+            {
+                "id": pa.array([3], type=pa.int32()),
+                "ts": pa.array(
+                    [datetime.datetime(2025, 1, 17, 12, 0, 0, tzinfo=datetime.timezone.utc)],
+                    type=pa.timestamp("us", tz="America/New_York"),
+                ),
+            }
+        ),
+    )
+    for src_dir in (src_ltz_sec, src_ltz_ny):
+        spark.read.format("arrow").load(str(src_dir)).write.format("delta").mode("append").option(
+            "mergeSchema", "true"
+        ).save(str(ltz_path))
+    assert _delta_schema_fields(ltz_path) == {"id": "integer", "ts": "timestamp"}
+    assert [
+        (row.id, row.ts_epoch)
+        for row in spark.read.format("delta")
+        .load(str(ltz_path))
+        .selectExpr("id", "unix_timestamp(ts) AS ts_epoch")
+        .orderBy("id")
+        .collect()
+    ] == [
+        (1, int(datetime.datetime(2025, 1, 15, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp())),
+        (2, int(datetime.datetime(2025, 1, 16, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp())),
+        (3, int(datetime.datetime(2025, 1, 17, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp())),
+    ]
+
+    # Same-kind timezone-naive variant: Timestamp(Nanosecond, None) -> Timestamp(Microsecond, None).
+    src_ntz_ns = _write_arrow_file(
+        tmp_path / "src_ntz_ns",
+        pa.table(
+            {
+                "id": pa.array([2], type=pa.int32()),
+                "ts": pa.array(
+                    [datetime.datetime(2025, 1, 16, 13, 30, 0)],  # noqa: DTZ001
+                    type=pa.timestamp("ns"),
+                ),
+            }
+        ),
+    )
+    spark.read.format("arrow").load(str(src_ntz_ns)).write.format("delta").mode("append").option(
+        "mergeSchema", "true"
+    ).save(str(ntz_path))
+    assert _delta_schema_fields(ntz_path) == {"id": "integer", "ts": "timestamp_ntz"}
+    assert [(row.id, row.ts) for row in spark.read.format("delta").load(str(ntz_path)).orderBy("id").collect()] == [
+        (1, datetime.datetime(2025, 1, 15, 12, 0, 0)),  # noqa: DTZ001
+        (2, datetime.datetime(2025, 1, 16, 13, 30, 0)),  # noqa: DTZ001
+    ]
+
+    # Cross-kind Arrow timestamp writes with mergeSchema=true must be rejected in both directions.
+    ltz_commits_before = list(_commits(ltz_path))
+    ntz_commits_before = list(_commits(ntz_path))
+    with pytest.raises(Exception, match=r"(?i)(incompatible|schema evolution|cannot merge)"):
+        spark.read.format("arrow").load(str(src_ntz_base)).write.format("delta").mode("append").option(
+            "mergeSchema", "true"
+        ).save(str(ltz_path))
+    with pytest.raises(Exception, match=r"(?i)(incompatible|schema evolution|cannot merge)"):
+        spark.read.format("arrow").load(str(src_ltz_base)).write.format("delta").mode("append").option(
+            "mergeSchema", "true"
+        ).save(str(ntz_path))
+    assert list(_commits(ltz_path)) == ltz_commits_before
+    assert list(_commits(ntz_path)) == ntz_commits_before
