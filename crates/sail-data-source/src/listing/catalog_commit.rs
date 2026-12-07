@@ -18,6 +18,7 @@ use object_store::path::{Path, PathPart};
 use object_store::{ObjectStore, ObjectStoreExt};
 use percent_encoding::percent_decode_str;
 use regex::Regex;
+use sail_cache::scope::ListingCacheInvalidation;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{CreateFilePartitionOptions, CreateTableOptions};
@@ -71,6 +72,25 @@ pub(crate) struct PreparedCatalogCommit {
     /// Existing partitions to drop from the catalog.
     pub to_drop: Vec<Vec<String>>,
     pub catalog_table: Vec<String>,
+}
+
+pub(crate) fn catalog_commit_cache_invalidation(
+    context: &TaskContext,
+    table_store_url: &ObjectStoreUrl,
+    table_path: &Path,
+    prepared: &PreparedCatalogCommit,
+) -> Option<ListingCacheInvalidation> {
+    let mut targets = Vec::with_capacity(
+        1 + prepared.destinations.len() + prepared.old_files.values().map(Vec::len).sum::<usize>(),
+    );
+    targets.push((table_store_url.clone(), table_path.clone()));
+    targets.extend(prepared.destinations.iter().cloned());
+    for (store_url, paths) in &prepared.old_files {
+        for path in paths {
+            targets.push((store_url.clone(), path.clone()));
+        }
+    }
+    ListingCacheInvalidation::from_targets(context, targets)
 }
 
 pub(crate) fn canonical_compression_name(compression: CompressionTypeVariant) -> String {

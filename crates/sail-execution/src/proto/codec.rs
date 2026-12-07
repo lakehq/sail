@@ -160,6 +160,7 @@ use sail_delta_lake::spec::{
 };
 use sail_function::aggregate::approx_percentile::ApproxPercentileCont;
 use sail_function::aggregate::array_agg::ArrayAgg;
+use sail_function::aggregate::average::Avg;
 use sail_function::aggregate::bit_and_or_xor::{BitwiseOperation, BitwiseOperationType};
 use sail_function::aggregate::bitmap_and_agg::BitmapAndAgg;
 use sail_function::aggregate::bitmap_construct_agg::BitmapConstructAgg;
@@ -5383,6 +5384,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         let ExtendedAggregateUdf { udaf_kind } = udaf;
         match udaf_kind {
             Some(UdafKind::Standard(r#gen::StandardUdaf {})) => match name {
+                "avg" => Ok(Arc::new(AggregateUDF::from(Avg::new()))),
                 "bit_and" => Ok(Arc::new(AggregateUDF::from(BitwiseOperation::new(
                     BitwiseOperationType::And,
                 )))),
@@ -5579,6 +5581,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
     fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
         let udaf_kind = if node.inner().is::<Max>()
             || node.inner().is::<Min>()
+            || node.inner().is::<Avg>()
             || node.inner().is::<BitwiseOperation>()
             || node.inner().is::<BitmapAndAgg>()
             || node.inner().is::<BitmapConstructAgg>()
@@ -7707,6 +7710,9 @@ mod tests {
         let decoded = round_trip_udaf(AggregateUDF::from(Min::new()))?;
         assert!(decoded.inner().is::<Min>());
         assert_eq!(decoded.name(), "min");
+        let decoded = round_trip_udaf(AggregateUDF::from(Avg::new()))?;
+        assert!(decoded.inner().is::<Avg>());
+        assert_eq!(decoded.name(), "avg");
         for (operation, name) in [
             (BitwiseOperationType::And, "bit_and"),
             (BitwiseOperationType::Or, "bit_or"),

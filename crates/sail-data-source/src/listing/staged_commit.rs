@@ -30,6 +30,7 @@ use object_store::{
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
     UploadPart,
 };
+use sail_cache::scope::ListingCacheInvalidation;
 use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::datasource::CatalogFileCommit;
 use sail_common_datafusion::error::NonRetryableError;
@@ -38,12 +39,12 @@ use url::{Position, Url};
 use uuid::Uuid;
 
 use crate::listing::catalog_commit::{
-    PreparedCatalogCommit, PublishMoveOutcome, canonical_store_identity, combine_rollback_errors,
-    delete_objects_by_store, delete_store_paths, execute_catalog_table_replace,
-    finalize_catalog_partitions, is_commit_state_unknown, is_not_found_or_not_dir_error,
-    is_staged_object, join_raw_path, prepare_catalog_commit, probe_uncertain_destinations,
-    publish_object_to_store, resolve_effective_store, restore_moved_aside_by_store,
-    stage_aside_blockers_by_store,
+    PreparedCatalogCommit, PublishMoveOutcome, canonical_store_identity,
+    catalog_commit_cache_invalidation, combine_rollback_errors, delete_objects_by_store,
+    delete_store_paths, execute_catalog_table_replace, finalize_catalog_partitions,
+    is_commit_state_unknown, is_not_found_or_not_dir_error, is_staged_object, join_raw_path,
+    prepare_catalog_commit, probe_uncertain_destinations, publish_object_to_store,
+    resolve_effective_store, restore_moved_aside_by_store, stage_aside_blockers_by_store,
 };
 use crate::listing::commit::{
     FileWriteOverwriteMode, WriteCommitGate, WriteCommitGates, commit_state_unknown, count_schema,
@@ -931,7 +932,21 @@ impl ExecutionPlan for StagedFileWriteCommitExec {
 
             // Run publication and staging cleanup in a detached task so dropping the
             // result stream cannot interrupt publication between file moves.
+            let cache_invalidation = match &prepared.catalog {
+                Some(catalog) => catalog_commit_cache_invalidation(
+                    &context,
+                    &table_store_url,
+                    &table_path,
+                    catalog,
+                ),
+                None => ListingCacheInvalidation::new(
+                    &context,
+                    table_store_url.clone(),
+                    table_path.clone(),
+                ),
+            };
             run_to_end(&runtime, async move {
+                let _invalidate = cache_invalidation.map(ListingCacheInvalidation::guard);
                 let result = publish_staged_commit(
                     &context,
                     &store,

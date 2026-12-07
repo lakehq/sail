@@ -75,9 +75,7 @@ pub(crate) fn test_config_and_runtime() -> Result<(AppConfig, RuntimeHandle), Te
     let mut config = AppConfig::load()?;
     config.cluster.task_stream_creation_timeout_secs = 1;
     config.catalog.system.store = SystemCatalogStore::Memory;
-    config.telemetry.export_traces = false;
-    config.telemetry.export_metrics = false;
-    config.telemetry.export_logs = false;
+    config.telemetry.disable();
     Ok((config, RuntimeHandle::current()))
 }
 

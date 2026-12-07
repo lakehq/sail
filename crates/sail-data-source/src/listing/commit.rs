@@ -30,6 +30,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use sail_cache::scope::ListingCacheInvalidation;
 use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::datasource::CatalogFileCommit;
 use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
@@ -41,11 +42,12 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::listing::catalog_commit::{
-    PreparedCatalogCommit, PublishMoveOutcome, combine_rollback_errors, delete_objects_by_store,
-    execute_catalog_table_replace, finalize_catalog_partitions, has_io_error_kind,
-    is_commit_state_unknown, is_staged_object, prepare_catalog_commit,
-    probe_uncertain_destinations, publish_object_to_store, resolve_effective_store,
-    restore_moved_aside_by_store, same_physical_store, stage_aside_blockers_by_store,
+    PreparedCatalogCommit, PublishMoveOutcome, catalog_commit_cache_invalidation,
+    combine_rollback_errors, delete_objects_by_store, execute_catalog_table_replace,
+    finalize_catalog_partitions, has_io_error_kind, is_commit_state_unknown, is_staged_object,
+    prepare_catalog_commit, probe_uncertain_destinations, publish_object_to_store,
+    resolve_effective_store, restore_moved_aside_by_store, same_physical_store,
+    stage_aside_blockers_by_store,
 };
 use crate::listing::staged_commit::{AbortedStagedWriteCleanup, StagedFileWriteCommitExec};
 use crate::listing::staging::{
@@ -518,6 +520,8 @@ struct WriteCommit {
     write_success_file: bool,
     /// Whether the store is the root local file system (`file:///`).
     local_fs_root: bool,
+    /// Listing cache invalidation scope when a listing cache is configured on the runtime.
+    cache_invalidation: Option<ListingCacheInvalidation>,
     runtime: RuntimeHandle,
 }
 
@@ -975,6 +979,10 @@ impl WriteCommit {
     async fn commit_files(&self, files: Vec<StagedFile>, any_retried: bool) -> Result<()> {
         let commit = self.clone();
         run_to_end(&self.runtime, async move {
+            let _invalidate = commit
+                .cache_invalidation
+                .clone()
+                .map(ListingCacheInvalidation::guard);
             let result = commit.clone().publish(files).await;
             if any_retried && !result.as_ref().is_err_and(is_commit_state_unknown) {
                 commit.remove_leftover().await;
@@ -1363,7 +1371,14 @@ impl WriteCommit {
         prepared: PreparedCatalogCommit,
     ) -> Result<()> {
         let commit = self.clone();
+        let cache_invalidation = catalog_commit_cache_invalidation(
+            &context,
+            &table_store_url,
+            &commit.table_path,
+            &prepared,
+        );
         run_to_end(&self.runtime, async move {
+            let _invalidate = cache_invalidation.map(ListingCacheInvalidation::guard);
             let needs_leftover_sweep = Arc::new(AtomicBool::new(any_retried));
             let result = commit
                 .clone()
@@ -2206,13 +2221,20 @@ impl FileWriteCommitExec {
     }
 
     fn write_commit(&self, context: &TaskContext) -> Result<WriteCommit> {
+        let publisher = Publisher::try_new(context, &self.object_store_url)?;
+        let cache_invalidation = ListingCacheInvalidation::new(
+            context,
+            self.object_store_url.clone(),
+            self.table_path.clone(),
+        );
         Ok(WriteCommit {
-            publisher: Publisher::try_new(context, &self.object_store_url)?,
+            publisher,
             table_path: self.table_path.clone(),
             write_id: self.write_id,
             overwrite: self.overwrite.clone(),
             write_success_file: self.write_success_file,
             local_fs_root: self.object_store_url.as_str() == "file:///",
+            cache_invalidation,
             runtime: context.runtime_handle(),
         })
     }
@@ -2426,9 +2448,17 @@ impl ExecutionPlan for FileWriteCommitExec {
 mod tests {
     use bytes::Bytes;
     use datafusion::arrow::array::StringArray;
+    use datafusion::datasource::listing::ListingTableUrl;
+    use datafusion::execution::cache::cache_manager::{
+        CacheManagerConfig, CachedFileList, ListFilesCache,
+    };
+    use datafusion::execution::cache::{Cache, TableScopedPath};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionConfig;
     use futures::stream::BoxStream;
     use object_store::multipart::MultipartStore;
+    use sail_cache::file_listing_cache::MokaFileListingCache;
+    use sail_cache::scope::listing_table_ref;
     use sail_common_datafusion::error::{
         CommonErrorCause, PythonErrorCause, PythonErrorCauseExtractor,
     };
@@ -2520,6 +2550,7 @@ mod tests {
                 },
                 write_success_file: self.success_file,
                 local_fs_root: false,
+                cache_invalidation: None,
                 runtime: RuntimeHandle::current(),
             }
         }
@@ -3405,6 +3436,7 @@ mod tests {
                     },
                     write_success_file: true,
                     local_fs_root: true,
+                    cache_invalidation: None,
                     runtime: RuntimeHandle::current(),
                 };
                 let assert_intact = || {
@@ -3531,6 +3563,7 @@ mod tests {
             },
             write_success_file: true,
             local_fs_root: true,
+            cache_invalidation: None,
             runtime: RuntimeHandle::current(),
         };
 
@@ -4863,6 +4896,7 @@ mod tests {
             overwrite: FileWriteOverwriteMode::None,
             write_success_file: true,
             local_fs_root: false,
+            cache_invalidation: None,
             runtime: RuntimeHandle::current(),
         };
         let context = Arc::new(TaskContext::default());
@@ -4941,6 +4975,7 @@ mod tests {
             overwrite: FileWriteOverwriteMode::Full,
             write_success_file: true,
             local_fs_root: false,
+            cache_invalidation: None,
             runtime: RuntimeHandle::current(),
         };
         let context = Arc::new(TaskContext::default());
@@ -5004,6 +5039,106 @@ mod tests {
         assert_eq!(backups.len(), 1, "moved-aside backup must be preserved");
         let backup_bytes = store.get(backups[0]).await?.bytes().await?;
         assert_eq!(backup_bytes.as_ref(), b"old-backup");
+        Ok(())
+    }
+
+    fn task_context_with_listing_cache(
+        object_store_url: &ObjectStoreUrl,
+        store: Arc<dyn ObjectStore>,
+        cache: Arc<MokaFileListingCache>,
+    ) -> Result<Arc<TaskContext>> {
+        let cache_config = CacheManagerConfig::default()
+            .with_list_files_cache(Some(Arc::clone(&cache) as Arc<ListFilesCache>));
+        let runtime_env = RuntimeEnvBuilder::new()
+            .with_cache_manager(cache_config)
+            .build_arc()?;
+        runtime_env.register_object_store(object_store_url.as_ref(), store);
+        let session_config = SessionConfig::new().with_extension(cache);
+        Ok(Arc::new(TaskContext::new(
+            None,
+            "sess-1".to_string(),
+            session_config,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            runtime_env,
+        )))
+    }
+
+    fn put_listing_cache_entry(
+        cache: &MokaFileListingCache,
+        listing_url: &ListingTableUrl,
+        path: &str,
+    ) -> TableScopedPath {
+        let key = TableScopedPath {
+            table: Some(listing_table_ref(listing_url, "sess-1")),
+            path: Path::from(path),
+        };
+        cache.put(&key, CachedFileList::new(vec![]));
+        key
+    }
+
+    #[tokio::test]
+    async fn test_commit_exec_invalidates_listing_cache_on_failed_publish_and_panic() -> Result<()>
+    {
+        let memory_url = ObjectStoreUrl::parse("memory://")?;
+        let memory_listing = ListingTableUrl::parse("memory:///")?;
+
+        // Failed `publish` (injected RENAME error) still invalidates overlapping prefixes.
+        let write = TestWrite::new(Mode::Rename);
+        let cache = Arc::new(MokaFileListingCache::new(None, None));
+        let ctx = task_context_with_listing_cache(
+            &memory_url,
+            Arc::clone(&write.store) as Arc<dyn ObjectStore>,
+            Arc::clone(&cache),
+        )?;
+        let hit_key = put_listing_cache_entry(&cache, &memory_listing, "table");
+        let sibling_key = put_listing_cache_entry(&cache, &memory_listing, "table_other");
+
+        let staged = write.stage("table/a.parquet").await?;
+        write.store.fail("RENAME", 0);
+        let input = TestInput::new(vec![vec![staged]], End::Ends);
+        assert!(
+            count(commit_exec(&input, false)?.execute(0, ctx)?)
+                .await
+                .is_err()
+        );
+        assert!(!cache.contains_key(&hit_key));
+        assert!(cache.contains_key(&sibling_key));
+
+        // Panic inside the spawned commit task still invalidates via `ListingCacheGuard`.
+        let sweep_store = InstrumentedSweepStore::new();
+        sweep_store
+            .panic_on_next_list
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let panic_cache = Arc::new(MokaFileListingCache::new(None, None));
+        let panic_hit = put_listing_cache_entry(&panic_cache, &memory_listing, "table");
+        let panic_sibling = put_listing_cache_entry(&panic_cache, &memory_listing, "table_other");
+        let panic_ctx = task_context_with_listing_cache(
+            &memory_url,
+            Arc::clone(&sweep_store) as Arc<dyn ObjectStore>,
+            Arc::clone(&panic_cache),
+        )?;
+        let commit = WriteCommit {
+            publisher: Publisher::Rename {
+                store: Arc::clone(&sweep_store) as Arc<dyn ObjectStore>,
+            },
+            table_path: Path::from("table"),
+            write_id: WRITE_ID,
+            overwrite: FileWriteOverwriteMode::None,
+            write_success_file: false,
+            local_fs_root: false,
+            cache_invalidation: ListingCacheInvalidation::new(
+                &panic_ctx,
+                memory_url,
+                Path::from("table"),
+            ),
+            runtime: RuntimeHandle::current(),
+        };
+        assert!(commit.commit_files(vec![], true).await.is_err());
+        assert!(!panic_cache.contains_key(&panic_hit));
+        assert!(panic_cache.contains_key(&panic_sibling));
         Ok(())
     }
 }

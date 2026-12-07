@@ -2,6 +2,7 @@
 
 pub mod approx_percentile;
 pub mod array_agg;
+pub mod average;
 pub mod bit_and_or_xor;
 pub mod bitmap_and_agg;
 pub mod bitmap_construct_agg;
