@@ -480,3 +480,15 @@ def test_static_timestamp_overwrite_with_writer_time_zone(spark, tmp_path, file_
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
         spark.conf.set(option, previous)
+
+
+@pytest.mark.parametrize("base_path", [False, True])
+def test_date_partitions_cover_full_epoch_day_range(spark, tmp_path, base_path):
+    dates = [("-5877641-06-23", -2147483648), ("+2739877-01-03", 1000000000), ("+5881580-07-11", 2147483647)]
+    for value, _ in dates:
+        directory = tmp_path / f"k={value}"
+        directory.mkdir()
+        (directory / "row.json").write_text('{"id":1}', encoding="utf-8")
+    options = {"basePath": str(tmp_path)} if base_path else {}
+    df = spark.read.options(**options).schema("id INT, k DATE").json(str(tmp_path))
+    assert sorted(row.days for row in df.selectExpr("unix_date(k) AS days").collect()) == [days for _, days in dates]

@@ -873,10 +873,16 @@ fn parse_text_partition_value(
             }
         }
         DataType::Date32 | DataType::Date64 => {
-            let date = parse_date(value)
-                .and_then(NaiveDate::try_from)
-                .map_err(|_| plan_datafusion_err!("invalid date partition value: {value}"))?;
-            ScalarValue::Date32(Some(Date32Type::from_naive_date(date))).cast_to(ty)
+            let invalid = || plan_datafusion_err!("invalid date partition value: {value}");
+            let mut date = parse_date(value).map_err(|_| invalid())?;
+            // Validate the month and day within a Gregorian 400-year cycle to cover
+            // the entire Date32 range, including years outside chrono's date range.
+            let era = i64::from(date.year.div_euclid(400));
+            date.year = date.year.rem_euclid(400);
+            let day = NaiveDate::try_from(date).map_err(|_| invalid())?;
+            let days = era * 146_097 + i64::from(Date32Type::from_naive_date(day));
+            let days = i32::try_from(days).map_err(|_| invalid())?;
+            ScalarValue::Date32(Some(days)).cast_to(ty)
         }
         DataType::Boolean => boolean_option("boolean partition value", Some(value), false)
             .map(|v| ScalarValue::Boolean(Some(v))),
