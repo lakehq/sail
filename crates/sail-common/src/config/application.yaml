@@ -1139,7 +1139,7 @@
   default: ""
   description: |
     The OTLP endpoint for telemetry data export.
-    This option is required when `telemetry.exporter.otlp.signals` is non-empty.
+    An endpoint is required when any signals are configured for OTLP export.
     For HTTP protocols, the signal-specific path (`/v1/traces`, `/v1/metrics`, or `/v1/logs`)
     is appended to this base endpoint.
   experimental: true
@@ -1217,7 +1217,7 @@
   description: |
     The batch size for exporting logs. Multiple batches may be sent in each export interval
     if the number of queued log records exceeds the batch size.
-    The value must be greater than `0` and must not exceed `telemetry.logs_export_max_queue_size`.
+    The value must be greater than `0` and at most the maximum log queue size.
   experimental: true
 
 - key: python.data_source_write_channel_capacity
