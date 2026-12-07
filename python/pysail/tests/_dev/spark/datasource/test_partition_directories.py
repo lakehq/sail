@@ -306,6 +306,22 @@ def test_selective_scan_skips_malformed_sibling(spark, tmp_path):
         df.collect()
 
 
+@pytest.mark.spark(skip_if_jvm=True, reason="Ordinary Sail scans prune typed equality prefixes")
+@pytest.mark.parametrize("valid_files", [1, 12])
+def test_selected_empty_partition_value(spark, tmp_path, valid_files):
+    valid = tmp_path / "k=1" / "s=ok"
+    invalid = tmp_path / "k=2" / "s="
+    valid.mkdir(parents=True)
+    invalid.mkdir(parents=True)
+    for index in range(valid_files):
+        (valid / f"{index}.json").write_text('{"id":1}', encoding="utf-8")
+    (invalid / "row.json").write_text('{"id":2}', encoding="utf-8")
+    df = spark.read.schema("id INT, k INT, s STRING").json(str(tmp_path))
+    assert df.where("k = 1").select("s").collect() == [("ok",)] * valid_files
+    with pytest.raises(Exception, match="Empty partition column value"):
+        df.collect()
+
+
 @pytest.mark.parametrize("base_path", [False, True])
 def test_physical_column_with_equals_in_directory(spark, tmp_path, base_path):
     directory = tmp_path / "a=b=c"

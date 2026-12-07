@@ -218,8 +218,8 @@ fn partition_path<'a>(
             .into_iter()
             .filter_map(|part| part.split_once('='))
             .map(|(name, value)| {
-                if name.is_empty() || value.is_empty() {
-                    return plan_err!("Empty partition column name or value in {file}");
+                if name.is_empty() {
+                    return plan_err!("Empty partition column name in {file}");
                 }
                 Ok((unescape_path_name(name), value))
             })
@@ -719,8 +719,11 @@ pub(super) fn cast_partition_value_with_null_name(
     field: &Field,
     null_partition_name: &str,
 ) -> Result<ScalarValue> {
+    if value.is_empty() {
+        return plan_err!("Empty partition column value for {}", field.name());
+    }
     let ty = field.data_type();
-    if (!null_partition_name.is_empty() && value == null_partition_name) || *ty == DataType::Null {
+    if value == null_partition_name || *ty == DataType::Null {
         return ScalarValue::try_from(ty);
     }
     let result = parse_partition_value(value, field, options.value_time_zone.as_deref());
