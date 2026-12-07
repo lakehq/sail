@@ -774,10 +774,10 @@ impl DisplayAs for StagedFileWriteCommitExec {
         match &self.overwrite {
             FileWriteOverwriteMode::None => {}
             FileWriteOverwriteMode::Full => write!(f, ", overwrite")?,
-            FileWriteOverwriteMode::Static { prefix, .. } => {
+            FileWriteOverwriteMode::Static { prefix } => {
                 write!(f, ", overwrite_static={prefix}")?;
             }
-            FileWriteOverwriteMode::Dynamic(_) => write!(f, ", overwrite_dynamic")?,
+            FileWriteOverwriteMode::Dynamic => write!(f, ", overwrite_dynamic")?,
         }
         Ok(())
     }
@@ -1415,13 +1415,32 @@ async fn list_plain_old_files(
                 }
             }
         }
-        FileWriteOverwriteMode::Static { .. } | FileWriteOverwriteMode::Dynamic(_) => {
-            let dirs = destinations.iter().filter_map(|(_, dst)| dst.parent());
-            for target in overwrite
-                .partition_directories(store.as_ref(), table_path, dirs)
-                .await?
-            {
-                let mut objects = store.list(Some(&target));
+        FileWriteOverwriteMode::Static { prefix } => {
+            let target = if prefix.as_ref().is_empty() {
+                table_path.clone()
+            } else {
+                join_raw_path(table_path, prefix.as_ref())?
+            };
+            let mut objects = store.list(Some(&target));
+            while let Some(object) = objects.try_next().await? {
+                if !is_staged_object(&object.location) && !own.contains(&object.location) {
+                    old_files.push(object.location);
+                }
+            }
+        }
+        FileWriteOverwriteMode::Dynamic => {
+            let mut partition_dirs: HashSet<Path> = HashSet::new();
+            for (_, dst) in destinations {
+                if let Some(parent) = dst.parent()
+                    && parent != *table_path
+                {
+                    partition_dirs.insert(parent);
+                }
+            }
+            for dir in partition_dirs {
+                // List recursively so stale nested files under a touched partition
+                // directory are removed during dynamic overwrite, matching Spark.
+                let mut objects = store.list(Some(&dir));
                 while let Some(object) = objects.try_next().await? {
                     if !is_staged_object(&object.location) && !own.contains(&object.location) {
                         old_files.push(object.location);

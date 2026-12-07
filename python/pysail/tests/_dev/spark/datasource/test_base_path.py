@@ -878,6 +878,8 @@ def test_base_path_numeric_partition_overflow(spark, tmp_path, ty, token, expect
     [
         ("YEAR TO MONTH", "1-2", "1-2"),
         ("YEAR TO MONTH", "INTERVAL '1-2' YEAR TO MONTH", "1-2"),
+        ("MONTH", "2", "2"),
+        ("SECOND", "1000000", "1000000"),
         ("DAY TO SECOND", "1 02%3A03%3A04", "1 02:03:04"),
         ("HOUR TO MINUTE", "12%3A34", "12:34"),
     ],

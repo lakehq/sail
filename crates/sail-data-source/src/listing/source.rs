@@ -32,15 +32,13 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::listing::catalog_commit::validate_format_partition_options;
-use crate::listing::commit::{FileWriteOverwriteMode, PartitionOverwriteOptions};
+use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::partition::{
     boolean_option, read_option, resolve_base_path, schema_names_match, split_discovered_partitions,
 };
 use crate::listing::partition_write::append_partition_directory;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, RegisteredReadOptions};
-use crate::listing::utils::{
-    SamplePartitions, SchemaSampling, rewrite_unsupported_fields, sample_listing_files,
-};
+use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
 use crate::url::{
     PathGlobFilter, resolve_catalog_read_urls, resolve_catalog_writer_url,
@@ -269,49 +267,38 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             path_glob_filter.as_ref(),
             partition_directories_only,
             base_path.as_ref(),
-            if recursive {
-                SamplePartitions::Recursive
-            } else if partition_by.is_empty() {
-                SamplePartitions::Infer
-            } else {
-                SamplePartitions::Declared
-            },
+            recursive,
+            false,
             sampling,
         )
         .await?;
         let explicit_schema = schema.filter(|s| !s.fields().is_empty());
-        let compression = read_format.infer_compression(ctx, &sampled_files).await?;
-        let positional_partitions = discovery.has_partitions()
-            && base_path.is_some()
-            && matches!(T::name(), "csv" | "text");
-        let reconcile_physical = !matches!(T::name(), "parquet" | "arrow" | "avro")
-            && (!read_case_sensitive || positional_partitions);
-        let has_explicit_schema = explicit_schema.is_some();
-        let physical = if has_explicit_schema
-            && (reconcile_physical || (partition_by.is_empty() && discovery.has_ambiguous_names()))
-        {
-            read_format
-                .infer_schema(ctx, &sampled_files, compression)
-                .await
-                .ok()
-        } else {
-            None
-        };
-        let inferred = discovery.fields(
-            base_path.as_ref(),
-            explicit_schema.as_ref(),
-            &partition_by,
-            physical.as_deref(),
-            read_case_sensitive,
-        )?;
+        let inferred = discovery.fields(base_path.as_ref(), explicit_schema.as_ref())?;
         let inferred_names: Vec<_> = inferred.iter().map(|f| f.name().clone()).collect();
-        let schema = match explicit_schema {
+        let compression = read_format.infer_compression(ctx, &sampled_files).await?;
+
+        let positional_partitions =
+            !inferred.is_empty() && base_path.is_some() && matches!(T::name(), "csv" | "text");
+        let has_explicit_schema = explicit_schema.is_some();
+        let (schema, physical) = match explicit_schema {
             Some(schema) => {
+                // Parquet, Arrow, and Avro resolve requested fields per file,
+                // including case-insensitive matches.
+                let physical = if matches!(T::name(), "parquet" | "arrow" | "avro")
+                    || (read_case_sensitive && !positional_partitions)
+                {
+                    None
+                } else {
+                    read_format
+                        .infer_schema(ctx, &sampled_files, compression)
+                        .await
+                        .ok()
+                };
                 // Spark matches a user-specified schema against the physical file
                 // columns case-insensitively by default (`spark.sql.caseSensitive=false`).
                 // Reconcile the user column names to the physical names up front so that both
                 // the file stats and reader (which resolve columns by exact name) find the data.
-                let schema = if read_case_sensitive || !reconcile_physical {
+                let schema = if read_case_sensitive {
                     schema
                 } else if let Some(physical) = &physical {
                     let partition_names: &[String] = if base_path.is_none() {
@@ -326,7 +313,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     // Keeps the user schema if physical schema inference is unavailable.
                     schema
                 };
-                Arc::new(schema)
+                (Arc::new(schema), physical)
             }
             None => {
                 let format = T::name();
@@ -344,7 +331,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 let schema = read_format
                     .infer_schema(ctx, &sampled_files, compression)
                     .await?;
-                rewrite_unsupported_fields(schema)
+                (rewrite_unsupported_fields(schema), None)
             }
         };
 
@@ -588,15 +575,6 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             sail_common_datafusion::utils::datetime::SparkZone::parse(zone)?;
         }
         let write_format = T::write(ctx, options)?;
-        let overwrite_options = |fields| PartitionOverwriteOptions {
-            fields,
-            time_zone: partition_time_zone.clone().or_else(|| {
-                sail_common_datafusion::session::time_zone::spark_session_time_zone(
-                    ctx.config_options(),
-                )
-                .map(str::to_owned)
-            }),
-        };
         let overwrite = match mode {
             SinkMode::ErrorIfExists | SinkMode::IgnoreIfExists | SinkMode::Append => {
                 FileWriteOverwriteMode::None
@@ -605,10 +583,6 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 if overwrite_static_partition.is_empty() {
                     FileWriteOverwriteMode::Full
                 } else {
-                    let fields = overwrite_static_partition
-                        .iter()
-                        .map(|(name, _)| input.schema().field_with_unqualified_name(name).cloned())
-                        .collect::<Result<Vec<_>>>()?;
                     let prefix = overwrite_static_partition.into_iter().try_fold(
                         object_store::path::Path::default(),
                         |acc, (col, val)| {
@@ -616,26 +590,14 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                             append_partition_directory(acc, &col, &escaped)
                         },
                     )?;
-                    FileWriteOverwriteMode::Static {
-                        prefix,
-                        options: overwrite_options(fields),
-                    }
+                    FileWriteOverwriteMode::Static { prefix }
                 }
             }
             SinkMode::OverwritePartitions => {
                 if partition_by.is_empty() {
                     FileWriteOverwriteMode::Full
                 } else {
-                    let fields = partition_by
-                        .iter()
-                        .map(|f| {
-                            input
-                                .schema()
-                                .field_with_unqualified_name(&f.column)
-                                .cloned()
-                        })
-                        .collect::<Result<_>>()?;
-                    FileWriteOverwriteMode::Dynamic(overwrite_options(fields))
+                    FileWriteOverwriteMode::Dynamic
                 }
             }
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),

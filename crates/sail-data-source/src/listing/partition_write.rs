@@ -308,15 +308,50 @@ fn format_string_partition_value(value: Option<&str>, escape: bool) -> Cow<'_, s
 fn format_binary_values<'a>(
     iter: impl Iterator<Item = Option<&'a [u8]>>,
     escape: bool,
+    fixed_size: bool,
 ) -> Result<StringArray> {
     let mut builder = StringBuilder::new();
     for bytes in iter {
-        let value = bytes.map(std::str::from_utf8).transpose().map_err(|e| {
-            datafusion_common::exec_datafusion_err!("binary partition key is not valid UTF-8: {e}")
-        })?;
-        builder.append_value(format_string_partition_value(value, escape));
+        let value = match bytes {
+            None => None,
+            Some(bytes) if fixed_size => {
+                Some(Cow::Borrowed(std::str::from_utf8(bytes).map_err(|e| {
+                    datafusion_common::exec_datafusion_err!(
+                        "fixed-size binary partition key is not valid UTF-8: {e}"
+                    )
+                })?))
+            }
+            Some(bytes) => Some(binary_partition_string(bytes)),
+        };
+        builder.append_value(format_string_partition_value(value.as_deref(), escape));
     }
     Ok(builder.finish())
+}
+
+/// Spark converts BINARY keys to Java strings before escaping the directory names.
+fn binary_partition_string(mut bytes: &[u8]) -> Cow<'_, str> {
+    let mut output = String::new();
+    loop {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) if output.is_empty() => return Cow::Borrowed(valid),
+            Ok(valid) => {
+                output.push_str(valid);
+                return Cow::Owned(output);
+            }
+            Err(error) => {
+                let (valid, invalid) = bytes.split_at(error.valid_up_to());
+                output.push_str(&String::from_utf8_lossy(valid));
+                output.push(char::REPLACEMENT_CHARACTER);
+                // Java consumes an encoded UTF-16 surrogate as one malformed sequence.
+                let len = match invalid {
+                    [0xed, 0xa0..=0xbf, 0x80..=0xbf, ..] => 3,
+                    [0xed, 0xa0..=0xbf, ..] => 2,
+                    _ => error.error_len().unwrap_or(invalid.len()),
+                };
+                bytes = &invalid[len..];
+            }
+        }
+    }
 }
 
 fn format_partition_array(
@@ -384,25 +419,25 @@ fn format_partition_array(
             let Some(arr) = values.as_binary_opt::<i32>() else {
                 return internal_err!("expected Binary partition column");
             };
-            format_binary_values(arr.iter(), escape)
+            format_binary_values(arr.iter(), escape, false)
         }
         DataType::LargeBinary => {
             let Some(arr) = values.as_binary_opt::<i64>() else {
                 return internal_err!("expected LargeBinary partition column");
             };
-            format_binary_values(arr.iter(), escape)
+            format_binary_values(arr.iter(), escape, false)
         }
         DataType::BinaryView => {
             let Some(arr) = values.as_binary_view_opt() else {
                 return internal_err!("expected BinaryView partition column");
             };
-            format_binary_values(arr.iter(), escape)
+            format_binary_values(arr.iter(), escape, false)
         }
         DataType::FixedSizeBinary(_) => {
             let Some(arr) = values.as_any().downcast_ref::<FixedSizeBinaryArray>() else {
                 return internal_err!("expected FixedSizeBinary partition column");
             };
-            format_binary_values(arr.iter(), escape)
+            format_binary_values(arr.iter(), escape, true)
         }
         DataType::Float16 => {
             let Some(arr) = values.as_primitive_opt::<Float16Type>() else {

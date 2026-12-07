@@ -353,14 +353,6 @@ pub enum SchemaSampling {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SamplePartitions {
-    Infer,
-    Declared,
-    Recursive,
-    Registered,
-}
-
 /// Collect the files needed for schema and compression inference. Bounded samples are per
 /// original input, and partition discovery examines every leaf directory below basePath.
 pub(super) async fn sample_listing_files<'a>(
@@ -369,7 +361,8 @@ pub(super) async fn sample_listing_files<'a>(
     path_glob_filter: Option<&PathGlobFilter>,
     partition_directories_only: bool,
     base_path: Option<&BasePathOptions>,
-    partitions: SamplePartitions,
+    recursive: bool,
+    registered: bool,
     sampling: SchemaSampling,
 ) -> Result<(Vec<ListingFileSample<'a>>, PartitionDiscovery)> {
     const SAMPLE_SIZE: usize = 10;
@@ -393,7 +386,7 @@ pub(super) async fn sample_listing_files<'a>(
         let mut has_direct_file = false;
         'roots: for url in roots {
             let start = objects.len();
-            let mut files = if partitions == SamplePartitions::Registered {
+            let mut files = if registered {
                 list_partition_files(url, store.as_ref(), None).await?
             } else {
                 list_all_files(url, ctx, store.as_ref(), None, partition_directories_only).await?
@@ -408,12 +401,7 @@ pub(super) async fn sample_listing_files<'a>(
                     // Even empty and filtered files participate in partition discovery.
                     discovery.observe(url, &file.location, Some(base))?
                 } else {
-                    if matches!(
-                        partitions,
-                        SamplePartitions::Infer | SamplePartitions::Declared
-                    ) && selected
-                        && file.size > 0
-                    {
+                    if !recursive && !registered && selected && file.size > 0 {
                         discovery.observe(url, &file.location, None)?;
                     }
                     true
@@ -461,13 +449,7 @@ pub(super) async fn sample_listing_files<'a>(
                 if (partitioned || all_files) && (all_files || objects.len() < SAMPLE_SIZE) {
                     objects.push(file);
                 }
-                // Declared columns select their splits from the sample. Trailing directory
-                // levels outside a declared prefix do not affect the table schema.
-                if base_path.is_none()
-                    && !all_files
-                    && objects.len() == SAMPLE_SIZE
-                    && (partitions != SamplePartitions::Infer || !discovery.has_ambiguous_names())
-                {
+                if base_path.is_none() && !all_files && objects.len() == SAMPLE_SIZE {
                     break 'roots;
                 }
             }
@@ -1464,7 +1446,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn declared_partition_names_bound_legacy_directory_sampling() -> Result<()> {
+    async fn ordinary_partition_discovery_stops_after_the_sample() -> Result<()> {
         let ctx = SessionContext::new();
         let root = ListingTableUrl::parse("memory://bucket/table/")?;
         let store = Arc::new(InMemory::new());
@@ -1485,13 +1467,13 @@ mod tests {
             None,
             false,
             None,
-            SamplePartitions::Declared,
+            false,
+            false,
             SchemaSampling::Sample,
         )
         .await?;
         assert_eq!(samples[0].objects.len(), 10);
-        assert!(discovery.has_ambiguous_names());
-        let fields = discovery.fields(None, None, &["k".to_owned()], None, true)?;
+        let fields = discovery.fields(None, None)?;
         assert_eq!(fields[0].name(), "k");
         Ok(())
     }

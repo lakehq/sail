@@ -2181,9 +2181,9 @@ mod tests {
         std::fs::create_dir_all(&part_dir)?;
         std::fs::write(part_dir.join("part-0.parquet"), b"data")?;
 
-        let legacy = tmp.path().join("a=b=2").join("k'2=y");
-        std::fs::create_dir_all(&legacy)?;
-        std::fs::write(legacy.join("part-1.json"), b"data")?;
+        let other_column = tmp.path().join("a=b=2").join("k'2=y");
+        std::fs::create_dir_all(&other_column)?;
+        std::fs::write(other_column.join("part-1.json"), b"data")?;
 
         let unrelated = tmp.path().join("other=1");
         std::fs::create_dir_all(&unrelated)?;
@@ -2193,7 +2193,7 @@ mod tests {
 
         assert!(part_dir.is_dir());
         assert_eq!(std::fs::read_dir(&part_dir)?.count(), 0);
-        assert_eq!(std::fs::read_dir(&legacy)?.count(), 0);
+        assert!(other_column.join("part-1.json").is_file());
         assert!(unrelated.join("keep.parquet").is_file());
         Ok(())
     }

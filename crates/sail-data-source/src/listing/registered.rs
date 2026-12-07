@@ -19,9 +19,7 @@ use crate::listing::source::{
 use crate::listing::table::{
     ListingTableSource, RegisteredReadOptions, listing_filter_pushdown, partition_column_names,
 };
-use crate::listing::utils::{
-    SamplePartitions, can_be_evaluated_for_partition_pruning, sample_listing_files,
-};
+use crate::listing::utils::{can_be_evaluated_for_partition_pruning, sample_listing_files};
 
 /// Catalog schema and partition values available before selecting a file reader.
 #[derive(Debug)]
@@ -166,7 +164,8 @@ pub(super) async fn prepare_registered_scan(
         config.path_glob_filter.as_ref(),
         config.partition_directories_only,
         None,
-        SamplePartitions::Registered,
+        false,
+        true,
         options.sampling,
     )
     .await?;

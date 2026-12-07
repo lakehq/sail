@@ -662,9 +662,9 @@ mod tests {
     async fn test_non_canonical_escaped_directories_do_not_lose_rows_under_filter() -> Result<()> {
         let store = CountingStore::new();
         let base = Path::from("table");
-        // Legacy unescaped (`k=a=b`, `k=a:b`), lowercase hex (`k=a%2fb`),
+        // Unescaped (`k=a=b`, `k=a:b`), lowercase hex (`k=a%2fb`),
         // malformed `%` (`k=a%ZZb`, `k=a%2`, `k=%%41`), Latin-1 (`k=%C3%A9`),
-        // Windows Spark / DataFusion (`k=a%205`), and legacy `PathPart::from`
+        // Percent-encoded spaces (`k=a%205`) and other escaped characters
         // (`k=x%3Cy%3E`, `k=a%7Cb`, `k=a%60b`, `k=a%7Eb`, `k=a%7Db`).
         let cases = [
             ("k=a=b", "a=b"),
@@ -673,7 +673,7 @@ mod tests {
             ("k=a%ZZb", "a%ZZb"),
             ("k=a%2", "a%2"),
             ("k=%%41", "%A"),
-            ("k=%C3%A9", "é"),
+            ("k=%C3%A9", "Ã©"),
             ("k=a%205", "a 5"),
             ("k=x%3Cy%3E", "x<y>"),
             ("k=a%7Cb", "a|b"),

@@ -20,10 +20,7 @@ use icu_properties::props::GeneralCategory;
 use object_store::path::Path;
 use regex::Regex;
 use sail_common::spec;
-use sail_common::utils::hive_partition::{
-    DEFAULT_PARTITION_NAME, partition_value_for_column, unescape_hive_path_name,
-    unescape_path_bytes, unescape_path_name,
-};
+use sail_common::utils::hive_partition::{DEFAULT_PARTITION_NAME, unescape_path_name};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::OptionLayer;
 use sail_common_datafusion::session::config::SessionConfigService;
@@ -48,7 +45,6 @@ pub(super) struct BasePathOptions {
     ansi: bool,
     ignore_invalid_paths: bool,
     value_time_zone: Option<String>,
-    legacy_arrow_values: bool,
     local_timestamp_parser: TimestampParser,
 }
 
@@ -163,7 +159,6 @@ pub(super) fn resolve_base_path(
         supports_time: service.is_none() || option("spark.sql.timeType.enabled")?.is_some(),
         validate: boolean("spark.sql.sources.validatePartitionColumns")?,
         ansi: boolean("spark.sql.ansi.enabled")?,
-        legacy_arrow_values: false,
         value_time_zone: has_explicit_session_zone.then(|| timezone.to_owned()),
         local_timestamp_parser: TimestampParser::Ltz {
             default_timezone: timezone.to_owned(),
@@ -180,9 +175,7 @@ pub(super) fn resolve_partition_read_options(
         items: vec![("timeZone".to_string(), tz.to_string())],
     });
     let options = option_layer.as_slice();
-    let mut options = resolve_base_path(ctx, true, options, &[], None)?;
-    options.legacy_arrow_values = true;
-    Ok(options)
+    resolve_base_path(ctx, true, options, &[], None)
 }
 
 fn directory_names_match(a: &str, b: &str, case_sensitive: bool) -> bool {
@@ -207,15 +200,7 @@ pub(super) fn qualified_partition_path(root: &ListingTableUrl, directory: &str) 
 
 struct PartitionPath<'a> {
     base: &'a str,
-    segments: Vec<&'a str>,
-}
-
-fn partition_separators(segment: &str, base_path: bool) -> impl Iterator<Item = usize> + '_ {
-    segment
-        .match_indices('=')
-        .take(if base_path { 1 } else { usize::MAX })
-        .map(|(index, _)| index)
-        .filter(move |&index| index > 0 && (!base_path || index + 1 < segment.len()))
+    columns: Vec<(Cow<'a, str>, &'a str)>,
 }
 
 fn partition_path<'a>(
@@ -229,16 +214,22 @@ fn partition_path<'a>(
         })?;
         let mut directories = parts.collect::<Vec<_>>();
         directories.pop();
-        let segments = directories
+        let columns = directories
             .into_iter()
-            .filter(|part| partition_separators(part, false).next().is_some())
-            .collect();
-        return Ok(Some(PartitionPath { base: "", segments }));
+            .filter_map(|part| part.split_once('='))
+            .map(|(name, value)| {
+                if name.is_empty() || value.is_empty() {
+                    return plan_err!("Empty partition column name or value in {file}");
+                }
+                Ok((unescape_path_name(name), value))
+            })
+            .collect::<Result<_>>()?;
+        return Ok(Some(PartitionPath { base: "", columns }));
     };
 
     let directory = parent_and_name(file.as_ref()).0;
     let mut base = directory;
-    let mut segments = Vec::new();
+    let mut columns = Vec::new();
     while !base.is_empty() {
         let (parent, part) = parent_and_name(base);
         if part.eq_ignore_ascii_case("_temporary") {
@@ -250,20 +241,20 @@ fn partition_path<'a>(
         {
             break;
         }
-        if part.contains('=') {
-            if partition_separators(part, true).next().is_none() {
+        if let Some((name, value)) = part.split_once('=') {
+            if name.is_empty() || value.is_empty() {
                 return plan_err!("Empty partition column name or value in {file}: {part}");
             }
-            segments.push(part);
-        } else if !segments.is_empty() {
+            columns.push((unescape_path_name(name), value));
+        } else if !columns.is_empty() {
             break;
         }
         base = parent;
     }
-    segments.reverse();
+    columns.reverse();
     Ok(Some(PartitionPath {
-        base: if segments.is_empty() { directory } else { base },
-        segments,
+        base: if columns.is_empty() { directory } else { base },
+        columns,
     }))
 }
 
@@ -420,7 +411,7 @@ fn infer_partition_type(
     } else if PARTITION_DATETIME.is_match(value) && value.parse::<NaiveDate>().is_ok() {
         DataType::Date32
     } else {
-        let value = unescape_hive_path_name(value);
+        let value = unescape_path_name(value);
         if PARTITION_DATETIME.is_match(&value)
             && value.contains(' ')
             && timestamp_parser.parse_unformatted(&value).is_ok()
@@ -457,9 +448,7 @@ pub type BasePathPartitions = HashMap<String, Vec<ScalarValue>>;
 
 #[derive(Default)]
 pub(super) struct PartitionDiscovery {
-    // Older writers left equals signs in column names and values unescaped.
-    // Each level keeps the splits consistent with every observed directory.
-    columns: Option<Vec<Vec<(String, DataType)>>>,
+    columns: Option<Vec<(String, DataType)>>,
     base: Option<String>,
     conflicting_bases: bool,
     directories: HashMap<String, Vec<String>>,
@@ -480,7 +469,7 @@ impl PartitionDiscovery {
         let Some(path) = partition_path(root, file, options)? else {
             return Ok(false);
         };
-        let parts = path.segments;
+        let parts = path.columns;
         if let Some(options) = options {
             let base = qualified_partition_path(root, path.base);
             self.conflicting_bases |= !options.ignore_invalid_paths
@@ -492,7 +481,7 @@ impl PartitionDiscovery {
             if let Some(directory) = directory {
                 self.directories.insert(
                     directory,
-                    parts.iter().map(|part| (*part).to_owned()).collect(),
+                    parts.iter().map(|(_, value)| (*value).to_owned()).collect(),
                 );
             }
             if parts.is_empty() {
@@ -502,57 +491,35 @@ impl PartitionDiscovery {
         let columns = self.columns.get_or_insert_with(|| {
             parts
                 .iter()
-                .map(|part| {
-                    partition_separators(part, options.is_some())
-                        .map(|i| {
-                            let key = if options.is_some() {
-                                unescape_hive_path_name(&part[..i])
-                            } else {
-                                unescape_path_name(&part[..i])
-                            };
-                            (key.into_owned(), DataType::Null)
-                        })
-                        .collect()
-                })
+                .map(|(key, _)| (key.to_string(), DataType::Null))
                 .collect()
         });
         let case_sensitive = options.is_none_or(|o| o.case_sensitive);
-        if columns.len() != parts.len() {
+        if columns.len() != parts.len()
+            || columns
+                .iter()
+                .zip(&parts)
+                .any(|((key, _), (name, _))| !directory_names_match(key, name, case_sensitive))
+        {
             return plan_err!("found mixed partition columns at {file}: {columns:?} and {parts:?}");
         }
-        for (candidates, &part) in columns.iter_mut().zip(&parts) {
-            candidates.retain_mut(|(key, ty)| {
-                let value = if options.is_some() {
-                    part.split_once('=').and_then(|(name, value)| {
-                        directory_names_match(&unescape_hive_path_name(name), key, case_sensitive)
-                            .then_some(value)
-                    })
-                } else {
-                    partition_value_for_column(part, key, case_sensitive)
-                };
-                let Some(value) = value else {
-                    return false;
-                };
-                if *ty != DataType::Utf8 && (options.is_none() || value != DEFAULT_PARTITION_NAME) {
-                    *ty = if let Some(options) = options
-                        && let Some(timestamp_type) = &options.timestamp_type
-                    {
-                        infer_partition_type(
-                            ty,
-                            value,
-                            timestamp_type,
-                            options.supports_time,
-                            options.timestamp_parser(timestamp_type),
-                        )
-                    } else {
-                        DataType::Utf8
-                    };
-                }
-                true
-            });
-            if candidates.is_empty() {
-                return plan_err!("found mixed partition columns at {file}: {parts:?}");
+        for ((_, ty), (_, value)) in columns.iter_mut().zip(parts) {
+            if *ty == DataType::Utf8 || (options.is_some() && value == DEFAULT_PARTITION_NAME) {
+                continue;
             }
+            *ty = if let Some(options) = options
+                && let Some(timestamp_type) = &options.timestamp_type
+            {
+                infer_partition_type(
+                    ty,
+                    value,
+                    timestamp_type,
+                    options.supports_time,
+                    options.timestamp_parser(timestamp_type),
+                )
+            } else {
+                DataType::Utf8
+            };
         }
         Ok(true)
     }
@@ -563,20 +530,10 @@ impl PartitionDiscovery {
             .is_some_and(|columns| !columns.is_empty())
     }
 
-    pub(super) fn has_ambiguous_names(&self) -> bool {
-        self.columns
-            .iter()
-            .flatten()
-            .any(|candidates| candidates.len() > 1)
-    }
-
     pub(super) fn fields(
         &self,
         options: Option<&BasePathOptions>,
         schema: Option<&Schema>,
-        partition_by: &[String],
-        physical: Option<&Schema>,
-        read_case_sensitive: bool,
     ) -> Result<Vec<FieldRef>> {
         if self.conflicting_bases && self.columns.is_some() {
             return plan_err!("Conflicting partition directory structures below basePath");
@@ -585,41 +542,16 @@ impl PartitionDiscovery {
             .columns
             .iter()
             .flatten()
-            .enumerate()
-            .filter_map(|(index, candidates)| {
-                let case_sensitive = options.is_none_or(|o| o.case_sensitive);
-                let (key, ty) = candidates
-                    .iter()
-                    .find(|(key, _)| {
-                        partition_by
-                            .get(index)
-                            .is_some_and(|name| directory_names_match(key, name, case_sensitive))
-                    })
-                    .or_else(|| {
-                        candidates.iter().find(|(key, _)| {
-                            // A requested name can refer to file data even when it also matches
-                            // a longer split of an old, unescaped partition directory.
-                            schema.is_some_and(|s| {
-                                s.fields()
-                                    .iter()
-                                    .any(|f| directory_names_match(key, f.name(), case_sensitive))
-                            }) && physical.is_some_and(|s| {
-                                !s.fields()
-                                    .iter()
-                                    .any(|f| schema_names_match(key, f.name(), read_case_sensitive))
-                            })
-                        })
-                    })
-                    .or_else(|| candidates.first())?;
+            .map(|(key, ty)| {
                 // Spark looks up partition name and type overrides using lowercased directory keys.
                 if let Some((options, schema)) = options.zip(schema)
                     && let Some(field) = schema.fields().iter().find(|field| {
                         directory_names_match(key, field.name(), options.case_sensitive)
                     })
                 {
-                    return Some(Arc::new(field.as_ref().clone().with_nullable(true)));
+                    return Arc::new(field.as_ref().clone().with_nullable(true));
                 }
-                Some(Arc::new(Field::new(key, ty.clone(), options.is_some())))
+                Arc::new(Field::new(key, ty.clone(), options.is_some()))
             })
             .collect())
     }
@@ -636,15 +568,7 @@ impl PartitionDiscovery {
                 let values = fields
                     .iter()
                     .zip(values)
-                    .map(|(field, part)| {
-                        let (_, value) = part.split_once('=').ok_or_else(|| {
-                            plan_datafusion_err!(
-                                "missing partition column {} in {part}",
-                                field.name()
-                            )
-                        })?;
-                        cast_partition_value(options, value, field)
-                    })
+                    .map(|(field, value)| cast_partition_value(options, &value, field))
                     .collect::<Result<_>>()?;
                 Ok((directory, values))
             })
@@ -799,12 +723,7 @@ pub(super) fn cast_partition_value_with_null_name(
     if (!null_partition_name.is_empty() && value == null_partition_name) || *ty == DataType::Null {
         return ScalarValue::try_from(ty);
     }
-    let result = parse_partition_value(
-        value,
-        field,
-        options.value_time_zone.as_deref(),
-        options.legacy_arrow_values,
-    );
+    let result = parse_partition_value(value, field, options.value_time_zone.as_deref());
     match result {
         Err(_)
             if !options.validate
@@ -869,18 +788,17 @@ pub(super) fn parse_partition_value(
     value: &str,
     field: &Field,
     time_zone: Option<&str>,
-    legacy_arrow_values: bool,
 ) -> Result<ScalarValue> {
     let ty = field.data_type();
     match ty {
         DataType::Dictionary(key, inner) => {
             let inner = field.clone().with_data_type(inner.as_ref().clone());
-            let value = parse_partition_value(value, &inner, time_zone, legacy_arrow_values)?;
+            let value = parse_partition_value(value, &inner, time_zone)?;
             return Ok(ScalarValue::Dictionary(key.clone(), Box::new(value)));
         }
         DataType::RunEndEncoded(ends, values) => {
             let inner = field.clone().with_data_type(values.data_type().clone());
-            let value = parse_partition_value(value, &inner, time_zone, legacy_arrow_values)?;
+            let value = parse_partition_value(value, &inner, time_zone)?;
             return Ok(ScalarValue::RunEndEncoded(
                 Arc::clone(ends),
                 Arc::clone(values),
@@ -896,82 +814,42 @@ pub(super) fn parse_partition_value(
             | DataType::LargeBinary
             | DataType::FixedSizeBinary(_)
     ) {
-        let bytes = if legacy_arrow_values {
-            unescape_path_bytes(value)
+        let bytes = if matches!(ty, DataType::FixedSizeBinary(_)) {
+            // Fixed-size keys written by Sail retain their original byte width.
+            unescape_path_name(value).as_bytes().to_vec()
         } else {
+            // Spark uses the directory token verbatim for BINARY.
             value.as_bytes().to_vec()
         };
         return ScalarValue::Binary(Some(bytes)).cast_to(ty);
     }
-    // Spark parses numeric, date, and boolean directory tokens as written. Ordinary
-    // listing reads also accept percent-encoded tokens produced by earlier writers.
-    let text = if !legacy_arrow_values
-        && (ty.is_numeric()
-            || matches!(ty, DataType::Boolean | DataType::Date32 | DataType::Date64))
+    // Spark parses numeric, date and boolean keys as written.
+    let text = if ty.is_numeric()
+        || matches!(ty, DataType::Boolean | DataType::Date32 | DataType::Date64)
     {
         Cow::Borrowed(value)
-    } else if legacy_arrow_values {
+    } else {
         unescape_path_name(value)
-    } else {
-        unescape_hive_path_name(value)
     };
-    let result = parse_text_partition_value(text, field, time_zone, legacy_arrow_values);
-    if legacy_arrow_values && (ty.is_primitive() || *ty == DataType::Boolean) {
-        // Ordinary listings historically used Arrow casts for primitives, including compact
-        // dates, padded integers, and boolean aliases. basePath uses Spark validation.
-        result.or_else(|error| {
-            let text = unescape_path_name(value).into_owned();
-            if let (DataType::Timestamp(unit, Some(_)), Some(zone)) = (ty, time_zone) {
-                let local_type =
-                    DataType::Timestamp(*unit, Some(arrow_timezone_label(zone).as_ref().into()));
-                ScalarValue::try_from_string(text, &local_type)
-                    .and_then(|v| v.cast_to(ty))
-                    .or(Err(error))
-            } else {
-                ScalarValue::try_from_string(text, ty).or(Err(error))
-            }
-        })
-    } else {
-        result
-    }
+    parse_text_partition_value(text, field, time_zone)
 }
 
 fn parse_text_partition_value(
     decoded: Cow<'_, str>,
     field: &Field,
     time_zone: Option<&str>,
-    legacy_arrow_values: bool,
 ) -> Result<ScalarValue> {
     let ty = field.data_type();
     let value = decoded.as_ref();
     match ty {
-        DataType::Float16 | DataType::Float32 if legacy_arrow_values => {
-            let number = java_float::<f32>(catalog_float_literal(value)).ok_or_else(|| {
-                plan_datafusion_err!("invalid floating-point partition value: {value}")
-            })?;
-            ScalarValue::Float32(Some(number)).cast_to(ty)
-        }
         DataType::Float16 | DataType::Float32 | DataType::Float64 => {
             // Spark parses FloatType directory values as doubles before narrowing.
-            let literal = if legacy_arrow_values {
-                catalog_float_literal(value)
-            } else {
-                value
-            };
-            let number = java_float::<f64>(literal).ok_or_else(|| {
+            let number = java_float::<f64>(value).ok_or_else(|| {
                 plan_datafusion_err!("invalid floating-point partition value: {value}")
             })?;
             ScalarValue::Float64(Some(number)).cast_to(ty)
         }
         DataType::Timestamp(unit, zone) => {
-            // Arrow applies an explicit UTC offset before dropping the zone for an NTZ
-            // listing key. Spark basePath discovery keeps the written wall-clock time.
-            if legacy_arrow_values
-                && zone.is_none()
-                && let Ok(scalar) = ScalarValue::try_from_string(value.to_string(), ty)
-            {
-                return Ok(scalar);
-            }
             let parser = match zone {
                 Some(zone) => TimestampParser::Ltz {
                     default_timezone: time_zone.unwrap_or(zone).to_owned(),
@@ -1005,18 +883,6 @@ fn parse_text_partition_value(
             ScalarValue::Time64Nanosecond(Some(nanos)).cast_to(ty)
         }
         ty if ty.is_string() => ScalarValue::Utf8(Some(decoded.into_owned())).cast_to(ty),
-        // Ordinary listings cast to the declared type directly, preserving Arrow
-        // rounding and rejecting values outside the declared range.
-        DataType::Int8
-        | DataType::Int16
-        | DataType::Decimal32(_, _)
-        | DataType::Decimal64(_, _)
-        | DataType::Decimal128(_, _)
-        | DataType::Decimal256(_, _)
-            if legacy_arrow_values =>
-        {
-            ScalarValue::try_from_string(normalize_decimal_digits(value).into_owned(), ty)
-        }
         DataType::Int8 | DataType::Int16 | DataType::Int32 => {
             // Released Spark versions parse an Int and narrow it for byte and short partitions.
             let integer = normalize_decimal_digits(value)
@@ -1112,7 +978,7 @@ fn parse_text_partition_value(
                     _ => return plan_err!("unexpected day-time partition type {ty}"),
                 });
             }
-            ScalarValue::try_from_string(decoded.into_owned(), ty)
+            plan_err!("invalid day-time partition value: {value}")
         }
         DataType::UInt8
         | DataType::UInt16
@@ -1226,21 +1092,10 @@ mod tests {
             assert!(discovery.observe(root, &file, Some(&options))?);
         }
         assert!(matches!(
-            discovery.fields(Some(&options), None, &[], None, false),
+            discovery.fields(Some(&options), None),
             Err(datafusion_common::DataFusionError::Plan(message))
                 if message.contains("Conflicting partition directory structures")
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn legacy_time_partition_accepts_arrow_ticks() -> Result<()> {
-        let field = Field::new("k", DataType::Time64(TimeUnit::Microsecond), true);
-        assert_eq!(
-            parse_partition_value("1000000", &field, None, true)?,
-            ScalarValue::Time64Microsecond(Some(1_000_000))
-        );
-        assert!(parse_partition_value("1000000", &field, None, false).is_err());
         Ok(())
     }
 
@@ -1277,7 +1132,7 @@ mod tests {
                 ),
             ] {
                 let field = Field::new("k", expected.data_type(), true);
-                assert_eq!(parse_partition_value(&token, &field, None, true)?, expected);
+                assert_eq!(parse_partition_value(&token, &field, None)?, expected);
             }
         }
         Ok(())
@@ -1296,13 +1151,11 @@ mod tests {
             ("2262-04-11 23:47:16.854775807", i64::MAX),
         ] {
             assert_eq!(
-                parse_partition_value(value, &field, None, false)?,
+                parse_partition_value(value, &field, None)?,
                 ScalarValue::TimestampNanosecond(Some(expected), zone.clone())
             );
         }
-        assert!(
-            parse_partition_value("1677-09-21 00:12:43.145224191", &field, None, false).is_err()
-        );
+        assert!(parse_partition_value("1677-09-21 00:12:43.145224191", &field, None).is_err());
         Ok(())
     }
 
@@ -1321,7 +1174,7 @@ mod tests {
             Box::new(ScalarValue::from("a%2Fb")),
         );
         assert_eq!(
-            parse_partition_value("a%252Fb", &field, None, true)?,
+            parse_partition_value("a%252Fb", &field, None)?,
             ScalarValue::RunEndEncoded(ends, values, Box::new(expected))
         );
         Ok(())

@@ -74,93 +74,44 @@ fn decode_hex_pair(hi: u8, lo: u8) -> Option<u8> {
     Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?)
 }
 
-/// Accepts legacy percent-encoded UTF-8 as well as Hive single-byte escapes.
-/// Canonical Hive writers leave non-ASCII characters literal.
+/// Unescapes `%XX` sequences as single-byte code points (`U+0000..=U+00FF`) while preserving
+/// literal Unicode and malformed `%` sequences, matching Spark's `ExternalCatalogUtils.unescapePathName`.
 pub fn unescape_path_name(path: &str) -> Cow<'_, str> {
-    if !path
-        .as_bytes()
-        .windows(3)
-        .any(|w| w[0] == b'%' && decode_hex_pair(w[1], w[2]).is_some())
-    {
-        return Cow::Borrowed(path);
-    }
-    let bytes = unescape_path_bytes(path);
-    match String::from_utf8(bytes) {
-        Ok(value) => Cow::Owned(value),
-        Err(error) => {
-            let bytes = error.into_bytes();
-            let mut value = String::with_capacity(bytes.len());
-            for chunk in bytes.utf8_chunks() {
-                value.push_str(chunk.valid());
-                value.extend(chunk.invalid().iter().copied().map(char::from));
-            }
-            Cow::Owned(value)
-        }
-    }
-}
-
-/// Spark basePath discovery decodes each valid percent escape as a single character.
-pub fn unescape_hive_path_name(path: &str) -> Cow<'_, str> {
     let Some(first) = path.find('%') else {
         return Cow::Borrowed(path);
     };
-    let mut decoded = path[..first].to_owned();
+    if first + 2 >= path.len() {
+        return Cow::Borrowed(path);
+    }
+    let mut result = String::with_capacity(path.len());
+    result.push_str(&path[..first]);
     let mut rest = &path[first..];
-    while let Some((literal, suffix)) = rest.split_once('%') {
-        decoded.push_str(literal);
-        if let Some(&[hi, lo]) = suffix.as_bytes().get(..2)
-            && let Some(byte) = decode_hex_pair(hi, lo)
+    while let Some((prefix, suffix)) = rest.split_once('%') {
+        result.push_str(prefix);
+        if let [hi, lo, ..] = suffix.as_bytes()
+            && let Some(byte) = decode_hex_pair(*hi, *lo)
         {
-            decoded.push(char::from(byte));
+            result.push(char::from(byte));
             rest = &suffix[2..];
         } else {
-            decoded.push('%');
+            result.push('%');
             rest = suffix;
         }
     }
-    decoded.push_str(rest);
-    Cow::Owned(decoded)
+    result.push_str(rest);
+    Cow::Owned(result)
 }
 
-/// Matches a known partition column, including legacy names containing a raw equals sign.
+/// Returns the raw value when a Hive directory names the requested partition column.
 pub fn partition_value_for_column<'a>(
     segment: &'a str,
     column: &str,
     case_sensitive: bool,
 ) -> Option<&'a str> {
-    if !column.contains('%')
-        && let Some(value) = segment
-            .strip_prefix(column)
-            .and_then(|s| s.strip_prefix('='))
-    {
-        return Some(value);
-    }
-    segment.match_indices('=').find_map(|(i, _)| {
-        let name = unescape_path_name(&segment[..i]);
-        (name == column || (!case_sensitive && name.to_lowercase() == column.to_lowercase()))
-            .then(|| &segment[i + 1..])
-    })
-}
-
-/// Unescapes `%XX` hex pairs back into raw bytes for `Binary` / `FixedSizeBinary` partition columns,
-/// preserving the UTF-8 bytes of any non-escaped characters.
-pub fn unescape_path_bytes(path: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(path.len());
-    let bytes = path.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(&[hi, lo]) = bytes.get(i + 1..i + 3)
-            && let Some(byte) = decode_hex_pair(hi, lo)
-        {
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    out
+    let (name, value) = segment.split_once('=')?;
+    let name = unescape_path_name(name);
+    (name == column || (!case_sensitive && name.to_lowercase() == column.to_lowercase()))
+        .then_some(value)
 }
 
 /// Spark `ExternalCatalogUtils.getPartitionValueString`: maps `None` and `Some("")`
@@ -238,8 +189,8 @@ mod tests {
 
     #[test]
     fn test_unescape_single_byte_code_points_and_malformed_percent() {
-        // Legacy writers percent-encoded UTF-8. Lone escaped bytes still use Hive semantics.
-        assert_eq!(unescape_path_name("%C3%A9").as_ref(), "é");
+        // Spark unescapes each `%XX` as `char::from(byte)` (`U+0000..=U+00FF`), NOT UTF-8 bytes.
+        assert_eq!(unescape_path_name("%C3%A9").as_ref(), "\u{c3}\u{a9}");
         assert_eq!(unescape_path_name("%3a%3D").as_ref(), ":=");
         assert_eq!(unescape_path_name("%%41").as_ref(), "%A");
         assert_eq!(unescape_path_name("%ZZ%41%").as_ref(), "%ZZA%");
@@ -250,14 +201,6 @@ mod tests {
         }
         assert_eq!(unescape_path_name("%\u{e9}").as_ref(), "%\u{e9}");
         assert_eq!(unescape_path_name("%a\u{e9}").as_ref(), "%a\u{e9}");
-    }
-
-    #[test]
-    fn test_unescape_path_bytes() {
-        assert_eq!(
-            unescape_path_bytes("%00a%3Ab\u{e9}%ZZ%"),
-            vec![0x00, b'a', b':', b'b', 0xc3, 0xa9, b'%', b'Z', b'Z', b'%']
-        );
     }
 
     #[test]

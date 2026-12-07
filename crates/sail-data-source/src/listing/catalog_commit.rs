@@ -14,9 +14,8 @@ use datafusion_common::{
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::buffered::BufWriter;
-use object_store::path::{Path, PathPart};
+use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use percent_encoding::percent_decode_str;
 use regex::Regex;
 use sail_cache::scope::ListingCacheInvalidation;
 use sail_catalog::error::CatalogError;
@@ -433,7 +432,7 @@ pub(crate) async fn prepare_catalog_commit(
         && config.static_partition.iter().all(Option::is_some);
     if written_partitions.is_empty()
         && is_full_static
-        && !matches!(overwrite, FileWriteOverwriteMode::Dynamic(_))
+        && !matches!(overwrite, FileWriteOverwriteMode::Dynamic)
     {
         let values: Vec<String> = config
             .static_partition
@@ -967,7 +966,7 @@ pub(crate) async fn prepare_catalog_commit(
         };
         match overwrite {
             FileWriteOverwriteMode::None => {}
-            FileWriteOverwriteMode::Static { .. } | FileWriteOverwriteMode::Dynamic(_) => {
+            FileWriteOverwriteMode::Dynamic => {
                 for (store_url, dir) in resolved_written_dirs.values() {
                     insert_clear_dir(store_url.clone(), dir.clone())?;
                 }
@@ -977,15 +976,26 @@ pub(crate) async fn prepare_catalog_commit(
                         insert_clear_dir(store_url, dir)?;
                     }
                 }
-                // Path readers can see older spellings of the same partition under the table
-                // root even when the catalog points to a custom location.
-                let dirs = written_partitions.values().map(|(dir, _)| dir.clone());
-                for dir in overwrite
-                    .partition_directories(table_store.as_ref(), table_path, dirs)
-                    .await?
-                {
-                    insert_clear_dir(table_store_url.clone(), dir)?;
+            }
+            FileWriteOverwriteMode::Static { prefix } => {
+                for (store_url, dir) in resolved_written_dirs.values() {
+                    insert_clear_dir(store_url.clone(), dir.clone())?;
                 }
+                for &dropped_idx in &to_drop_indices {
+                    if let Some(location) = &existing_partitions[dropped_idx].location {
+                        let (store_url, dir) = parse_store_and_path(location)?;
+                        insert_clear_dir(store_url, dir)?;
+                    }
+                }
+                // Clear the default static partition directory as well as any custom location
+                // so stale files under the table root do not remain visible to path readers.
+                // Untouched partitions owning the default path are still protected below.
+                let static_target = if prefix.as_ref().is_empty() {
+                    table_path.clone()
+                } else {
+                    join_raw_path(table_path, prefix.as_ref())?
+                };
+                insert_clear_dir(table_store_url.clone(), static_target)?;
             }
             FileWriteOverwriteMode::Full => {
                 insert_clear_dir(table_store_url.clone(), table_path.clone())?;
@@ -1905,23 +1915,10 @@ pub(crate) fn parse_partition_values(
         .into_iter()
         .zip(partition_columns)
         .map(|(segment, column)| {
-            let escaped_prefix = format!("{}=", escape_path_name(column));
-            let legacy_prefix = PathPart::from(format!("{column}="));
-            let raw_value = if let Some(rest) = segment.strip_prefix(escaped_prefix.as_str()) {
-                rest
-            } else if let Some(rest) = segment.strip_prefix(legacy_prefix.as_ref()) {
-                rest
-            } else if let Some((_, rest)) = segment.split_once('=') {
-                rest
-            } else {
-                return internal_err!(
-                    "invalid Hive partition segment '{segment}' in '{partition_path}'"
-                );
+            let Some(raw) = sail_common::utils::hive_partition::partition_value_for_column(segment, column, true) else {
+                return internal_err!("invalid Hive partition segment '{segment}' for column '{column}' in '{partition_path}'");
             };
-            let decoded = percent_decode_str(raw_value).decode_utf8().map_err(|e| {
-                exec_datafusion_err!("invalid UTF-8 in partition segment '{segment}': {e}")
-            })?;
-            Ok(decoded.into_owned())
+            Ok(sail_common::utils::hive_partition::unescape_path_name(raw).into_owned())
         })
         .collect()
 }
@@ -2108,7 +2105,7 @@ mod tests {
     #[test]
     fn parse_partition_values_preserves_equals_and_special_chars_in_column_name() {
         let cols = vec!["a=b".to_string(), "x/y=z".to_string()];
-        let parsed = parse_partition_values("a=b=west/x%2Fy=z=1%2F2=3", &cols).unwrap();
+        let parsed = parse_partition_values("a%3Db=west/x%2Fy%3Dz=1%2F2%3D3", &cols).unwrap();
         assert_eq!(parsed, vec!["west".to_string(), "1/2=3".to_string()]);
     }
 

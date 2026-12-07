@@ -294,7 +294,7 @@ async fn plan_file_write(
             || catalog_commit.is_some()
             || matches!(
                 overwrite,
-                FileWriteOverwriteMode::Static { .. } | FileWriteOverwriteMode::Dynamic(_)
+                FileWriteOverwriteMode::Static { .. } | FileWriteOverwriteMode::Dynamic
             ));
     // Partition columns reach the DataFusion file sink as strings, which keep no ordering, so only
     // an unpartitioned input hands its ordering on. Formats that write the table directory keep
