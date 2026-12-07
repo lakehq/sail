@@ -106,7 +106,9 @@ pub fn partition_value_for_column<'a>(
     case_sensitive: bool,
 ) -> Option<&'a str> {
     if !column.contains('%')
-        && let Some(value) = segment.strip_prefix(column).and_then(|s| s.strip_prefix('='))
+        && let Some(value) = segment
+            .strip_prefix(column)
+            .and_then(|s| s.strip_prefix('='))
     {
         return Some(value);
     }

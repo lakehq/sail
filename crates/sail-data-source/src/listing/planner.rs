@@ -678,28 +678,25 @@ async fn list_files_for_scan<'a>(
                     .boxed();
                 return Ok(files);
             }
+            // Exclude sidecars and hidden files before interpreting their parent directories.
+            let include_file = move |location: &object_store::path::Path| {
+                (!direct_only || is_direct_input(table_path, location))
+                    && !location.filename().is_some_and(is_metadata_file)
+                    && (!partition_directories_only
+                        || in_partition_directories(table_path, location))
+                    && !has_hidden_path_component(table_path, location)
+                    && matches_path_glob_filter(path_glob_filter, location)
+            };
             let files = pruned_partition_list_with_fields(
                 listing_ctx,
                 store_ref,
                 table_path,
                 listing_filters,
-                "",
+                include_file,
                 listing_fields,
                 partition_time_zone,
             )
             .await?;
-            // Apply listing-level file-name filters so scans agree with `inputFiles` and sampling.
-            let files = files.try_filter(move |file| {
-                let location = &file.object_meta.location;
-                futures::future::ready(
-                    (!direct_only || is_direct_input(table_path, location))
-                        && !location.filename().is_some_and(is_metadata_file)
-                        && (!partition_directories_only
-                            || in_partition_directories(table_path, location))
-                        && !has_hidden_path_component(table_path, location)
-                        && matches_path_glob_filter(path_glob_filter, location),
-                )
-            });
             let files = if let Some(schema) = partition_schema {
                 files
                     .try_filter_map(move |mut file| async move {

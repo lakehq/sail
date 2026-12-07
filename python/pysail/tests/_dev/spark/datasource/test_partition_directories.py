@@ -356,3 +356,13 @@ def test_external_empty_string_partition(spark, tmp_path):
         directory.mkdir()
         (directory / "part.json").write_text('{"id":1}', encoding="utf-8")
     assert sorted(spark.read.json(str(tmp_path)).select("k").collect()) == [("",), ("ok",)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Ordinary Sail scans skip excluded files before casting partition keys")
+def test_partition_filter_ignores_excluded_files(spark, tmp_path):
+    for key, name in [("1", "keep.json"), ("bad", "ignore.txt")]:
+        directory = tmp_path / f"k={key}"
+        directory.mkdir()
+        (directory / name).write_text('{"id":1}', encoding="utf-8")
+    df = spark.read.option("pathGlobFilter", "*.json").schema("id INT, k INT").json(str(tmp_path))
+    assert df.where("k = 1").collect() == [(1, 1)]

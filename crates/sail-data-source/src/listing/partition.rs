@@ -825,6 +825,23 @@ pub(super) fn parse_partition_value(
     time_zone: Option<&str>,
 ) -> Result<ScalarValue> {
     let ty = field.data_type();
+    match ty {
+        DataType::Dictionary(key, inner) => {
+            let inner = field.clone().with_data_type(inner.as_ref().clone());
+            let value = parse_partition_value(value, &inner, time_zone)?;
+            return Ok(ScalarValue::Dictionary(key.clone(), Box::new(value)));
+        }
+        DataType::RunEndEncoded(ends, values) => {
+            let inner = field.clone().with_data_type(values.data_type().clone());
+            let value = parse_partition_value(value, &inner, time_zone)?;
+            return Ok(ScalarValue::RunEndEncoded(
+                Arc::clone(ends),
+                Arc::clone(values),
+                Box::new(value),
+            ));
+        }
+        _ => {}
+    }
     if matches!(
         ty,
         DataType::Binary
@@ -1093,6 +1110,27 @@ mod tests {
             Err(datafusion_common::DataFusionError::Plan(message))
                 if message.contains("Conflicting partition directory structures")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_encoded_partition_types() -> Result<()> {
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
+        let values = Arc::new(Field::new("values", dictionary, true));
+        let field = Field::new(
+            "k",
+            DataType::RunEndEncoded(ends.clone(), values.clone()),
+            true,
+        );
+        let expected = ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(ScalarValue::from("a%2Fb")),
+        );
+        assert_eq!(
+            parse_partition_value("a%252Fb", &field, None)?,
+            ScalarValue::RunEndEncoded(ends, values, Box::new(expected))
+        );
         Ok(())
     }
 

@@ -118,23 +118,13 @@ pub async fn pruned_partition_list<'a>(
     store: &'a dyn ObjectStore,
     table_path: &'a ListingTableUrl,
     filters: &'a [Expr],
-    file_extension: &'a str,
     partition_cols: &'a [(String, DataType)],
 ) -> Result<BoxStream<'a, Result<PartitionedFile>>> {
     let fields: Vec<FieldRef> = partition_cols
         .iter()
         .map(|(n, d)| Arc::new(arrow::datatypes::Field::new(n, d.clone(), true)))
         .collect();
-    pruned_partition_list_inner(
-        ctx,
-        store,
-        table_path,
-        filters,
-        file_extension,
-        fields,
-        None,
-    )
-    .await
+    pruned_partition_list_inner(ctx, store, table_path, filters, |_| true, fields, None).await
 }
 
 /// Discover the partitions on the given path and prune out files that belong to irrelevant
@@ -145,7 +135,7 @@ pub async fn pruned_partition_list_with_fields<'a>(
     store: &'a dyn ObjectStore,
     table_path: &'a ListingTableUrl,
     filters: &'a [Expr],
-    file_extension: &'a str,
+    include_file: impl Fn(&Path) -> bool + Send + Sync + 'a,
     partition_fields: &'a [FieldRef],
     partition_time_zone: Option<&'a str>,
 ) -> Result<BoxStream<'a, Result<PartitionedFile>>> {
@@ -158,7 +148,7 @@ pub async fn pruned_partition_list_with_fields<'a>(
         store,
         table_path,
         filters,
-        file_extension,
+        include_file,
         fields,
         partition_time_zone,
     )
@@ -170,16 +160,18 @@ async fn pruned_partition_list_inner<'a>(
     store: &'a dyn ObjectStore,
     table_path: &'a ListingTableUrl,
     filters: &'a [Expr],
-    file_extension: &'a str,
+    include_file: impl Fn(&Path) -> bool + Send + Sync + 'a,
     partition_fields: Vec<FieldRef>,
     partition_time_zone: Option<&'a str>,
 ) -> Result<BoxStream<'a, Result<PartitionedFile>>> {
     // Even plain ASCII keys can have escaped spellings, and typed values may
     // have leading zeros. Apply filters after parsing the discovered paths.
     let objects = table_path
-        .list_prefixed_files(ctx, store, None, file_extension)
+        .list_prefixed_files(ctx, store, None, "")
         .await?
-        .try_filter(|object_meta| futures::future::ready(object_meta.size > 0));
+        .try_filter(move |object_meta| {
+            futures::future::ready(object_meta.size > 0 && include_file(&object_meta.location))
+        });
 
     if partition_fields.is_empty() {
         assert_or_internal_err!(
@@ -423,7 +415,7 @@ mod tests {
             let state = SessionContext::new().state();
             let filter = col("k").eq(lit(query_val));
             let files: Vec<PartitionedFile> =
-                pruned_partition_list(&state, &store, &url, &[filter], "", &cols)
+                pruned_partition_list(&state, &store, &url, &[filter], &cols)
                     .await?
                     .try_collect()
                     .await?;
@@ -443,7 +435,7 @@ mod tests {
         let state = SessionContext::new().state();
         let null_filter = col("k").is_null();
         let null_files: Vec<PartitionedFile> =
-            pruned_partition_list(&state, &store, &url, &[null_filter], "", &cols)
+            pruned_partition_list(&state, &store, &url, &[null_filter], &cols)
                 .await?
                 .try_collect()
                 .await?;
@@ -458,7 +450,7 @@ mod tests {
         let state = SessionContext::new().state();
         let empty_filter = col("k").eq(lit(""));
         let empty_files: Vec<PartitionedFile> =
-            pruned_partition_list(&state, &store, &url, &[empty_filter], "", &cols)
+            pruned_partition_list(&state, &store, &url, &[empty_filter], &cols)
                 .await?
                 .try_collect()
                 .await?;
@@ -478,7 +470,7 @@ mod tests {
         let int_cols = vec![("year".to_string(), DataType::Int32)];
         let int_filter = col("year").eq(lit(2026_i32));
         let int_files: Vec<PartitionedFile> =
-            pruned_partition_list(&cold_state, &int_store, &url, &[int_filter], "", &int_cols)
+            pruned_partition_list(&cold_state, &int_store, &url, &[int_filter], &int_cols)
                 .await?
                 .try_collect()
                 .await?;
@@ -532,7 +524,7 @@ mod tests {
             let state = SessionContext::new().state();
             let filter = col("k").eq(lit(logical_val));
             let files: Vec<PartitionedFile> =
-                pruned_partition_list(&state, &store, &url, &[filter], "", &cols)
+                pruned_partition_list(&state, &store, &url, &[filter], &cols)
                     .await?
                     .try_collect()
                     .await?;
@@ -558,17 +550,11 @@ mod tests {
         let state = SessionContext::new().state();
         let escaped_cols = vec![("a=b".to_string(), DataType::Utf8)];
         let escaped_filter = col("a=b").eq(lit("x/y"));
-        let escaped_files: Vec<PartitionedFile> = pruned_partition_list(
-            &state,
-            &col_store,
-            &url,
-            &[escaped_filter],
-            "",
-            &escaped_cols,
-        )
-        .await?
-        .try_collect()
-        .await?;
+        let escaped_files: Vec<PartitionedFile> =
+            pruned_partition_list(&state, &col_store, &url, &[escaped_filter], &escaped_cols)
+                .await?
+                .try_collect()
+                .await?;
         assert_eq!(col_store.take_list_prefixes(), vec![Some(base)]);
         assert_eq!(escaped_files.len(), 1);
         assert_eq!(
@@ -605,7 +591,7 @@ mod tests {
         let cols = vec![("k".to_string(), DataType::Utf8)];
         let filter = col("k").eq(lit(DEFAULT_PARTITION_NAME));
         let files: Vec<PartitionedFile> =
-            pruned_partition_list(&state, &store, &url, &[filter], "", &cols)
+            pruned_partition_list(&state, &store, &url, &[filter], &cols)
                 .await?
                 .try_collect()
                 .await?;
@@ -637,7 +623,7 @@ mod tests {
             &store,
             &url,
             &[],
-            "",
+            |_| true,
             &fields,
             Some("Asia/Tokyo"),
         )
