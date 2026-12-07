@@ -629,7 +629,10 @@ pub async fn list_all_files<'a>(
                 };
                 if let Some(res) = cache.get(&key) {
                     debug!("Hit list all files cache");
-                    futures::stream::iter(res.files.as_ref().clone().into_iter().map(Ok)).boxed()
+                    let files = res.files;
+                    futures::stream::iter(0..files.len())
+                        .map(move |index| Ok(files[index].clone()))
+                        .boxed()
                 } else {
                     let moka_fill = ctx
                         .config()
