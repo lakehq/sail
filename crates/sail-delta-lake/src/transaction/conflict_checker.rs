@@ -399,11 +399,11 @@ impl<'a> ConflictChecker<'a> {
         else {
             return Ok(());
         };
-        let snapshot_clustered = read_snapshot
+        let is_clustered = read_snapshot
             .protocol()
-            .supports_writer_feature(&TableFeature::Clustering);
-        let effective_clustered = protocol.supports_writer_feature(&TableFeature::Clustering);
-        let local_adds_files_to_clustered_table = (snapshot_clustered || effective_clustered)
+            .supports_writer_feature(&TableFeature::Clustering)
+            || protocol.supports_writer_feature(&TableFeature::Clustering);
+        let local_adds_files_to_clustered_table = is_clustered
             && self
                 .txn_info
                 .actions
@@ -418,6 +418,11 @@ impl<'a> ConflictChecker<'a> {
         let Some(operation) = self.operation else {
             return Ok(());
         };
+        if is_clustered && matches!(operation, DeltaOperation::Create { .. }) {
+            return Err(CommitConflictError::ConcurrentDomainMetadata(
+                CLUSTERING_DOMAIN_NAME.to_string(),
+            ));
+        }
         let Ok(schema) = metadata.parse_schema() else {
             return Err(CommitConflictError::ConcurrentDomainMetadata(
                 CLUSTERING_DOMAIN_NAME.to_string(),

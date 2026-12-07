@@ -305,6 +305,33 @@ mod tests {
             "{err:?}"
         );
 
+        // Retrying empty CREATE TABLE after stripping Protocol/Metadata must still conflict with
+        // a concurrent delta.clustering update.
+        let stripped_create_op = DeltaOperation::Create {
+            mode: SaveMode::ErrorIfExists,
+            location: "memory:///".to_string(),
+            protocol: Box::new(protocol.clone()),
+            metadata: Box::new(metadata.clone()),
+        };
+        let stripped_create_txn =
+            TransactionInfo::try_new(&snapshot, &[], stripped_create_op.read_whole_table())?;
+        let err = ConflictChecker::new(
+            stripped_create_txn,
+            winning_clustering_update(),
+            Some(&stripped_create_op),
+        )
+        .check_conflicts()
+        .err()
+        .ok_or_else(|| DeltaError::generic("expected ConcurrentDomainMetadata error"))?;
+        assert!(
+            matches!(
+                err,
+                CommitConflictError::ConcurrentDomainMetadata(ref d)
+                    if d == CLUSTERING_DOMAIN_NAME
+            ),
+            "{err:?}"
+        );
+
         // Pure Remove-only commit neither adds files nor emits delta.clustering, so it is allowed.
         let remove_actions = vec![CommitAction::Remove(
             Add {
