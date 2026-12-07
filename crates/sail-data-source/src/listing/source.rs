@@ -38,7 +38,9 @@ use crate::listing::partition::{
 };
 use crate::listing::partition_write::append_partition_directory;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, RegisteredReadOptions};
-use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
+use crate::listing::utils::{
+    SamplePartitions, SchemaSampling, rewrite_unsupported_fields, sample_listing_files,
+};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
 use crate::url::{
     PathGlobFilter, resolve_catalog_read_urls, resolve_catalog_writer_url,
@@ -267,8 +269,13 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             path_glob_filter.as_ref(),
             partition_directories_only,
             base_path.as_ref(),
-            recursive,
-            false,
+            if recursive {
+                SamplePartitions::Recursive
+            } else {
+                SamplePartitions::Discover {
+                    declared: &partition_by,
+                }
+            },
             sampling,
         )
         .await?;
@@ -280,15 +287,16 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         let reconcile_physical = !matches!(T::name(), "parquet" | "arrow" | "avro")
             && (!read_case_sensitive || positional_partitions);
         let has_explicit_schema = explicit_schema.is_some();
-        let physical =
-            if has_explicit_schema && (reconcile_physical || discovery.has_ambiguous_names()) {
-                read_format
-                    .infer_schema(ctx, &sampled_files, compression)
-                    .await
-                    .ok()
-            } else {
-                None
-            };
+        let physical = if has_explicit_schema
+            && (reconcile_physical || discovery.has_ambiguous_names(&partition_by))
+        {
+            read_format
+                .infer_schema(ctx, &sampled_files, compression)
+                .await
+                .ok()
+        } else {
+            None
+        };
         let inferred = discovery.fields(
             base_path.as_ref(),
             explicit_schema.as_ref(),

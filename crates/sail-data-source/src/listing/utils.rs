@@ -353,6 +353,13 @@ pub enum SchemaSampling {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SamplePartitions<'a> {
+    Discover { declared: &'a [String] },
+    Recursive,
+    Registered,
+}
+
 /// Collect the files needed for schema and compression inference. Bounded samples are per
 /// original input, and partition discovery examines every leaf directory below basePath.
 pub(super) async fn sample_listing_files<'a>(
@@ -361,8 +368,7 @@ pub(super) async fn sample_listing_files<'a>(
     path_glob_filter: Option<&PathGlobFilter>,
     partition_directories_only: bool,
     base_path: Option<&BasePathOptions>,
-    recursive: bool,
-    registered: bool,
+    partitions: SamplePartitions<'_>,
     sampling: SchemaSampling,
 ) -> Result<(Vec<ListingFileSample<'a>>, PartitionDiscovery)> {
     const SAMPLE_SIZE: usize = 10;
@@ -370,6 +376,10 @@ pub(super) async fn sample_listing_files<'a>(
     let all_files = merge || sampling == SchemaSampling::MultilineCsv;
     let directory_order =
         sampling == SchemaSampling::MultilineCsv && uses_directory_listing(ctx, inputs)?;
+    let declared = match partitions {
+        SamplePartitions::Discover { declared } => declared,
+        SamplePartitions::Recursive | SamplePartitions::Registered => &[],
+    };
     let mut discovery = PartitionDiscovery::default();
     let mut samples = Vec::new();
     let mut direct_samples = Vec::new();
@@ -386,7 +396,7 @@ pub(super) async fn sample_listing_files<'a>(
         let mut has_direct_file = false;
         'roots: for url in roots {
             let start = objects.len();
-            let mut files = if registered {
+            let mut files = if matches!(partitions, SamplePartitions::Registered) {
                 list_partition_files(url, store.as_ref(), None).await?
             } else {
                 list_all_files(url, ctx, store.as_ref(), None, partition_directories_only).await?
@@ -401,7 +411,10 @@ pub(super) async fn sample_listing_files<'a>(
                     // Even empty and filtered files participate in partition discovery.
                     discovery.observe(url, &file.location, Some(base))?
                 } else {
-                    if !recursive && !registered && selected && file.size > 0 {
+                    if matches!(partitions, SamplePartitions::Discover { .. })
+                        && selected
+                        && file.size > 0
+                    {
                         discovery.observe(url, &file.location, None)?;
                     }
                     true
@@ -452,7 +465,7 @@ pub(super) async fn sample_listing_files<'a>(
                 if base_path.is_none()
                     && !all_files
                     && objects.len() == SAMPLE_SIZE
-                    && !discovery.has_ambiguous_names()
+                    && !discovery.has_ambiguous_names(declared)
                 {
                     break 'roots;
                 }
@@ -1447,6 +1460,41 @@ mod tests {
             assert_eq!(merged.field(i).name(), &format!("col_{i}"));
         }
         assert_eq!(merged.field(NUM_COLS).name(), "extra_col");
+    }
+
+    #[tokio::test]
+    async fn declared_partition_names_bound_legacy_directory_sampling() -> Result<()> {
+        let ctx = SessionContext::new();
+        let root = ListingTableUrl::parse("memory://bucket/table/")?;
+        let store = Arc::new(InMemory::new());
+        for index in 0..10 {
+            let path = Path::from(format!("table/k=tenant={index}/row.json"));
+            store.put(&path, PutPayload::from_static(b"{}")).await?;
+        }
+        ctx.runtime_env()
+            .register_object_store(root.get_url(), store);
+        // The second alternative fails if discovery continues after filling the sample.
+        let inputs = [vec![
+            root,
+            ListingTableUrl::parse("memory://bucket/missing.json")?,
+        ]];
+        let declared = ["k".to_owned()];
+        let (samples, discovery) = sample_listing_files(
+            &ctx.state(),
+            &inputs,
+            None,
+            false,
+            None,
+            SamplePartitions::Discover {
+                declared: &declared,
+            },
+            SchemaSampling::Sample,
+        )
+        .await?;
+        assert_eq!(samples[0].objects.len(), 10);
+        assert!(discovery.has_ambiguous_names(&[]));
+        assert!(!discovery.has_ambiguous_names(&declared));
+        Ok(())
     }
 
     #[tokio::test]
