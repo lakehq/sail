@@ -10,13 +10,16 @@ use arrow::datatypes::DataType;
 use arrow::datatypes::{FieldRef, Metadata};
 use arrow::record_batch::RecordBatch;
 use datafusion::catalog::Session;
-use datafusion::physical_expr::create_physical_expr;
-use datafusion_common::{DFSchema, Result, TableReference, assert_or_internal_err};
+use datafusion::execution::cache::TableScopedPath;
+use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
+use datafusion_common::{
+    DFSchema, Result, ScalarValue, TableReference, assert_or_internal_err, internal_datafusion_err,
+};
 use datafusion_datasource::{FileExtensions, ListingTableUrl, PartitionedFile};
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion_expr::{Expr, lit, utils};
-use futures::stream::BoxStream;
+use datafusion_expr::{BinaryExpr, Expr, Operator, utils};
+use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::path::Path;
@@ -35,39 +38,148 @@ pub fn filter_partitioned_file(
     filters: &[Expr],
     df_schema: &DFSchema,
 ) -> Result<Option<PartitionedFile>> {
-    if pf.partition_values.is_empty() && !filters.is_empty() {
-        return Ok(None);
-    } else if filters.is_empty() {
+    let Some(filter) = utils::conjunction(filters.iter().cloned()) else {
         return Ok(Some(pf));
+    };
+    if pf.partition_values.is_empty() {
+        return Ok(None);
     }
-
-    let arrays = pf
-        .partition_values
-        .iter()
-        .map(|v| v.to_array())
-        .collect::<Result<_, _>>()?;
-
-    let batch = RecordBatch::try_new(Arc::clone(df_schema.inner()), arrays)?;
-
-    let filter = utils::conjunction(filters.iter().cloned()).unwrap_or_else(|| lit(true));
-    let props = ExecutionProps::new();
     let expr = create_physical_expr(
         &filter,
         df_schema,
-        &props,
+        &ExecutionProps::new(),
         &PhysicalPlanningContext::default(),
     )?;
+    Ok(partition_values_match(&pf.partition_values, df_schema, expr.as_ref())?.then_some(pf))
+}
 
-    // Since we're only operating on a single file, our batch and resulting "array" holds only one
-    // value indicating if the input file matches the provided filters. A NULL is not a match:
-    // a null partition value makes that reachable, as `part = 1` is NULL for a null partition.
-    let matches = expr.evaluate(&batch)?.into_array(1)?;
-    let matches = matches.as_boolean();
-    if matches.is_valid(0) && matches.value(0) {
-        return Ok(Some(pf));
+fn partition_values_match(
+    values: &[ScalarValue],
+    schema: &DFSchema,
+    expr: &dyn PhysicalExpr,
+) -> Result<bool> {
+    let arrays = values
+        .iter()
+        .map(ScalarValue::to_array)
+        .collect::<Result<_>>()?;
+    let batch = RecordBatch::try_new(Arc::clone(schema.inner()), arrays)?;
+    let result = expr.evaluate(&batch)?.into_array(1)?;
+    let result = result.as_boolean();
+    Ok(result.is_valid(0) && result.value(0))
+}
+
+fn equality_column(expr: &Expr) -> Option<&str> {
+    let column = match expr {
+        Expr::IsNull(inner) => inner.as_ref(),
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Eq | Operator::IsNotDistinctFrom,
+            right,
+        }) => match (left.as_ref(), right.as_ref()) {
+            (column, Expr::Literal(_, _)) | (Expr::Literal(_, _), column) => column,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match column {
+        Expr::Column(column) => Some(&column.name),
+        _ => None,
+    }
+}
+
+/// Find the physical spellings of each leading equality key without listing files in
+/// unrelated partitions. A full cached listing already contains the directory snapshot.
+async fn matching_partition_prefixes(
+    ctx: &dyn Session,
+    store: &dyn ObjectStore,
+    table: &ListingTableUrl,
+    fields: &[FieldRef],
+    filters: &[Expr],
+    options: &BasePathOptions,
+    null_name: &str,
+) -> Result<Vec<Option<Path>>> {
+    let predicates = filters
+        .iter()
+        .flat_map(utils::split_conjunction)
+        .filter_map(|expr| equality_column(expr).map(|column| (column, expr)))
+        .collect::<std::collections::HashMap<_, _>>();
+    if !table.is_collection()
+        || fields
+            .first()
+            .is_none_or(|field| !predicates.contains_key(field.name().as_str()))
+    {
+        return Ok(vec![None]);
+    }
+    if ctx
+        .runtime_env()
+        .cache_manager
+        .get_list_files_cache()
+        .is_some_and(|cache| {
+            cache.contains_key(&TableScopedPath {
+                table: table.get_table_ref().clone(),
+                path: table.prefix().clone(),
+            })
+        })
+    {
+        return Ok(vec![None]);
     }
 
-    Ok(None)
+    let mut parents = vec![table.prefix().clone()];
+    for field in fields {
+        let Some(predicate) = predicates.get(field.name().as_str()) else {
+            break;
+        };
+        let schema =
+            DFSchema::from_unqualified_fields(vec![Arc::clone(field)].into(), Metadata::new())?;
+        let expr = create_physical_expr(
+            predicate,
+            &schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )?;
+        let mut matches = Vec::new();
+        for parent in parents {
+            let listing = match store.list_with_delimiter(Some(&parent)).await {
+                Ok(listing) => listing,
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(
+                    object_store::Error::NotSupported { .. }
+                    | object_store::Error::NotImplemented { .. },
+                ) => return Ok(vec![None]),
+                Err(error) => return Err(error.into()),
+            };
+            for dir in listing.common_prefixes {
+                let Some(raw) = dir
+                    .filename()
+                    .and_then(|part| partition_value_for_column(part, field.name(), true))
+                else {
+                    continue;
+                };
+                // A directory can contain only excluded files. Defer cast errors until a file is selected.
+                let keep = match cast_partition_value_with_null_name(options, raw, field, null_name)
+                {
+                    Ok(value) => partition_values_match(&[value], &schema, expr.as_ref())?,
+                    Err(_) => true,
+                };
+                if keep {
+                    matches.push(dir);
+                }
+            }
+        }
+        parents = matches;
+    }
+    parents
+        .into_iter()
+        .map(|dir| {
+            let parts = dir.prefix_match(table.prefix()).ok_or_else(|| {
+                internal_datafusion_err!(
+                    "partition directory {dir} outside table prefix {}",
+                    table.prefix()
+                )
+            })?;
+            Ok(Some(Path::from_iter(parts)))
+        })
+        .collect()
 }
 
 /// Returns `Ok(None)` when the file is not inside a valid partition path
@@ -164,59 +276,64 @@ async fn pruned_partition_list_inner<'a>(
     partition_fields: Vec<FieldRef>,
     partition_time_zone: Option<&'a str>,
 ) -> Result<BoxStream<'a, Result<PartitionedFile>>> {
-    // Even plain ASCII keys can have escaped spellings, and typed values may
-    // have leading zeros. Apply filters after parsing the discovered paths.
-    let objects = table_path
-        .list_prefixed_files(ctx, store, None, "")
-        .await?
-        .try_filter(move |object_meta| {
-            futures::future::ready(object_meta.size > 0 && include_file(&object_meta.location))
-        });
-
+    let selected = move |object: &ObjectMeta| {
+        futures::future::ready(object.size > 0 && include_file(&object.location))
+    };
     if partition_fields.is_empty() {
         assert_or_internal_err!(
             filters.is_empty(),
             "Got partition filters for unpartitioned table {}",
             table_path
         );
-
-        // if no partition col => list all the files
-        Ok(objects
+        return Ok(table_path
+            .list_prefixed_files(ctx, store, None, "")
+            .await?
+            .try_filter(selected)
             .try_filter_map(|object_meta| {
                 futures::future::ready(object_meta_to_partitioned_file(
                     object_meta,
                     table_path.get_table_ref().as_ref(),
                 ))
             })
-            .boxed())
-    } else {
-        let df_schema = DFSchema::from_unqualified_fields(
-            partition_fields.iter().cloned().collect(),
-            Metadata::new(),
-        )?;
-        let options = resolve_partition_read_options(ctx, partition_time_zone)?;
-
-        let null_partition_name = ctx
-            .config_options()
-            .execution
-            .listing_table_hive_default_partition_name
-            .as_str();
-
-        Ok(objects
-            .try_filter_map(move |object_meta| {
-                futures::future::ready(try_into_partitioned_file(
-                    object_meta,
-                    &partition_fields,
-                    table_path,
-                    &options,
-                    null_partition_name,
-                ))
-            })
-            .try_filter_map(move |pf| {
-                futures::future::ready(filter_partitioned_file(pf, filters, &df_schema))
-            })
-            .boxed())
+            .boxed());
     }
+    let schema = DFSchema::from_unqualified_fields(
+        partition_fields.iter().cloned().collect(),
+        Metadata::new(),
+    )?;
+    let options = resolve_partition_read_options(ctx, partition_time_zone)?;
+    let null_name = ctx
+        .config_options()
+        .execution
+        .listing_table_hive_default_partition_name
+        .as_str();
+    let prefixes = matching_partition_prefixes(
+        ctx,
+        store,
+        table_path,
+        &partition_fields,
+        filters,
+        &options,
+        null_name,
+    )
+    .await?;
+    Ok(stream::iter(prefixes)
+        .then(move |prefix| table_path.list_prefixed_files(ctx, store, prefix, ""))
+        .try_flatten()
+        .try_filter(selected)
+        .try_filter_map(move |object_meta| {
+            futures::future::ready(try_into_partitioned_file(
+                object_meta,
+                &partition_fields,
+                table_path,
+                &options,
+                null_name,
+            ))
+        })
+        .try_filter_map(move |pf| {
+            futures::future::ready(filter_partitioned_file(pf, filters, &schema))
+        })
+        .boxed())
 }
 
 fn object_meta_to_partitioned_file(
@@ -276,7 +393,7 @@ mod tests {
     use bytes::Bytes;
     use datafusion::prelude::SessionContext;
     use datafusion_common::ScalarValue;
-    use datafusion_expr::col;
+    use datafusion_expr::{col, lit};
     use futures::stream::BoxStream;
     use object_store::memory::InMemory;
     use object_store::path::PathPart;
@@ -371,10 +488,6 @@ mod tests {
             &self,
             prefix: Option<&Path>,
         ) -> object_store::Result<ListResult> {
-            self.list_prefixes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(prefix.cloned());
             self.inner.list_with_delimiter(prefix).await
         }
 
@@ -389,7 +502,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_partition_filters_use_a_single_table_listing() -> Result<()> {
+    async fn test_equality_filters_list_files_only_under_matching_directories() -> Result<()> {
         let store = CountingStore::new();
         let base = Path::from("table");
         for val in [
@@ -410,7 +523,7 @@ mod tests {
         let url = ListingTableUrl::parse("memory:///table/")?;
         let cols = vec![("k".to_string(), DataType::Utf8)];
 
-        // Decoded values are filtered using the table listing.
+        // Only matching directories need recursive file listings.
         for query_val in ["\u{65e5}\u{672c}", "a@b.com"] {
             let state = SessionContext::new().state();
             let filter = col("k").eq(lit(query_val));
@@ -421,7 +534,11 @@ mod tests {
                     .await?;
             assert_eq!(
                 store.take_list_prefixes(),
-                vec![Some(base.clone())],
+                vec![Some(append_partition_directory(
+                    base.clone(),
+                    "k",
+                    &get_partition_value_string(Some(query_val))
+                )?)],
                 "list prefix for {query_val}"
             );
             assert_eq!(files.len(), 1, "matched files for {query_val}");
@@ -439,14 +556,21 @@ mod tests {
                 .await?
                 .try_collect()
                 .await?;
-        assert_eq!(store.take_list_prefixes(), vec![Some(base.clone())]);
+        assert_eq!(
+            store.take_list_prefixes(),
+            vec![Some(append_partition_directory(
+                base.clone(),
+                "k",
+                DEFAULT_PARTITION_NAME
+            )?)]
+        );
         assert_eq!(null_files.len(), 1);
         assert_eq!(
             null_files[0].partition_values,
             vec![ScalarValue::Utf8(None)]
         );
 
-        // `WHERE k = ''` skips prefix pruning and matches 0 files (`NULL = ''` is false).
+        // No directory matches the empty string.
         let state = SessionContext::new().state();
         let empty_filter = col("k").eq(lit(""));
         let empty_files: Vec<PartitionedFile> =
@@ -454,12 +578,12 @@ mod tests {
                 .await?
                 .try_collect()
                 .await?;
-        assert_eq!(store.take_list_prefixes(), vec![Some(base.clone())]);
+        assert!(store.take_list_prefixes().is_empty());
         assert!(empty_files.is_empty());
 
         // Integer predicates use the parsed partition values.
         let int_store = CountingStore::new();
-        for year in ["2025", "2026"] {
+        for year in ["2025", "02026", "2026"] {
             let dir = append_partition_directory(base.clone(), "year", year)?;
             int_store
                 .put(&dir.join("part-0.parquet"), PutPayload::from_static(b"y"))
@@ -474,8 +598,16 @@ mod tests {
                 .await?
                 .try_collect()
                 .await?;
-        assert_eq!(int_store.take_list_prefixes(), vec![Some(base)]);
-        assert_eq!(int_files.len(), 1);
+        let mut listed = int_store.take_list_prefixes();
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![
+                Some(base.clone().join("year=02026")),
+                Some(base.join("year=2026"))
+            ]
+        );
+        assert_eq!(int_files.len(), 2);
         assert_eq!(
             int_files[0].partition_values,
             vec![ScalarValue::Int32(Some(2026))]
@@ -530,8 +662,8 @@ mod tests {
                     .await?;
             assert_eq!(
                 store.take_list_prefixes(),
-                vec![Some(base.clone())],
-                "must fall back to table prefix for {raw_segment}"
+                vec![Some(base.clone().join(raw_part(raw_segment)?))],
+                "must list the matching physical spelling {raw_segment}"
             );
             assert_eq!(files.len(), 1, "must match {raw_segment}");
             assert_eq!(
@@ -540,11 +672,14 @@ mod tests {
             );
         }
 
-        // Escaped column name with lowercase hex (`a%3db=x%2fy`) also falls back safely.
+        // Resolve lowercase escapes in both the key and value.
         let col_store = CountingStore::new();
         let dir = base.clone().join(raw_part("a%3db=x%2fy")?);
         col_store
-            .put(&dir.join("part-0.parquet"), PutPayload::from_static(b"x"))
+            .put(
+                &dir.clone().join("part-0.parquet"),
+                PutPayload::from_static(b"x"),
+            )
             .await?;
         col_store.take_list_prefixes();
         let state = SessionContext::new().state();
@@ -555,7 +690,7 @@ mod tests {
                 .await?
                 .try_collect()
                 .await?;
-        assert_eq!(col_store.take_list_prefixes(), vec![Some(base)]);
+        assert_eq!(col_store.take_list_prefixes(), vec![Some(dir)]);
         assert_eq!(escaped_files.len(), 1);
         assert_eq!(
             escaped_files[0].partition_values,

@@ -366,3 +366,17 @@ def test_partition_filter_ignores_excluded_files(spark, tmp_path):
         (directory / name).write_text('{"id":1}', encoding="utf-8")
     df = spark.read.option("pathGlobFilter", "*.json").schema("id INT, k INT").json(str(tmp_path))
     assert df.where("k = 1").collect() == [(1, 1)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Ordinary Sail scans accept legacy Arrow boolean strings")
+def test_overwrite_legacy_boolean_partitions(spark, tmp_path):
+    for value in ("1", "yes", "f"):
+        directory = tmp_path / f"k={value}"
+        directory.mkdir()
+        (directory / "part.json").write_text('{"id":1}', encoding="utf-8")
+    reader = spark.read.schema("id INT, k BOOLEAN")
+    assert sorted(reader.json(str(tmp_path)).collect()) == [(1, False), (1, True), (1, True)]
+    spark.sql("SELECT 2 AS id, true AS k").write.mode("overwrite").option(
+        "partitionOverwriteMode", "dynamic"
+    ).partitionBy("k").json(str(tmp_path))
+    assert sorted(reader.json(str(tmp_path)).collect()) == [(1, False), (2, True)]

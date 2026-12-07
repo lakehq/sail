@@ -2333,7 +2333,6 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
             store.as_ref(),
             &ListingTableUrl::parse("memory:///table/")?,
             &[],
-            "",
             &[("p=1:2".to_string(), read_type.clone())],
         )
         .await?

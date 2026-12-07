@@ -532,6 +532,7 @@ impl PartitionOverwriteOptions {
                     raw,
                     field,
                     self.time_zone.as_deref(),
+                    true,
                 )
                 .ok()
             })

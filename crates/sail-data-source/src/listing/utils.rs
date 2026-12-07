@@ -1480,7 +1480,6 @@ mod tests {
                 &store,
                 &scoped_listing_url(&url, state.session_id()),
                 &[],
-                "",
                 &[],
             )
             .await?
@@ -1721,7 +1720,6 @@ mod tests {
                 task_store.as_ref(),
                 &task_url,
                 &task_filter,
-                "",
                 &task_cols,
             )
             .await?
@@ -1763,7 +1761,6 @@ mod tests {
             store.as_ref(),
             &part_url,
             &filter,
-            "",
             &partition_cols,
         )
         .await?

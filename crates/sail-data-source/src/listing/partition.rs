@@ -47,6 +47,7 @@ pub(super) struct BasePathOptions {
     ansi: bool,
     ignore_invalid_paths: bool,
     value_time_zone: Option<String>,
+    legacy_arrow_booleans: bool,
     local_timestamp_parser: TimestampParser,
 }
 
@@ -161,6 +162,7 @@ pub(super) fn resolve_base_path(
         supports_time: service.is_none() || option("spark.sql.timeType.enabled")?.is_some(),
         validate: boolean("spark.sql.sources.validatePartitionColumns")?,
         ansi: boolean("spark.sql.ansi.enabled")?,
+        legacy_arrow_booleans: false,
         value_time_zone: has_explicit_session_zone.then(|| timezone.to_owned()),
         local_timestamp_parser: TimestampParser::Ltz {
             default_timezone: timezone.to_owned(),
@@ -177,7 +179,9 @@ pub(super) fn resolve_partition_read_options(
         items: vec![("timeZone".to_string(), tz.to_string())],
     });
     let options = option_layer.as_slice();
-    resolve_base_path(ctx, true, options, &[], None)
+    let mut options = resolve_base_path(ctx, true, options, &[], None)?;
+    options.legacy_arrow_booleans = true;
+    Ok(options)
 }
 
 fn directory_names_match(a: &str, b: &str, case_sensitive: bool) -> bool {
@@ -772,7 +776,12 @@ pub(super) fn cast_partition_value_with_null_name(
     if (!null_partition_name.is_empty() && value == null_partition_name) || *ty == DataType::Null {
         return ScalarValue::try_from(ty);
     }
-    let result = parse_partition_value(value, field, options.value_time_zone.as_deref());
+    let result = parse_partition_value(
+        value,
+        field,
+        options.value_time_zone.as_deref(),
+        options.legacy_arrow_booleans,
+    );
     match result {
         Err(_)
             if !options.validate
@@ -823,17 +832,18 @@ pub(super) fn parse_partition_value(
     value: &str,
     field: &Field,
     time_zone: Option<&str>,
+    legacy_arrow_booleans: bool,
 ) -> Result<ScalarValue> {
     let ty = field.data_type();
     match ty {
         DataType::Dictionary(key, inner) => {
             let inner = field.clone().with_data_type(inner.as_ref().clone());
-            let value = parse_partition_value(value, &inner, time_zone)?;
+            let value = parse_partition_value(value, &inner, time_zone, legacy_arrow_booleans)?;
             return Ok(ScalarValue::Dictionary(key.clone(), Box::new(value)));
         }
         DataType::RunEndEncoded(ends, values) => {
             let inner = field.clone().with_data_type(values.data_type().clone());
-            let value = parse_partition_value(value, &inner, time_zone)?;
+            let value = parse_partition_value(value, &inner, time_zone, legacy_arrow_booleans)?;
             return Ok(ScalarValue::RunEndEncoded(
                 Arc::clone(ends),
                 Arc::clone(values),
@@ -875,14 +885,12 @@ pub(super) fn parse_partition_value(
             };
             let micros = parser.parse_unformatted(value)?;
             if *unit == TimeUnit::Nanosecond {
-                let nanos = micros
-                    .checked_mul(1_000)
-                    .and_then(|n| n.checked_add(sub_microsecond_nanos(value)))
-                    .ok_or_else(|| {
-                        plan_datafusion_err!(
-                            "timestamp partition value out of nanosecond range: {value}"
-                        )
-                    })?;
+                let nanos = i128::from(micros) * 1_000 + i128::from(sub_microsecond_nanos(value));
+                let nanos = i64::try_from(nanos).map_err(|_| {
+                    plan_datafusion_err!(
+                        "timestamp partition value out of nanosecond range: {value}"
+                    )
+                })?;
                 Ok(ScalarValue::TimestampNanosecond(Some(nanos), zone.clone()))
             } else {
                 ScalarValue::TimestampMicrosecond(Some(micros), zone.clone()).cast_to(ty)
@@ -893,6 +901,9 @@ pub(super) fn parse_partition_value(
                 .and_then(NaiveDate::try_from)
                 .map_err(|_| plan_datafusion_err!("invalid date partition value: {value}"))?;
             ScalarValue::Date32(Some(Date32Type::from_naive_date(date))).cast_to(ty)
+        }
+        DataType::Boolean if legacy_arrow_booleans => {
+            ScalarValue::try_from_string(decoded.into_owned(), ty)
         }
         DataType::Boolean => boolean_option("boolean partition value", Some(value), false)
             .map(|v| ScalarValue::Boolean(Some(v))),
@@ -1114,6 +1125,29 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_partition_at_nanosecond_bounds() -> Result<()> {
+        let zone = Some(Arc::from("UTC"));
+        let field = Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Nanosecond, zone.clone()),
+            true,
+        );
+        for (value, expected) in [
+            ("1677-09-21 00:12:43.145224192", i64::MIN),
+            ("2262-04-11 23:47:16.854775807", i64::MAX),
+        ] {
+            assert_eq!(
+                parse_partition_value(value, &field, None, false)?,
+                ScalarValue::TimestampNanosecond(Some(expected), zone.clone())
+            );
+        }
+        assert!(
+            parse_partition_value("1677-09-21 00:12:43.145224191", &field, None, false).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn parse_encoded_partition_types() -> Result<()> {
         let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
         let ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
@@ -1128,7 +1162,7 @@ mod tests {
             Box::new(ScalarValue::from("a%2Fb")),
         );
         assert_eq!(
-            parse_partition_value("a%252Fb", &field, None)?,
+            parse_partition_value("a%252Fb", &field, None, true)?,
             ScalarValue::RunEndEncoded(ends, values, Box::new(expected))
         );
         Ok(())
