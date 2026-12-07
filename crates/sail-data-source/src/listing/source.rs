@@ -273,33 +273,37 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         )
         .await?;
         let explicit_schema = schema.filter(|s| !s.fields().is_empty());
-        let inferred =
-            discovery.fields(base_path.as_ref(), explicit_schema.as_ref(), &partition_by)?;
-        let inferred_names: Vec<_> = inferred.iter().map(|f| f.name().clone()).collect();
         let compression = read_format.infer_compression(ctx, &sampled_files).await?;
-
-        let positional_partitions =
-            !inferred.is_empty() && base_path.is_some() && matches!(T::name(), "csv" | "text");
+        let positional_partitions = discovery.has_partitions()
+            && base_path.is_some()
+            && matches!(T::name(), "csv" | "text");
+        let reconcile_physical = !matches!(T::name(), "parquet" | "arrow" | "avro")
+            && (!read_case_sensitive || positional_partitions);
         let has_explicit_schema = explicit_schema.is_some();
-        let (schema, physical) = match explicit_schema {
+        let physical =
+            if has_explicit_schema && (reconcile_physical || discovery.has_ambiguous_names()) {
+                read_format
+                    .infer_schema(ctx, &sampled_files, compression)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+        let inferred = discovery.fields(
+            base_path.as_ref(),
+            explicit_schema.as_ref(),
+            &partition_by,
+            physical.as_deref(),
+            read_case_sensitive,
+        )?;
+        let inferred_names: Vec<_> = inferred.iter().map(|f| f.name().clone()).collect();
+        let schema = match explicit_schema {
             Some(schema) => {
-                // Parquet, Arrow, and Avro resolve requested fields per file,
-                // including case-insensitive matches.
-                let physical = if matches!(T::name(), "parquet" | "arrow" | "avro")
-                    || (read_case_sensitive && !positional_partitions)
-                {
-                    None
-                } else {
-                    read_format
-                        .infer_schema(ctx, &sampled_files, compression)
-                        .await
-                        .ok()
-                };
                 // Spark matches a user-specified schema against the physical file
                 // columns case-insensitively by default (`spark.sql.caseSensitive=false`).
                 // Reconcile the user column names to the physical names up front so that both
                 // the file stats and reader (which resolve columns by exact name) find the data.
-                let schema = if read_case_sensitive {
+                let schema = if read_case_sensitive || !reconcile_physical {
                     schema
                 } else if let Some(physical) = &physical {
                     let partition_names: &[String] = if base_path.is_none() {
@@ -314,7 +318,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     // Keeps the user schema if physical schema inference is unavailable.
                     schema
                 };
-                (Arc::new(schema), physical)
+                Arc::new(schema)
             }
             None => {
                 let format = T::name();
@@ -332,7 +336,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 let schema = read_format
                     .infer_schema(ctx, &sampled_files, compression)
                     .await?;
-                (rewrite_unsupported_fields(schema), None)
+                rewrite_unsupported_fields(schema)
             }
         };
 

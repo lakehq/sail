@@ -68,23 +68,63 @@ fn partition_values_match(
     Ok(result.is_valid(0) && result.value(0))
 }
 
-fn equality_column(expr: &Expr) -> Option<&str> {
-    let column = match expr {
-        Expr::IsNull(inner) => inner.as_ref(),
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::Eq | Operator::IsNotDistinctFrom,
-            right,
-        }) => match (left.as_ref(), right.as_ref()) {
-            (column, Expr::Literal(_, _)) | (Expr::Literal(_, _), column) => column,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    match column {
-        Expr::Column(column) => Some(&column.name),
-        _ => None,
+struct PartitionEquality {
+    schema: DFSchema,
+    expr: Arc<dyn PhysicalExpr>,
+    non_null_literal: bool,
+}
+
+impl PartitionEquality {
+    fn matches(&self, value: &ScalarValue) -> Result<bool> {
+        partition_values_match(
+            std::slice::from_ref(value),
+            &self.schema,
+            self.expr.as_ref(),
+        )
     }
+}
+
+fn leading_equalities(fields: &[FieldRef], filters: &[Expr]) -> Result<Vec<PartitionEquality>> {
+    let mut predicates = std::collections::HashMap::new();
+    for expr in filters.iter().flat_map(utils::split_conjunction) {
+        let (column, non_null_literal) = match expr {
+            Expr::IsNull(inner) => (inner.as_ref(), false),
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::Eq | Operator::IsNotDistinctFrom,
+                right,
+            }) => match (left.as_ref(), right.as_ref()) {
+                (column, Expr::Literal(value, _)) | (Expr::Literal(value, _), column) => {
+                    (column, !value.is_null())
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if let Expr::Column(column) = column {
+            predicates.insert(column.name.as_str(), (expr, non_null_literal));
+        }
+    }
+    let mut equalities = Vec::new();
+    for field in fields {
+        let Some(&(predicate, non_null_literal)) = predicates.get(field.name().as_str()) else {
+            break;
+        };
+        let schema =
+            DFSchema::from_unqualified_fields(vec![Arc::clone(field)].into(), Metadata::new())?;
+        let expr = create_physical_expr(
+            predicate,
+            &schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )?;
+        equalities.push(PartitionEquality {
+            schema,
+            expr,
+            non_null_literal,
+        });
+    }
+    Ok(equalities)
 }
 
 /// Find the physical spellings of each leading equality key without listing files in
@@ -93,21 +133,11 @@ async fn matching_partition_prefixes(
     ctx: &dyn Session,
     store: &dyn ObjectStore,
     table: &ListingTableUrl,
-    fields: &[FieldRef],
-    filters: &[Expr],
+    equalities: &[PartitionEquality],
     options: &BasePathOptions,
     null_name: &str,
 ) -> Result<Vec<Option<Path>>> {
-    let predicates = filters
-        .iter()
-        .flat_map(utils::split_conjunction)
-        .filter_map(|expr| equality_column(expr).map(|column| (column, expr)))
-        .collect::<std::collections::HashMap<_, _>>();
-    if !table.is_collection()
-        || fields
-            .first()
-            .is_none_or(|field| !predicates.contains_key(field.name().as_str()))
-    {
+    if !table.is_collection() || equalities.is_empty() {
         return Ok(vec![None]);
     }
     if ctx
@@ -125,18 +155,8 @@ async fn matching_partition_prefixes(
     }
 
     let mut parents = vec![table.prefix().clone()];
-    for field in fields {
-        let Some(predicate) = predicates.get(field.name().as_str()) else {
-            break;
-        };
-        let schema =
-            DFSchema::from_unqualified_fields(vec![Arc::clone(field)].into(), Metadata::new())?;
-        let expr = create_physical_expr(
-            predicate,
-            &schema,
-            &ExecutionProps::new(),
-            &PhysicalPlanningContext::default(),
-        )?;
+    for equality in equalities {
+        let field = equality.schema.field(0);
         let mut matches = Vec::new();
         for parent in parents {
             let listing = match store.list_with_delimiter(Some(&parent)).await {
@@ -155,11 +175,12 @@ async fn matching_partition_prefixes(
                 else {
                     continue;
                 };
-                // A directory can contain only excluded files. Defer cast errors until a file is selected.
+                // A malformed value cannot match a non-null literal. Defer other cast errors
+                // until a selected file needs the value.
                 let keep = match cast_partition_value_with_null_name(options, raw, field, null_name)
                 {
-                    Ok(value) => partition_values_match(&[value], &schema, expr.as_ref())?,
-                    Err(_) => true,
+                    Ok(value) => equality.matches(&value)?,
+                    Err(_) => !equality.non_null_literal,
                 };
                 if keep {
                     matches.push(dir);
@@ -193,6 +214,7 @@ async fn matching_partition_prefixes(
 fn try_into_partitioned_file(
     object_meta: ObjectMeta,
     partition_fields: &[FieldRef],
+    equalities: &[PartitionEquality],
     table_path: &ListingTableUrl,
     options: &BasePathOptions,
     null_partition_name: &str,
@@ -205,13 +227,22 @@ fn try_into_partitioned_file(
         return Ok(None);
     };
 
-    let partition_values = parsed
-        .into_iter()
-        .zip(partition_fields)
-        .map(|(raw_val, field)| {
-            cast_partition_value_with_null_name(options, raw_val, field, null_partition_name)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut partition_values = Vec::with_capacity(partition_fields.len());
+    for (index, (raw, field)) in parsed.into_iter().zip(partition_fields).enumerate() {
+        let equality = equalities.get(index);
+        let value =
+            match cast_partition_value_with_null_name(options, raw, field, null_partition_name) {
+                Ok(value) => value,
+                Err(_) if equality.is_some_and(|e| e.non_null_literal) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+        if let Some(equality) = equality
+            && !equality.matches(&value)?
+        {
+            return Ok(None);
+        }
+        partition_values.push(value);
+    }
 
     let mut pf: PartitionedFile = object_meta.into();
     pf.partition_values = partition_values;
@@ -307,16 +338,10 @@ async fn pruned_partition_list_inner<'a>(
         .execution
         .listing_table_hive_default_partition_name
         .as_str();
-    let prefixes = matching_partition_prefixes(
-        ctx,
-        store,
-        table_path,
-        &partition_fields,
-        filters,
-        &options,
-        null_name,
-    )
-    .await?;
+    let equalities = leading_equalities(&partition_fields, filters)?;
+    let prefixes =
+        matching_partition_prefixes(ctx, store, table_path, &equalities, &options, null_name)
+            .await?;
     Ok(stream::iter(prefixes)
         .then(move |prefix| table_path.list_prefixed_files(ctx, store, prefix, ""))
         .try_flatten()
@@ -325,6 +350,7 @@ async fn pruned_partition_list_inner<'a>(
             futures::future::ready(try_into_partitioned_file(
                 object_meta,
                 &partition_fields,
+                &equalities,
                 table_path,
                 &options,
                 null_name,
@@ -583,7 +609,7 @@ mod tests {
 
         // Integer predicates use the parsed partition values.
         let int_store = CountingStore::new();
-        for year in ["2025", "02026", "2026"] {
+        for year in ["2025", "02026", "2026", "bad"] {
             let dir = append_partition_directory(base.clone(), "year", year)?;
             int_store
                 .put(&dir.join("part-0.parquet"), PutPayload::from_static(b"y"))
@@ -612,6 +638,19 @@ mod tests {
             int_files[0].partition_values,
             vec![ScalarValue::Int32(Some(2026))]
         );
+        // A cached full listing uses the same typed equality before reading any sibling key.
+        url.list_prefixed_files(&cold_state, &int_store, None, "")
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        int_store.take_list_prefixes();
+        let filter = [col("year").eq(lit(2026_i32))];
+        let warm_files = pruned_partition_list(&cold_state, &int_store, &url, &filter, &int_cols)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(warm_files.len(), 2);
+        assert!(int_store.take_list_prefixes().is_empty());
         Ok(())
     }
 

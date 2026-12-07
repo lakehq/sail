@@ -209,6 +209,13 @@ struct PartitionPath<'a> {
     segments: Vec<&'a str>,
 }
 
+fn partition_separators(segment: &str, require_value: bool) -> impl Iterator<Item = usize> + '_ {
+    segment
+        .match_indices('=')
+        .map(|(index, _)| index)
+        .filter(move |&index| index > 0 && (!require_value || index + 1 < segment.len()))
+}
+
 fn partition_path<'a>(
     root: &ListingTableUrl,
     file: &'a Path,
@@ -222,10 +229,7 @@ fn partition_path<'a>(
         directories.pop();
         let segments = directories
             .into_iter()
-            .filter(|part| {
-                part.split_once('=')
-                    .is_some_and(|(name, _)| !name.is_empty())
-            })
+            .filter(|part| partition_separators(part, false).next().is_some())
             .collect();
         return Ok(Some(PartitionPath { base: "", segments }));
     };
@@ -244,8 +248,8 @@ fn partition_path<'a>(
         {
             break;
         }
-        if let Some((name, value)) = part.split_once('=') {
-            if name.is_empty() || value.is_empty() {
+        if part.contains('=') {
+            if partition_separators(part, true).next().is_none() {
                 return plan_err!("Empty partition column name or value in {file}: {part}");
             }
             segments.push(part);
@@ -497,9 +501,8 @@ impl PartitionDiscovery {
             parts
                 .iter()
                 .map(|part| {
-                    part.match_indices('=')
-                        .filter(|(i, _)| *i > 0 && (options.is_none() || *i + 1 < part.len()))
-                        .map(|(i, _)| (unescape_path_name(&part[..i]).into_owned(), DataType::Null))
+                    partition_separators(part, options.is_some())
+                        .map(|i| (unescape_path_name(&part[..i]).into_owned(), DataType::Null))
                         .collect()
                 })
                 .collect()
@@ -557,6 +560,8 @@ impl PartitionDiscovery {
         options: Option<&BasePathOptions>,
         schema: Option<&Schema>,
         partition_by: &[String],
+        physical: Option<&Schema>,
+        read_case_sensitive: bool,
     ) -> Result<Vec<FieldRef>> {
         if self.conflicting_bases && self.columns.is_some() {
             return plan_err!("Conflicting partition directory structures below basePath");
@@ -577,11 +582,16 @@ impl PartitionDiscovery {
                     })
                     .or_else(|| {
                         candidates.iter().find(|(key, _)| {
-                            schema.is_some_and(|schema| {
-                                schema
-                                    .fields
+                            // A requested name can refer to file data even when it also matches
+                            // a longer split of an old, unescaped partition directory.
+                            schema.is_some_and(|s| {
+                                s.fields()
                                     .iter()
                                     .any(|f| directory_names_match(key, f.name(), case_sensitive))
+                            }) && physical.is_some_and(|s| {
+                                !s.fields()
+                                    .iter()
+                                    .any(|f| schema_names_match(key, f.name(), read_case_sensitive))
                             })
                         })
                     })
@@ -1117,7 +1127,7 @@ mod tests {
             assert!(discovery.observe(root, &file, Some(&options))?);
         }
         assert!(matches!(
-            discovery.fields(Some(&options), None, &[]),
+            discovery.fields(Some(&options), None, &[], None, false),
             Err(datafusion_common::DataFusionError::Plan(message))
                 if message.contains("Conflicting partition directory structures")
         ));

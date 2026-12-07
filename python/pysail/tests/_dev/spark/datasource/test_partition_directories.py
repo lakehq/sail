@@ -159,7 +159,7 @@ def test_partition_directory_timestamp_session_timezone(spark, tmp_path, file_fo
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
 
 
-@pytest.mark.skipif(is_jvm_spark(), reason="Spark PartitioningUtils omits unescapePathName on BinaryType")
+@pytest.mark.spark(skip_if_jvm=True, reason="Spark PartitioningUtils omits unescapePathName on BinaryType")
 def test_partition_directory_binary_unescape(spark, tmp_path):
     path = tmp_path / "binary_unescape"
     schema = "id LONG, k BINARY"
@@ -171,8 +171,8 @@ def test_partition_directory_binary_unescape(spark, tmp_path):
     assert sorted(((r.id, r.k) for r in actual.collect()), key=lambda r: r[0]) == rows
 
 
-@pytest.mark.skipif(
-    is_jvm_spark(),
+@pytest.mark.spark(
+    skip_if_jvm=True,
     reason="Spark DynamicPartitionDataSingleWriter fails with FileAlreadyExistsException when NULL and __HIVE_DEFAULT_PARTITION__ collide in one task",
 )
 @pytest.mark.parametrize("file_format", _FORMATS)
@@ -321,17 +321,20 @@ def test_legacy_typed_partition_key(spark, tmp_path, token, ty, expected):
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Reads legacy Sail partition column names")
 @pytest.mark.parametrize("base_path", [False, True])
-def test_legacy_equals_in_partition_name(spark, tmp_path, base_path):
-    legacy = tmp_path / "a=b=old=value"
+@pytest.mark.parametrize("column", ["a=b", "=key"])
+def test_legacy_equals_in_partition_name(spark, tmp_path, base_path, column):
+    legacy = tmp_path / f"{column}=old=value"
     legacy.mkdir()
     (legacy / "part.json").write_text('{"id":1}', encoding="utf-8")
     options = {"basePath": str(tmp_path)} if base_path else {}
-    declared = spark.read.options(**options).schema("id INT, `a=b` STRING")
+    declared = spark.read.options(**options).schema(f"id INT, `{column}` STRING")
     assert declared.json(str(tmp_path)).collect() == [(1, "old=value")]
 
-    spark.sql("SELECT 2 AS id, 'new' AS `a=b`").write.mode("append").partitionBy("a=b").json(str(tmp_path))
+    spark.sql("SELECT 2 AS id, 'new' AS k").withColumnRenamed("k", column).write.mode("append").partitionBy(
+        column
+    ).json(str(tmp_path))
     inferred = spark.read.options(**options).json(str(tmp_path))
-    assert sorted(inferred.select("id", "a=b").collect()) == [(1, "old=value"), (2, "new")]
+    assert sorted(inferred.select("id", column).collect()) == [(1, "old=value"), (2, "new")]
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Reads legacy Arrow interval partition values")
@@ -380,3 +383,27 @@ def test_overwrite_legacy_boolean_partitions(spark, tmp_path):
         "partitionOverwriteMode", "dynamic"
     ).partitionBy("k").json(str(tmp_path))
     assert sorted(reader.json(str(tmp_path)).collect()) == [(1, False), (2, True)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Ordinary Sail scans prune typed equality prefixes")
+def test_selective_scan_skips_malformed_sibling(spark, tmp_path):
+    for parent, child in [("1", "2"), ("001", "3"), ("bad", "4"), ("2", "bad")]:
+        directory = tmp_path / f"k={parent}" / f"s={child}"
+        directory.mkdir(parents=True)
+        (directory / "part.json").write_text('{"id":1}', encoding="utf-8")
+    df = spark.read.schema("id INT, k INT, s INT").json(str(tmp_path))
+    assert sorted(df.where("k = 1").select("s").collect()) == [(2,), (3,)]
+    with pytest.raises(Exception, match="bad"):
+        df.collect()
+
+
+@pytest.mark.parametrize("base_path", [False, True])
+def test_physical_column_with_equals_in_legacy_directory(spark, tmp_path, base_path):
+    directory = tmp_path / "a=b=c"
+    directory.mkdir()
+    (directory / "part.json").write_text('{"a=b":"payload"}', encoding="utf-8")
+    options = {"basePath": str(tmp_path)} if base_path else {}
+    df = spark.read.options(**options).schema("`a=b` STRING").json(str(tmp_path))
+    assert df.select("a=b").collect() == [("payload",)]
+    if base_path:
+        assert df.select("a").collect() == [("b=c",)]
