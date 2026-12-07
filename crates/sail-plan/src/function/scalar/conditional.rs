@@ -34,7 +34,6 @@ fn case(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
                 branch_values.push(result);
             }
             _ => {
-                conditions.push(lit(true));
                 branch_values.push(condition);
                 break;
             }
@@ -42,15 +41,16 @@ fn case(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     }
     let branch_values = coerce_date_timestamp_values(branch_values, &function_context)?;
     let branch_values = coerce_string_temporal_values(branch_values, &function_context)?;
+    let mut values = branch_values.into_iter();
     let when_then_expr = conditions
         .into_iter()
-        .zip(branch_values)
+        .zip(&mut values)
         .map(|(condition, value)| (Box::new(condition), Box::new(value)))
         .collect();
     Ok(expr::Expr::Case(expr::Case {
         expr: None, // Expr::Case in from_ast_expression incorporates into when_then_expr
         when_then_expr,
-        else_expr: None,
+        else_expr: values.next().map(Box::new),
     }))
 }
 

@@ -4,8 +4,8 @@
 //! the commit of the write.
 //!
 //! A writer task never creates an object that a reader of the table can see.
-//! It uploads each file in one of two ways, and reports how the file is
-//! published in its commit message.
+//! It uploads each file in one of two ways, and emits how the file is
+//! published in its output batches to the commit operator.
 //!
 //!   1. **Rename.** The file is written to a hidden name in the table
 //!      directory, and the commit renames it to its location. This is used for
@@ -29,21 +29,27 @@
 //! a file takes the requests of a direct write and the rename.
 //!
 //! Each staged file has one owner that removes it when it is not published.
-//! A writer task owns what it has staged until it has given its commit
-//! message to whoever runs the task, and it removes that when it fails or is
-//! canceled before. From then on the files belong to the commit of the write,
-//! which publishes the files of the task attempts that count when the job of
-//! the write has succeeded, and which removes the files of all other commit
-//! messages. When the job has failed, is canceled, or has attempted a task
-//! more than once, the commit also lists the table directory
-//! and deletes the objects with the name `_staged-<write id>-<random id>`
-//! that are left, which are of the writer tasks whose process was killed.
+//! A writer task owns what it has staged until it emits the file in an output
+//! batch, and it removes its unemitted files when it fails or is canceled
+//! before that. Once emitted, the files belong to the commit operator, which
+//! publishes them when all writer partitions succeed and removes any files it
+//! received when the commit fails or is canceled before publication. On
+//! blocking/persisted shuffles (where the commit stage sits in a separate retry
+//! region from the writer stage), a failed or canceled commit attempt leaves
+//! upstream staged files intact so a commit-stage retry can publish them, while
+//! recording received multipart uploads in the write gate; if the job itself
+//! fails or is canceled before publication, `AbortedWriteCleanup` sweeps any
+//! leftover `_staged-<write id>-<random id>` objects on rename stores and aborts
+//! any recorded multipart uploads. When a distributed write retries a writer
+//! task on a rename store, the table directory is also listed after publication
+//! to delete any leftover `_staged-<write id>-<random id>` objects.
 //!
-//! Two cases leave something behind that no reader can see. If the process
-//! that runs the job is killed, the staged objects of the write stay in
-//! the table directory. If any process is killed while it uploads a file with
-//! a multipart upload, the upload is not completed, and nothing lists and
-//! removes it. An object store
+//! Two cases leave something behind that no reader can see. If the driver
+//! process is killed before cleanup runs, the staged objects of the write stay
+//! in the table directory. If a worker process is killed while uploading a file
+//! with a multipart upload, or if a distributed write using persisted shuffle
+//! fails in the write stage before the commit stage runs, unreceived multipart
+//! uploads are not completed and nothing lists and removes them. An object store
 //! keeps the parts of such an upload and charges for them until the upload
 //! is aborted, and it has no listing of them that is available here. The
 //! bucket therefore needs a lifecycle rule that aborts incomplete multipart
@@ -81,8 +87,9 @@ use object_store::{
     MultipartId, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, PutResult, UploadPart,
     WriteMultipart,
 };
+use sail_common::runtime::{HandleExt, RuntimeHandle};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
-use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -128,7 +135,7 @@ pub(crate) fn is_staged_name_of_write(name: &str, write_id: &Uuid) -> bool {
 pub(crate) const PUBLISH_CONCURRENCY: usize = 64;
 
 /// How a file that a writer task has uploaded becomes visible.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Publish {
     /// The file is an object at a hidden location in the table directory,
     /// identified by this UUID, which is renamed.
@@ -142,7 +149,7 @@ pub(crate) enum Publish {
 }
 
 /// A file that a writer task has uploaded and that no reader can see yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct StagedFile {
     /// The location that the file has when it is published.
     pub(crate) location: Path,
@@ -163,6 +170,7 @@ pub enum Publisher {
     Multipart {
         store: Arc<dyn ObjectStore>,
         multipart: Arc<dyn MultipartStore>,
+        runtime: Option<RuntimeHandle>,
     },
 }
 
@@ -188,7 +196,11 @@ impl Publisher {
             .transpose()?
             .flatten();
         Ok(match multipart {
-            Some(multipart) => Self::Multipart { store, multipart },
+            Some(multipart) => Self::Multipart {
+                store,
+                multipart,
+                runtime: context.try_runtime_handle(),
+            },
             None => Self::Rename { store },
         })
     }
@@ -227,12 +239,15 @@ impl Publisher {
                     size: 0,
                 }
             }
-            Self::Multipart { multipart, .. } => {
+            Self::Multipart {
+                multipart, runtime, ..
+            } => {
                 let parts = Arc::new(UploadedParts {
                     buffered: Arc::clone(&buffered),
                     ..Default::default()
                 });
-                let upload = DeferredUpload::new(Arc::clone(multipart), location, &parts);
+                let upload =
+                    DeferredUpload::new(Arc::clone(multipart), location, &parts, runtime.clone());
                 UploadState::Multipart {
                     writer: Box::new(WriteMultipart::new_with_chunk_size(
                         Box::new(upload),
@@ -572,6 +587,7 @@ struct DeferredUpload {
     store: Arc<dyn MultipartStore>,
     location: Path,
     parts: Arc<UploadedParts>,
+    runtime: Option<RuntimeHandle>,
     created: Option<CreatedUpload>,
     next_part: usize,
     /// Whether the upload is no longer owned by this.
@@ -592,12 +608,18 @@ impl fmt::Debug for DeferredUpload {
 }
 
 impl DeferredUpload {
-    fn new(store: Arc<dyn MultipartStore>, location: Path, parts: &Arc<UploadedParts>) -> Self {
+    fn new(
+        store: Arc<dyn MultipartStore>,
+        location: Path,
+        parts: &Arc<UploadedParts>,
+        runtime: Option<RuntimeHandle>,
+    ) -> Self {
         let (in_flight, ended) = mpsc::channel(1);
         Self {
             store,
             location,
             parts: Arc::clone(parts),
+            runtime,
             created: None,
             next_part: 0,
             released: false,
@@ -709,10 +731,12 @@ impl MultipartUpload for DeferredUpload {
 
 impl Drop for DeferredUpload {
     fn drop(&mut self) {
-        if let Some(abort) = self.release()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(abort);
+        if let Some(abort) = self.release() {
+            if let Some(runtime) = &self.runtime {
+                runtime.primary().spawn_detached(abort);
+            } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_detached(abort);
+            }
         }
     }
 }
@@ -1030,6 +1054,7 @@ mod tests {
         let publisher = Publisher::Multipart {
             store: Arc::new(object_store::memory::InMemory::new()),
             multipart: Arc::clone(&blocks) as Arc<dyn MultipartStore>,
+            runtime: RuntimeHandle::try_current().ok(),
         };
         let location = Path::from("table/p=1/file.parquet");
         let mut attempts = vec![];
@@ -1090,6 +1115,109 @@ mod tests {
                 "{multipart:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_deferred_upload_aborts_on_primary_runtime() -> Result<()> {
+        let primary = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let compute = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let primary_id = primary.handle().id();
+        let compute_id = compute.handle().id();
+        let (aborted_tx, aborted_rx) = std::sync::mpsc::channel();
+
+        #[derive(Debug)]
+        struct RecordingAbortStore {
+            aborted_tx: Mutex<Option<std::sync::mpsc::Sender<tokio::runtime::Id>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl MultipartStore for RecordingAbortStore {
+            async fn create_multipart(&self, _path: &Path) -> object_store::Result<MultipartId> {
+                Ok("u1".to_string())
+            }
+
+            async fn put_part(
+                &self,
+                _path: &Path,
+                _id: &MultipartId,
+                _part_idx: usize,
+                _data: PutPayload,
+            ) -> object_store::Result<PartId> {
+                Ok(PartId {
+                    content_id: "p0".to_string(),
+                })
+            }
+
+            async fn complete_multipart(
+                &self,
+                _path: &Path,
+                _id: &MultipartId,
+                _parts: Vec<PartId>,
+            ) -> object_store::Result<PutResult> {
+                Ok(PutResult {
+                    e_tag: None,
+                    version: None,
+                    extensions: Default::default(),
+                })
+            }
+
+            async fn abort_multipart(
+                &self,
+                _path: &Path,
+                _id: &MultipartId,
+            ) -> object_store::Result<()> {
+                if let Some(tx) = self
+                    .aborted_tx
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take())
+                {
+                    let _ = tx.send(tokio::runtime::Handle::current().id());
+                }
+                Ok(())
+            }
+        }
+
+        let store = Arc::new(RecordingAbortStore {
+            aborted_tx: Mutex::new(Some(aborted_tx)),
+        });
+        let publisher = Publisher::Multipart {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            multipart: store,
+            runtime: Some(RuntimeHandle::new(
+                primary.handle().clone(),
+                compute.handle().clone(),
+            )),
+        };
+
+        compute.block_on(async {
+            let mut upload = publisher.upload(
+                &Path::from("table"),
+                &WRITE_ID,
+                Path::from("table/p=1/file.parquet"),
+                4,
+                1,
+            );
+            upload.put(Bytes::from_static(b"abcd")).await?;
+            drop(upload);
+            Ok::<_, DataFusionError>(())
+        })?;
+
+        let abort_runtime_id = aborted_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        assert_eq!(abort_runtime_id, primary_id);
+        assert_ne!(abort_runtime_id, compute_id);
         Ok(())
     }
 }

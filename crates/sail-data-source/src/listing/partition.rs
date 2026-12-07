@@ -596,28 +596,47 @@ pub fn cast_catalog_partition_value(
     if value == DEFAULT_PARTITION_NAME {
         return ScalarValue::try_from(ty);
     }
+    let narrow_signed_int = |integer: i64| -> Result<ScalarValue> {
+        match ty {
+            DataType::Int8 => i8::try_from(integer)
+                .map(|v| ScalarValue::Int8(Some(v)))
+                .map_err(|_| plan_datafusion_err!("integer partition value out of range: {value}")),
+            DataType::Int16 => i16::try_from(integer)
+                .map(|v| ScalarValue::Int16(Some(v)))
+                .map_err(|_| plan_datafusion_err!("integer partition value out of range: {value}")),
+            DataType::Int32 => i32::try_from(integer)
+                .map(|v| ScalarValue::Int32(Some(v)))
+                .map_err(|_| plan_datafusion_err!("integer partition value out of range: {value}")),
+            DataType::Int64 => Ok(ScalarValue::Int64(Some(integer))),
+            _ => ScalarValue::Int64(Some(integer)).cast_to(ty),
+        }
+    };
     let scalar = match ty {
         DataType::Date32 => Date::string_to_date32(&value, !ansi).map(ScalarValue::Date32),
-        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+        DataType::Timestamp(_, tz) => {
             let parser = match tz {
                 Some(_) => TimestampParser::Ltz {
                     default_timezone: session_timezone.to_string(),
                 },
                 None => TimestampParser::Ntz,
             };
-            parser
-                .parse_unformatted(&value)
-                .map(|micros| ScalarValue::TimestampMicrosecond(Some(micros), tz.clone()))
+            parser.parse_unformatted(&value).and_then(|micros| {
+                ScalarValue::TimestampMicrosecond(Some(micros), tz.clone()).cast_to(ty)
+            })
         }
-        ty if ty.is_signed_integer() && !ansi => {
-            ScalarValue::Int64(parse_spark_legacy_string_to_i64(&value)).cast_to(ty)
-        }
+        DataType::Time32(_) | DataType::Time64(_) => parse_time_nanoseconds(&value)
+            .ok_or_else(|| plan_datafusion_err!("invalid time partition value: {value}"))
+            .and_then(|nanos| ScalarValue::Time64Nanosecond(Some(nanos)).cast_to(ty)),
+        ty if ty.is_signed_integer() && !ansi => match parse_spark_legacy_string_to_i64(&value) {
+            Some(integer) => narrow_signed_int(integer),
+            None => ScalarValue::try_from(ty),
+        },
         ty if ty.is_signed_integer() => {
             let integer = value
                 .trim_matches(|c: char| c == ' ' || c.is_ascii_control())
                 .parse::<i64>()
                 .map_err(|_| plan_datafusion_err!("invalid integer partition value: {value}"))?;
-            ScalarValue::Int64(Some(integer)).cast_to(ty)
+            narrow_signed_int(integer)
         }
         DataType::Boolean => match value
             .trim_matches(|c: char| c == ' ' || c.is_ascii_control())
@@ -637,6 +656,10 @@ pub fn cast_catalog_partition_value(
         DataType::Float64 => java_float::<f64>(catalog_float_literal(&value))
             .map(|v| ScalarValue::Float64(Some(v)))
             .ok_or_else(|| plan_datafusion_err!("invalid double partition value: {value}")),
+        DataType::Binary | DataType::BinaryView | DataType::LargeBinary => {
+            ScalarValue::Binary(Some(value.into_bytes())).cast_to(ty)
+        }
+        ty if ty.is_string() => ScalarValue::Utf8(Some(value)).cast_to(ty),
         _ => ScalarValue::try_from_string(value, ty),
     };
     match scalar {
@@ -1025,6 +1048,36 @@ mod tests {
             Err(datafusion_common::DataFusionError::Plan(message))
                 if message.contains("Conflicting partition directory structures")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn cast_catalog_partition_value_handles_binary_and_ansi_int_overflow() -> Result<()> {
+        let binary = cast_catalog_partition_value("a b".into(), &DataType::Binary, true, "UTC")?;
+        assert_eq!(binary, ScalarValue::Binary(Some(b"a b".to_vec())));
+
+        let null_binary = cast_catalog_partition_value(
+            DEFAULT_PARTITION_NAME.into(),
+            &DataType::LargeBinary,
+            true,
+            "UTC",
+        )?;
+        assert_eq!(null_binary, ScalarValue::LargeBinary(None));
+
+        let view = cast_catalog_partition_value("hello".into(), &DataType::Utf8View, true, "UTC")?;
+        assert_eq!(view, ScalarValue::Utf8View(Some("hello".to_string())));
+
+        assert!(cast_catalog_partition_value("200".into(), &DataType::Int8, true, "UTC").is_err());
+        let non_ansi = cast_catalog_partition_value("200".into(), &DataType::Int8, false, "UTC")?;
+        assert_eq!(non_ansi, ScalarValue::Int8(None));
+
+        assert!(
+            cast_catalog_partition_value("40000".into(), &DataType::Int16, true, "UTC").is_err()
+        );
+        assert!(
+            cast_catalog_partition_value("3000000000".into(), &DataType::Int32, true, "UTC")
+                .is_err()
+        );
         Ok(())
     }
 }

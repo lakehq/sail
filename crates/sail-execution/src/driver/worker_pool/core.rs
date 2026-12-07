@@ -14,6 +14,7 @@ use sail_common::telemetry::SpanAttribute;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tonic::Code;
 
@@ -358,7 +359,6 @@ impl WorkerPool {
                         status: TaskStatus::Failed,
                         message: Some(format!("failed to dispatch task batch: {error}")),
                         cause: Some(CommonErrorCause::new::<PyErrExtractor>(&error)),
-                        commit_messages: vec![],
                         sequence: None,
                     });
                 }
@@ -378,7 +378,6 @@ impl WorkerPool {
                             status: TaskStatus::Failed,
                             message: Some(format!("failed to run task batch: {error}")),
                             cause: Some(CommonErrorCause::new::<PyErrExtractor>(&error)),
-                            commit_messages: vec![],
                             sequence: None,
                         })
                         .await;
@@ -448,9 +447,9 @@ impl WorkerPool {
         }
         let stream = futures::stream::once(async move {
             client
-                .fetch_task_streams(keys, schema.clone())
+                .fetch_task_streams(keys, schema)
                 .await
-                .map_err(|e| TaskStreamError::External(Arc::new(e)))
+                .map_err(TaskStreamError::from)
         })
         .try_flatten();
         Ok(Box::pin(stream))
@@ -462,20 +461,20 @@ impl WorkerPool {
         worker_id: WorkerId,
         job_id: JobId,
         stage: Option<usize>,
-    ) {
+    ) -> Option<oneshot::Receiver<()>> {
         let Some(worker) = self.workers.get_mut(&worker_id) else {
             warn!("worker {worker_id} not found");
-            return;
+            return None;
         };
         if !matches!(worker.state, WorkerState::Running { .. }) {
             debug!("clean up job: worker {worker_id} was already inactive");
-            return;
+            return None;
         }
         // Cleanup is not new work: preserve the activity timestamp so broadcasts do not
         // postpone existing idle probes. Schedule another probe in case an earlier one
         // ran while the worker still owned streams that this cleanup releases.
         Self::schedule_idle_worker_probe(ctx, worker_id, worker, &self.options);
-        Self::clean_up_job_for_worker(ctx, job_id, stage, worker_id, worker, &self.options);
+        Self::clean_up_job_for_worker(ctx, job_id, stage, worker_id, worker, &self.options)
     }
 
     fn get_client_set(
@@ -499,6 +498,7 @@ impl WorkerPool {
                         flight_initial_connection_window_size: options
                             .shuffle_backend
                             .flight_initial_connection_window_size(),
+                        runtime: options.runtime.clone(),
                     };
                     WorkerClientSet::new(options)
                 });
@@ -517,19 +517,22 @@ impl WorkerPool {
         worker_id: WorkerId,
         worker: &mut WorkerDescriptor,
         options: &WorkerPoolOptions,
-    ) {
+    ) -> Option<oneshot::Receiver<()>> {
         let client = match Self::get_client_set(worker_id, worker, options) {
             Ok(x) => x.core,
             Err(e) => {
                 Self::log_worker_control_error("clean up job", worker_id, &e);
-                return;
+                return None;
             }
         };
+        let (tx, rx) = oneshot::channel();
         ctx.spawn(async move {
             if let Err(e) = client.clean_up_job(job_id, stage).await {
                 Self::log_worker_control_error("clean up job", worker_id, &e);
             }
+            let _ = tx.send(());
         });
+        Some(rx)
     }
 
     fn log_worker_control_error(operation: &str, worker_id: WorkerId, error: &ExecutionError) {

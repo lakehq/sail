@@ -57,7 +57,8 @@ impl PhysicalOptimizerRule for SelectSemiJoinBuildSide {
                 return Ok(Transformed::no(node));
             }
 
-            let statistics = StatisticsContext::new();
+            let statistics =
+                StatisticsContext::new_with_registry(crate::sail_statistics_registry());
             let left = statistics.compute(join.left().as_ref(), &StatisticsArgs::new())?;
             let right = statistics.compute(join.right().as_ref(), &StatisticsArgs::new())?;
             // Match JoinSelection's byte-first comparison. Unequal byte estimates

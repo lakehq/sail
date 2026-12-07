@@ -23,11 +23,17 @@ use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_object_store::DynamicObjectStoreRegistry;
 
+pub struct SessionRuntime {
+    pub runtime_env: Arc<RuntimeEnv>,
+    pub multipart: Arc<MultipartStoreProvider>,
+    pub file_listing_cache: Option<Arc<MokaFileListingCache>>,
+}
+
 pub struct RuntimeEnvFactory {
     config: Arc<AppConfig>,
     runtime: RuntimeHandle,
-    global_file_listing_cache: Option<Arc<ListFilesCache>>,
-    global_file_statistics_cache: Option<Arc<FileStatisticsCache>>,
+    global_file_listing_cache: Option<Arc<MokaFileListingCache>>,
+    global_file_statistics_cache: Option<Arc<MokaFileStatisticsCache>>,
     global_file_metadata_cache: Option<Arc<MokaFileMetadataCache>>,
 }
 
@@ -42,14 +48,16 @@ impl RuntimeEnvFactory {
         }
     }
 
-    /// Creates the runtime environment of a session, and the session extension
+    pub fn runtime(&self) -> &RuntimeHandle {
+        &self.runtime
+    }
+
+    /// Creates the runtime environment of a session, the session extension
     /// that gives the multipart upload interface of the object stores of
-    /// the runtime environment. A session that writes files or that completes
-    /// a write must have the extension.
-    pub fn create<M>(
-        &mut self,
-        mutator: M,
-    ) -> Result<(Arc<RuntimeEnv>, Arc<MultipartStoreProvider>)>
+    /// the runtime environment, and the concrete file listing cache extension
+    /// when a file listing cache is enabled. A session that writes files or
+    /// that completes a write must have these extensions.
+    pub fn create<M>(&mut self, mutator: M) -> Result<SessionRuntime>
     where
         M: FnOnce(RuntimeEnvBuilder) -> Result<RuntimeEnvBuilder>,
     {
@@ -60,9 +68,14 @@ impl RuntimeEnvFactory {
                 registry.multipart_store(url)
             }))
         };
+        let file_listing_cache = self.create_file_listing_cache();
         let cache_config = CacheManagerConfig::default()
             .with_file_statistics_cache(self.create_file_statistics_cache())
-            .with_list_files_cache(self.create_file_listing_cache())
+            .with_list_files_cache(
+                file_listing_cache
+                    .clone()
+                    .map(|cache| cache as Arc<ListFilesCache>),
+            )
             .with_file_metadata_cache(Some(self.create_file_metadata_cache()));
         let cache_config = match &self.config.parquet.file_statistics_cache.r#type {
             CacheType::None => cache_config.with_file_statistics_cache_limit(0),
@@ -82,7 +95,11 @@ impl RuntimeEnvFactory {
             .with_memory_pool(self.create_memory_pool())
             .with_disk_manager_builder(self.create_disk_manager_builder());
         let builder = mutator(builder)?;
-        Ok((Arc::new(builder.build()?), multipart))
+        Ok(SessionRuntime {
+            runtime_env: Arc::new(builder.build()?),
+            multipart,
+            file_listing_cache,
+        })
     }
 
     fn create_memory_pool(&self) -> Arc<dyn MemoryPool> {
@@ -128,7 +145,6 @@ impl RuntimeEnvFactory {
                     self.global_file_statistics_cache
                         .get_or_insert_with(|| {
                             Arc::new(MokaFileStatisticsCache::new(ttl, max_entries))
-                                as Arc<FileStatisticsCache>
                         })
                         .clone(),
                 )
@@ -140,7 +156,7 @@ impl RuntimeEnvFactory {
         }
     }
 
-    fn create_file_listing_cache(&mut self) -> Option<Arc<ListFilesCache>> {
+    fn create_file_listing_cache(&mut self) -> Option<Arc<MokaFileListingCache>> {
         let ttl = self.config.execution.file_listing_cache.ttl;
         let max_entries = self.config.execution.file_listing_cache.max_entries;
         match &self.config.execution.file_listing_cache.r#type {
@@ -154,7 +170,6 @@ impl RuntimeEnvFactory {
                     self.global_file_listing_cache
                         .get_or_insert_with(|| {
                             Arc::new(MokaFileListingCache::new(ttl, max_entries))
-                                as Arc<ListFilesCache>
                         })
                         .clone(),
                 )

@@ -38,6 +38,7 @@ use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::listing::commit::FileWriteCommitExec;
 use sail_data_source::listing::delete::FileDeleteExec;
+use sail_data_source::listing::staged_commit::StagedFileWriteCommitExec;
 use sail_delta_lake::physical_plan::DeltaCommitExec;
 use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergProcedureExec};
 use sail_physical_plan::barrier::BarrierExec;
@@ -79,7 +80,19 @@ impl JobGraph {
             options,
             range_shuffles: vec![],
         };
-        let last = build_job_graph(plan, PartitionUsage::Once, &mut graph)?.plan;
+        let root_on_driver = is_root_driver_stage_plan(&plan);
+        let driver_stage_handling = if root_on_driver {
+            DriverStageHandling::PreserveRoot
+        } else {
+            DriverStageHandling::CreateStage
+        };
+        let last = build_job_graph(
+            plan,
+            PartitionUsage::Once,
+            driver_stage_handling,
+            &mut graph,
+        )?
+        .plan;
         let (last, inputs) = rewrite_inputs(last)?;
         graph.stages.push(Stage {
             inputs,
@@ -87,7 +100,11 @@ impl JobGraph {
             group: String::new(),
             mode: OutputMode::Pipelined,
             distribution: OutputDistribution::RoundRobinBatch { channels: 1 },
-            placement: TaskPlacement::Worker,
+            placement: if root_on_driver {
+                TaskPlacement::Driver
+            } else {
+                TaskPlacement::Worker
+            },
         });
         for shuffle in &mut graph.range_shuffles {
             shuffle.find_stages(&graph.stages);
@@ -302,8 +319,10 @@ fn ensure_worker_input_for_driver_commit(
                 plan.downcast_ref::<sail_delta_lake::physical_plan::DeltaMaintenanceExec>()
             {
                 procedure.input()
+            } else if let Some(commit) = plan.downcast_ref::<FileWriteCommitExec>() {
+                Some(commit.input())
             } else {
-                plan.downcast_ref::<FileWriteCommitExec>()
+                plan.downcast_ref::<StagedFileWriteCommitExec>()
                     .map(|commit| commit.input())
             };
             let Some(input) = input else {
@@ -561,9 +580,10 @@ impl RebuiltSubtree {
 fn build_job_graph(
     plan: Arc<dyn ExecutionPlan>,
     usage: PartitionUsage,
+    driver_stage_handling: DriverStageHandling,
     graph: &mut JobGraph,
 ) -> ExecutionResult<PlannedSubtree> {
-    plan_job_graph_stages(plan, usage, graph, DriverStageHandling::CreateStage, None)
+    plan_job_graph_stages(plan, usage, graph, driver_stage_handling, None)
 }
 
 // Plain exchanges finish at a reusable input that every reading task receives in full,
@@ -700,7 +720,13 @@ fn plan_job_graph_stages(
     }
 
     if let Some(barrier) = plan.downcast_ref::<BarrierExec>() {
-        return build_barrier_job_graph(barrier, usage, graph, scalar_context);
+        return build_barrier_job_graph(
+            barrier,
+            usage,
+            graph,
+            driver_stage_handling,
+            scalar_context,
+        );
     }
 
     // Recursively build the job graph for the children first
@@ -826,7 +852,7 @@ fn plan_job_graph_stages(
         )?]
     } else if matches!(driver_stage_handling, DriverStageHandling::PreserveRoot)
         && plan.is::<CooperativeExec>()
-        && is_driver_stage_plan(&plan)
+        && is_root_driver_stage_plan(&plan)
     {
         let child = plan.children().one()?;
         vec![plan_job_graph_stages(
@@ -981,15 +1007,7 @@ fn plan_job_graph_stages(
             create_rescale_input(child, coalesce.output_partitions(), graph, scalar_context)?
         };
         PlannedSubtree::without_pending_scalar_subquery_expr(plan)
-    } else if subtree.plan.is::<SystemTableExec>()
-        || subtree.plan.is::<CatalogCommandExec>()
-        || is_coordinator_lake_procedure(&subtree.plan)
-        || subtree.plan.is::<FileDeleteExec>()
-        || subtree.plan.is::<DeltaCommitExec>()
-        || subtree.plan.is::<IcebergCommitExec>()
-        || subtree.plan.is::<RemoteCheckpointCommitExec>()
-        || subtree.plan.is::<FileWriteCommitExec>()
-    {
+    } else if is_driver_stage_node(&subtree.plan) {
         if matches!(driver_stage_handling, DriverStageHandling::PreserveRoot) {
             subtree.into_planned_subtree()
         } else {
@@ -1256,6 +1274,7 @@ fn build_barrier_job_graph(
     barrier: &BarrierExec,
     usage: PartitionUsage,
     graph: &mut JobGraph,
+    driver_stage_handling: DriverStageHandling,
     scalar_context: Option<ScalarSubqueryContext<'_>>,
 ) -> ExecutionResult<PlannedSubtree> {
     let preconditions = barrier
@@ -1278,29 +1297,24 @@ fn build_barrier_job_graph(
         .into_iter()
         .map(|precondition| precondition.plan)
         .collect::<Vec<_>>();
-    let plan_is_driver_stage = is_driver_stage_plan(barrier.plan());
-    let plan = if plan_is_driver_stage {
-        plan_job_graph_stages(
-            barrier.plan().clone(),
-            usage,
-            graph,
-            DriverStageHandling::PreserveRoot,
-            scalar_context,
-        )?
+    let plan_is_driver_stage = is_root_driver_stage_plan(barrier.plan());
+    let plan_driver_stage_handling = if plan_is_driver_stage {
+        DriverStageHandling::PreserveRoot
     } else {
-        plan_job_graph_stages(
-            barrier.plan().clone(),
-            usage,
-            graph,
-            DriverStageHandling::CreateStage,
-            scalar_context,
-        )?
+        DriverStageHandling::CreateStage
     };
+    let plan = plan_job_graph_stages(
+        barrier.plan().clone(),
+        usage,
+        graph,
+        plan_driver_stage_handling,
+        scalar_context,
+    )?;
     let barrier_has_pending_scalar_subquery_expr =
         preconditions_have_pending_scalar_subquery_expr || plan.has_pending_scalar_subquery_expr;
     let barrier = Arc::new(BarrierExec::new(preconditions, plan.plan)) as Arc<dyn ExecutionPlan>;
     let barrier = PlannedSubtree::new(barrier, barrier_has_pending_scalar_subquery_expr);
-    if plan_is_driver_stage {
+    if plan_is_driver_stage && !matches!(driver_stage_handling, DriverStageHandling::PreserveRoot) {
         Ok(PlannedSubtree::without_pending_scalar_subquery_expr(
             create_driver_stage(barrier, graph, scalar_context)?,
         ))
@@ -1309,11 +1323,26 @@ fn build_barrier_job_graph(
     }
 }
 
-fn is_driver_stage_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
-        return is_driver_stage_plan(cooperative.input());
+fn is_root_driver_stage_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut current = plan;
+    loop {
+        if is_driver_stage_node(current) {
+            return true;
+        } else if let Some(cooperative) = current.downcast_ref::<CooperativeExec>() {
+            current = cooperative.input();
+        } else if let Some(shared) = current.downcast_ref::<SharedCteExec>() {
+            current = shared.input();
+        } else if let Some(scalar) = current.downcast_ref::<ScalarSubqueryExec>() {
+            current = scalar.input();
+        } else if let Some(barrier) = current.downcast_ref::<BarrierExec>() {
+            current = barrier.plan();
+        } else {
+            return false;
+        }
     }
+}
 
+fn is_driver_stage_node(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<SystemTableExec>()
         || plan.is::<CatalogCommandExec>()
         || is_coordinator_lake_procedure(plan)
@@ -1322,6 +1351,7 @@ fn is_driver_stage_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<IcebergCommitExec>()
         || plan.is::<RemoteCheckpointCommitExec>()
         || plan.is::<FileWriteCommitExec>()
+        || plan.is::<StagedFileWriteCommitExec>()
 }
 
 fn is_coordinator_lake_procedure(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -1728,6 +1758,8 @@ mod tests {
     use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displayable};
     use sail_catalog::command::CatalogCommand;
     use sail_celeborn::common::PartitionSplitMode;
+    use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
+    use sail_data_source::listing::commit::FileWriteCommitExec;
     use sail_physical_plan::barrier::BarrierExec;
     use sail_physical_plan::catalog_command::CatalogCommandExec;
     use sail_physical_plan::coalesce::CoalesceExec;
@@ -3635,22 +3667,13 @@ mod tests {
 
         let graph = JobGraph::try_new(commit, flight_shuffle_options()).unwrap();
 
-        assert_eq!(graph.stages().len(), 2);
+        assert_eq!(graph.stages().len(), 1);
         assert_eq!(graph.stages()[0].placement, TaskPlacement::Driver);
         assert!(graph.stages()[0].plan.is::<RemoteCheckpointCommitExec>());
-        assert!(matches!(
-            graph.stages()[1].inputs.as_slice(),
-            [StageInput {
-                stage: 0,
-                mode: InputMode::Forward,
-            }]
-        ));
     }
 
     fn parquet_write_plan(partitions: usize) -> Arc<dyn ExecutionPlan> {
         use datafusion::common::config::TableParquetOptions;
-        use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
-        use sail_data_source::listing::commit::FileWriteCommitExec;
 
         let write_id = uuid::Uuid::from_u128(1);
         let input = Arc::new(EmptyExec::new(schema()).with_partitions(partitions));
@@ -3684,8 +3707,6 @@ mod tests {
     /// Returns the index of the writer stage and the index of the commit stage.
     fn assert_parquet_write_stages(graph: &JobGraph, partitions: usize) -> (usize, usize) {
         use datafusion::common::tree_node::TreeNode;
-        use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
-        use sail_data_source::listing::commit::FileWriteCommitExec;
 
         let find = |predicate: fn(&Arc<dyn ExecutionPlan>) -> bool| {
             let stages = graph
@@ -3729,23 +3750,28 @@ mod tests {
 
     #[test]
     fn test_job_graph_places_file_write_commit_on_driver() {
-        use sail_data_source::listing::commit::FileWriteCommitExec;
-
-        // A single writer partition also runs on a worker.
+        // A single writer partition also runs on a worker, and no trailing worker
+        // pass-through stage is appended after the root `Driver` commit stage.
         for partitions in [1, 2, 8] {
             let graph = JobGraph::try_new(parquet_write_plan(partitions), flight_shuffle_options())
                 .unwrap();
             let (writer, commit) = assert_parquet_write_stages(&graph, partitions);
-            assert_eq!(graph.stages().len(), 3);
+            assert_eq!(graph.stages().len(), 2);
             assert_eq!((writer, commit), (0, 1));
             assert!(graph.stages()[commit].plan.is::<FileWriteCommitExec>());
+
+            let storage_graph =
+                JobGraph::try_new(parquet_write_plan(partitions), blocking_shuffle_options())
+                    .unwrap();
+            assert_eq!(storage_graph.stages().len(), 3);
+            assert_eq!(storage_graph.stages()[0].placement, TaskPlacement::Worker);
+            assert_eq!(storage_graph.stages()[1].placement, TaskPlacement::Worker);
             assert!(matches!(
-                graph.stages()[2].inputs.as_slice(),
-                [StageInput {
-                    stage: 1,
-                    mode: InputMode::Forward,
-                }]
+                storage_graph.stages()[1].mode,
+                OutputMode::Blocking
             ));
+            assert_eq!(storage_graph.stages()[2].placement, TaskPlacement::Driver);
+            assert!(storage_graph.stages()[2].plan.is::<FileWriteCommitExec>());
         }
     }
 
@@ -3765,7 +3791,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(graph.stages().len(), 3);
+        assert_eq!(graph.stages().len(), 2);
         assert_eq!(graph.stages()[1].placement, TaskPlacement::Driver);
         #[expect(clippy::expect_used)]
         let barrier = graph.stages()[1]
@@ -3783,13 +3809,6 @@ mod tests {
             [StageInput {
                 stage: 0,
                 mode: InputMode::Shuffle,
-            }]
-        ));
-        assert!(matches!(
-            graph.stages()[2].inputs.as_slice(),
-            [StageInput {
-                stage: 1,
-                mode: InputMode::Forward,
             }]
         ));
     }
@@ -4340,5 +4359,50 @@ mod tests {
         );
         let others = &stages[..stages.len() - 1];
         assert_eq!(others.iter().flatten().collect::<Vec<_>>(), [&(true, true)]);
+    }
+
+    #[test]
+    fn test_barrier_keeps_staged_commit_in_same_driver_stage() {
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use object_store::path::Path;
+        use sail_catalog::command::CatalogCommand;
+        use sail_data_source::listing::commit::FileWriteOverwriteMode;
+        use sail_data_source::listing::staged_commit::{
+            StagedFileWriteCommitExec, StagedFileWriteExec,
+        };
+
+        let store_url = ObjectStoreUrl::parse("memory://test").unwrap();
+        let table_path = Path::from("tbl");
+        let write_id = uuid::Uuid::new_v4();
+        let precondition: Arc<dyn ExecutionPlan> = Arc::new(CatalogCommandExec::new(
+            CatalogCommand::CurrentCatalog,
+            Arc::new(Schema::empty()),
+        ));
+        let staged_writer: Arc<dyn ExecutionPlan> = Arc::new(StagedFileWriteExec::new(
+            empty_plan(),
+            store_url.clone(),
+            Path::from("tbl/._sail_staging_test"),
+        ));
+        let commit: Arc<dyn ExecutionPlan> = Arc::new(StagedFileWriteCommitExec::new(
+            staged_writer,
+            store_url,
+            table_path,
+            write_id,
+            FileWriteOverwriteMode::Full,
+            None,
+        ));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(BarrierExec::new(vec![precondition], commit));
+        let graph = JobGraph::try_new(plan, flight_shuffle_options()).unwrap();
+        let final_stage = graph.stages().last().unwrap();
+        assert_eq!(final_stage.placement, TaskPlacement::Driver);
+        #[expect(clippy::expect_used)]
+        let barrier = final_stage
+            .plan
+            .downcast_ref::<BarrierExec>()
+            .expect("final driver stage should contain BarrierExec");
+        assert!(
+            barrier.plan().is::<StagedFileWriteCommitExec>(),
+            "StagedFileWriteCommitExec must remain inside the BarrierExec driver stage"
+        );
     }
 }

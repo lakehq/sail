@@ -15,12 +15,15 @@ impl Actor for TaskRunnerActor {
     fn new(options: Self::Options) -> Self {
         let TaskRunnerComponents {
             session_id,
+            runtime,
             extensions,
             placement,
         } = options;
         Self {
             session_id,
+            runtime,
             signals: Default::default(),
+            deferred_running: Default::default(),
             tasks: Default::default(),
             job_contexts: Default::default(),
             extensions,
@@ -48,14 +51,13 @@ impl Actor for TaskRunnerActor {
                 let _ = result.send(output);
                 ActorAction::Continue
             }
-            TaskRunnerMessage::StopTask { key } => self.handle_stop_task(key),
+            TaskRunnerMessage::StopTask { key } => self.handle_stop_task(ctx, key),
             TaskRunnerMessage::ReportTaskStatus {
                 key,
                 status,
                 message,
                 cause,
-                commit_messages,
-            } => self.handle_report_task_status(ctx, key, status, message, cause, commit_messages),
+            } => self.handle_report_task_status(ctx, key, status, message, cause),
             TaskRunnerMessage::ProbePendingLocalStream { key, probe } => {
                 self.handle_probe_pending_local_stream(key, probe)
             }
@@ -66,7 +68,8 @@ impl Actor for TaskRunnerActor {
                 bounded,
                 schema,
                 result,
-            } => self.handle_create_local_stream(key, channels, replicas, bounded, schema, result),
+            } => self
+                .handle_create_local_stream(ctx, key, channels, replicas, bounded, schema, result),
             TaskRunnerMessage::CreateStorageStream {
                 key,
                 schema,

@@ -18,6 +18,7 @@ use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use sail_cache::file_listing_cache::MokaFileListingCache;
 use sail_cache::scope::listing_table_ref;
 use sail_common_datafusion::schema_evolution::{StructFieldIndex, StructFieldMatching};
 use sail_common_datafusion::session::config::SessionConfigService;
@@ -630,9 +631,22 @@ pub async fn list_all_files<'a>(
                     debug!("Hit list all files cache");
                     futures::stream::iter(res.files.as_ref().clone().into_iter().map(Ok)).boxed()
                 } else {
+                    let moka_fill = ctx
+                        .config()
+                        .get_extension::<MokaFileListingCache>()
+                        .filter(|moka| std::ptr::addr_eq(Arc::as_ptr(moka), Arc::as_ptr(&cache)))
+                        .map(|moka| {
+                            let generation = moka.generation();
+                            (moka, generation)
+                        });
                     let list_res = store.list(Some(url.prefix()));
                     let vec = list_res.try_collect::<Vec<ObjectMeta>>().await?;
-                    cache.put(&key, CachedFileList::new(vec.clone()));
+                    let cached = CachedFileList::new(vec.clone());
+                    if let Some((moka, generation)) = moka_fill {
+                        moka.put_if_generation(generation, &key, cached);
+                    } else {
+                        cache.put(&key, cached);
+                    }
                     futures::stream::iter(vec.into_iter().map(Ok)).boxed()
                 }
             }
@@ -1481,6 +1495,278 @@ mod tests {
             ]
         );
         assert_eq!(cache.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_flight_listing_does_not_repopulate_cache_after_invalidation() -> Result<()> {
+        use std::fmt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use datafusion::execution::cache::cache_manager::{CacheManagerConfig, ListFilesCache};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::prelude::SessionConfig;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
+            PutOptions, PutResult,
+        };
+        use sail_cache::file_listing_cache::MokaFileListingCache;
+        use tokio::sync::Notify;
+
+        struct GatedListStore {
+            inner: InMemory,
+            gate_first_list: AtomicBool,
+            list_started: Arc<Notify>,
+            release_list: Arc<Notify>,
+        }
+
+        impl fmt::Display for GatedListStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("GatedListStore")
+            }
+        }
+
+        impl fmt::Debug for GatedListStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("GatedListStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for GatedListStore {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                if self.gate_first_list.swap(false, Ordering::SeqCst) {
+                    let snapshot_stream = self.inner.list(prefix);
+                    let list_started = Arc::clone(&self.list_started);
+                    let release_list = Arc::clone(&self.release_list);
+                    return futures::stream::once(async move {
+                        let items = snapshot_stream.try_collect::<Vec<_>>().await;
+                        list_started.notify_one();
+                        release_list.notified().await;
+                        items
+                    })
+                    .flat_map(|res| match res {
+                        Ok(items) => futures::stream::iter(items.into_iter().map(Ok)).boxed(),
+                        Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
+                    })
+                    .boxed();
+                }
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let cache = Arc::new(MokaFileListingCache::new(None, None));
+        let runtime_env = RuntimeEnvBuilder::new()
+            .with_cache_manager(
+                CacheManagerConfig::default()
+                    .with_list_files_cache(Some(Arc::clone(&cache) as Arc<ListFilesCache>)),
+            )
+            .build_arc()?;
+        let config = SessionConfig::new().with_extension(Arc::clone(&cache));
+        let ctx = SessionContext::new_with_config_rt(config, runtime_env);
+        let state = ctx.state();
+
+        let list_started = Arc::new(Notify::new());
+        let release_list = Arc::new(Notify::new());
+        let store = Arc::new(GatedListStore {
+            inner: InMemory::new(),
+            gate_first_list: AtomicBool::new(true),
+            list_started: Arc::clone(&list_started),
+            release_list: Arc::clone(&release_list),
+        });
+        store
+            .put(
+                &Path::from("data/old.parquet"),
+                PutPayload::from_static(b"1"),
+            )
+            .await?;
+
+        let url = ListingTableUrl::parse("s3://bucket-a/data/")?;
+
+        // Start a listing that misses the cache and pauses after reading `old.parquet`.
+        let task_url = url.clone();
+        let task_state = state.clone();
+        let task_store = Arc::clone(&store);
+        let reader = tokio::spawn(async move {
+            list_all_files(&task_url, &task_state, task_store.as_ref(), None, false)
+                .await?
+                .map_ok(|meta| meta.location.to_string())
+                .try_collect::<Vec<_>>()
+                .await
+        });
+
+        list_started.notified().await;
+
+        // While the listing is in flight, overwrite the directory and invalidate the cache.
+        store.delete(&Path::from("data/old.parquet")).await?;
+        store
+            .put(
+                &Path::from("data/new.parquet"),
+                PutPayload::from_static(b"2"),
+            )
+            .await?;
+        cache.invalidate_prefixes(
+            &[(url.object_store(), url.prefix().clone())],
+            state.session_id(),
+        );
+
+        // Allow the stale listing to finish; it must not poison the cache.
+        release_list.notify_one();
+        let in_flight_files = reader
+            .await
+            .map_err(|e| internal_datafusion_err!("reader task panicked: {e}"))??;
+        assert_eq!(in_flight_files, vec!["data/old.parquet".to_string()]);
+
+        // A subsequent read must see the newly written file rather than the stale listing.
+        let fresh_files = list_all_files(&url, &state, store.as_ref(), None, false)
+            .await?
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(fresh_files, vec!["data/new.parquet".to_string()]);
+
+        // Scan listings routed through `fenced_listing_session` + `pruned_partition_list`
+        // (including pruned partition prefixes) must also reject stale fills after invalidation.
+        use datafusion::logical_expr::{col, lit};
+
+        use crate::listing::planner::fenced_listing_session;
+
+        store
+            .put(
+                &Path::from("part_tbl/p=1/old.parquet"),
+                PutPayload::from_static(b"1"),
+            )
+            .await?;
+        store
+            .put(
+                &Path::from("part_tbl/p=2/keep.parquet"),
+                PutPayload::from_static(b"2"),
+            )
+            .await?;
+        let part_url = scoped_listing_url(
+            &ListingTableUrl::parse("s3://bucket-a/part_tbl/")?,
+            state.session_id(),
+        );
+        let partition_cols = vec![("p".to_string(), DataType::Int32)];
+        let filter = vec![col("p").eq(lit(1))];
+
+        store.gate_first_list.store(true, Ordering::SeqCst);
+        let task_url = part_url.clone();
+        let task_state = state.clone();
+        let task_store = Arc::clone(&store);
+        let task_cols = partition_cols.clone();
+        let task_filter = filter.clone();
+        let scan_reader = tokio::spawn(async move {
+            let fenced = fenced_listing_session(&task_state)?;
+            let listing_ctx: &dyn Session = fenced
+                .as_ref()
+                .map_or(&task_state as &dyn Session, |f| f as &dyn Session);
+            pruned_partition_list(
+                listing_ctx,
+                task_store.as_ref(),
+                &task_url,
+                &task_filter,
+                "",
+                &task_cols,
+            )
+            .await?
+            .map_ok(|file| file.object_meta.location.to_string())
+            .try_collect::<Vec<_>>()
+            .await
+        });
+
+        list_started.notified().await;
+
+        // While the pruned scan listing is in flight, overwrite partition `p=1` and invalidate.
+        store
+            .delete(&Path::from("part_tbl/p=1/old.parquet"))
+            .await?;
+        store
+            .put(
+                &Path::from("part_tbl/p=1/new.parquet"),
+                PutPayload::from_static(b"3"),
+            )
+            .await?;
+        cache.invalidate_prefixes(
+            &[(part_url.object_store(), part_url.prefix().clone())],
+            state.session_id(),
+        );
+
+        release_list.notify_one();
+        let in_flight_scan = scan_reader
+            .await
+            .map_err(|e| internal_datafusion_err!("scan reader task panicked: {e}"))??;
+        assert_eq!(in_flight_scan, vec!["part_tbl/p=1/old.parquet".to_string()]);
+
+        // Subsequent scan must see the new file rather than the stale pruned-prefix listing.
+        let fenced = fenced_listing_session(&state)?;
+        let listing_ctx: &dyn Session = fenced
+            .as_ref()
+            .map_or(&state as &dyn Session, |f| f as &dyn Session);
+        let fresh_scan = pruned_partition_list(
+            listing_ctx,
+            store.as_ref(),
+            &part_url,
+            &filter,
+            "",
+            &partition_cols,
+        )
+        .await?
+        .map_ok(|file| file.object_meta.location.to_string())
+        .try_collect::<Vec<_>>()
+        .await?;
+        assert_eq!(fresh_scan, vec!["part_tbl/p=1/new.parquet".to_string()]);
         Ok(())
     }
 }

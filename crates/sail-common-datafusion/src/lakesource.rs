@@ -8,7 +8,6 @@ use datafusion::catalog::Session;
 use datafusion::execution::TaskContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::prelude::SessionConfig;
 use datafusion_common::{Result, not_impl_err};
 
 use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
@@ -231,11 +230,10 @@ pub trait LakeSource: DataSource {
     /// at DDL time can keep the default no-op.
     async fn create_table_metadata(
         &self,
-        runtime_env: Arc<RuntimeEnv>,
-        config: &SessionConfig,
+        ctx: &TaskContext,
         info: LakeSourceCreateTableInfo,
     ) -> Result<LakeSourceCreateTableResult> {
-        let _ = (runtime_env, config, info);
+        let _ = (ctx, info);
         Ok(LakeSourceCreateTableResult::default())
     }
 
@@ -250,6 +248,19 @@ pub trait LakeSource: DataSource {
     ) -> Result<LakeSourceClone> {
         let _ = (ctx, source, destination, mode);
         not_impl_err!("SHALLOW CLONE is not supported for '{}'", self.name())
+    }
+
+    /// Atomically creates or replaces an empty lakehouse table from a staged catalog replacement.
+    async fn replace_empty_table(
+        &self,
+        ctx: &TaskContext,
+        replacement: crate::catalog::TableReplacement,
+    ) -> Result<()> {
+        let _ = (ctx, replacement);
+        not_impl_err!(
+            "empty table replacement is not supported for '{}'",
+            self.name()
+        )
     }
 
     /// Creates a logical plan for a row-level operation.

@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use sail_catalog::error::{CatalogError, CatalogResult};
-use sail_catalog::provider::AlterTableOptions;
+use sail_catalog::provider::{AlterTableOptions, CreateTableColumnOptions};
+use sail_common_datafusion::catalog::iceberg::{ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE};
 use sail_common_datafusion::catalog::managed::{
     metadata_location_update, metadata_location_value, previous_metadata_location_update,
 };
 use sail_common_hms::hms::{
     CheckLockRequest, DataOperationType, LockComponent, LockLevel, LockRequest, LockState,
-    LockType, Table, ThriftHiveMetastoreCheckLockException, ThriftHiveMetastoreClient,
-    ThriftHiveMetastoreLockException, ThriftHiveMetastoreUnlockException, UnlockRequest,
+    LockType, StorageDescriptor, Table, ThriftHiveMetastoreCheckLockException,
+    ThriftHiveMetastoreClient, ThriftHiveMetastoreLockException,
+    ThriftHiveMetastoreUnlockException, UnlockRequest,
 };
 use sail_thrift::MaybeException;
 
+use crate::convert::{build_columns, is_iceberg_table_parameters, is_view_table};
 use crate::provider::{HmsCatalogProvider, apply_alter_table_options};
 
 const HMS_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -86,6 +90,133 @@ pub(crate) async fn alter_table_with_lock(
         (Err(error), _) => Err(error),
         (Ok(()), Err(error)) => Err(error),
         (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+pub(crate) struct HmsTableReplacement<'a> {
+    pub database: &'a sail_catalog::provider::Namespace,
+    pub db_name: &'a str,
+    pub table_name: &'a str,
+    pub expected_metadata_location: &'a str,
+    pub new_metadata_location: &'a str,
+    pub columns: Vec<CreateTableColumnOptions>,
+    pub location: &'a str,
+    pub properties: Vec<(String, String)>,
+}
+
+pub(crate) async fn replace_table_with_lock(
+    provider: &HmsCatalogProvider,
+    replacement: HmsTableReplacement<'_>,
+) -> CatalogResult<()> {
+    let HmsTableReplacement {
+        database,
+        db_name,
+        table_name,
+        expected_metadata_location,
+        new_metadata_location,
+        columns,
+        location,
+        properties,
+    } = replacement;
+    let (_, client) = provider.current_client().await?;
+    let lock_id = acquire_table_lock(&client, db_name, table_name).await?;
+    let mut alter_attempted = false;
+    let result = async {
+        let mut hms_table = match HmsCatalogProvider::get_table_with_client(
+            &client,
+            db_name,
+            table_name,
+            "Failed to fetch HMS table for locked replacement",
+        )
+        .await
+        {
+            Ok(table) => table,
+            Err(CatalogError::NotFound(_, _)) => {
+                return Err(CatalogError::Conflict(format!(
+                    "Cannot replace Iceberg table '{db_name}.{table_name}' because it was dropped"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
+        if is_view_table(&hms_table) || !is_iceberg_table_parameters(hms_table.parameters.as_ref())
+        {
+            return Err(CatalogError::Conflict(format!(
+                "Cannot replace Iceberg table '{db_name}.{table_name}' because the catalog entry is no longer an Iceberg table"
+            )));
+        }
+        let current = hms_table.parameters.as_ref().and_then(|parameters| {
+            metadata_location_value(
+                parameters
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+            .map(ToString::to_string)
+        });
+        if current.as_deref() != Some(expected_metadata_location) {
+            return Err(CatalogError::Conflict(format!(
+                "Cannot replace Iceberg table '{db_name}.{table_name}' because base metadata location '{expected_metadata_location}' does not match current HMS metadata location '{}'",
+                current.unwrap_or_else(|| "<none>".to_string())
+            )));
+        }
+        let (regular_columns, _) = build_columns(columns, &[])?;
+        let sd = hms_table.sd.get_or_insert_with(StorageDescriptor::default);
+        sd.cols = Some(regular_columns);
+        sd.location = Some(location.to_string());
+        let mut parameters: HashMap<String, String> = properties.into_iter().collect();
+        parameters.insert(
+            ICEBERG_TABLE_TYPE_KEY.to_string(),
+            ICEBERG_TABLE_TYPE_VALUE.to_string(),
+        );
+        parameters.insert("EXTERNAL".to_string(), "TRUE".to_string());
+        hms_table.parameters = Some(parameters);
+        alter_attempted = true;
+        HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
+    }
+    .await;
+    let _ = release_table_lock(&client, db_name, table_name, lock_id).await;
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if !alter_attempted => Err(error),
+        Err(error) => {
+            // Reconcile the catalog pointer before declaring non-publication.
+            match provider.fetch_hms_table(database, table_name).await {
+                Ok(table) => {
+                    let current = table.parameters.as_ref().and_then(|parameters| {
+                        metadata_location_value(
+                            parameters
+                                .iter()
+                                .map(|(key, value)| (key.as_str(), value.as_str())),
+                        )
+                        .map(ToString::to_string)
+                    });
+                    if current.as_deref() == Some(new_metadata_location) {
+                        Ok(())
+                    } else if current.as_deref() == Some(expected_metadata_location) {
+                        Err(error)
+                    } else {
+                        Err(CatalogError::CommitStateUnknown(
+                            format!(
+                                "Could not confirm HMS replacement for '{db_name}.{table_name}' after alter error ({error}); observed metadata location '{}'",
+                                current.unwrap_or_else(|| "<none>".to_string())
+                            )
+                            .into(),
+                        ))
+                    }
+                }
+                Err(CatalogError::NotFound(_, _)) => Err(CatalogError::CommitStateUnknown(
+                    format!(
+                        "Could not confirm HMS replacement for '{db_name}.{table_name}': alter failed ({error}) and table was not found on readback"
+                    )
+                    .into(),
+                )),
+                Err(readback_error) => Err(CatalogError::CommitStateUnknown(
+                    format!(
+                        "Could not confirm HMS replacement for '{db_name}.{table_name}': alter failed ({error}) and readback failed ({readback_error})"
+                    )
+                    .into(),
+                )),
+            }
+        }
     }
 }
 

@@ -489,3 +489,516 @@ def test_view_over_one_scan_rejects_dropped_column_when_table_expands_to_several
         for view in queries:
             spark.sql(f"DROP VIEW IF EXISTS {view}")
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_read_spark_hive_provider_open_csv_and_reject_lazy_simple_csv(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "hive_open_csv"
+    part_dir = tmp_path / "p=alpha"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.csv").write_text("id|label\n1|first\n2|second\n")
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "spark.sql.sources.provider": "hive",
+                "classification": "csv",
+                "skip.header.line.count": "1",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "label", "Type": "string"},
+                ],
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                    "Parameters": {
+                        "separatorChar": "|",
+                        "path": tmp_path.as_uri(),
+                    },
+                },
+            },
+            "PartitionKeys": [{"Name": "p"}],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["alpha"],
+                "StorageDescriptor": {"Location": f"file://{part_dir}"},
+            },
+        )
+        part_beta = tmp_path / "p=beta"
+        part_beta.mkdir(parents=True)
+        (part_beta / "data.csv").write_text("id|label\n3|third\n")
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["beta"],
+                "StorageDescriptor": {
+                    "Location": f"file://{part_beta}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                        "Parameters": {"separatorChar": "|"},
+                    },
+                },
+            },
+        )
+        df = spark.table(f"test_db.{name}")
+        rows = df.orderBy("id").collect()
+        assert rows == [(1, "first", "alpha"), (2, "second", "alpha"), (3, "third", "beta")]
+        assert spark.table(f"test_db.{name}").where("p = 'alpha'").count() == 2
+        assert spark.table(f"test_db.{name}").where("p = 'beta'").collect() == [(3, "third", "beta")]
+        assert spark.table(f"test_db.{name}").where("NULL").collect() == []
+
+        # A LazySimpleSerDe partition on a CSV table must be rejected when selected,
+        # while still allowing pruned reads of other partitions.
+        part_lazy = tmp_path / "p=lazy"
+        part_lazy.mkdir(parents=True)
+        (part_lazy / "data.csv").write_text('MISSING|"quoted"\n')
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["lazy"],
+                "StorageDescriptor": {
+                    "Location": f"file://{part_lazy}",
+                    "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                    "SerdeInfo": {
+                        "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                        "Parameters": {"field.delim": "|", "serialization.null.format": "MISSING"},
+                    },
+                },
+            },
+        )
+        assert spark.table(f"test_db.{name}").where("p = 'beta'").collect() == [(3, "third", "beta")]
+        with pytest.raises(Exception, match="LazySimpleSerDe"):
+            spark.table(f"test_db.{name}").where("p = 'lazy'").collect()
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+    # A LazySimpleSerDe table classified as CSV must be rejected rather than silently misreading
+    # null sentinels or stripping literal quotes.
+    lazy_name = "lazy_simple_csv_rejected"
+    lazy_dir = tmp_path / lazy_name
+    lazy_dir.mkdir(parents=True)
+    (lazy_dir / "data.csv").write_text('MISSING|"quoted"\n')
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": lazy_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "spark.sql.sources.provider": "hive",
+                "classification": "csv",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "a", "Type": "string"},
+                    {"Name": "b", "Type": "string"},
+                ],
+                "Location": f"file://{lazy_dir}",
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                    "Parameters": {
+                        "field.delim": "|",
+                        "serialization.null.format": "MISSING",
+                    },
+                },
+            },
+        },
+    )
+    try:
+        with pytest.raises(Exception, match="LazySimpleSerDe"):
+            spark.table(f"test_db.{lazy_name}").collect()
+        with pytest.raises(Exception, match="LazySimpleSerDe"):
+            spark.sql(f"INSERT INTO test_db.{lazy_name} VALUES ('x', 'y')")  # noqa: S608
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=lazy_name)
+
+
+def test_read_spark_csv_provider_alias_with_options(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "spark_csv_provider_alias"
+    part_dir = tmp_path / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.csv").write_text("id;label\n10;ten\n")
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "spark.sql.sources.provider": "org.apache.spark.sql.csv",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "label", "Type": "string"},
+                ],
+                "Location": tmp_path.as_uri(),
+                "SerdeInfo": {
+                    "Parameters": {
+                        "delimiter": ";",
+                        "header": "true",
+                    },
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {"Location": f"file://{part_dir}"},
+            },
+        )
+        assert spark.table(f"test_db.{name}").collect() == [(10, "ten", 1)]
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_read_binary_and_tinyint_ansi_overflow_partition(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "binary_and_tinyint_part"
+    part_dir = tmp_path / "part"
+    part_dir.mkdir()
+    pq.write_table(pa.table({"id": pa.array([1], type=pa.int32())}), part_dir / "data.parquet")
+
+    spark.sql(
+        f"CREATE TABLE test_db.{name} (id INT, b BINARY, t TINYINT) USING parquet "
+        f"PARTITIONED BY (b, t) LOCATION '{tmp_path.as_uri()}'"
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["hello", "7"],
+                "StorageDescriptor": {"Location": f"file://{part_dir}"},
+            },
+        )
+        rows = spark.table(f"test_db.{name}").collect()
+        assert rows == [(1, bytearray(b"hello"), 7)]
+
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["overflow", "200"],
+                "StorageDescriptor": {"Location": f"file://{part_dir}"},
+            },
+        )
+        ansi = "spark.sql.ansi.enabled"
+        previous = spark.conf.get(ansi)
+        try:
+            spark.conf.set(ansi, "true")
+            with pytest.raises(Exception, match=r"overflow|CAST|TINYINT|Int8|200"):
+                spark.table(f"test_db.{name}").collect()
+            spark.conf.set(ansi, "false")
+            rows = sorted(
+                ((r.id, bytes(r.b), r.t) for r in spark.table(f"test_db.{name}").collect()),
+                key=lambda x: x[1],
+            )
+            assert rows == [(1, b"hello", 7), (1, b"overflow", None)]
+        finally:
+            spark.conf.set(ansi, previous)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS test_db.{name}")
+
+
+def test_read_csv_partition_explicit_zero_header_overrides_table_header(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "csv_zero_header_override"
+    part_with_header = tmp_path / "p=1"
+    part_without_header = tmp_path / "p=2"
+    part_with_header.mkdir(parents=True)
+    part_without_header.mkdir(parents=True)
+    (part_with_header / "data.csv").write_text("id,label\n1,one\n")
+    (part_without_header / "data.csv").write_text("11,eleven\n12,twelve\n")
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "classification": "csv",
+                "skip.header.line.count": "1",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "label", "Type": "string"},
+                ],
+                "Location": tmp_path.as_uri(),
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                    "Parameters": {"separatorChar": ","},
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {"Location": f"file://{part_with_header}"},
+            },
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["2"],
+                "Parameters": {"skip.header.line.count": "0"},
+                "StorageDescriptor": {"Location": f"file://{part_without_header}"},
+            },
+        )
+        assert spark.table(f"test_db.{name}").orderBy("id").collect() == [
+            (1, "one", 1),
+            (11, "eleven", 2),
+            (12, "twelve", 2),
+        ]
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_read_spark_json_table_with_placeholder_lazy_simple_serde(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "spark_json_placeholder_serde"
+    part_dir = tmp_path / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.json").write_text('{"id": 1, "label": "one"}\n')
+
+    # Spark persists `USING json` Glue tables with placeholder LazySimpleSerDe and no classification.
+    sd = {
+        "Columns": [
+            {"Name": "id", "Type": "int"},
+            {"Name": "label", "Type": "string"},
+        ],
+        "Location": tmp_path.as_uri(),
+        "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+        "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+        "SerdeInfo": {
+            "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+            "Parameters": {"path": tmp_path.as_uri()},
+        },
+    }
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"spark.sql.sources.provider": "json"},
+            "StorageDescriptor": sd,
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        part_sd = {**sd, "Location": f"file://{part_dir}"}
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={"Values": ["1"], "StorageDescriptor": part_sd},
+        )
+        assert spark.table(f"test_db.{name}").collect() == [(1, "one", 1)]
+
+        # Appending via Sail into the existing partition and a new partition must both succeed.
+        spark.sql(f"INSERT INTO test_db.{name} VALUES (2, 'two', 1), (3, 'three', 2)")  # noqa: S608
+        spark.sql(f"INSERT INTO test_db.{name} VALUES (4, 'four', 2)")  # noqa: S608
+        assert sorted(spark.table(f"test_db.{name}").collect()) == [
+            (1, "one", 1),
+            (2, "two", 1),
+            (3, "three", 2),
+            (4, "four", 2),
+        ]
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_read_csv_serde_multiline_option_preserved(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "csv_serde_multiline"
+    part_dir = tmp_path / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.csv").write_text('1,"line1\nline2"\n')
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"spark.sql.sources.provider": "csv"},
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "text", "Type": "string"},
+                ],
+                "Location": tmp_path.as_uri(),
+                "SerdeInfo": {
+                    "Parameters": {
+                        "multiLine": "true",
+                        "path": tmp_path.as_uri(),
+                    },
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {"Location": f"file://{part_dir}"},
+            },
+        )
+        assert spark.table(f"test_db.{name}").collect() == [(1, "line1\nline2", 1)]
+
+        # Reader-only `multiLine` option must not block appending rows to the partition.
+        spark.sql(f"INSERT INTO test_db.{name} VALUES (2, 'single', 1)")  # noqa: S608
+        assert sorted(spark.table(f"test_db.{name}").collect()) == [
+            (1, "line1\nline2", 1),
+            (2, "single", 1),
+        ]
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+def test_read_csv_rejects_unsupported_skip_header_line_count(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+
+    table_name = "csv_skip_header_two_table"
+    table_dir = tmp_path / table_name
+    part_dir = table_dir / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.csv").write_text("meta1,meta2\nid,label\n1,one\n")
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": table_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "classification": "csv",
+                "skip.header.line.count": "2",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "label", "Type": "string"},
+                ],
+                "Location": f"file://{table_dir}",
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                    "Parameters": {"separatorChar": ","},
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=table_name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {"Location": f"file://{part_dir}"},
+            },
+        )
+        with pytest.raises(Exception, match=r"unsupported skip\.header\.line\.count=2"):
+            spark.table(f"test_db.{table_name}").collect()
+        with pytest.raises(Exception, match=r"unsupported skip\.header\.line\.count=2"):
+            spark.sql(f"INSERT INTO test_db.{table_name} VALUES (2, 'two', 2)")  # noqa: S608
+        assert not (table_dir / "p=2").exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS test_db.{table_name}")
+
+    part_table_name = "csv_skip_header_two_partition"
+    part_table_dir = tmp_path / part_table_name
+    p1_dir = part_table_dir / "p=1"
+    p2_dir = part_table_dir / "p=2"
+    p1_dir.mkdir(parents=True)
+    p2_dir.mkdir(parents=True)
+    (p1_dir / "data.csv").write_text("id,label\n1,one\n")
+    (p2_dir / "data.csv").write_text("meta1,meta2\nid,label\n2,two\n")
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": part_table_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "classification": "csv",
+                "skip.header.line.count": "1",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "label", "Type": "string"},
+                ],
+                "Location": f"file://{part_table_dir}",
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                    "Parameters": {"separatorChar": ","},
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=part_table_name,
+            PartitionInput={
+                "Values": ["1"],
+                "StorageDescriptor": {"Location": f"file://{p1_dir}"},
+            },
+        )
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=part_table_name,
+            PartitionInput={
+                "Values": ["2"],
+                "Parameters": {"skip.header.line.count": "2"},
+                "StorageDescriptor": {"Location": f"file://{p2_dir}"},
+            },
+        )
+        assert spark.sql(f"SELECT id, label, p FROM test_db.{part_table_name} WHERE p = 1").collect() == [  # noqa: S608
+            (1, "one", 1)
+        ]
+        with pytest.raises(Exception, match=r"unsupported skip\.header\.line\.count=2"):
+            spark.table(f"test_db.{part_table_name}").collect()
+        with pytest.raises(Exception, match="incompatible option 'header'"):
+            spark.sql(f"INSERT INTO test_db.{part_table_name} VALUES (3, 'three', 2)")  # noqa: S608
+        assert sorted(p.name for p in p2_dir.iterdir()) == ["data.csv"]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS test_db.{part_table_name}")

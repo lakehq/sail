@@ -8,7 +8,6 @@ use chrono::Utc;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::{DFSchema, DataFusionError, Result, not_impl_err, plan_err};
-use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::{LogicalPlan, TableSource};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionConfig;
@@ -162,6 +161,8 @@ impl DataSource for DeltaLakeSource {
             options,
             lakehouse_table,
             snapshot_pins,
+            overwrite_static_partition: _,
+            catalog_commit: _,
         } = info;
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Delta format");
@@ -326,8 +327,7 @@ impl LakeSource for DeltaLakeSource {
 
     async fn create_table_metadata(
         &self,
-        runtime_env: Arc<RuntimeEnv>,
-        config: &SessionConfig,
+        ctx: &datafusion::execution::TaskContext,
         info: LakeSourceCreateTableInfo,
     ) -> Result<LakeSourceCreateTableResult> {
         let LakeSourceCreateTableInfo {
@@ -366,7 +366,8 @@ impl LakeSource for DeltaLakeSource {
         }
 
         let table_url = parse_location_to_url(&path)?;
-        let object_store = runtime_env
+        let object_store = ctx
+            .runtime_env()
             .object_store_registry
             .get_store(&table_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -464,7 +465,7 @@ impl LakeSource for DeltaLakeSource {
         };
         let metadata_configuration = delta_create_table_metadata_configuration(properties)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        validate_delta_retention_properties(config, &metadata_configuration)?;
+        validate_delta_retention_properties(ctx.session_config(), &metadata_configuration)?;
         let normalized_schema = normalize_delta_schema(&declared_schema);
         let mut kernel_schema = StructType::try_from(normalized_schema.as_ref())
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -572,7 +573,7 @@ impl LakeSource for DeltaLakeSource {
             );
         }
 
-        CommitBuilder::from(CommitProperties::from_session_config(config)?)
+        CommitBuilder::from(CommitProperties::from_session_config(ctx.session_config())?)
             .with_actions(actions)
             .build(replace_snapshot, log_store, operation)
             .await

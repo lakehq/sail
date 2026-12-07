@@ -39,6 +39,14 @@ impl ResolvedCatalogTableReference {
     }
 }
 
+pub(crate) struct ResolvedRenameTarget {
+    pub(crate) provider: Arc<dyn CatalogProvider>,
+    pub(crate) database: crate::provider::Namespace,
+    pub(crate) name: Arc<str>,
+    pub(crate) target_database: crate::provider::Namespace,
+    pub(crate) target_name: Arc<str>,
+}
+
 impl CatalogManager {
     /// Returns the session-local catalog provider for `catalog`, if that catalog is
     /// session-local (see [`CatalogProvider::is_session_local`]).
@@ -93,11 +101,11 @@ impl CatalogManager {
         }
     }
 
-    pub async fn rename_table(
+    pub(crate) fn resolve_rename_target(
         &self,
         table: &[String],
         destination: &[String],
-    ) -> CatalogResult<()> {
+    ) -> CatalogResult<ResolvedRenameTarget> {
         let (provider, database, name) = self.resolve_object(table)?;
         let (target_provider, target_database, target_name) = match destination {
             [] => {
@@ -120,8 +128,29 @@ impl CatalogManager {
                 "Cannot rename a table across catalogs".into(),
             ));
         }
-        provider
-            .rename_table(&database, &name, &target_database, &target_name)
+        Ok(ResolvedRenameTarget {
+            provider,
+            database,
+            name,
+            target_database,
+            target_name,
+        })
+    }
+
+    pub async fn rename_table(
+        &self,
+        table: &[String],
+        destination: &[String],
+    ) -> CatalogResult<()> {
+        let resolved = self.resolve_rename_target(table, destination)?;
+        resolved
+            .provider
+            .rename_table(
+                &resolved.database,
+                &resolved.name,
+                &resolved.target_database,
+                &resolved.target_name,
+            )
             .await
     }
 
@@ -176,6 +205,11 @@ impl CatalogManager {
         provider.create_table_metadata_requirement(options)
     }
 
+    pub fn tracks_file_partitions<T: AsRef<str>>(&self, table: &[T]) -> CatalogResult<bool> {
+        let (provider, _, _) = self.resolve_object(table)?;
+        Ok(provider.tracks_file_partitions())
+    }
+
     pub async fn list_file_partitions<T: AsRef<str>>(
         &self,
         table: &[T],
@@ -184,6 +218,30 @@ impl CatalogManager {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .list_file_partitions(&database, &table, partition_values)
+            .await
+    }
+
+    pub async fn create_file_partitions<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        partitions: Vec<crate::provider::CreateFilePartitionOptions>,
+        if_not_exists: bool,
+    ) -> CatalogResult<()> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .create_file_partitions(&database, &table, partitions, if_not_exists)
+            .await
+    }
+
+    pub async fn drop_file_partitions<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        partition_values: Vec<Vec<String>>,
+        if_exists: bool,
+    ) -> CatalogResult<()> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .drop_file_partitions(&database, &table, partition_values, if_exists)
             .await
     }
 

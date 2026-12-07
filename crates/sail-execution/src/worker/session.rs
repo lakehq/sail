@@ -194,7 +194,7 @@ mod tests {
     use datafusion::prelude::{SessionConfig, SessionContext};
     use object_store::memory::InMemory;
     use sail_common_datafusion::extension::{
-        SessionExtensionAccessor, TaskCommitMessages, task_context_with_extension,
+        SessionExtensionAccessor, TaskAttemptNumber, task_context_with_extension,
     };
     use sail_common_datafusion::session::multipart::MultipartStoreProvider;
     use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
@@ -642,13 +642,12 @@ mod tests {
             Publisher::try_new(&job, &memory_url)?,
             Publisher::Multipart { .. }
         ));
-        let commit_messages = Arc::new(TaskCommitMessages::default());
-        let attempt_ctx = task_context_with_extension(&job, Arc::clone(&commit_messages));
+        let attempt_ctx = task_context_with_extension(&job, Arc::new(TaskAttemptNumber(1)));
         assert!(matches!(
             Publisher::try_new(&attempt_ctx, &memory_url)?,
             Publisher::Multipart { .. }
         ));
-        assert!(TaskCommitMessages::of(&attempt_ctx).is_some());
+        assert_eq!(TaskAttemptNumber::of(&attempt_ctx), Some(1));
         assert_eq!(
             job.scalar_functions().len(),
             worker.scalar_functions().len()
@@ -696,6 +695,20 @@ mod tests {
             constrained.extension::<ShuffleWriteConfig>()?.buffer_size(),
             2048
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_job_context_preserves_worker_runtime_handle() -> Result<()> {
+        let runtime = sail_common::runtime::RuntimeHandle::current();
+        let expected_id = runtime.primary().id();
+        let worker_config = SessionConfig::new().with_extension(Arc::new(runtime));
+        let worker = SessionContext::new_with_config(worker_config).task_ctx();
+        let (_, driver_options) = round_trip(&ConfigOptions::default())?;
+
+        let job = create_job_context(&worker, driver_options);
+        let preserved = job.extension::<sail_common::runtime::RuntimeHandle>()?;
+        assert_eq!(preserved.primary().id(), expected_id);
         Ok(())
     }
 }

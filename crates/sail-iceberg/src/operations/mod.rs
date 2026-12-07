@@ -3,6 +3,7 @@
 pub mod action;
 pub mod append;
 pub mod bootstrap;
+pub mod conflict;
 pub mod helpers;
 pub(crate) mod metadata_commit;
 pub mod overwrite;

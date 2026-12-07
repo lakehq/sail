@@ -95,7 +95,16 @@ message ExtendedPhysicalPlanNode {
     HivePartitionWriteExecNode hive_partition_write = 78;
     ParquetWriteExecNode parquet_write = 79;
     FileWriteCommitExecNode file_write_commit = 80;
+    ArrowSinkExecNode arrow_sink = 81;
+    EmptyGroupingSetsExecNode empty_grouping_sets = 82;
+    StagedFileWriteCommitExecNode staged_file_write_commit = 83;
+    StagedFileWriteExecNode staged_file_write = 84;
   }
+}
+
+// The child is the native aggregate. Its flattened group masks lose the number of empty sets.
+message EmptyGroupingSetsExecNode {
+  uint64 group_count = 1;
 }
 
 message HivePartitionWriteExecNode {
@@ -1077,6 +1086,15 @@ message TextSinkExecNode {
   optional PhysicalSortExprNodeCollection sort_order = 6;
 }
 
+// The input is carried by the enclosing extension node.
+message ArrowSinkExecNode {
+  bytes base_config = 1;
+  string compression = 2;
+  optional int32 compression_level = 3;
+  uint64 alignment = 4;
+  optional PhysicalSortExprNodeCollection sort_order = 5;
+}
+
 message FileDeleteExecNode {
   string object_store_url = 1;
   string path = 2;
@@ -1097,6 +1115,13 @@ message ParquetWriteExecNode {
   uint64 max_records_per_file = 12;
 }
 
+enum FileWriteOverwriteMode {
+  FILE_WRITE_OVERWRITE_MODE_NONE = 0;
+  FILE_WRITE_OVERWRITE_MODE_FULL = 1;
+  FILE_WRITE_OVERWRITE_MODE_STATIC = 2;
+  FILE_WRITE_OVERWRITE_MODE_DYNAMIC = 3;
+}
+
 message FileWriteCommitExecNode {
   bytes input = 1;
   string object_store_url = 2;
@@ -1104,6 +1129,50 @@ message FileWriteCommitExecNode {
   string write_id = 4;
   bool overwrite = 5;
   bool write_success_file = 6;
+  FileWriteOverwriteMode overwrite_mode = 7;
+  string overwrite_static_prefix = 8;
+  optional CatalogFileCommit catalog_commit = 9;
+}
+
+message StagedFileWriteExecNode {
+  bytes input = 1;
+  string object_store_url = 2;
+  string staging_path = 3;
+}
+
+message StagedFileWriteCommitExecNode {
+  bytes input = 1;
+  string object_store_url = 2;
+  string table_path = 3;
+  string write_id = 4;
+  FileWriteOverwriteMode overwrite_mode = 5;
+  string overwrite_static_prefix = 6;
+  optional CatalogFileCommit catalog_commit = 7;
+}
+
+message OptionalPartitionValue {
+  optional string value = 1;
+}
+
+message CatalogWriteOption {
+  string key = 1;
+  string value = 2;
+}
+
+message CatalogFileCommit {
+  repeated string catalog_table = 1;
+  string table_url = 2;
+  string write_format = 3;
+  repeated string partition_columns = 4;
+  repeated OptionalPartitionValue static_partition = 5;
+  optional string replace_table_json = 6;
+  repeated CatalogWriteOption write_options = 7;
+  repeated CatalogWriteOption table_options = 8;
+  bool is_existing_table = 9;
+  optional string path_glob_filter = 10;
+  repeated bytes partition_column_types = 11;
+  bool ansi_mode = 12;
+  string session_timezone = 13;
 }
 
 message StreamCollectorExecNode {
@@ -1306,6 +1375,18 @@ message IcebergCommitExecNode {
   }
   // Typed private replacement metadata and staged catalog identity, never a live guard.
   optional string table_replacement_json = 11;
+  // Target branch name for branch commits; absent means "main".
+  optional string target_branch = 12;
+  // Stage the snapshot only without advancing any branch ref (spark.wap.id).
+  bool stage_only = 13;
+  // Whether the target branch may be auto-created if missing (e.g. spark.wap.branch).
+  bool create_branch_if_missing = 14;
+  optional IcebergOverwriteFilter overwrite_filter = 15;
+}
+
+message IcebergOverwriteFilter {
+  bytes predicate = 1;
+  bytes probe_schema = 2;
 }
 
 message IcebergRewriteDataFilesOutput {

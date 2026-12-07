@@ -213,26 +213,24 @@ async fn delete_candidates(
     let mut deleted = 0;
     // Bound the interval between identity checks and deletion while allowing backend batching.
     for batch in candidates.chunks(1000) {
-        let checks = batch
-            .iter()
-            .filter(|candidate| !protected.contains(&candidate.location))
-            .map(|candidate| {
-                let store = store.clone();
-                let candidate = candidate.clone();
-                async move {
-                    let current = match store.head(&candidate.location).await {
-                        Ok(meta) => meta,
-                        Err(object_store::Error::NotFound { .. }) => return Ok(None),
-                        Err(error) => return Err(error),
-                    };
-                    Ok((current.last_modified == candidate.last_modified
-                        && current.size == candidate.size
-                        && current.e_tag == candidate.e_tag
-                        && current.version == candidate.version)
-                        .then(|| candidate.location.clone()))
-                }
-            })
-            .collect::<Vec<_>>();
+        let checks =
+            batch
+                .iter()
+                .filter(|candidate| !protected.contains(&candidate.location))
+                .map(|candidate| {
+                    let store = store.clone();
+                    let candidate = candidate.clone();
+                    async move {
+                        let current = match store.head(&candidate.location).await {
+                            Ok(meta) => meta,
+                            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                            Err(error) => return Err(error),
+                        };
+                        Ok(same_listed_object(&candidate, &current)
+                            .then(|| candidate.location.clone()))
+                    }
+                })
+                .collect::<Vec<_>>();
         let locations = stream::iter(checks)
             .buffer_unordered(concurrency.max(1))
             .try_filter_map(|path| futures::future::ready(Ok(path)))
@@ -248,6 +246,29 @@ async fn delete_candidates(
         }
     }
     Ok(deleted)
+}
+
+fn same_listed_object(listed: &ObjectMeta, current: &ObjectMeta) -> bool {
+    // HTTP HEAD parses RFC-2822 Last-Modified with second precision, while XML LIST on
+    // S3-compatible and GCS stores can carry sub-second timestamps; LIST also omits object
+    // versions across S3, GCS, and Azure, and Azure XML LIST omits ETag quotes.
+    let same_time = if current.last_modified.timestamp_subsec_nanos() == 0 {
+        current.last_modified.timestamp() == listed.last_modified.timestamp()
+    } else {
+        current.last_modified == listed.last_modified
+    };
+    let same_etag = match (&listed.e_tag, &current.e_tag) {
+        (Some(left), Some(right)) => left.trim_matches('"') == right.trim_matches('"'),
+        (left, right) => left == right,
+    };
+    current.location == listed.location
+        && current.size == listed.size
+        && same_time
+        && same_etag
+        && listed
+            .version
+            .as_ref()
+            .is_none_or(|version| current.version.as_ref() == Some(version))
 }
 
 fn result(invocation: &LakeProcedureInvocation, paths: Vec<String>) -> Result<RecordBatch> {
@@ -691,5 +712,53 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn vacuum_same_listed_object_handles_cloud_list_vs_head_metadata() {
+        let base_time = chrono::DateTime::parse_from_rfc3339("2026-12-04T07:26:20.123456Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let head_time = chrono::DateTime::parse_from_rfc3339("2026-12-04T07:26:20Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let listed = ObjectMeta {
+            location: Path::from("part-00001.parquet"),
+            last_modified: base_time,
+            size: 128,
+            e_tag: Some("0x8DF5159C72FEB44".to_string()),
+            version: None,
+        };
+        let current = ObjectMeta {
+            location: Path::from("part-00001.parquet"),
+            last_modified: head_time,
+            size: 128,
+            e_tag: Some("\"0x8DF5159C72FEB44\"".to_string()),
+            version: Some("v1".to_string()),
+        };
+        assert!(same_listed_object(&listed, &current));
+
+        // Different ETag value must not match.
+        let mut different_etag = current.clone();
+        different_etag.e_tag = Some("\"0x8DF5159C72FEB45\"".to_string());
+        assert!(!same_listed_object(&listed, &different_etag));
+
+        // Different second-precision timestamp must not match.
+        let mut different_time = current.clone();
+        different_time.last_modified = head_time + chrono::Duration::seconds(1);
+        assert!(!same_listed_object(&listed, &different_time));
+
+        // Different size must not match.
+        let mut different_size = current.clone();
+        different_size.size = 256;
+        assert!(!same_listed_object(&listed, &different_size));
+
+        // When LIST carries a version, HEAD must match it.
+        let mut versioned_listed = listed.clone();
+        versioned_listed.version = Some("v1".to_string());
+        assert!(same_listed_object(&versioned_listed, &current));
+        let mut different_version = current;
+        different_version.version = Some("v2".to_string());
+        assert!(!same_listed_object(&versioned_listed, &different_version));
     }
 }

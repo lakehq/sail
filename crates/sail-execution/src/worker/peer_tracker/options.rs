@@ -2,6 +2,8 @@
 
 use std::num::NonZeroUsize;
 
+use sail_common::runtime::RuntimeHandle;
+
 use crate::id::WorkerId;
 use crate::worker::WorkerOptions;
 
@@ -12,6 +14,7 @@ pub struct PeerTrackerOptions {
     pub flight_connection_count: NonZeroUsize,
     pub flight_initial_stream_window_size: Option<u32>,
     pub flight_initial_connection_window_size: Option<u32>,
+    pub runtime: RuntimeHandle,
 }
 
 impl From<&WorkerOptions> for PeerTrackerOptions {
@@ -26,6 +29,7 @@ impl From<&WorkerOptions> for PeerTrackerOptions {
             flight_initial_connection_window_size: options
                 .shuffle_backend
                 .flight_initial_connection_window_size(),
+            runtime: options.runtime.clone(),
         }
     }
 }

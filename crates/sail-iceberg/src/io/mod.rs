@@ -5,6 +5,8 @@ use std::sync::Arc;
 use datafusion::common::DataFusionError;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
+use sail_common::runtime::RuntimeHandle;
+use tokio::runtime::TryCurrentError;
 use url::Url;
 
 use crate::spec::delete_index::{DeleteFileIndex, DeleteFileRef};
@@ -23,6 +25,7 @@ pub struct StoreContext {
     pub base: Arc<dyn object_store::ObjectStore>,
     pub prefixed: Arc<dyn object_store::ObjectStore>,
     pub prefix_path: ObjectPath,
+    pub runtime: Option<RuntimeHandle>,
 }
 
 impl StoreContext {
@@ -38,7 +41,20 @@ impl StoreContext {
             base,
             prefixed,
             prefix_path: base_path,
+            runtime: None,
         })
+    }
+
+    pub fn with_runtime(mut self, runtime: Option<RuntimeHandle>) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    pub fn runtime_handle(&self) -> Result<RuntimeHandle, TryCurrentError> {
+        match &self.runtime {
+            Some(runtime) => Ok(runtime.clone()),
+            None => RuntimeHandle::try_current(),
+        }
     }
 
     pub fn resolve<'a>(

@@ -70,7 +70,10 @@ impl SharedCtePlanner {
         plan: Arc<dyn ExecutionPlan>,
         has_query_partitions: bool,
     ) -> Result<()> {
-        let statistics = StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new())?;
+        let statistics = StatisticsContext::new_with_registry(
+            sail_physical_optimizer::sail_statistics_registry(),
+        )
+        .compute(plan.as_ref(), &StatisticsArgs::new())?;
         let planned = PlannedCte {
             cte: Arc::new(
                 SharedCte::new(self.ctes.len(), name, plan.output_partitioning().clone())

@@ -55,14 +55,34 @@ pub enum ReplacementAuthority {
         metadata_json: String,
         execution: LakehouseExecutionContext,
     },
+    IcebergMetadataLocationCas {
+        metadata_location: Option<String>,
+        execution: LakehouseExecutionContext,
+    },
 }
 
 impl ReplacementAuthority {
     pub fn rest_metadata(&self) -> Option<&str> {
         match self {
-            Self::Path { .. } => None,
+            Self::Path { .. } | Self::IcebergMetadataLocationCas { .. } => None,
             Self::IcebergRestExisting { metadata_json, .. }
             | Self::IcebergRestStagedCreate { metadata_json, .. } => Some(metadata_json),
+        }
+    }
+
+    pub fn is_metadata_location_cas(&self) -> bool {
+        matches!(self, Self::IcebergMetadataLocationCas { .. })
+    }
+
+    pub fn metadata_location(&self) -> Option<&str> {
+        match self {
+            Self::Path { .. } | Self::IcebergRestStagedCreate { .. } => None,
+            Self::IcebergRestExisting {
+                metadata_location, ..
+            } => Some(metadata_location.as_str()),
+            Self::IcebergMetadataLocationCas {
+                metadata_location, ..
+            } => metadata_location.as_deref(),
         }
     }
 
@@ -70,7 +90,8 @@ impl ReplacementAuthority {
         match self {
             Self::Path { .. } => None,
             Self::IcebergRestExisting { execution, .. }
-            | Self::IcebergRestStagedCreate { execution, .. } => Some(execution),
+            | Self::IcebergRestStagedCreate { execution, .. }
+            | Self::IcebergMetadataLocationCas { execution, .. } => Some(execution),
         }
     }
 }

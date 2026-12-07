@@ -31,19 +31,23 @@ impl WorkerSessionFactory {
 
 impl SessionFactory<()> for WorkerSessionFactory {
     fn create(&mut self, _info: ()) -> Result<SessionContext> {
-        let (runtime, multipart) = self.runtime_env.create(Ok)?;
+        let session_runtime = self.runtime_env.create(Ok)?;
         // We still add default features for the worker session
         // since we need built-in functions to be available for the codec
         // when decoding the execution plan.
         let mut config = SessionConfig::default()
+            .with_extension(Arc::new(self.runtime_env.runtime().clone()))
             .with_extension(Arc::new(DeltaTableCache::default()))
-            .with_extension(multipart)
+            .with_extension(session_runtime.multipart)
             .with_extension(Arc::new(RepartitionBufferConfig::new(
                 self.config.cluster.task_stream_buffer,
             )))
             .with_extension(Arc::new(ShuffleWriteConfig::new(
                 self.config.cluster.shuffle_write_buffer_size,
             )));
+        if let Some(cache) = session_runtime.file_listing_cache {
+            config = config.with_extension(cache);
+        }
         // Tasks run with the options of the driver session, so only the options that stay
         // worker-local are set here (see `create_job_context` in `sail-execution`).
         config.options_mut().execution.spill_compression =
@@ -55,7 +59,7 @@ impl SessionFactory<()> for WorkerSessionFactory {
             .enable_nlj_coordinated_fallback = false;
         let state = SessionStateBuilder::new()
             .with_config(config)
-            .with_runtime_env(runtime)
+            .with_runtime_env(session_runtime.runtime_env)
             .with_default_features()
             .build();
         let session = SessionContext::new_with_state(state);
@@ -74,9 +78,7 @@ mod tests {
     use super::*;
 
     fn worker_session(config: AppConfig) -> Result<SessionContext> {
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
-        WorkerSessionFactory::new(Arc::new(config), runtime).create(())
+        WorkerSessionFactory::new(Arc::new(config), RuntimeHandle::current()).create(())
     }
 
     #[tokio::test]

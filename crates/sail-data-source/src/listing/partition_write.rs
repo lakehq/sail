@@ -24,7 +24,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{
-    Result, exec_err, internal_datafusion_err, internal_err, not_impl_err, plan_err,
+    Result, ScalarValue, exec_err, internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use object_store::path::{Path, PathPart};
 use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
@@ -238,13 +238,48 @@ pub(crate) fn partition_directory_values_for_field(
     if let Some(tz) = session_timezone {
         SparkZone::parse(tz)?;
     }
-    format_partition_array(values, field.metadata(), session_timezone)
+    format_partition_array(values, field.metadata(), session_timezone, true)
+}
+
+/// Returns whether `data_type` is a string or binary partition key type whose empty values map to
+/// [`DEFAULT_PARTITION_NAME`].
+pub(crate) fn is_string_partition_key(data_type: &DataType) -> bool {
+    matches!(
+        unwrapped_partition_type(data_type),
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_)
+    )
+}
+
+/// Formats a single scalar partition value as an unescaped Hive partition value string
+/// using the same type formatting and default-partition rules as listing partition writers.
+pub fn format_partition_scalar_value(
+    data_type: &DataType,
+    value: &ScalarValue,
+    session_timezone: Option<&str>,
+) -> Result<String> {
+    let field = Field::new("", data_type.clone(), true);
+    if !can_partition_on(&field) {
+        return plan_err!("partition column does not support data type {data_type}");
+    }
+    if let Some(tz) = session_timezone {
+        SparkZone::parse(tz)?;
+    }
+    let array = value.to_array_of_size(1)?;
+    let names = format_partition_array(&array, field.metadata(), session_timezone, false)?;
+    Ok(names.value(0).to_string())
 }
 
 fn format_run_end_array<R: RunEndIndexType>(
     run_array: &datafusion::arrow::array::RunArray<R>,
     metadata: &Metadata,
     session_timezone: Option<&str>,
+    escape: bool,
 ) -> Result<StringArray> {
     if unwrapped_partition_type(run_array.values().data_type()) == &DataType::Null {
         return Ok(StringArray::from_iter_values(std::iter::repeat_n(
@@ -256,18 +291,38 @@ fn format_run_end_array<R: RunEndIndexType>(
         .map(|i| run_array.get_physical_index(i) as u64)
         .collect();
     let expanded = take(run_array.values().as_ref(), &indices, None)?;
-    format_partition_array(&expanded, metadata, session_timezone)
+    format_partition_array(&expanded, metadata, session_timezone, escape)
 }
 
-fn format_binary_values<'a>(iter: impl Iterator<Item = Option<&'a [u8]>>) -> StringArray {
+fn format_string_partition_value(value: Option<&str>, escape: bool) -> Cow<'_, str> {
+    if escape {
+        get_partition_value_string(value)
+    } else {
+        match value {
+            None | Some("") => Cow::Borrowed(DEFAULT_PARTITION_NAME),
+            Some(s) => Cow::Borrowed(s),
+        }
+    }
+}
+
+fn format_binary_values<'a>(
+    iter: impl Iterator<Item = Option<&'a [u8]>>,
+    escape: bool,
+) -> StringArray {
     StringArray::from_iter_values(iter.map(|opt| match opt {
         None | Some(b"") => Cow::Borrowed(DEFAULT_PARTITION_NAME),
         Some(bytes) => match String::from_utf8_lossy(bytes) {
-            Cow::Borrowed(s) => get_partition_value_string(Some(s)),
-            Cow::Owned(s) => match escape_path_name(&s) {
-                Cow::Borrowed(_) => Cow::Owned(s),
-                Cow::Owned(escaped) => Cow::Owned(escaped),
-            },
+            Cow::Borrowed(s) => format_string_partition_value(Some(s), escape),
+            Cow::Owned(s) => {
+                if escape {
+                    match escape_path_name(&s) {
+                        Cow::Borrowed(_) => Cow::Owned(s),
+                        Cow::Owned(escaped) => Cow::Owned(escaped),
+                    }
+                } else {
+                    Cow::Owned(s)
+                }
+            }
         },
     }))
 }
@@ -276,6 +331,7 @@ fn format_partition_array(
     values: &ArrayRef,
     metadata: &Metadata,
     session_timezone: Option<&str>,
+    escape: bool,
 ) -> Result<StringArray> {
     let len = values.len();
     if len == 0 {
@@ -296,13 +352,13 @@ fn format_partition_array(
             downcast_dictionary_array! {
                 values => {
                     let expanded = take(values.values().as_ref(), values.keys(), None)?;
-                    format_partition_array(&expanded, metadata, session_timezone)
+                    format_partition_array(&expanded, metadata, session_timezone, escape)
                 }
                 other => internal_err!("expected dictionary partition column, got {other}"),
             }
         }
         DataType::RunEndEncoded(_, _) => downcast_run_array! {
-            values => format_run_end_array(values, metadata, session_timezone),
+            values => format_run_end_array(values, metadata, session_timezone, escape),
             other => internal_err!("expected run-end encoded partition column, got {other}"),
         },
         DataType::Utf8 => {
@@ -310,7 +366,8 @@ fn format_partition_array(
                 return internal_err!("expected Utf8 partition column");
             };
             Ok(StringArray::from_iter_values(
-                arr.iter().map(get_partition_value_string),
+                arr.iter()
+                    .map(|opt| format_string_partition_value(opt, escape)),
             ))
         }
         DataType::LargeUtf8 => {
@@ -318,7 +375,8 @@ fn format_partition_array(
                 return internal_err!("expected LargeUtf8 partition column");
             };
             Ok(StringArray::from_iter_values(
-                arr.iter().map(get_partition_value_string),
+                arr.iter()
+                    .map(|opt| format_string_partition_value(opt, escape)),
             ))
         }
         DataType::Utf8View => {
@@ -326,32 +384,33 @@ fn format_partition_array(
                 return internal_err!("expected Utf8View partition column");
             };
             Ok(StringArray::from_iter_values(
-                arr.iter().map(get_partition_value_string),
+                arr.iter()
+                    .map(|opt| format_string_partition_value(opt, escape)),
             ))
         }
         DataType::Binary => {
             let Some(arr) = values.as_binary_opt::<i32>() else {
                 return internal_err!("expected Binary partition column");
             };
-            Ok(format_binary_values(arr.iter()))
+            Ok(format_binary_values(arr.iter(), escape))
         }
         DataType::LargeBinary => {
             let Some(arr) = values.as_binary_opt::<i64>() else {
                 return internal_err!("expected LargeBinary partition column");
             };
-            Ok(format_binary_values(arr.iter()))
+            Ok(format_binary_values(arr.iter(), escape))
         }
         DataType::BinaryView => {
             let Some(arr) = values.as_binary_view_opt() else {
                 return internal_err!("expected BinaryView partition column");
             };
-            Ok(format_binary_values(arr.iter()))
+            Ok(format_binary_values(arr.iter(), escape))
         }
         DataType::FixedSizeBinary(_) => {
             let Some(arr) = values.as_any().downcast_ref::<FixedSizeBinaryArray>() else {
                 return internal_err!("expected FixedSizeBinary partition column");
             };
-            Ok(format_binary_values(arr.iter()))
+            Ok(format_binary_values(arr.iter(), escape))
         }
         DataType::Float16 => {
             let Some(arr) = values.as_primitive_opt::<Float16Type>() else {
@@ -388,7 +447,7 @@ fn format_partition_array(
         }
         leaf_type => {
             if let Some(interval_meta) = parse_valid_interval_metadata(metadata, leaf_type)? {
-                return format_qualified_interval_array(values, interval_meta);
+                return format_qualified_interval_array(values, interval_meta, escape);
             }
             let options = FormatOptions::new()
                 .with_display_error(false)
@@ -407,7 +466,7 @@ fn format_partition_array(
                             "partition value at row {row} of type {leaf_type} is out of range"
                         );
                     }
-                    builder.append_value(get_partition_value_string(Some(&scratch)));
+                    builder.append_value(format_string_partition_value(Some(&scratch), escape));
                 }
             }
             Ok(builder.finish())
@@ -418,6 +477,7 @@ fn format_partition_array(
 fn format_qualified_interval_array(
     values: &ArrayRef,
     metadata: SparkIntervalMetadata,
+    escape: bool,
 ) -> Result<StringArray> {
     let len = values.len();
     let mut builder = StringBuilder::with_capacity(len, len * 28);
@@ -441,7 +501,7 @@ fn format_qualified_interval_array(
                         SparkYearMonthIntervalFormatter(arr.value(row), start_field, end_field)
                     )
                     .map_err(|e| internal_datafusion_err!("{e}"))?;
-                    builder.append_value(get_partition_value_string(Some(&scratch)));
+                    builder.append_value(format_string_partition_value(Some(&scratch), escape));
                 }
             }
         }
@@ -463,7 +523,7 @@ fn format_qualified_interval_array(
                         SparkDayTimeIntervalFormatter(arr.value(row), start_field, end_field)
                     )
                     .map_err(|e| internal_datafusion_err!("{e}"))?;
-                    builder.append_value(get_partition_value_string(Some(&scratch)));
+                    builder.append_value(format_string_partition_value(Some(&scratch), escape));
                 }
             }
         }

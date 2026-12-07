@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 use futures::{TryStreamExt, stream};
+use sail_common::runtime::HandleExt;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -107,8 +108,9 @@ impl Gauge {
     }
 }
 
-struct Runtime {
+struct JevTransport {
     limits: Limits,
+    io: tokio::runtime::Handle,
     client: reqwest::Client,
     base_url: String,
     active: Arc<Semaphore>,
@@ -119,7 +121,7 @@ struct Runtime {
     bytes_gauge: Gauge,
 }
 
-impl Runtime {
+impl JevTransport {
     fn new(limits: Limits, base_url: String) -> Result<Self> {
         limits.validate()?;
         let url = reqwest::Url::parse(&base_url)
@@ -135,15 +137,20 @@ impl Runtime {
                 "TYPESAFE_BASE_URL must be an HTTP(S) base URL without credentials, query, or fragment"
             );
         }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| exec_datafusion_err!("Could not initialize Jev HTTP client"))?;
+        let io = io_runtime()?.clone();
+        let client = {
+            let _guard = io.enter();
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| exec_datafusion_err!("Could not initialize Jev HTTP client"))?
+        };
         Ok(Self {
             active: Arc::new(Semaphore::new(limits.concurrency)),
             pending: Arc::new(Semaphore::new(limits.pending)),
             bytes: Arc::new(Semaphore::new(limits.pending_bytes)),
             limits,
+            io,
             client,
             base_url: base_url.trim_end_matches('/').to_owned(),
             active_gauge: Gauge::default(),
@@ -153,7 +160,7 @@ impl Runtime {
     }
 
     fn global() -> Result<Arc<Self>> {
-        static INSTANCE: OnceLock<std::result::Result<Arc<Runtime>, String>> = OnceLock::new();
+        static INSTANCE: OnceLock<std::result::Result<Arc<JevTransport>, String>> = OnceLock::new();
         INSTANCE
             .get_or_init(|| {
                 let url = std::env::var("TYPESAFE_BASE_URL")
@@ -178,7 +185,7 @@ impl Runtime {
             .map_err(|_| exec_datafusion_err!("Jev request queue closed"))?;
         self.pending_gauge.add(1);
         let mut reservation = Reservation {
-            runtime: Arc::clone(self),
+            transport: Arc::clone(self),
             _groups: groups,
             bytes: None,
         };
@@ -195,30 +202,30 @@ impl Runtime {
 }
 
 struct Reservation {
-    runtime: Arc<Runtime>,
+    transport: Arc<JevTransport>,
     _groups: OwnedSemaphorePermit,
     bytes: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.runtime.pending_gauge.remove(1);
+        self.transport.pending_gauge.remove(1);
         if self.bytes.is_some() {
-            self.runtime
+            self.transport
                 .bytes_gauge
-                .remove(self.runtime.limits.hard_bytes);
+                .remove(self.transport.limits.hard_bytes);
         }
     }
 }
 
 struct ActiveAttempt<'a> {
-    runtime: &'a Runtime,
+    transport: &'a JevTransport,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Drop for ActiveAttempt<'_> {
     fn drop(&mut self) {
-        self.runtime.active_gauge.remove(1);
+        self.transport.active_gauge.remove(1);
     }
 }
 
@@ -288,7 +295,7 @@ fn build_group<F>(
 where
     F: FnMut(usize) -> Result<Option<RequestRow>>,
 {
-    let limits = &reservation.runtime.limits;
+    let limits = &reservation.transport.limits;
     let first = loop {
         if *next == count {
             return Ok(None);
@@ -399,44 +406,82 @@ struct AttemptFailure {
     message: String,
 }
 
+// DataFusion scalar UDF evaluation does not expose TaskContext or RuntimeHandle,
+// so Jev uses a dedicated lazy Tokio runtime to isolate HTTP I/O from compute threads.
+fn io_runtime() -> Result<&'static tokio::runtime::Handle> {
+    static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
+        OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("sail-jev-io")
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map(|runtime| runtime.handle())
+        .map_err(|error| exec_datafusion_err!("Could not initialize Jev I/O runtime: {error}"))
+}
+
 async fn send(
-    runtime: &Runtime,
+    transport: &JevTransport,
     models: bool,
     group: &Group,
 ) -> std::result::Result<(Value, Option<String>, bytes::Bytes), AttemptFailure> {
     let endpoint = if models { "models" } else { "systemone" };
-    let url = format!("{}/v1/{endpoint}", runtime.base_url);
+    let url = format!("{}/v1/{endpoint}", transport.base_url);
     let request = if models {
-        runtime.client.get(url)
+        transport.client.get(url)
     } else {
         // reqwest's Bytes body is cheaply cloned for retries; serialize only once.
-        runtime
+        transport
             .client
             .post(url)
             .header("content-type", "application/json")
             .body(group.body.clone())
     };
-    let response = request
-        .bearer_auth(&*group.options.api_key)
-        .send()
-        .await
-        .map_err(|e| AttemptFailure {
+    let request = request.bearer_auth(&*group.options.api_key);
+    let attempt = async move {
+        let response = request.send().await.map_err(|e| AttemptFailure {
             retry: e.is_connect() || e.is_timeout() || e.is_body() || e.is_request(),
             delay: None,
             message: "Jev HTTP connection failed".to_owned(),
         })?;
-    let status = response.status();
-    let request_id = response
-        .headers()
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await.map_err(|_| AttemptFailure {
+            retry: true,
+            delay: None,
+            message: "Jev response body could not be read".to_owned(),
+        })?;
+        Ok((status, headers, bytes))
+    };
+    let timeout = group.options.timeout;
+    let (status, retry_headers, bytes) = transport
+        .io
+        .run(async move {
+            tokio::time::timeout(timeout, attempt)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(AttemptFailure {
+                        retry: true,
+                        delay: None,
+                        message: "Jev HTTP attempt timed out".to_owned(),
+                    })
+                })
+        })
+        .await
+        .map_err(|error| AttemptFailure {
+            retry: false,
+            delay: None,
+            message: format!("Jev HTTP task failed: {error}"),
+        })??;
+    let request_id = retry_headers
         .get("x-typesafe-request-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let retry_headers = response.headers().clone();
-    let bytes = response.bytes().await.map_err(|_| AttemptFailure {
-        retry: true,
-        delay: None,
-        message: "Jev response body could not be read".to_owned(),
-    })?;
     if !status.is_success() {
         let detail = serde_json::from_slice::<Value>(&bytes)
             .map(|body| {
@@ -483,7 +528,7 @@ async fn send(
 }
 
 async fn execute(
-    runtime: Arc<Runtime>,
+    transport: Arc<JevTransport>,
     kind: JevKind,
     group: Group,
 ) -> Result<Vec<(usize, ResponseRow)>> {
@@ -492,7 +537,7 @@ async fn execute(
     let mut retries = 0usize;
     let mut last_error = String::new();
     let (response, request_id, response_bytes) = loop {
-        let permit = Arc::clone(&runtime.active)
+        let permit = Arc::clone(&transport.active)
             .acquire_owned()
             .await
             .map_err(|_| exec_datafusion_err!("Jev HTTP semaphore closed"))?;
@@ -500,20 +545,12 @@ async fn execute(
             return exec_err!("{last_error}");
         }
         let start = *started.get_or_insert_with(Instant::now);
-        runtime.active_gauge.add(1);
+        transport.active_gauge.add(1);
         let active = ActiveAttempt {
-            runtime: &runtime,
+            transport: &transport,
             _permit: permit,
         };
-        let result = tokio::time::timeout(group.options.timeout, send(&runtime, models, &group))
-            .await
-            .unwrap_or_else(|_| {
-                Err(AttemptFailure {
-                    retry: true,
-                    delay: None,
-                    message: "Jev HTTP attempt timed out".to_owned(),
-                })
-            });
+        let result = send(&transport, models, &group).await;
         drop(active);
         match result {
             Ok(value) => break value,
@@ -620,23 +657,23 @@ where
     if number_rows == 0 {
         return Ok(Vec::new());
     }
-    let runtime = Runtime::global()?;
+    let transport = JevTransport::global()?;
     let models = kind == JevKind::Models;
-    let generator_runtime = Arc::clone(&runtime);
+    let generator_transport = Arc::clone(&transport);
     let groups = stream::try_unfold((0usize, row), move |(mut next, mut row)| {
-        let runtime = Arc::clone(&generator_runtime);
+        let transport = Arc::clone(&generator_transport);
         async move {
             if next == number_rows {
                 return Ok(None);
             }
-            let reservation = runtime.reserve().await?;
+            let reservation = transport.reserve().await?;
             let group = build_group(models, &mut next, number_rows, &mut row, reservation)?;
             Ok(group.map(|group| (group, (next, row))))
         }
     });
     let results = groups
-        .map_ok(|group| execute(Arc::clone(&runtime), kind, group))
-        .try_buffer_unordered(runtime.limits.pending);
+        .map_ok(|group| execute(Arc::clone(&transport), kind, group))
+        .try_buffer_unordered(transport.limits.pending);
     futures::pin_mut!(results);
     let mut output = vec![None; number_rows];
     while let Some(rows) = results.try_next().await? {
@@ -645,7 +682,7 @@ where
         }
     }
     log::debug!(target: "sail_function::scalar::jev", "Jev resource peaks: active_attempts={} pending_requests={} pending_bytes={}",
-        runtime.active_gauge.peak.load(Ordering::Relaxed), runtime.pending_gauge.peak.load(Ordering::Relaxed), runtime.bytes_gauge.peak.load(Ordering::Relaxed));
+        transport.active_gauge.peak.load(Ordering::Relaxed), transport.pending_gauge.peak.load(Ordering::Relaxed), transport.bytes_gauge.peak.load(Ordering::Relaxed));
     Ok(output)
 }
 
@@ -681,45 +718,46 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_reservations_and_waiters_restores_capacity() {
-        let runtime =
-            Arc::new(Runtime::new(limits(), "http://localhost".to_owned()).expect("runtime"));
-        let a = runtime.reserve().await.expect("reserve");
-        let b = runtime.reserve().await.expect("reserve");
-        assert_eq!(runtime.bytes.available_permits(), 0);
+        let transport = Arc::new(
+            JevTransport::new(limits(), "http://localhost".to_owned()).expect("transport"),
+        );
+        let a = transport.reserve().await.expect("reserve");
+        let b = transport.reserve().await.expect("reserve");
+        assert_eq!(transport.bytes.available_permits(), 0);
         assert!(
-            tokio::time::timeout(Duration::from_millis(1), runtime.reserve())
+            tokio::time::timeout(Duration::from_millis(1), transport.reserve())
                 .await
                 .is_err()
         );
         drop(a);
         drop(b);
-        assert_eq!(runtime.bytes.available_permits(), 2048);
-        assert_eq!(runtime.pending.available_permits(), 2);
-        assert_eq!(runtime.pending_gauge.current.load(Ordering::Relaxed), 0);
-        assert_eq!(runtime.bytes_gauge.current.load(Ordering::Relaxed), 0);
-        let _next = runtime.reserve().await.expect("capacity restored");
+        assert_eq!(transport.bytes.available_permits(), 2048);
+        assert_eq!(transport.pending.available_permits(), 2);
+        assert_eq!(transport.pending_gauge.current.load(Ordering::Relaxed), 0);
+        assert_eq!(transport.bytes_gauge.current.load(Ordering::Relaxed), 0);
+        let _next = transport.reserve().await.expect("capacity restored");
     }
 
     #[tokio::test]
     async fn cancellation_after_group_admission_releases_partial_reservation() {
         let mut config = limits();
         config.pending_bytes = config.hard_bytes;
-        let runtime =
-            Arc::new(Runtime::new(config, "http://localhost".to_owned()).expect("runtime"));
-        let held = runtime.reserve().await.expect("reserve");
+        let transport =
+            Arc::new(JevTransport::new(config, "http://localhost".to_owned()).expect("transport"));
+        let held = transport.reserve().await.expect("reserve");
         assert!(
-            tokio::time::timeout(Duration::from_millis(1), runtime.reserve())
+            tokio::time::timeout(Duration::from_millis(1), transport.reserve())
                 .await
                 .is_err()
         );
-        assert_eq!(runtime.pending_gauge.peak.load(Ordering::Relaxed), 2);
-        assert_eq!(runtime.pending_gauge.current.load(Ordering::Relaxed), 1);
-        assert_eq!(runtime.pending.available_permits(), 1);
+        assert_eq!(transport.pending_gauge.peak.load(Ordering::Relaxed), 2);
+        assert_eq!(transport.pending_gauge.current.load(Ordering::Relaxed), 1);
+        assert_eq!(transport.pending.available_permits(), 1);
         drop(held);
-        assert_eq!(runtime.bytes.available_permits(), 1024);
-        assert_eq!(runtime.pending.available_permits(), 2);
-        assert_eq!(runtime.pending_gauge.current.load(Ordering::Relaxed), 0);
-        assert_eq!(runtime.bytes_gauge.current.load(Ordering::Relaxed), 0);
+        assert_eq!(transport.bytes.available_permits(), 1024);
+        assert_eq!(transport.pending.available_permits(), 2);
+        assert_eq!(transport.pending_gauge.current.load(Ordering::Relaxed), 0);
+        assert_eq!(transport.bytes_gauge.current.load(Ordering::Relaxed), 0);
     }
 
     #[test]

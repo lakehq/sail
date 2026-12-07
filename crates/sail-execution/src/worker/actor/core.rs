@@ -44,6 +44,7 @@ impl Actor for WorkerActor {
                 flight_initial_connection_window_size: options
                     .shuffle_backend
                     .flight_initial_connection_window_size(),
+                runtime: options.runtime.clone(),
             },
         );
         let metrics_client = driver_client_set.core.clone();
@@ -66,6 +67,14 @@ impl Actor for WorkerActor {
 
     async fn start(&mut self, ctx: &mut ActorContext<Self>) {
         let worker = ctx.handle().clone();
+        if let Some(shutdown) = self.options.manager_shutdown.clone() {
+            let worker = worker.clone();
+            ctx.spawn(async move {
+                shutdown.cancelled().await;
+                let _ = worker.send(WorkerMessage::Shutdown).await;
+            });
+        }
+
         let local_streams = LocalStreamManager::new((&self.options).into());
         let storage_streams = match &self.options.shuffle_backend {
             ShuffleBackendKind::Storage {
@@ -101,6 +110,7 @@ impl Actor for WorkerActor {
         let task_runner = ctx
             .children_mut()
             .spawn::<TaskRunnerActor>(TaskRunnerComponents {
+                runtime: self.options.runtime.clone(),
                 session_id: self.options.session_id.clone(),
                 extensions: TaskRunnerExtensions {
                     local_streams,
@@ -129,6 +139,7 @@ impl Actor for WorkerActor {
                 Self::serve(
                     ctx.handle().clone(),
                     task_runner,
+                    self.options.runtime.clone(),
                     addr,
                     self.options.shuffle_backend.flight_compression(),
                 )
