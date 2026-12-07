@@ -723,6 +723,21 @@ async fn list_files_for_scan<'a>(
                         filter_partitioned_file(file, predicate, schema)
                     })
                     .boxed()
+            } else if !source.config().recursive_file_lookup {
+                files
+                    .and_then(move |file| async move {
+                        let path = &file.object_meta.location;
+                        if let Some(segments) = table_path.strip_prefix(path) {
+                            let mut segments = segments.peekable();
+                            while let Some(dir) = segments.next() {
+                                if dir.starts_with('=') && segments.peek().is_some() {
+                                    return plan_err!("Empty partition column name in {path}");
+                                }
+                            }
+                        }
+                        Ok(file)
+                    })
+                    .boxed()
             } else {
                 files.boxed()
             };

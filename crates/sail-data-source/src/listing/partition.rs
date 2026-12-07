@@ -214,16 +214,23 @@ fn partition_path<'a>(
         })?;
         let mut directories = parts.collect::<Vec<_>>();
         directories.pop();
-        let columns = directories
+        let mut columns = Vec::new();
+        let mut has_unnamed_key = false;
+        for (name, value) in directories
             .into_iter()
             .filter_map(|part| part.split_once('='))
-            .map(|(name, value)| {
-                if name.is_empty() {
-                    return plan_err!("Empty partition column name in {file}");
-                }
-                Ok((unescape_path_name(name), value))
-            })
-            .collect::<Result<_>>()?;
+        {
+            if name.is_empty() {
+                has_unnamed_key = true;
+            } else {
+                columns.push((unescape_path_name(name), value));
+            }
+        }
+        // A path with only unnamed keys contributes no evidence about the table schema.
+        // Validate unnamed components when the ordinary scan selects the file.
+        if columns.is_empty() && has_unnamed_key {
+            return Ok(None);
+        }
         return Ok(Some(PartitionPath { base: "", columns }));
     };
 

@@ -308,17 +308,26 @@ def test_selective_scan_skips_malformed_sibling(spark, tmp_path):
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Ordinary Sail scans prune typed equality prefixes")
 @pytest.mark.parametrize("valid_files", [1, 12])
-def test_selected_empty_partition_value(spark, tmp_path, valid_files):
-    valid = tmp_path / "k=1" / "s=ok"
-    invalid = tmp_path / "k=2" / "s="
+@pytest.mark.parametrize(
+    ("valid_dir", "invalid_dir", "schema", "error"),
+    [
+        ("k=1/s=ok", "k=2/s=", "id INT, k INT, s STRING", "Empty partition column value"),
+        ("k=1", "k=2/=extra", "id INT, k INT", "Empty partition column name"),
+    ],
+)
+def test_selective_scan_skips_malformed_partition_component(
+    spark, tmp_path, valid_files, valid_dir, invalid_dir, schema, error
+):
+    valid = tmp_path / valid_dir
+    invalid = tmp_path / invalid_dir
     valid.mkdir(parents=True)
     invalid.mkdir(parents=True)
     for index in range(valid_files):
         (valid / f"{index}.json").write_text('{"id":1}', encoding="utf-8")
     (invalid / "row.json").write_text('{"id":2}', encoding="utf-8")
-    df = spark.read.schema("id INT, k INT, s STRING").json(str(tmp_path))
-    assert df.where("k = 1").select("s").collect() == [("ok",)] * valid_files
-    with pytest.raises(Exception, match="Empty partition column value"):
+    df = spark.read.schema(schema).json(str(tmp_path))
+    assert df.where("k = 1").select("id").collect() == [(1,)] * valid_files
+    with pytest.raises(Exception, match=error):
         df.collect()
 
 
