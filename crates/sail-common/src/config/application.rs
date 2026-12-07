@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::str::FromStr;
@@ -78,13 +77,11 @@ impl AppConfig {
     pub fn load() -> CommonResult<Self> {
         // FIXME: Serde aliases conflict when defaults and env vars use different field names.
         //  This causes: `Error: invalid argument: duplicate field...`
-        let config: Self = Figment::from(ConfigDefinition::new(APP_CONFIG))
+        Figment::from(ConfigDefinition::new(APP_CONFIG))
             .merge(InternalConfigPlaceholder)
             .merge(Env::prefixed(SAIL_ENV_VAR_PREFIX).map(|p| p.as_str().replace("__", ".").into()))
             .extract()
-            .map_err(|e| CommonError::InvalidArgument(e.to_string()))?;
-        config.telemetry.validate()?;
-        Ok(config)
+            .map_err(|e| CommonError::InvalidArgument(e.to_string()))
     }
 }
 
@@ -1041,46 +1038,6 @@ impl TelemetryConfig {
     pub fn export_logs(&self) -> bool {
         self.exporter.otlp.exports_signal(TelemetrySignal::Logs)
     }
-
-    pub fn validate(&self) -> CommonResult<()> {
-        let mut seen = HashSet::new();
-        for signal in &self.exporter.otlp.signals {
-            if !seen.insert(*signal) {
-                return Err(CommonError::InvalidArgument(
-                    "duplicate signal in telemetry.exporter.otlp.signals".to_string(),
-                ));
-            }
-        }
-        if !self.exporter.otlp.signals.is_empty()
-            && self
-                .exporter
-                .otlp
-                .endpoint
-                .as_deref()
-                .is_none_or(|endpoint| endpoint.trim().is_empty())
-        {
-            return Err(CommonError::InvalidArgument(
-                "telemetry.exporter.otlp.endpoint must be set when telemetry.exporter.otlp.signals is non-empty".to_string(),
-            ));
-        }
-
-        let mut seen = HashSet::new();
-        for signal in &self.exporter.system.signals {
-            if !seen.insert(*signal) {
-                return Err(CommonError::InvalidArgument(
-                    "duplicate signal in telemetry.exporter.system.signals".to_string(),
-                ));
-            }
-        }
-
-        if self.logs_export_batch_size > self.logs_export_max_queue_size {
-            return Err(CommonError::InvalidArgument(
-                "telemetry.logs_export_batch_size must not exceed telemetry.logs_export_max_queue_size".to_string(),
-            ));
-        }
-
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1196,7 +1153,7 @@ impl ClusterConfigEnv {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU64, NonZeroUsize};
+    use std::num::NonZeroU64;
 
     use figment::Figment;
     use serde::Deserialize;
@@ -1232,22 +1189,14 @@ mod tests {
     }
 
     #[test]
-    fn validates_telemetry_config() -> Result<(), Box<dyn std::error::Error>> {
+    fn telemetry_config_signals() -> Result<(), Box<dyn std::error::Error>> {
         let mut config = default_telemetry_config()?;
-        assert!(config.validate().is_ok());
         assert!(!config.export_traces());
         assert!(!config.export_metrics());
         assert!(!config.export_logs());
 
         config.exporter.otlp.signals = vec![TelemetrySignal::Traces];
-        assert!(config.validate().is_err());
-
-        config.exporter.otlp.endpoint = Some("   ".to_string());
-        assert!(config.validate().is_err());
-
-        config.exporter.otlp.endpoint = Some("http://localhost:4317".to_string());
         config.exporter.system.signals = vec![SystemTelemetrySignal::Metrics];
-        assert!(config.validate().is_ok());
         assert!(config.export_traces());
         assert!(config.export_metrics());
         assert!(!config.export_logs());
@@ -1257,24 +1206,6 @@ mod tests {
                 .otlp
                 .exports_signal(TelemetrySignal::Metrics)
         );
-
-        config.exporter.otlp.signals = vec![TelemetrySignal::Traces, TelemetrySignal::Traces];
-        assert!(config.validate().is_err());
-
-        config.exporter.otlp.signals = vec![TelemetrySignal::Traces];
-        config.exporter.system.signals = vec![
-            SystemTelemetrySignal::Metrics,
-            SystemTelemetrySignal::Metrics,
-        ];
-        assert!(config.validate().is_err());
-
-        config.exporter.system.signals = vec![SystemTelemetrySignal::Metrics];
-        config.logs_export_max_queue_size = NonZeroUsize::new(10).ok_or("invalid queue size")?;
-        config.logs_export_batch_size = NonZeroUsize::new(11).ok_or("invalid batch size")?;
-        assert!(config.validate().is_err());
-
-        config.logs_export_batch_size = NonZeroUsize::new(10).ok_or("invalid batch size")?;
-        assert!(config.validate().is_ok());
 
         config.disable();
         assert!(!config.export_traces());
