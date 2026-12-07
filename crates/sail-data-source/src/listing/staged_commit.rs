@@ -370,10 +370,39 @@ struct AttemptStagingObjectStore {
     written: Arc<Mutex<Vec<(Path, String)>>>,
 }
 
+/// DataFusion applies PathPart encoding to the whole key=value segment after
+/// the partition formatter escapes the value. Remove the staging encoding
+/// before constructing a physical path, including paths in the attempt store.
+fn append_staged_partition(base: Path, segment: &str) -> Result<Path> {
+    let (key, value) = segment
+        .rsplit_once('=')
+        .ok_or_else(|| internal_datafusion_err!("invalid staged partition directory {segment}"))?;
+    let key = percent_encoding::percent_decode_str(key)
+        .decode_utf8()
+        .map_err(|e| internal_datafusion_err!("invalid staged partition name: {e}"))?;
+    let value = percent_encoding::percent_decode_str(value)
+        .decode_utf8()
+        .map_err(|e| internal_datafusion_err!("invalid staged partition value: {e}"))?;
+    crate::listing::partition_write::append_partition_directory(base, &key, &value)
+}
+
+fn attempt_object_path(attempt_prefix: &Path, relative: &str) -> Result<Path> {
+    relative
+        .split('/')
+        .try_fold(attempt_prefix.clone(), |path, segment| {
+            if segment.contains('=')
+                && let Ok(partition) = append_staged_partition(path.clone(), segment)
+            {
+                return Ok(partition);
+            }
+            join_raw_path(&path, segment)
+        })
+}
+
 impl AttemptStagingObjectStore {
     fn rewrite_location(&self, location: &Path) -> Option<(Path, String)> {
         let rel = strip_prefix_relative(&self.staging_path, location).ok()?;
-        let rewritten = join_raw_path(&self.attempt_prefix, rel).ok()?;
+        let rewritten = attempt_object_path(&self.attempt_prefix, rel).ok()?;
         Some((rewritten, rel.to_string()))
     }
 }
@@ -484,7 +513,7 @@ impl ObjectStore for AttemptStagingObjectStore {
             item.map(|loc| {
                 strip_prefix_relative(&staging_path, &loc)
                     .ok()
-                    .and_then(|rel| join_raw_path(&attempt_prefix, rel).ok())
+                    .and_then(|rel| attempt_object_path(&attempt_prefix, rel).ok())
                     .unwrap_or(loc)
             })
         });
@@ -1067,7 +1096,12 @@ async fn prepare_staged_commit(
         // Prefix the leaf file name with `write_id` so concurrent or repeated appends
         // never overwrite existing files in the same partition directory.
         let unique_rel = match rel.rsplit_once('/') {
-            Some((dir, file)) => format!("{dir}/part-{write_id}-{file}"),
+            Some((dir, file)) => {
+                let path = dir
+                    .split('/')
+                    .try_fold(Path::ROOT, append_staged_partition)?;
+                format!("{path}/part-{write_id}-{file}")
+            }
             None => format!("part-{write_id}-{rel}"),
         };
         if !seen_rels.insert(unique_rel.clone()) {

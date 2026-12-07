@@ -3,6 +3,7 @@
 pub mod catalog_commit;
 pub mod commit;
 pub mod delete;
+pub(crate) mod helpers;
 pub mod input_files;
 pub(crate) mod part_file;
 mod partition;

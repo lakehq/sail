@@ -328,7 +328,8 @@ impl PlanResolver<'_> {
         let mut table_replacement = None;
         let mut target_catalog_table: Option<Vec<String>> = None;
         let mut is_existing_catalog_table = false;
-        let mut static_partition_filter: Vec<Option<String>> = vec![];
+        let mut listing_static_values = vec![];
+        let mut static_overwrite = false;
         let mut deferred_replace_table_json: Option<String> = None;
         match target {
             WriteTarget::DataSource => {
@@ -473,8 +474,7 @@ impl PlanResolver<'_> {
                             &static_values,
                         )?;
                         if is_listing_table {
-                            let mut static_prefix = Vec::new();
-                            let mut filter = Vec::with_capacity(info.partition_by.len());
+                            static_overwrite = matches!(mode, WriteMode::Truncate);
                             for field in &info.partition_by {
                                 if let Some(value) = static_values.get(&field.column) {
                                     let column = info
@@ -487,17 +487,11 @@ impl PlanResolver<'_> {
                                                 field.column
                                             ))
                                         })?;
-                                    let formatted =
-                                        format_partition_scalar_value(&column.data_type, value)?;
-                                    static_prefix.push((field.column.clone(), formatted.clone()));
-                                    filter.push(Some(formatted));
+                                    listing_static_values
+                                        .push(Some((column.field(), value.clone())));
                                 } else {
-                                    filter.push(None);
+                                    listing_static_values.push(None);
                                 }
-                            }
-                            static_partition_filter = filter;
-                            if matches!(mode, WriteMode::Truncate) {
-                                sink_info.overwrite_static_partition = static_prefix;
                             }
                         } else if matches!(mode, WriteMode::Truncate) && !use_session_overwrite_mode
                         {
@@ -892,6 +886,28 @@ impl PlanResolver<'_> {
             .rewrite_delta_check_constraints_from_options(input, &write_format, &sink_info, state)
             .await?;
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
+        // Spark resolves the static SQL spec in the session time zone. The writer can
+        // independently choose a different zone for the files it emits.
+        let mut static_partition_filter = Vec::with_capacity(listing_static_values.len());
+        for part in listing_static_values {
+            let formatted = if let Some((field, value)) = part {
+                let value = format_partition_scalar_value(
+                    &field,
+                    &value,
+                    Some(&self.config.session_timezone),
+                    self.config.ansi_mode,
+                )?;
+                if static_overwrite {
+                    sink_info
+                        .overwrite_static_partition
+                        .push((field.name().clone(), value.clone()));
+                }
+                Some(value)
+            } else {
+                None
+            };
+            static_partition_filter.push(formatted);
+        }
         let data_source = registry.get_data_source(&write_format)?;
         if data_source.supports_registered_partitions() {
             let explicit_overwrite_mode = Self::take_listing_partition_overwrite_mode(
@@ -944,29 +960,6 @@ impl PlanResolver<'_> {
                 .iter()
                 .map(|field| field.column.clone())
                 .collect();
-            let partition_column_types: Vec<DataType> = partition_columns
-                .iter()
-                .map(|col_name| {
-                    let fields = sink_info.input.schema().fields();
-                    fields
-                        .iter()
-                        .find(|field| field.name() == col_name)
-                        .or_else(|| {
-                            (!self.config.case_sensitive).then(|| {
-                                fields.iter().find(|field| {
-                                    spark_case_insensitive_name_eq(field.name(), col_name)
-                                })
-                            })?
-                        })
-                        .map(|field| field.data_type().clone())
-                        .ok_or_else(|| {
-                            PlanError::invalid(format!(
-                                "partition column '{col_name}' does not exist in schema {}",
-                                sink_info.input.schema()
-                            ))
-                        })
-                })
-                .collect::<PlanResult<_>>()?;
             if static_partition_filter.len() != partition_columns.len() {
                 static_partition_filter = vec![None; partition_columns.len()];
             }
@@ -981,9 +974,6 @@ impl PlanResolver<'_> {
                 table_options: vec![],
                 is_existing_table: is_existing_catalog_table,
                 partition_columns,
-                partition_column_types,
-                ansi_mode: self.config.ansi_mode,
-                session_timezone: self.config.session_timezone.to_string(),
                 static_partition: static_partition_filter,
                 replace_table_json: deferred_replace_table_json,
                 path_glob_filter: None,

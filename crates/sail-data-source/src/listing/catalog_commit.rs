@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::TaskContext;
@@ -14,14 +13,14 @@ use datafusion_common::{
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::buffered::BufWriter;
-use object_store::path::{Path, PathPart};
+use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use percent_encoding::percent_decode_str;
 use regex::Regex;
 use sail_cache::scope::ListingCacheInvalidation;
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{CreateFilePartitionOptions, CreateTableOptions};
+use sail_common::utils::hive_partition::escape_path_name;
 use sail_common_datafusion::datasource::CatalogFileCommit;
 use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -30,8 +29,7 @@ use url::{Position, Url};
 use uuid::Uuid;
 
 use crate::listing::commit::FileWriteOverwriteMode;
-use crate::listing::partition::cast_catalog_partition_value;
-use crate::listing::partition_write::{format_partition_scalar_value, is_string_partition_key};
+use crate::listing::partition_write::append_partition_directory;
 use crate::listing::staging::{is_staged_name, staged_file_path};
 use crate::listing::utils::{
     has_hidden_path_component, is_metadata_file, matches_path_glob_filter,
@@ -437,13 +435,13 @@ pub(crate) async fn prepare_catalog_commit(
             .iter()
             .filter_map(|value| value.clone())
             .collect();
-        let dir_path = config
-            .partition_columns
-            .iter()
-            .zip(&values)
-            .fold(table_path.clone(), |acc, (col, val)| {
-                acc.join(format!("{col}={val}"))
-            });
+        let dir_path = config.partition_columns.iter().zip(&values).try_fold(
+            table_path.clone(),
+            |acc, (col, val)| {
+                let escaped = escape_path_name(val);
+                append_partition_directory(acc, col, &escaped)
+            },
+        )?;
         let hadoop_location = format_hadoop_location(table_origin, &dir_path);
         written_partitions.insert(values, (dir_path, hadoop_location));
     }
@@ -473,53 +471,49 @@ pub(crate) async fn prepare_catalog_commit(
         .await
         .map_err(|e| exec_datafusion_err!("{e}"))?
         .unwrap_or_default();
-    let existing_normalized: Vec<Vec<String>> = existing_partitions
+    // Spark identifies a catalog partition by its exact string spec, even for typed columns.
+    let existing_by_values: HashMap<_, _> = existing_partitions
         .iter()
-        .map(|partition| {
-            normalize_partition_values(
-                &partition.values,
-                &config.partition_column_types,
-                config.ansi_mode,
-                &config.session_timezone,
-            )
-        })
+        .enumerate()
+        .map(|(index, partition)| (partition.values.as_slice(), index))
         .collect();
-    let mut existing_by_normalized: HashMap<Vec<String>, Vec<usize>> =
-        HashMap::with_capacity(existing_partitions.len());
-    for (idx, normalized) in existing_normalized.iter().enumerate() {
-        existing_by_normalized
-            .entry(normalized.clone())
-            .or_default()
-            .push(idx);
-    }
-    for indices in existing_by_normalized.values_mut() {
-        indices.sort_by(|&a, &b| {
-            existing_partitions[a]
-                .values
-                .cmp(&existing_partitions[b].values)
-        });
-    }
 
     // Validate format, options, and locations before resolving stores or mutating storage.
     let mut resolved_written_dirs: BTreeMap<Vec<String>, (ObjectStoreUrl, Path)> = BTreeMap::new();
     let mut matched_existing_indices: HashSet<usize> = HashSet::new();
-    let mut written_to_existing: HashMap<Vec<String>, usize> = HashMap::new();
     let mut to_create = Vec::new();
     let mut to_drop = Vec::new();
     let mut to_drop_indices: HashSet<usize> = HashSet::new();
     let mut new_partition_compression_checks: Vec<(Path, Vec<String>)> = Vec::new();
+    let replaces_written_partition = |values: &[String]| match overwrite {
+        FileWriteOverwriteMode::None => false,
+        FileWriteOverwriteMode::Static { .. } => {
+            matches_static_filter(values, &config.static_partition)
+        }
+        FileWriteOverwriteMode::Dynamic | FileWriteOverwriteMode::Full => true,
+    };
     let check_new_partition_compression = !rel_files.is_empty()
-        && matches!(overwrite, FileWriteOverwriteMode::None)
         && !pins_read_compression(&config.write_format, &config.table_options)
         && find_compression_option(&config.write_format, &config.write_options).is_some();
     for (values, (default_dir, default_hadoop_location)) in &written_partitions {
-        let normalized = normalize_partition_values(
-            values,
-            &config.partition_column_types,
-            config.ansi_mode,
-            &config.session_timezone,
-        );
-        match existing_by_normalized.get(&normalized) {
+        let existing = existing_by_values.get(values.as_slice()).copied();
+        // Spark only consults custom locations for catalog specs selected by the SQL
+        // partition clause. A different writer time zone can emit a spec outside it.
+        let mut destination_index = existing;
+        if let Some(index) = existing
+            && config.static_partition.iter().any(Option::is_some)
+            && !matches_static_filter(values, &config.static_partition)
+            && let Some(location) = &existing_partitions[index].location
+        {
+            let (store_url, dir) = parse_store_and_path(location)?;
+            if !same_physical_store(&store_url, table_store_url)
+                || canonicalize_store_path(&store_url, &dir)?
+                    != canonicalize_store_path(table_store_url, default_dir)?
+            {
+                destination_index = None;
+            }
+        }
+        match destination_index {
             None => {
                 if !config.table_options.is_empty() {
                     validate_format_partition_options(
@@ -529,26 +523,23 @@ pub(crate) async fn prepare_catalog_commit(
                         &config.write_options,
                     )?;
                 }
-                if check_new_partition_compression {
+                if check_new_partition_compression && !replaces_written_partition(values) {
                     new_partition_compression_checks.push((default_dir.clone(), values.clone()));
                 }
                 resolved_written_dirs.insert(
                     values.clone(),
                     (table_store_url.clone(), default_dir.clone()),
                 );
-                to_create.push(CreateFilePartitionOptions {
-                    values: values.clone(),
-                    location: Some(default_hadoop_location.clone()),
-                    expected_options: expected_partition_options.clone(),
-                });
+                if existing.is_none() {
+                    to_create.push(CreateFilePartitionOptions {
+                        values: values.clone(),
+                        location: Some(default_hadoop_location.clone()),
+                        expected_options: expected_partition_options.clone(),
+                    });
+                }
             }
-            Some(matching_indices) => {
-                let primary_idx = matching_indices
-                    .iter()
-                    .copied()
-                    .find(|&idx| existing_partitions[idx].values == *values)
-                    .unwrap_or(matching_indices[0]);
-                let existing_partition = &existing_partitions[primary_idx];
+            Some(index) => {
+                let existing_partition = &existing_partitions[index];
                 let existing_format = existing_partition.format.resolve(&config.write_format);
                 if !existing_format.eq_ignore_ascii_case(&config.write_format) {
                     return exec_err!(
@@ -593,7 +584,7 @@ pub(crate) async fn prepare_catalog_commit(
                 // validate against the compression of existing files in the partition directory
                 // so mixed compression types are never written into the same partition.
                 if !rel_files.is_empty()
-                    && matches!(overwrite, FileWriteOverwriteMode::None)
+                    && !replaces_written_partition(values)
                     && !pins_read_compression(&config.write_format, &effective_options)
                     && let Some(writer_compression) =
                         find_compression_option(&config.write_format, &config.write_options)
@@ -619,15 +610,7 @@ pub(crate) async fn prepare_catalog_commit(
                         );
                     }
                 }
-                matched_existing_indices.insert(primary_idx);
-                written_to_existing.insert(values.clone(), primary_idx);
-                if overwrite.is_overwrite() {
-                    for &alias_idx in matching_indices {
-                        if alias_idx != primary_idx && to_drop_indices.insert(alias_idx) {
-                            to_drop.push(existing_partitions[alias_idx].values.clone());
-                        }
-                    }
-                }
+                matched_existing_indices.insert(index);
                 resolved_written_dirs.insert(values.clone(), resolved_dir);
             }
         }
@@ -679,31 +662,11 @@ pub(crate) async fn prepare_catalog_commit(
         overwrite,
         FileWriteOverwriteMode::Full | FileWriteOverwriteMode::Static { .. }
     ) {
-        let normalized_static_filter: Vec<Option<String>> = config
-            .static_partition
-            .iter()
-            .enumerate()
-            .map(|(i, value)| {
-                value.as_ref().map(|raw| {
-                    config.partition_column_types.get(i).map_or_else(
-                        || raw.clone(),
-                        |ty| {
-                            normalize_partition_value(
-                                raw,
-                                ty,
-                                config.ansi_mode,
-                                &config.session_timezone,
-                            )
-                        },
-                    )
-                })
-            })
-            .collect();
         for (idx, existing_partition) in existing_partitions.iter().enumerate() {
-            if matched_existing_indices.contains(&idx) || to_drop_indices.contains(&idx) {
+            if matched_existing_indices.contains(&idx) {
                 continue;
             }
-            if matches_static_filter(&existing_normalized[idx], &normalized_static_filter) {
+            if matches_static_filter(&existing_partition.values, &config.static_partition) {
                 to_drop.push(existing_partition.values.clone());
                 to_drop_indices.insert(idx);
             }
@@ -731,8 +694,9 @@ pub(crate) async fn prepare_catalog_commit(
         type WrittenPartitionGroup<'a> = ((String, String), &'a [(String, String)]);
         let mut unpinned_existing_written: Vec<WrittenPartitionGroup<'_>> = Vec::new();
         for values in written_partitions.keys() {
-            match written_to_existing
-                .get(values)
+            match existing_by_values
+                .get(values.as_slice())
+                .filter(|idx| matched_existing_indices.contains(*idx))
                 .map(|&idx| &existing_partitions[idx])
             {
                 None => {
@@ -976,8 +940,10 @@ pub(crate) async fn prepare_catalog_commit(
                 }
             }
             FileWriteOverwriteMode::Static { prefix } => {
-                for (store_url, dir) in resolved_written_dirs.values() {
-                    insert_clear_dir(store_url.clone(), dir.clone())?;
+                for (values, (store_url, dir)) in &resolved_written_dirs {
+                    if replaces_written_partition(values) {
+                        insert_clear_dir(store_url.clone(), dir.clone())?;
+                    }
                 }
                 for &dropped_idx in &to_drop_indices {
                     if let Some(location) = &existing_partitions[dropped_idx].location {
@@ -1913,20 +1879,10 @@ pub(crate) fn parse_partition_values(
         .into_iter()
         .zip(partition_columns)
         .map(|(segment, column)| {
-            let expected_prefix = PathPart::from(format!("{column}="));
-            let raw_value = if let Some(rest) = segment.strip_prefix(expected_prefix.as_ref()) {
-                rest
-            } else if let Some((_, rest)) = segment.split_once('=') {
-                rest
-            } else {
-                return internal_err!(
-                    "invalid Hive partition segment '{segment}' in '{partition_path}'"
-                );
+            let Some(raw) = sail_common::utils::hive_partition::partition_value_for_column(segment, column, true) else {
+                return internal_err!("invalid Hive partition segment '{segment}' for column '{column}' in '{partition_path}'");
             };
-            let decoded = percent_decode_str(raw_value).decode_utf8().map_err(|e| {
-                exec_datafusion_err!("invalid UTF-8 in partition segment '{segment}': {e}")
-            })?;
-            Ok(decoded.into_owned())
+            Ok(sail_common::utils::hive_partition::unescape_path_name(raw).into_owned())
         })
         .collect()
 }
@@ -1980,39 +1936,6 @@ fn canonicalize_store_path(store_url: &ObjectStoreUrl, path: &Path) -> Result<Pa
     Ok(ListingTableUrl::try_new(canonical_url, None)?
         .prefix()
         .clone())
-}
-
-fn normalize_partition_value(
-    raw: &str,
-    data_type: &DataType,
-    ansi_mode: bool,
-    session_timezone: &str,
-) -> String {
-    if is_string_partition_key(data_type) {
-        return raw.to_string();
-    }
-    match cast_catalog_partition_value(raw.to_string(), data_type, ansi_mode, session_timezone)
-        .and_then(|scalar| format_partition_scalar_value(data_type, &scalar))
-    {
-        Ok(normalized) => normalized,
-        Err(_) => raw.to_string(),
-    }
-}
-
-fn normalize_partition_values(
-    values: &[String],
-    types: &[DataType],
-    ansi_mode: bool,
-    session_timezone: &str,
-) -> Vec<String> {
-    if values.len() != types.len() {
-        return values.to_vec();
-    }
-    values
-        .iter()
-        .zip(types)
-        .map(|(value, ty)| normalize_partition_value(value, ty, ansi_mode, session_timezone))
-        .collect()
 }
 
 fn matches_static_filter(values: &[String], filter: &[Option<String>]) -> bool {
@@ -2108,7 +2031,7 @@ mod tests {
     #[test]
     fn parse_partition_values_preserves_equals_and_special_chars_in_column_name() {
         let cols = vec!["a=b".to_string(), "x/y=z".to_string()];
-        let parsed = parse_partition_values("a=b=west/x%2Fy=z=1%2F2=3", &cols).unwrap();
+        let parsed = parse_partition_values("a%3Db=west/x%2Fy%3Dz=1%2F2%3D3", &cols).unwrap();
         assert_eq!(parsed, vec!["west".to_string(), "1/2=3".to_string()]);
     }
 
@@ -2589,30 +2512,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn normalize_partition_values_handles_typed_and_string_keys() {
-        use datafusion::arrow::datatypes::DataType;
-
-        let types = vec![DataType::Int32, DataType::Boolean, DataType::Utf8];
-        let normalized = super::normalize_partition_values(
-            &["007".into(), "TRUE".into(), "007".into()],
-            &types,
-            true,
-            "UTC",
-        );
-        assert_eq!(normalized, vec!["7", "true", "007"]);
-
-        // Empty string partition value stays distinct from Hive null marker for string keys.
-        let string_empty =
-            super::normalize_partition_values(&["".into()], &[DataType::Utf8], true, "UTC");
-        assert_eq!(string_empty, vec![""]);
-
-        // Unparseable values fall back to raw string in ANSI mode.
-        let bad_ansi =
-            super::normalize_partition_values(&["not_int".into()], &[DataType::Int32], true, "UTC");
-        assert_eq!(bad_ansi, vec!["not_int"]);
     }
 
     #[cfg(unix)]

@@ -20,6 +20,7 @@ use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
 use futures::TryStreamExt;
 use object_store::{ObjectMeta, ObjectStore};
+use sail_common::utils::hive_partition::escape_path_name;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::{
     CatalogFileCommit, DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode,
@@ -35,6 +36,7 @@ use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::partition::{
     boolean_option, read_option, resolve_base_path, schema_names_match, split_discovered_partitions,
 };
+use crate::listing::partition_write::append_partition_directory;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, RegisteredReadOptions};
 use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
@@ -163,6 +165,8 @@ pub struct ListingSinkInput {
     pub input: Arc<dyn ExecutionPlan>,
     pub sink: FileSinkConfig,
     pub sort_order: Option<LexRequirement>,
+    pub partition_time_zone: Option<String>,
+    pub partition_ansi_mode: bool,
     /// The identifier of the write, shared by all files that the write produces.
     pub write_id: Uuid,
     /// How the write replaces existing content in the table directory.
@@ -236,6 +240,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         }
         let partition_directories_only = options.iter().any(|layer| matches!(layer, OptionLayer::TablePropertyList {items} if items.iter().any(|(key,value)|key == sail_common_datafusion::catalog::iceberg::MIGRATION_BACKUP_PROPERTY && value == "true")));
         let path = read_option(&options, "basePath");
+        let partition_time_zone = read_option(&options, "timeZone").map(str::to_owned);
         let mut read_format = T::read(ctx, options.clone())?;
         let hadoop_paths = path.is_some() || recursive;
         let sampling =
@@ -428,6 +433,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             read_format: Arc::new(read_format),
             path_glob_filter,
             partition_directories_only,
+            partition_time_zone,
             compression,
         })?;
         Ok(Arc::new(source))
@@ -491,6 +497,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             read_format: Arc::new(read_format),
             path_glob_filter,
             partition_directories_only: false,
+            partition_time_zone: None,
             compression: CompressionTypeVariant::UNCOMPRESSED,
         })?
         .with_registered_read(RegisteredReadOptions {
@@ -531,43 +538,22 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         } else {
             resolve_listing_writer_url(path.clone())?
         };
-        let overwrite = match mode {
+        match mode {
             SinkMode::ErrorIfExists => {
                 if (!catalog_managed && listing_target_exists(ctx, &url).await?)
                     || (catalog_managed && listing_target_nonempty(ctx, &url).await?)
                 {
                     return plan_err!("listing table path already exists: {path}");
                 }
-                FileWriteOverwriteMode::None
             }
             SinkMode::IgnoreIfExists => {
                 if listing_target_exists(ctx, &url).await? {
                     return LogicalPlanBuilder::empty(false).build();
                 }
-                FileWriteOverwriteMode::None
             }
-            SinkMode::Append => FileWriteOverwriteMode::None,
-            SinkMode::Overwrite => {
-                if overwrite_static_partition.is_empty() {
-                    FileWriteOverwriteMode::Full
-                } else {
-                    let prefix = overwrite_static_partition
-                        .into_iter()
-                        .fold(object_store::path::Path::default(), |acc, (col, val)| {
-                            acc.join(format!("{col}={val}"))
-                        });
-                    FileWriteOverwriteMode::Static { prefix }
-                }
-            }
-            SinkMode::OverwritePartitions => {
-                if partition_by.is_empty() {
-                    FileWriteOverwriteMode::Full
-                } else {
-                    FileWriteOverwriteMode::Dynamic
-                }
-            }
+            SinkMode::Append | SinkMode::Overwrite | SinkMode::OverwritePartitions => {}
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
-        };
+        }
         let catalog_table_layers = catalog_commit.as_ref().map(|commit| {
             if commit.is_existing_table {
                 options
@@ -583,7 +569,40 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         });
         let proposed_table_layers =
             (catalog_commit.is_none() && catalog_managed).then(|| options.clone());
+        let partition_time_zone = read_option(&options, "timeZone").map(str::to_owned);
+        if !partition_by.is_empty()
+            && let Some(zone) = &partition_time_zone
+        {
+            sail_common_datafusion::utils::datetime::SparkZone::parse(zone)?;
+        }
         let write_format = T::write(ctx, options)?;
+        let overwrite = match mode {
+            SinkMode::ErrorIfExists | SinkMode::IgnoreIfExists | SinkMode::Append => {
+                FileWriteOverwriteMode::None
+            }
+            SinkMode::Overwrite => {
+                if overwrite_static_partition.is_empty() {
+                    FileWriteOverwriteMode::Full
+                } else {
+                    let prefix = overwrite_static_partition.into_iter().try_fold(
+                        object_store::path::Path::default(),
+                        |acc, (col, val)| {
+                            let escaped = escape_path_name(&val);
+                            append_partition_directory(acc, &col, &escaped)
+                        },
+                    )?;
+                    FileWriteOverwriteMode::Static { prefix }
+                }
+            }
+            SinkMode::OverwritePartitions => {
+                if partition_by.is_empty() {
+                    FileWriteOverwriteMode::Full
+                } else {
+                    FileWriteOverwriteMode::Dynamic
+                }
+            }
+            mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
+        };
         let mut catalog_commit = catalog_commit;
         let write_options = write_format.catalog_write_options();
         if let Some(commit) = catalog_commit.as_mut() {
@@ -630,6 +649,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 Arc::new(input),
                 FileWriteOptions {
                     format: Arc::new(write_format),
+                    partition_time_zone,
                     url,
                     overwrite,
                     catalog_commit,

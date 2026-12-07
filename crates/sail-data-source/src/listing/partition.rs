@@ -20,10 +20,11 @@ use icu_properties::props::GeneralCategory;
 use object_store::path::Path;
 use regex::Regex;
 use sail_common::spec;
+use sail_common::utils::hive_partition::{DEFAULT_PARTITION_NAME, unescape_path_name};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::OptionLayer;
 use sail_common_datafusion::session::config::SessionConfigService;
-use sail_common_datafusion::session::time_zone::session_time_zone;
+use sail_common_datafusion::session::time_zone::{session_time_zone, spark_session_time_zone};
 use sail_common_datafusion::utils::datetime::{SparkZone, arrow_timezone_label};
 use sail_function::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
 use sail_function::scalar::datetime::date::Date;
@@ -34,8 +35,6 @@ use sail_sql_analyzer::parser::parse_date;
 
 use crate::url::resolve_base_directory_url;
 
-const HIVE_NULL: &str = "__HIVE_DEFAULT_PARTITION__";
-
 #[derive(Debug)]
 pub(super) struct BasePathOptions {
     roots: HashSet<String>,
@@ -45,6 +44,7 @@ pub(super) struct BasePathOptions {
     validate: bool,
     ansi: bool,
     ignore_invalid_paths: bool,
+    value_time_zone: Option<String>,
     local_timestamp_parser: TimestampParser,
 }
 
@@ -140,8 +140,11 @@ pub(super) fn resolve_base_path(
     };
     let ntz =
         option("spark.sql.timestampType")?.is_some_and(|v| v.eq_ignore_ascii_case("TIMESTAMP_NTZ"));
+    let explicit_time_zone = read_option(options, "timeZone");
+    let has_explicit_session_zone =
+        explicit_time_zone.is_some() || spark_session_time_zone(ctx.config_options()).is_some();
     let session_zone = session_time_zone(ctx.config_options()).unwrap_or("UTC");
-    let timezone = read_option(options, "timeZone").unwrap_or(session_zone);
+    let timezone = explicit_time_zone.unwrap_or(session_zone);
     SparkZone::parse(timezone)?;
     let timestamp_type = DataType::Timestamp(
         TimeUnit::Microsecond,
@@ -156,11 +159,23 @@ pub(super) fn resolve_base_path(
         supports_time: service.is_none() || option("spark.sql.timeType.enabled")?.is_some(),
         validate: boolean("spark.sql.sources.validatePartitionColumns")?,
         ansi: boolean("spark.sql.ansi.enabled")?,
+        value_time_zone: has_explicit_session_zone.then(|| timezone.to_owned()),
         local_timestamp_parser: TimestampParser::Ltz {
             default_timezone: timezone.to_owned(),
         },
         ignore_invalid_paths,
     })
+}
+
+pub(super) fn resolve_partition_read_options(
+    ctx: &dyn Session,
+    explicit_time_zone: Option<&str>,
+) -> Result<BasePathOptions> {
+    let option_layer = explicit_time_zone.map(|tz| OptionLayer::OptionList {
+        items: vec![("timeZone".to_string(), tz.to_string())],
+    });
+    let options = option_layer.as_slice();
+    resolve_base_path(ctx, true, options, &[], None)
 }
 
 fn directory_names_match(a: &str, b: &str, case_sensitive: bool) -> bool {
@@ -199,12 +214,16 @@ fn partition_path<'a>(
         })?;
         let mut directories = parts.collect::<Vec<_>>();
         directories.pop();
-        let columns = directories
+        let mut columns = Vec::new();
+        for (name, value) in directories
             .into_iter()
             .filter_map(|part| part.split_once('='))
-            .filter(|(name, _)| !name.is_empty())
-            .map(|(name, value)| (Cow::Borrowed(name), value))
-            .collect();
+        {
+            if name.is_empty() || value.is_empty() {
+                return plan_err!("Empty partition column name or value in {file}");
+            }
+            columns.push((unescape_path_name(name), value));
+        }
         return Ok(Some(PartitionPath { base: "", columns }));
     };
 
@@ -226,7 +245,7 @@ fn partition_path<'a>(
             if name.is_empty() || value.is_empty() {
                 return plan_err!("Empty partition column name or value in {file}: {part}");
             }
-            columns.push((decoded(name), value));
+            columns.push((unescape_path_name(name), value));
         } else if !columns.is_empty() {
             break;
         }
@@ -237,30 +256,6 @@ fn partition_path<'a>(
         base: if columns.is_empty() { directory } else { base },
         columns,
     }))
-}
-
-fn decoded(value: &str) -> Cow<'_, str> {
-    let Some(first) = value.find('%') else {
-        return Cow::Borrowed(value);
-    };
-    let mut result = value[..first].to_owned();
-    let mut rest = &value[first..];
-    // Hive unescapes each %XX as a character while preserving literal Unicode and invalid escapes.
-    while let Some((prefix, suffix)) = rest.split_once('%') {
-        result.push_str(prefix);
-        if let Some(hex) = suffix.get(..2)
-            && hex.as_bytes().iter().all(u8::is_ascii_hexdigit)
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
-        {
-            result.push(char::from(byte));
-            rest = &suffix[2..];
-        } else {
-            result.push('%');
-            rest = suffix;
-        }
-    }
-    result.push_str(rest);
-    Cow::Owned(result)
 }
 
 fn java_float<F>(value: &str) -> Option<F>
@@ -416,7 +411,7 @@ fn infer_partition_type(
     } else if PARTITION_DATETIME.is_match(value) && value.parse::<NaiveDate>().is_ok() {
         DataType::Date32
     } else {
-        let value = decoded(value);
+        let value = unescape_path_name(value);
         if PARTITION_DATETIME.is_match(&value)
             && value.contains(' ')
             && timestamp_parser.parse_unformatted(&value).is_ok()
@@ -509,7 +504,7 @@ impl PartitionDiscovery {
             return plan_err!("found mixed partition columns at {file}: {columns:?} and {parts:?}");
         }
         for ((_, ty), (_, value)) in columns.iter_mut().zip(parts) {
-            if *ty == DataType::Utf8 || (options.is_some() && value == HIVE_NULL) {
+            if *ty == DataType::Utf8 || (options.is_some() && value == DEFAULT_PARTITION_NAME) {
                 continue;
             }
             *ty = if let Some(options) = options
@@ -588,7 +583,7 @@ pub fn cast_catalog_partition_value(
     ansi: bool,
     session_timezone: &str,
 ) -> Result<ScalarValue> {
-    if value == HIVE_NULL {
+    if value == DEFAULT_PARTITION_NAME {
         return ScalarValue::try_from(ty);
     }
     let narrow_signed_int = |integer: i64| -> Result<ScalarValue> {
@@ -715,11 +710,23 @@ fn cast_partition_value(
     value: &str,
     field: &Field,
 ) -> Result<ScalarValue> {
+    cast_partition_value_with_null_name(options, value, field, DEFAULT_PARTITION_NAME)
+}
+
+pub(super) fn cast_partition_value_with_null_name(
+    options: &BasePathOptions,
+    value: &str,
+    field: &Field,
+    null_partition_name: &str,
+) -> Result<ScalarValue> {
+    if value.is_empty() {
+        return plan_err!("Empty partition column value for {}", field.name());
+    }
     let ty = field.data_type();
-    if value == HIVE_NULL || *ty == DataType::Null {
+    if value == null_partition_name || *ty == DataType::Null {
         return ScalarValue::try_from(ty);
     }
-    let result = parse_partition_value(options, value, field);
+    let result = parse_partition_value(value, field, options.value_time_zone.as_deref());
     match result {
         Err(_)
             if !options.validate
@@ -727,6 +734,7 @@ fn cast_partition_value(
                     && matches!(
                         ty,
                         DataType::Date32
+                            | DataType::Date64
                             | DataType::Timestamp(_, _)
                             | DataType::Time32(_)
                             | DataType::Time64(_)
@@ -738,39 +746,152 @@ fn cast_partition_value(
     }
 }
 
-fn parse_partition_value(
-    options: &BasePathOptions,
+fn sub_microsecond_nanos(unescaped: &str) -> i64 {
+    let Some((_, tail)) = unescaped.split_once('.') else {
+        return 0;
+    };
+    let len = tail.bytes().take_while(u8::is_ascii_digit).take(9).count();
+    let Some(digits) = tail.as_bytes().get(..len) else {
+        return 0;
+    };
+    if digits.len() <= 6 {
+        return 0;
+    }
+    let mut sub: i64 = 0;
+    for idx in 6..9 {
+        sub = sub * 10 + i64::from(digits.get(idx).map_or(0, |b| b - b'0'));
+    }
+    sub
+}
+
+/// The partition writer can emit more days than fit in a Spark microsecond interval.
+fn canonical_day_time_nanos(value: &str) -> Option<i128> {
+    #[expect(clippy::expect_used)]
+    static CANONICAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^INTERVAL '(-?)([0-9]+) ([0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?)' DAY TO SECOND$")
+            .expect("valid day-time partition pattern")
+    });
+    let (_, [sign, days, clock]) = CANONICAL.captures(value)?.extract();
+    let magnitude = days.parse::<u64>().ok()?;
+    let clock = parse_time_nanoseconds(clock)?;
+    let nanos = i128::from(magnitude) * 86_400_000_000_000 + i128::from(clock);
+    Some(if sign == "-" { -nanos } else { nanos })
+}
+
+fn is_negative_interval_literal(unescaped: &str) -> bool {
+    let trimmed = unescaped.trim();
+    let outer_neg = trimmed.starts_with('-');
+    let inner_neg = trimmed
+        .split_once('\'')
+        .is_some_and(|(_, rest)| rest.trim_start().starts_with('-'));
+    outer_neg ^ inner_neg
+}
+
+pub(super) fn parse_partition_value(
     value: &str,
     field: &Field,
+    time_zone: Option<&str>,
 ) -> Result<ScalarValue> {
     let ty = field.data_type();
     match ty {
-        DataType::Float32 | DataType::Float64 => {
+        DataType::Dictionary(key, inner) => {
+            let inner = field.clone().with_data_type(inner.as_ref().clone());
+            let value = parse_partition_value(value, &inner, time_zone)?;
+            return Ok(ScalarValue::Dictionary(key.clone(), Box::new(value)));
+        }
+        DataType::RunEndEncoded(ends, values) => {
+            let inner = field.clone().with_data_type(values.data_type().clone());
+            let value = parse_partition_value(value, &inner, time_zone)?;
+            return Ok(ScalarValue::RunEndEncoded(
+                Arc::clone(ends),
+                Arc::clone(values),
+                Box::new(value),
+            ));
+        }
+        _ => {}
+    }
+    if matches!(
+        ty,
+        DataType::Binary
+            | DataType::BinaryView
+            | DataType::LargeBinary
+            | DataType::FixedSizeBinary(_)
+    ) {
+        let bytes = if matches!(ty, DataType::FixedSizeBinary(_)) {
+            // Fixed-size keys written by Sail retain their original byte width.
+            unescape_path_name(value).as_bytes().to_vec()
+        } else {
+            // Spark uses the directory token verbatim for BINARY.
+            value.as_bytes().to_vec()
+        };
+        return ScalarValue::Binary(Some(bytes)).cast_to(ty);
+    }
+    // Spark parses numeric, date and boolean keys as written.
+    let text = if ty.is_numeric()
+        || matches!(ty, DataType::Boolean | DataType::Date32 | DataType::Date64)
+    {
+        Cow::Borrowed(value)
+    } else {
+        unescape_path_name(value)
+    };
+    parse_text_partition_value(text, field, time_zone)
+}
+
+fn parse_text_partition_value(
+    decoded: Cow<'_, str>,
+    field: &Field,
+    time_zone: Option<&str>,
+) -> Result<ScalarValue> {
+    let ty = field.data_type();
+    let value = decoded.as_ref();
+    match ty {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+            // Spark parses FloatType directory values as doubles before narrowing.
             let number = java_float::<f64>(value).ok_or_else(|| {
                 plan_datafusion_err!("invalid floating-point partition value: {value}")
             })?;
             ScalarValue::Float64(Some(number)).cast_to(ty)
         }
-        DataType::Timestamp(_, zone) => {
-            let micros = options
-                .timestamp_parser(ty)
-                .parse_unformatted(&decoded(value))?;
-            ScalarValue::TimestampMicrosecond(Some(micros), zone.clone()).cast_to(ty)
+        DataType::Timestamp(unit, zone) => {
+            let parser = match zone {
+                Some(zone) => TimestampParser::Ltz {
+                    default_timezone: time_zone.unwrap_or(zone).to_owned(),
+                },
+                None => TimestampParser::Ntz,
+            };
+            let micros = parser.parse_unformatted(value)?;
+            if *unit == TimeUnit::Nanosecond {
+                let nanos = i128::from(micros) * 1_000 + i128::from(sub_microsecond_nanos(value));
+                let nanos = i64::try_from(nanos).map_err(|_| {
+                    plan_datafusion_err!(
+                        "timestamp partition value out of nanosecond range: {value}"
+                    )
+                })?;
+                Ok(ScalarValue::TimestampNanosecond(Some(nanos), zone.clone()))
+            } else {
+                ScalarValue::TimestampMicrosecond(Some(micros), zone.clone()).cast_to(ty)
+            }
         }
-        DataType::Date32 => {
-            let date = parse_date(value)
-                .and_then(NaiveDate::try_from)
-                .map_err(|_| plan_datafusion_err!("invalid date partition value: {value}"))?;
-            Ok(ScalarValue::Date32(Some(Date32Type::from_naive_date(date))))
+        DataType::Date32 | DataType::Date64 => {
+            let invalid = || plan_datafusion_err!("invalid date partition value: {value}");
+            let mut date = parse_date(value).map_err(|_| invalid())?;
+            // Validate the month and day within a Gregorian 400-year cycle to cover
+            // the entire Date32 range, including years outside chrono's date range.
+            let era = i64::from(date.year.div_euclid(400));
+            date.year = date.year.rem_euclid(400);
+            let day = NaiveDate::try_from(date).map_err(|_| invalid())?;
+            let days = era * 146_097 + i64::from(Date32Type::from_naive_date(day));
+            let days = i32::try_from(days).map_err(|_| invalid())?;
+            ScalarValue::Date32(Some(days)).cast_to(ty)
         }
         DataType::Boolean => boolean_option("boolean partition value", Some(value), false)
             .map(|v| ScalarValue::Boolean(Some(v))),
         DataType::Time32(_) | DataType::Time64(_) => {
-            let nanos = parse_time_nanoseconds(&decoded(value))
+            let nanos = parse_time_nanoseconds(value)
                 .ok_or_else(|| plan_datafusion_err!("invalid time partition value: {value}"))?;
             ScalarValue::Time64Nanosecond(Some(nanos)).cast_to(ty)
         }
-        ty if ty.is_string() => ScalarValue::Utf8(Some(decoded(value).into_owned())).cast_to(ty),
+        ty if ty.is_string() => ScalarValue::Utf8(Some(decoded.into_owned())).cast_to(ty),
         DataType::Int8 | DataType::Int16 | DataType::Int32 => {
             // Released Spark versions parse an Int and narrow it for byte and short partitions.
             let integer = normalize_decimal_digits(value)
@@ -786,7 +907,9 @@ fn parse_partition_value(
             .parse::<i64>()
             .map(|v| ScalarValue::Int64(Some(v)))
             .map_err(|_| plan_datafusion_err!("invalid integer partition value: {value}")),
-        DataType::Decimal128(_, _) => {
+        DataType::Decimal32(_, s) | DataType::Decimal64(_, s) | DataType::Decimal128(_, s)
+            if *s >= 0 =>
+        {
             let literal = partition_decimal(&normalize_decimal_digits(value))
                 .ok_or_else(|| plan_datafusion_err!("invalid decimal partition value: {value}"))?;
             // A representable literal that overflows the declared precision becomes null.
@@ -807,20 +930,75 @@ fn parse_partition_value(
                     end_field: spec::YearMonthIntervalField::Month,
                 },
             };
-            match parse_interval_with_qualifier(&decoded(value), qualifier).map_err(|e| {
-                plan_datafusion_err!("invalid interval partition value {value}: {e}")
-            })? {
-                IntervalValue::YearMonth { months, .. } => {
+            match parse_interval_with_qualifier(value, qualifier) {
+                Ok(IntervalValue::YearMonth { months, .. }) => {
                     Ok(ScalarValue::IntervalYearMonth(Some(months)))
                 }
-                IntervalValue::Microsecond { microseconds, .. } => {
+                Ok(IntervalValue::Microsecond { microseconds, .. }) => {
                     Ok(ScalarValue::DurationMicrosecond(Some(microseconds)))
                 }
+                Err(e) => plan_err!("invalid interval partition value {value}: {e}"),
                 _ => plan_err!("unexpected interval partition value: {value}"),
             }
         }
-        DataType::Binary | DataType::BinaryView | DataType::LargeBinary => {
-            ScalarValue::Binary(Some(value.as_bytes().to_vec())).cast_to(ty)
+        DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime) => {
+            let qualifier = spec::SparkIntervalMetadata::DayTime {
+                start_field: spec::DayTimeIntervalField::Day,
+                end_field: spec::DayTimeIntervalField::Second,
+            };
+            let nanos = canonical_day_time_nanos(value).or_else(|| {
+                let IntervalValue::Microsecond { microseconds, .. } =
+                    parse_interval_with_qualifier(value, qualifier).ok()?
+                else {
+                    return None;
+                };
+                let sub = i128::from(sub_microsecond_nanos(value));
+                let sub = if is_negative_interval_literal(value) {
+                    -sub
+                } else {
+                    sub
+                };
+                Some(i128::from(microseconds) * 1_000 + sub)
+            });
+            if let Some(nanos) = nanos {
+                let out_of_range = |_| plan_datafusion_err!("interval outside {ty} range: {value}");
+                return Ok(match ty {
+                    DataType::Interval(IntervalUnit::DayTime) => {
+                        let milliseconds = nanos / 1_000_000;
+                        // Arrow stores days and milliseconds separately. At the day bounds
+                        // the millisecond component can still hold the remaining whole days.
+                        let days = (milliseconds / 86_400_000)
+                            .clamp(i128::from(i32::MIN), i128::from(i32::MAX));
+                        let remaining = milliseconds - days * 86_400_000;
+                        ScalarValue::IntervalDayTime(Some(arrow::datatypes::IntervalDayTime::new(
+                            days as i32,
+                            remaining.try_into().map_err(out_of_range)?,
+                        )))
+                    }
+                    DataType::Duration(TimeUnit::Second) => ScalarValue::DurationSecond(Some(
+                        (nanos / 1_000_000_000).try_into().map_err(out_of_range)?,
+                    )),
+                    DataType::Duration(TimeUnit::Millisecond) => ScalarValue::DurationMillisecond(
+                        Some((nanos / 1_000_000).try_into().map_err(out_of_range)?),
+                    ),
+                    DataType::Duration(TimeUnit::Nanosecond) => ScalarValue::DurationNanosecond(
+                        Some(nanos.try_into().map_err(out_of_range)?),
+                    ),
+                    _ => return plan_err!("unexpected day-time partition type {ty}"),
+                });
+            }
+            plan_err!("invalid day-time partition value: {value}")
+        }
+        DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _)
+        | DataType::Interval(IntervalUnit::MonthDayNano) => {
+            ScalarValue::try_from_string(decoded.into_owned(), ty)
         }
         _ => plan_err!(
             "Unsupported partition type {ty} for {}: {value}",
@@ -931,12 +1109,109 @@ mod tests {
     }
 
     #[test]
+    fn wide_day_time_partition_round_trip() -> Result<()> {
+        use arrow::datatypes::IntervalDayTime;
+        use sail_common_datafusion::formatter::{
+            DurationMillisecondFormatter, DurationNanosecondFormatter, DurationSecondFormatter,
+            IntervalDayTimeFormatter,
+        };
+
+        for bound in [i64::MIN, i64::MAX] {
+            let interval = if bound < 0 {
+                IntervalDayTime::new(i32::MIN, i32::MIN)
+            } else {
+                IntervalDayTime::new(i32::MAX, i32::MAX)
+            };
+            for (token, expected) in [
+                (
+                    IntervalDayTimeFormatter(interval).to_string(),
+                    ScalarValue::IntervalDayTime(Some(interval)),
+                ),
+                (
+                    DurationSecondFormatter(bound).to_string(),
+                    ScalarValue::DurationSecond(Some(bound)),
+                ),
+                (
+                    DurationMillisecondFormatter(bound).to_string(),
+                    ScalarValue::DurationMillisecond(Some(bound)),
+                ),
+                (
+                    DurationNanosecondFormatter(bound).to_string(),
+                    ScalarValue::DurationNanosecond(Some(bound)),
+                ),
+            ] {
+                let field = Field::new("k", expected.data_type(), true);
+                assert_eq!(parse_partition_value(&token, &field, None)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn timestamp_partition_at_nanosecond_bounds() -> Result<()> {
+        let zone = Some(Arc::from("UTC"));
+        let field = Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Nanosecond, zone.clone()),
+            true,
+        );
+        for (value, expected) in [
+            ("1677-09-21 00:12:43.145224192", i64::MIN),
+            ("2262-04-11 23:47:16.854775807", i64::MAX),
+        ] {
+            assert_eq!(
+                parse_partition_value(value, &field, None)?,
+                ScalarValue::TimestampNanosecond(Some(expected), zone.clone())
+            );
+        }
+        assert!(parse_partition_value("1677-09-21 00:12:43.145224191", &field, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parse_encoded_partition_types() -> Result<()> {
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
+        let values = Arc::new(Field::new("values", dictionary, true));
+        let field = Field::new(
+            "k",
+            DataType::RunEndEncoded(ends.clone(), values.clone()),
+            true,
+        );
+        let expected = ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(ScalarValue::from("a%2Fb")),
+        );
+        assert_eq!(
+            parse_partition_value("a%252Fb", &field, None)?,
+            ScalarValue::RunEndEncoded(ends, values, Box::new(expected))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cast_catalog_partition_timestamp_in_table_time_zone() -> Result<()> {
+        let ty = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let value =
+            cast_catalog_partition_value("1970-01-01 09:00:00".into(), &ty, true, "Asia/Tokyo")?;
+        assert_eq!(
+            value,
+            ScalarValue::TimestampMicrosecond(Some(0), Some("UTC".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn cast_catalog_partition_value_handles_binary_and_ansi_int_overflow() -> Result<()> {
         let binary = cast_catalog_partition_value("a b".into(), &DataType::Binary, true, "UTC")?;
         assert_eq!(binary, ScalarValue::Binary(Some(b"a b".to_vec())));
 
-        let null_binary =
-            cast_catalog_partition_value(HIVE_NULL.into(), &DataType::LargeBinary, true, "UTC")?;
+        let null_binary = cast_catalog_partition_value(
+            DEFAULT_PARTITION_NAME.into(),
+            &DataType::LargeBinary,
+            true,
+            "UTC",
+        )?;
         assert_eq!(null_binary, ScalarValue::LargeBinary(None));
 
         let view = cast_catalog_partition_value("hello".into(), &DataType::Utf8View, true, "UTC")?;

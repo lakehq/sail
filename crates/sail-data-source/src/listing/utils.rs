@@ -629,7 +629,10 @@ pub async fn list_all_files<'a>(
                 };
                 if let Some(res) = cache.get(&key) {
                     debug!("Hit list all files cache");
-                    futures::stream::iter(res.files.as_ref().clone().into_iter().map(Ok)).boxed()
+                    let files = res.files;
+                    futures::stream::iter(0..files.len())
+                        .map(move |index| Ok(files[index].clone()))
+                        .boxed()
                 } else {
                     let moka_fill = ctx
                         .config()
@@ -763,7 +766,6 @@ pub fn can_be_evaluated_for_partition_pruning(
 mod tests {
     use std::collections::HashMap;
 
-    use datafusion::datasource::listing::helpers::pruned_partition_list;
     use datafusion::prelude::SessionContext;
     use datafusion_common::internal_datafusion_err;
     use object_store::PutPayload;
@@ -772,6 +774,7 @@ mod tests {
     use sail_common_datafusion::schema_evolution::find_matching_struct_field;
 
     use super::*;
+    use crate::listing::helpers::pruned_partition_list;
 
     #[test]
     fn test_partition_pruning_function_volatility() {
@@ -1446,6 +1449,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_partition_discovery_stops_after_the_sample() -> Result<()> {
+        let ctx = SessionContext::new();
+        let root = ListingTableUrl::parse("memory://bucket/table/")?;
+        let store = Arc::new(InMemory::new());
+        for index in 0..10 {
+            let path = Path::from(format!("table/k=tenant={index}/s=region=us/row.json"));
+            store.put(&path, PutPayload::from_static(b"{}")).await?;
+        }
+        ctx.runtime_env()
+            .register_object_store(root.get_url(), store);
+        // The second alternative fails if discovery continues after filling the sample.
+        let inputs = [vec![
+            root,
+            ListingTableUrl::parse("memory://bucket/missing.json")?,
+        ]];
+        let (samples, discovery) = sample_listing_files(
+            &ctx.state(),
+            &inputs,
+            None,
+            false,
+            None,
+            false,
+            false,
+            SchemaSampling::Sample,
+        )
+        .await?;
+        assert_eq!(samples[0].objects.len(), 10);
+        let fields = discovery.fields(None, None)?;
+        assert_eq!(fields[0].name(), "k");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn file_listing_cache_keeps_object_stores_apart() -> Result<()> {
         let ctx = SessionContext::new();
         let cache = ctx
@@ -1470,13 +1506,12 @@ mod tests {
                 .try_collect::<Vec<_>>()
                 .await?;
             listed.push(files);
-            // The scan lists through DataFusion, which must reuse the same cache entry.
+            // The scan lists through `pruned_partition_list`, which must reuse the same cache entry.
             let scanned = pruned_partition_list(
                 &state,
                 &store,
                 &scoped_listing_url(&url, state.session_id()),
                 &[],
-                "",
                 &[],
             )
             .await?
@@ -1717,7 +1752,6 @@ mod tests {
                 task_store.as_ref(),
                 &task_url,
                 &task_filter,
-                "",
                 &task_cols,
             )
             .await?
@@ -1759,7 +1793,6 @@ mod tests {
             store.as_ref(),
             &part_url,
             &filter,
-            "",
             &partition_cols,
         )
         .await?

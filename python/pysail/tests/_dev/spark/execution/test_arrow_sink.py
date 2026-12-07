@@ -33,7 +33,7 @@ def test_arrow_write_schema_payload_and_partition_keys(spark, tmp_path, partitio
     files = [file for file in path.rglob("*") if file.is_file() and not file.name.startswith((".", "_"))]
     assert files
     assert all(file.suffix == ".arrow" for file in files)
-    assert {file.parent.name for file in files} == ({f"p={sentinel}", "p=0", "p=3"} if partitioned else {path.name})
+    assert {file.parent.name for file in files} == ({f"p={sentinel}", "p=0.0", "p=3.0"} if partitioned else {path.name})
     payload = []
     expected_schema = pa.schema([("id", pa.int32()), ("payload", pa.string())])
     if not partitioned:

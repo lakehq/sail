@@ -12,7 +12,6 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Metadata};
 use datafusion::catalog::{CatalogProviderList, Session};
 use datafusion::config::TableOptions;
-use datafusion::datasource::listing::helpers::{filter_partitioned_file, pruned_partition_list};
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
 use datafusion::execution::TaskContext;
 use datafusion::execution::cache::cache_manager::{CacheManagerConfig, CachedFileMetadata};
@@ -59,6 +58,9 @@ use uuid::Uuid;
 
 use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::delete::FileDeleteExec;
+use crate::listing::helpers::{
+    filter_partitioned_file, pruned_partition_list_with_fields, validate_partition_directory,
+};
 use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
@@ -266,7 +268,16 @@ async fn plan_file_write(
         catalog_commit,
         partition_by,
         sort_by,
+        partition_time_zone,
     } = node.options();
+    let ansi = session
+        .config()
+        .get_extension::<sail_common_datafusion::session::config::SessionConfigService>()
+        .map(|config| config.get_option("spark.sql.ansi.enabled"))
+        .transpose()?
+        .flatten();
+    let ansi =
+        crate::listing::partition::boolean_option("spark.sql.ansi.enabled", ansi.as_deref(), true)?;
     let table_path = ListingTableUrl::try_new(url.clone(), None)?;
     let object_store_url = table_path.object_store();
     let input_schema = physical_input.schema();
@@ -289,7 +300,8 @@ async fn plan_file_write(
     // as the strings that it writes in the names of the partition directories.
     let writes_table_directory = format.writes_table_directory();
     let use_staged_commit = !writes_table_directory
-        && (catalog_commit.is_some()
+        && (!partition_by.is_empty()
+            || catalog_commit.is_some()
             || matches!(
                 overwrite,
                 FileWriteOverwriteMode::Static { .. } | FileWriteOverwriteMode::Dynamic
@@ -314,9 +326,22 @@ async fn plan_file_write(
                     .iter()
                     .any(|(name, _)| name == field.name())
                 {
+                    let mut args = vec![column];
+                    if let Some(zone) = partition_time_zone {
+                        args.push(Arc::new(
+                            datafusion::physical_expr::expressions::Literal::new(
+                                datafusion_common::ScalarValue::from(zone.as_str()),
+                            ),
+                        ));
+                    }
+                    args.push(Arc::new(
+                        datafusion::physical_expr::expressions::Literal::new(
+                            datafusion_common::ScalarValue::Boolean(Some(ansi)),
+                        ),
+                    ));
                     Arc::new(ScalarFunctionExpr::try_new(
                         Arc::new(ScalarUDF::from(HivePartitionValue::default())),
-                        vec![column],
+                        args,
                         &schema,
                         Arc::clone(session.config().options()),
                     )?)
@@ -367,6 +392,8 @@ async fn plan_file_write(
             ListingSinkInput {
                 input: physical_input,
                 sink: conf,
+                partition_time_zone: partition_time_zone.clone(),
+                partition_ansi_mode: ansi,
                 sort_order,
                 write_id,
                 overwrite: overwrite.clone(),
@@ -612,16 +639,7 @@ async fn list_files_for_scan<'a>(
         });
     };
 
-    let partition_cols: Vec<(String, DataType)> = source
-        .config()
-        .schema
-        .table_partition_cols()
-        .iter()
-        .map(|field| (field.name().clone(), field.data_type().clone()))
-        .collect();
-
     let store_ref = store.as_ref();
-    let partition_cols_ref = partition_cols.as_slice();
     let path_glob_filter = source.config().path_glob_filter.as_ref();
     let table_paths = source
         .config()
@@ -646,12 +664,13 @@ async fn list_files_for_scan<'a>(
     let predicate = datafusion_expr::utils::conjunction(filters.iter().cloned()).map(Expr::is_true);
     let partition_schema = partition_schema.as_ref();
     let predicate = predicate.as_slice();
-    let (listing_filters, listing_cols) = if partition_schema.is_some() {
+    let (listing_filters, listing_fields) = if partition_schema.is_some() {
         // List only the selected input paths. Their partition values are relative to basePath.
         (&[][..], &[][..])
     } else {
-        (filters, partition_cols_ref)
+        (filters, &partition_fields[..])
     };
+    let partition_time_zone = source.config().partition_time_zone.as_deref();
     let fenced_ctx = fenced_listing_session(ctx)?;
     let listing_ctx: &dyn Session = fenced_ctx.as_ref().map_or(ctx, |f| f as &dyn Session);
     let meta_fetch_concurrency: usize =
@@ -675,27 +694,25 @@ async fn list_files_for_scan<'a>(
                     .boxed();
                 return Ok(files);
             }
-            let files = pruned_partition_list(
+            // Exclude sidecars and hidden files before interpreting their parent directories.
+            let include_file = move |location: &object_store::path::Path| {
+                (!direct_only || is_direct_input(table_path, location))
+                    && !location.filename().is_some_and(is_metadata_file)
+                    && (!partition_directories_only
+                        || in_partition_directories(table_path, location))
+                    && !has_hidden_path_component(table_path, location)
+                    && matches_path_glob_filter(path_glob_filter, location)
+            };
+            let files = pruned_partition_list_with_fields(
                 listing_ctx,
                 store_ref,
                 table_path,
                 listing_filters,
-                "",
-                listing_cols,
+                include_file,
+                listing_fields,
+                partition_time_zone,
             )
             .await?;
-            // Apply listing-level file-name filters so scans agree with `inputFiles` and sampling.
-            let files = files.try_filter(move |file| {
-                let location = &file.object_meta.location;
-                futures::future::ready(
-                    (!direct_only || is_direct_input(table_path, location))
-                        && !location.filename().is_some_and(is_metadata_file)
-                        && (!partition_directories_only
-                            || in_partition_directories(table_path, location))
-                        && !has_hidden_path_component(table_path, location)
-                        && matches_path_glob_filter(path_glob_filter, location),
-                )
-            });
             let files = if let Some(schema) = partition_schema {
                 files
                     .try_filter_map(move |mut file| async move {
@@ -706,6 +723,13 @@ async fn list_files_for_scan<'a>(
                         };
                         file.partition_values.clone_from(values);
                         filter_partitioned_file(file, predicate, schema)
+                    })
+                    .boxed()
+            } else if listing_fields.is_empty() && !source.config().recursive_file_lookup {
+                files
+                    .and_then(move |file| async move {
+                        validate_partition_directory(table_path, &file.object_meta.location)?;
+                        Ok(file)
                     })
                     .boxed()
             } else {
@@ -759,7 +783,7 @@ async fn list_files_for_scan<'a>(
     let threshold = ctx.config_options().optimizer.preserve_file_partitions;
 
     let mut partitioning = None;
-    let file_groups = if threshold > 0 && !partition_cols.is_empty() {
+    let file_groups = if threshold > 0 && !partition_fields.is_empty() {
         let (grouped, split_points) = file_group
             .group_by_partition_values_with_split_points(source.config().target_partitions);
         if grouped.len() >= threshold {
@@ -809,7 +833,7 @@ async fn do_collect_statistics_and_ordering(
             source.config().read_format.statistics_field_matching(),
         )),
         // Scope the path explicitly, since the store in the table reference above depends on
-        // DataFusion's `pruned_partition_list` copying it from the scoped listing URL.
+        // `pruned_partition_list_with_fields` copying it from the scoped listing URL.
         path: scoped_path(object_store_url, ctx.session_id(), &meta.location),
     };
 

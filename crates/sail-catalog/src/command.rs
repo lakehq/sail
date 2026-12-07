@@ -1593,17 +1593,15 @@ fn clear_partition_dirs(dir: &std::path::Path, columns: &[String]) -> std::io::R
     let Some((column, rest)) = columns.split_first() else {
         return replace_with_empty_dir(dir);
     };
-    let prefix = format!("{column}=");
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         // `Path::is_dir` follows symlinks, as the table reads do.
         let is_partition = path.is_dir()
-            && entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.get(..prefix.len()))
-                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix));
+            && entry.file_name().to_str().is_some_and(|name| {
+                sail_common::utils::hive_partition::partition_value_for_column(name, column, false)
+                    .is_some()
+            });
         if is_partition {
             clear_partition_dirs(&path, rest)?;
         }
@@ -2174,6 +2172,30 @@ mod tests {
         for location in ["", "file://otherhost/tmp/t"] {
             assert!(local_table_dir(location).is_err(), "{location}");
         }
+    }
+
+    #[test]
+    fn test_clear_partition_dirs_handles_escaped_column_names() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let part_dir = tmp.path().join("a%3Db=1").join("k%272=x");
+        std::fs::create_dir_all(&part_dir)?;
+        std::fs::write(part_dir.join("part-0.parquet"), b"data")?;
+
+        let other_column = tmp.path().join("a=b=2").join("k'2=y");
+        std::fs::create_dir_all(&other_column)?;
+        std::fs::write(other_column.join("part-1.json"), b"data")?;
+
+        let unrelated = tmp.path().join("other=1");
+        std::fs::create_dir_all(&unrelated)?;
+        std::fs::write(unrelated.join("keep.parquet"), b"keep")?;
+
+        clear_partition_dirs(tmp.path(), &["a=b".to_string(), "k'2".to_string()])?;
+
+        assert!(part_dir.is_dir());
+        assert_eq!(std::fs::read_dir(&part_dir)?.count(), 0);
+        assert!(other_column.join("part-1.json").is_file());
+        assert!(unrelated.join("keep.parquet").is_file());
+        Ok(())
     }
 
     #[tokio::test]

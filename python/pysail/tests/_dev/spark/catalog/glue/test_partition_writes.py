@@ -203,6 +203,18 @@ def test_insert_into_and_read_roundtrip_formats(spark, moto_endpoint, tmp_path, 
         assert sorted(spark.table(table).collect()) == expected_second
 
 
+def test_registered_timestamp_partition_uses_table_time_zone(spark, moto_endpoint, tmp_path):
+    table = "test_db.partition_time_zone"
+    spark.sql(
+        f"CREATE TABLE {table} USING parquet OPTIONS (timeZone 'Asia/Tokyo') "
+        f"PARTITIONED BY (k) LOCATION '{tmp_path.as_uri()}' AS SELECT 1 AS id, timestamp_micros(0) AS k"
+    )
+    with _drop_table_after(spark, table):
+        assert _partition_values(_glue_client(moto_endpoint), "partition_time_zone") == {("1970-01-01 09:00:00",)}
+        # Glue exposes Hive timestamp columns as timestamp_ntz.
+        assert spark.table(table).selectExpr("CAST(k AS STRING)").collect() == [("1970-01-01 09:00:00",)]
+
+
 def test_multi_column_partition_order_differs_from_schema_order(spark, moto_endpoint, tmp_path):
     glue = _glue_client(moto_endpoint)
     name = "reordered_part_keys"
@@ -1901,36 +1913,24 @@ def test_typed_glue_partition_matching_with_non_canonical_keys(spark, moto_endpo
 
         assert sorted(spark.sql(f"SELECT id, p FROM {table} WHERE p = 7").collect()) == [(1, 7)]
 
-        # Static overwrite replaces p=007 in place without creating a duplicate '7' partition.
+        # The registered strings identify distinct physical partitions even though both read as 7.
         spark.sql(f"INSERT OVERWRITE {table} PARTITION (p = 7) VALUES (2)")
-        assert sorted(spark.sql(f"SELECT id, p FROM {table} WHERE p = 7").collect()) == [(2, 7)]
-        assert sorted(spark.sql(f"SELECT id, p FROM {table}").collect()) == [(2, 7), (100, 8)]
-        assert _partition_values(glue, table_name) == {("007",), ("008",)}
+        assert sorted(spark.sql(f"SELECT id, p FROM {table} WHERE p = 7").collect()) == [(1, 7), (2, 7)]
+        assert _partition_values(glue, table_name) == {("007",), ("008",), ("7",)}
 
-        # Append into p=7 reuses '007' without creating a duplicate '7' partition.
         spark.sql(f"INSERT INTO {table} VALUES (3, 7)")
-        assert sorted(spark.sql(f"SELECT id, p FROM {table} WHERE p = 7").collect()) == [(2, 7), (3, 7)]
-        assert _partition_values(glue, table_name) == {("007",), ("008",)}
+        assert sorted(spark.sql(f"SELECT id, p FROM {table} WHERE p = 7").collect()) == [(1, 7), (2, 7), (3, 7)]
 
-        # Dynamic overwrite replaces p=007 and leaves p=008 untouched.
         with _spark_conf(spark, _PARTITION_OVERWRITE_MODE, "dynamic", default="static"):
             spark.sql(f"INSERT OVERWRITE {table} VALUES (4, 7)")
-        assert sorted(spark.sql(f"SELECT id, p FROM {table}").collect()) == [(4, 7), (100, 8)]
-
-        # If duplicate normalized aliases ('007' and '7') both exist, overwrite drops the duplicate.
-        p7_dup_dir = table_dir / "p=7_dup"
-        p7_dup_dir.mkdir(parents=True)
-        spark.createDataFrame([(999,)], ["id"]).write.mode("overwrite").parquet(str(p7_dup_dir))
-        _create_glue_partition(glue, table_name, ["7"], fmt="parquet", columns=cols, location=f"file://{p7_dup_dir}")
-        assert sorted(spark.sql(f"SELECT id, p FROM {table} WHERE p = 7").collect()) == [(4, 7), (999, 7)]
+        assert sorted(spark.sql(f"SELECT id, p FROM {table}").collect()) == [(1, 7), (4, 7), (100, 8)]
 
         spark.sql(f"INSERT OVERWRITE {table} PARTITION (p = 7) VALUES (5)")
-        assert sorted(spark.sql(f"SELECT id, p FROM {table} WHERE p = 7").collect()) == [(5, 7)]
-        assert sorted(spark.sql(f"SELECT id, p FROM {table}").collect()) == [(5, 7), (100, 8)]
-        assert _partition_values(glue, table_name) == {("008",), ("7",)}
-        assert not [p for p in p007_dir.iterdir() if p.suffix == ".parquet"]
+        assert sorted(spark.sql(f"SELECT id, p FROM {table}").collect()) == [(1, 7), (5, 7), (100, 8)]
+        assert _partition_values(glue, table_name) == {("007",), ("008",), ("7",)}
+        assert any(p.suffix == ".parquet" for p in p007_dir.iterdir())
 
-    # 2. Composite (p INT, q STRING): partial static overwrite drops non-canonical '007' subpartitions.
+    # A partial static overwrite also matches the exact leading partition spec.
     comp_name = "typed_composite_partition_007"
     comp_table = f"test_db.{comp_name}"
     comp_dir = tmp_path / comp_name
@@ -1954,10 +1954,14 @@ def test_typed_glue_partition_matching_with_non_canonical_keys(spark, moto_endpo
             _create_glue_partition(glue, comp_name, vals, fmt="parquet", columns=cols, location=f"file://{loc}")
 
         spark.sql(f"INSERT OVERWRITE {comp_table} PARTITION (p = 7, q) VALUES (10, 'c')")
-        assert sorted(spark.sql(f"SELECT id, p, q FROM {comp_table}").collect()) == [(3, 8, "a"), (10, 7, "c")]
-        assert _partition_values(glue, comp_name) == {("008", "a"), ("7", "c")}
-        assert not [p for p in p007_a.iterdir() if p.suffix == ".parquet"]
-        assert not [p for p in p007_b.iterdir() if p.suffix == ".parquet"]
+        assert sorted(spark.sql(f"SELECT id, p, q FROM {comp_table}").collect()) == [
+            (1, 7, "a"),
+            (2, 7, "b"),
+            (3, 8, "a"),
+            (10, 7, "c"),
+        ]
+        assert _partition_values(glue, comp_name) == {("007", "a"), ("007", "b"), ("008", "a"), ("7", "c")}
+        assert all(any(d.glob("*.parquet")) for d in [p007_a, p007_b])
 
 
 def test_unpartitioned_glue_table_literal_percent_location_roundtrip(spark, moto_endpoint, tmp_path):

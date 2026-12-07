@@ -95,7 +95,11 @@ pub(crate) fn table_to_status(
         for (key, value) in parameters {
             if matches!(
                 key.to_ascii_lowercase().as_str(),
-                "pathglobfilter" | "path_glob_filter" | "recursivefilelookup" | "basepath"
+                "pathglobfilter"
+                    | "path_glob_filter"
+                    | "recursivefilelookup"
+                    | "basepath"
+                    | "timezone"
             ) {
                 let option = format!("option.{key}");
                 if !properties

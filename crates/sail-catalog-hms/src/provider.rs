@@ -1505,6 +1505,7 @@ impl CatalogProvider for HmsCatalogProvider {
         if partition_values.is_empty() {
             let metadata = self.fetch_hms_table(database, table).await?;
             return Ok(Some(vec![CatalogFilePartition {
+                time_zone: None,
                 values: vec![],
                 read_options: vec![],
                 location: crate::convert::table_location(&metadata)
@@ -1568,6 +1569,13 @@ impl CatalogProvider for HmsCatalogProvider {
                 .await?;
             partitions.extend(batch.into_iter().map(|partition| {
                 CatalogFilePartition {
+                    time_zone: sail_catalog::hive_format::partition_time_zone(
+                        partition
+                            .sd
+                            .as_ref()
+                            .and_then(|sd| sd.serde_info.as_ref())
+                            .and_then(|serde| serde.parameters.as_ref()),
+                    ),
                     read_options: vec![],
                     values: partition.values.unwrap_or_default(),
                     format: PartitionFileFormat::Explicit(
@@ -1583,6 +1591,8 @@ impl CatalogProvider for HmsCatalogProvider {
         Ok(Some(partitions))
     }
 
+    // TODO: Use registered HMS file partitions for reads so scans honor custom locations
+    // and per-partition SerDe time zones.
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
         let table_value = self.fetch_hms_table(database, table).await?;
         if is_view_table(&table_value) {

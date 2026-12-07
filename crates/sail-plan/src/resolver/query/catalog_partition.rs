@@ -85,6 +85,10 @@ impl PlanResolver<'_> {
                     "catalog partition value count does not match its columns",
                 ));
             }
+            let zone = partition
+                .time_zone
+                .as_deref()
+                .unwrap_or(&self.config.session_timezone);
             let values = partition
                 .values
                 .into_iter()
@@ -94,7 +98,7 @@ impl PlanResolver<'_> {
                         value,
                         field.data_type(),
                         self.config.ansi_mode,
-                        &self.config.session_timezone,
+                        zone,
                     )
                 })
                 .collect::<datafusion_common::Result<Vec<_>>>()?;
