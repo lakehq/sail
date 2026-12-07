@@ -216,6 +216,44 @@ impl ListingCacheTarget {
     }
 }
 
+/// Resolved file listing cache handle + session ID that can be moved into a completion-preserving
+/// task to invalidate locations discovered before or after a storage mutation.
+#[derive(Clone, Debug)]
+pub struct ListingCacheScope {
+    target: ListingCacheTarget,
+    session_id: String,
+}
+
+impl ListingCacheScope {
+    /// Resolves the listing cache scope from `context`, or returns `None` when no file listing
+    /// cache is configured on the runtime.
+    pub fn resolve(context: &TaskContext) -> Option<Self> {
+        let target = ListingCacheTarget::resolve(context)?;
+        Some(Self {
+            target,
+            session_id: context.session_id(),
+        })
+    }
+
+    /// Parses `location` and invalidates overlapping cached file listings immediately.
+    pub fn invalidate_location(&self, location: &str) {
+        if let Ok(target) = sail_object_store::parse_object_store_location(location) {
+            self.target.invalidate(&[target], &self.session_id);
+        }
+    }
+
+    /// Parses `location` and returns an RAII guard that invalidates overlapping cached file
+    /// listings when dropped.
+    pub fn guard_location(&self, location: &str) -> Option<ListingCacheGuard> {
+        let target = sail_object_store::parse_object_store_location(location).ok()?;
+        Some(ListingCacheGuard(ListingCacheInvalidation {
+            target: self.target.clone(),
+            session_id: self.session_id.clone(),
+            targets: Arc::from([target]),
+        }))
+    }
+}
+
 /// Captured file listing cache invalidation handle for one or more `(object_store_url, prefix)`
 /// targets.
 ///

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use datafusion::common::{HashMap, Result, TableReference};
-use datafusion::execution::cache::cache_manager::CachedFileList;
+use datafusion::execution::cache::cache_manager::{CachedFileList, ListFilesCache};
 use datafusion::execution::cache::{
     Cache as DataFusionCache, CacheEntryInfo, CacheValue, TableScopedPath,
 };
@@ -87,6 +87,18 @@ impl MokaFileListingCache {
         self.objects
             .insert(key.clone(), CachedEntry { value, size_bytes });
         true
+    }
+
+    /// Returns a [`ListFilesCache`] view pinned to the current invalidation generation.
+    ///
+    /// Cache hits read through to `self`, while cache fills (`put`) are forwarded to
+    /// [`Self::put_if_generation`] so an in-flight listing started before a concurrent
+    /// invalidation cannot repopulate stale entries.
+    pub fn fenced_view(self: &Arc<Self>) -> Arc<ListFilesCache> {
+        Arc::new(FencedFileListingCache {
+            inner: Arc::clone(self),
+            generation: self.generation(),
+        })
     }
 
     /// Evicts cached file listings on each `(object_store_url, prefix)` in `targets` (within
@@ -216,6 +228,66 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
             }
         }
         Ok(())
+    }
+}
+
+struct FencedFileListingCache {
+    inner: Arc<MokaFileListingCache>,
+    generation: u64,
+}
+
+impl DataFusionCache<TableScopedPath, CachedFileList> for FencedFileListingCache {
+    fn get(&self, k: &TableScopedPath) -> Option<CachedFileList> {
+        self.inner.get(k)
+    }
+
+    fn put(&self, key: &TableScopedPath, value: CachedFileList) -> Option<CachedFileList> {
+        self.inner.put_if_generation(self.generation, key, value);
+        None
+    }
+
+    fn remove(&self, k: &TableScopedPath) -> Option<CachedFileList> {
+        self.inner.remove(k)
+    }
+
+    fn contains_key(&self, k: &TableScopedPath) -> bool {
+        self.inner.contains_key(k)
+    }
+
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn clear(&self) {
+        self.inner.clear()
+    }
+
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+
+    fn cache_limit(&self) -> usize {
+        self.inner.cache_limit()
+    }
+
+    fn cache_ttl(&self) -> Option<Duration> {
+        self.inner.cache_ttl()
+    }
+
+    fn update_cache_limit(&self, limit: usize) {
+        self.inner.update_cache_limit(limit)
+    }
+
+    fn update_cache_ttl(&self, ttl: Option<Duration>) {
+        self.inner.update_cache_ttl(ttl)
+    }
+
+    fn list_entries(&self) -> HashMap<TableScopedPath, CacheEntryInfo<CachedFileList>> {
+        self.inner.list_entries()
+    }
+
+    fn drop_table_entries(&self, table_ref: &TableReference) -> Result<()> {
+        self.inner.drop_table_entries(table_ref)
     }
 }
 

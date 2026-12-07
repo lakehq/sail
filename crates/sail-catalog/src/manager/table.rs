@@ -39,12 +39,12 @@ impl ResolvedCatalogTableReference {
     }
 }
 
-struct ResolvedRenameTarget {
-    provider: Arc<dyn CatalogProvider>,
-    database: crate::provider::Namespace,
-    name: Arc<str>,
-    target_database: crate::provider::Namespace,
-    target_name: Arc<str>,
+pub(crate) struct ResolvedRenameTarget {
+    pub(crate) provider: Arc<dyn CatalogProvider>,
+    pub(crate) database: crate::provider::Namespace,
+    pub(crate) name: Arc<str>,
+    pub(crate) target_database: crate::provider::Namespace,
+    pub(crate) target_name: Arc<str>,
 }
 
 impl CatalogManager {
@@ -101,7 +101,7 @@ impl CatalogManager {
         }
     }
 
-    fn resolve_rename_target(
+    pub(crate) fn resolve_rename_target(
         &self,
         table: &[String],
         destination: &[String],
@@ -151,18 +151,6 @@ impl CatalogManager {
                 &resolved.target_database,
                 &resolved.target_name,
             )
-            .await
-    }
-
-    pub(crate) async fn get_rename_destination_table(
-        &self,
-        table: &[String],
-        destination: &[String],
-    ) -> CatalogResult<TableStatus> {
-        let resolved = self.resolve_rename_target(table, destination)?;
-        resolved
-            .provider
-            .get_table(&resolved.target_database, &resolved.target_name)
             .await
     }
 

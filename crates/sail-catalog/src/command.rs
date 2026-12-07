@@ -3,7 +3,7 @@
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::TaskContext;
-use sail_cache::scope::ListingCacheInvalidation;
+use sail_cache::scope::{ListingCacheInvalidation, ListingCacheScope};
 use sail_common_datafusion::array::serde::ArrowSerializer;
 use sail_common_datafusion::catalog::{FunctionStatus, LakehouseOperation, TableKind};
 use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
@@ -654,37 +654,51 @@ impl CatalogCommand {
                 // Gate pre/post-rename lookups on an active listing cache so default
                 // (`file_listing_cache = none`) sessions make zero extra catalog RPCs.
                 // Some catalogs (e.g. HMS for managed tables) physically move the table directory
-                // on rename, so invalidate both the old location (via RAII guard across the
-                // rename) and the new location if it changed.
-                let has_listing_cache = ctx
-                    .runtime_env()
-                    .cache_manager
-                    .get_list_files_cache()
-                    .is_some();
-                let old_location = if has_listing_cache {
-                    match manager.get_table(&table).await {
-                        Ok(status) => match status.kind {
-                            TableKind::Table {
-                                location: Some(loc),
-                                ..
-                            } => Some(loc),
-                            _ => None,
-                        },
-                        Err(_) => None,
-                    }
-                } else {
-                    None
-                };
-                let _old_cache_guard = old_location
-                    .as_deref()
-                    .and_then(|loc| ListingCacheInvalidation::for_location(ctx, loc));
-                match manager.rename_table(&table, &destination).await {
-                    Err(CatalogError::NotFound(CatalogObject::Table, _)) if if_exists => {}
-                    result => {
-                        result?;
-                        if has_listing_cache
-                            && let Ok(status) = manager
-                                .get_rename_destination_table(&table, &destination)
+                // on rename and run remote renames in a detached task; run the rename, destination
+                // readback, and invalidation together in a completion-preserving task so
+                // cancellation or uncertain errors (like `CommitStateUnknown`) cannot leave old or
+                // destination listings stale.
+                if let Some(cache_scope) = ListingCacheScope::resolve(ctx) {
+                    let resolved = manager.resolve_rename_target(&table, &destination)?;
+                    tokio::spawn(async move {
+                        let old_location = match resolved
+                            .provider
+                            .get_table(&resolved.database, &resolved.name)
+                            .await
+                        {
+                            Ok(status) => match status.kind {
+                                TableKind::Table {
+                                    location: Some(loc),
+                                    ..
+                                } => Some(loc),
+                                _ => None,
+                            },
+                            Err(_) => None,
+                        };
+                        let _old_cache_guard = old_location
+                            .as_deref()
+                            .and_then(|loc| cache_scope.guard_location(loc));
+                        let result = resolved
+                            .provider
+                            .rename_table(
+                                &resolved.database,
+                                &resolved.name,
+                                &resolved.target_database,
+                                &resolved.target_name,
+                            )
+                            .await;
+                        let is_missing_if_exists = if_exists
+                            && matches!(
+                                result,
+                                Err(CatalogError::NotFound(CatalogObject::Table, _))
+                            );
+                        // Attempt destination readback and invalidation even when `rename_table`
+                        // returns an error (e.g. `CommitStateUnknown` after the server already
+                        // moved the directory).
+                        if !is_missing_if_exists
+                            && let Ok(status) = resolved
+                                .provider
+                                .get_table(&resolved.target_database, &resolved.target_name)
                                 .await
                             && let TableKind::Table {
                                 location: Some(new_loc),
@@ -692,10 +706,20 @@ impl CatalogCommand {
                             } = status.kind
                             && old_location.as_deref() != Some(new_loc.as_str())
                         {
-                            drop(ListingCacheInvalidation::for_location(ctx, &new_loc));
+                            cache_scope.invalidate_location(&new_loc);
                         }
-                    }
-                };
+                        if is_missing_if_exists { Ok(()) } else { result }
+                    })
+                    .await
+                    .map_err(|e| {
+                        CatalogError::External(format!("RENAME TABLE task failed: {e}"))
+                    })??;
+                } else {
+                    match manager.rename_table(&table, &destination).await {
+                        Err(CatalogError::NotFound(CatalogObject::Table, _)) if if_exists => {}
+                        result => result?,
+                    };
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::AlterTable {
@@ -2253,8 +2277,18 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::Mutex;
 
+        use tokio::sync::Notify;
+
+        struct RenameGate {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+            finished: Arc<Notify>,
+        }
+
         struct RenamingProvider {
             tables: Mutex<std::collections::HashMap<(Vec<String>, String), TableStatus>>,
+            fail_after_move: Mutex<bool>,
+            gate: Mutex<Option<RenameGate>>,
         }
 
         #[async_trait]
@@ -2339,26 +2373,25 @@ mod tests {
                 destination_database: &crate::provider::Namespace,
                 destination_table: &str,
             ) -> CatalogResult<()> {
-                let mut tables = self
-                    .tables
+                let gate = self
+                    .gate
                     .lock()
-                    .map_err(|e| CatalogError::External(e.to_string()))?;
-                let old_key = (Vec::<String>::from(database.clone()), table.to_string());
-                let mut status = tables.remove(&old_key).ok_or_else(|| {
-                    CatalogError::NotFound(CatalogObject::Table, table.to_string())
-                })?;
-                let new_db = Vec::<String>::from(destination_database.clone());
-                status.database = new_db.clone();
-                status.name = destination_table.to_string();
-                // Simulate HMS moving a managed table's directory on rename.
-                if let TableKind::Table { location, .. } = &mut status.kind {
-                    *location = Some(format!(
-                        "s3://warehouse/{}/{destination_table}",
-                        new_db.join("/")
-                    ));
+                    .map_err(|e| CatalogError::External(e.to_string()))?
+                    .take();
+                if let Some(RenameGate {
+                    started,
+                    release,
+                    finished,
+                }) = gate
+                {
+                    started.notify_one();
+                    release.notified().await;
+                    let res =
+                        self.apply_rename(database, table, destination_database, destination_table);
+                    finished.notify_one();
+                    return res;
                 }
-                tables.insert((new_db, destination_table.to_string()), status);
-                Ok(())
+                self.apply_rename(database, table, destination_database, destination_table)
             }
 
             async fn alter_table(
@@ -2404,6 +2437,46 @@ mod tests {
                 _options: DropViewOptions,
             ) -> CatalogResult<()> {
                 unreachable!()
+            }
+        }
+
+        impl RenamingProvider {
+            fn apply_rename(
+                &self,
+                database: &crate::provider::Namespace,
+                table: &str,
+                destination_database: &crate::provider::Namespace,
+                destination_table: &str,
+            ) -> CatalogResult<()> {
+                let mut tables = self
+                    .tables
+                    .lock()
+                    .map_err(|e| CatalogError::External(e.to_string()))?;
+                let old_key = (Vec::<String>::from(database.clone()), table.to_string());
+                let mut status = tables.remove(&old_key).ok_or_else(|| {
+                    CatalogError::NotFound(CatalogObject::Table, table.to_string())
+                })?;
+                let new_db = Vec::<String>::from(destination_database.clone());
+                status.database = new_db.clone();
+                status.name = destination_table.to_string();
+                // Simulate HMS moving a managed table's directory on rename.
+                if let TableKind::Table { location, .. } = &mut status.kind {
+                    *location = Some(format!(
+                        "s3://warehouse/{}/{destination_table}",
+                        new_db.join("/")
+                    ));
+                }
+                tables.insert((new_db, destination_table.to_string()), status);
+                let fail = *self
+                    .fail_after_move
+                    .lock()
+                    .map_err(|e| CatalogError::External(e.to_string()))?;
+                if fail {
+                    return Err(CatalogError::CommitStateUnknown(
+                        "simulated lost HMS ack after rename".to_string().into(),
+                    ));
+                }
+                Ok(())
             }
         }
 
@@ -2460,10 +2533,15 @@ mod tests {
         );
         let provider = Arc::new(RenamingProvider {
             tables: Mutex::new(initial_tables),
+            fail_after_move: Mutex::new(false),
+            gate: Mutex::new(None),
         });
         let manager = CatalogManager::try_new(crate::manager::CatalogManagerOptions {
-            catalogs: std::iter::once(("hms".to_string(), provider as Arc<dyn CatalogProvider>))
-                .collect(),
+            catalogs: std::iter::once((
+                "hms".to_string(),
+                Arc::clone(&provider) as Arc<dyn CatalogProvider>,
+            ))
+            .collect(),
             default_catalog: "hms".to_string(),
             default_database: vec!["default".to_string()],
             global_temporary_database: vec!["global_temp".to_string()],
@@ -2503,6 +2581,65 @@ mod tests {
             cache.contains_key(&sibling_key),
             "unrelated sibling location must remain cached"
         );
+
+        // `CommitStateUnknown` after the server already moved the table must still invalidate
+        // both old and destination locations.
+        let moved_old_key = put("s3://warehouse/db1/new_t/")?;
+        let moved_new_key = put("s3://warehouse/db1/err_t/")?;
+        *provider.fail_after_move.lock().map_err(|e| e.to_string())? = true;
+        let err = CatalogCommand::RenameTable {
+            table: vec!["db1".to_string(), "new_t".to_string()],
+            destination: vec!["err_t".to_string()],
+            if_exists: false,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(err, Err(CatalogError::CommitStateUnknown(_))));
+        assert!(!cache.contains_key(&moved_old_key));
+        assert!(!cache.contains_key(&moved_new_key));
+        assert!(cache.contains_key(&sibling_key));
+        *provider.fail_after_move.lock().map_err(|e| e.to_string())? = false;
+
+        // Cancelling the command future while rename is in flight must not drop the guard
+        // prematurely; the spawned task finishes the rename and invalidates both locations.
+        let cancel_old_key = put("s3://warehouse/db1/err_t/")?;
+        let cancel_new_key = put("s3://warehouse/db1/final_t/")?;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let finished = Arc::new(Notify::new());
+        *provider.gate.lock().map_err(|e| e.to_string())? = Some(RenameGate {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            finished: Arc::clone(&finished),
+        });
+        {
+            let task_ctx = ctx.task_ctx();
+            let fut = CatalogCommand::RenameTable {
+                table: vec!["db1".to_string(), "err_t".to_string()],
+                destination: vec!["final_t".to_string()],
+                if_exists: false,
+            }
+            .execute(task_ctx.as_ref(), &manager);
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("rename should be paused on gate"),
+                () = started.notified() => {}
+            }
+        }
+        assert!(cache.contains_key(&cancel_old_key));
+        assert!(cache.contains_key(&cancel_new_key));
+
+        release.notify_one();
+        finished.notified().await;
+        for _ in 0..50 {
+            if !cache.contains_key(&cancel_old_key) && !cache.contains_key(&cancel_new_key) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!cache.contains_key(&cancel_old_key));
+        assert!(!cache.contains_key(&cancel_new_key));
+        assert!(cache.contains_key(&sibling_key));
 
         // `ALTER TABLE IF EXISTS missing RENAME TO ...` must succeed without evicting unrelated keys.
         CatalogCommand::RenameTable {

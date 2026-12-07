@@ -1675,6 +1675,98 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await?;
         assert_eq!(fresh_files, vec!["data/new.parquet".to_string()]);
+
+        // Scan listings routed through `fenced_listing_session` + `pruned_partition_list`
+        // (including pruned partition prefixes) must also reject stale fills after invalidation.
+        use datafusion::logical_expr::{col, lit};
+
+        use crate::listing::planner::fenced_listing_session;
+
+        store
+            .put(
+                &Path::from("part_tbl/p=1/old.parquet"),
+                PutPayload::from_static(b"1"),
+            )
+            .await?;
+        store
+            .put(
+                &Path::from("part_tbl/p=2/keep.parquet"),
+                PutPayload::from_static(b"2"),
+            )
+            .await?;
+        let part_url = scoped_listing_url(
+            &ListingTableUrl::parse("s3://bucket-a/part_tbl/")?,
+            state.session_id(),
+        );
+        let partition_cols = vec![("p".to_string(), DataType::Int32)];
+        let filter = vec![col("p").eq(lit(1))];
+
+        store.gate_first_list.store(true, Ordering::SeqCst);
+        let task_url = part_url.clone();
+        let task_state = state.clone();
+        let task_store = Arc::clone(&store);
+        let task_cols = partition_cols.clone();
+        let task_filter = filter.clone();
+        let scan_reader = tokio::spawn(async move {
+            let fenced = fenced_listing_session(&task_state)?;
+            let listing_ctx: &dyn Session = fenced
+                .as_ref()
+                .map_or(&task_state as &dyn Session, |f| f as &dyn Session);
+            pruned_partition_list(
+                listing_ctx,
+                task_store.as_ref(),
+                &task_url,
+                &task_filter,
+                "",
+                &task_cols,
+            )
+            .await?
+            .map_ok(|file| file.object_meta.location.to_string())
+            .try_collect::<Vec<_>>()
+            .await
+        });
+
+        list_started.notified().await;
+
+        // While the pruned scan listing is in flight, overwrite partition `p=1` and invalidate.
+        store
+            .delete(&Path::from("part_tbl/p=1/old.parquet"))
+            .await?;
+        store
+            .put(
+                &Path::from("part_tbl/p=1/new.parquet"),
+                PutPayload::from_static(b"3"),
+            )
+            .await?;
+        cache.invalidate_prefixes(
+            &[(part_url.object_store(), part_url.prefix().clone())],
+            state.session_id(),
+        );
+
+        release_list.notify_one();
+        let in_flight_scan = scan_reader
+            .await
+            .map_err(|e| internal_datafusion_err!("scan reader task panicked: {e}"))??;
+        assert_eq!(in_flight_scan, vec!["part_tbl/p=1/old.parquet".to_string()]);
+
+        // Subsequent scan must see the new file rather than the stale pruned-prefix listing.
+        let fenced = fenced_listing_session(&state)?;
+        let listing_ctx: &dyn Session = fenced
+            .as_ref()
+            .map_or(&state as &dyn Session, |f| f as &dyn Session);
+        let fresh_scan = pruned_partition_list(
+            listing_ctx,
+            store.as_ref(),
+            &part_url,
+            &filter,
+            "",
+            &partition_cols,
+        )
+        .await?
+        .map_ok(|file| file.object_meta.location.to_string())
+        .try_collect::<Vec<_>>()
+        .await?;
+        assert_eq!(fresh_scan, vec!["part_tbl/p=1/new.parquet".to_string()]);
         Ok(())
     }
 }
