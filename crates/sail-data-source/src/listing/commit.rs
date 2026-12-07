@@ -10,7 +10,7 @@ use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, FixedSizeBinaryArray, FixedSizeBinaryBuilder, ListBuilder,
     RecordBatch, StringBuilder, UInt64Array, new_null_array,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -24,7 +24,8 @@ use datafusion::physical_plan::{
 };
 use datafusion_common::cast::{as_boolean_array, as_list_array, as_string_array, as_uint64_array};
 use datafusion_common::{
-    DataFusionError, Result, exec_datafusion_err, exec_err, internal_datafusion_err, internal_err,
+    DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_datafusion_err,
+    internal_err,
 };
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
@@ -498,72 +499,116 @@ pub enum FileWriteOverwriteMode {
     /// Replace only content under `table_path / prefix`.
     Static {
         prefix: Path,
-        fields: Vec<datafusion::arrow::datatypes::FieldRef>,
-        time_zone: Option<String>,
+        options: PartitionOverwriteOptions,
     },
-    /// Replace only existing files in the partition directories that receive new files.
-    Dynamic,
+    /// Replace all on-disk spellings of the partitions that receive new files.
+    Dynamic(PartitionOverwriteOptions),
 }
 
-/// Find all on-disk spellings of a static partition under the table root.
-/// Resolve each directory level before publishing so overwrites also clean up
-/// directories produced by earlier writers.
-pub(super) async fn static_partition_directories(
-    store: &dyn ObjectStore,
-    table_path: &Path,
-    prefix: &Path,
-    fields: &[datafusion::arrow::datatypes::FieldRef],
-    time_zone: Option<&str>,
-) -> Result<Vec<Path>> {
-    use sail_common::utils::hive_partition::{DEFAULT_PARTITION_NAME, unescape_path_name};
+#[derive(Debug, Clone, Default, Eq, PartialEq, Hash, PartialOrd)]
+pub struct PartitionOverwriteOptions {
+    pub fields: Vec<FieldRef>,
+    pub time_zone: Option<String>,
+}
 
-    use crate::listing::partition::parse_partition_value;
+/// The touched partition keys, grouped by their common leading values.
+#[derive(Default)]
+struct PartitionKeys {
+    column: String,
+    children: HashMap<ScalarValue, PartitionKeys>,
+}
 
-    let mut parents = vec![table_path.clone()];
-    for (i, part) in prefix.parts().enumerate() {
-        let (name, expected) = part
-            .as_ref()
-            .split_once('=')
-            .ok_or_else(|| internal_datafusion_err!("invalid static partition prefix {prefix}"))?;
-        let name = unescape_path_name(name);
-        let field = fields.get(i);
-        let expected_value = field.and_then(|f| parse_partition_value(expected, f, time_zone).ok());
-        let mut dirs = Vec::new();
-        for parent in parents {
-            let listing = match store.list_with_delimiter(Some(&parent)).await {
+impl PartitionOverwriteOptions {
+    fn value(&self, depth: usize, raw: &str) -> ScalarValue {
+        use sail_common::utils::hive_partition::{DEFAULT_PARTITION_NAME, unescape_path_name};
+
+        if raw == DEFAULT_PARTITION_NAME {
+            return ScalarValue::Null;
+        }
+        self.fields
+            .get(depth)
+            .and_then(|field| {
+                crate::listing::partition::parse_partition_value(
+                    raw,
+                    field,
+                    self.time_zone.as_deref(),
+                )
+                .ok()
+            })
+            .unwrap_or_else(|| ScalarValue::Utf8(Some(unescape_path_name(raw).into_owned())))
+    }
+}
+
+impl FileWriteOverwriteMode {
+    /// Discover each affected parent once, matching directory aliases using the
+    /// same types and time zone as the partition reader.
+    pub(super) async fn partition_directories(
+        &self,
+        store: &dyn ObjectStore,
+        table_path: &Path,
+        written_dirs: impl Iterator<Item = Path> + Send,
+    ) -> Result<Vec<Path>> {
+        use sail_common::utils::hive_partition::{partition_value_for_column, unescape_path_name};
+        let (options, prefixes) = match self {
+            Self::Static { prefix, options } => (options, HashSet::from([prefix.clone()])),
+            Self::Dynamic(options) => {
+                let mut prefixes = HashSet::new();
+                for dir in written_dirs.filter(|dir| dir != table_path) {
+                    let parts = dir.prefix_match(table_path).ok_or_else(|| {
+                        internal_datafusion_err!("partition {dir} is outside table {table_path}")
+                    })?;
+                    prefixes.insert(Path::from_iter(parts));
+                }
+                (options, prefixes)
+            }
+            _ => return internal_err!("expected a partition overwrite"),
+        };
+        if prefixes.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut keys = PartitionKeys::default();
+        for prefix in prefixes {
+            let mut node = &mut keys;
+            for (depth, part) in prefix.parts().enumerate() {
+                let (name, raw) = part
+                    .as_ref()
+                    .split_once('=')
+                    .ok_or_else(|| internal_datafusion_err!("invalid partition prefix {prefix}"))?;
+                let name = unescape_path_name(name);
+                if node.children.is_empty() {
+                    node.column = name.into_owned();
+                } else if name != node.column {
+                    return internal_err!("inconsistent partition columns in {prefix}");
+                }
+                node = node.children.entry(options.value(depth, raw)).or_default();
+            }
+        }
+        let mut found = Vec::new();
+        let mut pending = vec![(table_path.clone(), &keys, 0)];
+        while let Some((dir, node, depth)) = pending.pop() {
+            if node.children.is_empty() {
+                found.push(dir);
+                continue;
+            }
+            let listing = match store.list_with_delimiter(Some(&dir)).await {
                 Ok(listing) => listing,
                 Err(object_store::Error::NotFound { .. }) => continue,
                 Err(e) => return Err(e.into()),
             };
-            for dir in listing.common_prefixes {
-                let Some(segment) = dir.filename() else {
-                    continue;
-                };
-                let value = sail_common::utils::hive_partition::partition_value_for_column(
-                    segment, &name, true,
-                );
-                let Some(value) = value else { continue };
-                let matches = if value == DEFAULT_PARTITION_NAME
-                    || expected == DEFAULT_PARTITION_NAME
+            for child in listing.common_prefixes {
+                if let Some(raw) = child
+                    .filename()
+                    .and_then(|part| partition_value_for_column(part, &node.column, true))
+                    && let Some(next) = node.children.get(&options.value(depth, raw))
                 {
-                    value == expected
-                } else if let Some((field, expected_value)) = field.zip(expected_value.as_ref()) {
-                    parse_partition_value(value, field, time_zone)
-                        .is_ok_and(|v| v == *expected_value)
-                } else {
-                    unescape_path_name(value) == unescape_path_name(expected)
-                };
-                if matches {
-                    dirs.push(dir);
+                    pending.push((child, next, depth + 1));
                 }
             }
         }
-        parents = dirs;
+        Ok(found)
     }
-    Ok(parents)
-}
 
-impl FileWriteOverwriteMode {
     pub fn is_overwrite(&self) -> bool {
         !matches!(self, Self::None)
     }
@@ -639,41 +684,14 @@ impl WriteCommit {
                     }
                 }
             }
-            FileWriteOverwriteMode::Static {
-                prefix,
-                fields,
-                time_zone,
-            } => {
-                for target in static_partition_directories(
-                    self.publisher.store().as_ref(),
-                    &self.table_path,
-                    prefix,
-                    fields,
-                    time_zone.as_deref(),
-                )
-                .await?
+            FileWriteOverwriteMode::Static { .. } | FileWriteOverwriteMode::Dynamic(_) => {
+                let dirs = files.iter().filter_map(|file| file.location.parent());
+                for target in self
+                    .overwrite
+                    .partition_directories(self.publisher.store().as_ref(), &self.table_path, dirs)
+                    .await?
                 {
                     let mut objects = self.publisher.store().list(Some(&target));
-                    while let Some(object) = objects.try_next().await? {
-                        if !is_staged_object(&object.location) && !own.contains(&object.location) {
-                            locations.push(object.location);
-                        }
-                    }
-                }
-            }
-            FileWriteOverwriteMode::Dynamic => {
-                let mut partition_dirs: HashSet<Path> = HashSet::new();
-                for file in files {
-                    if let Some(parent) = file.location.parent()
-                        && parent != self.table_path
-                    {
-                        partition_dirs.insert(parent);
-                    }
-                }
-                for dir in partition_dirs {
-                    // List recursively so stale nested files under a touched partition
-                    // directory are removed during dynamic overwrite, matching Spark.
-                    let mut objects = self.publisher.store().list(Some(&dir));
                     while let Some(object) = objects.try_next().await? {
                         if !is_staged_object(&object.location) && !own.contains(&object.location) {
                             locations.push(object.location);
@@ -2336,7 +2354,7 @@ impl DisplayAs for FileWriteCommitExec {
             FileWriteOverwriteMode::Static { prefix, .. } => {
                 write!(f, ", overwrite_static={prefix}")?;
             }
-            FileWriteOverwriteMode::Dynamic => write!(f, ", overwrite_dynamic")?,
+            FileWriteOverwriteMode::Dynamic(_) => write!(f, ", overwrite_dynamic")?,
         }
         Ok(())
     }

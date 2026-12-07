@@ -433,7 +433,7 @@ pub(crate) async fn prepare_catalog_commit(
         && config.static_partition.iter().all(Option::is_some);
     if written_partitions.is_empty()
         && is_full_static
-        && !matches!(overwrite, FileWriteOverwriteMode::Dynamic)
+        && !matches!(overwrite, FileWriteOverwriteMode::Dynamic(_))
     {
         let values: Vec<String> = config
             .static_partition
@@ -967,7 +967,7 @@ pub(crate) async fn prepare_catalog_commit(
         };
         match overwrite {
             FileWriteOverwriteMode::None => {}
-            FileWriteOverwriteMode::Dynamic => {
+            FileWriteOverwriteMode::Static { .. } | FileWriteOverwriteMode::Dynamic(_) => {
                 for (store_url, dir) in resolved_written_dirs.values() {
                     insert_clear_dir(store_url.clone(), dir.clone())?;
                 }
@@ -977,32 +977,12 @@ pub(crate) async fn prepare_catalog_commit(
                         insert_clear_dir(store_url, dir)?;
                     }
                 }
-            }
-            FileWriteOverwriteMode::Static {
-                prefix,
-                fields,
-                time_zone,
-            } => {
-                for (store_url, dir) in resolved_written_dirs.values() {
-                    insert_clear_dir(store_url.clone(), dir.clone())?;
-                }
-                for &dropped_idx in &to_drop_indices {
-                    if let Some(location) = &existing_partitions[dropped_idx].location {
-                        let (store_url, dir) = parse_store_and_path(location)?;
-                        insert_clear_dir(store_url, dir)?;
-                    }
-                }
-                // Clear the default static partition directory as well as any custom location
-                // so stale files under the table root do not remain visible to path readers.
-                // Untouched partitions owning the default path are still protected below.
-                for dir in crate::listing::commit::static_partition_directories(
-                    table_store.as_ref(),
-                    table_path,
-                    prefix,
-                    fields,
-                    time_zone.as_deref(),
-                )
-                .await?
+                // Path readers can see older spellings of the same partition under the table
+                // root even when the catalog points to a custom location.
+                let dirs = written_partitions.values().map(|(dir, _)| dir.clone());
+                for dir in overwrite
+                    .partition_directories(table_store.as_ref(), table_path, dirs)
+                    .await?
                 {
                     insert_clear_dir(table_store_url.clone(), dir)?;
                 }

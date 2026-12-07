@@ -85,19 +85,6 @@ impl PlanResolver<'_> {
                     "catalog partition value count does not match its columns",
                 ));
             }
-            let values = partition
-                .values
-                .into_iter()
-                .zip(&fields)
-                .map(|(value, field)| {
-                    cast_catalog_partition_value(
-                        value,
-                        field.data_type(),
-                        self.config.ansi_mode,
-                        &self.config.session_timezone,
-                    )
-                })
-                .collect::<datafusion_common::Result<Vec<_>>>()?;
             let partition_format = partition.format.resolve(format);
             let partition_read_options = if partition_format == "csv" {
                 partition.read_options
@@ -107,10 +94,7 @@ impl PlanResolver<'_> {
             groups
                 .entry((partition_format, store, partition_read_options))
                 .or_insert_with(Vec::new)
-                .push(RegisteredPartition {
-                    location: partition.location,
-                    values,
-                });
+                .push((partition.location, partition.values));
         }
         let mut scans = Vec::with_capacity(groups.len());
         for ((partition_format, _, read_options), partitions) in groups {
@@ -135,6 +119,26 @@ impl PlanResolver<'_> {
                     },
                 );
             }
+            let zone = sail_data_source::listing::read_option(&info.options, "timeZone")
+                .unwrap_or(&self.config.session_timezone);
+            let partitions = partitions
+                .into_iter()
+                .map(|(location, values)| {
+                    let values = values
+                        .into_iter()
+                        .zip(&fields)
+                        .map(|(value, field)| {
+                            cast_catalog_partition_value(
+                                value,
+                                field.data_type(),
+                                self.config.ansi_mode,
+                                zone,
+                            )
+                        })
+                        .collect::<datafusion_common::Result<_>>()?;
+                    Ok(RegisteredPartition { location, values })
+                })
+                .collect::<datafusion_common::Result<_>>()?;
             let source = RegisteredTableSource::try_new(partition_format, info, partitions)?;
             scans.push(Arc::new(source) as Arc<dyn TableSource>);
         }

@@ -337,6 +337,7 @@ impl GlueCatalogProvider {
                         | "path_glob_filter"
                         | "recursivefilelookup"
                         | "basepath"
+                        | "timezone"
                         | "partitionoverwritemode"
                         | "partition_overwrite_mode"
                 ) {

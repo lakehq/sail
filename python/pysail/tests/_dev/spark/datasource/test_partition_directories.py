@@ -285,8 +285,9 @@ def test_partition_rejects_invalid_binary(spark, tmp_path, file_format):
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Reads legacy Sail partition directory names")
 @pytest.mark.parametrize("file_format", _FORMATS)
-def test_static_overwrite_legacy_partition(spark, tmp_path, file_format):
-    table = f"legacy_overwrite_{file_format}"
+@pytest.mark.parametrize("mode", ["static", "dynamic"])
+def test_overwrite_legacy_partition(spark, tmp_path, file_format, mode):
+    table = f"legacy_overwrite_{file_format}_{mode}"
     path = tmp_path / "table"
     spark.sql(
         f"CREATE TABLE {table} (id INT, k INT, s STRING) USING {file_format} PARTITIONED BY (k, s) LOCATION '{path}'"
@@ -296,7 +297,23 @@ def test_static_overwrite_legacy_partition(spark, tmp_path, file_format):
         (path / "k=1").rename(path / "k=001")
         (path / "k=001" / "s=a%3Db").rename(path / "k=001" / "s=a=b")
         assert sorted(r.id for r in spark.table(table).where("k = 1").collect()) == [1, 2]
-        spark.sql(f"INSERT OVERWRITE TABLE {table} PARTITION (k=1, s='a=b') SELECT 4")
+        if mode == "static":
+            spark.sql(f"INSERT OVERWRITE TABLE {table} PARTITION (k=1, s='a=b') SELECT 4")
+        else:
+            spark.sql("SELECT 4 AS id, 1 AS k, 'a=b' AS s").write.mode("overwrite").option(
+                "partitionOverwriteMode", "dynamic"
+            ).partitionBy("k", "s").format(file_format).save(str(path))
         assert sorted(r.id for r in spark.table(table).collect()) == [2, 3, 4]
     finally:
         spark.sql(f"DROP TABLE {table}")
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Reads legacy Sail partition values")
+@pytest.mark.parametrize(
+    ("token", "ty", "expected"), [("%31", "INT", 1), ("inf", "FLOAT", float("inf")), ("-inf", "DOUBLE", float("-inf"))]
+)
+def test_legacy_typed_partition_key(spark, tmp_path, token, ty, expected):
+    directory = tmp_path / f"k={token}"
+    directory.mkdir()
+    (directory / "part.json").write_text('{"id": 3}', encoding="utf-8")
+    assert spark.read.schema(f"id INT, k {ty}").json(str(tmp_path)).collect() == [(3, expected)]

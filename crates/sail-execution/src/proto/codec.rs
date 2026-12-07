@@ -143,7 +143,9 @@ use sail_data_source::formats::rate::RateSourceExec;
 use sail_data_source::formats::socket::{SocketReadOptions, SocketSourceExec};
 use sail_data_source::formats::text::source::TextSource;
 use sail_data_source::formats::text::writer::{TextSink, TextWriterOptions};
-use sail_data_source::listing::commit::{FileWriteCommitExec, FileWriteOverwriteMode};
+use sail_data_source::listing::commit::{
+    FileWriteCommitExec, FileWriteOverwriteMode, PartitionOverwriteOptions,
+};
 use sail_data_source::listing::delete::FileDeleteExec;
 use sail_data_source::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use sail_data_source::listing::staged_commit::{StagedFileWriteCommitExec, StagedFileWriteExec};
@@ -1722,7 +1724,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     write_success_file,
                     overwrite_mode,
                     overwrite_static_prefix,
-                    static_options,
+                    partition_options,
                     catalog_commit,
                 } = *file_write_commit;
                 let input =
@@ -1736,7 +1738,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let overwrite_mode = try_decode_file_write_overwrite_mode(
                     overwrite_mode,
                     overwrite_static_prefix,
-                    static_options,
+                    partition_options,
                     overwrite,
                 )?;
                 let catalog_commit = self.try_decode_catalog_file_commit(catalog_commit)?;
@@ -1772,7 +1774,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     write_id,
                     overwrite_mode,
                     overwrite_static_prefix,
-                    static_options,
+                    partition_options,
                     catalog_commit,
                 } = *staged_file_write_commit;
                 let input =
@@ -1788,7 +1790,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let overwrite_mode = try_decode_file_write_overwrite_mode(
                     overwrite_mode,
                     overwrite_static_prefix,
-                    static_options,
+                    partition_options,
                     false,
                 )?;
                 let catalog_commit = self.try_decode_catalog_file_commit(catalog_commit)?;
@@ -4285,7 +4287,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 partition_time_zone: write.partition_time_zone().map(str::to_owned),
             })
         } else if let Some(commit) = node.downcast_ref::<FileWriteCommitExec>() {
-            let (overwrite_mode, overwrite_static_prefix, static_options) =
+            let (overwrite_mode, overwrite_static_prefix, partition_options) =
                 encode_file_write_overwrite_mode(commit.overwrite_mode())?;
             let catalog_commit = self.try_encode_catalog_file_commit(commit.catalog_commit())?;
             NodeKind::FileWriteCommit(Box::new(r#gen::FileWriteCommitExecNode {
@@ -4301,7 +4303,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 write_success_file: commit.write_success_file(),
                 overwrite_mode,
                 overwrite_static_prefix,
-                static_options,
+                partition_options,
                 catalog_commit,
             }))
         } else if let Some(writer) = node.downcast_ref::<StagedFileWriteExec>() {
@@ -4315,7 +4317,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 staging_path: writer.staging_path().to_string(),
             })
         } else if let Some(commit) = node.downcast_ref::<StagedFileWriteCommitExec>() {
-            let (overwrite_mode, overwrite_static_prefix, static_options) =
+            let (overwrite_mode, overwrite_static_prefix, partition_options) =
                 encode_file_write_overwrite_mode(commit.overwrite_mode())?;
             let catalog_commit = self.try_encode_catalog_file_commit(commit.catalog_commit())?;
             NodeKind::StagedFileWriteCommit(Box::new(r#gen::StagedFileWriteCommitExecNode {
@@ -4329,7 +4331,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 write_id: commit.write_id().as_hyphenated().to_string(),
                 overwrite_mode,
                 overwrite_static_prefix,
-                static_options,
+                partition_options,
                 catalog_commit,
             }))
         } else if let Some(barrier_exec) = node.downcast_ref::<BarrierExec>() {
@@ -7437,10 +7439,18 @@ impl RemoteExecutionCodec {
 fn try_decode_file_write_overwrite_mode(
     overwrite_mode: i32,
     overwrite_static_prefix: String,
-    static_options: Option<r#gen::StaticPartitionOptions>,
+    partition_options: Option<r#gen::PartitionOverwriteOptions>,
     legacy_overwrite: bool,
 ) -> Result<FileWriteOverwriteMode> {
-    let options = static_options.unwrap_or_default();
+    let options = partition_options.unwrap_or_default();
+    let options = PartitionOverwriteOptions {
+        fields: options
+            .fields
+            .iter()
+            .map(|buf| try_decode_field_ref(buf))
+            .collect::<Result<_>>()?,
+        time_zone: options.time_zone,
+    };
     match r#gen::FileWriteOverwriteMode::try_from(overwrite_mode)
         .map_err(|_| plan_datafusion_err!("invalid file write overwrite mode: {overwrite_mode}"))?
     {
@@ -7448,43 +7458,35 @@ fn try_decode_file_write_overwrite_mode(
         r#gen::FileWriteOverwriteMode::None => Ok(FileWriteOverwriteMode::None),
         r#gen::FileWriteOverwriteMode::Full => Ok(FileWriteOverwriteMode::Full),
         r#gen::FileWriteOverwriteMode::Static => Ok(FileWriteOverwriteMode::Static {
-            fields: options
-                .fields
-                .iter()
-                .map(|buf| try_decode_field_ref(buf))
-                .collect::<Result<_>>()?,
-            time_zone: options.time_zone,
+            options,
             prefix: object_store::path::Path::parse(overwrite_static_prefix)
                 .map_err(|e| plan_datafusion_err!("invalid static overwrite prefix: {e}"))?,
         }),
-        r#gen::FileWriteOverwriteMode::Dynamic => Ok(FileWriteOverwriteMode::Dynamic),
+        r#gen::FileWriteOverwriteMode::Dynamic => Ok(FileWriteOverwriteMode::Dynamic(options)),
     }
 }
 
 fn encode_file_write_overwrite_mode(
     mode: &FileWriteOverwriteMode,
-) -> Result<(i32, String, Option<r#gen::StaticPartitionOptions>)> {
+) -> Result<(i32, String, Option<r#gen::PartitionOverwriteOptions>)> {
     use r#gen::FileWriteOverwriteMode as Mode;
-    let mode = match mode {
-        FileWriteOverwriteMode::None => Mode::None,
-        FileWriteOverwriteMode::Full => Mode::Full,
-        FileWriteOverwriteMode::Dynamic => Mode::Dynamic,
-        FileWriteOverwriteMode::Static {
-            prefix,
-            fields,
-            time_zone,
-        } => {
-            let options = r#gen::StaticPartitionOptions {
-                fields: fields
-                    .iter()
-                    .map(try_encode_field_ref)
-                    .collect::<Result<_>>()?,
-                time_zone: time_zone.clone(),
-            };
-            return Ok((Mode::Static as i32, prefix.to_string(), Some(options)));
+    let (mode, prefix, options) = match mode {
+        FileWriteOverwriteMode::None => return Ok((Mode::None as i32, String::new(), None)),
+        FileWriteOverwriteMode::Full => return Ok((Mode::Full as i32, String::new(), None)),
+        FileWriteOverwriteMode::Dynamic(options) => (Mode::Dynamic, String::new(), options),
+        FileWriteOverwriteMode::Static { prefix, options } => {
+            (Mode::Static, prefix.to_string(), options)
         }
     };
-    Ok((mode as i32, String::new(), None))
+    let options = r#gen::PartitionOverwriteOptions {
+        fields: options
+            .fields
+            .iter()
+            .map(try_encode_field_ref)
+            .collect::<Result<_>>()?,
+        time_zone: options.time_zone.clone(),
+    };
+    Ok((mode as i32, prefix, Some(options)))
 }
 
 /// Stage metadata can infer constants from scalar predicates in the producer.
@@ -11030,13 +11032,15 @@ mod tests {
             FileWriteOverwriteMode::Static {
                 prefix: object_store::path::Path::parse("p1=1/p2=a%2Fb")
                     .map_err(|e| plan_datafusion_err!("{e}"))?,
-                fields: vec![
-                    Arc::new(Field::new("p1", DataType::Int32, true)),
-                    Arc::new(Field::new("p2", DataType::Utf8, true)),
-                ],
-                time_zone: Some("Asia/Tokyo".to_owned()),
+                options: PartitionOverwriteOptions {
+                    fields: vec![
+                        Arc::new(Field::new("p1", DataType::Int32, true)),
+                        Arc::new(Field::new("p2", DataType::Utf8, true)),
+                    ],
+                    time_zone: Some("Asia/Tokyo".to_owned()),
+                },
             },
-            FileWriteOverwriteMode::Dynamic,
+            FileWriteOverwriteMode::Dynamic(PartitionOverwriteOptions::default()),
         ] {
             let file_commit = FileWriteCommitExec::new(
                 Arc::clone(&empty) as Arc<dyn ExecutionPlan>,

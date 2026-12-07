@@ -1123,7 +1123,7 @@ enum FileWriteOverwriteMode {
   FILE_WRITE_OVERWRITE_MODE_DYNAMIC = 3;
 }
 
-message StaticPartitionOptions {
+message PartitionOverwriteOptions {
   repeated bytes fields = 1;
   optional string time_zone = 2;
 }
@@ -1138,7 +1138,7 @@ message FileWriteCommitExecNode {
   FileWriteOverwriteMode overwrite_mode = 7;
   string overwrite_static_prefix = 8;
   optional CatalogFileCommit catalog_commit = 9;
-  StaticPartitionOptions static_options = 10;
+  PartitionOverwriteOptions partition_options = 10;
 }
 
 message StagedFileWriteExecNode {
@@ -1155,7 +1155,7 @@ message StagedFileWriteCommitExecNode {
   FileWriteOverwriteMode overwrite_mode = 5;
   string overwrite_static_prefix = 6;
   optional CatalogFileCommit catalog_commit = 7;
-  StaticPartitionOptions static_options = 8;
+  PartitionOverwriteOptions partition_options = 8;
 }
 
 message OptionalPartitionValue {

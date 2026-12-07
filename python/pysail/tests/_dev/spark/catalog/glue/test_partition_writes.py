@@ -203,6 +203,18 @@ def test_insert_into_and_read_roundtrip_formats(spark, moto_endpoint, tmp_path, 
         assert sorted(spark.table(table).collect()) == expected_second
 
 
+def test_registered_timestamp_partition_uses_table_time_zone(spark, moto_endpoint, tmp_path):
+    table = "test_db.partition_time_zone"
+    spark.sql(
+        f"CREATE TABLE {table} USING parquet OPTIONS (timeZone 'Asia/Tokyo') "
+        f"PARTITIONED BY (k) LOCATION '{tmp_path.as_uri()}' AS SELECT 1 AS id, timestamp_micros(0) AS k"
+    )
+    with _drop_table_after(spark, table):
+        assert _partition_values(_glue_client(moto_endpoint), "partition_time_zone") == {("1970-01-01 09:00:00",)}
+        # Glue exposes Hive timestamp columns as timestamp_ntz.
+        assert spark.table(table).selectExpr("CAST(k AS STRING)").collect() == [("1970-01-01 09:00:00",)]
+
+
 def test_multi_column_partition_order_differs_from_schema_order(spark, moto_endpoint, tmp_path):
     glue = _glue_client(moto_endpoint)
     name = "reordered_part_keys"

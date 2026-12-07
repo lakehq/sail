@@ -774,18 +774,28 @@ pub(super) fn parse_partition_value(
     time_zone: Option<&str>,
 ) -> Result<ScalarValue> {
     let ty = field.data_type();
+    if matches!(
+        ty,
+        DataType::Binary
+            | DataType::BinaryView
+            | DataType::LargeBinary
+            | DataType::FixedSizeBinary(_)
+    ) {
+        return ScalarValue::Binary(Some(unescape_path_bytes(value))).cast_to(ty);
+    }
+    let decoded = unescape_path_name(value);
+    let value = decoded.as_ref();
     match ty {
         DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-            let number = java_float::<f64>(value).ok_or_else(|| {
+            let number = java_float::<f64>(catalog_float_literal(value)).ok_or_else(|| {
                 plan_datafusion_err!("invalid floating-point partition value: {value}")
             })?;
             ScalarValue::Float64(Some(number)).cast_to(ty)
         }
         DataType::Timestamp(unit, zone) => {
-            let unescaped = unescape_path_name(value);
             if *unit == TimeUnit::Nanosecond
                 && zone.is_none()
-                && let Ok(scalar) = ScalarValue::try_from_string(unescaped.to_string(), ty)
+                && let Ok(scalar) = ScalarValue::try_from_string(value.to_string(), ty)
             {
                 return Ok(scalar);
             }
@@ -795,11 +805,11 @@ pub(super) fn parse_partition_value(
                 },
                 None => TimestampParser::Ntz,
             };
-            let micros = parser.parse_unformatted(&unescaped)?;
+            let micros = parser.parse_unformatted(value)?;
             if *unit == TimeUnit::Nanosecond {
                 let nanos = micros
                     .checked_mul(1_000)
-                    .and_then(|n| n.checked_add(sub_microsecond_nanos(&unescaped)))
+                    .and_then(|n| n.checked_add(sub_microsecond_nanos(value)))
                     .ok_or_else(|| {
                         plan_datafusion_err!(
                             "timestamp partition value out of nanosecond range: {value}"
@@ -819,13 +829,11 @@ pub(super) fn parse_partition_value(
         DataType::Boolean => boolean_option("boolean partition value", Some(value), false)
             .map(|v| ScalarValue::Boolean(Some(v))),
         DataType::Time32(_) | DataType::Time64(_) => {
-            let nanos = parse_time_nanoseconds(&unescape_path_name(value))
+            let nanos = parse_time_nanoseconds(value)
                 .ok_or_else(|| plan_datafusion_err!("invalid time partition value: {value}"))?;
             ScalarValue::Time64Nanosecond(Some(nanos)).cast_to(ty)
         }
-        ty if ty.is_string() => {
-            ScalarValue::Utf8(Some(unescape_path_name(value).into_owned())).cast_to(ty)
-        }
+        ty if ty.is_string() => ScalarValue::Utf8(Some(decoded.into_owned())).cast_to(ty),
         DataType::Int8 | DataType::Int16 | DataType::Int32 => {
             // Released Spark versions parse an Int and narrow it for byte and short partitions.
             let integer = normalize_decimal_digits(value)
@@ -864,9 +872,9 @@ pub(super) fn parse_partition_value(
                     end_field: spec::YearMonthIntervalField::Month,
                 },
             };
-            match parse_interval_with_qualifier(&unescape_path_name(value), qualifier).map_err(
-                |e| plan_datafusion_err!("invalid interval partition value {value}: {e}"),
-            )? {
+            match parse_interval_with_qualifier(value, qualifier).map_err(|e| {
+                plan_datafusion_err!("invalid interval partition value {value}: {e}")
+            })? {
                 IntervalValue::YearMonth { months, .. } => {
                     Ok(ScalarValue::IntervalYearMonth(Some(months)))
                 }
@@ -877,13 +885,12 @@ pub(super) fn parse_partition_value(
             }
         }
         DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime) => {
-            let unescaped = unescape_path_name(value);
             let qualifier = spec::SparkIntervalMetadata::DayTime {
                 start_field: spec::DayTimeIntervalField::Day,
                 end_field: spec::DayTimeIntervalField::Second,
             };
             if let Ok(IntervalValue::Microsecond { microseconds, .. }) =
-                parse_interval_with_qualifier(&unescaped, qualifier)
+                parse_interval_with_qualifier(value, qualifier)
             {
                 return match ty {
                     DataType::Interval(IntervalUnit::DayTime) => {
@@ -898,11 +905,11 @@ pub(super) fn parse_partition_value(
                         )))
                     }
                     DataType::Duration(TimeUnit::Nanosecond) => {
-                        let sub = sub_microsecond_nanos(&unescaped);
+                        let sub = sub_microsecond_nanos(value);
                         let nanos = microseconds
                             .checked_mul(1_000)
                             .and_then(|n| {
-                                if is_negative_interval_literal(&unescaped) {
+                                if is_negative_interval_literal(value) {
                                     n.checked_sub(sub)
                                 } else {
                                     n.checked_add(sub)
@@ -918,13 +925,7 @@ pub(super) fn parse_partition_value(
                     _ => ScalarValue::DurationMicrosecond(Some(microseconds)).cast_to(ty),
                 };
             }
-            ScalarValue::try_from_string(unescaped.into_owned(), ty)
-        }
-        DataType::Binary
-        | DataType::BinaryView
-        | DataType::LargeBinary
-        | DataType::FixedSizeBinary(_) => {
-            ScalarValue::Binary(Some(unescape_path_bytes(value))).cast_to(ty)
+            ScalarValue::try_from_string(decoded.into_owned(), ty)
         }
         DataType::UInt8
         | DataType::UInt16
@@ -935,7 +936,7 @@ pub(super) fn parse_partition_value(
         | DataType::Decimal128(_, _)
         | DataType::Decimal256(_, _)
         | DataType::Interval(IntervalUnit::MonthDayNano) => {
-            ScalarValue::try_from_string(unescape_path_name(value).into_owned(), ty)
+            ScalarValue::try_from_string(decoded.into_owned(), ty)
         }
         _ => plan_err!(
             "Unsupported partition type {ty} for {}: {value}",
@@ -1042,6 +1043,18 @@ mod tests {
             Err(datafusion_common::DataFusionError::Plan(message))
                 if message.contains("Conflicting partition directory structures")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn cast_catalog_partition_timestamp_in_table_time_zone() -> Result<()> {
+        let ty = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let value =
+            cast_catalog_partition_value("1970-01-01 09:00:00".into(), &ty, true, "Asia/Tokyo")?;
+        assert_eq!(
+            value,
+            ScalarValue::TimestampMicrosecond(Some(0), Some("UTC".into()))
+        );
         Ok(())
     }
 

@@ -1532,6 +1532,22 @@ async fn test_partition_directory_names() -> Result<()> {
         ]
     );
 
+    let mixed_sign = IntervalDayTimeArray::from(vec![
+        IntervalDayTime::new(1, -1),
+        IntervalDayTime::new(1, 1),
+    ]);
+    assert_eq!(
+        partition_directories(Arc::new(mixed_sign)).await?,
+        vec![
+            format!(
+                "table/p=INTERVAL{space}%270{space}23%3A59%3A59.999%27{space}DAY{space}TO{space}SECOND"
+            ),
+            format!(
+                "table/p=INTERVAL{space}%271{space}00%3A00%3A00.001%27{space}DAY{space}TO{space}SECOND"
+            ),
+        ]
+    );
+
     let booleans = BooleanArray::from(vec![Some(true), None, Some(false)]);
     assert_eq!(
         partition_directories(Arc::new(booleans)).await?,

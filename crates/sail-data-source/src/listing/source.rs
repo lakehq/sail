@@ -32,7 +32,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::listing::catalog_commit::validate_format_partition_options;
-use crate::listing::commit::FileWriteOverwriteMode;
+use crate::listing::commit::{FileWriteOverwriteMode, PartitionOverwriteOptions};
 use crate::listing::partition::{
     boolean_option, read_option, resolve_base_path, schema_names_match, split_discovered_partitions,
 };
@@ -575,6 +575,15 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             sail_common_datafusion::utils::datetime::SparkZone::parse(zone)?;
         }
         let write_format = T::write(ctx, options)?;
+        let overwrite_options = |fields| PartitionOverwriteOptions {
+            fields,
+            time_zone: partition_time_zone.clone().or_else(|| {
+                sail_common_datafusion::session::time_zone::spark_session_time_zone(
+                    ctx.config_options(),
+                )
+                .map(str::to_owned)
+            }),
+        };
         let overwrite = match mode {
             SinkMode::ErrorIfExists | SinkMode::IgnoreIfExists | SinkMode::Append => {
                 FileWriteOverwriteMode::None
@@ -596,13 +605,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     )?;
                     FileWriteOverwriteMode::Static {
                         prefix,
-                        fields,
-                        time_zone: partition_time_zone.clone().or_else(|| {
-                            sail_common_datafusion::session::time_zone::spark_session_time_zone(
-                                ctx.config_options(),
-                            )
-                            .map(str::to_owned)
-                        }),
+                        options: overwrite_options(fields),
                     }
                 }
             }
@@ -610,7 +613,16 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 if partition_by.is_empty() {
                     FileWriteOverwriteMode::Full
                 } else {
-                    FileWriteOverwriteMode::Dynamic
+                    let fields = partition_by
+                        .iter()
+                        .map(|f| {
+                            input
+                                .schema()
+                                .field_with_unqualified_name(&f.column)
+                                .cloned()
+                        })
+                        .collect::<Result<_>>()?;
+                    FileWriteOverwriteMode::Dynamic(overwrite_options(fields))
                 }
             }
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
