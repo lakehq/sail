@@ -154,10 +154,8 @@ impl WorkerService for WorkerServer {
         let request = request.into_inner();
         debug!("{request:?}");
         let StopWorkerRequest {} = request;
-        self.worker
-            .send(WorkerMessage::Shutdown)
-            .await
-            .map_err(ExecutionError::from)?;
+        // A closed mailbox means the worker has already started shutting down.
+        let _ = self.worker.send(WorkerMessage::Shutdown).await;
         let response = StopWorkerResponse {};
         debug!("{response:?}");
         Ok(Response::new(response))
