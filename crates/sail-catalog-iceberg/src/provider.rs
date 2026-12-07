@@ -3510,13 +3510,11 @@ mod tests {
         response["metadata"]["last-updated-ms"] = serde_json::json!(1);
         response["metadata"]["last-column-id"] = serde_json::json!(101);
         response["metadata"]["schemas"][0]["fields"][0]["id"] = serde_json::json!(101);
-        response["metadata"]["partition-specs"] =
-            serde_json::json!([{"spec-id": 0, "fields": []}]);
+        response["metadata"]["partition-specs"] = serde_json::json!([{"spec-id": 0, "fields": []}]);
         response["metadata"]["default-spec-id"] = serde_json::json!(0);
         response["metadata"]["last-partition-id"] = serde_json::json!(999);
         response["metadata"]["last-sequence-number"] = serde_json::json!(0);
-        response["metadata"]["sort-orders"] =
-            serde_json::json!([{"order-id": 0, "fields": []}]);
+        response["metadata"]["sort-orders"] = serde_json::json!([{"order-id": 0, "fields": []}]);
         response["metadata"]["default-sort-order-id"] = serde_json::json!(0);
         Mock::given(method("POST"))
             .and(path("/v1/namespaces/db1/tables"))
