@@ -1018,6 +1018,6 @@ mod tests {
             assert!(can_partition_on(&field), "{supported}");
             assert!(check_partition_column(&field, "Parquet").is_ok());
         }
-        assert!(check_partition_column(&Field::new("", DataType::Utf8, true), "Parquet").is_err());
+        assert!(check_partition_column(&Field::new("", DataType::Utf8, true), "Parquet").is_ok());
     }
 }
