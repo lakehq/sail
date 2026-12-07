@@ -245,11 +245,29 @@ impl ListingCacheScope {
     /// Parses `location` and returns an RAII guard that invalidates overlapping cached file
     /// listings when dropped.
     pub fn guard_location(&self, location: &str) -> Option<ListingCacheGuard> {
-        let target = sail_object_store::parse_object_store_location(location).ok()?;
+        self.guard_locations([location])
+    }
+
+    /// Parses `locations` and returns an RAII guard that invalidates overlapping cached file
+    /// listings across all valid locations in a single cache pass when dropped.
+    pub fn guard_locations<I, S>(&self, locations: I) -> Option<ListingCacheGuard>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let targets: Arc<[(ObjectStoreUrl, Path)]> = locations
+            .into_iter()
+            .filter_map(|location| {
+                sail_object_store::parse_object_store_location(location.as_ref()).ok()
+            })
+            .collect();
+        if targets.is_empty() {
+            return None;
+        }
         Some(ListingCacheGuard(ListingCacheInvalidation {
             target: self.target.clone(),
             session_id: self.session_id.clone(),
-            targets: Arc::from([target]),
+            targets,
         }))
     }
 }

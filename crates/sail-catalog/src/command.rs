@@ -382,42 +382,45 @@ impl CatalogCommand {
             CatalogCommand::DropDatabase { database, options } => {
                 // Gate pre-drop lookups on both `cascade` and an active listing cache so default
                 // (`file_listing_cache = none`) sessions and non-cascade drops make zero extra
-                // catalog RPCs. Also require `!database.is_empty()` because `list_tables` treats
-                // an empty database slice as the default database while `drop_database` rejects it.
-                let _cache_guard = if options.cascade
+                // catalog RPCs. Run the drop and guard inside a completion-preserving task so
+                // caller cancellation cannot drop the guard before a detached remote deletion
+                // finishes. Also require `!database.is_empty()` because `list_tables` treats an
+                // empty database slice as the default database while `drop_database` rejects it.
+                if options.cascade
                     && !database.is_empty()
-                    && ctx
-                        .runtime_env()
-                        .cache_manager
-                        .get_list_files_cache()
-                        .is_some()
+                    && let Some(cache_scope) = ListingCacheScope::resolve(ctx)
                 {
-                    let (db_result, tables_result) = tokio::join!(
-                        manager.get_database(&database),
-                        manager.list_tables(&database, None),
-                    );
-                    let mut locations = Vec::new();
-                    if let Ok(db) = db_result
-                        && let Some(loc) = db.location
-                    {
-                        locations.push(loc);
-                    }
-                    if let Ok(tables) = tables_result {
-                        for status in tables {
-                            if let TableKind::Table {
-                                location: Some(loc),
-                                ..
-                            } = status.kind
-                            {
-                                locations.push(loc);
+                    let (provider, ns) = manager.resolve_database(&database)?;
+                    tokio::spawn(async move {
+                        let (db_result, tables_result) =
+                            tokio::join!(provider.get_database(&ns), provider.list_tables(&ns));
+                        let mut locations = Vec::new();
+                        if let Ok(db) = db_result
+                            && let Some(loc) = db.location
+                        {
+                            locations.push(loc);
+                        }
+                        if let Ok(tables) = tables_result {
+                            for status in tables {
+                                if let TableKind::Table {
+                                    location: Some(loc),
+                                    ..
+                                } = status.kind
+                                {
+                                    locations.push(loc);
+                                }
                             }
                         }
-                    }
-                    ListingCacheInvalidation::for_locations(ctx, &locations)
+                        let _cache_guard = cache_scope.guard_locations(&locations);
+                        provider.drop_database(&ns, options).await
+                    })
+                    .await
+                    .map_err(|e| {
+                        CatalogError::External(format!("DROP DATABASE task failed: {e}"))
+                    })??;
                 } else {
-                    None
-                };
-                manager.drop_database(&database, options).await?;
+                    manager.drop_database(&database, options).await?;
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateTable { table, options } => {
@@ -623,27 +626,31 @@ impl CatalogCommand {
                 // Gate the pre-drop lookup on an active listing cache so default
                 // (`file_listing_cache = none`) sessions make zero extra catalog RPCs.
                 // Use `get_table` (not `get_table_or_view`) so a temporary view of the same name
-                // does not shadow the catalog table that `drop_table` actually drops.
-                let _cache_guard = if ctx
-                    .runtime_env()
-                    .cache_manager
-                    .get_list_files_cache()
-                    .is_some()
-                {
-                    match manager.get_table(&table).await {
-                        Ok(status) => match status.kind {
-                            TableKind::Table {
-                                location: Some(loc),
-                                ..
-                            } => ListingCacheInvalidation::for_location(ctx, &loc),
-                            _ => None,
-                        },
-                        Err(_) => None,
-                    }
+                // does not shadow the catalog table that `drop_table` actually drops. Run the drop
+                // and guard in a completion-preserving task so caller cancellation cannot release
+                // the guard before a detached remote deletion finishes.
+                if let Some(cache_scope) = ListingCacheScope::resolve(ctx) {
+                    let (provider, ns, name) = manager.resolve_object(&table)?;
+                    tokio::spawn(async move {
+                        let _cache_guard = match provider.get_table(&ns, &name).await {
+                            Ok(status) => match status.kind {
+                                TableKind::Table {
+                                    location: Some(loc),
+                                    ..
+                                } => cache_scope.guard_location(&loc),
+                                _ => None,
+                            },
+                            Err(_) => None,
+                        };
+                        provider.drop_table(&ns, &name, options).await
+                    })
+                    .await
+                    .map_err(|e| {
+                        CatalogError::External(format!("DROP TABLE task failed: {e}"))
+                    })??;
                 } else {
-                    None
-                };
-                manager.drop_table(&table, options).await?;
+                    manager.drop_table(&table, options).await?;
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::RenameTable {

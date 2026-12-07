@@ -504,7 +504,7 @@ impl Session for FencedListingSession<'_> {
     }
 
     fn task_ctx(&self) -> Arc<TaskContext> {
-        self.inner.task_ctx()
+        Arc::new(TaskContext::from(self as &dyn Session))
     }
 }
 
