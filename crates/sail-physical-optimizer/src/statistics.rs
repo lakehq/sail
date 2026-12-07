@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, SchemaRef};
@@ -8,9 +9,9 @@ use datafusion::common::{JoinType, Result, ScalarValue, Statistics};
 use datafusion::functions_window::rank::{dense_rank_udwf, rank_udwf};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal, TryCastExpr};
 use datafusion::physical_expr::window::StandardWindowExpr;
-use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -22,7 +23,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion::physical_plan::statistics::StatisticsArgs;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec, WindowUDFExpr};
 use datafusion::physical_plan::{ExecutionPlan, WindowExpr};
 
@@ -67,25 +68,46 @@ impl StatisticsProvider for WindowRankFilterStatisticsProvider {
         let Some(filter) = plan.downcast_ref::<FilterExec>() else {
             return Ok(StatisticsResult::Delegate);
         };
-        let Some((col_idx, limit_n)) = extract_rank_upper_bound(filter.predicate()) else {
+        let candidates = extract_rank_upper_bounds(filter.predicate());
+        if candidates.is_empty() {
             return Ok(StatisticsResult::Delegate);
-        };
-        let Some((window_expr, window_input_stats_hint)) =
-            find_ranking_window_expr(filter.input(), col_idx)
-        else {
-            return Ok(StatisticsResult::Delegate);
-        };
+        }
 
-        let partition_by = window_expr.partition_by();
-        let estimated_cap = if partition_by.is_empty() {
-            Some(limit_n)
-        } else {
-            estimate_partition_count(partition_by, child_stats.first().map(|s| s.base()))
-                .or(window_input_stats_hint)
+        let mut best_cap: Option<(usize, Arc<dyn ExecutionPlan>)> = None;
+        for (col_idx, limit_n) in candidates {
+            let Some((window_expr, window_input)) =
+                find_ranking_window_expr(filter.input(), col_idx)
+            else {
+                continue;
+            };
+
+            let partition_by = window_expr.partition_by();
+            let estimated_cap = if partition_by.is_empty() {
+                Some(limit_n)
+            } else {
+                // Compute statistics directly on `window_input` so `partition_by`
+                // column indices align 1-to-1 with `window_input.schema()` even
+                // when intervening projections reordered or dropped columns.
+                let window_input_stats =
+                    StatisticsContext::new_with_registry(sail_statistics_registry())
+                        .compute(window_input.as_ref(), &StatisticsArgs::new())?;
+                estimate_partition_count(
+                    partition_by,
+                    window_input_stats.as_ref(),
+                    &window_input.schema(),
+                )
                 .map(|partitions| limit_n.saturating_mul(partitions))
-        };
+            };
 
-        let Some(cap) = estimated_cap else {
+            if let Some(cap) = estimated_cap {
+                best_cap = Some(match best_cap {
+                    Some((prev, prev_input)) if prev <= cap => (prev, prev_input),
+                    _ => (cap, window_input),
+                });
+            }
+        }
+
+        let Some((cap, window_input)) = best_cap else {
             return Ok(StatisticsResult::Delegate);
         };
 
@@ -115,9 +137,19 @@ impl StatisticsProvider for WindowRankFilterStatisticsProvider {
             return Ok(StatisticsResult::Delegate);
         }
 
+        // `WindowAggExec` / `BoundedWindowAggExec` clear `total_byte_size` to
+        // `Absent`; fall back to the window input's byte statistics when
+        // available so large variable-width payloads are not underestimated.
+        let byte_source = if child_base.total_byte_size.get_value().is_some() {
+            Arc::clone(&child_base)
+        } else {
+            StatisticsContext::new_with_registry(sail_statistics_registry())
+                .compute(window_input.as_ref(), &StatisticsArgs::new())?
+        };
+
         base.num_rows = Precision::Inexact(output_rows);
         base.total_byte_size =
-            Precision::Inexact(scale_byte_size(&child_base, output_rows, &schema));
+            Precision::Inexact(scale_byte_size(&byte_source, output_rows, &schema));
         Ok(StatisticsResult::Computed(ExtendedStatistics::new(base)))
     }
 }
@@ -193,7 +225,8 @@ impl StatisticsProvider for AggregateStatisticsProvider {
                 Some(&n) if n > 0 => 1usize,
                 _ => 0,
             };
-            domain_product = domain_product.map(|acc| acc.saturating_mul(bound.saturating_add(null_adj)));
+            domain_product =
+                domain_product.map(|acc| acc.saturating_mul(bound.saturating_add(null_adj)));
         }
 
         let output_rows = match domain_product {
@@ -207,21 +240,40 @@ impl StatisticsProvider for AggregateStatisticsProvider {
         };
 
         let schema = agg.schema();
+        let fixed_width = schema_is_fixed_width(&schema);
         let schema_bytes = output_rows.saturating_mul(estimated_row_width(&schema));
-        let tighter_bytes = match base.total_byte_size.get_value() {
-            Some(&builtin_bytes) => schema_bytes < builtin_bytes,
-            None => false,
+
+        // Never use the 32-byte variable-width fallback to cap an existing
+        // byte estimate; only tighten existing byte estimates when the output
+        // schema is strictly fixed-width, or scale them proportionally when
+        // the row count was narrowed.
+        let new_bytes = match base.total_byte_size.get_value() {
+            Some(&builtin_bytes) if output_rows < input_rows => {
+                let ratio = (output_rows as f64) / (input_rows as f64);
+                let scaled = ((builtin_bytes as f64) * ratio).ceil() as usize;
+                let bytes = if fixed_width {
+                    scaled.min(schema_bytes)
+                } else {
+                    scaled
+                };
+                Some(bytes.max(output_rows))
+            }
+            Some(&builtin_bytes) if fixed_width && schema_bytes < builtin_bytes => {
+                Some(schema_bytes)
+            }
+            Some(_) => None,
+            None if output_rows < input_rows => Some(schema_bytes),
+            None => None,
         };
 
-        if output_rows == input_rows && !tighter_bytes {
+        if output_rows == input_rows && new_bytes.is_none() {
             return Ok(StatisticsResult::Delegate);
         }
 
         base.num_rows = Precision::Inexact(output_rows);
-        base.total_byte_size = Precision::Inexact(match base.total_byte_size.get_value() {
-            Some(&builtin_bytes) => builtin_bytes.min(schema_bytes),
-            None => schema_bytes,
-        });
+        if let Some(bytes) = new_bytes {
+            base.total_byte_size = Precision::Inexact(bytes);
+        }
         Ok(StatisticsResult::Computed(ExtendedStatistics::new(base)))
     }
 }
@@ -296,50 +348,64 @@ impl StatisticsProvider for HashJoinStatisticsProvider {
     }
 }
 
-/// Extracts `(column_index, inclusive_upper_bound)` from a predicate (or any
-/// top-level `AND` conjunct) of the form `col <= K`, `col < K`, `K >= col`,
-/// or `K > col`, unwrapping lossless integer casts.
-fn extract_rank_upper_bound(predicate: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
-    let bin = predicate.downcast_ref::<BinaryExpr>()?;
+/// Extracts `(column_index, inclusive_upper_bound)` candidates from a predicate
+/// (including all top-level `AND` conjuncts) of the form `col <= K`, `col < K`,
+/// `K >= col`, `K > col`, or `col = K`, unwrapping lossless integer casts.
+///
+/// Multiple upper bounds on the same column are merged to the tightest bound,
+/// while bounds on different columns are all retained so non-ranking columns
+/// cannot shadow a valid ranking column bound.
+fn extract_rank_upper_bounds(predicate: &Arc<dyn PhysicalExpr>) -> Vec<(usize, usize)> {
+    let mut bounds: HashMap<usize, usize> = HashMap::new();
+    collect_rank_upper_bounds(predicate, &mut bounds);
+    let mut out: Vec<(usize, usize)> = bounds.into_iter().collect();
+    out.sort_unstable_by_key(|&(col, _)| col);
+    out
+}
+
+fn collect_rank_upper_bounds(
+    predicate: &Arc<dyn PhysicalExpr>,
+    bounds: &mut HashMap<usize, usize>,
+) {
+    let Some(bin) = predicate.downcast_ref::<BinaryExpr>() else {
+        return;
+    };
     if *bin.op() == Operator::And {
-        let left = extract_rank_upper_bound(bin.left());
-        let right = extract_rank_upper_bound(bin.right());
-        return match (left, right) {
-            (Some((c1, k1)), Some((c2, k2))) if c1 == c2 => Some((c1, k1.min(k2))),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (Some(a), Some(b)) => Some(if a.1 <= b.1 { a } else { b }),
-            (None, None) => None,
-        };
+        collect_rank_upper_bounds(bin.left(), bounds);
+        collect_rank_upper_bounds(bin.right(), bounds);
+        return;
     }
 
-    if let (Some(col), Some(lit)) = (
+    let bound = if let (Some(col), Some(lit)) = (
         unwrap_integer_column(bin.left()),
         bin.right().downcast_ref::<Literal>(),
     ) {
-        let k = literal_to_i128(lit.value())?;
-        return match bin.op() {
+        literal_to_i128(lit.value()).and_then(|k| match bin.op() {
             Operator::LtEq => Some((col.index(), k.max(0) as usize)),
             Operator::Lt => Some((col.index(), (k - 1).max(0) as usize)),
             Operator::Eq => Some((col.index(), if k >= 1 { 1 } else { 0 })),
             _ => None,
-        };
-    }
-
-    if let (Some(lit), Some(col)) = (
+        })
+    } else if let (Some(lit), Some(col)) = (
         bin.left().downcast_ref::<Literal>(),
         unwrap_integer_column(bin.right()),
     ) {
-        let k = literal_to_i128(lit.value())?;
-        return match bin.op() {
+        literal_to_i128(lit.value()).and_then(|k| match bin.op() {
             Operator::GtEq => Some((col.index(), k.max(0) as usize)),
             Operator::Gt => Some((col.index(), (k - 1).max(0) as usize)),
             Operator::Eq => Some((col.index(), if k >= 1 { 1 } else { 0 })),
             _ => None,
-        };
-    }
+        })
+    } else {
+        None
+    };
 
-    None
+    if let Some((col_idx, limit_n)) = bound {
+        bounds
+            .entry(col_idx)
+            .and_modify(|prev| *prev = (*prev).min(limit_n))
+            .or_insert(limit_n);
+    }
 }
 
 fn unwrap_integer_column(expr: &Arc<dyn PhysicalExpr>) -> Option<&Column> {
@@ -375,12 +441,12 @@ fn literal_to_i128(val: &ScalarValue) -> Option<i128> {
 
 /// Walks down transparent pass-through operators from `plan` tracking `col_idx`
 /// until a `BoundedWindowAggExec` or `WindowAggExec` is reached, returning the
-/// matched ranking `WindowExpr` if `col_idx` corresponds to `row_number`,
-/// `rank`, or `dense_rank`.
+/// matched ranking `WindowExpr` and the window's input plan if `col_idx`
+/// corresponds to a supported ranking function.
 fn find_ranking_window_expr(
     plan: &Arc<dyn ExecutionPlan>,
     mut col_idx: usize,
-) -> Option<(Arc<dyn WindowExpr>, Option<usize>)> {
+) -> Option<(Arc<dyn WindowExpr>, Arc<dyn ExecutionPlan>)> {
     let mut current = Arc::clone(plan);
     loop {
         if let Some(proj) = current.downcast_ref::<ProjectionExec>() {
@@ -414,26 +480,32 @@ fn find_ranking_window_expr(
             continue;
         }
 
-        let (input_fields, window_exprs) =
+        let (window_input, window_exprs) =
             if let Some(w) = current.downcast_ref::<BoundedWindowAggExec>() {
-                (w.input().schema().fields().len(), w.window_expr())
+                (Arc::clone(w.input()), w.window_expr())
             } else {
                 let w = current.downcast_ref::<WindowAggExec>()?;
-                (w.input().schema().fields().len(), w.window_expr())
+                (Arc::clone(w.input()), w.window_expr())
             };
 
+        let input_fields = window_input.schema().fields().len();
         if col_idx < input_fields {
             return None;
         }
         let expr = window_exprs.get(col_idx - input_fields)?;
-        if is_ranking_window_fn(expr) {
-            return Some((Arc::clone(expr), None));
+        if is_bounded_ranking_window_fn(expr) {
+            return Some((Arc::clone(expr), window_input));
         }
         return None;
     }
 }
 
-fn is_ranking_window_fn(window_expr: &Arc<dyn WindowExpr>) -> bool {
+/// Returns `true` for ranking window functions whose top-K filter yields a
+/// meaningful `Inexact` row-count estimate:
+/// - `ROW_NUMBER()` is always strictly bounded by `K` per partition.
+/// - `RANK()` and `DENSE_RANK()` require a non-empty `ORDER BY` (without
+///   `ORDER BY`, every row ties at rank 1 and the retained set is unbounded).
+fn is_bounded_ranking_window_fn(window_expr: &Arc<dyn WindowExpr>) -> bool {
     let Some(std_expr) = window_expr.as_any().downcast_ref::<StandardWindowExpr>() else {
         return false;
     };
@@ -445,20 +517,41 @@ fn is_ranking_window_fn(window_expr: &Arc<dyn WindowExpr>) -> bool {
         return false;
     };
     let func = udf_expr.fun();
-    func == &row_number_udwf() || func == &rank_udwf() || func == &dense_rank_udwf()
+    if func == &row_number_udwf() {
+        return true;
+    }
+    if func == &rank_udwf() || func == &dense_rank_udwf() {
+        return !window_expr.order_by().is_empty();
+    }
+    false
 }
 
 fn estimate_partition_count(
     partition_by: &[Arc<dyn PhysicalExpr>],
-    stats: Option<&Statistics>,
+    stats: &Statistics,
+    schema: &SchemaRef,
 ) -> Option<usize> {
-    let stats = stats?;
     let mut product: usize = 1;
     for expr in partition_by {
         let col = expr.downcast_ref::<Column>()?;
         let col_stats = stats.column_statistics.get(col.index())?;
         let bound = column_domain_bound(col_stats)?;
-        product = product.saturating_mul(bound.max(1));
+        // Window partitioning groups NULL values into their own partition.
+        // Conservatively include the NULL partition when the column is nullable
+        // and `null_count` is not known to be exact 0.
+        let nullable = schema
+            .fields()
+            .get(col.index())
+            .is_none_or(|f| f.is_nullable());
+        let null_adj = if !nullable {
+            0
+        } else {
+            match col_stats.null_count {
+                Precision::Exact(0) => 0,
+                _ => 1,
+            }
+        };
+        product = product.saturating_mul(bound.saturating_add(null_adj).max(1));
     }
     Some(product)
 }
@@ -494,6 +587,7 @@ fn scalar_integer_span(min: &ScalarValue, max: &ScalarValue) -> Option<usize> {
 }
 
 fn scale_byte_size(child_stats: &Statistics, output_rows: usize, schema: &SchemaRef) -> usize {
+    let schema_bytes = output_rows.saturating_mul(estimated_row_width(schema));
     if let (Some(&in_rows), Some(&in_bytes)) = (
         child_stats.num_rows.get_value(),
         child_stats.total_byte_size.get_value(),
@@ -501,43 +595,53 @@ fn scale_byte_size(child_stats: &Statistics, output_rows: usize, schema: &Schema
     {
         let ratio = (output_rows as f64) / (in_rows as f64);
         let scaled = ((in_bytes as f64) * ratio).ceil() as usize;
-        let schema_bytes = output_rows.saturating_mul(estimated_row_width(schema));
-        return scaled.min(schema_bytes).max(output_rows);
+        let bytes = if schema_is_fixed_width(schema) {
+            scaled.min(schema_bytes)
+        } else {
+            scaled
+        };
+        return bytes.max(output_rows);
     }
-    output_rows.saturating_mul(estimated_row_width(schema))
+    schema_bytes
+}
+
+fn schema_is_fixed_width(schema: &SchemaRef) -> bool {
+    schema
+        .fields()
+        .iter()
+        .all(|f| fixed_data_type_width(f.data_type()).is_some())
 }
 
 fn estimated_row_width(schema: &SchemaRef) -> usize {
     schema
         .fields()
         .iter()
-        .map(|f| estimated_data_type_width(f.data_type()))
+        .map(|f| fixed_data_type_width(f.data_type()).unwrap_or(DEFAULT_VARIABLE_WIDTH_BYTES))
         .sum::<usize>()
         .max(1)
 }
 
-fn estimated_data_type_width(dt: &DataType) -> usize {
+fn fixed_data_type_width(dt: &DataType) -> Option<usize> {
     match dt {
-        DataType::Null => 1,
-        DataType::Boolean | DataType::Int8 | DataType::UInt8 => 1,
-        DataType::Int16 | DataType::UInt16 | DataType::Float16 => 2,
+        DataType::Null | DataType::Boolean | DataType::Int8 | DataType::UInt8 => Some(1),
+        DataType::Int16 | DataType::UInt16 | DataType::Float16 => Some(2),
         DataType::Int32
         | DataType::UInt32
         | DataType::Float32
         | DataType::Date32
-        | DataType::Time32(_) => 4,
+        | DataType::Time32(_) => Some(4),
         DataType::Int64
         | DataType::UInt64
         | DataType::Float64
         | DataType::Date64
         | DataType::Time64(_)
         | DataType::Timestamp(_, _)
-        | DataType::Duration(_) => 8,
-        DataType::Decimal128(_, _) | DataType::Interval(_) => 16,
-        DataType::Decimal256(_, _) => 32,
-        DataType::FixedSizeBinary(n) => (*n).max(1) as usize,
-        DataType::Dictionary(_, value_type) => estimated_data_type_width(value_type),
-        _ => DEFAULT_VARIABLE_WIDTH_BYTES,
+        | DataType::Duration(_) => Some(8),
+        DataType::Decimal128(_, _) | DataType::Interval(_) => Some(16),
+        DataType::Decimal256(_, _) => Some(32),
+        DataType::FixedSizeBinary(n) => Some((*n).max(1) as usize),
+        DataType::Dictionary(_, value_type) => fixed_data_type_width(value_type),
+        _ => None,
     }
 }
 
@@ -548,15 +652,19 @@ mod tests {
     use datafusion::physical_expr::PhysicalSortExpr;
     use datafusion::physical_plan::aggregates::PhysicalGroupBy;
     use datafusion::physical_plan::joins::PartitionMode;
-    use datafusion::physical_plan::statistics::StatisticsContext;
+    use datafusion::physical_plan::projection::ProjectionExpr;
     use datafusion::physical_plan::test::exec::StatisticsExec;
     use datafusion::physical_plan::windows::create_window_expr;
     use datafusion_expr::WindowFrame;
 
     use super::*;
 
-    fn stats_exec(schema: SchemaRef, num_rows: usize, col_stats: Vec<ColumnStatistics>) -> Arc<dyn ExecutionPlan> {
-        let total_byte_size = num_rows * estimated_row_width(&schema);
+    fn stats_exec_with_bytes(
+        schema: SchemaRef,
+        num_rows: usize,
+        total_byte_size: usize,
+        col_stats: Vec<ColumnStatistics>,
+    ) -> Arc<dyn ExecutionPlan> {
         Arc::new(StatisticsExec::new(
             Statistics {
                 num_rows: Precision::Inexact(num_rows),
@@ -565,6 +673,15 @@ mod tests {
             },
             schema.as_ref().clone(),
         ))
+    }
+
+    fn stats_exec(
+        schema: SchemaRef,
+        num_rows: usize,
+        col_stats: Vec<ColumnStatistics>,
+    ) -> Arc<dyn ExecutionPlan> {
+        let total_byte_size = num_rows * estimated_row_width(&schema);
+        stats_exec_with_bytes(schema, num_rows, total_byte_size, col_stats)
     }
 
     #[test]
@@ -576,7 +693,10 @@ mod tests {
         let input = stats_exec(
             Arc::clone(&schema),
             500_000,
-            vec![ColumnStatistics::new_unknown(), ColumnStatistics::new_unknown()],
+            vec![
+                ColumnStatistics::new_unknown(),
+                ColumnStatistics::new_unknown(),
+            ],
         );
 
         let window_expr: Arc<dyn WindowExpr> = create_window_expr(
@@ -584,18 +704,17 @@ mod tests {
             "rank()".to_string(),
             &[],
             &[],
-            &[PhysicalSortExpr::new_default(Arc::new(Column::new("avg_val", 1)))],
+            &[PhysicalSortExpr::new_default(Arc::new(Column::new(
+                "avg_val", 1,
+            )))],
             Arc::new(WindowFrame::new(Some(false))),
             Arc::clone(&schema),
             false,
             false,
             None,
         )?;
-        let window: Arc<dyn ExecutionPlan> = Arc::new(WindowAggExec::try_new(
-            vec![window_expr],
-            input,
-            false,
-        )?);
+        let window: Arc<dyn ExecutionPlan> =
+            Arc::new(WindowAggExec::try_new(vec![window_expr], input, false)?);
 
         // CAST(rank() AS Int32) < 11
         let cast_rank: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
@@ -618,7 +737,158 @@ mod tests {
     }
 
     #[test]
-    fn test_grouped_aggregate_uses_domain_bound_and_reduction() -> Result<()> {
+    fn test_window_rank_filter_skips_unordered_rank() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+        let input = stats_exec(
+            Arc::clone(&schema),
+            100_000,
+            vec![ColumnStatistics::new_unknown()],
+        );
+
+        let window_expr: Arc<dyn WindowExpr> = create_window_expr(
+            &datafusion_expr::WindowFunctionDefinition::WindowUDF(rank_udwf()),
+            "rank()".to_string(),
+            &[],
+            &[],
+            &[],
+            Arc::new(WindowFrame::new(Some(false))),
+            Arc::clone(&schema),
+            false,
+            false,
+            None,
+        )?;
+        let window: Arc<dyn ExecutionPlan> =
+            Arc::new(WindowAggExec::try_new(vec![window_expr], input, false)?);
+        let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("rank()", 1)),
+            Operator::LtEq,
+            Arc::new(Literal::new(ScalarValue::UInt64(Some(10)))),
+        ));
+        let filter: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(predicate, window)?);
+
+        let ctx = StatisticsContext::new_with_registry(sail_statistics_registry());
+        let stats = ctx.compute(filter.as_ref(), &StatisticsArgs::new())?;
+        assert_ne!(stats.num_rows, Precision::Inexact(10));
+        Ok(())
+    }
+
+    #[test]
+    fn test_window_rank_filter_remaps_partition_columns_and_counts_null_partition() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("pk", DataType::Int32, true),
+            Field::new("x", DataType::Int32, false),
+        ]));
+        let mut pk_stats = ColumnStatistics::new_unknown();
+        pk_stats.min_value = Precision::Inexact(ScalarValue::Int32(Some(1)));
+        pk_stats.max_value = Precision::Inexact(ScalarValue::Int32(Some(100)));
+        pk_stats.null_count = Precision::Exact(5);
+
+        let mut x_stats = ColumnStatistics::new_unknown();
+        x_stats.min_value = Precision::Inexact(ScalarValue::Int32(Some(1)));
+        x_stats.max_value = Precision::Inexact(ScalarValue::Int32(Some(1)));
+
+        let input = stats_exec(Arc::clone(&schema), 500_000, vec![pk_stats, x_stats]);
+        let window_expr: Arc<dyn WindowExpr> = create_window_expr(
+            &datafusion_expr::WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+            "row_number()".to_string(),
+            &[],
+            &[Arc::new(Column::new("pk", 0))],
+            &[PhysicalSortExpr::new_default(Arc::new(Column::new("x", 1)))],
+            Arc::new(WindowFrame::new(Some(false))),
+            Arc::clone(&schema),
+            false,
+            false,
+            None,
+        )?;
+        let window: Arc<dyn ExecutionPlan> =
+            Arc::new(WindowAggExec::try_new(vec![window_expr], input, false)?);
+
+        // Intervening projection reorders [pk, x, rn] -> [x, pk, rn].
+        let proj: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            vec![
+                ProjectionExpr::new(Arc::new(Column::new("x", 1)), "x"),
+                ProjectionExpr::new(Arc::new(Column::new("pk", 0)), "pk"),
+                ProjectionExpr::new(Arc::new(Column::new("row_number()", 2)), "rn"),
+            ],
+            window,
+        )?);
+
+        // Conjunct has smaller bound on non-ranking column `x <= 1` AND `rn <= 2`.
+        let pred_x: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("x", 0)),
+            Operator::LtEq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+        ));
+        let pred_rn: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("rn", 2)),
+            Operator::LtEq,
+            Arc::new(Literal::new(ScalarValue::UInt64(Some(2)))),
+        ));
+        let predicate: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(pred_x, Operator::And, pred_rn));
+        let filter: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(predicate, proj)?);
+
+        let ctx = StatisticsContext::new_with_registry(sail_statistics_registry());
+        let stats = ctx.compute(filter.as_ref(), &StatisticsArgs::new())?;
+        // 100 non-null pk values + 1 NULL partition = 101 partitions * 2 rows = 202.
+        assert_eq!(stats.num_rows, Precision::Inexact(202));
+        Ok(())
+    }
+
+    #[test]
+    fn test_window_rank_filter_preserves_large_variable_width_bytes() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("payload", DataType::Utf8, false),
+            Field::new("ord", DataType::Int32, false),
+        ]));
+        // 200,000 rows * 1,024 bytes = ~200 MiB.
+        let input = stats_exec_with_bytes(
+            Arc::clone(&schema),
+            200_000,
+            200_000 * 1_024,
+            vec![
+                ColumnStatistics::new_unknown(),
+                ColumnStatistics::new_unknown(),
+            ],
+        );
+        let window_expr: Arc<dyn WindowExpr> = create_window_expr(
+            &datafusion_expr::WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+            "row_number()".to_string(),
+            &[],
+            &[],
+            &[PhysicalSortExpr::new_default(Arc::new(Column::new(
+                "ord", 1,
+            )))],
+            Arc::new(WindowFrame::new(Some(false))),
+            Arc::clone(&schema),
+            false,
+            false,
+            None,
+        )?;
+        let window: Arc<dyn ExecutionPlan> =
+            Arc::new(WindowAggExec::try_new(vec![window_expr], input, false)?);
+        let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("row_number()", 2)),
+            Operator::LtEq,
+            Arc::new(Literal::new(ScalarValue::UInt64(Some(20_000)))),
+        ));
+        let filter: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(predicate, window)?);
+
+        let ctx = StatisticsContext::new_with_registry(sail_statistics_registry());
+        let stats = ctx.compute(filter.as_ref(), &StatisticsArgs::new())?;
+        assert_eq!(stats.num_rows, Precision::Inexact(20_000));
+        // Scaled byte estimate (~20 MiB) must not be capped down to ~0.8 MiB.
+        assert!(
+            stats
+                .total_byte_size
+                .get_value()
+                .is_some_and(|&b| b >= 15_000_000)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_grouped_aggregate_uses_domain_bound_and_preserves_variable_width_bytes() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("item_sk", DataType::Int32, false),
             Field::new("val", DataType::Int64, false),
@@ -649,6 +919,34 @@ mod tests {
         let stats = ctx.compute(&agg, &StatisticsArgs::new())?;
         assert_eq!(stats.num_rows, Precision::Inexact(1_000));
         assert_eq!(stats.total_byte_size, Precision::Inexact(1_000 * 4));
+
+        // Large variable-width string keys must not be capped by the 32-byte fallback.
+        let str_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]));
+        let str_input = stats_exec_with_bytes(
+            Arc::clone(&str_schema),
+            200_000,
+            200_000 * 1_024,
+            vec![ColumnStatistics::new_unknown()],
+        );
+        let str_group_by = PhysicalGroupBy::new_single(vec![(
+            Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>,
+            "k".to_string(),
+        )]);
+        let str_agg = AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            str_group_by,
+            vec![],
+            vec![],
+            str_input,
+            Arc::clone(&str_schema),
+        )?;
+        let str_stats = ctx.compute(&str_agg, &StatisticsArgs::new())?;
+        assert!(
+            str_stats
+                .total_byte_size
+                .get_value()
+                .is_some_and(|&b| b >= 150_000_000)
+        );
         Ok(())
     }
 
@@ -659,20 +957,24 @@ mod tests {
             Field::new("k", DataType::Int32, false),
             Field::new("v", DataType::Int64, false),
         ]));
-        let left = stats_exec(Arc::clone(&left_schema), 10_000, vec![ColumnStatistics::new_unknown()]);
+        let left = stats_exec(
+            Arc::clone(&left_schema),
+            10_000,
+            vec![ColumnStatistics::new_unknown()],
+        );
         let right = stats_exec(
             Arc::clone(&right_schema),
             100_000,
-            vec![ColumnStatistics::new_unknown(), ColumnStatistics::new_unknown()],
+            vec![
+                ColumnStatistics::new_unknown(),
+                ColumnStatistics::new_unknown(),
+            ],
         );
 
         let join = HashJoinExec::try_new(
             left,
             right,
-            vec![(
-                Arc::new(Column::new("k", 0)),
-                Arc::new(Column::new("k", 0)),
-            )],
+            vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))],
             None,
             &JoinType::Inner,
             None,

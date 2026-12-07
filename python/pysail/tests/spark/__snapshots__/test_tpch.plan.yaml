@@ -458,20 +458,22 @@ data:
             AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1, #0@1 as #0, #8@2 as #8, #12@3 as #12, #11@4 as #11], aggr=[sum(lineitem.#21)]
               RepartitionExec: partitioning=Hash([#1@0, #0@1, #8@2, #12@3, #11@4], 4), input_partitions=4
                 AggregateExec: mode=Partial, gby=[#1@1 as #1, #0@0 as #0, #8@2 as #8, #12@4 as #12, #11@3 as #11], aggr=[sum(lineitem.#21)]
-                  HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#8@2, #49@0)]
-                    ProjectionExec: expr=[_0@0 as #0, _1@1 as #1, _0@2 as #8, _3@3 as #11, _4@4 as #12, _4@5 as #21]
-                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@2, _0@0)], projection=[_0@0, _1@1, _0@2, _3@3, _4@4, _4@6]
-                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _1@1)], projection=[_0@0, _1@1, _0@2, _3@4, _4@5]
+                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#49@0, #8@2)]
+                    CoalescePartitionsExec
+                      ProjectionExec: expr=[#33@0 as #49]
+                        FilterExec: sum(lineitem.#37)@1 > 313.00, projection=[#33@0]
+                          AggregateExec: mode=FinalPartitioned, gby=[#33@0 as #33], aggr=[sum(lineitem.#37)]
+                            RepartitionExec: partitioning=Hash([#33@0], 4), input_partitions=1
+                              AggregateExec: mode=Partial, gby=[#33@0 as #33], aggr=[sum(lineitem.#37)]
+                                ProjectionExec: expr=[_0@0 as #33, _4@1 as #37]
+                                  DataSourceExec: partitions=1, partition_sizes=[1]
+                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                      ProjectionExec: expr=[_0@0 as #0, _1@1 as #1, _0@2 as #8, _3@3 as #11, _4@4 as #12, _4@5 as #21]
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@2, _0@0)], projection=[_0@0, _1@1, _0@2, _3@3, _4@4, _4@6]
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _1@1)], projection=[_0@0, _1@1, _0@2, _3@4, _4@5]
+                            DataSourceExec: partitions=1, partition_sizes=[1]
+                            DataSourceExec: partitions=1, partition_sizes=[1]
                           DataSourceExec: partitions=1, partition_sizes=[1]
-                          DataSourceExec: partitions=1, partition_sizes=[1]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
-                    ProjectionExec: expr=[#33@0 as #49]
-                      FilterExec: sum(lineitem.#37)@1 > 313.00, projection=[#33@0]
-                        AggregateExec: mode=FinalPartitioned, gby=[#33@0 as #33], aggr=[sum(lineitem.#37)]
-                          RepartitionExec: partitioning=Hash([#33@0], 4), input_partitions=1
-                            AggregateExec: mode=Partial, gby=[#33@0 as #33], aggr=[sum(lineitem.#37)]
-                              ProjectionExec: expr=[_0@0 as #33, _4@1 as #37]
-                                DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpch_query_plan[19]"
 data:
