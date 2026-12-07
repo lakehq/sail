@@ -56,6 +56,7 @@ pub(super) struct ParquetWriteTask {
     /// These columns are not written to the files.
     pub(super) partition_columns: Vec<String>,
     pub(super) partition_time_zone: Option<String>,
+    pub(super) partition_ansi_mode: bool,
     pub(super) options: TableParquetOptions,
     /// The ordering that the input is required to have.
     pub(super) ordering: Option<LexOrdering>,
@@ -821,7 +822,7 @@ async fn write_files(
             )
         });
         let router = PartitionRouter::try_new(&input_schema, &task.partition_columns)?
-            .with_session_timezone(session_tz);
+            .with_partition_format(session_tz, task.partition_ansi_mode);
         let schema = Arc::clone(router.file_schema());
         let output = PartitionedWriter::new(
             router,

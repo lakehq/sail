@@ -892,7 +892,12 @@ impl PlanResolver<'_> {
         let mut static_partition_filter = Vec::with_capacity(listing_static_values.len());
         for part in listing_static_values {
             let formatted = if let Some((field, value)) = part {
-                let value = format_partition_scalar_value(&field, &value, Some(&partition_zone))?;
+                let value = format_partition_scalar_value(
+                    &field,
+                    &value,
+                    Some(&partition_zone),
+                    self.config.ansi_mode,
+                )?;
                 if static_overwrite {
                     sink_info
                         .overwrite_static_partition
@@ -956,29 +961,6 @@ impl PlanResolver<'_> {
                 .iter()
                 .map(|field| field.column.clone())
                 .collect();
-            let partition_column_types: Vec<DataType> = partition_columns
-                .iter()
-                .map(|col_name| {
-                    let fields = sink_info.input.schema().fields();
-                    fields
-                        .iter()
-                        .find(|field| field.name() == col_name)
-                        .or_else(|| {
-                            (!self.config.case_sensitive).then(|| {
-                                fields.iter().find(|field| {
-                                    spark_case_insensitive_name_eq(field.name(), col_name)
-                                })
-                            })?
-                        })
-                        .map(|field| field.data_type().clone())
-                        .ok_or_else(|| {
-                            PlanError::invalid(format!(
-                                "partition column '{col_name}' does not exist in schema {}",
-                                sink_info.input.schema()
-                            ))
-                        })
-                })
-                .collect::<PlanResult<_>>()?;
             if static_partition_filter.len() != partition_columns.len() {
                 static_partition_filter = vec![None; partition_columns.len()];
             }
@@ -993,9 +975,6 @@ impl PlanResolver<'_> {
                 table_options: vec![],
                 is_existing_table: is_existing_catalog_table,
                 partition_columns,
-                partition_column_types,
-                ansi_mode: self.config.ansi_mode,
-                session_timezone: partition_zone,
                 static_partition: static_partition_filter,
                 replace_table_json: deferred_replace_table_json,
                 path_glob_filter: None,

@@ -914,6 +914,11 @@ fn registered_file_partition(
         PartitionFileFormat::Inherit | PartitionFileFormat::HiveText
     ) || matches!(&format, PartitionFileFormat::Explicit(fmt) if is_csv_format(fmt));
     CatalogFilePartition {
+        time_zone: sail_catalog::hive_format::partition_time_zone(
+            storage
+                .and_then(|sd| sd.serde_info())
+                .and_then(|serde| serde.parameters()),
+        ),
         read_options: csv_read_options(storage, partition.parameters(), allow_csv_options),
         format,
         location: partition

@@ -384,6 +384,8 @@ impl PartitionFileFormat {
 /// A registered file-table partition. Values follow the table partition column order.
 #[derive(Debug, Clone)]
 pub struct CatalogFilePartition {
+    /// Time zone in the partition storage descriptor for interpreting timestamp values.
+    pub time_zone: Option<String>,
     pub values: Vec<String>,
     pub location: Option<String>,
     pub format: PartitionFileFormat,

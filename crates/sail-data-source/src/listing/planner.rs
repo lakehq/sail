@@ -268,6 +268,14 @@ async fn plan_file_write(
         sort_by,
         partition_time_zone,
     } = node.options();
+    let ansi = session
+        .config()
+        .get_extension::<sail_common_datafusion::session::config::SessionConfigService>()
+        .map(|config| config.get_option("spark.sql.ansi.enabled"))
+        .transpose()?
+        .flatten();
+    let ansi =
+        crate::listing::partition::boolean_option("spark.sql.ansi.enabled", ansi.as_deref(), true)?;
     let table_path = ListingTableUrl::try_new(url.clone(), None)?;
     let object_store_url = table_path.object_store();
     let input_schema = physical_input.schema();
@@ -324,6 +332,11 @@ async fn plan_file_write(
                             ),
                         ));
                     }
+                    args.push(Arc::new(
+                        datafusion::physical_expr::expressions::Literal::new(
+                            datafusion_common::ScalarValue::Boolean(Some(ansi)),
+                        ),
+                    ));
                     Arc::new(ScalarFunctionExpr::try_new(
                         Arc::new(ScalarUDF::from(HivePartitionValue::default())),
                         args,
@@ -378,6 +391,7 @@ async fn plan_file_write(
                 input: physical_input,
                 sink: conf,
                 partition_time_zone: partition_time_zone.clone(),
+                partition_ansi_mode: ansi,
                 sort_order,
                 write_id,
                 overwrite: overwrite.clone(),

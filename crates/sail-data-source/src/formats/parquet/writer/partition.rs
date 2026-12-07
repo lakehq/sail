@@ -72,6 +72,7 @@ pub(super) struct PartitionRouter {
     file_indices: Vec<usize>,
     file_schema: SchemaRef,
     session_timezone: Option<Arc<str>>,
+    ansi_mode: bool,
     converter: Option<RowConverter>,
 }
 
@@ -107,12 +108,18 @@ impl PartitionRouter {
             file_indices,
             file_schema,
             session_timezone: None,
+            ansi_mode: true,
             converter: None,
         })
     }
 
-    pub(super) fn with_session_timezone(mut self, session_timezone: Option<&str>) -> Self {
+    pub(super) fn with_partition_format(
+        mut self,
+        session_timezone: Option<&str>,
+        ansi_mode: bool,
+    ) -> Self {
         self.session_timezone = session_timezone.map(Arc::from);
+        self.ansi_mode = ansi_mode;
         self
     }
 
@@ -274,6 +281,7 @@ impl PartitionRouter {
                     field,
                     values,
                     self.session_timezone.as_deref(),
+                    self.ansi_mode,
                 )
             })
             .collect::<Result<Vec<_>>>()?;

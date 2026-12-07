@@ -7,12 +7,11 @@ pub const DEFAULT_PARTITION_NAME: &str = "__HIVE_DEFAULT_PARTITION__";
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Returns whether an ASCII byte (`< 0x80`) must be `%XX`-escaped in a Hive partition path
-/// segment, matching Spark's `ExternalCatalogUtils.charToEscape` (plus `0x00 -> %00` so NUL
-/// bytes do not fail OS or object-store path validation).
+/// segment, matching Spark `ExternalCatalogUtils.charToEscape`.
 #[inline]
 pub const fn needs_escaping_ascii(b: u8) -> bool {
     match b {
-        0x00..=0x1F
+        0x01..=0x1F
         | 0x7F
         | b'"'
         | b'#'
@@ -35,7 +34,7 @@ pub const fn needs_escaping_ascii(b: u8) -> bool {
 }
 
 /// Escapes a Hive partition column name or value following Spark's
-/// `ExternalCatalogUtils.escapePathName` (plus `0x00 -> %00`).
+/// `ExternalCatalogUtils.escapePathName`.
 /// Non-ASCII Unicode characters (`>= 0x80`) are preserved verbatim.
 pub fn escape_path_name(path: &str) -> Cow<'_, str> {
     let Some(first) = path
@@ -132,7 +131,7 @@ mod tests {
         for b in 0u8..=0x7F {
             let expected = matches!(
                 b,
-                0x00..=0x1F
+                0x01..=0x1F
                     | 0x7F
                     | b'"'
                     | b'#'

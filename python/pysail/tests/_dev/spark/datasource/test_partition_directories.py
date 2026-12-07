@@ -397,3 +397,48 @@ def test_timestamp_overwrite_during_dst_overlap(spark, tmp_path, mode):
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
         spark.conf.set("spark.sql.session.timeZone", zone)
+
+
+@pytest.mark.parametrize("file_format", _FORMATS)
+@pytest.mark.parametrize("ansi", [True, False])
+def test_partition_decimal_format(spark, tmp_path, file_format, ansi):
+    option = "spark.sql.ansi.enabled"
+    previous = spark.conf.get(option)
+    try:
+        spark.conf.set(option, str(ansi).lower())
+        df = spark.sql("""
+            SELECT id, CAST(value AS DECIMAL(10,8)) AS k FROM VALUES
+              (1, '0.00000001'), (2, '0'), (3, '-0.00000010'), (4, '0.00000100') AS t(id, value)
+        """)
+        df.write.partitionBy("k").format(file_format).save(str(tmp_path / "table"))
+        names = ["0.00000001", "0.00000000", "-0.00000010"] if ansi else ["1E-8", "0E-8", "-1.0E-7"]
+        assert partition_directories(tmp_path / "table") == {f"k={name}" for name in [*names, "0.00000100"]}
+    finally:
+        spark.conf.set(option, previous)
+
+
+@pytest.mark.parametrize("file_format", _FORMATS)
+def test_partition_with_nul(spark, tmp_path, file_format):
+    path = tmp_path / "table"
+    df = spark.sql("SELECT 1 AS id, concat('a', chr(0), 'b') AS k")
+    with pytest.raises(Exception, match=r"(?is)(nul|invalid|control character|zero byte|%00)"):
+        df.write.partitionBy("k").format(file_format).save(str(path))
+    assert not partition_directories(path)
+
+
+@pytest.mark.parametrize("ansi", [True, False])
+def test_static_decimal_overwrite(spark, tmp_path, ansi):
+    option = "spark.sql.ansi.enabled"
+    previous = spark.conf.get(option)
+    table = "static_decimal_overwrite"
+    path = tmp_path / "table"
+    try:
+        spark.conf.set(option, str(ansi).lower())
+        spark.sql(f"CREATE TABLE {table} (id INT, k DECIMAL(10,8)) USING parquet PARTITIONED BY (k) LOCATION '{path}'")
+        spark.sql(f"INSERT INTO {table} SELECT 1, CAST('0.00000001' AS DECIMAL(10,8))")
+        spark.sql(f"INSERT OVERWRITE TABLE {table} PARTITION (k=0.00000001) SELECT 2")
+        assert partition_directories(path) == {"k=0.00000001" if ansi else "k=1E-8"}
+        assert spark.read.parquet(str(path)).select("id").collect() == [(2,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+        spark.conf.set(option, previous)

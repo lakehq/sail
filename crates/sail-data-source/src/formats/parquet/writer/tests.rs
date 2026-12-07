@@ -108,6 +108,7 @@ fn test_task(store: Arc<dyn ObjectStore>, partition: usize) -> ParquetWriteTask 
         file_suffix: ".parquet".to_string(),
         partition_columns: vec![],
         partition_time_zone: None,
+        partition_ansi_mode: true,
         options: TableParquetOptions::default(),
         ordering: None,
         write_sorting_columns: false,
@@ -1485,11 +1486,11 @@ async fn test_partition_directory_names() -> Result<()> {
         Some("\u{65e5}\u{672c}"),
         Some("it's: \"{a}[b]^c\\d\"#?*"),
         Some("<y>|`~}"),
-        Some("\u{0}\u{1}\t\n\u{1f}\u{7f}"),
+        Some("\u{1}\t\n\u{1f}\u{7f}"),
         Some("a"),
     ]);
     let mut expected = vec![
-        "table/p=%00%01%09%0A%1F%7F".to_string(),
+        "table/p=%01%09%0A%1F%7F".to_string(),
         "table/p=50%25".to_string(),
         if cfg!(windows) {
             "table/p=%3Cy%3E%7C`~}".to_string()

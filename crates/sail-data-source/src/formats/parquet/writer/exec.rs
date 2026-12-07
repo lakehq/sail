@@ -103,6 +103,7 @@ pub struct ParquetWriteExec {
     write_id: Uuid,
     partition_columns: Vec<String>,
     partition_time_zone: Option<String>,
+    partition_ansi_mode: bool,
     options: TableParquetOptions,
     file_suffix: String,
     ordering: Option<LexOrdering>,
@@ -168,6 +169,7 @@ impl ParquetWriteExec {
             write_id,
             partition_columns,
             partition_time_zone: None,
+            partition_ansi_mode: true,
             options,
             file_suffix,
             ordering,
@@ -188,9 +190,14 @@ impl ParquetWriteExec {
         Ok(self)
     }
 
-    pub fn with_partition_time_zone(mut self, zone: Option<String>) -> Self {
+    pub fn with_partition_format(mut self, zone: Option<String>, ansi_mode: bool) -> Self {
         self.partition_time_zone = zone;
+        self.partition_ansi_mode = ansi_mode;
         self
+    }
+
+    pub fn partition_ansi_mode(&self) -> bool {
+        self.partition_ansi_mode
     }
 
     pub fn partition_time_zone(&self) -> Option<&str> {
@@ -333,7 +340,7 @@ impl ExecutionPlan for ParquetWriteExec {
         plan.require_ordering = require_ordering;
         Ok(Arc::new(
             plan.try_with_schema(Arc::clone(&self.schema))?
-                .with_partition_time_zone(self.partition_time_zone.clone())
+                .with_partition_format(self.partition_time_zone.clone(), self.partition_ansi_mode)
                 .with_max_records_per_file(self.max_records_per_file),
         ))
     }
@@ -365,6 +372,7 @@ impl ExecutionPlan for ParquetWriteExec {
             file_suffix: self.file_suffix.clone(),
             partition_columns: self.partition_columns.clone(),
             partition_time_zone: self.partition_time_zone.clone(),
+            partition_ansi_mode: self.partition_ansi_mode,
             options: self.options.clone(),
             ordering: self.ordering.clone(),
             write_sorting_columns: self.write_sorting_columns,

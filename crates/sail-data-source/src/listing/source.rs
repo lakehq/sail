@@ -166,6 +166,7 @@ pub struct ListingSinkInput {
     pub sink: FileSinkConfig,
     pub sort_order: Option<LexRequirement>,
     pub partition_time_zone: Option<String>,
+    pub partition_ansi_mode: bool,
     /// The identifier of the write, shared by all files that the write produces.
     pub write_id: Uuid,
     /// How the write replaces existing content in the table directory.

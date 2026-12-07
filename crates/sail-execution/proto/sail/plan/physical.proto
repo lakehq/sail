@@ -1114,6 +1114,7 @@ message ParquetWriteExecNode {
   bytes schema = 11;
   uint64 max_records_per_file = 12;
   optional string partition_time_zone = 13;
+  optional bool partition_ansi_mode = 14;
 }
 
 enum FileWriteOverwriteMode {
@@ -1171,9 +1172,7 @@ message CatalogFileCommit {
   repeated CatalogWriteOption table_options = 8;
   bool is_existing_table = 9;
   optional string path_glob_filter = 10;
-  repeated bytes partition_column_types = 11;
-  bool ansi_mode = 12;
-  string session_timezone = 13;
+  reserved 11 to 13;
 }
 
 message StreamCollectorExecNode {

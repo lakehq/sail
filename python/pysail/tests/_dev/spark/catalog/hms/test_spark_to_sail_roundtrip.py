@@ -708,3 +708,14 @@ def test_spark_creates_sail_reads_date_and_binary_parquet(
         (1, "2024-01-02", "00FF10"),
         (2, "2024-01-03", "ABCD"),
     ]
+
+
+def test_registered_timestamp_partition_serde_timezone(jvm_spark, spark, hms_s3_database):
+    table = f"{hms_s3_database}.timestamp_partition_zone"
+    jvm_spark.sql(f"CREATE TABLE {table} (id INT) PARTITIONED BY (k TIMESTAMP) STORED AS PARQUET")
+    jvm_spark.sql(f"INSERT INTO {table} PARTITION (k='2000-01-01 00:00:00') SELECT 1")
+    jvm_spark.sql(
+        f"ALTER TABLE {table} PARTITION (k='2000-01-01 00:00:00') SET SERDEPROPERTIES ('timeZone'='Asia/Tokyo')"
+    )
+    query = f"SELECT id, unix_micros(k) FROM {table}"
+    assert spark.sql(query).collect() == jvm_spark.sql(query).collect() == [(1, 946652400000000)]

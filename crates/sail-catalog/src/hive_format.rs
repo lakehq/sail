@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
+
 use percent_encoding::percent_decode_str;
 
 use crate::error::{CatalogError, CatalogResult};
+
+/// The partition SerDe time zone used by Spark when casting catalog partition values.
+pub fn partition_time_zone(properties: Option<&HashMap<String, String>>) -> Option<String> {
+    properties?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("timeZone"))
+        .map(|(_, value)| value.clone())
+}
 
 fn split_uri_path(location: &str) -> Option<(&str, &str)> {
     let (scheme, rest) = location.split_once(':')?;

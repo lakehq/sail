@@ -224,6 +224,7 @@ pub(crate) fn partition_directory_values_for_field(
     field: &Field,
     values: &ArrayRef,
     session_timezone: Option<&str>,
+    ansi_mode: bool,
 ) -> Result<StringArray> {
     if !can_partition_on(field)
         || !has_valid_array_layout(values.data_type())
@@ -238,11 +239,12 @@ pub(crate) fn partition_directory_values_for_field(
     if let Some(tz) = session_timezone {
         SparkZone::parse(tz)?;
     }
-    format_partition_array(values, field.metadata(), session_timezone, true)
+    format_partition_array(values, field.metadata(), session_timezone, true, ansi_mode)
 }
 
 /// Returns whether `data_type` is a string or binary partition key type whose empty values map to
 /// [`DEFAULT_PARTITION_NAME`].
+#[cfg(test)]
 pub(crate) fn is_string_partition_key(data_type: &DataType) -> bool {
     matches!(
         unwrapped_partition_type(data_type),
@@ -262,6 +264,7 @@ pub fn format_partition_scalar_value(
     field: &Field,
     value: &ScalarValue,
     session_timezone: Option<&str>,
+    ansi_mode: bool,
 ) -> Result<String> {
     let data_type = field.data_type();
     if !can_partition_on(field) {
@@ -271,7 +274,8 @@ pub fn format_partition_scalar_value(
         SparkZone::parse(tz)?;
     }
     let array = value.to_array_of_size(1)?;
-    let names = format_partition_array(&array, field.metadata(), session_timezone, false)?;
+    let names =
+        format_partition_array(&array, field.metadata(), session_timezone, false, ansi_mode)?;
     Ok(names.value(0).to_string())
 }
 
@@ -280,6 +284,7 @@ fn format_run_end_array<R: RunEndIndexType>(
     metadata: &Metadata,
     session_timezone: Option<&str>,
     escape: bool,
+    ansi_mode: bool,
 ) -> Result<StringArray> {
     if unwrapped_partition_type(run_array.values().data_type()) == &DataType::Null {
         return Ok(StringArray::from_iter_values(std::iter::repeat_n(
@@ -291,7 +296,7 @@ fn format_run_end_array<R: RunEndIndexType>(
         .map(|i| run_array.get_physical_index(i) as u64)
         .collect();
     let expanded = take(run_array.values().as_ref(), &indices, None)?;
-    format_partition_array(&expanded, metadata, session_timezone, escape)
+    format_partition_array(&expanded, metadata, session_timezone, escape, ansi_mode)
 }
 
 fn format_string_partition_value(value: Option<&str>, escape: bool) -> Cow<'_, str> {
@@ -359,6 +364,7 @@ fn format_partition_array(
     metadata: &Metadata,
     session_timezone: Option<&str>,
     escape: bool,
+    ansi_mode: bool,
 ) -> Result<StringArray> {
     let len = values.len();
     if len == 0 {
@@ -379,13 +385,13 @@ fn format_partition_array(
             downcast_dictionary_array! {
                 values => {
                     let expanded = take(values.values().as_ref(), values.keys(), None)?;
-                    format_partition_array(&expanded, metadata, session_timezone, escape)
+                    format_partition_array(&expanded, metadata, session_timezone, escape, ansi_mode)
                 }
                 other => internal_err!("expected dictionary partition column, got {other}"),
             }
         }
         DataType::RunEndEncoded(_, _) => downcast_run_array! {
-            values => format_run_end_array(values, metadata, session_timezone, escape),
+            values => format_run_end_array(values, metadata, session_timezone, escape, ansi_mode),
             other => internal_err!("expected run-end encoded partition column, got {other}"),
         },
         DataType::Utf8 => {
@@ -479,6 +485,17 @@ fn format_partition_array(
             let options = FormatOptions::new()
                 .with_display_error(false)
                 .with_timezone(session_timezone);
+            let decimal_scale = match leaf_type {
+                DataType::Decimal32(_, scale)
+                | DataType::Decimal64(_, scale)
+                | DataType::Decimal128(_, scale)
+                | DataType::Decimal256(_, scale)
+                    if !ansi_mode =>
+                {
+                    Some(*scale)
+                }
+                _ => None,
+            };
             let formatter = ArrayFormatter::try_new(values.as_ref(), &options)?;
             let mut builder = StringBuilder::with_capacity(len, len * 16);
             let mut scratch = String::with_capacity(32);
@@ -493,12 +510,36 @@ fn format_partition_array(
                             "partition value at row {row} of type {leaf_type} is out of range"
                         );
                     }
-                    builder.append_value(format_string_partition_value(Some(&scratch), escape));
+                    let text = decimal_scale.map_or(Cow::Borrowed(scratch.as_str()), |scale| {
+                        java_decimal_string(&scratch, scale)
+                    });
+                    builder.append_value(format_string_partition_value(Some(&text), escape));
                 }
             }
             Ok(builder.finish())
         }
     }
+}
+
+/// Java BigDecimal.toString uses scientific notation for negative scales and adjusted
+/// exponents below -6. The unscaled digits retain their trailing zeros.
+fn java_decimal_string(plain: &str, scale: i8) -> Cow<'_, str> {
+    let magnitude = plain.trim_start_matches('-');
+    let digits = if scale < 0 {
+        &magnitude[..magnitude
+            .len()
+            .saturating_sub(usize::from(scale.unsigned_abs()))]
+    } else if scale > 6 && magnitude.starts_with("0.000000") {
+        magnitude[2..].trim_start_matches('0')
+    } else {
+        return Cow::Borrowed(plain);
+    };
+    let digits = if digits.is_empty() { "0" } else { digits };
+    let (first, rest) = digits.split_at(1);
+    let exponent = digits.len() as i32 - 1 - i32::from(scale);
+    let sign = if plain.starts_with('-') { "-" } else { "" };
+    let point = if rest.is_empty() { "" } else { "." };
+    Cow::Owned(format!("{sign}{first}{point}{rest}E{exponent:+}"))
 }
 
 fn format_qualified_interval_array(
@@ -568,7 +609,11 @@ impl Default for HivePartitionValue {
     fn default() -> Self {
         Self {
             signature: Signature::one_of(
-                vec![TypeSignature::Any(1), TypeSignature::Any(2)],
+                vec![
+                    TypeSignature::Any(1),
+                    TypeSignature::Any(2),
+                    TypeSignature::Any(3),
+                ],
                 Volatility::Stable,
             ),
         }
@@ -621,12 +666,19 @@ impl ScalarUDFImpl for HivePartitionValue {
             .first()
             .ok_or_else(|| internal_datafusion_err!("missing partition field"))?;
         let values = arg.clone().into_array(args.number_rows)?;
+        let (extra, ansi_mode) = match extra {
+            [
+                rest @ ..,
+                ColumnarValue::Scalar(ScalarValue::Boolean(Some(ansi))),
+            ] => (rest, *ansi),
+            rest => (rest, true),
+        };
         let session_tz = match extra {
             [] => spark_session_time_zone(&args.config_options),
             [ColumnarValue::Scalar(ScalarValue::Utf8(Some(tz)))] => Some(tz.as_str()),
             _ => return internal_err!("expected a literal partition time zone"),
         };
-        let names = partition_directory_values_for_field(field, &values, session_tz)?;
+        let names = partition_directory_values_for_field(field, &values, session_tz, ansi_mode)?;
         Ok(ColumnarValue::Array(Arc::new(names)))
     }
 }
@@ -725,7 +777,7 @@ mod tests {
 
     fn partition_directory_values(data_type: &DataType, values: &ArrayRef) -> Result<StringArray> {
         let field = Field::new("", data_type.clone(), true);
-        partition_directory_values_for_field(&field, values, None)
+        partition_directory_values_for_field(&field, values, None, true)
     }
 
     fn names(values: ArrayRef) -> Result<Vec<String>> {
@@ -846,7 +898,7 @@ mod tests {
         );
         let tz_arr: ArrayRef = Arc::new(timestamps.with_timezone("UTC"));
         let tz_override =
-            partition_directory_values_for_field(&tz_field, &tz_arr, Some("+05:30:15"))?;
+            partition_directory_values_for_field(&tz_field, &tz_arr, Some("+05:30:15"), true)?;
         assert_eq!(
             tz_override.iter().flatten().collect::<Vec<_>>(),
             vec![format!("1970-01-01{space}05%3A30%3A16.5").as_str(), default,]
@@ -864,7 +916,7 @@ mod tests {
             .metadata_mut()
             .insert(SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), meta);
         let ym_arr: ArrayRef = Arc::new(IntervalYearMonthArray::from(vec![Some(24), None]));
-        let ym_formatted = partition_directory_values_for_field(&ym_field, &ym_arr, None)?;
+        let ym_formatted = partition_directory_values_for_field(&ym_field, &ym_arr, None, true)?;
         assert_eq!(
             ym_formatted.iter().flatten().collect::<Vec<_>>(),
             vec![
