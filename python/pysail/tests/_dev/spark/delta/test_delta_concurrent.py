@@ -4,9 +4,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import pytest
-
-pytest.skip("flaky tests", allow_module_level=True)
+from pyspark.errors import PySparkException
 
 
 def test_delta_concurrent_initial_consistent_metadata(spark, tmp_path):
@@ -127,3 +125,73 @@ def test_delta_concurrent_blind_append_succeeds(spark, tmp_path):
     log_files = sorted(p.name for p in log_dir.glob("*.json"))
     # Expect one log per successful commit (initial create + each writer).
     assert len(log_files) == num_writers + 1
+
+
+def test_delta_concurrent_disjoint_partition_deletes_succeed(spark, tmp_path):
+    """Concurrent DELETE statements targeting disjoint partitions should both succeed."""
+
+    delta_path = tmp_path / "delta_concurrent_disjoint_deletes"
+    table_name = "delta_concurrent_disjoint_deletes_t"
+    location = str(delta_path).replace("'", "''")
+
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id INT, p INT)
+        USING delta
+        PARTITIONED BY (p)
+        LOCATION '{location}'
+        """
+    )
+    try:
+        spark.sql(
+            f"INSERT INTO {table_name} VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 3)"
+        )
+
+        errors = []
+
+        def delete_partition(p_val: int):
+            spark.sql(f"DELETE FROM {table_name} WHERE p = {p_val}")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {pool.submit(delete_partition, p): p for p in (1, 2)}
+            for future, p_val in futures.items():
+                try:
+                    future.result()
+                except Exception as exc:  # noqa: BLE001
+                    errors.append((p_val, exc))
+
+        assert errors == [], f"Disjoint partition DELETEs failed: {errors}"
+        rows = spark.sql(f"SELECT id, p FROM {table_name} ORDER BY id").collect()
+        assert [(r.id, r.p) for r in rows] == [(5, 3)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_delta_commit_info_records_isolation_level_and_read_version(spark, tmp_path):
+    """Delta commits should record readVersion and isolationLevel in commitInfo."""
+
+    delta_path = tmp_path / "delta_isolation_commit_info"
+    table_name = "delta_isolation_commit_info_t"
+    location = str(delta_path).replace("'", "''")
+
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (id INT, p INT)
+        USING delta
+        PARTITIONED BY (p)
+        LOCATION '{location}'
+        TBLPROPERTIES ('delta.isolationLevel' = 'WriteSerializable')
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 1), (2, 2)")
+        log_file = Path(delta_path) / "_delta_log" / "00000000000000000001.json"
+        actions = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+        commit_info = next(a["commitInfo"] for a in actions if "commitInfo" in a)
+        assert commit_info["readVersion"] == 0
+        assert commit_info["isolationLevel"] == "WriteSerializable"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+

@@ -11,7 +11,6 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
 use crate::catalog_managed::catalog_managed_delta_table;
 use crate::delta_log::{LogStoreRef, StorageConfig};
-use crate::physical_plan::DeltaCommitExec;
 use crate::snapshot::{DeltaSnapshot, DeltaSnapshotConfig};
 use crate::spec::{CommitAction, DeltaOperation};
 use crate::table::{
@@ -813,26 +812,20 @@ pub(crate) async fn commit(
         })?,
     };
     let coordinator = DeltaCatalogCommitCoordinator::new(ctx, lakehouse.catalog_table());
-    let latest = coordinator.latest_table_version(lakehouse, &table).await?;
-    let staged = CommitBuilder::from(commit_properties)
-        .with_actions(actions.clone())
-        .build(Some(snapshot), log_store.clone(), operation)
-        .into_staged_commit_future_with_catalog_latest_version(latest)
-        .await
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let backfilled =
-        DeltaCommitExec::latest_published_backfilled_version(&log_store, staged.version - 1)
-            .await?;
-    // An uncertain catalog response must retain the staged file for reconciliation.
+    let table_url = snapshot.table_url().clone();
     coordinator
-        .commit_staged(lakehouse, &table, &staged, &actions, backfilled)
+        .commit_with_conflict_resolution(
+            lakehouse,
+            &table,
+            &table_url,
+            &log_store,
+            snapshot,
+            actions,
+            operation,
+            commit_properties,
+            None,
+        )
         .await?;
-    if let Err(error) = DeltaCommitExec::publish_staged_commit(&log_store, &staged).await {
-        log::warn!(
-            "Failed to publish ratified Delta ALTER commit {}: {error}",
-            staged.version
-        );
-    }
     Ok(())
 }
 

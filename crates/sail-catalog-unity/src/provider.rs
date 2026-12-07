@@ -930,6 +930,14 @@ impl CatalogProvider for UnityCatalogProvider {
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_IMPLEMENTED) => Err(
                 CatalogError::NotSupported(format!("Unity Catalog Delta commit endpoint: {e}")),
             ),
+            Err(e) if e.status().is_some_and(|s| s.is_server_error()) => {
+                Ok(LakehouseCommitOutcome::StateUnknown {
+                    message: format!("Unity Catalog Delta commit returned server error: {e}"),
+                })
+            }
+            Err(e) if e.status().is_none() => Ok(LakehouseCommitOutcome::StateUnknown {
+                message: format!("Unity Catalog Delta commit transport error: {e}"),
+            }),
             Err(e) => Err(CatalogError::External(format!(
                 "Failed to commit Delta table to Unity Catalog: {e}"
             ))),

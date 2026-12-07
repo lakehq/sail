@@ -36,15 +36,25 @@ use crate::spec::{
 };
 pub use crate::spec::{CommitConflictError, TransactionError};
 use crate::table::DeltaSnapshot;
-use crate::transaction::conflict_checker::{TransactionInfo, WinningCommitSummary};
+pub use crate::transaction::conflict_checker::CommitReadScope;
+pub(crate) use crate::transaction::conflict_checker::{
+    ConflictChecker, TransactionInfo, WinningCommitSummary, effective_isolation_level,
+};
 
 mod conflict_checker;
 mod protocol;
 
-use conflict_checker::ConflictChecker;
 pub use protocol::INSTANCE as PROTOCOL;
 
 pub(crate) const DEFAULT_RETRIES: usize = 15;
+
+pub(crate) async fn commit_retry_backoff(attempt_number: usize) {
+    let shift = attempt_number.saturating_sub(1).min(5) as u32;
+    let base_ms = 5u64.saturating_mul(1u64 << shift);
+    let jitter_ms = (Uuid::new_v4().as_u128() as u64) % base_ms.max(1);
+    let sleep_ms = base_ms.saturating_add(jitter_ms).min(250);
+    tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+}
 
 #[derive(Default, Debug, PartialEq, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -750,6 +760,7 @@ fn finalized_commit_info(actions: &mut [CommitAction]) -> &mut crate::spec::Comm
 
 fn finalize_attempt_actions(
     base_actions: &[CommitAction],
+    operation: &DeltaOperation,
     read_snapshot: Option<&Arc<DeltaSnapshot>>,
     version: i64,
     previous_commit_timestamp: Option<i64>,
@@ -769,6 +780,14 @@ fn finalize_attempt_actions(
         read_snapshot.map(|snapshot| snapshot.metadata()),
         &finalized_actions_as_actions,
     );
+    let table_isolation_level = effective_protocol_and_metadata
+        .as_ref()
+        .map(|(_, metadata)| {
+            crate::spec::TableProperties::from(metadata.configuration().iter()).isolation_level()
+        })
+        .unwrap_or_default();
+    let commit_isolation_level =
+        effective_isolation_level(&finalized_actions, operation, table_isolation_level);
     let new_in_commit_timestamps_enabled = effective_protocol_and_metadata
         .as_ref()
         .map(|(protocol, metadata)| {
@@ -782,6 +801,8 @@ fn finalize_attempt_actions(
     {
         let commit_info = finalized_commit_info(&mut finalized_actions);
         commit_info.timestamp = Some(now_ms);
+        commit_info.read_version = read_snapshot.map(|snapshot| snapshot.version());
+        commit_info.isolation_level = Some(commit_isolation_level);
         commit_info.info.remove("inCommitTimestamp");
         if new_in_commit_timestamps_enabled {
             let min_timestamp = previous_commit_timestamp
@@ -1150,6 +1171,7 @@ pub struct CommitBuilder {
     app_transaction: Vec<Transaction>,
     user_metadata: Option<String>,
     max_retries: usize,
+    read_scope: Option<CommitReadScope>,
     post_commit_hook: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
     operation_id: Uuid,
@@ -1164,6 +1186,7 @@ impl Default for CommitBuilder {
             app_transaction: Vec::new(),
             user_metadata: None,
             max_retries: DEFAULT_RETRIES,
+            read_scope: None,
             post_commit_hook: None,
             post_commit_hook_handler: None,
             operation_id: Uuid::new_v4(),
@@ -1178,6 +1201,12 @@ impl CommitBuilder {
     /// `CheckpointMetadata`) are rejected at compile time.
     pub fn with_actions(mut self, actions: Vec<CommitAction>) -> Self {
         self.actions = actions;
+        self
+    }
+
+    /// Explicitly specify the read scope used for optimistic concurrency conflict detection.
+    pub fn with_read_scope(mut self, read_scope: CommitReadScope) -> Self {
+        self.read_scope = Some(read_scope);
         self
     }
 
@@ -1229,10 +1258,14 @@ impl CommitBuilder {
             self.app_transaction,
             self.user_metadata,
         );
+        let read_scope = self
+            .read_scope
+            .unwrap_or_else(|| CommitReadScope::infer(&data.actions, &data.operation));
         PreCommit {
             log_store,
             table_data,
             max_retries: self.max_retries,
+            read_scope,
             data,
             post_commit_hook: self.post_commit_hook,
             post_commit_hook_handler: self.post_commit_hook_handler,
@@ -1247,6 +1280,7 @@ pub struct PreCommit {
     table_data: Option<Arc<DeltaSnapshot>>,
     data: CommitData,
     max_retries: usize,
+    read_scope: CommitReadScope,
     post_commit_hook: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
     operation_id: Uuid,
@@ -1288,6 +1322,7 @@ impl PreCommit {
                 log_store: this.log_store,
                 table_data: this.table_data,
                 max_retries: this.max_retries,
+                read_scope: this.read_scope,
                 data: this.data,
                 post_commit: this.post_commit_hook,
                 post_commit_hook_handler: this.post_commit_hook_handler,
@@ -1317,6 +1352,7 @@ pub struct PreparedCommit {
     data: CommitData,
     table_data: Option<Arc<DeltaSnapshot>>,
     max_retries: usize,
+    read_scope: CommitReadScope,
     post_commit: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
     operation_id: Uuid,
@@ -1347,24 +1383,11 @@ impl std::future::IntoFuture for PreparedCommit {
                 CommitAction::Metadata(m) => Some(m.clone()),
                 _ => None,
             });
-            let current_is_blind_append = local_actions
-                .iter()
-                .find_map(|action| match action {
-                    CommitAction::CommitInfo(info) => info.is_blind_append,
-                    _ => None,
-                })
-                .unwrap_or(false);
-            // OPTIMIZE can reuse completed rewrites after checking intervening commits.
-            let effective_max_retries = if creation_intent
-                || current_is_blind_append
-                || matches!(this.data.operation, DeltaOperation::Optimize { .. })
-            {
-                this.max_retries
-            } else {
-                0
-            };
+            let effective_max_retries = this.max_retries;
             let total_retries = effective_max_retries + 1;
 
+            let mut read_scope = this.read_scope;
+            let initial_read_snapshot: Option<Arc<DeltaSnapshot>> = this.table_data.clone();
             let mut read_snapshot: Option<Arc<DeltaSnapshot>> = this.table_data.clone();
             let mut creation_actions_stripped = false;
             for attempt_number in 1..=total_retries {
@@ -1454,6 +1477,7 @@ impl std::future::IntoFuture for PreparedCommit {
                                         info.is_blind_append = Some(true);
                                     }
                                 }
+                                read_scope = CommitReadScope::None;
                                 creation_actions_stripped = true;
                             }
                         }
@@ -1472,6 +1496,9 @@ impl std::future::IntoFuture for PreparedCommit {
                                 snapshot.version() + 1,
                                 this.log_store.name()
                             );
+                            let conflict_snapshot = initial_read_snapshot
+                                .as_deref()
+                                .unwrap_or(snapshot.as_ref());
                             // Need to check for conflicts with each version between the read_snapshot and the latest
                             for v in (snapshot.version() + 1)..=latest_version {
                                 let summary = WinningCommitSummary::try_new(
@@ -1481,9 +1508,9 @@ impl std::future::IntoFuture for PreparedCommit {
                                 )
                                 .await?;
                                 let transaction_info = TransactionInfo::try_new(
-                                    snapshot,
+                                    conflict_snapshot,
                                     &local_actions,
-                                    this.data.operation.read_whole_table(),
+                                    &read_scope,
                                 )?;
                                 let conflict_checker = ConflictChecker::new(
                                     transaction_info,
@@ -1513,6 +1540,7 @@ impl std::future::IntoFuture for PreparedCommit {
                         .await?;
                 let finalized_actions = finalize_attempt_actions(
                     &local_actions,
+                    &this.data.operation,
                     read_snapshot.as_ref(),
                     version,
                     previous_commit_timestamp,
@@ -1555,7 +1583,10 @@ impl std::future::IntoFuture for PreparedCommit {
                         this.log_store
                             .abort_commit_entry(version, commit_or_bytes, this.operation_id)
                             .await?;
-                        error!("The transaction {version} already exists, will retry!");
+                        warn!("The transaction {version} already exists, will retry (attempt {attempt_number}/{total_retries})!");
+                        if attempt_number < total_retries {
+                            commit_retry_backoff(attempt_number).await;
+                        }
                         continue;
                     }
                     Err(err) => {
@@ -1621,6 +1652,7 @@ impl PreparedCommit {
                     .await?;
             let mut finalized_actions = finalize_attempt_actions(
                 &local_actions,
+                &this.data.operation,
                 read_snapshot.as_ref(),
                 version,
                 previous_commit_timestamp,
@@ -2136,6 +2168,7 @@ pub struct CatalogManagedStagedCommit {
     pub file_modification_timestamp: i64,
     pub in_commit_timestamp: i64,
     pub staged_path: object_store::path::Path,
+    #[expect(dead_code)]
     pub metrics: CommitMetrics,
 }
 impl std::future::IntoFuture for PostCommit {
@@ -3107,9 +3140,9 @@ mod tests {
             } else {
                 assert!(matches!(
                     result,
-                    Err(DeltaError::Transaction(
-                        TransactionError::MaxCommitAttempts(0)
-                    ))
+                    Err(DeltaError::Transaction(TransactionError::CommitConflict(
+                        CommitConflictError::ConcurrentAppend
+                    )))
                 ));
                 version
             };
@@ -3380,7 +3413,7 @@ mod tests {
                     .map(Action::from)
                     .collect::<Vec<_>>()
             );
-            let compatible = case.starts_with("append-");
+            let compatible = case.starts_with("append-") || case == "delete-disjoint";
             let result = prepared.await;
             if compatible {
                 let finalized = result.unwrap().await.unwrap();
@@ -3418,7 +3451,7 @@ mod tests {
             let mut expected_adds = match case {
                 "delete" => vec![second.clone(), other.clone()],
                 "overwrite" => vec![second.clone(), other.clone(), business.clone()],
-                "delete-disjoint" => vec![first.clone(), second.clone()],
+                "delete-disjoint" => vec![compacted.clone()],
                 _ => vec![compacted.clone(), other.clone(), business.clone()],
             };
             expected_adds.sort_by(|a, b| a.path.cmp(&b.path));
@@ -3717,16 +3750,17 @@ mod tests {
             &HashMap::new(),
         )?;
         let upgrade_metadata = test_metadata([("delta.enableInCommitTimestamps", "true")]);
+        let upgrade_operation = DeltaOperation::Write {
+            mode: SaveMode::Append,
+            partition_by: None,
+            predicate: None,
+        };
         let base_actions = CommitData::new(
             vec![
                 CommitAction::Protocol(upgrade_protocol),
                 CommitAction::Metadata(upgrade_metadata),
             ],
-            DeltaOperation::Write {
-                mode: SaveMode::Append,
-                partition_by: None,
-                predicate: None,
-            },
+            upgrade_operation.clone(),
             HashMap::new(),
             OperationMetrics::default(),
             vec![],
@@ -3736,6 +3770,7 @@ mod tests {
 
         let finalized_actions = finalize_attempt_actions(
             &base_actions,
+            &upgrade_operation,
             created.snapshot.as_ref(),
             1,
             Some(previous_timestamp),
