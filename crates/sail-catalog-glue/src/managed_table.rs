@@ -29,12 +29,23 @@ pub(crate) fn apply_alter_table_input(
         let storage = input.storage_descriptor.as_mut().ok_or_else(|| {
             CatalogError::InvalidArgument("Missing Glue storage descriptor".into())
         })?;
+        let location = if crate::iceberg::is_iceberg_parameters(input.parameters.as_ref()) {
+            location.clone()
+        } else {
+            sail_catalog::hive_format::hadoop_storage_location(location.clone())
+        };
         storage.location = Some(location.clone());
         if let Some(serde) = storage.serde_info.as_mut()
             && let Some(parameters) = serde.parameters.as_mut()
-            && parameters.contains_key("path")
         {
-            parameters.insert("path".into(), location.clone());
+            let path_keys: Vec<String> = parameters
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case("path"))
+                .cloned()
+                .collect();
+            for key in path_keys {
+                parameters.insert(key, location.clone());
+            }
         }
         return Ok(());
     }
@@ -287,7 +298,7 @@ fn replace_columns_with_partitions(
 
     use crate::data_type::arrow_to_glue_type;
     let mut columns = Vec::new();
-    let mut partitions = Vec::new();
+    let mut partition_slots: Vec<Option<Column>> = vec![None; partition_names.len()];
     for field in updated.fields() {
         let column = Column::builder()
             .name(field.name())
@@ -303,15 +314,16 @@ fn replace_columns_with_partitions(
             ))
             .build()
             .map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
-        if partition_names
+        if let Some(index) = partition_names
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(field.name()))
+            .position(|name| name.eq_ignore_ascii_case(field.name()))
         {
-            partitions.push(column);
+            partition_slots[index] = Some(column);
         } else {
             columns.push(column);
         }
     }
+    let partitions = partition_slots.into_iter().flatten().collect();
     let storage = input
         .storage_descriptor
         .as_mut()
@@ -388,6 +400,73 @@ mod tests {
         assert_eq!(
             parameters.get("metadata_location"),
             Some(&"s3://warehouse/items/metadata/00002-new.metadata.json".to_string())
+        );
+    }
+
+    #[test]
+    fn test_apply_alter_table_set_location_converts_hive_url_and_preserves_iceberg_url() {
+        let mut hive_input = aws_sdk_glue::types::TableInput::builder()
+            .name("hive_t")
+            .storage_descriptor(
+                aws_sdk_glue::types::StorageDescriptor::builder()
+                    .location("file:///tmp/old")
+                    .serde_info(
+                        aws_sdk_glue::types::SerDeInfo::builder()
+                            .set_parameters(Some(HashMap::from([(
+                                "path".to_string(),
+                                "file:///tmp/old".to_string(),
+                            )])))
+                            .build(),
+                    )
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        super::apply_alter_table_input(
+            "default",
+            "hive_t",
+            &mut hive_input,
+            AlterTableOptions::SetLocation {
+                location: "file:///tmp/space%20here".to_string(),
+            },
+        )
+        .unwrap();
+        let hive_sd = hive_input.storage_descriptor().unwrap();
+        assert_eq!(hive_sd.location(), Some("file:///tmp/space here"));
+        assert_eq!(
+            hive_sd
+                .serde_info()
+                .and_then(|s| s.parameters())
+                .and_then(|p| p.get("path"))
+                .map(String::as_str),
+            Some("file:///tmp/space here")
+        );
+
+        let mut iceberg_input = aws_sdk_glue::types::TableInput::builder()
+            .name("ice_t")
+            .storage_descriptor(
+                aws_sdk_glue::types::StorageDescriptor::builder()
+                    .location("file:///tmp/old")
+                    .build(),
+            )
+            .set_parameters(Some(HashMap::from([(
+                "table_type".to_string(),
+                "ICEBERG".to_string(),
+            )])))
+            .build()
+            .unwrap();
+        super::apply_alter_table_input(
+            "default",
+            "ice_t",
+            &mut iceberg_input,
+            AlterTableOptions::SetLocation {
+                location: "file:///tmp/space%20here".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            iceberg_input.storage_descriptor().unwrap().location(),
+            Some("file:///tmp/space%20here")
         );
     }
 }

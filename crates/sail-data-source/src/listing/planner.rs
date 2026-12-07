@@ -57,11 +57,15 @@ use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_physical_plan::barrier::BarrierExec;
 use uuid::Uuid;
 
+use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::delete::FileDeleteExec;
 use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
 use crate::listing::source::{ListingScanInput, ListingSinkInput};
+use crate::listing::staged_commit::{
+    StagedFileWriteCommitExec, StagedFileWriteExec, staging_directory_path,
+};
 use crate::listing::table::ListingTableSource;
 use crate::listing::utils::{
     has_hidden_path_component, in_partition_directories, is_direct_input, is_metadata_file,
@@ -259,20 +263,37 @@ async fn plan_file_write(
         format,
         url,
         overwrite,
+        catalog_commit,
         partition_by,
         sort_by,
     } = node.options();
     let table_path = ListingTableUrl::try_new(url.clone(), None)?;
     let object_store_url = table_path.object_store();
-    // We do not need to specify the exact data type for partition columns,
-    // since the type is inferred from the record batch during writing.
+    let input_schema = physical_input.schema();
+    // Partition column names are already resolved using the session case-sensitivity setting
+    // during logical planning. Keep exact names in the declared partition_by order.
     let table_partition_cols = partition_by
         .iter()
-        .map(|field| (field.column.clone(), DataType::Null))
-        .collect::<Vec<_>>();
+        .map(|field| {
+            if input_schema.index_of(&field.column).is_err() {
+                return datafusion_common::plan_err!(
+                    "partition column '{}' does not exist in schema {}",
+                    field.column,
+                    input_schema
+                );
+            }
+            Ok((field.column.clone(), DataType::Null))
+        })
+        .collect::<datafusion_common::Result<Vec<_>>>()?;
     // The file sink of DataFusion takes the values of the partition columns
     // as the strings that it writes in the names of the partition directories.
     let writes_table_directory = format.writes_table_directory();
+    let use_staged_commit = !writes_table_directory
+        && (catalog_commit.is_some()
+            || matches!(
+                overwrite,
+                FileWriteOverwriteMode::Static { .. } | FileWriteOverwriteMode::Dynamic
+            ));
     // Partition columns reach the DataFusion file sink as strings, which keep no ordering, so only
     // an unpartitioned input hands its ordering on. Formats that write the table directory keep
     // the order themselves.
@@ -307,11 +328,29 @@ async fn plan_file_write(
             .collect::<datafusion_common::Result<Vec<_>>>()?;
         Arc::new(ProjectionExec::try_new(exprs, physical_input)?)
     };
+    let write_id = Uuid::new_v4();
+    let staging_dir = staging_directory_path(table_path.prefix(), &write_id);
+    let (sink_url, sink_table_path) = if use_staged_commit {
+        let mut staged_url = url.clone();
+        let staging_name = staging_dir.filename().unwrap_or_default().to_string();
+        {
+            let mut segments = staged_url.path_segments_mut().map_err(|_| {
+                datafusion_common::plan_datafusion_err!("invalid output URL: {url}")
+            })?;
+            segments.pop_if_empty();
+            segments.push(&staging_name);
+            segments.push("");
+        }
+        let staged_listing = ListingTableUrl::try_new(staged_url.clone(), None)?;
+        (staged_url, staged_listing)
+    } else {
+        (url.clone(), table_path.clone())
+    };
     let conf = FileSinkConfig {
-        original_url: url.to_string(),
+        original_url: sink_url.to_string(),
         object_store_url: object_store_url.clone(),
         file_group: Default::default(),
-        table_paths: vec![table_path.clone()],
+        table_paths: vec![sink_table_path],
         output_schema: physical_input.schema(),
         table_partition_cols,
         insert_op: InsertOp::Append,
@@ -322,7 +361,6 @@ async fn plan_file_write(
     // Without a bucket sort, the DataFusion file sink keeps the order of its input in each file.
     let sort_order = create_sort_order(session, sort_by.clone(), logical_input.schema())?
         .or_else(|| input_ordering.map(Into::into));
-    let write_id = Uuid::new_v4();
     let plan = format
         .sink(
             session,
@@ -331,7 +369,8 @@ async fn plan_file_write(
                 sink: conf,
                 sort_order,
                 write_id,
-                overwrite: *overwrite,
+                overwrite: overwrite.clone(),
+                catalog_commit: catalog_commit.clone(),
             },
         )
         .await?;
@@ -340,7 +379,21 @@ async fn plan_file_write(
     } else {
         Arc::new(HivePartitionWriteExec::new(plan))
     };
-    if *overwrite && !writes_table_directory {
+    if use_staged_commit {
+        let staged_writer = Arc::new(StagedFileWriteExec::new(
+            plan,
+            object_store_url.clone(),
+            staging_dir,
+        ));
+        Ok(Arc::new(StagedFileWriteCommitExec::new(
+            staged_writer,
+            object_store_url,
+            table_path.prefix().clone(),
+            write_id,
+            overwrite.clone(),
+            catalog_commit.clone(),
+        )))
+    } else if matches!(overwrite, FileWriteOverwriteMode::Full) && !writes_table_directory {
         let delete = Arc::new(FileDeleteExec::new(
             object_store_url,
             table_path.prefix().clone(),

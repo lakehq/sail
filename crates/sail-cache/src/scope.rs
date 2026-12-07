@@ -309,11 +309,23 @@ impl ListingCacheInvalidation {
         object_store_url: ObjectStoreUrl,
         prefix: Path,
     ) -> Option<Self> {
+        Self::from_targets(context, vec![(object_store_url, prefix)])
+    }
+
+    /// Captures the listing cache invalidation handle for multiple `(object_store_url, prefix)`
+    /// targets, or returns `None` when no file listing cache is configured or `targets` is empty.
+    pub fn from_targets(
+        context: &TaskContext,
+        targets: Vec<(ObjectStoreUrl, Path)>,
+    ) -> Option<Self> {
+        if targets.is_empty() {
+            return None;
+        }
         let target = ListingCacheTarget::resolve(context)?;
         Some(Self {
             target,
             session_id: context.session_id(),
-            targets: Arc::from([(object_store_url, prefix)]),
+            targets: Arc::from(targets),
         })
     }
 

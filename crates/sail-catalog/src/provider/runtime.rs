@@ -143,10 +143,17 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
     ) -> CatalogResult<TableStatus> {
         let database = database.clone();
         let table = table.to_string();
-        self.run_write("create_table", move |inner| async move {
-            inner.create_table(&database, &table, options).await
-        })
-        .await
+        if options.mode.is_replace() {
+            self.run_commit(move |inner| async move {
+                inner.create_table(&database, &table, options).await
+            })
+            .await
+        } else {
+            self.run_write("create_table", move |inner| async move {
+                inner.create_table(&database, &table, options).await
+            })
+            .await
+        }
     }
 
     async fn register_iceberg_table(
@@ -296,6 +303,10 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
+    fn tracks_file_partitions(&self) -> bool {
+        self.inner.tracks_file_partitions()
+    }
+
     async fn list_file_partitions(
         &self,
         database: &Namespace,
@@ -308,6 +319,40 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.run_read("list_file_partitions", move |inner| async move {
             inner
                 .list_file_partitions(&database, &table, &partition_values)
+                .await
+        })
+        .await
+    }
+
+    async fn create_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partitions: Vec<super::CreateFilePartitionOptions>,
+        if_not_exists: bool,
+    ) -> CatalogResult<()> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_write("create_file_partitions", move |inner| async move {
+            inner
+                .create_file_partitions(&database, &table, partitions, if_not_exists)
+                .await
+        })
+        .await
+    }
+
+    async fn drop_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: Vec<Vec<String>>,
+        if_exists: bool,
+    ) -> CatalogResult<()> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_write("drop_file_partitions", move |inner| async move {
+            inner
+                .drop_file_partitions(&database, &table, partition_values, if_exists)
                 .await
         })
         .await

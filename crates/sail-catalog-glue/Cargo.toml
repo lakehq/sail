@@ -22,4 +22,5 @@ aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
 aws-sdk-glue = { workspace = true }
 aws-smithy-types = { workspace = true }
+regex = { workspace = true }
 tokio = { workspace = true }
