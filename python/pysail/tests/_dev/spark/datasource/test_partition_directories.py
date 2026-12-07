@@ -313,6 +313,8 @@ def test_selective_scan_skips_malformed_sibling(spark, tmp_path):
     [
         ("k=1/s=ok", "k=2/s=", "id INT, k INT, s STRING", "Empty partition column value"),
         ("k=1", "k=2/=extra", "id INT, k INT", "Empty partition column name"),
+        ("k=1", "=extra", "id INT, k INT", "Empty partition column name"),
+        ("k=1/s=ok", "k=2/=extra", "id INT, k INT, s STRING", "Empty partition column name"),
     ],
 )
 def test_selective_scan_skips_malformed_partition_component(

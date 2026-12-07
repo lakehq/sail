@@ -202,6 +202,29 @@ async fn matching_partition_prefixes(
         .collect()
 }
 
+/// Check Hive directory components relative to this input, excluding the file name.
+pub(super) fn validate_partition_directory(table: &ListingTableUrl, path: &Path) -> Result<()> {
+    let Some(segments) = table.strip_prefix(path) else {
+        return Ok(());
+    };
+    let mut segments = segments.peekable();
+    while let Some(part) = segments.next() {
+        if segments.peek().is_none() {
+            break;
+        }
+        match part.split_once('=') {
+            Some(("", _)) => {
+                return datafusion_common::plan_err!("Empty partition column name in {path}");
+            }
+            Some((_, "")) => {
+                return datafusion_common::plan_err!("Empty partition column value in {path}");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Returns `Ok(None)` when the file is not inside a valid partition path
 /// (e.g. a stale file in the table root directory), as there is no value to
 /// assign for non-partitioned files.
@@ -218,7 +241,15 @@ fn try_into_partitioned_file(
     options: &BasePathOptions,
     null_partition_name: &str,
 ) -> Result<Option<PartitionedFile>> {
-    let cols = partition_fields.iter().map(|field| field.name().as_str());
+    let directory = validate_partition_directory(table_path, &object_meta.location);
+    // A malformed layout may omit one of the declared names. Match only the leading
+    // predicates first, so a selected file reports its error even if its layout is incomplete.
+    let fields = if directory.is_err() {
+        &partition_fields[..equalities.len()]
+    } else {
+        partition_fields
+    };
+    let cols = fields.iter().map(|field| field.name().as_str());
     let parsed = parse_partitions_for_path(table_path, &object_meta.location, cols);
 
     let Some(parsed) = parsed else {
@@ -237,6 +268,7 @@ fn try_into_partitioned_file(
         partition_values.push(value);
     }
 
+    directory?;
     let mut pf: PartitionedFile = object_meta.into();
     pf.partition_values = partition_values.into_iter().collect::<Result<_>>()?;
     pf.table_reference.clone_from(table_path.get_table_ref());

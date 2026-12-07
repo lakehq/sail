@@ -215,21 +215,16 @@ fn partition_path<'a>(
         let mut directories = parts.collect::<Vec<_>>();
         directories.pop();
         let mut columns = Vec::new();
-        let mut has_unnamed_key = false;
         for (name, value) in directories
             .into_iter()
             .filter_map(|part| part.split_once('='))
         {
             if name.is_empty() {
-                has_unnamed_key = true;
-            } else {
-                columns.push((unescape_path_name(name), value));
+                // A malformed directory cannot determine the partition schema.
+                // Report it if the scan selects a file below it.
+                return Ok(None);
             }
-        }
-        // A path with only unnamed keys contributes no evidence about the table schema.
-        // Validate unnamed components when the ordinary scan selects the file.
-        if columns.is_empty() && has_unnamed_key {
-            return Ok(None);
+            columns.push((unescape_path_name(name), value));
         }
         return Ok(Some(PartitionPath { base: "", columns }));
     };

@@ -58,7 +58,9 @@ use uuid::Uuid;
 
 use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::delete::FileDeleteExec;
-use crate::listing::helpers::{filter_partitioned_file, pruned_partition_list_with_fields};
+use crate::listing::helpers::{
+    filter_partitioned_file, pruned_partition_list_with_fields, validate_partition_directory,
+};
 use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
@@ -723,18 +725,10 @@ async fn list_files_for_scan<'a>(
                         filter_partitioned_file(file, predicate, schema)
                     })
                     .boxed()
-            } else if !source.config().recursive_file_lookup {
+            } else if listing_fields.is_empty() && !source.config().recursive_file_lookup {
                 files
                     .and_then(move |file| async move {
-                        let path = &file.object_meta.location;
-                        if let Some(segments) = table_path.strip_prefix(path) {
-                            let mut segments = segments.peekable();
-                            while let Some(dir) = segments.next() {
-                                if dir.starts_with('=') && segments.peek().is_some() {
-                                    return plan_err!("Empty partition column name in {path}");
-                                }
-                            }
-                        }
+                        validate_partition_directory(table_path, &file.object_meta.location)?;
                         Ok(file)
                     })
                     .boxed()
