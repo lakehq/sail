@@ -872,11 +872,20 @@ pub(super) fn parse_partition_value(
         return ScalarValue::Binary(Some(unescape_path_bytes(value))).cast_to(ty);
     }
     let result = parse_text_partition_value(unescape_path_name(value), field, time_zone);
-    if legacy_arrow_values && (ty.is_numeric() || *ty == DataType::Boolean) {
-        // Ordinary listing scans previously used Arrow casts, which also accept padded
-        // integers and boolean aliases. basePath follows Spark partition validation.
+    if legacy_arrow_values && (ty.is_primitive() || *ty == DataType::Boolean) {
+        // Ordinary listings historically used Arrow casts for primitives, including compact
+        // dates, padded integers, and boolean aliases. basePath uses Spark validation.
         result.or_else(|error| {
-            ScalarValue::try_from_string(unescape_path_name(value).into_owned(), ty).or(Err(error))
+            let text = unescape_path_name(value).into_owned();
+            if let (DataType::Timestamp(unit, Some(_)), Some(zone)) = (ty, time_zone) {
+                let local_type =
+                    DataType::Timestamp(*unit, Some(arrow_timezone_label(zone).as_ref().into()));
+                ScalarValue::try_from_string(text, &local_type)
+                    .and_then(|v| v.cast_to(ty))
+                    .or(Err(error))
+            } else {
+                ScalarValue::try_from_string(text, ty).or(Err(error))
+            }
         })
     } else {
         result
@@ -1148,6 +1157,17 @@ mod tests {
             Err(datafusion_common::DataFusionError::Plan(message))
                 if message.contains("Conflicting partition directory structures")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_time_partition_accepts_arrow_ticks() -> Result<()> {
+        let field = Field::new("k", DataType::Time64(TimeUnit::Microsecond), true);
+        assert_eq!(
+            parse_partition_value("1000000", &field, None, true)?,
+            ScalarValue::Time64Microsecond(Some(1_000_000))
+        );
+        assert!(parse_partition_value("1000000", &field, None, false).is_err());
         Ok(())
     }
 

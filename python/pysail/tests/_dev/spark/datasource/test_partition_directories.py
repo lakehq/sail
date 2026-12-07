@@ -424,3 +424,17 @@ def test_overwrite_legacy_numeric_partitions(spark, tmp_path, ty, token, value, 
     row.write.mode("overwrite").option("partitionOverwriteMode", "dynamic").partitionBy("k").json(str(tmp_path))
     expected = [(1, value), (2, 1)] if survives else [(2, 1)]
     assert sorted(reader.json(str(tmp_path)).collect()) == expected
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Ordinary Sail scans accept compact Arrow dates")
+def test_legacy_date_partition(spark, tmp_path):
+    directory = tmp_path / "k=20240102"
+    directory.mkdir()
+    (directory / "part.json").write_text('{"id":1}', encoding="utf-8")
+    reader = spark.read.schema("id INT, k DATE")
+    df = reader.json(str(tmp_path))
+    assert df.collect() == [(1, datetime.date(2024, 1, 2))]
+    assert df.where("k = DATE '2024-01-02'").collect() == [(1, datetime.date(2024, 1, 2))]
+    row = spark.sql("SELECT 2 AS id, DATE '2024-01-02' AS k")
+    row.write.mode("overwrite").option("partitionOverwriteMode", "dynamic").partitionBy("k").json(str(tmp_path))
+    assert reader.json(str(tmp_path)).collect() == [(2, datetime.date(2024, 1, 2))]
