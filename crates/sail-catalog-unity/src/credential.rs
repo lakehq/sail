@@ -15,8 +15,9 @@ use reqwest::{Client, Method, Response};
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::openapi::{
-    MAX_ERROR_MESSAGE_BODY_LENGTH, collect_url_secrets, read_error_body, sanitize_reqwest_error,
-    sanitize_url, scrub_text_with_raw_secrets, scrub_text_with_secrets,
+    PreparedErrorResponse, SensitiveSecret, extend_raw_secrets, extend_url_secrets,
+    non_empty_json_str, prepare_error_response, read_error_body, sanitize_reqwest_error,
+    sanitize_url, scrub_text_with_secrets, truncate_error_message,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -139,30 +140,62 @@ struct TokenResponse {
     expires_in: u64,
 }
 
+fn collect_oauth_secrets(endpoints: &[&str], raw_secrets: &[&str]) -> Vec<SensitiveSecret> {
+    let mut secrets = Vec::new();
+    for &endpoint in endpoints {
+        extend_url_secrets(endpoint, &mut secrets);
+    }
+    extend_raw_secrets(raw_secrets, &mut secrets);
+    secrets
+}
+
+fn replace_unsanitized_endpoints(text: &str, endpoints: &[&str]) -> String {
+    let mut sanitized = text.to_string();
+    for &endpoint in endpoints {
+        let safe = sanitize_url(endpoint);
+        if safe != endpoint {
+            sanitized = sanitized.replace(endpoint, &safe);
+        }
+    }
+    sanitized
+}
+
 fn scrub_oauth_text(text: &str, endpoints: &[&str], raw_secrets: &[&str]) -> String {
-    let mut scrubbed = text.to_string();
-    for endpoint in endpoints {
-        let sanitized = sanitize_url(endpoint);
-        if sanitized != *endpoint {
-            scrubbed = scrubbed.replace(endpoint, &sanitized);
-        }
-        if let Ok(url) = reqwest::Url::parse(endpoint) {
-            let url_secrets = collect_url_secrets(&url);
-            if !url_secrets.is_empty() {
-                scrubbed = scrub_text_with_secrets(&scrubbed, &url_secrets);
-            }
-        }
-    }
-    scrubbed = scrub_text_with_raw_secrets(&scrubbed, raw_secrets);
-    if scrubbed.len() > MAX_ERROR_MESSAGE_BODY_LENGTH {
-        let mut end = MAX_ERROR_MESSAGE_BODY_LENGTH;
-        while end > 0 && !scrubbed.is_char_boundary(end) {
-            end = end.saturating_sub(1);
-        }
-        scrubbed.truncate(end);
-        scrubbed.push_str("...");
-    }
-    scrubbed
+    let scrubbed = replace_unsanitized_endpoints(text, endpoints);
+    let secrets = collect_oauth_secrets(endpoints, raw_secrets);
+    let scrubbed = scrub_text_with_secrets(&scrubbed, &secrets);
+    truncate_error_message(&scrubbed)
+}
+
+fn format_oauth_error_summary(
+    prepared: &PreparedErrorResponse,
+    endpoints: &[&str],
+) -> Option<String> {
+    let object = prepared
+        .sanitized_json
+        .as_ref()
+        .and_then(serde_json::Value::as_object);
+
+    let error_code = object
+        .and_then(|obj| non_empty_json_str(obj.get("error")))
+        .or(prepared.error_type.as_deref())
+        .or_else(|| {
+            object.and_then(|obj| {
+                non_empty_json_str(obj.get("error").and_then(|error| error.get("code")))
+                    .or_else(|| non_empty_json_str(obj.get("error_code")))
+            })
+        });
+    let message = prepared.message.as_deref();
+
+    let combined = match (error_code, message) {
+        (Some(code), Some(msg)) if code != msg => format!("{code}: {msg}"),
+        (Some(code), _) => code.to_string(),
+        (None, Some(msg)) => msg.to_string(),
+        (None, None) => return None,
+    };
+
+    let sanitized = replace_unsanitized_endpoints(&combined, endpoints);
+    Some(truncate_error_message(&sanitized))
 }
 
 fn token_request_error(
@@ -182,14 +215,14 @@ async fn non200_or_json<T: DeserializeOwned>(
 ) -> CatalogResult<T> {
     let status = response.status();
     let response_url = response.url().as_str().to_string();
+    let endpoints = [endpoint_url, response_url.as_str()];
     if !status.is_success() {
         let body = read_error_body(response).await;
-        let raw = String::from_utf8_lossy(&body);
-        let scrubbed = scrub_oauth_text(raw.trim(), &[endpoint_url, &response_url], raw_secrets);
-        let detail = if scrubbed.is_empty() {
-            format!("OAuth token request failed with status {status}")
-        } else {
-            format!("OAuth token request failed with status {status}: {scrubbed}")
+        let secrets = collect_oauth_secrets(&endpoints, raw_secrets);
+        let prepared = prepare_error_response(&body, false, &secrets);
+        let detail = match format_oauth_error_summary(&prepared, &endpoints) {
+            Some(summary) => format!("OAuth token request failed with status {status}: {summary}"),
+            None => format!("OAuth token request failed with status {status}"),
         };
         return Err(match status {
             reqwest::StatusCode::UNAUTHORIZED => CatalogError::Unauthorized(detail),
@@ -200,7 +233,8 @@ async fn non200_or_json<T: DeserializeOwned>(
     }
     let bytes = response.bytes().await.map_err(|e| {
         let e = sanitize_reqwest_error(e);
-        CatalogError::External(format!("Failed to read token response: {e}"))
+        let message = scrub_oauth_text(&e.to_string(), &endpoints, raw_secrets);
+        CatalogError::External(format!("Failed to read token response: {message}"))
     })?;
     serde_json::from_slice(&bytes)
         .map_err(|_| CatalogError::External(TOKEN_PARSE_ERROR_MESSAGE.to_string()))
@@ -453,10 +487,8 @@ impl TokenCredential for AzureCliCredential {
                 })
             }
             Ok(az_output) => {
-                let message = scrub_text_with_raw_secrets(
-                    String::from_utf8_lossy(&az_output.stderr).trim(),
-                    &[],
-                );
+                let message =
+                    scrub_oauth_text(String::from_utf8_lossy(&az_output.stderr).trim(), &[], &[]);
                 Err(CatalogError::External(format!("Azure CLI: {message}")))
             }
             Err(e) => match e.kind() {

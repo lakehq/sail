@@ -2763,6 +2763,313 @@ def test_unity_oauth_credential_errors_preserve_invalid_argument_kind(
         )
 
 
+def test_unity_oauth_error_scrubs_json_escaped_secrets_and_omits_raw_non_json_bodies(
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    unity_catalog_initialized: None,
+    tmp_path: Path,
+) -> None:
+    """OAuth non-2xx JSON responses decode JSON escapes (including \\uXXXX, ensure_ascii, and
+    surrogate pairs) before scrubbing secrets across literal, single/double percent-encoded
+    (upper & lower hex), partial safe-set, and form-urlencoded forms across Workspace OAuth,
+    Azure IMDS (including short URL userinfo), and Workload Identity, while omitting raw
+    non-JSON bodies from Spark Connect errors."""
+    del unity_catalog_initialized
+    _require_v1(unity_uses_delta_api)
+    proxy = UnityFaultProxy(unity_rest_url)
+    try:
+        catalog_list = f'[{{name="sail", type="unity", uri="{proxy.url_for()}", default_catalog="{DEFAULT_CATALOG}"}}]'
+
+        # 1. Workspace OAuth: raw, single %XX, partial urllib.parse.quote (/ unescaped),
+        #    uppercase & lowercase double-percent (%252B/%252b), JSON \uXXXX escapes,
+        #    nested error.type/error.message, and non-JSON 502 HTML body omission.
+        json_error_body = (
+            b'{"error":"invalid_client","error_description":'
+            b'"raw=OAuth+Cl1ent/Secr3t=XYZ789 '
+            b"pct=OAuth%2BCl1ent%2FSecr3t%3DXYZ789 "
+            b"partial=OAuth%2BCl1ent/Secr3t%3DXYZ789 "
+            b"dbl_up=OAuth%252BCl1ent%252FSecr3t%253DXYZ789 "
+            b"dbl_lo=OAuth%252bCl1ent%252fSecr3t%253dXYZ789 "
+            b"uni=\\u004fAuth\\u002bCl1ent\\/Secr3t\\u003dXYZ789 "
+            b'plain_uni=\\u004fAuth+Cl1ent/Secr3t=XYZ789",'
+            b'"extra_secret":"\\u004fAuth+Cl1ent/Secr3t=XYZ789"}'
+        )
+        proxy.add_rule(
+            FaultRule(
+                route_tag="",
+                method="POST",
+                path_predicate=lambda p: urlsplit(p).path == "/oidc/v1/token",
+                action="respond",
+                status=401,
+                body=json_error_body,
+                remaining=None,
+            )
+        )
+        with (
+            isolated_spark_connect_server(
+                mode="local",
+                envs={
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                    "SAIL_CATALOG__LIST": catalog_list,
+                    "DATABRICKS_HOST": proxy.origin_url,
+                    "DATABRICKS_CLIENT_ID": "cid_1",
+                    "DATABRICKS_CLIENT_SECRET": "OAuth+Cl1ent/Secr3t=XYZ789",
+                    "UNITY_ALLOW_HTTP_URL": "true",
+                },
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            with pytest.raises(Exception, match="invalid_client") as exc_json:
+                spark.sql("SHOW SCHEMAS").collect()
+            msg_json = str(exc_json.value)
+            assert "401 Unauthorized" in msg_json, msg_json
+            assert "[REDACTED]" in msg_json, msg_json
+            for forbidden in (
+                "OAuth+Cl1ent/Secr3t=XYZ789",
+                "Cl1ent",
+                "Secr3t",
+                "XYZ789",
+                "\\u004f",
+                "extra_secret",
+            ):
+                assert forbidden not in msg_json, f"leaked {forbidden!r} in: {msg_json}"
+
+            # Nested `{"error": {"type": ..., "message": ...}}` format.
+            proxy.reset()
+            proxy.add_rule(
+                FaultRule(
+                    route_tag="",
+                    method="POST",
+                    path_predicate=lambda p: urlsplit(p).path == "/oidc/v1/token",
+                    action="respond",
+                    status=401,
+                    body=(
+                        b'{"error":{"type":"UnauthorizedException",'
+                        b'"message":"nested \\u004fAuth+Cl1ent/Secr3t=XYZ789"}}'
+                    ),
+                    remaining=None,
+                )
+            )
+            with pytest.raises(Exception, match="UnauthorizedException") as exc_nested:
+                spark.sql("SHOW SCHEMAS").collect()
+            msg_nested = str(exc_nested.value)
+            assert "401 Unauthorized" in msg_nested, msg_nested
+            assert "[REDACTED]" in msg_nested, msg_nested
+            for forbidden in ("Cl1ent", "Secr3t", "XYZ789", "\\u004f"):
+                assert forbidden not in msg_nested, f"leaked {forbidden!r} in: {msg_nested}"
+
+            # Non-JSON HTML error body on the same OAuth endpoint must omit raw body text.
+            proxy.reset()
+            proxy.add_rule(
+                FaultRule(
+                    route_tag="",
+                    method="POST",
+                    path_predicate=lambda p: urlsplit(p).path == "/oidc/v1/token",
+                    action="respond",
+                    status=502,
+                    body=(
+                        b"<html><body>gateway failed OAuth+Cl1ent/Secr3t=XYZ789 "
+                        b"\\u004fAuth+Cl1ent/Secr3t=XYZ789</body></html>"
+                    ),
+                    remaining=None,
+                )
+            )
+            with pytest.raises(Exception, match="502 Bad Gateway") as exc_html:
+                spark.sql("SHOW SCHEMAS").collect()
+            msg_html = str(exc_html.value)
+            for forbidden in ("<html>", "gateway failed", "Cl1ent", "Secr3t", "XYZ789", "\\u004f"):
+                assert forbidden not in msg_html, f"leaked {forbidden!r} in: {msg_html}"
+
+        # 2. Non-ASCII ensure_ascii (\u00e9), HTML single-quote (\u0027), and astral surrogate
+        #    pair (\uD83D\uDD11) plus double-percent UTF-8 lowercase (%25c3%25a9).
+        proxy.reset()
+        proxy.add_rule(
+            FaultRule(
+                route_tag="",
+                method="POST",
+                path_predicate=lambda p: urlsplit(p).path == "/oidc/v1/token",
+                action="respond",
+                status=401,
+                body=(
+                    b'{"error":"invalid_client","error_description":'
+                    b'"uni=caf\\u00e9\\u0027Secr3t\\uD83D\\uDD11\\u002b99 '
+                    b'dbl=caf%25c3%25a9%2527Secr3t%25f0%259f%2594%2591%252b99"}'
+                ),
+                remaining=None,
+            )
+        )
+        with (
+            isolated_spark_connect_server(
+                mode="local",
+                envs={
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                    "SAIL_CATALOG__LIST": catalog_list,
+                    "DATABRICKS_HOST": proxy.origin_url,
+                    "DATABRICKS_CLIENT_ID": "cid_unicode",
+                    "DATABRICKS_CLIENT_SECRET": "café'Secr3t🔑+99",
+                    "UNITY_ALLOW_HTTP_URL": "true",
+                },
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            with pytest.raises(Exception, match="invalid_client") as exc_uni:
+                spark.sql("SHOW SCHEMAS").collect()
+            msg_uni = str(exc_uni.value)
+            assert "401 Unauthorized" in msg_uni, msg_uni
+            assert "[REDACTED]" in msg_uni, msg_uni
+            for forbidden in ("café", "caf\\u00e9", "Secr3t", "🔑", "+99", "\\u0027", "\\uD83D"):
+                assert forbidden not in msg_uni, f"leaked {forbidden!r} in: {msg_uni}"
+
+        # 3. Space-containing secret form-encoded (`my+secret%2B1`) and double-encoded
+        #    (`my%2Bsecret%252B1`).
+        proxy.reset()
+        proxy.add_rule(
+            FaultRule(
+                route_tag="",
+                method="POST",
+                path_predicate=lambda p: urlsplit(p).path == "/oidc/v1/token",
+                action="respond",
+                status=401,
+                body=(
+                    b'{"error":"invalid_client","error_description":'
+                    b'"form=my+secret%2B1 dbl=my%2Bsecret%252B1 lo=my%2bsecret%252b1"}'
+                ),
+                remaining=None,
+            )
+        )
+        with (
+            isolated_spark_connect_server(
+                mode="local",
+                envs={
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                    "SAIL_CATALOG__LIST": catalog_list,
+                    "DATABRICKS_HOST": proxy.origin_url,
+                    "DATABRICKS_CLIENT_ID": "cid_space",
+                    "DATABRICKS_CLIENT_SECRET": "my secret+1",
+                    "UNITY_ALLOW_HTTP_URL": "true",
+                },
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            with pytest.raises(Exception, match="invalid_client") as exc_space:
+                spark.sql("SHOW SCHEMAS").collect()
+            msg_space = str(exc_space.value)
+            assert "401 Unauthorized" in msg_space, msg_space
+            assert "[REDACTED]" in msg_space, msg_space
+            for forbidden in ("my secret", "my+secret", "my%2Bsecret", "my%2bsecret", "secret"):
+                assert forbidden not in msg_space, f"leaked {forbidden!r} in: {msg_space}"
+
+        # 4. Azure IMDS: \uXXXX-escaped x-identity-header + short URL userinfo (`a:b@`)
+        #    + Azure ARM nested `error.code` + 502 HTML omission.
+        msi_endpoint = f"http://a:b@127.0.0.1:{proxy.port}/metadata/identity/oauth2/token"
+        proxy.reset()
+        proxy.add_rule(
+            FaultRule(
+                route_tag="",
+                method="GET",
+                path_predicate=lambda p: urlsplit(p).path == "/metadata/identity/oauth2/token",
+                action="respond",
+                status=401,
+                body=(
+                    b'{"error":{"code":"AuthorizationFailed","message":'
+                    b'"hdr=\\u004dsi\\u002bHead\\/Secr3t\\u003dABC123 '
+                    b"dbl=Msi%252bHead%252fSecr3t%253dABC123 "
+                    b"url=http://a:b@127.0.0.1:" + str(proxy.port).encode("ascii") + b'/metadata/trunc"}}'
+                ),
+                remaining=None,
+            )
+        )
+        with (
+            isolated_spark_connect_server(
+                mode="local",
+                envs={
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                    "SAIL_CATALOG__LIST": catalog_list,
+                    "UNITY_MSI_ENDPOINT": msi_endpoint,
+                    "UNITY_CLIENT_ID": "cid_msi",
+                    "IDENTITY_HEADER": "Msi+Head/Secr3t=ABC123",
+                    "UNITY_ALLOW_HTTP_URL": "true",
+                },
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            with pytest.raises(Exception, match="AuthorizationFailed") as exc_msi:
+                spark.sql("SHOW SCHEMAS").collect()
+            msg_msi = str(exc_msi.value)
+            assert "401 Unauthorized" in msg_msi, msg_msi
+            assert "[REDACTED]" in msg_msi, msg_msi
+            for forbidden in ("Msi", "Head", "Secr3t", "ABC123", "\\u004d", "a:b@", "//a:b"):
+                assert forbidden not in msg_msi, f"leaked {forbidden!r} in: {msg_msi}"
+
+            proxy.reset()
+            proxy.add_rule(
+                FaultRule(
+                    route_tag="",
+                    method="GET",
+                    path_predicate=lambda p: urlsplit(p).path == "/metadata/identity/oauth2/token",
+                    action="respond",
+                    status=502,
+                    body=b"<html><body>imds error Msi+Head/Secr3t=ABC123 http://a:b@127.0.0.1</body></html>",
+                    remaining=None,
+                )
+            )
+            with pytest.raises(Exception, match="502 Bad Gateway") as exc_msi_html:
+                spark.sql("SHOW SCHEMAS").collect()
+            msg_msi_html = str(exc_msi_html.value)
+            for forbidden in ("<html>", "imds error", "Msi", "Secr3t", "ABC123", "a:b@"):
+                assert forbidden not in msg_msi_html, f"leaked {forbidden!r} in: {msg_msi_html}"
+
+        # 5. Workload Identity: federated token file with trailing newline echoed with
+        #    \uXXXX and lowercase double-percent escapes.
+        token_file = tmp_path / "federated_token"
+        token_file.write_text("Jwt+Ass3rt/Tok=XYZ999\n", encoding="utf-8")
+        proxy.reset()
+        proxy.add_rule(
+            FaultRule(
+                route_tag="",
+                method="POST",
+                path_predicate=lambda p: urlsplit(p).path == "/tenant-wi/oauth2/v2.0/token",
+                action="respond",
+                status=400,
+                body=(
+                    b'{"error":"invalid_client","error_description":'
+                    b'"uni=\\u004awt\\u002bAss3rt\\/Tok\\u003dXYZ999 '
+                    b'dbl=Jwt%252bAss3rt%252fTok%253dXYZ999"}'
+                ),
+                remaining=None,
+            )
+        )
+        with (
+            isolated_spark_connect_server(
+                mode="local",
+                envs={
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                    "SAIL_CATALOG__LIST": catalog_list,
+                    "UNITY_CLIENT_ID": "cid_wi",
+                    "UNITY_FEDERATED_TOKEN_FILE": str(token_file),
+                    "UNITY_AUTHORITY_ID": "tenant-wi",
+                    "UNITY_AUTHORITY_HOST": proxy.origin_url,
+                    "UNITY_ALLOW_HTTP_URL": "true",
+                },
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+            with pytest.raises(Exception, match="invalid_client") as exc_wi:
+                spark.sql("SHOW SCHEMAS").collect()
+            msg_wi = str(exc_wi.value)
+            assert "400 Bad Request" in msg_wi, msg_wi
+            assert "[REDACTED]" in msg_wi, msg_wi
+            for forbidden in ("Jwt", "Ass3rt", "XYZ999", "\\u004a"):
+                assert forbidden not in msg_wi, f"leaked {forbidden!r} in: {msg_wi}"
+    finally:
+        proxy.close()
+
+
 def test_unity_user_agent_env_precedence_and_refused_hint(
     unity_rest_url: str,
     unity_uses_delta_api: bool,  # noqa: FBT001
