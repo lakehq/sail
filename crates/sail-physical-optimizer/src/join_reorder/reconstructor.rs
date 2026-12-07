@@ -565,6 +565,7 @@ impl<'a> PlanReconstructor<'a> {
         // Build join filter for non-equi conditions
         let join_filter = self.build_join_filter(
             edge_indices,
+            join_type,
             &left_map,
             &right_map,
             &left_plan,
@@ -746,9 +747,11 @@ impl<'a> PlanReconstructor<'a> {
     }
 
     /// Builds join filter for non-equi conditions from edge information.
+    #[expect(clippy::too_many_arguments)]
     fn build_join_filter(
         &mut self,
         edge_indices: &[usize],
+        join_type: JoinType,
         left_map: &ColumnMap,
         right_map: &ColumnMap,
         left_plan: &Arc<dyn ExecutionPlan>,
@@ -780,8 +783,8 @@ impl<'a> PlanReconstructor<'a> {
                     // Check if all required relations are available in current join set
                     if required.is_subset(&current_join_set) {
                         non_equi_filters.push(pred);
-                    } else {
-                        // Store filters that can't be applied yet
+                    } else if join_type == JoinType::Inner {
+                        // Store inner-join filters that can't be applied yet
                         log::trace!(
                             "JoinReorder: Deferring filter application - required relations: {:?}, current join set: {:?}",
                             required.iter().collect::<Vec<_>>(),
@@ -791,48 +794,57 @@ impl<'a> PlanReconstructor<'a> {
                             expr: pred,
                             required_relations: required,
                         });
+                    } else {
+                        return Err(DataFusionError::Internal(format!(
+                            "JoinReorder: non-inner ({:?}) join filter requires relations {:?} not in {:?}",
+                            join_type, required, current_join_set
+                        )));
                     }
                 }
             }
         }
 
-        // Second, check if any pending filters can now be applied
-        let mut applicable_pending = Vec::new();
-        let mut remaining_pending = Vec::new();
+        // Second, check if any pending inner-join filters can now be applied.
+        // Only attach deferred inner filters to Inner joins; attaching them to a Left/Right/Semi/Anti
+        // join would change their semantics from a post-join filter to an ON-clause predicate.
+        if join_type == JoinType::Inner {
+            let mut applicable_pending = Vec::new();
+            let mut remaining_pending = Vec::new();
 
-        for pending in std::mem::take(&mut self.pending_filters) {
-            if pending.required_relations.is_subset(&current_join_set) {
-                // This pending filter can now be applied
-                log::trace!(
-                    "JoinReorder: Applying previously deferred filter - required relations: {:?}",
-                    pending.required_relations.iter().collect::<Vec<_>>()
-                );
-                let rewritten_pred = self
-                    .rewrite_pending_filter_for_current_join(
-                        &pending.expr,
-                        left_map,
-                        right_map,
-                        left_plan,
-                        right_plan,
-                    )
-                    .map_err(|e| {
-                        DataFusionError::Internal(format!(
-                            "JoinReorder: failed to rewrite pending filter for required relations {:?}: {e}",
-                            pending.required_relations.iter().collect::<Vec<_>>()
-                        ))
-                    })?;
-                applicable_pending.push(rewritten_pred);
-            } else {
-                // Keep in pending list
-                remaining_pending.push(pending);
+            for pending in std::mem::take(&mut self.pending_filters) {
+                if pending.required_relations.is_subset(&current_join_set) {
+                    // This pending filter can now be applied
+                    log::trace!(
+                        "JoinReorder: Applying previously deferred filter - required relations: {:?}",
+                        pending.required_relations.iter().collect::<Vec<_>>()
+                    );
+                    let rewritten_pred = self
+                        .rewrite_pending_filter_for_current_join(
+                            &pending.expr,
+                            left_map,
+                            right_map,
+                            left_plan,
+                            right_plan,
+                        )
+                        .map_err(|e| {
+                            DataFusionError::Internal(format!(
+                                "JoinReorder: failed to rewrite pending filter for required relations {:?}: {e}",
+                                pending.required_relations.iter().collect::<Vec<_>>()
+                            ))
+                        })?;
+                    applicable_pending.push(rewritten_pred);
+                } else {
+                    // Keep in pending list
+                    remaining_pending.push(pending);
+                }
             }
+
+            // Restore the remaining pending filters
+            self.pending_filters = remaining_pending;
+
+            // Add applicable pending filters
+            non_equi_filters.extend(applicable_pending);
         }
-
-        // Restore the remaining pending filters
-        self.pending_filters = remaining_pending;
-
-        // Add applicable pending filters
-        non_equi_filters.extend(applicable_pending);
 
         if non_equi_filters.is_empty() {
             return Ok(None);
@@ -1950,6 +1962,7 @@ mod tests {
         let mut reconstructor = PlanReconstructor::new(&dp_table, &graph);
         let res = reconstructor.build_join_filter(
             &[0],
+            JoinType::Inner,
             &left_map,
             &right_map,
             &left_plan,

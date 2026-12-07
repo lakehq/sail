@@ -6,7 +6,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::stats::Precision;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::Operator;
+use datafusion::logical_expr::{JoinType, Operator};
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::physical_expr::expressions::BinaryExpr;
 use log::trace;
@@ -777,6 +777,44 @@ impl CardinalityEstimator {
         // Gather the referenced equivalence sets in a stable order for floating-point multiplication.
         let used_equiv_sets = self.edge_equiv_sets(edge);
         self.tdom_for_equiv_sets(min_base_card, &used_equiv_sets)
+    }
+
+    /// Estimate join cardinality for a specific split and join type (used by PlanEnumerator).
+    pub fn estimate_join_cardinality_for_type(
+        &mut self,
+        left_set: JoinSet,
+        right_set: JoinSet,
+        left_card: f64,
+        right_card: f64,
+        join_type: JoinType,
+    ) -> f64 {
+        let inner = self.estimate_join_cardinality(left_set, right_set, left_card, right_card);
+        match join_type {
+            JoinType::Inner => inner,
+            JoinType::Left => inner.max(left_card),
+            JoinType::Right => inner.max(right_card),
+            JoinType::LeftSemi => inner.min(left_card),
+            JoinType::RightSemi => inner.min(right_card),
+            JoinType::LeftAnti => {
+                if left_card <= 0.0 {
+                    0.0
+                } else {
+                    let match_ratio = (inner / left_card).clamp(0.0, 0.9);
+                    left_card * (1.0 - match_ratio)
+                }
+            }
+            JoinType::RightAnti => {
+                if right_card <= 0.0 {
+                    0.0
+                } else {
+                    let match_ratio = (inner / right_card).clamp(0.0, 0.9);
+                    right_card * (1.0 - match_ratio)
+                }
+            }
+            JoinType::Full => inner.max(left_card).max(right_card),
+            JoinType::LeftMark => left_card,
+            JoinType::RightMark => right_card,
+        }
     }
 
     /// Estimate join cardinality for a specific split (used by PlanEnumerator).
