@@ -582,6 +582,10 @@ impl FileWriteOverwriteMode {
                 } else if name != node.column {
                     return internal_err!("inconsistent partition columns in {prefix}");
                 }
+                // TODO: Carry the original timestamp into overwrite matching. During a DST
+                // overlap the Spark directory name omits the offset, so reconstructing a
+                // later instant here can select the earlier offset-bearing legacy directory
+                // for deletion and leave the intended legacy directory untouched.
                 node = node.children.entry(options.value(depth, raw)).or_default();
             }
         }
