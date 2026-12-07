@@ -711,30 +711,18 @@ fn estimate_join_byte_size(
             return fallback_width;
         }
         let side_avg_width = ((bytes as f64) / (rows as f64)).ceil().max(1.0) as usize;
-        let total_var_cols = side_schema
-            .fields()
-            .iter()
-            .filter(|f| fixed_data_type_width(f.data_type()).is_none())
-            .count();
-        let retained_var_cols = retained
-            .iter()
-            .filter_map(|&idx| side_schema.fields().get(idx))
-            .filter(|f| fixed_data_type_width(f.data_type()).is_none())
-            .count();
         let total_fixed_width: usize = side_schema
             .fields()
             .iter()
             .filter_map(|f| fixed_data_type_width(f.data_type()))
             .sum();
+        // When any variable-width column is retained, conservatively keep
+        // the full per-row variable-width payload rather than dividing
+        // evenly across variable-width columns, since one retained column
+        // may hold nearly all of the payload bytes.
         let var_bytes_per_row = side_avg_width.saturating_sub(total_fixed_width);
-        let retained_var_bytes = if total_var_cols > 0 {
-            ((var_bytes_per_row as f64) * (retained_var_cols as f64) / (total_var_cols as f64))
-                .ceil() as usize
-        } else {
-            0
-        };
         fixed_sum
-            .saturating_add(retained_var_bytes)
+            .saturating_add(var_bytes_per_row)
             .max(fallback_width)
     };
 
