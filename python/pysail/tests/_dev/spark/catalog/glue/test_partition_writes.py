@@ -882,12 +882,11 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
     import threading
     from urllib.parse import urlsplit
 
-    from pyspark.sql import SparkSession
-
-    from pysail.testing.spark.session import spark_connect_server
+    from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 
     glue = _glue_client(moto_endpoint)
     parsed_moto = urlsplit(moto_endpoint)
+    state_lock = threading.Lock()
     state: dict[str, object] = {
         "inject_conflict_table": None,
         "conflict_location": None,
@@ -904,18 +903,38 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length)
             target = self.headers.get("X-Amz-Target", "")
-            recorded = state["recorded_ops"]
-            assert isinstance(recorded, list)
-            recorded.append(target)
+            conflict_spec = None
+            inject_invalid_update = False
+            inject_get_table_failure = False
+            with state_lock:
+                recorded = state["recorded_ops"]
+                assert isinstance(recorded, list)
+                recorded.append(target)
 
-            if target == "AWSGlue.BatchCreatePartition" and state["inject_conflict_table"]:
-                table_name = state["inject_conflict_table"]
-                conflict_loc = state["conflict_location"]
-                conflict_serde = state["conflict_serde"]
-                conflict_params = state["conflict_params"]
-                state["inject_conflict_table"] = None
-                state["conflict_serde"] = None
-                state["conflict_params"] = None
+                if target == "AWSGlue.BatchCreatePartition" and state["inject_conflict_table"]:
+                    conflict_spec = (
+                        state["inject_conflict_table"],
+                        state["conflict_location"],
+                        state["conflict_serde"],
+                        state["conflict_params"],
+                    )
+                    state["inject_conflict_table"] = None
+                    state["conflict_serde"] = None
+                    state["conflict_params"] = None
+
+                if target == "AWSGlue.UpdateTable" and state["fail_next_update_table_invalid"]:
+                    state["fail_next_update_table_invalid"] = False
+                    inject_invalid_update = True
+
+                if (
+                    target == "AWSGlue.GetTable"
+                    and state["fail_next_get_table_after_update"]
+                    and state["saw_update_table"]
+                ):
+                    inject_get_table_failure = True
+
+            if conflict_spec is not None:
+                table_name, conflict_loc, conflict_serde, conflict_params = conflict_spec
                 sd: dict[str, object] = {"Location": conflict_loc}
                 if conflict_serde is not None:
                     sd["SerdeInfo"] = conflict_serde
@@ -928,8 +947,7 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
                     PartitionInput=partition_input,
                 )
 
-            if target == "AWSGlue.UpdateTable" and state["fail_next_update_table_invalid"]:
-                state["fail_next_update_table_invalid"] = False
+            if inject_invalid_update:
                 payload = b'{"__type":"InvalidInputException","message":"injected invalid update"}'
                 self.send_response(400)
                 self.send_header("Content-Type", "application/x-amz-json-1.1")
@@ -938,7 +956,7 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
                 self.wfile.write(payload)
                 return
 
-            if target == "AWSGlue.GetTable" and state["fail_next_get_table_after_update"] and state["saw_update_table"]:
+            if inject_get_table_failure:
                 payload = b'{"__type":"InternalServiceException","message":"injected lookup failure"}'
                 self.send_response(500)
                 self.send_header("Content-Type", "application/x-amz-json-1.1")
@@ -963,7 +981,8 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
                 conn.close()
 
             if target == "AWSGlue.UpdateTable" and status == 200:
-                state["saw_update_table"] = True
+                with state_lock:
+                    state["saw_update_table"] = True
 
             self.send_response(status)
             self.send_header("Content-Type", content_type)
@@ -981,97 +1000,104 @@ def test_glue_proxy_concurrent_partition_conflict_and_post_replace_lookup_failur
     proxy_endpoint = f"http://127.0.0.1:{port}"
     catalog_config = f'[{{name="sail", type="glue", catalog_id="123456789012", region="us-east-1", endpoint_url="{proxy_endpoint}"}}]'
     try:
-        with spark_connect_server(
-            envs={
-                "SAIL_CATALOG__LIST": catalog_config,
-                "AWS_ACCESS_KEY_ID": "testing",
-                "AWS_SECRET_ACCESS_KEY": "testing",
-            },
-        ) as sail_server:
-            proxy_spark = SparkSession.builder.remote(sail_server.remote).create()
-            try:
-                proxy_spark.sql("CREATE DATABASE IF NOT EXISTS test_db")
+        with (
+            spark_connect_server(
+                envs={
+                    "SAIL_CATALOG__LIST": catalog_config,
+                    "AWS_ACCESS_KEY_ID": "testing",
+                    "AWS_SECRET_ACCESS_KEY": "testing",
+                },
+            ) as sail_server,
+            spark_session_factory(sail_server.remote) as sessions,
+        ):
+            proxy_spark = sessions.create()
+            proxy_spark.sql("CREATE DATABASE IF NOT EXISTS test_db")
 
-                # 1. Concurrent partition creation at a different location must fail rather than report success.
-                conflict_name = "concurrent_part_conflict"
-                conflict_table = f"test_db.{conflict_name}"
-                conflict_root = tmp_path / conflict_name
-                other_dir = tmp_path / "other_custom_loc"
-                other_dir.mkdir(parents=True)
-                proxy_spark.sql(
-                    f"CREATE TABLE {conflict_table} (id INT, p INT) USING parquet "
-                    f"PARTITIONED BY (p) LOCATION '{conflict_root.as_uri()}'"
-                )
-                with _drop_table_after(proxy_spark, conflict_table):
+            # 1. Concurrent partition creation at a different location must fail rather than report success.
+            conflict_name = "concurrent_part_conflict"
+            conflict_table = f"test_db.{conflict_name}"
+            conflict_root = tmp_path / conflict_name
+            other_dir = tmp_path / "other_custom_loc"
+            other_dir.mkdir(parents=True)
+            proxy_spark.sql(
+                f"CREATE TABLE {conflict_table} (id INT, p INT) USING parquet "
+                f"PARTITIONED BY (p) LOCATION '{conflict_root.as_uri()}'"
+            )
+            with _drop_table_after(proxy_spark, conflict_table):
+                with state_lock:
                     state["inject_conflict_table"] = conflict_name
                     state["conflict_location"] = other_dir.as_uri()
-                    with pytest.raises(Exception, match="registered at"):
-                        proxy_spark.sql(f"INSERT INTO {conflict_table} VALUES (10, 1)")
+                with pytest.raises(Exception, match="registered at"):
+                    proxy_spark.sql(f"INSERT INTO {conflict_table} VALUES (10, 1)")
 
-                # 2. A post-UpdateTable GetTable failure must not roll back newly published files.
-                replace_name = "replace_lookup_failure"
-                replace_table = f"test_db.{replace_name}"
-                replace_root = tmp_path / replace_name
-                df1 = proxy_spark.createDataFrame([(1, "a")], "id INT, p STRING")
-                df1.write.format("parquet").mode("overwrite").partitionBy("p").option(
-                    "path", replace_root.as_uri()
-                ).saveAsTable(replace_table)
-                with _drop_table_after(proxy_spark, replace_table):
+            # 2. A post-UpdateTable GetTable failure must not roll back newly published files.
+            replace_name = "replace_lookup_failure"
+            replace_table = f"test_db.{replace_name}"
+            replace_root = tmp_path / replace_name
+            df1 = proxy_spark.createDataFrame([(1, "a")], "id INT, p STRING")
+            df1.write.format("parquet").mode("overwrite").partitionBy("p").option(
+                "path", replace_root.as_uri()
+            ).saveAsTable(replace_table)
+            with _drop_table_after(proxy_spark, replace_table):
+                with state_lock:
                     state["saw_update_table"] = False
                     state["fail_next_get_table_after_update"] = True
-                    df2 = proxy_spark.createDataFrame([(2, "b")], "k INT, p STRING")
-                    try:
-                        with pytest.raises(Exception, match="post-replacement lookup failed"):
-                            df2.write.format("parquet").mode("overwrite").partitionBy("p").option(
-                                "path", replace_root.as_uri()
-                            ).saveAsTable(replace_table)
-                    finally:
+                df2 = proxy_spark.createDataFrame([(2, "b")], "k INT, p STRING")
+                try:
+                    with pytest.raises(Exception, match="post-replacement lookup failed"):
+                        df2.write.format("parquet").mode("overwrite").partitionBy("p").option(
+                            "path", replace_root.as_uri()
+                        ).saveAsTable(replace_table)
+                finally:
+                    with state_lock:
                         state["fail_next_get_table_after_update"] = False
-                    # Newly published files for partition 'b' must remain intact on disk.
-                    assert list((replace_root / "p=b").glob("*.parquet")) != []
+                # Newly published files for partition 'b' must remain intact on disk.
+                assert list((replace_root / "p=b").glob("*.parquet")) != []
 
-                # 3. Concurrent CSV partition creation at the same location with incompatible options must fail.
-                csv_conflict_name = "concurrent_csv_opt_conflict"
-                csv_conflict_table = f"test_db.{csv_conflict_name}"
-                csv_conflict_root = tmp_path / csv_conflict_name
-                proxy_spark.sql(
-                    f"CREATE TABLE {csv_conflict_table} (id INT, label STRING, p INT) USING csv "
-                    f"PARTITIONED BY (p) LOCATION '{csv_conflict_root.as_uri()}'"
-                )
-                with _drop_table_after(proxy_spark, csv_conflict_table):
+            # 3. Concurrent CSV partition creation at the same location with incompatible options must fail.
+            csv_conflict_name = "concurrent_csv_opt_conflict"
+            csv_conflict_table = f"test_db.{csv_conflict_name}"
+            csv_conflict_root = tmp_path / csv_conflict_name
+            proxy_spark.sql(
+                f"CREATE TABLE {csv_conflict_table} (id INT, label STRING, p INT) USING csv "
+                f"PARTITIONED BY (p) LOCATION '{csv_conflict_root.as_uri()}'"
+            )
+            with _drop_table_after(proxy_spark, csv_conflict_table):
+                with state_lock:
                     state["inject_conflict_table"] = csv_conflict_name
                     state["conflict_location"] = (csv_conflict_root / "p=1").as_uri()
                     state["conflict_serde"] = {
                         "SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
                         "Parameters": {"separatorChar": "|"},
                     }
-                    with pytest.raises(Exception, match="incompatible option 'delimiter'"):
-                        proxy_spark.sql(f"INSERT INTO {csv_conflict_table} VALUES (1, 'one', 1)")
+                with pytest.raises(Exception, match="incompatible option 'delimiter'"):
+                    proxy_spark.sql(f"INSERT INTO {csv_conflict_table} VALUES (1, 'one', 1)")
 
-                # 4. Changing partition arity drops old partitions before UpdateTable and restores them if rejected.
-                arity_name = "replace_arity_order_and_restore"
-                arity_table = f"test_db.{arity_name}"
-                arity_root = tmp_path / arity_name
-                df_old = proxy_spark.createDataFrame([(1, "x")], "id INT, p STRING")
-                df_old.write.format("parquet").mode("overwrite").partitionBy("p").option(
-                    "path", arity_root.as_uri()
-                ).saveAsTable(arity_table)
-                with _drop_table_after(proxy_spark, arity_table):
+            # 4. Changing partition arity drops old partitions before UpdateTable and restores them if rejected.
+            arity_name = "replace_arity_order_and_restore"
+            arity_table = f"test_db.{arity_name}"
+            arity_root = tmp_path / arity_name
+            df_old = proxy_spark.createDataFrame([(1, "x")], "id INT, p STRING")
+            df_old.write.format("parquet").mode("overwrite").partitionBy("p").option(
+                "path", arity_root.as_uri()
+            ).saveAsTable(arity_table)
+            with _drop_table_after(proxy_spark, arity_table):
+                with state_lock:
                     state["recorded_ops"] = []
                     state["fail_next_update_table_invalid"] = True
-                    df_new = proxy_spark.createDataFrame([(10, 2025, 1)], "k INT, yr INT, mo INT")
-                    with pytest.raises(Exception, match="injected invalid update"):
-                        df_new.write.format("parquet").mode("overwrite").partitionBy("yr", "mo").option(
-                            "path", arity_root.as_uri()
-                        ).saveAsTable(arity_table)
-                    ops = state["recorded_ops"]
-                    assert isinstance(ops, list)
-                    assert ops.index("AWSGlue.BatchDeletePartition") < ops.index("AWSGlue.UpdateTable")
-                    # Old partition and data must be restored after UpdateTable rejection.
-                    assert _partition_values(glue, arity_name) == {("x",)}
-                    assert proxy_spark.table(arity_table).collect() == [(1, "x")]
-            finally:
-                proxy_spark.stop()
+                df_new = proxy_spark.createDataFrame([(10, 2025, 1)], "k INT, yr INT, mo INT")
+                with pytest.raises(Exception, match="injected invalid update"):
+                    df_new.write.format("parquet").mode("overwrite").partitionBy("yr", "mo").option(
+                        "path", arity_root.as_uri()
+                    ).saveAsTable(arity_table)
+                with state_lock:
+                    recorded = state["recorded_ops"]
+                    assert isinstance(recorded, list)
+                    ops = list(recorded)
+                assert ops.index("AWSGlue.BatchDeletePartition") < ops.index("AWSGlue.UpdateTable")
+                # Old partition and data must be restored after UpdateTable rejection.
+                assert _partition_values(glue, arity_name) == {("x",)}
+                assert proxy_spark.table(arity_table).collect() == [(1, "x")]
     finally:
         server.shutdown()
         server.server_close()
@@ -1837,11 +1863,13 @@ def test_csv_null_regex_write_compatibility(spark, moto_endpoint, tmp_path):
     ctas_name = "csv_null_regex_ctas_reject"
     ctas_table = f"test_db.{ctas_name}"
     ctas_dir = tmp_path / ctas_name
-    with _drop_table_after(spark, ctas_table), pytest.raises(Exception, match="nullRegex"):
-        spark.sql(
-            f"CREATE TABLE {ctas_table} USING csv OPTIONS (nullRegex '^NA$') "
-            f"LOCATION '{ctas_dir}' AS SELECT 'a' AS k, CAST(NULL AS STRING) AS v"
-        )
+    with _drop_table_after(spark, ctas_table):
+        with pytest.raises(Exception, match="nullRegex"):
+            spark.sql(
+                f"CREATE TABLE {ctas_table} USING csv OPTIONS (nullRegex '^NA$') "
+                f"LOCATION '{ctas_dir}' AS SELECT 'a' AS k, CAST(NULL AS STRING) AS v"
+            )
+        assert not ctas_dir.exists()
 
 
 def test_typed_glue_partition_matching_with_non_canonical_keys(spark, moto_endpoint, tmp_path):
