@@ -279,6 +279,18 @@ impl CatalogProvider for SnapshotCatalogProvider {
         self.inner.drop_table(database, table, options).await
     }
 
+    async fn rename_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        destination_database: &Namespace,
+        destination_table: &str,
+    ) -> CatalogResult<()> {
+        self.inner
+            .rename_table(database, table, destination_database, destination_table)
+            .await
+    }
+
     async fn alter_table(
         &self,
         database: &Namespace,
@@ -2112,7 +2124,8 @@ async fn test_drop_commands_make_zero_extra_catalog_rpcs_when_file_listing_cache
     take(&fixture.catalog.requests)?;
 
     for sql in [
-        "DROP TABLE t",
+        "ALTER TABLE t RENAME TO t_renamed",
+        "DROP TABLE t_renamed",
         "DROP TABLE IF EXISTS missing_table",
         "DROP DATABASE db CASCADE",
         "DROP DATABASE IF EXISTS missing_db CASCADE",

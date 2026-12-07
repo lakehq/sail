@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::RwLock;
 use std::time::Duration;
 
 use datafusion::common::{HashMap, Result, TableReference};
@@ -21,6 +22,12 @@ struct CachedEntry {
 
 pub struct MokaFileListingCache {
     objects: Cache<TableScopedPath, CachedEntry>,
+    /// Synchronizes cache fills with invalidations so an in-flight listing that started before an
+    /// invalidation cannot repopulate stale entries afterwards.
+    ///
+    /// Readers hold the read lock only for the brief in-memory generation check and insertion;
+    /// invalidations hold the write lock while bumping the generation and evicting matching keys.
+    invalidation: RwLock<u64>,
     ttl: Option<Duration>,
     max_entries: Option<u64>,
 }
@@ -46,9 +53,40 @@ impl MokaFileListingCache {
 
         Self {
             objects: builder.build(),
+            invalidation: RwLock::new(0),
             ttl,
             max_entries,
         }
+    }
+
+    /// Returns the current invalidation generation.
+    ///
+    /// Callers filling the cache from an asynchronous object-store listing should capture this
+    /// value before starting the listing and pass it to [`Self::put_if_generation`] so a stale
+    /// in-flight listing does not repopulate the cache after a concurrent invalidation.
+    pub fn generation(&self) -> u64 {
+        *self.invalidation.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Inserts `value` under `key` only if no invalidation has occurred since
+    /// `expected_generation` was captured. Returns `true` if the entry was inserted.
+    pub fn put_if_generation(
+        &self,
+        expected_generation: u64,
+        key: &TableScopedPath,
+        value: CachedFileList,
+    ) -> bool {
+        if self.max_entries == Some(0) {
+            return false;
+        }
+        let size_bytes = value.size();
+        let generation = self.invalidation.read().unwrap_or_else(|e| e.into_inner());
+        if *generation != expected_generation {
+            return false;
+        }
+        self.objects
+            .insert(key.clone(), CachedEntry { value, size_bytes });
+        true
     }
 
     /// Evicts cached file listings on each `(object_store_url, prefix)` in `targets` (within
@@ -60,6 +98,8 @@ impl MokaFileListingCache {
             [] => {}
             [(url, prefix)] => {
                 let scope = crate::scope::listing_cache_scope(url, session_id);
+                let mut generation = self.invalidation.write().unwrap_or_else(|e| e.into_inner());
+                *generation = generation.wrapping_add(1);
                 for (key, _) in self.objects.iter() {
                     if crate::scope::key_matches_prefix(key.as_ref(), &scope, prefix) {
                         self.objects.invalidate(key.as_ref());
@@ -71,6 +111,8 @@ impl MokaFileListingCache {
                 else {
                     return;
                 };
+                let mut generation = self.invalidation.write().unwrap_or_else(|e| e.into_inner());
+                *generation = generation.wrapping_add(1);
                 for (key, _) in self.objects.iter() {
                     if matcher.matches(key.as_ref()) {
                         self.objects.invalidate(key.as_ref());
@@ -97,6 +139,7 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
             return None;
         }
         let size_bytes = value.size();
+        let _generation = self.invalidation.read().unwrap_or_else(|e| e.into_inner());
         let previous = self.objects.get(key).map(|entry| entry.value);
         self.objects
             .insert(key.clone(), CachedEntry { value, size_bytes });
@@ -116,6 +159,8 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
     }
 
     fn clear(&self) {
+        let mut generation = self.invalidation.write().unwrap_or_else(|e| e.into_inner());
+        *generation = generation.wrapping_add(1);
         self.objects.invalidate_all();
         // Also evict any entries inserted in the same clock tick that survive `invalidate_all()`.
         for (key, _) in self.objects.iter() {
@@ -163,6 +208,8 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
     }
 
     fn drop_table_entries(&self, table_ref: &TableReference) -> Result<()> {
+        let mut generation = self.invalidation.write().unwrap_or_else(|e| e.into_inner());
+        *generation = generation.wrapping_add(1);
         for (key, _) in self.objects.iter() {
             if key.table.as_ref() == Some(table_ref) {
                 self.objects.invalidate(key.as_ref());
@@ -344,6 +391,43 @@ mod tests {
         cache.clear();
         assert!(!cache.contains_key(&key_b));
         assert!(cache.list_entries().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_put_if_generation_rejects_stale_fills_after_invalidation() -> Result<()> {
+        let cache = MokaFileListingCache::new(None, None);
+        let s3 = ObjectStoreUrl::parse("s3://bucket-a")?;
+        let scope = listing_table_ref(&ListingTableUrl::parse("s3://bucket-a/")?, "s1");
+        let key = TableScopedPath {
+            table: Some(scope.clone()),
+            path: Path::from("warehouse/t"),
+        };
+
+        let gen0 = cache.generation();
+        assert!(cache.put_if_generation(gen0, &key, CachedFileList::new(vec![])));
+        assert!(cache.contains_key(&key));
+
+        // Prefix invalidation bumps the generation and rejects stale fills.
+        cache.invalidate_prefixes(&[(s3, Path::from("warehouse/t"))], "s1");
+        assert!(!cache.contains_key(&key));
+        assert!(!cache.put_if_generation(gen0, &key, CachedFileList::new(vec![])));
+        assert!(!cache.contains_key(&key));
+
+        // Fresh generation succeeds, then `drop_table_entries` and `clear` also bump generation.
+        let gen1 = cache.generation();
+        assert!(cache.put_if_generation(gen1, &key, CachedFileList::new(vec![])));
+        cache.drop_table_entries(&scope)?;
+        assert!(!cache.put_if_generation(gen1, &key, CachedFileList::new(vec![])));
+
+        let gen2 = cache.generation();
+        cache.clear();
+        assert!(!cache.put_if_generation(gen2, &key, CachedFileList::new(vec![])));
+        assert!(!cache.contains_key(&key));
+
+        // Zero-capacity cache always rejects fills.
+        let zero = MokaFileListingCache::new(None, Some(0));
+        assert!(!zero.put_if_generation(zero.generation(), &key, CachedFileList::new(vec![])));
         Ok(())
     }
 }

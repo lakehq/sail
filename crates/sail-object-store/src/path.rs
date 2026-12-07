@@ -211,7 +211,6 @@ mod tests {
         let mem = ObjectStoreUrl::parse("memory://")?;
 
         let cases = [
-            ("/tmp/my dir/table", &file, "tmp/my dir/table"),
             ("file:///tmp/my%20dir/table", &file, "tmp/my dir/table"),
             ("file://localhost/tmp/t/", &file, "tmp/t"),
             ("FILE:///tmp/wh//table//", &file, "tmp/wh/table"),
@@ -226,7 +225,7 @@ mod tests {
             assert_eq!(prefix, Path::from(expected_prefix), "location={location}");
         }
 
-        // Percent-encoded slashes (`%2F`, `%252F`) and literal `%20`/glob chars match `ListingTableUrl`.
+        // Percent-encoded slashes (`%2F`, `%252F`) match `ListingTableUrl`.
         for (dup, canonical) in [
             ("s3://bucket/wh//p=a%2Fb", "s3://bucket/wh/p=a%2Fb/"),
             ("s3://bucket/wh//p=a%252Fb", "s3://bucket/wh/p=a%252Fb/"),
@@ -235,25 +234,65 @@ mod tests {
             assert_eq!(store, s3);
             assert_eq!(prefix, *ListingTableUrl::parse(canonical)?.prefix());
         }
-        let (lit_store, lit_prefix) =
-            parse_object_store_location("/tmp/a/../my%20dir/[x]?*/table")?;
-        let lit_expected = ListingTableUrl::try_new(
-            Url::from_file_path("/tmp/my%20dir/[x]?*/table")
-                .map_err(|()| DataFusionError::Plan("invalid path".to_string()))?,
-            None,
-        )?;
-        assert_eq!(lit_store, file);
-        assert_eq!(lit_prefix, *lit_expected.prefix());
 
-        // Relative paths and `parse_local_object_store_path` normalize dot segments and `//`.
+        // Platform-native absolute local paths (spaces, dot segments, literal `%20`, glob chars).
+        let base = std::env::temp_dir();
+        let expected_local_prefix = |p: &std::path::Path| -> Result<Path> {
+            let url = Url::from_file_path(p)
+                .map_err(|()| DataFusionError::Plan(format!("invalid path: {}", p.display())))?;
+            Ok(ListingTableUrl::try_new(url, None)?.prefix().clone())
+        };
+
+        let spaced = base.join("my dir").join("table");
+        let (spaced_store, spaced_prefix) = parse_object_store_location(&spaced.to_string_lossy())?;
+        assert_eq!(spaced_store, file);
+        assert_eq!(spaced_prefix, expected_local_prefix(&spaced)?);
+
+        let lit_raw = base
+            .join("a")
+            .join("..")
+            .join("my%20dir")
+            .join("[x]")
+            .join("table");
+        let lit_clean = base.join("my%20dir").join("[x]").join("table");
+        let (lit_store, lit_prefix) = parse_object_store_location(&lit_raw.to_string_lossy())?;
+        assert_eq!(lit_store, file);
+        assert_eq!(lit_prefix, expected_local_prefix(&lit_clean)?);
+
+        // Relative paths and `parse_local_object_store_path` normalize dot segments.
         let rel = parse_object_store_location("spark-warehouse/sub/../t")?;
         let expected_rel =
             parse_local_object_store_path(&std::env::current_dir()?.join("spark-warehouse/t"))?;
         assert_eq!(rel, expected_rel);
+
+        let dot_raw = base.join("wh").join("sub").join("..").join("t");
+        let dot_clean = base.join("wh").join("t");
         assert_eq!(
-            parse_local_object_store_path(std::path::Path::new("/tmp/wh//sub/..//t"))?,
-            (file, Path::from("tmp/wh/t"))
+            parse_local_object_store_path(&dot_raw)?,
+            (file.clone(), expected_local_prefix(&dot_clean)?)
         );
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                parse_object_store_location("/tmp/my dir/table")?,
+                (file.clone(), Path::from("tmp/my dir/table"))
+            );
+            let (unix_lit_store, unix_lit_prefix) =
+                parse_object_store_location("/tmp/a/../my%20dir/[x]?*/table")?;
+            let unix_lit_expected = ListingTableUrl::try_new(
+                Url::from_file_path("/tmp/my%20dir/[x]?*/table")
+                    .map_err(|()| DataFusionError::Plan("invalid path".to_string()))?,
+                None,
+            )?;
+            assert_eq!(unix_lit_store, file);
+            assert_eq!(unix_lit_prefix, *unix_lit_expected.prefix());
+            assert_eq!(
+                parse_local_object_store_path(std::path::Path::new("/tmp/wh//sub/..//t"))?,
+                (file, Path::from("tmp/wh/t"))
+            );
+        }
+
         assert!(parse_local_object_store_path(std::path::Path::new("")).is_err());
 
         for bad in ["", "urn:foo", "s3://[bad/path", "file://[bad/path"] {

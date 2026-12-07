@@ -815,3 +815,30 @@ def test_drop_database_if_exists_cascade_missing(global_cache_sessions: _SparkSe
 
         spark.sql(f"DROP DATABASE IF EXISTS {_unique_name('missing_db')} CASCADE")
         assert sorted(row.id for row in spark.table(keep_table).collect()) == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# ALTER TABLE ... RENAME TO listing cache invalidation
+# ---------------------------------------------------------------------------
+
+
+def test_rename_table_invalidates_listing_cache(cache_sessions: _SparkSessionFactory, tmp_path: Path) -> None:
+    old_table = _unique_name("rename_old_t")
+    new_table = _unique_name("rename_new_t")
+    loc = tmp_path / old_table
+    staging_v2 = tmp_path / f"{old_table}_v2"
+
+    with _new_session(cache_sessions) as spark:
+        spark.sql(f"CREATE TABLE {old_table} (id INT) USING PARQUET LOCATION {_sql_literal(loc)}")
+        spark.sql(f"INSERT INTO {old_table} VALUES (1), (2)")  # noqa: S608
+        assert sorted(row.id for row in spark.table(old_table).collect()) == [1, 2]
+
+        # Prepare v2 files in a separate staging directory so Sail never writes to `loc` after RENAME.
+        spark.createDataFrame([(10,), (20,)], schema="id INT").coalesce(1).write.mode("overwrite").parquet(
+            str(staging_v2)
+        )
+
+        spark.sql(f"ALTER TABLE {old_table} RENAME TO {new_table}")
+        _replace_dir(loc, staging_v2)
+
+        assert sorted(row.id for row in spark.table(new_table).collect()) == [10, 20]
