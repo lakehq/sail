@@ -74,7 +74,49 @@ fn collapse_consecutive_slashes(path: &str) -> Cow<'_, str> {
     Cow::Owned(collapsed)
 }
 
+fn normalize_azure_https_url(url: &Url) -> Option<Url> {
+    if url.scheme() != "https" || !url.username().is_empty() || url.port().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    let target_host = if let Some(account) = host.strip_suffix(".blob.fabric.microsoft.com") {
+        if account.is_empty() || account.contains('.') {
+            return None;
+        }
+        format!("{account}.dfs.fabric.microsoft.com")
+    } else if host.ends_with(".dfs.fabric.microsoft.com")
+        || host.ends_with(".dfs.core.windows.net")
+        || host.ends_with(".blob.core.windows.net")
+    {
+        host.to_string()
+    } else {
+        return None;
+    };
+
+    let trimmed = url.path().trim_start_matches('/');
+    let (container, rest) = match trimmed.split_once('/') {
+        Some((container, rest)) => (container, rest),
+        None => (trimmed, ""),
+    };
+    if container.is_empty() {
+        return None;
+    }
+
+    let mut rewritten = format!("abfss://{container}@{target_host}/{rest}");
+    if let Some(query) = url.query() {
+        rewritten.push('?');
+        rewritten.push_str(query);
+    }
+    if let Some(fragment) = url.fragment() {
+        rewritten.push('#');
+        rewritten.push_str(fragment);
+    }
+    Url::parse(&rewritten).ok()
+}
+
 fn url_to_object_store_path(url: &Url) -> Result<(ObjectStoreUrl, Path)> {
+    let normalized = normalize_azure_https_url(url);
+    let url = normalized.as_ref().unwrap_or(url);
     let object_store_url =
         ObjectStoreUrl::parse(&url[Position::BeforeScheme..Position::BeforePath])?;
     let path = collapse_consecutive_slashes(url.path());
@@ -298,6 +340,41 @@ mod tests {
         for bad in ["", "urn:foo", "s3://[bad/path", "file://[bad/path"] {
             assert!(parse_object_store_location(bad).is_err(), "bad={bad}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_object_store_location_normalizes_azure_and_onelake_https_urls() -> Result<()> {
+        let (store, prefix) = parse_object_store_location(
+            "https://onelake.dfs.fabric.microsoft.com/ws-id/lh-id/Files/parquet_https",
+        )?;
+        assert_eq!(
+            store.as_str(),
+            "abfss://ws-id@onelake.dfs.fabric.microsoft.com/"
+        );
+        assert_eq!(prefix, Path::from("lh-id/Files/parquet_https"));
+
+        let (blob_store, blob_prefix) = parse_object_store_location(
+            "https://onelake.blob.fabric.microsoft.com/ws-id/lh-id/Files/data",
+        )?;
+        assert_eq!(
+            blob_store.as_str(),
+            "abfss://ws-id@onelake.dfs.fabric.microsoft.com/"
+        );
+        assert_eq!(blob_prefix, Path::from("lh-id/Files/data"));
+
+        let (adls_store, adls_prefix) =
+            parse_object_store_location("https://acct.dfs.core.windows.net/mycontainer/a/b")?;
+        assert_eq!(
+            adls_store.as_str(),
+            "abfss://mycontainer@acct.dfs.core.windows.net/"
+        );
+        assert_eq!(adls_prefix, Path::from("a/b"));
+
+        let (http_store, http_prefix) =
+            parse_object_store_location("https://example.com/bucket/file.parquet")?;
+        assert_eq!(http_store.as_str(), "https://example.com/");
+        assert_eq!(http_prefix, Path::from("bucket/file.parquet"));
         Ok(())
     }
 }
