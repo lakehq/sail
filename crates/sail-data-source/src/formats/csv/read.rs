@@ -17,6 +17,7 @@ use object_store::{Error as ObjectStoreError, ObjectStoreExt};
 use sail_common_datafusion::type_coercion::binary_type_coercion::type_union_coercion;
 
 use super::decoder::{CsvInputDecoder, decode_csv_input_stream};
+use super::options::null_value_pattern;
 use super::source::CsvSource;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::{
@@ -73,6 +74,11 @@ impl ReadFormat for CsvReadFormat {
         options.compression = compression;
 
         let csv_format = CsvFormat::default().with_options(options.clone());
+        let csv_format = if let Some(value) = &options.null_value {
+            csv_format.with_null_regex(Some(null_value_pattern(value)))
+        } else {
+            csv_format
+        };
 
         let mut schemas: Vec<Schema> = vec![];
         let Some(mut records_to_read) = options.schema_infer_max_rec else {

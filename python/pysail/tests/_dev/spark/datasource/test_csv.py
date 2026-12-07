@@ -226,10 +226,9 @@ def test_csv_write_options(spark, sample_df, tmp_path, infer_schema):
         .option("header", "true")
         .option("quote", '"')
         .option("escape", "\\")
-        # .option("nullValue", "NULL")
+        .option("nullValue", "NULL")
         .csv(path, mode="overwrite")
     )
-    # NOTICE: Should be None, but got NULL.
     csv_files = glob.glob(str(tmp_path / sub_dir / "*.csv"))
     content = ""
     for file in csv_files:
@@ -237,11 +236,11 @@ def test_csv_write_options(spark, sample_df, tmp_path, infer_schema):
             content += f.read()
     assert "col1;col2" in content
     assert "a;1" in content
-    # assert "NULL;4" in content
+    assert "NULL;4" in content
 
     read_df = (
         spark.read.option("delimiter", ";")
-        # .option("nullValue", "NULL")
+        .option("nullValue", "NULL")
         .option("header", True)
         .option("inferSchema", infer_schema)
         .csv(path)
@@ -260,6 +259,38 @@ def test_csv_write_options(spark, sample_df, tmp_path, infer_schema):
             key=safe_sort_key,
         )
     assert sorted(read_df.collect(), key=safe_sort_key) == expected
+
+
+def test_csv_read_null_value_strings(spark, tmp_path):
+    path = tmp_path / "data.csv"
+    path.write_text('id,value\n1,N.A\n2,prefixN.A\n3,NxA\n4,"N.A"\n5,\n', encoding="utf-8")
+
+    result = spark.read.option("header", True).option("nullValue", "N.A").csv(str(path))
+
+    assert result.orderBy("id").collect() == [
+        Row(id="1", value=None),
+        Row(id="2", value="prefixN.A"),
+        Row(id="3", value="NxA"),
+        Row(id="4", value=None),
+        Row(id="5", value=None),
+    ]
+
+
+@pytest.mark.parametrize("infer_schema", [False, True], ids=["explicit", "inferred"])
+def test_csv_read_null_value_integers(spark, tmp_path, infer_schema):
+    path = tmp_path / "data.csv"
+    path.write_text('id,value\n1,N.A\n2,5\n3,"N.A"\n4,\n', encoding="utf-8")
+
+    reader = spark.read.option("header", True).option("nullValue", "N.A")
+    reader = reader.option("inferSchema", True) if infer_schema else reader.schema("id INT, value INT")
+    result = reader.csv(str(path))
+
+    assert result.orderBy("id").collect() == [
+        Row(id=1, value=None),
+        Row(id=2, value=5),
+        Row(id=3, value=None),
+        Row(id=4, value=None),
+    ]
 
 
 @pytest.mark.parametrize("infer_schema", [True, False])

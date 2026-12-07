@@ -69,18 +69,15 @@ impl CsvReadOptions {
             mode,
             path_glob_filter: _,
         } = self;
-        let null_regex = match (null_value.as_str(), null_regex.as_str()) {
-            (nv, nr) if !nv.is_empty() && !nr.is_empty() => {
-                return Err(DataSourceError::InvalidOption {
-                    key: "null_value/null_regex".to_string(),
-                    value: "CSV `null_value` and `null_regex` cannot be both set".to_string(),
-                    cause: None,
-                });
-            }
-            (nv, _) if !nv.is_empty() => Some(regex::escape(nv)),
-            (_, nr) if !nr.is_empty() => Some(nr.to_string()),
-            _ => None,
-        };
+        let null_value = (!null_value.is_empty()).then_some(null_value);
+        let null_regex = (!null_regex.is_empty()).then_some(null_regex);
+        if null_value.is_some() && null_regex.is_some() {
+            return Err(DataSourceError::InvalidOption {
+                key: "null_value/null_regex".to_string(),
+                value: "CSV `null_value` and `null_regex` cannot be both set".to_string(),
+                cause: None,
+            });
+        }
         let delimiter =
             char_to_u8(delimiter, "delimiter").map_err(|e| DataSourceError::InvalidOption {
                 key: "delimiter".to_string(),
@@ -143,6 +140,7 @@ impl CsvReadOptions {
             terminator,
             escape,
             comment,
+            null_value,
             null_regex,
             schema_infer_max_rec,
             compression,
@@ -151,6 +149,11 @@ impl CsvReadOptions {
             ..CsvOptions::default()
         })
     }
+}
+
+/// Match an empty field or a field that equals Spark's literal null marker.
+pub(super) fn null_value_pattern(value: &str) -> String {
+    format!(r"\A(?:{})?\z", regex::escape(value))
 }
 
 impl CsvWriteOptions {
@@ -269,8 +272,8 @@ mod tests {
         assert_eq!(options.escape, Some(b'*'));
         assert_eq!(options.comment, Some(b'^'));
         assert_eq!(options.has_header, Some(true));
-        assert_eq!(options.null_value, None);
-        assert_eq!(options.null_regex, Some("MEOW".to_string()));
+        assert_eq!(options.null_value.as_deref(), Some("MEOW"));
+        assert_eq!(options.null_regex, None);
         assert_eq!(options.terminator, Some(b'@'));
         // `inferSchema` defaults to `false` (Spark parity), which collapses
         // `schema_infer_max_rec` to `Some(0)` regardless of the user-supplied

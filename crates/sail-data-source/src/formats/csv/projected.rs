@@ -44,6 +44,7 @@ pub struct ProjectedCsvOptions {
     pub has_header: bool,
     pub truncated_rows: bool,
     pub ignore_extra_fields: bool,
+    pub null_value: Option<String>,
     pub batch_size: usize,
 }
 
@@ -58,6 +59,7 @@ pub struct ProjectedCsvDecoder {
     num_columns: usize,
     truncated_rows: bool,
     ignore_extra_fields: bool,
+    null_value: Option<String>,
     batch_size: usize,
     // `(file column, output column)` sorted by file column
     wanted: Vec<(usize, usize)>,
@@ -95,6 +97,7 @@ impl ProjectedCsvDecoder {
             has_header,
             truncated_rows,
             ignore_extra_fields,
+            null_value,
             batch_size,
         } = options;
         let projected = Arc::new(schema.project(&projection)?);
@@ -129,6 +132,7 @@ impl ProjectedCsvDecoder {
             num_columns: schema.fields().len(),
             truncated_rows,
             ignore_extra_fields,
+            null_value,
             batch_size,
             builders: projection
                 .iter()
@@ -267,13 +271,18 @@ impl ProjectedCsvDecoder {
             return Ok(());
         }
         for (w, &(column, output)) in self.wanted.iter().enumerate() {
-            // arrow `parse` (reader/mod.rs:823-830): an empty field is null
+            // An empty field or the literal marker is null, just as in the Arrow reader.
             let value = if column < num_fields {
                 field(w, column)
             } else {
                 &[]
             };
-            if value.is_empty() {
+            if value.is_empty()
+                || self
+                    .null_value
+                    .as_ref()
+                    .is_some_and(|marker| value == marker.as_bytes())
+            {
                 self.builders[output].append_null();
             } else {
                 self.builders[output].append_value(value);
@@ -489,6 +498,7 @@ mod tests {
             has_header: true,
             truncated_rows: false,
             ignore_extra_fields: false,
+            null_value: None,
             batch_size: 8192,
         }
     }

@@ -31,8 +31,10 @@ use datafusion_datasource::{FileRange, PartitionedFile, TableSchema};
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{GetOptions, GetResultPayload, ObjectStore};
+use regex::Regex;
 
 use super::decoder::{CsvInputDecoder, CsvInputReader, decode_csv_input_stream};
+use super::options::null_value_pattern;
 use super::projected::{DecoderBatchReader, ProjectedCsvDecoder, ProjectedCsvOptions};
 
 type CsvBatchReader = Box<dyn Iterator<Item = std::result::Result<RecordBatch, ArrowError>> + Send>;
@@ -217,6 +219,7 @@ impl CsvSource {
             has_header: self.has_header(),
             truncated_rows: self.truncate_rows(),
             ignore_extra_fields: self.permissive_multiline(),
+            null_value: self.options.null_value.clone(),
             batch_size: self.batch_size()?,
         })?;
         Ok(Some(decoder))
@@ -239,6 +242,12 @@ impl CsvSource {
         }
         if let Some(comment) = self.comment() {
             builder = builder.with_comment(comment);
+        }
+        if let Some(value) = &self.options.null_value {
+            let pattern = null_value_pattern(value);
+            let regex = Regex::new(&pattern)
+                .map_err(|error| exec_datafusion_err!("Unable to parse CSV null regex: {error}"))?;
+            builder = builder.with_null_regex(regex);
         }
 
         Ok(builder)
