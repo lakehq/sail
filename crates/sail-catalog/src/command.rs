@@ -3,6 +3,7 @@
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::TaskContext;
+use sail_cache::scope::{ListingCacheInvalidation, ListingCacheScope};
 use sail_common_datafusion::array::serde::ArrowSerializer;
 use sail_common_datafusion::catalog::{FunctionStatus, LakehouseOperation, TableKind};
 use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
@@ -379,7 +380,47 @@ impl CatalogCommand {
                 display.databases().to_record_batch(rows)?
             }
             CatalogCommand::DropDatabase { database, options } => {
-                manager.drop_database(&database, options).await?;
+                // Gate pre-drop lookups on both `cascade` and an active listing cache so default
+                // (`file_listing_cache = none`) sessions and non-cascade drops make zero extra
+                // catalog RPCs. Run the drop and guard inside a completion-preserving task so
+                // caller cancellation cannot drop the guard before a detached remote deletion
+                // finishes. Also require `!database.is_empty()` because `list_tables` treats an
+                // empty database slice as the default database while `drop_database` rejects it.
+                if options.cascade
+                    && !database.is_empty()
+                    && let Some(cache_scope) = ListingCacheScope::resolve(ctx)
+                {
+                    let (provider, ns) = manager.resolve_database(&database)?;
+                    tokio::spawn(async move {
+                        let (db_result, tables_result) =
+                            tokio::join!(provider.get_database(&ns), provider.list_tables(&ns));
+                        let mut locations = Vec::new();
+                        if let Ok(db) = db_result
+                            && let Some(loc) = db.location
+                        {
+                            locations.push(loc);
+                        }
+                        if let Ok(tables) = tables_result {
+                            for status in tables {
+                                if let TableKind::Table {
+                                    location: Some(loc),
+                                    ..
+                                } = status.kind
+                                {
+                                    locations.push(loc);
+                                }
+                            }
+                        }
+                        let _cache_guard = cache_scope.guard_locations(&locations);
+                        provider.drop_database(&ns, options).await
+                    })
+                    .await
+                    .map_err(|e| {
+                        CatalogError::External(format!("DROP DATABASE task failed: {e}"))
+                    })??;
+                } else {
+                    manager.drop_database(&database, options).await?;
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateTable { table, options } => {
@@ -582,7 +623,34 @@ impl CatalogCommand {
                 display.tables().to_record_batch(rows)?
             }
             CatalogCommand::DropTable { table, options } => {
-                manager.drop_table(&table, options).await?;
+                // Gate the pre-drop lookup on an active listing cache so default
+                // (`file_listing_cache = none`) sessions make zero extra catalog RPCs.
+                // Use `get_table` (not `get_table_or_view`) so a temporary view of the same name
+                // does not shadow the catalog table that `drop_table` actually drops. Run the drop
+                // and guard in a completion-preserving task so caller cancellation cannot release
+                // the guard before a detached remote deletion finishes.
+                if let Some(cache_scope) = ListingCacheScope::resolve(ctx) {
+                    let (provider, ns, name) = manager.resolve_object(&table)?;
+                    tokio::spawn(async move {
+                        let _cache_guard = match provider.get_table(&ns, &name).await {
+                            Ok(status) => match status.kind {
+                                TableKind::Table {
+                                    location: Some(loc),
+                                    ..
+                                } => cache_scope.guard_location(&loc),
+                                _ => None,
+                            },
+                            Err(_) => None,
+                        };
+                        provider.drop_table(&ns, &name, options).await
+                    })
+                    .await
+                    .map_err(|e| {
+                        CatalogError::External(format!("DROP TABLE task failed: {e}"))
+                    })??;
+                } else {
+                    manager.drop_table(&table, options).await?;
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::RenameTable {
@@ -590,10 +658,75 @@ impl CatalogCommand {
                 destination,
                 if_exists,
             } => {
-                match manager.rename_table(&table, &destination).await {
-                    Err(CatalogError::NotFound(CatalogObject::Table, _)) if if_exists => {}
-                    result => result?,
-                };
+                // Gate pre/post-rename lookups on an active listing cache so default
+                // (`file_listing_cache = none`) sessions make zero extra catalog RPCs.
+                // Some catalogs (e.g. HMS for managed tables) physically move the table directory
+                // on rename and run remote renames in a detached task; run the rename, destination
+                // readback, and invalidation together in a completion-preserving task so
+                // cancellation or uncertain errors (like `CommitStateUnknown`) cannot leave old or
+                // destination listings stale.
+                if let Some(cache_scope) = ListingCacheScope::resolve(ctx) {
+                    let resolved = manager.resolve_rename_target(&table, &destination)?;
+                    tokio::spawn(async move {
+                        let old_location = match resolved
+                            .provider
+                            .get_table(&resolved.database, &resolved.name)
+                            .await
+                        {
+                            Ok(status) => match status.kind {
+                                TableKind::Table {
+                                    location: Some(loc),
+                                    ..
+                                } => Some(loc),
+                                _ => None,
+                            },
+                            Err(_) => None,
+                        };
+                        let _old_cache_guard = old_location
+                            .as_deref()
+                            .and_then(|loc| cache_scope.guard_location(loc));
+                        let result = resolved
+                            .provider
+                            .rename_table(
+                                &resolved.database,
+                                &resolved.name,
+                                &resolved.target_database,
+                                &resolved.target_name,
+                            )
+                            .await;
+                        let is_missing_if_exists = if_exists
+                            && matches!(
+                                result,
+                                Err(CatalogError::NotFound(CatalogObject::Table, _))
+                            );
+                        // Attempt destination readback and invalidation even when `rename_table`
+                        // returns an error (e.g. `CommitStateUnknown` after the server already
+                        // moved the directory).
+                        if !is_missing_if_exists
+                            && let Ok(status) = resolved
+                                .provider
+                                .get_table(&resolved.target_database, &resolved.target_name)
+                                .await
+                            && let TableKind::Table {
+                                location: Some(new_loc),
+                                ..
+                            } = status.kind
+                            && old_location.as_deref() != Some(new_loc.as_str())
+                        {
+                            cache_scope.invalidate_location(&new_loc);
+                        }
+                        if is_missing_if_exists { Ok(()) } else { result }
+                    })
+                    .await
+                    .map_err(|e| {
+                        CatalogError::External(format!("RENAME TABLE task failed: {e}"))
+                    })??;
+                } else {
+                    match manager.rename_table(&table, &destination).await {
+                        Err(CatalogError::NotFound(CatalogObject::Table, _)) if if_exists => {}
+                        result => result?,
+                    };
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::AlterTable {
@@ -1042,9 +1175,14 @@ impl CatalogCommand {
                             dir.display()
                         )));
                     }
+                    let cache_invalidation = ListingCacheInvalidation::from_local_path(ctx, &dir);
                     tokio::task::spawn_blocking(move || -> CatalogResult<()> {
                         // Like Spark, recreate the directory if it is gone.
                         if !dir.exists() {
+                            // Arm the guard right before filesystem mutation so invalidation runs
+                            // on every exit path (including error, panic, or async cancellation).
+                            let _cache_guard =
+                                cache_invalidation.map(ListingCacheInvalidation::guard);
                             return std::fs::create_dir_all(&dir).map_err(|e| {
                                 CatalogError::External(format!(
                                     "failed to create table directory at {}: {e}",
@@ -1067,6 +1205,10 @@ impl CatalogCommand {
                                     .to_string(),
                             ));
                         }
+                        // Arm the guard right before filesystem mutation (after all rejection
+                        // checks) so rejected lakehouse dirs do not evict cached listings, while
+                        // any actual mutation invalidates on every exit path.
+                        let _cache_guard = cache_invalidation.map(ListingCacheInvalidation::guard);
                         // Like Spark's `TruncateTableCommand`, a partitioned table only
                         // loses its partition directories; otherwise the table
                         // directory is replaced by an empty one with the same
@@ -1571,10 +1713,18 @@ mod tests {
 
     use async_trait::async_trait;
     use datafusion::catalog::Session;
+    use datafusion::datasource::listing::ListingTableUrl;
+    use datafusion::execution::cache::cache_manager::{
+        CacheManagerConfig, CachedFileList, ListFilesCache,
+    };
+    use datafusion::execution::cache::{Cache, TableScopedPath};
     use datafusion::execution::context::SessionConfig;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::SessionContext;
     use datafusion_common::not_impl_err;
     use datafusion_expr::{LogicalPlan, TableSource};
+    use sail_cache::file_listing_cache::MokaFileListingCache;
+    use sail_cache::scope::listing_table_ref;
     use sail_common_datafusion::catalog::display::{CatalogObjectDisplay, DefaultCatalogDisplay};
     use sail_common_datafusion::catalog::{
         DatabaseStatus, FunctionStatus, TableColumnStatus, TableKind, TableStatus,
@@ -1677,9 +1827,12 @@ mod tests {
 
         async fn get_database(
             &self,
-            _database: &crate::provider::Namespace,
+            database: &crate::provider::Namespace,
         ) -> CatalogResult<sail_common_datafusion::catalog::DatabaseStatus> {
-            unreachable!()
+            Err(CatalogError::NotFound(
+                CatalogObject::Database,
+                Vec::<String>::from(database.clone()).join("."),
+            ))
         }
 
         async fn list_databases(
@@ -1725,7 +1878,11 @@ mod tests {
             &self,
             _database: &crate::provider::Namespace,
         ) -> CatalogResult<Vec<TableStatus>> {
-            unreachable!()
+            if self.table_exists {
+                Ok(vec![self.table_status.clone()])
+            } else {
+                Ok(vec![])
+            }
         }
 
         async fn drop_table(
@@ -2017,5 +2174,489 @@ mod tests {
         for location in ["", "file://otherhost/tmp/t"] {
             assert!(local_table_dir(location).is_err(), "{location}");
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_ddl_preserves_listing_cache_entries() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cache = Arc::new(MokaFileListingCache::new(None, None));
+        let runtime_env = RuntimeEnvBuilder::new()
+            .with_cache_manager(
+                CacheManagerConfig::default()
+                    .with_list_files_cache(Some(Arc::clone(&cache) as Arc<ListFilesCache>)),
+            )
+            .build_arc()?;
+        let plan_service = Arc::new(PlanService::new(
+            Box::new(DefaultCatalogDisplay::<TestCatalogObjectDisplay>::default()),
+            Box::new(TestPlanFormatter),
+        ));
+        let config = SessionConfig::new()
+            .with_extension(Arc::new(DataSourceRegistry::new()))
+            .with_extension(plan_service)
+            .with_extension(Arc::clone(&cache));
+        let ctx = SessionContext::new_with_config_rt(config, runtime_env);
+
+        let temp = tempfile::tempdir()?;
+        let delta_dir = temp.path().join("delta_dir");
+        std::fs::create_dir_all(delta_dir.join("_delta_log"))?;
+
+        let table_status = TableStatus {
+            catalog: Some("test".to_string()),
+            database: vec!["default".to_string()],
+            name: "items".to_string(),
+            kind: TableKind::Table {
+                columns: vec![TableColumnStatus {
+                    metadata: Default::default(),
+                    name: "id".to_string(),
+                    data_type: datafusion::arrow::datatypes::DataType::Int32,
+                    nullable: false,
+                    comment: None,
+                    default: None,
+                    generated_always_as: None,
+                    identity: None,
+                    is_partition: false,
+                    is_bucket: false,
+                    is_cluster: false,
+                }],
+                comment: None,
+                constraints: vec![],
+                location: Some(delta_dir.to_string_lossy().into_owned()),
+                format: "parquet".to_string(),
+                partition_by: vec![],
+                sort_by: vec![],
+                bucket_by: None,
+                properties: vec![],
+                is_external: false,
+            },
+        };
+        let manager = CatalogManager::try_new(crate::manager::CatalogManagerOptions {
+            catalogs: std::iter::once((
+                "test".to_string(),
+                Arc::new(TestProvider {
+                    table_status,
+                    alter_error: None,
+                    table_exists: true,
+                    view_lookup_supported: false,
+                }) as Arc<dyn CatalogProvider>,
+            ))
+            .collect(),
+            default_catalog: "test".to_string(),
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+
+        let file_url = url::Url::from_file_path(&delta_dir)
+            .map_err(|()| format!("invalid local path: {}", delta_dir.display()))?;
+        let listing_url = ListingTableUrl::try_new(file_url, None)?;
+        let cached_key = TableScopedPath {
+            table: Some(listing_table_ref(&listing_url, &ctx.session_id())),
+            path: listing_url.prefix().clone(),
+        };
+        cache.put(&cached_key, CachedFileList::new(vec![]));
+
+        // `DropDatabase` with an empty database slice and `cascade: true` must fail without
+        // falling back to listing and invalidating default-database tables.
+        let empty_db = CatalogCommand::DropDatabase {
+            database: vec![],
+            options: DropDatabaseOptions {
+                if_exists: false,
+                cascade: true,
+            },
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(empty_db.is_err());
+        assert!(cache.contains_key(&cached_key));
+
+        // Rejected `TruncateTable` on a `_delta_log` directory must leave cached listings intact.
+        let delta_truncate = CatalogCommand::TruncateTable {
+            table: vec!["items".to_string()],
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(delta_truncate, Err(CatalogError::NotSupported(_))));
+        assert!(cache.contains_key(&cached_key));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rename_table_invalidates_old_and_new_locations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Mutex;
+
+        use tokio::sync::Notify;
+
+        struct RenameGate {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+            finished: Arc<Notify>,
+        }
+
+        struct RenamingProvider {
+            tables: Mutex<std::collections::HashMap<(Vec<String>, String), TableStatus>>,
+            fail_after_move: Mutex<bool>,
+            gate: Mutex<Option<RenameGate>>,
+        }
+
+        #[async_trait]
+        impl CatalogProvider for RenamingProvider {
+            fn get_name(&self) -> &str {
+                "hms"
+            }
+
+            async fn create_database(
+                &self,
+                _database: &crate::provider::Namespace,
+                _options: CreateDatabaseOptions,
+            ) -> CatalogResult<DatabaseStatus> {
+                unreachable!()
+            }
+
+            async fn get_database(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<DatabaseStatus> {
+                unreachable!()
+            }
+
+            async fn list_databases(
+                &self,
+                _prefix: Option<&crate::provider::Namespace>,
+            ) -> CatalogResult<Vec<DatabaseStatus>> {
+                unreachable!()
+            }
+
+            async fn drop_database(
+                &self,
+                _database: &crate::provider::Namespace,
+                _options: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn create_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn get_table(
+                &self,
+                database: &crate::provider::Namespace,
+                table: &str,
+            ) -> CatalogResult<TableStatus> {
+                let key = (Vec::<String>::from(database.clone()), table.to_string());
+                self.tables
+                    .lock()
+                    .map_err(|e| CatalogError::External(e.to_string()))?
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| CatalogError::NotFound(CatalogObject::Table, table.to_string()))
+            }
+
+            async fn list_tables(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<Vec<TableStatus>> {
+                unreachable!()
+            }
+
+            async fn drop_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: DropTableOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn rename_table(
+                &self,
+                database: &crate::provider::Namespace,
+                table: &str,
+                destination_database: &crate::provider::Namespace,
+                destination_table: &str,
+            ) -> CatalogResult<()> {
+                let gate = self
+                    .gate
+                    .lock()
+                    .map_err(|e| CatalogError::External(e.to_string()))?
+                    .take();
+                if let Some(RenameGate {
+                    started,
+                    release,
+                    finished,
+                }) = gate
+                {
+                    started.notify_one();
+                    release.notified().await;
+                    let res =
+                        self.apply_rename(database, table, destination_database, destination_table);
+                    finished.notify_one();
+                    return res;
+                }
+                self.apply_rename(database, table, destination_database, destination_table)
+            }
+
+            async fn alter_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn create_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+                _options: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn get_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                view: &str,
+            ) -> CatalogResult<TableStatus> {
+                Err(CatalogError::NotFound(
+                    CatalogObject::View,
+                    view.to_string(),
+                ))
+            }
+
+            async fn list_views(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<Vec<TableStatus>> {
+                unreachable!()
+            }
+
+            async fn drop_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+                _options: DropViewOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+        }
+
+        impl RenamingProvider {
+            fn apply_rename(
+                &self,
+                database: &crate::provider::Namespace,
+                table: &str,
+                destination_database: &crate::provider::Namespace,
+                destination_table: &str,
+            ) -> CatalogResult<()> {
+                let mut tables = self
+                    .tables
+                    .lock()
+                    .map_err(|e| CatalogError::External(e.to_string()))?;
+                let old_key = (Vec::<String>::from(database.clone()), table.to_string());
+                let mut status = tables.remove(&old_key).ok_or_else(|| {
+                    CatalogError::NotFound(CatalogObject::Table, table.to_string())
+                })?;
+                let new_db = Vec::<String>::from(destination_database.clone());
+                status.database = new_db.clone();
+                status.name = destination_table.to_string();
+                // Simulate HMS moving a managed table's directory on rename.
+                if let TableKind::Table { location, .. } = &mut status.kind {
+                    *location = Some(format!(
+                        "s3://warehouse/{}/{destination_table}",
+                        new_db.join("/")
+                    ));
+                }
+                tables.insert((new_db, destination_table.to_string()), status);
+                let fail = *self
+                    .fail_after_move
+                    .lock()
+                    .map_err(|e| CatalogError::External(e.to_string()))?;
+                if fail {
+                    return Err(CatalogError::CommitStateUnknown(
+                        "simulated lost HMS ack after rename".to_string().into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+
+        let cache = Arc::new(MokaFileListingCache::new(None, None));
+        let runtime_env = RuntimeEnvBuilder::new()
+            .with_cache_manager(
+                CacheManagerConfig::default()
+                    .with_list_files_cache(Some(Arc::clone(&cache) as Arc<ListFilesCache>)),
+            )
+            .build_arc()?;
+        let plan_service = Arc::new(PlanService::new(
+            Box::new(DefaultCatalogDisplay::<TestCatalogObjectDisplay>::default()),
+            Box::new(TestPlanFormatter),
+        ));
+        let config = SessionConfig::new()
+            .with_extension(Arc::new(DataSourceRegistry::new()))
+            .with_extension(plan_service)
+            .with_extension(Arc::clone(&cache));
+        let ctx = SessionContext::new_with_config_rt(config, runtime_env);
+
+        let initial_status = TableStatus {
+            catalog: Some("hms".to_string()),
+            database: vec!["db1".to_string()],
+            name: "old_t".to_string(),
+            kind: TableKind::Table {
+                columns: vec![TableColumnStatus {
+                    metadata: Default::default(),
+                    name: "id".to_string(),
+                    data_type: datafusion::arrow::datatypes::DataType::Int32,
+                    nullable: false,
+                    comment: None,
+                    default: None,
+                    generated_always_as: None,
+                    identity: None,
+                    is_partition: false,
+                    is_bucket: false,
+                    is_cluster: false,
+                }],
+                comment: None,
+                constraints: vec![],
+                location: Some("s3://warehouse/db1/old_t".to_string()),
+                format: "parquet".to_string(),
+                partition_by: vec![],
+                sort_by: vec![],
+                bucket_by: None,
+                properties: vec![],
+                is_external: false,
+            },
+        };
+        let mut initial_tables = std::collections::HashMap::new();
+        initial_tables.insert(
+            (vec!["db1".to_string()], "old_t".to_string()),
+            initial_status,
+        );
+        let provider = Arc::new(RenamingProvider {
+            tables: Mutex::new(initial_tables),
+            fail_after_move: Mutex::new(false),
+            gate: Mutex::new(None),
+        });
+        let manager = CatalogManager::try_new(crate::manager::CatalogManagerOptions {
+            catalogs: std::iter::once((
+                "hms".to_string(),
+                Arc::clone(&provider) as Arc<dyn CatalogProvider>,
+            ))
+            .collect(),
+            default_catalog: "hms".to_string(),
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+
+        let put = |url_str: &str| -> Result<TableScopedPath, Box<dyn std::error::Error>> {
+            let listing_url = ListingTableUrl::parse(url_str)?;
+            let key = TableScopedPath {
+                table: Some(listing_table_ref(&listing_url, &ctx.session_id())),
+                path: listing_url.prefix().clone(),
+            };
+            cache.put(&key, CachedFileList::new(vec![]));
+            Ok(key)
+        };
+        let old_key = put("s3://warehouse/db1/old_t/")?;
+        let new_key = put("s3://warehouse/db1/new_t/")?;
+        let sibling_key = put("s3://warehouse/db1/other_t/")?;
+
+        // Rename using unqualified destination (`new_t`), which resolves in `db1` (not `default`).
+        CatalogCommand::RenameTable {
+            table: vec!["db1".to_string(), "old_t".to_string()],
+            destination: vec!["new_t".to_string()],
+            if_exists: false,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await?;
+
+        assert!(
+            !cache.contains_key(&old_key),
+            "old table location must be invalidated on rename"
+        );
+        assert!(
+            !cache.contains_key(&new_key),
+            "new table location must be invalidated when rename moves the directory"
+        );
+        assert!(
+            cache.contains_key(&sibling_key),
+            "unrelated sibling location must remain cached"
+        );
+
+        // `CommitStateUnknown` after the server already moved the table must still invalidate
+        // both old and destination locations.
+        let moved_old_key = put("s3://warehouse/db1/new_t/")?;
+        let moved_new_key = put("s3://warehouse/db1/err_t/")?;
+        *provider.fail_after_move.lock().map_err(|e| e.to_string())? = true;
+        let err = CatalogCommand::RenameTable {
+            table: vec!["db1".to_string(), "new_t".to_string()],
+            destination: vec!["err_t".to_string()],
+            if_exists: false,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(err, Err(CatalogError::CommitStateUnknown(_))));
+        assert!(!cache.contains_key(&moved_old_key));
+        assert!(!cache.contains_key(&moved_new_key));
+        assert!(cache.contains_key(&sibling_key));
+        *provider.fail_after_move.lock().map_err(|e| e.to_string())? = false;
+
+        // Cancelling the command future while rename is in flight must not drop the guard
+        // prematurely; the spawned task finishes the rename and invalidates both locations.
+        let cancel_old_key = put("s3://warehouse/db1/err_t/")?;
+        let cancel_new_key = put("s3://warehouse/db1/final_t/")?;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let finished = Arc::new(Notify::new());
+        *provider.gate.lock().map_err(|e| e.to_string())? = Some(RenameGate {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            finished: Arc::clone(&finished),
+        });
+        {
+            let task_ctx = ctx.task_ctx();
+            let fut = CatalogCommand::RenameTable {
+                table: vec!["db1".to_string(), "err_t".to_string()],
+                destination: vec!["final_t".to_string()],
+                if_exists: false,
+            }
+            .execute(task_ctx.as_ref(), &manager);
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("rename should be paused on gate"),
+                () = started.notified() => {}
+            }
+        }
+        assert!(cache.contains_key(&cancel_old_key));
+        assert!(cache.contains_key(&cancel_new_key));
+
+        release.notify_one();
+        finished.notified().await;
+        for _ in 0..50 {
+            if !cache.contains_key(&cancel_old_key) && !cache.contains_key(&cancel_new_key) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!cache.contains_key(&cancel_old_key));
+        assert!(!cache.contains_key(&cancel_new_key));
+        assert!(cache.contains_key(&sibling_key));
+
+        // `ALTER TABLE IF EXISTS missing RENAME TO ...` must succeed without evicting unrelated keys.
+        CatalogCommand::RenameTable {
+            table: vec!["db1".to_string(), "missing".to_string()],
+            destination: vec!["other_t".to_string()],
+            if_exists: true,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await?;
+        assert!(cache.contains_key(&sibling_key));
+        Ok(())
     }
 }

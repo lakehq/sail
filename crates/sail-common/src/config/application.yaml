@@ -523,8 +523,8 @@
     The type of cache for file metadata when listing files.
     The cache avoids repeatedly listing file metadata,
     which may be expensive in certain situations (e.g., when using remote object storage).
-    When the cache is used, updates to the underlying location may not be visible until
-    the cache entry expires (controlled by `execution.file_listing_cache.ttl`).
+    When the cache is used, updates made outside Sail to the underlying location
+    may not be visible until the cache entry expires (controlled by `execution.file_listing_cache.ttl`).
     Valid values are `none`, `global` (for a global cache), and `session` (for a per-session cache).
   experimental: true
 

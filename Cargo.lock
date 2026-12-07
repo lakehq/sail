@@ -7008,6 +7008,7 @@ dependencies = [
  "log",
  "moka",
  "regex",
+ "sail-cache",
  "sail-common",
  "sail-common-datafusion",
  "serde",
