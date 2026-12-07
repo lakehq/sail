@@ -390,10 +390,11 @@ pub fn parse_partitions_for_path<'a, I>(
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let subpath = table_path.strip_prefix(file_path)?;
+    let mut subpath = table_path.strip_prefix(file_path)?;
 
     let mut part_values = vec![];
-    for (part, expected_partition) in subpath.zip(table_partition_cols) {
+    for expected_partition in table_partition_cols {
+        let part = subpath.next()?;
         match partition_value_for_column(part, expected_partition, true) {
             Some(val) if !expected_partition.is_empty() => part_values.push(val),
             _ => {
@@ -404,7 +405,8 @@ where
             }
         }
     }
-    Some(part_values)
+    // At least the file name must remain after all partition directories.
+    subpath.next().map(|_| part_values)
 }
 // SPDX-SnippetEnd
 
@@ -651,6 +653,58 @@ mod tests {
             .await?;
         assert_eq!(warm_files.len(), 2);
         assert!(int_store.take_list_prefixes().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partition_keys_only_come_from_directories() -> Result<()> {
+        let url = ListingTableUrl::parse("memory:///table/")?;
+        for (keys, orphan, valid) in [
+            (
+                vec!["k"],
+                "table/k=orphan file.json",
+                "table/k=valid/row.json",
+            ),
+            (
+                vec!["k", "s"],
+                "table/k=x/s=orphan file.json",
+                "table/k=x/s=valid/row.json",
+            ),
+        ] {
+            let store = CountingStore::new();
+            let state = SessionContext::new().state();
+            for path in [orphan, valid] {
+                store
+                    .put(&Path::parse(path)?, PutPayload::from_static(b"data"))
+                    .await?;
+            }
+            let fields: Vec<_> = keys
+                .iter()
+                .map(|key| (key.to_string(), DataType::Utf8))
+                .collect();
+            let filters: Vec<_> = keys
+                .iter()
+                .map(|key| {
+                    col(*key).eq(lit(if keys.last() == Some(key) {
+                        "orphan file.json"
+                    } else {
+                        "x"
+                    }))
+                })
+                .collect();
+            for predicates in [&filters[..], &[], &filters[..]] {
+                let files = pruned_partition_list(&state, &store, &url, predicates, &fields)
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                if predicates.is_empty() {
+                    assert_eq!(files.len(), 1);
+                    assert_eq!(files[0].object_meta.location.as_ref(), valid);
+                } else {
+                    assert!(files.is_empty());
+                }
+            }
+        }
         Ok(())
     }
 

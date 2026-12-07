@@ -1591,6 +1591,8 @@ impl CatalogProvider for HmsCatalogProvider {
         Ok(Some(partitions))
     }
 
+    // TODO: Use registered HMS file partitions for reads so scans honor custom locations
+    // and per-partition SerDe time zones.
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
         let table_value = self.fetch_hms_table(database, table).await?;
         if is_view_table(&table_value) {

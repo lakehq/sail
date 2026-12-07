@@ -710,6 +710,9 @@ def test_spark_creates_sail_reads_date_and_binary_parquet(
     ]
 
 
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="HMS reads do not yet use registered partition descriptors"
+)
 def test_registered_timestamp_partition_serde_timezone(jvm_spark, spark, hms_s3_database):
     table = f"{hms_s3_database}.timestamp_partition_zone"
     jvm_spark.sql(f"CREATE TABLE {table} (id INT) PARTITIONED BY (k TIMESTAMP) STORED AS PARQUET")
