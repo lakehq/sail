@@ -563,17 +563,11 @@ impl PartitionDiscovery {
             .is_some_and(|columns| !columns.is_empty())
     }
 
-    pub(super) fn has_ambiguous_names(&self, declared: &[String]) -> bool {
+    pub(super) fn has_ambiguous_names(&self) -> bool {
         self.columns
             .iter()
             .flatten()
-            .enumerate()
-            .any(|(level, candidates)| {
-                candidates.len() > 1
-                    && !declared
-                        .get(level)
-                        .is_some_and(|name| candidates.iter().any(|(key, _)| key == name))
-            })
+            .any(|candidates| candidates.len() > 1)
     }
 
     pub(super) fn fields(

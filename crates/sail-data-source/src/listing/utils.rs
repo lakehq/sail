@@ -353,9 +353,10 @@ pub enum SchemaSampling {
     },
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum SamplePartitions<'a> {
-    Discover { declared: &'a [String] },
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SamplePartitions {
+    Infer,
+    Declared,
     Recursive,
     Registered,
 }
@@ -368,7 +369,7 @@ pub(super) async fn sample_listing_files<'a>(
     path_glob_filter: Option<&PathGlobFilter>,
     partition_directories_only: bool,
     base_path: Option<&BasePathOptions>,
-    partitions: SamplePartitions<'_>,
+    partitions: SamplePartitions,
     sampling: SchemaSampling,
 ) -> Result<(Vec<ListingFileSample<'a>>, PartitionDiscovery)> {
     const SAMPLE_SIZE: usize = 10;
@@ -376,10 +377,6 @@ pub(super) async fn sample_listing_files<'a>(
     let all_files = merge || sampling == SchemaSampling::MultilineCsv;
     let directory_order =
         sampling == SchemaSampling::MultilineCsv && uses_directory_listing(ctx, inputs)?;
-    let declared = match partitions {
-        SamplePartitions::Discover { declared } => declared,
-        SamplePartitions::Recursive | SamplePartitions::Registered => &[],
-    };
     let mut discovery = PartitionDiscovery::default();
     let mut samples = Vec::new();
     let mut direct_samples = Vec::new();
@@ -396,7 +393,7 @@ pub(super) async fn sample_listing_files<'a>(
         let mut has_direct_file = false;
         'roots: for url in roots {
             let start = objects.len();
-            let mut files = if matches!(partitions, SamplePartitions::Registered) {
+            let mut files = if partitions == SamplePartitions::Registered {
                 list_partition_files(url, store.as_ref(), None).await?
             } else {
                 list_all_files(url, ctx, store.as_ref(), None, partition_directories_only).await?
@@ -411,8 +408,10 @@ pub(super) async fn sample_listing_files<'a>(
                     // Even empty and filtered files participate in partition discovery.
                     discovery.observe(url, &file.location, Some(base))?
                 } else {
-                    if matches!(partitions, SamplePartitions::Discover { .. })
-                        && selected
+                    if matches!(
+                        partitions,
+                        SamplePartitions::Infer | SamplePartitions::Declared
+                    ) && selected
                         && file.size > 0
                     {
                         discovery.observe(url, &file.location, None)?;
@@ -462,10 +461,12 @@ pub(super) async fn sample_listing_files<'a>(
                 if (partitioned || all_files) && (all_files || objects.len() < SAMPLE_SIZE) {
                     objects.push(file);
                 }
+                // Declared columns select their splits from the sample. Trailing directory
+                // levels outside a declared prefix do not affect the table schema.
                 if base_path.is_none()
                     && !all_files
                     && objects.len() == SAMPLE_SIZE
-                    && !discovery.has_ambiguous_names(declared)
+                    && (partitions != SamplePartitions::Infer || !discovery.has_ambiguous_names())
                 {
                     break 'roots;
                 }
@@ -1468,7 +1469,7 @@ mod tests {
         let root = ListingTableUrl::parse("memory://bucket/table/")?;
         let store = Arc::new(InMemory::new());
         for index in 0..10 {
-            let path = Path::from(format!("table/k=tenant={index}/row.json"));
+            let path = Path::from(format!("table/k=tenant={index}/s=region=us/row.json"));
             store.put(&path, PutPayload::from_static(b"{}")).await?;
         }
         ctx.runtime_env()
@@ -1478,22 +1479,20 @@ mod tests {
             root,
             ListingTableUrl::parse("memory://bucket/missing.json")?,
         ]];
-        let declared = ["k".to_owned()];
         let (samples, discovery) = sample_listing_files(
             &ctx.state(),
             &inputs,
             None,
             false,
             None,
-            SamplePartitions::Discover {
-                declared: &declared,
-            },
+            SamplePartitions::Declared,
             SchemaSampling::Sample,
         )
         .await?;
         assert_eq!(samples[0].objects.len(), 10);
-        assert!(discovery.has_ambiguous_names(&[]));
-        assert!(!discovery.has_ambiguous_names(&declared));
+        assert!(discovery.has_ambiguous_names());
+        let fields = discovery.fields(None, None, &["k".to_owned()], None, true)?;
+        assert_eq!(fields[0].name(), "k");
         Ok(())
     }
 

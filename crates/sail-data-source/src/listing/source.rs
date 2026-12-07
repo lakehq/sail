@@ -271,10 +271,10 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             base_path.as_ref(),
             if recursive {
                 SamplePartitions::Recursive
+            } else if partition_by.is_empty() {
+                SamplePartitions::Infer
             } else {
-                SamplePartitions::Discover {
-                    declared: &partition_by,
-                }
+                SamplePartitions::Declared
             },
             sampling,
         )
@@ -288,7 +288,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             && (!read_case_sensitive || positional_partitions);
         let has_explicit_schema = explicit_schema.is_some();
         let physical = if has_explicit_schema
-            && (reconcile_physical || discovery.has_ambiguous_names(&partition_by))
+            && (reconcile_physical || (partition_by.is_empty() && discovery.has_ambiguous_names()))
         {
             read_format
                 .infer_schema(ctx, &sampled_files, compression)
