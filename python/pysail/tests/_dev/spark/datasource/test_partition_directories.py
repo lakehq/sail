@@ -306,31 +306,28 @@ def test_selective_scan_skips_malformed_sibling(spark, tmp_path):
         df.collect()
 
 
-@pytest.mark.spark(skip_if_jvm=True, reason="Ordinary Sail scans prune typed equality prefixes")
-@pytest.mark.parametrize("valid_files", [1, 12])
+@pytest.mark.parametrize("invalid_files", [1, 12])
 @pytest.mark.parametrize(
-    ("valid_dir", "invalid_dir", "schema", "error"),
+    ("valid_dir", "invalid_dir", "schema"),
     [
-        ("k=1/s=ok", "k=2/s=", "id INT, k INT, s STRING", "Empty partition column value"),
-        ("k=1", "k=2/=extra", "id INT, k INT", "Empty partition column name"),
-        ("k=1", "=extra", "id INT, k INT", "Empty partition column name"),
-        ("k=1/s=ok", "k=2/=extra", "id INT, k INT, s STRING", "Empty partition column name"),
+        ("k=1/s=ok", "k=0/s=", "id INT, k INT, s STRING"),
+        ("k=1", "k=0/=extra", "id INT, k INT"),
+        ("k=1", "=extra", "id INT, k INT"),
+        ("k=1/s=ok", "k=0/=extra", "id INT, k INT, s STRING"),
     ],
 )
-def test_selective_scan_skips_malformed_partition_component(
-    spark, tmp_path, valid_files, valid_dir, invalid_dir, schema, error
+def test_discovery_rejects_malformed_partition_components(
+    spark, tmp_path, invalid_files, valid_dir, invalid_dir, schema
 ):
     valid = tmp_path / valid_dir
     invalid = tmp_path / invalid_dir
     valid.mkdir(parents=True)
     invalid.mkdir(parents=True)
-    for index in range(valid_files):
-        (valid / f"{index}.json").write_text('{"id":1}', encoding="utf-8")
-    (invalid / "row.json").write_text('{"id":2}', encoding="utf-8")
-    df = spark.read.schema(schema).json(str(tmp_path))
-    assert df.where("k = 1").select("id").collect() == [(1,)] * valid_files
-    with pytest.raises(Exception, match=error):
-        df.collect()
+    (valid / "row.json").write_text('{"id":1}', encoding="utf-8")
+    for index in range(invalid_files):
+        (invalid / f"{index}.json").write_text('{"id":2}', encoding="utf-8")
+    with pytest.raises(Exception, match=r"(?i)empty partition column (name|value)"):
+        spark.read.schema(schema).json(str(tmp_path)).where("k = 1").collect()
 
 
 @pytest.mark.parametrize("base_path", [False, True])

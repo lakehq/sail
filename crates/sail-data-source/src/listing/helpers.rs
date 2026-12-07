@@ -717,6 +717,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_scan_reports_malformed_directories_beyond_the_sample() -> Result<()> {
+        let url = ListingTableUrl::parse("memory:///table/")?;
+        let fields = [("k".into(), DataType::Int32), ("s".into(), DataType::Utf8)];
+        for malformed in ["=extra", "k=2/=extra", "k=2/s="] {
+            let state = SessionContext::new().state();
+            let store = CountingStore::new();
+            for directory in ["k=1/s=ok", malformed] {
+                let file = Path::parse(format!("table/{directory}/row.json"))?;
+                store.put(&file, PutPayload::from_static(b"data")).await?;
+            }
+            let filters = [col("k").eq(lit(1))];
+            let selected = pruned_partition_list(&state, &store, &url, &filters, &fields)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            assert_eq!(selected.len(), 1);
+            let files = pruned_partition_list(&state, &store, &url, &[], &fields)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await;
+            assert!(files.is_err_and(|err| err.to_string().contains("Empty partition column")));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn partition_keys_only_come_from_directories() -> Result<()> {
         let url = ListingTableUrl::parse("memory:///table/")?;
         for (keys, orphan, valid) in [

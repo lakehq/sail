@@ -219,10 +219,8 @@ fn partition_path<'a>(
             .into_iter()
             .filter_map(|part| part.split_once('='))
         {
-            if name.is_empty() {
-                // A malformed directory cannot determine the partition schema.
-                // Report it if the scan selects a file below it.
-                return Ok(None);
+            if name.is_empty() || value.is_empty() {
+                return plan_err!("Empty partition column name or value in {file}");
             }
             columns.push((unescape_path_name(name), value));
         }
