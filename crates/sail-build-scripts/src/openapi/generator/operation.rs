@@ -294,6 +294,7 @@ impl OperationDefinition {
 
         let collect_request_secrets = runtime_call(runtime_path, "collect_request_secrets");
         let extend_request_secrets = runtime_call(runtime_path, "extend_request_secrets");
+        let extend_url_secrets = runtime_call(runtime_path, "extend_url_secrets");
         let filter_response_headers = runtime_call(runtime_path, "filter_response_headers");
         let read_error_body = runtime_call(runtime_path, "read_error_body");
         let prepare_error_response = runtime_call(runtime_path, "prepare_error_response");
@@ -319,7 +320,7 @@ impl OperationDefinition {
         let request = quote! {
             let #mutability request = self
                 .client
-                .request(reqwest::Method::#method, url)
+                .request(reqwest::Method::#method, url.as_str())
                 .headers(self.headers.clone());
         };
         let query_request = has_query.then(|| {
@@ -418,6 +419,7 @@ impl OperationDefinition {
                 #body_request
                 let mut request = request.build()?;
                 let mut secrets = #collect_request_secrets(&request);
+                #extend_url_secrets(&url, &mut secrets);
                 let signed = if let Some(signer) = &self.signer {
                     signer.sign(&mut request).map_err(ApiError::Sign)?;
                     #extend_request_secrets(&request, &mut secrets);

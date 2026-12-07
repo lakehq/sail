@@ -311,6 +311,10 @@ components:
             "{generated}"
         );
         assert!(
+            compact.contains("sail_catalog::openapi::extend_url_secrets(&url, &mut secrets)"),
+            "{generated}"
+        );
+        assert!(
             compact
                 .contains("sail_catalog::openapi::extend_request_secrets(&request, &mut secrets)"),
             "{generated}"

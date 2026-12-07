@@ -3154,3 +3154,83 @@ def test_catalog_command_non_retryable_replace_and_alter_in_cluster_mode(
             f"{unity_rest_url}/schemas/{quote(f'{DEFAULT_CATALOG}.{nrdb}', safe='')}?force=true",
             timeout=10,
         )
+
+
+def test_v1_missing_delta_log_write_and_replace_paths(
+    spark: SparkSession,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_storage_root: Path,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
+    """Missing `_delta_log` on `/delta/v1` managed tables (v0 & v1) must fail reads, writes, and REPLACE
+    with `Delta log not found at` while leaving zero `_delta_log` files and sending zero commit POSTs;
+    external UC Delta tables with missing `_delta_log` keep their documented behavior."""
+    _require_v1(unity_uses_delta_api)
+    unity_fault_proxy.reset()
+    try:
+        for label, seed_v1 in (("v0", False), ("v1", True)):
+            tbl_name = f"missing_log_{label}"
+            tbl = f"{database}.{tbl_name}"
+            spark.sql(f"CREATE TABLE {tbl} (id INT) USING delta")
+            if seed_v1:
+                spark.sql(f"INSERT INTO {tbl} VALUES (1)")
+            loc = _location_to_path(_table_location(spark, tbl))
+            shutil.rmtree(loc / "_delta_log")
+            assert not (loc / "_delta_log").exists()
+
+            unity_fault_proxy.reset()
+            ops = [
+                ("select", lambda t=tbl: spark.sql(f"SELECT * FROM {t}").collect()),
+                ("insert", lambda t=tbl: spark.sql(f"INSERT INTO {t} VALUES (10)").collect()),
+                (
+                    "saveAsTable_overwrite",
+                    lambda t=tbl: spark.sql("SELECT 20 AS id").write.format("delta").mode("overwrite").saveAsTable(t),
+                ),
+                ("replace_same_schema", lambda t=tbl: spark.sql(f"REPLACE TABLE {t} (id INT) USING delta").collect()),
+                (
+                    "replace_changed_schema",
+                    lambda t=tbl: spark.sql(f"REPLACE TABLE {t} (x BIGINT) USING delta").collect(),
+                ),
+                (
+                    "cortas_same_schema",
+                    lambda t=tbl: spark.sql(f"CREATE OR REPLACE TABLE {t} USING delta AS SELECT 30 AS id").collect(),
+                ),
+                (
+                    "cortas_changed_schema",
+                    lambda t=tbl: spark.sql(
+                        f"CREATE OR REPLACE TABLE {t} USING delta AS SELECT CAST(40 AS BIGINT) AS x"
+                    ).collect(),
+                ),
+            ]
+            for op_name, fn in ops:
+                with pytest.raises(Exception, match="Delta log not found at") as exc_info:
+                    fn()
+                msg = str(exc_info.value)
+                assert "does not manage the commits" not in msg, f"{label}/{op_name}: {msg}"
+                assert tbl_name in msg, f"{label}/{op_name}: {msg}"
+                assert not (loc / "_delta_log").exists(), f"{label}/{op_name} wrote _delta_log files"
+
+            commit_posts = [
+                r
+                for r in unity_fault_proxy.records("main")
+                if r.method == "POST" and "/delta/v1/" in r.rel_path and urlsplit(r.rel_path).path.endswith(tbl_name)
+            ]
+            assert commit_posts == [], f"{label} sent unexpected UC commit POSTs: {commit_posts}"
+
+        # External UC Delta table with missing `_delta_log` keeps documented behavior:
+        # schema-changing REPLACE fails cleanly without writing `_delta_log`, while matching overwrite succeeds.
+        ext_tbl = f"{database}.ext_missing_log"
+        ext_loc = unity_storage_root / database / "ext_missing_log"
+        spark.sql(f"CREATE TABLE {ext_tbl} (id INT) USING delta LOCATION '{ext_loc.as_uri()}'")
+        shutil.rmtree(ext_loc / "_delta_log")
+        assert not (ext_loc / "_delta_log").exists()
+
+        with pytest.raises(Exception, match="cannot change the columns"):
+            spark.sql(f"REPLACE TABLE {ext_tbl} (x BIGINT) USING delta").collect()
+        assert not (ext_loc / "_delta_log").exists()
+
+        spark.sql("SELECT 7 AS id").write.format("delta").mode("overwrite").saveAsTable(ext_tbl)
+        assert _rows(spark, f"SELECT id FROM {ext_tbl}") == [(7,)]
+    finally:
+        unity_fault_proxy.reset()

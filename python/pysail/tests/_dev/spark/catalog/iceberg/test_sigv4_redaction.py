@@ -640,3 +640,103 @@ def test_iceberg_non_sigv4_bearer_and_basic_redaction(
                 spark.sql(f"SHOW NAMESPACES IN {catalog_name}").collect()
     finally:
         proxy.close()
+
+
+def test_iceberg_url_userinfo_redaction_with_bearer_token(
+    iceberg_rest_endpoint: str,
+) -> None:
+    """URL userinfo passwords stay redacted even when a Bearer token overwrites reqwest's Basic header."""
+    url_pass = "UrlPassWordSecret888"
+    url_pass_encoded = "UrlPass%2BWord%3DSecret888"
+    url_pass_decoded = "UrlPass+Word=Secret888"
+    bearer_token = "BearerSecret999"
+
+    forbidden = [url_pass, url_pass_encoded, url_pass_decoded, bearer_token]
+
+    proxy = _IcebergFaultProxy(iceberg_rest_endpoint)
+    try:
+        netloc = urlsplit(proxy.url).netloc
+        plain_uri = f"http://user:{url_pass}@{netloc}"
+        encoded_uri = f"http://user:{url_pass_encoded}@{netloc}"
+        catalog_list = (
+            f'[{{name="userinfo_plain", type="iceberg-rest", uri="{plain_uri}", '
+            f'bearer_access_token="{bearer_token}"}}, '
+            f'{{name="userinfo_encoded", type="iceberg-rest", uri="{encoded_uri}", '
+            f'bearer_access_token="{bearer_token}"}}]'
+        )
+        with (
+            isolated_spark_connect_server(
+                mode="local",
+                envs={
+                    "SAIL_CATALOG__LIST": catalog_list,
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "userinfo_plain",
+                    "AWS_ACCESS_KEY_ID": "admin",
+                    "AWS_SECRET_ACCESS_KEY": "password",
+                    "AWS_REGION": "us-east-1",
+                    "AWS_ALLOW_HTTP": "true",
+                },
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark = sessions.create()
+
+            # 1. Plain URL password + Bearer token: HTTP 400 echoing both secrets must redact both.
+            proxy.clear_records()
+            proxy.add_fault(
+                "GET",
+                lambda p: p == "/v1/config",
+                lambda auth, _headers: (
+                    400,
+                    "application/json",
+                    json.dumps(
+                        {
+                            "error": {
+                                "code": 400,
+                                "type": "BadRequestException",
+                                "message": f"Echo auth={auth} pass={url_pass} bearer={bearer_token}",
+                            }
+                        }
+                    ).encode("utf-8"),
+                ),
+            )
+            with pytest.raises(Exception, match=r"400") as exc_plain:
+                spark.sql("SHOW NAMESPACES IN userinfo_plain").collect()
+            msg_plain = str(exc_plain.value)
+            assert "[REDACTED]" in msg_plain, msg_plain
+            _assert_absent(msg_plain, forbidden)
+            cfg_reqs = [r for r in proxy.records if r[0] == "GET" and urlsplit(r[1]).path == "/v1/config"]
+            assert cfg_reqs
+            assert cfg_reqs[0][2] == f"Bearer {bearer_token}", cfg_reqs[0]
+            # Next request forwards to the real apache/iceberg-rest-fixture:1.10.1 container and succeeds.
+            spark.sql("SHOW NAMESPACES IN userinfo_plain").collect()
+
+            # 2. Percent-encoded URL password + Bearer token: both raw and percent-decoded forms stay redacted.
+            proxy.clear_records()
+            proxy.add_fault(
+                "GET",
+                lambda p: p == "/v1/config",
+                lambda auth, _headers: (
+                    400,
+                    "application/json",
+                    json.dumps(
+                        {
+                            "error": {
+                                "code": 400,
+                                "type": "BadRequestException",
+                                "message": (
+                                    f"Echo auth={auth} raw={url_pass_encoded} "
+                                    f"dec={url_pass_decoded} bearer={bearer_token}"
+                                ),
+                            }
+                        }
+                    ).encode("utf-8"),
+                ),
+            )
+            with pytest.raises(Exception, match=r"400") as exc_enc:
+                spark.sql("SHOW NAMESPACES IN userinfo_encoded").collect()
+            msg_enc = str(exc_enc.value)
+            assert "[REDACTED]" in msg_enc, msg_enc
+            _assert_absent(msg_enc, forbidden)
+            spark.sql("SHOW NAMESPACES IN userinfo_encoded").collect()
+    finally:
+        proxy.close()

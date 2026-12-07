@@ -769,7 +769,9 @@ where
 }
 
 /// Like [`open_catalog_table`], but returns `Ok(None)` when the Delta log does not exist yet
-/// instead of failing with a missing-log error.
+/// for a path-managed table or a catalog that registers tables before version 0 is written.
+/// For a catalog table registered after version 0 is published, a missing Delta log still
+/// fails with a missing-log error.
 pub(crate) async fn try_open_catalog_table<C>(
     ctx: &C,
     lakehouse_table: Option<&LakehouseExecutionContext>,
@@ -780,7 +782,20 @@ pub(crate) async fn try_open_catalog_table<C>(
 where
     C: SessionExtensionAccessor + ?Sized,
 {
-    try_open_catalog_table_inner(ctx, lakehouse_table, log_store, config, version, false).await
+    let config = DeltaSnapshotConfig {
+        catalog_managed_commits: None,
+        ..config
+    };
+    match resolved_delta_catalog_context(lakehouse_table) {
+        Some(lakehouse_table) => {
+            try_open_resolved_table(ctx, lakehouse_table, log_store, config, version, false).await
+        }
+        None => match load_table_snapshot(log_store, config, version, false).await {
+            Ok(table) => Ok(Some(table)),
+            Err(DeltaTableError::MissingDeltaLog | DeltaTableError::FileNotFound(_)) => Ok(None),
+            Err(error) => Err(open_table_error(error)),
+        },
+    }
 }
 
 /// Like [`open_catalog_table`], but loads the snapshot authoritatively from the Delta log
@@ -818,41 +833,6 @@ async fn load_table_snapshot(
     }
 }
 
-async fn try_open_catalog_table_inner<C>(
-    ctx: &C,
-    lakehouse_table: Option<&LakehouseExecutionContext>,
-    log_store: LogStoreRef,
-    config: DeltaSnapshotConfig,
-    version: Option<i64>,
-    authoritative: bool,
-) -> Result<Option<DeltaTable>>
-where
-    C: SessionExtensionAccessor + ?Sized,
-{
-    let config = DeltaSnapshotConfig {
-        catalog_managed_commits: None,
-        ..config
-    };
-    match resolved_delta_catalog_context(lakehouse_table) {
-        Some(lakehouse_table) => {
-            try_open_resolved_table(
-                ctx,
-                lakehouse_table,
-                log_store,
-                config,
-                version,
-                authoritative,
-            )
-            .await
-        }
-        None => match load_table_snapshot(log_store, config, version, authoritative).await {
-            Ok(table) => Ok(Some(table)),
-            Err(DeltaTableError::MissingDeltaLog | DeltaTableError::FileNotFound(_)) => Ok(None),
-            Err(error) => Err(open_table_error(error)),
-        },
-    }
-}
-
 async fn open_catalog_table_inner<C>(
     ctx: &C,
     lakehouse_table: Option<&LakehouseExecutionContext>,
@@ -872,7 +852,7 @@ where
         Some(lakehouse_table) => match try_open_resolved_table(
             ctx,
             lakehouse_table,
-            log_store.clone(),
+            log_store,
             config,
             version,
             authoritative,
@@ -880,25 +860,7 @@ where
         .await
         {
             Ok(Some(table)) => Ok(table),
-            Ok(None) => {
-                let state = lakehouse_table.delta.as_ref();
-                if state.is_some_and(|state| state.registered_before_log) {
-                    Err(DeltaTableError::MissingDeltaLog)
-                } else {
-                    let kind = if state
-                        .is_some_and(|state| state.catalog_managed == DeltaCatalogManaged::Yes)
-                    {
-                        "catalog-managed table"
-                    } else {
-                        "table"
-                    };
-                    Err(DeltaTableError::from(missing_delta_log_error(
-                        &log_store,
-                        lakehouse_table,
-                        kind,
-                    )))
-                }
-            }
+            Ok(None) => Err(DeltaTableError::MissingDeltaLog),
             Err(error) => Err(DeltaTableError::from(error)),
         },
         None => load_table_snapshot(log_store, config, version, authoritative).await,
@@ -910,7 +872,51 @@ pub(crate) fn open_table_error(error: DeltaTableError) -> DataFusionError {
     DataFusionError::from(error)
 }
 
+/// Opens a catalog-resolved Delta table, returning `Ok(None)` only when the catalog registers
+/// tables before version 0 is written (`registered_before_log == true`) and no Delta log
+/// exists yet. For tables registered after version 0 is published, a missing Delta log fails
+/// with [`missing_delta_log_error`].
 async fn try_open_resolved_table<C>(
+    ctx: &C,
+    lakehouse_table: &LakehouseExecutionContext,
+    log_store: LogStoreRef,
+    config: DeltaSnapshotConfig,
+    version: Option<i64>,
+    authoritative: bool,
+) -> Result<Option<DeltaTable>>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    match try_open_resolved_table_inner(
+        ctx,
+        lakehouse_table,
+        log_store.clone(),
+        config,
+        version,
+        authoritative,
+    )
+    .await?
+    {
+        Some(table) => Ok(Some(table)),
+        None => {
+            let state = lakehouse_table.delta.as_ref();
+            if state.is_some_and(|state| state.registered_before_log) {
+                Ok(None)
+            } else {
+                let kind = if state
+                    .is_some_and(|state| state.catalog_managed == DeltaCatalogManaged::Yes)
+                {
+                    "catalog-managed table"
+                } else {
+                    "table"
+                };
+                Err(missing_delta_log_error(&log_store, lakehouse_table, kind))
+            }
+        }
+    }
+}
+
+async fn try_open_resolved_table_inner<C>(
     ctx: &C,
     lakehouse_table: &LakehouseExecutionContext,
     log_store: LogStoreRef,

@@ -1134,3 +1134,90 @@ def test_external_delta_empty_replace_skips_vended_credentials_request(
         assert sent, f"expected ambient storage requests for external table {table}"
         assert {entry[3] for entry in sent} == {STORE_USER}, sent
         session.sql(f"DROP TABLE {table}").collect()
+
+
+def test_v1_missing_delta_log_s3_write_and_replace_leave_zero_objects(
+    spark: SparkSession,
+    sail_mode: SailMode,
+    vended_storage: VendedStorage,
+    vended_unity_url: str,
+):
+    """Deleting `_delta_log/` in Silo S3 on `/delta/v1` managed tables (v0 & v1) must cause SELECT,
+    INSERT, saveAsTable(overwrite), empty REPLACE, and CORTAS (same & changed schema) to fail with
+    `Delta log not found at` while leaving zero objects under `_delta_log/` in S3; an external UC
+    Delta table with missing `_delta_log/` keeps its documented behavior."""
+    s3_admin = vended_storage.client("s3")
+
+    def _list_log_keys(prefix: str) -> list[str]:
+        resp = s3_admin.list_objects_v2(Bucket="unity", Prefix=f"{prefix}_delta_log/")
+        return [obj["Key"] for obj in resp.get("Contents", [])]
+
+    def _delete_delta_log(prefix: str) -> None:
+        keys = _list_log_keys(prefix)
+        assert keys, f"expected _delta_log objects under {prefix}"
+        s3_admin.delete_objects(Bucket="unity", Delete={"Objects": [{"Key": k} for k in keys]})
+        assert _list_log_keys(prefix) == []
+
+    for label, seed_v1 in (("v0", False), ("v1", True)):
+        table = _table()
+        spark.sql(f"CREATE TABLE {table} (id INT) USING DELTA")
+        if seed_v1:
+            spark.sql(f"INSERT INTO {table} VALUES (1)")
+        prefix = _prefix(vended_unity_url, table)
+        _delete_delta_log(prefix)
+
+        ops = [
+            ("select", lambda t=table: spark.sql(f"SELECT * FROM {t}").collect()),
+            ("insert", lambda t=table: spark.sql(f"INSERT INTO {t} VALUES (10)").collect()),
+            (
+                "saveAsTable_overwrite",
+                lambda t=table: spark.sql("SELECT 20 AS id").write.format("delta").mode("overwrite").saveAsTable(t),
+            ),
+            ("replace_same_schema", lambda t=table: spark.sql(f"REPLACE TABLE {t} (id INT) USING DELTA").collect()),
+            (
+                "replace_changed_schema",
+                lambda t=table: spark.sql(f"REPLACE TABLE {t} (x BIGINT) USING DELTA").collect(),
+            ),
+            (
+                "cortas_same_schema",
+                lambda t=table: spark.sql(f"CREATE OR REPLACE TABLE {t} USING DELTA AS SELECT 30 AS id").collect(),
+            ),
+            (
+                "cortas_changed_schema",
+                lambda t=table: spark.sql(
+                    f"CREATE OR REPLACE TABLE {t} USING DELTA AS SELECT CAST(40 AS BIGINT) AS x"
+                ).collect(),
+            ),
+        ]
+        for op_name, fn in ops:
+            with pytest.raises(Exception, match="Delta log not found at") as exc_info:
+                fn()
+            msg = str(exc_info.value)
+            assert "does not manage the commits" not in msg, f"{label}/{op_name}: {msg}"
+            assert _list_log_keys(prefix) == [], f"{label}/{op_name} wrote S3 objects: {_list_log_keys(prefix)}"
+
+    # External UC Delta table on S3 with missing `_delta_log/` keeps documented behavior.
+    ext_table = _table()
+    ext_prefix = f"ext/missing_log_ext_{uuid.uuid4().hex[:8]}/"
+    ext_location = f"s3://unity/{ext_prefix.rstrip('/')}"
+    with (
+        unity_vended_server(
+            vended_unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            ambient_credentials=(STORE_USER, STORE_PASSWORD),
+            vended_credentials=True,
+        ) as remote_ext,
+        spark_session_factory(remote_ext) as sessions,
+    ):
+        session = sessions.create()
+        session.sql(f"CREATE TABLE {ext_table} (id INT) USING DELTA LOCATION '{ext_location}'").collect()
+        _delete_delta_log(ext_prefix)
+
+        with pytest.raises(Exception, match="cannot change the columns"):
+            session.sql(f"REPLACE TABLE {ext_table} (x BIGINT) USING DELTA").collect()
+        assert _list_log_keys(ext_prefix) == []
+
+        session.sql("SELECT 7 AS id").write.format("delta").mode("overwrite").saveAsTable(ext_table)
+        assert session.sql(f"SELECT id FROM {ext_table}").collect() == [(7,)]
+        session.sql(f"DROP TABLE {ext_table}").collect()
