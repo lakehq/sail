@@ -75,7 +75,12 @@ struct PartitionEquality {
 }
 
 impl PartitionEquality {
-    fn matches(&self, value: &ScalarValue) -> Result<bool> {
+    fn matches(&self, value: &Result<ScalarValue>) -> Result<bool> {
+        // A malformed key cannot equal a non-null literal. Otherwise retain the
+        // prefix until we know whether any file passes all leading predicates.
+        let Ok(value) = value else {
+            return Ok(!self.non_null_literal);
+        };
         partition_values_match(
             std::slice::from_ref(value),
             &self.schema,
@@ -175,14 +180,8 @@ async fn matching_partition_prefixes(
                 else {
                     continue;
                 };
-                // A malformed value cannot match a non-null literal. Defer other cast errors
-                // until a selected file needs the value.
-                let keep = match cast_partition_value_with_null_name(options, raw, field, null_name)
-                {
-                    Ok(value) => equality.matches(&value)?,
-                    Err(_) => !equality.non_null_literal,
-                };
-                if keep {
+                let value = cast_partition_value_with_null_name(options, raw, field, null_name);
+                if equality.matches(&value)? {
                     matches.push(dir);
                 }
             }
@@ -229,14 +228,8 @@ fn try_into_partitioned_file(
 
     let mut partition_values = Vec::with_capacity(partition_fields.len());
     for (index, (raw, field)) in parsed.into_iter().zip(partition_fields).enumerate() {
-        let equality = equalities.get(index);
-        let value =
-            match cast_partition_value_with_null_name(options, raw, field, null_partition_name) {
-                Ok(value) => value,
-                Err(_) if equality.is_some_and(|e| e.non_null_literal) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-        if let Some(equality) = equality
+        let value = cast_partition_value_with_null_name(options, raw, field, null_partition_name);
+        if let Some(equality) = equalities.get(index)
             && !equality.matches(&value)?
         {
             return Ok(None);
@@ -245,7 +238,7 @@ fn try_into_partitioned_file(
     }
 
     let mut pf: PartitionedFile = object_meta.into();
-    pf.partition_values = partition_values;
+    pf.partition_values = partition_values.into_iter().collect::<Result<_>>()?;
     pf.table_reference.clone_from(table_path.get_table_ref());
 
     Ok(Some(pf))
@@ -653,6 +646,41 @@ mod tests {
             .await?;
         assert_eq!(warm_files.len(), 2);
         assert!(int_store.take_list_prefixes().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_null_predicate_checks_later_keys_before_reporting_invalid_values() -> Result<()>
+    {
+        let store = CountingStore::new();
+        let state = SessionContext::new().state();
+        let table = ListingTableUrl::parse("memory:///table/")?;
+        for (k, s) in [(DEFAULT_PARTITION_NAME, "1"), ("bad", "2")] {
+            let file = Path::from(format!("table/k={k}/s={s}/row.json"));
+            store.put(&file, PutPayload::from_static(b"data")).await?;
+        }
+        let fields = [("k".into(), DataType::Int32), ("s".into(), DataType::Int32)];
+        for warm in [false, true] {
+            if warm {
+                table
+                    .list_prefixed_files(&state, &store, None, "")
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await?;
+            }
+            for s in [1, 2] {
+                let filters = [col("k").is_null(), col("s").eq(lit(s))];
+                let files = pruned_partition_list(&state, &store, &table, &filters, &fields)
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await;
+                if s == 1 {
+                    assert_eq!(files?.len(), 1);
+                } else {
+                    assert!(files.is_err());
+                }
+            }
+        }
         Ok(())
     }
 
