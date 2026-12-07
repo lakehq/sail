@@ -1011,12 +1011,21 @@ fn fill_directory_root_path(mut path: String) -> Result<String> {
 }
 
 pub fn resolve_listing_writer_url(path: String) -> Result<Url> {
+    resolve_listing_writer_url_with_syntax(path, ReadPathSyntax::UrlGlob)
+}
+
+pub fn resolve_catalog_writer_url(path: String) -> Result<Url> {
+    resolve_listing_writer_url_with_syntax(path, ReadPathSyntax::UrlLiteral)
+}
+
+fn resolve_listing_writer_url_with_syntax(path: String, syntax: ReadPathSyntax) -> Result<Url> {
     let path = match hadoop_local_uri_path(&path) {
         Some(local) => format!("file://{local}"),
         None => path,
     };
     let path = fill_directory_root_path(path)?;
-    let Ok(GlobUrl { mut base, glob }) = GlobUrl::parse(&path)?.one() else {
+    let Ok(GlobUrl { mut base, glob }) = GlobUrl::parse_with_syntax(&path, syntax)?.urls.one()
+    else {
         return plan_err!("exactly one URL should be provided for writing: {path}");
     };
     if glob.is_some() {
@@ -1097,7 +1106,12 @@ pub fn canonical_local_path(url: &Url) -> Result<PathBuf> {
                     canonical.join(suffix)
                 });
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
                 // A dangling link has no physical location to validate.
                 if ancestor.symlink_metadata().is_ok() {
                     return Err(DataFusionError::External(Box::new(error)));
@@ -1582,6 +1596,19 @@ mod tests {
                 .as_str(),
             "file:///tmp/glue%23dataset"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_catalog_writer_url_preserves_literal_braces() -> Result<()> {
+        let path_url = resolve_catalog_writer_url("/tmp/{literal}".into())?;
+        assert_eq!(path_url.as_str(), "file:///tmp/%7Bliteral%7D/");
+
+        let file_url = resolve_catalog_writer_url("file:///tmp/{literal}".into())?;
+        assert_eq!(file_url.as_str(), "file:///tmp/%7Bliteral%7D/");
+
+        let s3_url = resolve_catalog_writer_url("s3://bucket/{literal}".into())?;
+        assert_eq!(s3_url.as_str(), "s3://bucket/%7Bliteral%7D/");
         Ok(())
     }
 

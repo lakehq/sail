@@ -39,7 +39,8 @@ use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, Regist
 use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
 use crate::url::{
-    PathGlobFilter, resolve_catalog_read_urls, resolve_listing_writer_url, resolve_read_urls,
+    PathGlobFilter, resolve_catalog_read_urls, resolve_catalog_writer_url,
+    resolve_listing_writer_url, resolve_read_urls,
 };
 
 /// A trait for creating format instances when reading and writing listing files.
@@ -525,7 +526,11 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         if partition_by.iter().any(|field| field.transform.is_some()) {
             return not_impl_err!("partition transforms for writing listing data source");
         }
-        let url = resolve_listing_writer_url(path.clone())?;
+        let url = if catalog_managed || catalog_commit.is_some() {
+            resolve_catalog_writer_url(path.clone())?
+        } else {
+            resolve_listing_writer_url(path.clone())?
+        };
         let overwrite = match mode {
             SinkMode::ErrorIfExists => {
                 if (!catalog_managed && listing_target_exists(ctx, &url).await?)

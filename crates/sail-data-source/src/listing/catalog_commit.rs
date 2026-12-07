@@ -32,7 +32,9 @@ use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::partition::cast_catalog_partition_value;
 use crate::listing::partition_write::{format_partition_scalar_value, is_string_partition_key};
 use crate::listing::staging::{is_staged_name, staged_file_path};
-use crate::listing::utils::matches_path_glob_filter;
+use crate::listing::utils::{
+    has_hidden_path_component, is_metadata_file, matches_path_glob_filter,
+};
 use crate::url::PathGlobFilter;
 
 /// Chunk size used when streaming an object between two different object stores.
@@ -328,23 +330,32 @@ pub(crate) async fn prepare_catalog_commit(
             && !pins_read_compression(&config.write_format, &config.table_options)
             && let Some(writer_compression) =
                 find_compression_option(&config.write_format, &config.write_options)
-            && let Some(existing_compression) = infer_partition_compression(
+        {
+            let table_listing_url = ListingTableUrl::try_new(parsed_table_url.clone(), None)?;
+            let ignore_subdirectory = context
+                .session_config()
+                .options()
+                .execution
+                .listing_table_ignore_subdirectory;
+            if let Some(existing_compression) = infer_unpartitioned_compression(
                 &table_store,
+                &table_listing_url,
                 table_path,
                 &config.write_format,
-                &[],
                 path_glob_filter.as_deref(),
+                ignore_subdirectory,
             )
             .await?
-        {
-            let expected = canonical_compression_name(existing_compression);
-            let actual = normalize_compression_option(writer_compression);
-            if expected != actual {
-                return exec_err!(
-                    "cannot write {} data into table with incompatible option 'compression' \
-                    (table expects '{expected}', writer uses '{actual}')",
-                    config.write_format
-                );
+            {
+                let expected = canonical_compression_name(existing_compression);
+                let actual = normalize_compression_option(writer_compression);
+                if expected != actual {
+                    return exec_err!(
+                        "cannot write {} data into table with incompatible option 'compression' \
+                        (table expects '{expected}', writer uses '{actual}')",
+                        config.write_format
+                    );
+                }
             }
         }
         let mut destinations = Vec::with_capacity(rel_files.len());
@@ -823,21 +834,23 @@ pub(crate) async fn prepare_catalog_commit(
             continue;
         };
         let (store_url, dir_path) = parse_store_and_path(location)?;
+        let canonical_dir = canonicalize_store_path(&store_url, &dir_path)?;
         let store_id = canonical_store_identity(&store_url);
         protected_dirs
             .entry(store_id)
             .or_default()
-            .insert(&dir_path, existing_partition.values.clone());
+            .insert(&canonical_dir, existing_partition.values.clone());
     }
 
     // Reject writes whose resolved destination directory equals or overlaps with an untouched
     // partition location or another partition written in the same commit.
     let mut claimed_destinations: StorePathTries = HashMap::new();
     for (values, (dest_store_url, dest_dir)) in &resolved_written_dirs {
+        let canonical_dest_dir = canonicalize_store_path(dest_store_url, dest_dir)?;
         let store_id = canonical_store_identity(dest_store_url);
         if let Some(owner) = protected_dirs
             .get(&store_id)
-            .and_then(|trie| trie.find_overlapping(dest_dir))
+            .and_then(|trie| trie.find_overlapping(&canonical_dest_dir))
         {
             return exec_err!(
                 "cannot write partition {:?} to location '{}/{}' because it is already owned by partition {:?}",
@@ -848,7 +861,7 @@ pub(crate) async fn prepare_catalog_commit(
             );
         }
         let claimed = claimed_destinations.entry(store_id).or_default();
-        if let Some(other) = claimed.find_overlapping(dest_dir) {
+        if let Some(other) = claimed.find_overlapping(&canonical_dest_dir) {
             return exec_err!(
                 "cannot write partitions {:?} and {:?} to overlapping location '{}/{}'",
                 other,
@@ -857,7 +870,7 @@ pub(crate) async fn prepare_catalog_commit(
                 dest_dir
             );
         }
-        claimed.insert(dest_dir, values.clone());
+        claimed.insert(&canonical_dest_dir, values.clone());
     }
 
     // On multipart object stores, relocating a partition to a custom location completes the
@@ -871,9 +884,10 @@ pub(crate) async fn prepare_catalog_commit(
             if same_physical_store(dest_store_url, table_store_url) && dest_dir == default_dir {
                 continue;
             }
+            let canonical_default_dir = canonicalize_store_path(table_store_url, default_dir)?;
             if protected_dirs
                 .get(&table_store_id)
-                .is_some_and(|trie| trie.find_ancestor_or_eq(default_dir).is_some())
+                .is_some_and(|trie| trie.find_ancestor_or_eq(&canonical_default_dir).is_some())
             {
                 return exec_err!(
                     "cannot relocate multipart upload for partition {:?} because its default path \
@@ -885,7 +899,7 @@ pub(crate) async fn prepare_catalog_commit(
             }
             if let Some(other_values) = claimed_destinations
                 .get(&table_store_id)
-                .and_then(|trie| trie.find_ancestor_or_eq(default_dir))
+                .and_then(|trie| trie.find_ancestor_or_eq(&canonical_default_dir))
                 && other_values != values
             {
                 return exec_err!(
@@ -907,42 +921,48 @@ pub(crate) async fn prepare_catalog_commit(
             return internal_err!("missing resolved destination for partition {:?}", values);
         };
         let dest_path = join_raw_path(dest_dir, filename)?;
+        let canonical_dest_path = canonicalize_store_path(dest_store_url, &dest_path)?;
         own_by_store
             .entry(canonical_store_identity(dest_store_url))
             .or_default()
-            .insert(dest_path.clone());
+            .insert(canonical_dest_path);
         destinations.push((dest_store_url.clone(), dest_path));
     }
 
     let mut old_files: BTreeMap<ObjectStoreUrl, Vec<Path>> = BTreeMap::new();
     let mut has_success_file = false;
     if overwrite.is_overwrite() {
+        let canonical_table_path = canonicalize_store_path(table_store_url, table_path)?;
+        let canonical_success_file =
+            success_file_name.map(|name| canonical_table_path.clone().join(name));
         let mut dirs_to_clear: BTreeMap<((String, String), Path), ObjectStoreUrl> = BTreeMap::new();
-        let mut insert_clear_dir = |store_url: ObjectStoreUrl, dir: Path| {
-            let key = (canonical_store_identity(&store_url), dir);
+        let mut insert_clear_dir = |store_url: ObjectStoreUrl, dir: Path| -> Result<()> {
+            let canonical_dir = canonicalize_store_path(&store_url, &dir)?;
+            let key = (canonical_store_identity(&store_url), canonical_dir);
             dirs_to_clear.entry(key).or_insert(store_url);
+            Ok(())
         };
         match overwrite {
             FileWriteOverwriteMode::None => {}
             FileWriteOverwriteMode::Dynamic => {
                 for (store_url, dir) in resolved_written_dirs.values() {
-                    insert_clear_dir(store_url.clone(), dir.clone());
+                    insert_clear_dir(store_url.clone(), dir.clone())?;
                 }
                 for &dropped_idx in &to_drop_indices {
                     if let Some(location) = &existing_partitions[dropped_idx].location {
                         let (store_url, dir) = parse_store_and_path(location)?;
-                        insert_clear_dir(store_url, dir);
+                        insert_clear_dir(store_url, dir)?;
                     }
                 }
             }
             FileWriteOverwriteMode::Static { prefix } => {
                 for (store_url, dir) in resolved_written_dirs.values() {
-                    insert_clear_dir(store_url.clone(), dir.clone());
+                    insert_clear_dir(store_url.clone(), dir.clone())?;
                 }
                 for &dropped_idx in &to_drop_indices {
                     if let Some(location) = &existing_partitions[dropped_idx].location {
                         let (store_url, dir) = parse_store_and_path(location)?;
-                        insert_clear_dir(store_url, dir);
+                        insert_clear_dir(store_url, dir)?;
                     }
                 }
                 // Clear the default static partition directory as well as any custom location
@@ -953,17 +973,17 @@ pub(crate) async fn prepare_catalog_commit(
                 } else {
                     join_raw_path(table_path, prefix.as_ref())?
                 };
-                insert_clear_dir(table_store_url.clone(), static_target);
+                insert_clear_dir(table_store_url.clone(), static_target)?;
             }
             FileWriteOverwriteMode::Full => {
-                insert_clear_dir(table_store_url.clone(), table_path.clone());
+                insert_clear_dir(table_store_url.clone(), table_path.clone())?;
                 for (store_url, dir) in resolved_written_dirs.values() {
-                    insert_clear_dir(store_url.clone(), dir.clone());
+                    insert_clear_dir(store_url.clone(), dir.clone())?;
                 }
                 for &dropped_idx in &to_drop_indices {
                     if let Some(location) = &existing_partitions[dropped_idx].location {
                         let (store_url, dir) = parse_store_and_path(location)?;
-                        insert_clear_dir(store_url, dir);
+                        insert_clear_dir(store_url, dir)?;
                     }
                 }
             }
@@ -980,26 +1000,29 @@ pub(crate) async fn prepare_catalog_commit(
             let seen = seen_old.entry(store_id.clone()).or_default();
             let is_table_root_full = matches!(overwrite, FileWriteOverwriteMode::Full)
                 && same_physical_store(&store_url, table_store_url)
-                && &dir == table_path;
+                && dir == canonical_table_path;
 
             let mut objects = store.list(Some(&dir));
             while let Some(object) = objects.try_next().await? {
-                if is_table_root_full && success_file.as_ref() == Some(&object.location) {
+                let canonical_location = canonicalize_store_path(&store_url, &object.location)?;
+                if is_table_root_full
+                    && canonical_success_file.as_ref() == Some(&canonical_location)
+                {
                     has_success_file = true;
                     continue;
                 }
                 if is_staged_object(&object.location) {
                     continue;
                 }
-                if own.is_some_and(|set| set.contains(&object.location)) {
+                if own.is_some_and(|set| set.contains(&canonical_location)) {
                     continue;
                 }
                 if protected
-                    .is_some_and(|trie| trie.find_ancestor_or_eq(&object.location).is_some())
+                    .is_some_and(|trie| trie.find_ancestor_or_eq(&canonical_location).is_some())
                 {
                     continue;
                 }
-                if seen.insert(object.location.clone()) {
+                if seen.insert(canonical_location) {
                     old_files
                         .entry(store_url.clone())
                         .or_default()
@@ -1472,6 +1495,82 @@ async fn validate_untouched_partition_compression(
     Ok(())
 }
 
+fn observe_file_compression(
+    inferred: &mut Option<CompressionTypeVariant>,
+    location: &Path,
+    format: &str,
+    values: &[String],
+) -> Result<()> {
+    let path_bytes = location.as_ref().as_bytes();
+    let compression = [
+        CompressionTypeVariant::GZIP,
+        CompressionTypeVariant::BZIP2,
+        CompressionTypeVariant::XZ,
+        CompressionTypeVariant::ZSTD,
+    ]
+    .into_iter()
+    .find(|variant| {
+        let ext = FileCompressionType::from(*variant).get_ext();
+        let ext_bytes = ext.as_bytes();
+        path_bytes.len() >= ext_bytes.len()
+            && path_bytes[path_bytes.len() - ext_bytes.len()..].eq_ignore_ascii_case(ext_bytes)
+    })
+    .unwrap_or(CompressionTypeVariant::UNCOMPRESSED);
+    match *inferred {
+        None => *inferred = Some(compression),
+        Some(existing) if existing == compression => {}
+        Some(_) => {
+            if values.is_empty() {
+                return exec_err!(
+                    "cannot write {format} data into table because existing files have mixed compression types"
+                );
+            }
+            return exec_err!(
+                "cannot write {format} data into partition {:?} because existing files have mixed compression types",
+                values
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn infer_unpartitioned_compression(
+    store: &Arc<dyn ObjectStore>,
+    table_url: &ListingTableUrl,
+    dir: &Path,
+    format: &str,
+    path_glob_filter: Option<&PathGlobFilter>,
+    ignore_subdirectory: bool,
+) -> Result<Option<CompressionTypeVariant>> {
+    // Match `list_all_files` and `sample_listing_files` for unpartitioned reads.
+    let mut objects = store.list(Some(dir));
+    let mut inferred: Option<CompressionTypeVariant> = None;
+    while let Some(item) = objects.next().await {
+        let object = match item {
+            Ok(object) => object,
+            Err(err) if is_not_found_or_not_dir_error(&err) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        if &object.location == dir || is_staged_object(&object.location) {
+            continue;
+        }
+        if !table_url.contains(&object.location, ignore_subdirectory)
+            || has_hidden_path_component(table_url, &object.location)
+            || !matches_path_glob_filter(path_glob_filter, &object.location)
+        {
+            continue;
+        }
+        let Some(filename) = object.location.filename() else {
+            continue;
+        };
+        if is_metadata_file(filename) || object.size == 0 {
+            continue;
+        }
+        observe_file_compression(&mut inferred, &object.location, format, &[])?;
+    }
+    Ok(inferred)
+}
+
 async fn infer_partition_compression(
     store: &Arc<dyn ObjectStore>,
     dir: &Path,
@@ -1501,36 +1600,7 @@ async fn infer_partition_compression(
         if !matches_path_glob_filter(path_glob_filter, &object.location) {
             continue;
         }
-        let path_bytes = object.location.as_ref().as_bytes();
-        let compression = [
-            CompressionTypeVariant::GZIP,
-            CompressionTypeVariant::BZIP2,
-            CompressionTypeVariant::XZ,
-            CompressionTypeVariant::ZSTD,
-        ]
-        .into_iter()
-        .find(|variant| {
-            let ext = FileCompressionType::from(*variant).get_ext();
-            let ext_bytes = ext.as_bytes();
-            path_bytes.len() >= ext_bytes.len()
-                && path_bytes[path_bytes.len() - ext_bytes.len()..].eq_ignore_ascii_case(ext_bytes)
-        })
-        .unwrap_or(CompressionTypeVariant::UNCOMPRESSED);
-        match inferred {
-            None => inferred = Some(compression),
-            Some(existing) if existing == compression => {}
-            Some(_) => {
-                if values.is_empty() {
-                    return exec_err!(
-                        "cannot write {format} data into table because existing files have mixed compression types"
-                    );
-                }
-                return exec_err!(
-                    "cannot write {format} data into partition {:?} because existing files have mixed compression types",
-                    values
-                );
-            }
-        }
+        observe_file_compression(&mut inferred, &object.location, format, values)?;
     }
     Ok(inferred)
 }
@@ -1870,6 +1940,26 @@ pub(crate) fn parse_store_and_path(location: &str) -> Result<(ObjectStoreUrl, Pa
         .ok_or_else(|| exec_datafusion_err!("invalid partition location: {location}"))?;
     let listing_url = ListingTableUrl::try_new(url, None)?;
     Ok((listing_url.object_store(), listing_url.prefix().clone()))
+}
+
+fn canonicalize_store_path(store_url: &ObjectStoreUrl, path: &Path) -> Result<Path> {
+    let parsed: &Url = store_url.as_ref();
+    if !parsed.scheme().eq_ignore_ascii_case("file") {
+        return Ok(path.clone());
+    }
+    let local = object_store::local::LocalFileSystem::new();
+    let fs_path = local
+        .path_to_filesystem(path)
+        .map_err(|e| exec_datafusion_err!("invalid local path '{path}': {e}"))?;
+    let url = Url::from_file_path(&fs_path)
+        .map_err(|()| exec_datafusion_err!("invalid local path '{}'", fs_path.display()))?;
+    let canonical = crate::canonical_local_path(&url)?;
+    let canonical_url = Url::from_file_path(&canonical).map_err(|()| {
+        exec_datafusion_err!("invalid canonical local path '{}'", canonical.display())
+    })?;
+    Ok(ListingTableUrl::try_new(canonical_url, None)?
+        .prefix()
+        .clone())
 }
 
 fn normalize_partition_value(
@@ -2463,5 +2553,70 @@ mod tests {
         let bad_ansi =
             super::normalize_partition_values(&["not_int".into()], &[DataType::Int32], true, "UTC");
         assert_eq!(bad_ansi, vec!["not_int"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_store_path_resolves_local_symlinks() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target_dir = temp_dir.path().join("p1");
+        let link_dir = temp_dir.path().join("p2_link");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+
+        let store_url = ObjectStoreUrl::parse("file:///").unwrap();
+        let target_path = Path::from_filesystem_path(&target_dir).unwrap();
+        let link_path = Path::from_filesystem_path(&link_dir).unwrap();
+
+        assert_eq!(
+            super::canonicalize_store_path(&store_url, &target_path).unwrap(),
+            super::canonicalize_store_path(&store_url, &link_path).unwrap()
+        );
+        // Non-existent child paths under symlinked directories also canonicalize.
+        assert_eq!(
+            super::canonicalize_store_path(&store_url, &target_path.join("p=2")).unwrap(),
+            super::canonicalize_store_path(&store_url, &link_path.join("p=2")).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn infer_unpartitioned_compression_scans_subdirectories_recursively() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let dir = Path::from("tbl");
+        let table_url =
+            datafusion::datasource::listing::ListingTableUrl::parse("memory:///tbl/").unwrap();
+        store
+            .put(
+                &Path::from("tbl/sub/part-0.json.gz"),
+                b"gzip-bytes".as_slice().into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &Path::from("tbl/.hidden/ignored.json"),
+                b"hidden".as_slice().into(),
+            )
+            .await
+            .unwrap();
+        store
+            .put(&Path::from("tbl/empty.json"), b"".as_slice().into())
+            .await
+            .unwrap();
+
+        let inferred =
+            super::infer_unpartitioned_compression(&store, &table_url, &dir, "json", None, false)
+                .await
+                .unwrap();
+        assert_eq!(
+            inferred,
+            Some(datafusion_common::parsers::CompressionTypeVariant::GZIP)
+        );
+
+        let direct_only =
+            super::infer_unpartitioned_compression(&store, &table_url, &dir, "json", None, true)
+                .await
+                .unwrap();
+        assert_eq!(direct_only, None);
     }
 }

@@ -38,7 +38,7 @@ use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::listing::format_partition_scalar_value;
-use sail_data_source::{parse_absolute_directory_url, resolve_listing_writer_url};
+use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_logical_plan::barrier::BarrierNode;
@@ -828,6 +828,17 @@ impl PlanResolver<'_> {
                                 .get_data_source_if_registered(&write_format)?
                                 .is_some_and(|source| source.supports_registered_partitions());
                         if defer_file_table_replace {
+                            if let Some(existing) = info.as_ref() {
+                                let existing_supports_registered_partitions = registry
+                                    .get_data_source_if_registered(&existing.format)?
+                                    .is_some_and(|source| source.supports_registered_partitions());
+                                if !existing_supports_registered_partitions {
+                                    return Err(PlanError::unsupported(format!(
+                                        "replacing existing '{}' table with '{}' format",
+                                        existing.format, write_format
+                                    )));
+                                }
+                            }
                             if info.is_none() && manager.get_view(&catalog_table).await.is_ok() {
                                 let name = catalog_table
                                     .last()
@@ -886,12 +897,10 @@ impl PlanResolver<'_> {
             let explicit_overwrite_mode = Self::take_listing_partition_overwrite_mode(
                 &mut sink_info.options,
                 is_data_source_target,
+                is_data_source_target || is_overwrite_candidate,
             )?;
-            let dynamic_overwrite = if is_data_source_target {
-                explicit_overwrite_mode.unwrap_or(self.config.dynamic_partition_overwrite)
-            } else {
-                self.config.dynamic_partition_overwrite
-            };
+            let dynamic_overwrite =
+                explicit_overwrite_mode.unwrap_or(self.config.dynamic_partition_overwrite);
             if is_overwrite_candidate
                 && matches!(sink_info.mode, SinkMode::Overwrite)
                 && !sink_info.partition_by.is_empty()
@@ -963,7 +972,7 @@ impl PlanResolver<'_> {
             }
             let path = find_path_in_options(&sink_info.options)
                 .ok_or_else(|| PlanError::internal("missing path for catalog-tracked table"))?;
-            let table_url = resolve_listing_writer_url(path)?.to_string();
+            let table_url = resolve_catalog_writer_url(path)?.to_string();
             sink_info.catalog_commit = Some(CatalogFileCommit {
                 catalog_table,
                 table_url,
@@ -2314,21 +2323,36 @@ impl PlanResolver<'_> {
 
     fn take_listing_partition_overwrite_mode(
         options: &mut [OptionLayer],
+        is_data_source_target: bool,
         validate: bool,
     ) -> PlanResult<Option<bool>> {
         let mut last_value = None;
         for layer in options.iter_mut() {
-            if let OptionLayer::OptionList { items } = layer {
-                items.retain(|(key, value)| {
-                    if key.eq_ignore_ascii_case("partitionOverwriteMode")
-                        || key.eq_ignore_ascii_case("partition_overwrite_mode")
-                    {
-                        last_value = Some(value.clone());
-                        false
-                    } else {
-                        true
+            match layer {
+                OptionLayer::OptionList { items } => {
+                    items.retain(|(key, value)| {
+                        if key.eq_ignore_ascii_case("partitionOverwriteMode")
+                            || key.eq_ignore_ascii_case("partition_overwrite_mode")
+                        {
+                            if is_data_source_target {
+                                last_value = Some(value.clone());
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                OptionLayer::TablePropertyList { items } if !is_data_source_target => {
+                    for (key, value) in items.iter() {
+                        if key.eq_ignore_ascii_case("option.partitionOverwriteMode")
+                            || key.eq_ignore_ascii_case("option.partition_overwrite_mode")
+                        {
+                            last_value = Some(value.clone());
+                        }
                     }
-                });
+                }
+                _ => {}
             }
         }
         if !validate {
@@ -2622,5 +2646,43 @@ impl TableInfo {
             }
         };
         bucket_by_match && sort_by_match
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sail_common_datafusion::datasource::OptionLayer;
+
+    use crate::error::PlanResult;
+    use crate::resolver::PlanResolver;
+
+    #[test]
+    fn take_listing_partition_overwrite_mode_reads_table_properties_for_table_targets()
+    -> PlanResult<()> {
+        let mut options = vec![
+            OptionLayer::TablePropertyList {
+                items: vec![(
+                    "option.partitionOverwriteMode".to_string(),
+                    "dynamic".to_string(),
+                )],
+            },
+            OptionLayer::OptionList {
+                items: vec![("partitionOverwriteMode".to_string(), "static".to_string())],
+            },
+        ];
+        let mode = PlanResolver::take_listing_partition_overwrite_mode(&mut options, false, true)?;
+        assert_eq!(mode, Some(true));
+        assert!(matches!(
+            &options[1],
+            OptionLayer::OptionList { items } if items.is_empty()
+        ));
+
+        let mut ds_options = vec![OptionLayer::OptionList {
+            items: vec![("partitionOverwriteMode".to_string(), "dynamic".to_string())],
+        }];
+        let ds_mode =
+            PlanResolver::take_listing_partition_overwrite_mode(&mut ds_options, true, true)?;
+        assert_eq!(ds_mode, Some(true));
+        Ok(())
     }
 }

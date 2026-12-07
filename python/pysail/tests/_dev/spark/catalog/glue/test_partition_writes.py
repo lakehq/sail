@@ -2550,3 +2550,231 @@ def test_save_as_table_overwrite_preserves_table_type(spark, moto_endpoint, tmp_
         assert spark.table(table).collect() == [(1, "a")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_glue_write_resolves_literal_braces_in_location(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    table_name = "literal_braces_table"
+    table = f"test_db.{table_name}"
+    target_dir = tmp_path / "{literal}"
+    sibling_dir = tmp_path / "literal"
+    target_dir.mkdir(parents=True)
+    sibling_dir.mkdir(parents=True)
+    unrelated_file = sibling_dir / "keep.txt"
+    unrelated_file.write_text("preserve me", encoding="utf-8")
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": table_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"classification": "parquet"},
+            "StorageDescriptor": {
+                "Columns": [{"Name": "id", "Type": "int"}],
+                "Location": str(target_dir),
+                "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+                },
+            },
+        },
+    )
+    try:
+        spark.sql(f"INSERT OVERWRITE {table} VALUES (42)")
+        assert unrelated_file.read_text(encoding="utf-8") == "preserve me"
+        assert spark.table(table).collect() == [(42,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_reject_parquet_overwrite_of_external_glue_delta_table(spark, tmp_path):
+    table_name = "delta_no_parquet_replace"
+    table = f"test_db.{table_name}"
+    table_dir = tmp_path / table_name
+
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{table_dir.as_uri()}'")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        delta_commits_before = sorted(p.name for p in (table_dir / "_delta_log").glob("*.json"))
+        assert delta_commits_before
+
+        df = spark.createDataFrame([(2,)], ["id"])
+        with pytest.raises(Exception, match="replacing existing 'delta' table"):
+            df.write.format("parquet").mode("overwrite").saveAsTable(table)
+
+        delta_commits_after = sorted(p.name for p in (table_dir / "_delta_log").glob("*.json"))
+        assert delta_commits_after == delta_commits_before
+        assert spark.table(table).collect() == [(1,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_table_level_dynamic_partition_overwrite_mode_overrides_static_session(spark, tmp_path):
+    table_name = "table_opt_dynamic_overwrite"
+    table = f"test_db.{table_name}"
+    table_dir = tmp_path / table_name
+    conf_key = "spark.sql.sources.partitionOverwriteMode"
+    previous = spark.conf.get(conf_key)
+
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, p INT) USING parquet PARTITIONED BY (p) "
+        f"OPTIONS (partitionOverwriteMode 'dynamic') LOCATION '{table_dir.as_uri()}'"
+    )
+    try:
+        spark.conf.set(conf_key, "static")
+        spark.sql(f"INSERT INTO {table} VALUES (10, 1), (20, 2)")
+        spark.sql(f"INSERT OVERWRITE {table} VALUES (22, 2)")
+        assert sorted(spark.table(table).collect()) == [(10, 1), (22, 2)]
+    finally:
+        spark.conf.set(conf_key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_reject_symlink_aliased_partition_overwrite(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    table_name = "symlink_partition_overlap"
+    table = f"test_db.{table_name}"
+    table_dir = tmp_path / table_name
+    real_dir = tmp_path / "shared_real_p1"
+    link_dir = tmp_path / "shared_link_p2"
+    table_dir.mkdir(parents=True)
+    real_dir.mkdir(parents=True)
+    link_dir.symlink_to(real_dir)
+
+    spark.sql(f"CREATE TABLE {table} (id INT, p INT) USING parquet PARTITIONED BY (p) LOCATION '{table_dir.as_uri()}'")
+    try:
+        base_sd = glue.get_table(DatabaseName="test_db", Name=table_name)["Table"]["StorageDescriptor"]
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=table_name,
+            PartitionInput={"Values": ["1"], "StorageDescriptor": {**base_sd, "Location": f"file://{real_dir}"}},
+        )
+        spark.sql(f"INSERT INTO {table} VALUES (5, 1)")
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=table_name,
+            PartitionInput={"Values": ["2"], "StorageDescriptor": {**base_sd, "Location": f"file://{link_dir}"}},
+        )
+        assert sorted(spark.table(table).collect()) == [(5, 1), (5, 2)]
+
+        with pytest.raises(Exception, match="already owned by partition"):
+            spark.sql(f"INSERT OVERWRITE {table} PARTITION (p = 1) VALUES (12)")
+
+        assert sorted(spark.table(table).collect()) == [(5, 1), (5, 2)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_save_as_table_overwrite_preserves_raw_glue_percent_location(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    table_name = "literal_percent_replace"
+    table = f"test_db.{table_name}"
+    table_dir = tmp_path / "literal%20root"
+    table_dir.mkdir(parents=True)
+    raw_location = f"file://{table_dir}"
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": table_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"classification": "parquet"},
+            "StorageDescriptor": {
+                "Columns": [{"Name": "id", "Type": "int"}],
+                "Location": raw_location,
+                "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+                },
+            },
+        },
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        assert spark.table(table).collect() == [(1,)]
+
+        df = spark.createDataFrame([(2,)], ["id"])
+        df.write.format("parquet").mode("overwrite").saveAsTable(table)
+        stored = glue.get_table(DatabaseName="test_db", Name=table_name)["Table"]["StorageDescriptor"]["Location"]
+        assert stored == raw_location
+        assert spark.table(table).collect() == [(2,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_spark_csv_placeholder_serde_with_classification_roundtrip(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    table_name = "spark_csv_placeholder_classification"
+    table = f"test_db.{table_name}"
+    table_dir = tmp_path / table_name
+    table_dir.mkdir(parents=True)
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": table_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "spark.sql.sources.provider": "csv",
+                "classification": "csv",
+            },
+            "StorageDescriptor": {
+                "Columns": [
+                    {"Name": "id", "Type": "int"},
+                    {"Name": "label", "Type": "string"},
+                ],
+                "Location": f"file://{table_dir}",
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {
+                    "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                    "Parameters": {"path": f"file://{table_dir}"},
+                },
+            },
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'one', 1)")
+        assert spark.table(table).collect() == [(1, "one", 1)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_unpartitioned_recursive_json_append_validates_nested_compression(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+    table_name = "recursive_json_nested_gzip"
+    table = f"test_db.{table_name}"
+    table_dir = tmp_path / table_name
+    nested_dir = table_dir / "nested"
+    nested_dir.mkdir(parents=True)
+    with gzip.open(nested_dir / "existing.json.gz", "wt", encoding="utf-8") as f:
+        f.write('{"id": 1}\n')
+
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": table_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {
+                "classification": "json",
+                "option.recursiveFileLookup": "true",
+            },
+            "StorageDescriptor": {
+                "Columns": [{"Name": "id", "Type": "int"}],
+                "Location": f"file://{table_dir}",
+                "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+                "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+                "SerdeInfo": {"SerializationLibrary": "org.openx.data.jsonserde.JsonSerDe"},
+            },
+        },
+    )
+    try:
+        assert spark.table(table).collect() == [(1,)]
+        with pytest.raises(Exception, match="incompatible option 'compression'"):
+            spark.sql(f"INSERT INTO {table} VALUES (2)")
+        assert spark.table(table).collect() == [(1,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

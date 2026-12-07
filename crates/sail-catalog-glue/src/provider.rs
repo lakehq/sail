@@ -247,30 +247,8 @@ impl GlueCatalogProvider {
         // Extract location. Spark data source tables store their actual data directory
         // in the SerDe `path` parameter and may populate `StorageDescriptor.Location`
         // with a `-__PLACEHOLDER__` path.
-        let serde_path = storage
-            .and_then(|sd| sd.serde_info())
-            .and_then(|si| si.parameters())
-            .and_then(|params| {
-                params
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("path"))
-                    .map(|(_, v)| v.as_str())
-            })
-            .filter(|s| !s.is_empty());
-        let sd_location = storage
-            .and_then(|sd| sd.location())
-            .filter(|s| !s.is_empty());
-        let is_spark_datasource = !iceberg::is_iceberg_parameters(table.parameters())
-            && table_provider_format(table.parameters()).is_some();
-        let location = if is_spark_datasource {
-            serde_path.or(sd_location)
-        } else {
-            sd_location
-                .filter(|loc| !loc.ends_with("-__PLACEHOLDER__"))
-                .or(serde_path)
-                .or(sd_location)
-        }
-        .map(|s| sail_catalog::hive_format::file_source_location(s.to_string()));
+        let location = raw_table_location(table)
+            .map(|s| sail_catalog::hive_format::file_source_location(s.to_string()));
 
         let format = table_format(table);
 
@@ -349,16 +327,28 @@ impl GlueCatalogProvider {
                 let lower = key.to_ascii_lowercase();
                 if matches!(
                     lower.as_str(),
-                    "pathglobfilter" | "path_glob_filter" | "recursivefilelookup" | "basepath"
+                    "pathglobfilter"
+                        | "path_glob_filter"
+                        | "recursivefilelookup"
+                        | "basepath"
+                        | "partitionoverwritemode"
+                        | "partition_overwrite_mode"
                 ) {
                     let option = format!("option.{key}");
                     let is_glob_filter =
                         matches!(lower.as_str(), "pathglobfilter" | "path_glob_filter");
+                    let is_partition_overwrite_mode = matches!(
+                        lower.as_str(),
+                        "partitionoverwritemode" | "partition_overwrite_mode"
+                    );
                     let has_existing = properties.iter().any(|(k, _)| {
                         k.eq_ignore_ascii_case(&option)
                             || (is_glob_filter
                                 && (k.eq_ignore_ascii_case("option.pathGlobFilter")
                                     || k.eq_ignore_ascii_case("option.path_glob_filter")))
+                            || (is_partition_overwrite_mode
+                                && (k.eq_ignore_ascii_case("option.partitionOverwriteMode")
+                                    || k.eq_ignore_ascii_case("option.partition_overwrite_mode")))
                     });
                     if !has_existing {
                         properties.push((option, value.clone()));
@@ -960,7 +950,34 @@ fn is_file_provider_for_partition_inference(provider: &str) -> bool {
         .is_ok_and(|f| !matches!(f.logical_format, "delta" | "iceberg"))
 }
 
-fn table_format(table: &Table) -> String {
+pub(crate) fn raw_table_location(table: &Table) -> Option<&str> {
+    let storage = table.storage_descriptor();
+    let serde_path = storage
+        .and_then(|sd| sd.serde_info())
+        .and_then(|si| si.parameters())
+        .and_then(|params| {
+            params
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                .map(|(_, v)| v.as_str())
+        })
+        .filter(|s| !s.is_empty());
+    let sd_location = storage
+        .and_then(|sd| sd.location())
+        .filter(|s| !s.is_empty());
+    let is_spark_datasource = !iceberg::is_iceberg_parameters(table.parameters())
+        && table_provider_format(table.parameters()).is_some();
+    if is_spark_datasource {
+        serde_path.or(sd_location)
+    } else {
+        sd_location
+            .filter(|loc| !loc.ends_with("-__PLACEHOLDER__"))
+            .or(serde_path)
+            .or(sd_location)
+    }
+}
+
+pub(crate) fn table_format(table: &Table) -> String {
     if iceberg::is_iceberg_parameters(table.parameters()) {
         "iceberg".to_string()
     } else if let Some(provider) = table_provider_format(table.parameters()) {
@@ -1847,13 +1864,14 @@ impl CatalogProvider for GlueCatalogProvider {
                     let partition = page.partition.ok_or_else(|| {
                         CatalogError::External("Empty Glue partition response".into())
                     })?;
-                    let mut registered = registered_file_partition(partition, false);
-                    if matches!(registered.format, PartitionFileFormat::HiveLazySimple) {
-                        let glue_table = self.fetch_table(database, table).await?;
-                        if table_uses_placeholder_lazy_simple(&glue_table) {
-                            registered.format = PartitionFileFormat::Inherit;
-                        }
-                    }
+                    let inherit_lazy_simple =
+                        if storage_uses_placeholder_lazy_simple(partition.storage_descriptor()) {
+                            let glue_table = self.fetch_table(database, table).await?;
+                            table_uses_placeholder_lazy_simple(&glue_table)
+                        } else {
+                            false
+                        };
+                    let registered = registered_file_partition(partition, inherit_lazy_simple);
                     Ok(Some(vec![registered]))
                 }
                 Err(error)
@@ -1894,18 +1912,20 @@ impl CatalogProvider for GlueCatalogProvider {
                     .zip(partition.values())
                     .all(|(key, value)| key.as_ref().is_none_or(|v| v == value))
                 {
-                    let mut registered =
-                        registered_file_partition(partition, inherit_lazy_simple.unwrap_or(false));
-                    if matches!(registered.format, PartitionFileFormat::HiveLazySimple)
-                        && inherit_lazy_simple.is_none()
-                    {
-                        let glue_table = self.fetch_table(database, table).await?;
-                        let inherits = table_uses_placeholder_lazy_simple(&glue_table);
-                        inherit_lazy_simple = Some(inherits);
-                        if inherits {
-                            registered.format = PartitionFileFormat::Inherit;
-                        }
-                    }
+                    let inherits =
+                        if storage_uses_placeholder_lazy_simple(partition.storage_descriptor()) {
+                            if let Some(cached) = inherit_lazy_simple {
+                                cached
+                            } else {
+                                let glue_table = self.fetch_table(database, table).await?;
+                                let inherits = table_uses_placeholder_lazy_simple(&glue_table);
+                                inherit_lazy_simple = Some(inherits);
+                                inherits
+                            }
+                        } else {
+                            false
+                        };
+                    let registered = registered_file_partition(partition, inherits);
                     partitions.push(registered);
                 }
             }
@@ -2952,5 +2972,85 @@ mod tests {
         assert_eq!(super::parse_bool_option("1"), Some(true));
         assert_eq!(super::parse_bool_option("0"), Some(false));
         assert_eq!(super::normalize_quote_option(""), "\"");
+    }
+
+    #[test]
+    fn registered_csv_placeholder_partition_inherits_when_parent_uses_placeholder() {
+        let partition = aws_sdk_glue::types::Partition::builder()
+            .values("1")
+            .storage_descriptor(
+                StorageDescriptor::builder()
+                    .location("file:///tmp/t/p=1")
+                    .input_format("org.apache.hadoop.mapred.TextInputFormat")
+                    .output_format("org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat")
+                    .serde_info(
+                        SerDeInfo::builder()
+                            .serialization_library(
+                                "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                            )
+                            .build(),
+                    )
+                    .build(),
+            )
+            .set_parameters(Some(HashMap::from([(
+                "classification".to_string(),
+                "csv".to_string(),
+            )])))
+            .build();
+
+        assert!(super::storage_uses_placeholder_lazy_simple(
+            partition.storage_descriptor()
+        ));
+        let rejected = super::registered_file_partition(partition.clone(), false);
+        assert_eq!(rejected.format.resolve("csv"), "LazySimpleSerDe");
+
+        let inherited = super::registered_file_partition(partition, true);
+        assert_eq!(inherited.format.resolve("csv"), "csv");
+    }
+
+    #[test]
+    fn raw_table_location_preserves_literal_percent_while_status_escapes_it() {
+        let provider = GlueCatalogProvider::new("glue".to_string(), GlueCatalogConfig::default());
+        let table = Table::builder()
+            .name("t")
+            .storage_descriptor(
+                StorageDescriptor::builder()
+                    .columns(view_column())
+                    .location("file:///tmp/literal%20root")
+                    .serde_info(
+                        SerDeInfo::builder()
+                            .set_parameters(Some(HashMap::from([(
+                                "partitionOverwriteMode".to_string(),
+                                "dynamic".to_string(),
+                            )])))
+                            .build(),
+                    )
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        assert_eq!(
+            super::raw_table_location(&table),
+            Some("file:///tmp/literal%20root")
+        );
+        let status = provider
+            .table_to_status(
+                &super::Namespace::try_from(vec!["db".to_string()]).unwrap(),
+                &table,
+            )
+            .unwrap();
+        let TableKind::Table {
+            location,
+            properties,
+            ..
+        } = status.kind
+        else {
+            panic!("expected table status");
+        };
+        assert_eq!(location.as_deref(), Some("file:///tmp/literal%2520root"));
+        assert!(properties.contains(&(
+            "option.partitionOverwriteMode".to_string(),
+            "dynamic".to_string(),
+        )));
     }
 }

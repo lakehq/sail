@@ -272,10 +272,26 @@ async fn replace_existing_hive_table(
             table.to_string(),
         ));
     }
+    let existing_format = crate::provider::table_format(existing_table);
+    if !is_deferred_hive_replace_format(&existing_format) {
+        return Err(CatalogError::NotSupported(format!(
+            "replacing existing '{existing_format}' table in AWS Glue catalog"
+        )));
+    }
     if !is_external
         && let Some(existing_type) = existing_table.table_type().filter(|s| !s.is_empty())
     {
         table_input.table_type = Some(existing_type.to_string());
+    }
+    if let Some(existing_raw_location) = crate::provider::raw_table_location(existing_table)
+        && let Some(storage) = table_input.storage_descriptor.as_mut()
+        && storage.location.as_deref()
+            == Some(
+                sail_catalog::hive_format::file_source_location(existing_raw_location.to_string())
+                    .as_str(),
+            )
+    {
+        storage.location = Some(existing_raw_location.to_string());
     }
 
     // When partition keys change (especially arity), AWS Glue requires deleting old
