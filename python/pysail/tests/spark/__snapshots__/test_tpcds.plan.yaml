@@ -119,100 +119,100 @@ data:
           ProjectionExec: expr=[#259@0 as #309, #260@1 as #310, #261@2 as #311, #265@3 as #312]
             HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#69@0, #299@0)], filter=CASE WHEN #277@0 > 0.000000 THEN #287@1 / CASE WHEN #277@0 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE #277@0 END END > CASE WHEN #297@2 > 0.000000 THEN #307@3 / CASE WHEN #297@2 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE #297@2 END END, projection=[#259@1, #260@2, #261@3, #265@4]
               CoalescePartitionsExec
-                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#69@0, #289@0)], projection=[#69@0, #259@1, #260@2, #261@3, #265@4, #277@5, #287@6, #297@8]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#289@0, #69@0)], projection=[#69@2, #259@3, #260@4, #261@5, #265@6, #277@7, #287@8, #297@1]
                   CoalescePartitionsExec
-                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#69@0, #279@0)], filter=CASE WHEN #277@2 > 0.000000 THEN #287@3 / CASE WHEN #277@2 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE #277@2 END END > CASE WHEN #77@0 > 0.000000 THEN #267@1 / CASE WHEN #77@0 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE #77@0 END END, projection=[#69@0, #259@2, #260@3, #261@4, #265@5, #277@7, #287@9]
-                      CoalescePartitionsExec
-                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#269@0, #69@0)], projection=[#69@2, #77@3, #259@4, #260@5, #261@6, #265@7, #267@8, #277@1]
+                    ProjectionExec: expr=[#170@0 as #289, sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@1 as #297]
+                      FilterExec: sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@1 > 0.000000
+                        ProjectionExec: expr=[#170@0 as #170, sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@8 as sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
+                          AggregateExec: mode=FinalPartitioned, gby=[#170@0 as #170, #177@1 as #177, #178@2 as #178, #179@3 as #179, #183@4 as #183, #184@5 as #184, #185@6 as #185, #227@7 as #227], aggr=[sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / 2) as sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
+                            RepartitionExec: partitioning=Hash([#170@0, #177@1, #178@2, #179@3, #183@4, #184@5, #185@6, #227@7], 4), input_partitions=4
+                              AggregateExec: mode=Partial, gby=[#170@0 as #170, #177@1 as #177, #178@2 as #178, #179@3 as #179, #183@4 as #183, #184@5 as #184, #185@6 as #185, #227@11 as #227], aggr=[sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / 2) as sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
+                                ProjectionExec: expr=[#170@0 as #170, #177@1 as #177, #178@2 as #178, #179@3 as #179, #183@4 as #183, #184@5 as #184, #185@6 as #185, _22@7 as #209, _23@8 as #210, _24@9 as #211, _25@10 as #212, #227@11 as #227]
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#221 AS Float64)@1, _0@7)], projection=[#170@2, #177@3, #178@4, #179@5, #183@6, #184@7, #185@8, _22@10, _23@11, _24@12, _25@13, #227@0]
+                                    CoalescePartitionsExec
+                                      ProjectionExec: expr=[_6@1 as #227, CAST(_0@0 AS Float64) as CAST(date_dim.#221 AS Float64)]
+                                        FilterExec: _6@1 = 2001
+                                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                            DataSourceExec: partitions=1, partition_sizes=[1]
+                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#169 AS Float64)@7, _4@1)], projection=[#170@0, #177@1, #178@2, #179@3, #183@4, #184@5, #185@6, _0@8, _22@10, _23@11, _24@12, _25@13]
+                                        ProjectionExec: expr=[_1@1 as #170, _8@2 as #177, _9@3 as #178, _10@4 as #179, _14@5 as #183, _15@6 as #184, _16@7 as #185, CAST(_0@0 AS Float64) as CAST(customer.#169 AS Float64)]
+                                          DataSourceExec: partitions=1, partition_sizes=[1]
+                                        DataSourceExec: partitions=1, partition_sizes=[1]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#69@0, #279@0)], filter=CASE WHEN #277@2 > 0.000000 THEN #287@3 / CASE WHEN #277@2 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE #277@2 END END > CASE WHEN #77@0 > 0.000000 THEN #267@1 / CASE WHEN #77@0 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE #77@0 END END, projection=[#69@0, #259@2, #260@3, #261@4, #265@5, #277@7, #287@9]
+                    CoalescePartitionsExec
+                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#269@0, #69@0)], projection=[#69@2, #77@3, #259@4, #260@5, #261@6, #265@7, #267@8, #277@1]
+                        CoalescePartitionsExec
+                          ProjectionExec: expr=[#80@0 as #269, sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@1 as #277]
+                            FilterExec: sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@1 > 0.000000
+                              ProjectionExec: expr=[#80@0 as #80, sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@8 as sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
+                                AggregateExec: mode=FinalPartitioned, gby=[#80@0 as #80, #87@1 as #87, #88@2 as #88, #89@3 as #89, #93@4 as #93, #94@5 as #94, #95@6 as #95, #137@7 as #137], aggr=[sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / 2) as sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
+                                  RepartitionExec: partitioning=Hash([#80@0, #87@1, #88@2, #89@3, #93@4, #94@5, #95@6, #137@7], 4), input_partitions=4
+                                    AggregateExec: mode=Partial, gby=[#80@0 as #80, #87@1 as #87, #88@2 as #88, #89@3 as #89, #93@4 as #93, #94@5 as #94, #95@6 as #95, #137@11 as #137], aggr=[sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / 2) as sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
+                                      ProjectionExec: expr=[#80@0 as #80, #87@1 as #87, #88@2 as #88, #89@3 as #89, #93@4 as #93, #94@5 as #94, #95@6 as #95, _22@7 as #119, _23@8 as #120, _24@9 as #121, _25@10 as #122, #137@11 as #137]
+                                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#131 AS Float64)@1, _0@7)], projection=[#80@2, #87@3, #88@4, #89@5, #93@6, #94@7, #95@8, _22@10, _23@11, _24@12, _25@13, #137@0]
+                                          CoalescePartitionsExec
+                                            ProjectionExec: expr=[_6@1 as #137, CAST(_0@0 AS Float64) as CAST(date_dim.#131 AS Float64)]
+                                              FilterExec: _6@1 = 2001
+                                                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                                  DataSourceExec: partitions=1, partition_sizes=[1]
+                                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#79 AS Float64)@7, _3@1)], projection=[#80@0, #87@1, #88@2, #89@3, #93@4, #94@5, #95@6, _0@8, _22@10, _23@11, _24@12, _25@13]
+                                            ProjectionExec: expr=[_1@1 as #80, _8@2 as #87, _9@3 as #88, _10@4 as #89, _14@5 as #93, _15@6 as #94, _16@7 as #95, CAST(_0@0 AS Float64) as CAST(customer.#79 AS Float64)]
+                                              DataSourceExec: partitions=1, partition_sizes=[1]
+                                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                              DataSourceExec: partitions=1, partition_sizes=[1]
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#69@0, #259@0)]
                           CoalescePartitionsExec
-                            ProjectionExec: expr=[#80@0 as #269, sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@1 as #277]
-                              FilterExec: sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@1 > 0.000000
-                                ProjectionExec: expr=[#80@0 as #80, sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@8 as sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
-                                  AggregateExec: mode=FinalPartitioned, gby=[#80@0 as #80, #87@1 as #87, #88@2 as #88, #89@3 as #89, #93@4 as #93, #94@5 as #94, #95@6 as #95, #137@7 as #137], aggr=[sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / 2) as sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
-                                    RepartitionExec: partitioning=Hash([#80@0, #87@1, #88@2, #89@3, #93@4, #94@5, #95@6, #137@7], 4), input_partitions=4
-                                      AggregateExec: mode=Partial, gby=[#80@0 as #80, #87@1 as #87, #88@2 as #88, #89@3 as #89, #93@4 as #93, #94@5 as #94, #95@6 as #95, #137@11 as #137], aggr=[sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / 2) as sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
-                                        ProjectionExec: expr=[#80@0 as #80, #87@1 as #87, #88@2 as #88, #89@3 as #89, #93@4 as #93, #94@5 as #94, #95@6 as #95, _22@7 as #119, _23@8 as #120, _24@9 as #121, _25@10 as #122, #137@11 as #137]
-                                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#131 AS Float64)@1, _0@7)], projection=[#80@2, #87@3, #88@4, #89@5, #93@6, #94@7, #95@8, _22@10, _23@11, _24@12, _25@13, #137@0]
+                            ProjectionExec: expr=[#1@0 as #69, sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@1 as #77]
+                              FilterExec: sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@1 > 0.000000
+                                ProjectionExec: expr=[#1@0 as #1, sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@8 as sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
+                                  AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #10@3 as #10, #14@4 as #14, #15@5 as #15, #16@6 as #16, #47@7 as #47], aggr=[sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / 2) as sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
+                                    RepartitionExec: partitioning=Hash([#1@0, #8@1, #9@2, #10@3, #14@4, #15@5, #16@6, #47@7], 4), input_partitions=4
+                                      AggregateExec: mode=Partial, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #10@3 as #10, #14@4 as #14, #15@5 as #15, #16@6 as #16, #47@11 as #47], aggr=[sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / 2) as sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
+                                        ProjectionExec: expr=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #10@3 as #10, #14@4 as #14, #15@5 as #15, #16@6 as #16, _14@7 as #32, _15@8 as #33, _16@9 as #34, _17@10 as #35, #47@11 as #47]
+                                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#41 AS Float64)@1, _0@7)], projection=[#1@2, #8@3, #9@4, #10@5, #14@6, #15@7, #16@8, _14@10, _15@11, _16@12, _17@13, #47@0]
                                             CoalescePartitionsExec
-                                              ProjectionExec: expr=[_6@1 as #137, CAST(_0@0 AS Float64) as CAST(date_dim.#131 AS Float64)]
+                                              ProjectionExec: expr=[_6@1 as #47, CAST(_0@0 AS Float64) as CAST(date_dim.#41 AS Float64)]
                                                 FilterExec: _6@1 = 2001
                                                   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                                     DataSourceExec: partitions=1, partition_sizes=[1]
-                                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#79 AS Float64)@7, _3@1)], projection=[#80@0, #87@1, #88@2, #89@3, #93@4, #94@5, #95@6, _0@8, _22@10, _23@11, _24@12, _25@13]
-                                              ProjectionExec: expr=[_1@1 as #80, _8@2 as #87, _9@3 as #88, _10@4 as #89, _14@5 as #93, _15@6 as #94, _16@7 as #95, CAST(_0@0 AS Float64) as CAST(customer.#79 AS Float64)]
+                                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#0 AS Float64)@7, _3@1)], projection=[#1@0, #8@1, #9@2, #10@3, #14@4, #15@5, #16@6, _0@8, _14@10, _15@11, _16@12, _17@13]
+                                              ProjectionExec: expr=[_1@1 as #1, _8@2 as #8, _9@3 as #9, _10@4 as #10, _14@5 as #14, _15@6 as #15, _16@7 as #16, CAST(_0@0 AS Float64) as CAST(customer.#0 AS Float64)]
                                                 DataSourceExec: partitions=1, partition_sizes=[1]
                                               RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                                 DataSourceExec: partitions=1, partition_sizes=[1]
-                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#69@0, #259@0)]
-                            CoalescePartitionsExec
-                              ProjectionExec: expr=[#1@0 as #69, sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@1 as #77]
-                                FilterExec: sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@1 > 0.000000
-                                  ProjectionExec: expr=[#1@0 as #1, sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@8 as sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
-                                    AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #10@3 as #10, #14@4 as #14, #15@5 as #15, #16@6 as #16, #47@7 as #47], aggr=[sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / 2) as sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
-                                      RepartitionExec: partitioning=Hash([#1@0, #8@1, #9@2, #10@3, #14@4, #15@5, #16@6, #47@7], 4), input_partitions=4
-                                        AggregateExec: mode=Partial, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #10@3 as #10, #14@4 as #14, #15@5 as #15, #16@6 as #16, #47@11 as #47], aggr=[sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / 2) as sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
-                                          ProjectionExec: expr=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #10@3 as #10, #14@4 as #14, #15@5 as #15, #16@6 as #16, _14@7 as #32, _15@8 as #33, _16@9 as #34, _17@10 as #35, #47@11 as #47]
-                                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#41 AS Float64)@1, _0@7)], projection=[#1@2, #8@3, #9@4, #10@5, #14@6, #15@7, #16@8, _14@10, _15@11, _16@12, _17@13, #47@0]
-                                              CoalescePartitionsExec
-                                                ProjectionExec: expr=[_6@1 as #47, CAST(_0@0 AS Float64) as CAST(date_dim.#41 AS Float64)]
-                                                  FilterExec: _6@1 = 2001
-                                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                                      DataSourceExec: partitions=1, partition_sizes=[1]
-                                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#0 AS Float64)@7, _3@1)], projection=[#1@0, #8@1, #9@2, #10@3, #14@4, #15@5, #16@6, _0@8, _14@10, _15@11, _16@12, _17@13]
-                                                ProjectionExec: expr=[_1@1 as #1, _8@2 as #8, _9@3 as #9, _10@4 as #10, _14@5 as #14, _15@6 as #15, _16@7 as #16, CAST(_0@0 AS Float64) as CAST(customer.#0 AS Float64)]
-                                                  DataSourceExec: partitions=1, partition_sizes=[1]
-                                                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                                  DataSourceExec: partitions=1, partition_sizes=[1]
-                            ProjectionExec: expr=[#1@0 as #259, #8@1 as #260, #9@2 as #261, #16@6 as #265, sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@8 as #267]
-                              AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #10@3 as #10, #14@4 as #14, #15@5 as #15, #16@6 as #16, #47@7 as #47], aggr=[sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / 2) as sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
-                                RepartitionExec: partitioning=Hash([#1@0, #8@1, #9@2, #10@3, #14@4, #15@5, #16@6, #47@7], 4), input_partitions=4
-                                  AggregateExec: mode=Partial, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #10@3 as #10, #14@4 as #14, #15@5 as #15, #16@6 as #16, #47@11 as #47], aggr=[sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / 2) as sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
-                                    ProjectionExec: expr=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #10@3 as #10, #14@4 as #14, #15@5 as #15, #16@6 as #16, _14@7 as #32, _15@8 as #33, _16@9 as #34, _17@10 as #35, #47@11 as #47]
-                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#41 AS Float64)@1, _0@7)], projection=[#1@2, #8@3, #9@4, #10@5, #14@6, #15@7, #16@8, _14@10, _15@11, _16@12, _17@13, #47@0]
-                                        CoalescePartitionsExec
-                                          ProjectionExec: expr=[_6@1 as #47, CAST(_0@0 AS Float64) as CAST(date_dim.#41 AS Float64)]
-                                            FilterExec: _6@1 = 2002
-                                              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                                DataSourceExec: partitions=1, partition_sizes=[1]
-                                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#0 AS Float64)@7, _3@1)], projection=[#1@0, #8@1, #9@2, #10@3, #14@4, #15@5, #16@6, _0@8, _14@10, _15@11, _16@12, _17@13]
-                                          ProjectionExec: expr=[_1@1 as #1, _8@2 as #8, _9@3 as #9, _10@4 as #10, _14@5 as #14, _15@6 as #15, _16@7 as #16, CAST(_0@0 AS Float64) as CAST(customer.#0 AS Float64)]
-                                            DataSourceExec: partitions=1, partition_sizes=[1]
-                                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                            DataSourceExec: partitions=1, partition_sizes=[1]
-                      ProjectionExec: expr=[#80@0 as #279, sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@8 as #287]
-                        AggregateExec: mode=FinalPartitioned, gby=[#80@0 as #80, #87@1 as #87, #88@2 as #88, #89@3 as #89, #93@4 as #93, #94@5 as #94, #95@6 as #95, #137@7 as #137], aggr=[sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / 2) as sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
-                          RepartitionExec: partitioning=Hash([#80@0, #87@1, #88@2, #89@3, #93@4, #94@5, #95@6, #137@7], 4), input_partitions=4
-                            AggregateExec: mode=Partial, gby=[#80@0 as #80, #87@1 as #87, #88@2 as #88, #89@3 as #89, #93@4 as #93, #94@5 as #94, #95@6 as #95, #137@11 as #137], aggr=[sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / 2) as sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
-                              ProjectionExec: expr=[#80@0 as #80, #87@1 as #87, #88@2 as #88, #89@3 as #89, #93@4 as #93, #94@5 as #94, #95@6 as #95, _22@7 as #119, _23@8 as #120, _24@9 as #121, _25@10 as #122, #137@11 as #137]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#131 AS Float64)@1, _0@7)], projection=[#80@2, #87@3, #88@4, #89@5, #93@6, #94@7, #95@8, _22@10, _23@11, _24@12, _25@13, #137@0]
-                                  CoalescePartitionsExec
-                                    ProjectionExec: expr=[_6@1 as #137, CAST(_0@0 AS Float64) as CAST(date_dim.#131 AS Float64)]
-                                      FilterExec: _6@1 = 2002
+                          ProjectionExec: expr=[#1@0 as #259, #8@1 as #260, #9@2 as #261, #16@6 as #265, sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@8 as #267]
+                            AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #10@3 as #10, #14@4 as #14, #15@5 as #15, #16@6 as #16, #47@7 as #47], aggr=[sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / 2) as sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
+                              RepartitionExec: partitioning=Hash([#1@0, #8@1, #9@2, #10@3, #14@4, #15@5, #16@6, #47@7], 4), input_partitions=4
+                                AggregateExec: mode=Partial, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #10@3 as #10, #14@4 as #14, #15@5 as #15, #16@6 as #16, #47@11 as #47], aggr=[sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / 2) as sum(store_sales.#35 - store_sales.#34 - store_sales.#32 + store_sales.#33 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
+                                  ProjectionExec: expr=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #10@3 as #10, #14@4 as #14, #15@5 as #15, #16@6 as #16, _14@7 as #32, _15@8 as #33, _16@9 as #34, _17@10 as #35, #47@11 as #47]
+                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#41 AS Float64)@1, _0@7)], projection=[#1@2, #8@3, #9@4, #10@5, #14@6, #15@7, #16@8, _14@10, _15@11, _16@12, _17@13, #47@0]
+                                      CoalescePartitionsExec
+                                        ProjectionExec: expr=[_6@1 as #47, CAST(_0@0 AS Float64) as CAST(date_dim.#41 AS Float64)]
+                                          FilterExec: _6@1 = 2002
+                                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                              DataSourceExec: partitions=1, partition_sizes=[1]
+                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#0 AS Float64)@7, _3@1)], projection=[#1@0, #8@1, #9@2, #10@3, #14@4, #15@5, #16@6, _0@8, _14@10, _15@11, _16@12, _17@13]
+                                        ProjectionExec: expr=[_1@1 as #1, _8@2 as #8, _9@3 as #9, _10@4 as #10, _14@5 as #14, _15@6 as #15, _16@7 as #16, CAST(_0@0 AS Float64) as CAST(customer.#0 AS Float64)]
+                                          DataSourceExec: partitions=1, partition_sizes=[1]
                                         RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                           DataSourceExec: partitions=1, partition_sizes=[1]
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#79 AS Float64)@7, _3@1)], projection=[#80@0, #87@1, #88@2, #89@3, #93@4, #94@5, #95@6, _0@8, _22@10, _23@11, _24@12, _25@13]
-                                    ProjectionExec: expr=[_1@1 as #80, _8@2 as #87, _9@3 as #88, _10@4 as #89, _14@5 as #93, _15@6 as #94, _16@7 as #95, CAST(_0@0 AS Float64) as CAST(customer.#79 AS Float64)]
-                                      DataSourceExec: partitions=1, partition_sizes=[1]
-                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                      DataSourceExec: partitions=1, partition_sizes=[1]
-                  ProjectionExec: expr=[#170@0 as #289, sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@1 as #297]
-                    FilterExec: sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@1 > 0.000000
-                      ProjectionExec: expr=[#170@0 as #170, sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@8 as sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
-                        AggregateExec: mode=FinalPartitioned, gby=[#170@0 as #170, #177@1 as #177, #178@2 as #178, #179@3 as #179, #183@4 as #183, #184@5 as #184, #185@6 as #185, #227@7 as #227], aggr=[sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / 2) as sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
-                          RepartitionExec: partitioning=Hash([#170@0, #177@1, #178@2, #179@3, #183@4, #184@5, #185@6, #227@7], 4), input_partitions=4
-                            AggregateExec: mode=Partial, gby=[#170@0 as #170, #177@1 as #177, #178@2 as #178, #179@3 as #179, #183@4 as #183, #184@5 as #184, #185@6 as #185, #227@11 as #227], aggr=[sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / 2) as sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
-                              ProjectionExec: expr=[#170@0 as #170, #177@1 as #177, #178@2 as #178, #179@3 as #179, #183@4 as #183, #184@5 as #184, #185@6 as #185, _22@7 as #209, _23@8 as #210, _24@9 as #211, _25@10 as #212, #227@11 as #227]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#221 AS Float64)@1, _0@7)], projection=[#170@2, #177@3, #178@4, #179@5, #183@6, #184@7, #185@8, _22@10, _23@11, _24@12, _25@13, #227@0]
-                                  CoalescePartitionsExec
-                                    ProjectionExec: expr=[_6@1 as #227, CAST(_0@0 AS Float64) as CAST(date_dim.#221 AS Float64)]
-                                      FilterExec: _6@1 = 2001
-                                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                          DataSourceExec: partitions=1, partition_sizes=[1]
-                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#169 AS Float64)@7, _4@1)], projection=[#170@0, #177@1, #178@2, #179@3, #183@4, #184@5, #185@6, _0@8, _22@10, _23@11, _24@12, _25@13]
-                                      ProjectionExec: expr=[_1@1 as #170, _8@2 as #177, _9@3 as #178, _10@4 as #179, _14@5 as #183, _15@6 as #184, _16@7 as #185, CAST(_0@0 AS Float64) as CAST(customer.#169 AS Float64)]
+                    ProjectionExec: expr=[#80@0 as #279, sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@8 as #287]
+                      AggregateExec: mode=FinalPartitioned, gby=[#80@0 as #80, #87@1 as #87, #88@2 as #88, #89@3 as #89, #93@4 as #93, #94@5 as #94, #95@6 as #95, #137@7 as #137], aggr=[sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / 2) as sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
+                        RepartitionExec: partitioning=Hash([#80@0, #87@1, #88@2, #89@3, #93@4, #94@5, #95@6, #137@7], 4), input_partitions=4
+                          AggregateExec: mode=Partial, gby=[#80@0 as #80, #87@1 as #87, #88@2 as #88, #89@3 as #89, #93@4 as #93, #94@5 as #94, #95@6 as #95, #137@11 as #137], aggr=[sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / 2) as sum(catalog_sales.#122 - catalog_sales.#121 - catalog_sales.#119 + catalog_sales.#120 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
+                            ProjectionExec: expr=[#80@0 as #80, #87@1 as #87, #88@2 as #88, #89@3 as #89, #93@4 as #93, #94@5 as #94, #95@6 as #95, _22@7 as #119, _23@8 as #120, _24@9 as #121, _25@10 as #122, #137@11 as #137]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#131 AS Float64)@1, _0@7)], projection=[#80@2, #87@3, #88@4, #89@5, #93@6, #94@7, #95@8, _22@10, _23@11, _24@12, _25@13, #137@0]
+                                CoalescePartitionsExec
+                                  ProjectionExec: expr=[_6@1 as #137, CAST(_0@0 AS Float64) as CAST(date_dim.#131 AS Float64)]
+                                    FilterExec: _6@1 = 2002
+                                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                         DataSourceExec: partitions=1, partition_sizes=[1]
-                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#79 AS Float64)@7, _3@1)], projection=[#80@0, #87@1, #88@2, #89@3, #93@4, #94@5, #95@6, _0@8, _22@10, _23@11, _24@12, _25@13]
+                                  ProjectionExec: expr=[_1@1 as #80, _8@2 as #87, _9@3 as #88, _10@4 as #89, _14@5 as #93, _15@6 as #94, _16@7 as #95, CAST(_0@0 AS Float64) as CAST(customer.#79 AS Float64)]
+                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                    DataSourceExec: partitions=1, partition_sizes=[1]
               ProjectionExec: expr=[#170@0 as #299, sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)@8 as #307]
                 AggregateExec: mode=FinalPartitioned, gby=[#170@0 as #170, #177@1 as #177, #178@2 as #178, #179@3 as #179, #183@4 as #183, #184@5 as #184, #185@6 as #185, #227@7 as #227], aggr=[sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / 2) as sum(web_sales.#212 - web_sales.#211 - web_sales.#209 + web_sales.#210 / CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Division by zero")) ELSE Int32(2) END)]
                   RepartitionExec: partitioning=Hash([#170@0, #177@1, #178@2, #179@3, #183@4, #184@5, #185@6, #227@7], 4), input_partitions=4
@@ -335,25 +335,25 @@ data:
                                     ProjectionExec: expr=[_5@0 as #138, _12@1 as #145]
                                       DataSourceExec: partitions=1, partition_sizes=[1]
                           ProjectionExec: expr=[#8@0 as #8, _5@1 as #87, _12@2 as #94]
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(c.#13 AS Float64)@1, _3@2)], projection=[#8@0, _5@2, _12@3]
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_3@2, CAST(c.#13 AS Float64)@1)], projection=[#8@3, _5@0, _12@1]
                               CoalescePartitionsExec
-                                ProjectionExec: expr=[#8@0 as #8, CAST(#13@1 AS Float64) as CAST(c.#13 AS Float64)]
-                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#17@1, #0@0)], projection=[#8@3, #13@0]
-                                      ProjectionExec: expr=[_0@0 as #13, _4@1 as #17]
-                                        DataSourceExec: partitions=1, partition_sizes=[1]
-                                      ProjectionExec: expr=[_0@0 as #0, _8@1 as #8]
-                                        DataSourceExec: partitions=1, partition_sizes=[1]
-                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(d.#54 AS Float64)@0, _0@2)], projection=[_5@1, _12@2, _3@4]
-                                CoalescePartitionsExec
-                                  ProjectionExec: expr=[CAST(_0@0 AS Float64) as CAST(d.#54 AS Float64)]
-                                    FilterExec: _3@1 = scalar_subquery(<pending>), projection=[_0@0]
-                                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                        DataSourceExec: partitions=1, partition_sizes=[1]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _2@1)], projection=[_5@1, _12@2, _0@3, _3@5]
-                                  DataSourceExec: partitions=1, partition_sizes=[1]
-                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(d.#54 AS Float64)@0, _0@2)], projection=[_5@1, _12@2, _3@4]
+                                  CoalescePartitionsExec
+                                    ProjectionExec: expr=[CAST(_0@0 AS Float64) as CAST(d.#54 AS Float64)]
+                                      FilterExec: _3@1 = scalar_subquery(<pending>), projection=[_0@0]
+                                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                          DataSourceExec: partitions=1, partition_sizes=[1]
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _2@1)], projection=[_5@1, _12@2, _0@3, _3@5]
                                     DataSourceExec: partitions=1, partition_sizes=[1]
+                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                              ProjectionExec: expr=[#8@0 as #8, CAST(#13@1 AS Float64) as CAST(c.#13 AS Float64)]
+                                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#17@1, #0@0)], projection=[#8@3, #13@0]
+                                    ProjectionExec: expr=[_0@0 as #13, _4@1 as #17]
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                                    ProjectionExec: expr=[_0@0 as #0, _8@1 as #8]
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
         AggregateExec: mode=FinalPartitioned, gby=[#132@0 as #132], aggr=[]
           RepartitionExec: partitioning=Hash([#132@0], 4), input_partitions=4
             AggregateExec: mode=Partial, gby=[#132@0 as #132], aggr=[]
@@ -1207,28 +1207,30 @@ data:
                             FilterExec: _1@1 = M AND _3@2 = Primary, projection=[_6@3, _0@0]
                               RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                 DataSourceExec: partitions=1, partition_sizes=[1]
-                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _15@6)], projection=[_1@1, _7@2, _8@3, _10@4, #54@5, #65@6, _4@7, _18@9, _20@10, _21@11, _27@12, _33@13]
-                          DataSourceExec: partitions=1, partition_sizes=[1]
-                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#83 AS Float64)@0, _0@5)], projection=[_7@1, _8@2, _10@3, #54@4, #65@5, _4@7, _15@8, _18@9, _20@10, _21@11, _27@12, _33@13]
+                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_15@6, _0@0)], projection=[_1@13, _7@0, _8@1, _10@2, #54@3, #65@4, _4@5, _18@7, _20@8, _21@9, _27@10, _33@11]
                             CoalescePartitionsExec
-                              ProjectionExec: expr=[CAST(_0@0 AS Float64) as CAST(date_dim.#83 AS Float64)]
-                                FilterExec: _6@1 = 1998, projection=[_0@0]
-                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                    DataSourceExec: partitions=1, partition_sizes=[1]
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#52 AS Float64)@5, _3@1)], projection=[_7@0, _8@1, _10@2, #54@3, #65@4, _0@6, _4@8, _15@9, _18@10, _20@11, _21@12, _27@13, _33@14]
-                              CoalescePartitionsExec
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#56@1, _0@0)], projection=[_7@5, _8@6, _10@7, #54@0, #65@2, CAST(customer.#52 AS Float64)@3]
-                                  CoalescePartitionsExec
-                                    ProjectionExec: expr=[#54@1 as #54, #56@2 as #56, #65@3 as #65, CAST(#52@0 AS Float64) as CAST(customer.#52 AS Float64)]
-                                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                        ProjectionExec: expr=[_0@0 as #52, _2@1 as #54, _4@2 as #56, _13@3 as #65]
-                                          FilterExec: _12@3 IN (SET) ([1, 2, 9, 5, 11, 3]), projection=[_0@0, _2@1, _4@2, _13@4]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@5, CAST(date_dim.#83 AS Float64)@0)], projection=[_7@0, _8@1, _10@2, #54@3, #65@4, _4@6, _15@7, _18@8, _20@9, _21@10, _27@11, _33@12]
+                                CoalescePartitionsExec
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#52 AS Float64)@5, _3@1)], projection=[_7@0, _8@1, _10@2, #54@3, #65@4, _0@6, _4@8, _15@9, _18@10, _20@11, _21@12, _27@13, _33@14]
+                                    CoalescePartitionsExec
+                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#56@1, _0@0)], projection=[_7@5, _8@6, _10@7, #54@0, #65@2, CAST(customer.#52 AS Float64)@3]
+                                        CoalescePartitionsExec
+                                          ProjectionExec: expr=[#54@1 as #54, #56@2 as #56, #65@3 as #65, CAST(#52@0 AS Float64) as CAST(customer.#52 AS Float64)]
+                                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                              ProjectionExec: expr=[_0@0 as #52, _2@1 as #54, _4@2 as #56, _13@3 as #65]
+                                                FilterExec: _12@3 IN (SET) ([1, 2, 9, 5, 11, 3]), projection=[_0@0, _2@1, _4@2, _13@4]
+                                                  DataSourceExec: partitions=1, partition_sizes=[1]
+                                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                          FilterExec: _8@2 IN (SET) ([MS, NE, IA, MI, GA, NY, CO])
                                             DataSourceExec: partitions=1, partition_sizes=[1]
-                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                    FilterExec: _8@2 IN (SET) ([MS, NE, IA, MI, GA, NY, CO])
+                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                       DataSourceExec: partitions=1, partition_sizes=[1]
-                              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                DataSourceExec: partitions=1, partition_sizes=[1]
+                                ProjectionExec: expr=[CAST(_0@0 AS Float64) as CAST(date_dim.#83 AS Float64)]
+                                  FilterExec: _6@1 = 1998, projection=[_0@0]
+                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                            DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpcds_query_plan[19]"
 data:
@@ -1333,13 +1335,13 @@ data:
               RepartitionExec: partitioning=Hash([#53@0, #40@1, #42@2, #44@3, __grouping_id@4], 4), input_partitions=4
                 AggregateExec: mode=Partial, gby=[(NULL as #53, NULL as #40, NULL as #42, NULL as #44), (#53@4 as #53, NULL as #40, NULL as #42, NULL as #44), (#53@4 as #53, #40@1 as #40, NULL as #42, NULL as #44), (#53@4 as #53, #40@1 as #40, #42@2 as #42, NULL as #44), (#53@4 as #53, #40@1 as #40, #42@2 as #42, #44@3 as #44)], aggr=[avg(inventory.#3)]
                   ProjectionExec: expr=[_3@4 as #3, _8@0 as #40, _10@1 as #42, _12@2 as #44, _21@3 as #53]
-                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _0@4)], projection=[_8@1, _10@2, _12@3, _21@4, _3@6]
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@4, _0@0)], projection=[_8@0, _10@1, _12@2, _21@3, _3@5]
                       CoalescePartitionsExec
-                        FilterExec: _3@1 >= 1201 AND _3@1 <= 1212, projection=[_0@0]
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _1@1)], projection=[_8@1, _10@2, _12@3, _21@4, _0@5, _3@7]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
                           RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                             DataSourceExec: partitions=1, partition_sizes=[1]
-                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _1@1)], projection=[_8@1, _10@2, _12@3, _21@4, _0@5, _3@7]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
+                      FilterExec: _3@1 >= 1201 AND _3@1 <= 1212, projection=[_0@0]
                         RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                           DataSourceExec: partitions=1, partition_sizes=[1]
 ---
@@ -1937,40 +1939,38 @@ data:
         SortPreservingMergeExec: [#103@0 ASC, #104@1 ASC, #105@2 ASC, #106@3 ASC, #107@4 ASC, #108@5 ASC, #109@6 ASC, #110@7 ASC, #111@8 ASC, #112@9 ASC, #113@10 ASC, #114@11 ASC, #115@12 ASC], fetch=100
           SortExec: TopK(fetch=100), expr=[#103@0 ASC, #104@1 ASC, #105@2 ASC, #106@3 ASC, #107@4 ASC, #108@5 ASC, #109@6 ASC, #110@7 ASC, #111@8 ASC, #112@9 ASC, #113@10 ASC, #114@11 ASC, #115@12 ASC], preserve_partitioning=[true]
             ProjectionExec: expr=[#82@0 as #103, #88@1 as #104, #89@2 as #105, #90@3 as #106, #91@4 as #107, #92@5 as #108, #93@6 as #109, #94@7 as #110, #95@8 as #111, #96@9 as #112, #97@10 as #113, #98@11 as #114, #67@12 as #115]
-              HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#66@0, #100@1)], filter=CAST(#67@0 AS Decimal128(24, 7)) > #102@1, projection=[#82@2, #88@3, #89@4, #90@5, #91@6, #92@7, #93@8, #94@9, #95@10, #96@11, #97@12, #98@13, #67@1]
+              HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#100@1, #66@0)], filter=CAST(#67@0 AS Decimal128(24, 7)) > #102@1, projection=[#82@2, #88@3, #89@4, #90@5, #91@6, #92@7, #93@8, #94@9, #95@10, #96@11, #97@12, #98@13, #67@1]
                 CoalescePartitionsExec
-                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#68@0, #85@3)], projection=[#66@1, #67@2, #82@3, #88@5, #89@6, #90@7, #91@8, #92@9, #93@10, #94@11, #95@12, #96@13, #97@14, #98@15]
-                    ProjectionExec: expr=[_0@0 as #68]
-                      FilterExec: _8@1 = KS, projection=[_0@0]
+                  ProjectionExec: expr=[avg(ctr2.#101)@1 * 1.2 as #102, #100@0 as #100]
+                    AggregateExec: mode=FinalPartitioned, gby=[#100@0 as #100], aggr=[avg(#101) as avg(ctr2.#101)]
+                      RepartitionExec: partitioning=Hash([#100@0], 4), input_partitions=4
+                        AggregateExec: mode=Partial, gby=[#100@0 as #100], aggr=[avg(#101) as avg(ctr2.#101)]
+                          ProjectionExec: expr=[#66@0 as #100, #67@1 as #101]
+                            SharedCteScanExec: cte=customer_total_return#0, projection=[1, 2]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#68@0, #85@3)], projection=[#66@1, #67@2, #82@3, #88@5, #89@6, #90@7, #91@8, #92@9, #93@10, #94@11, #95@12, #96@13, #97@14, #98@15]
+                  ProjectionExec: expr=[_0@0 as #68]
+                    FilterExec: _8@1 = KS, projection=[_0@0]
+                      DataSourceExec: partitions=1, partition_sizes=[1]
+                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#65@0, CAST(customer.#81 AS Float64)@14)], projection=[#66@1, #67@2, #82@4, #85@5, #88@6, #89@7, #90@8, #91@9, #92@10, #93@11, #94@12, #95@13, #96@14, #97@15, #98@16]
+                      CoalescePartitionsExec
+                        SharedCteScanExec: cte=customer_total_return#0, projection=[0, 1, 2]
+                      ProjectionExec: expr=[_0@0 as #81, _1@1 as #82, _4@2 as #85, _7@3 as #88, _8@4 as #89, _9@5 as #90, _10@6 as #91, _11@7 as #92, _12@8 as #93, _13@9 as #94, _14@10 as #95, _15@11 as #96, _16@12 as #97, _17@13 as #98, CAST(_0@0 AS Float64) as CAST(customer.#81 AS Float64)]
                         DataSourceExec: partitions=1, partition_sizes=[1]
-                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#65@0, CAST(customer.#81 AS Float64)@14)], projection=[#66@1, #67@2, #82@4, #85@5, #88@6, #89@7, #90@8, #91@9, #92@10, #93@11, #94@12, #95@13, #96@14, #97@15, #98@16]
-                        CoalescePartitionsExec
-                          SharedCteScanExec: cte=customer_total_return#0, projection=[0, 1, 2]
-                        ProjectionExec: expr=[_0@0 as #81, _1@1 as #82, _4@2 as #85, _7@3 as #88, _8@4 as #89, _9@5 as #90, _10@6 as #91, _11@7 as #92, _12@8 as #93, _13@9 as #94, _14@10 as #95, _15@11 as #96, _16@12 as #97, _17@13 as #98, CAST(_0@0 AS Float64) as CAST(customer.#81 AS Float64)]
-                          DataSourceExec: partitions=1, partition_sizes=[1]
-                ProjectionExec: expr=[avg(ctr2.#101)@1 * 1.2 as #102, #100@0 as #100]
-                  AggregateExec: mode=FinalPartitioned, gby=[#100@0 as #100], aggr=[avg(#101) as avg(ctr2.#101)]
-                    RepartitionExec: partitioning=Hash([#100@0], 4), input_partitions=4
-                      AggregateExec: mode=Partial, gby=[#100@0 as #100], aggr=[avg(#101) as avg(ctr2.#101)]
-                        ProjectionExec: expr=[#66@0 as #100, #67@1 as #101]
-                          SharedCteScanExec: cte=customer_total_return#0, projection=[1, 2]
         ProjectionExec: expr=[#7@0 as #65, #60@1 as #66, sum(web_returns.#15)@2 as #67]
           AggregateExec: mode=FinalPartitioned, gby=[#7@0 as #7, #60@1 as #60], aggr=[sum(web_returns.#15)]
             RepartitionExec: partitioning=Hash([#7@0, #60@1], 4), input_partitions=4
               AggregateExec: mode=Partial, gby=[#7@0 as #7, #60@2 as #60], aggr=[sum(web_returns.#15)]
                 ProjectionExec: expr=[_7@1 as #7, _15@2 as #15, #60@0 as #60]
-                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#24 AS Float64)@0, _0@1)], projection=[#60@1, _7@3, _15@4]
-                    CoalescePartitionsExec
-                      ProjectionExec: expr=[CAST(_0@0 AS Float64) as CAST(date_dim.#24 AS Float64)]
-                        FilterExec: _6@1 = 2000, projection=[_0@0]
-                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                            DataSourceExec: partitions=1, partition_sizes=[1]
-                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer_address.#52 AS Float64)@1, _10@2)], projection=[#60@0, _0@2, _7@3, _15@5]
-                        ProjectionExec: expr=[_8@1 as #60, CAST(_0@0 AS Float64) as CAST(customer_address.#52 AS Float64)]
-                          DataSourceExec: partitions=1, partition_sizes=[1]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@1, CAST(date_dim.#24 AS Float64)@0)], projection=[#60@0, _7@2, _15@3]
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer_address.#52 AS Float64)@1, _10@2)], projection=[#60@0, _0@2, _7@3, _15@5]
+                      ProjectionExec: expr=[_8@1 as #60, CAST(_0@0 AS Float64) as CAST(customer_address.#52 AS Float64)]
                         DataSourceExec: partitions=1, partition_sizes=[1]
+                      DataSourceExec: partitions=1, partition_sizes=[1]
+                    ProjectionExec: expr=[CAST(_0@0 AS Float64) as CAST(date_dim.#24 AS Float64)]
+                      FilterExec: _6@1 = 2000, projection=[_0@0]
+                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                          DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpcds_query_plan[31]"
 data:
@@ -2372,25 +2372,25 @@ data:
           AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
             CoalescePartitionsExec
               AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
-                HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#69@0, #235@0), (#70@1, #236@1), (#71@2, #237@2)], projection=[], NullsEqual: true
+                HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#235@0, #69@0), (#236@1, #70@1), (#237@2, #71@2)], projection=[], NullsEqual: true
                   CoalescePartitionsExec
-                    HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#69@0, #152@0), (#70@1, #153@1), (#71@2, #154@2)], NullsEqual: true
-                      CoalescePartitionsExec
-                        AggregateExec: mode=FinalPartitioned, gby=[#69@0 as #69, #70@1 as #70, #71@2 as #71], aggr=[]
-                          RepartitionExec: partitioning=Hash([#69@0, #70@1, #71@2], 4), input_partitions=4
-                            AggregateExec: mode=Partial, gby=[#69@0 as #69, #70@1 as #70, #71@2 as #71], aggr=[]
-                              ProjectionExec: expr=[#60@1 as #69, #59@0 as #70, #25@2 as #71]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#23 AS Float64)@1, _0@2)], projection=[#59@2, #60@3, #25@0]
-                                  CoalescePartitionsExec
-                                    ProjectionExec: expr=[_2@0 as #25, CAST(_0@1 AS Float64) as CAST(date_dim.#23 AS Float64)]
-                                      FilterExec: _3@2 >= 1190 AND _3@2 <= 1201, projection=[_2@1, _0@0]
-                                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                          DataSourceExec: partitions=1, partition_sizes=[1]
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#51 AS Float64)@2, _3@1)], projection=[#59@0, #60@1, _0@3]
-                                    ProjectionExec: expr=[_8@1 as #59, _9@2 as #60, CAST(_0@0 AS Float64) as CAST(customer.#51 AS Float64)]
-                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                    AggregateExec: mode=FinalPartitioned, gby=[#235@0 as #235, #236@1 as #236, #237@2 as #237], aggr=[]
+                      RepartitionExec: partitioning=Hash([#235@0, #236@1, #237@2], 4), input_partitions=4
+                        AggregateExec: mode=Partial, gby=[#235@0 as #235, #236@1 as #236, #237@2 as #237], aggr=[]
+                          ProjectionExec: expr=[#226@1 as #235, #225@0 as #236, #191@2 as #237]
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#189 AS Float64)@1, _0@2)], projection=[#225@2, #226@3, #191@0]
+                              CoalescePartitionsExec
+                                ProjectionExec: expr=[_2@0 as #191, CAST(_0@1 AS Float64) as CAST(date_dim.#189 AS Float64)]
+                                  FilterExec: _3@2 >= 1190 AND _3@2 <= 1201, projection=[_2@1, _0@0]
                                     RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                       DataSourceExec: partitions=1, partition_sizes=[1]
+                              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#217 AS Float64)@2, _4@1)], projection=[#225@0, #226@1, _0@3]
+                                  ProjectionExec: expr=[_8@1 as #225, _9@2 as #226, CAST(_0@0 AS Float64) as CAST(customer.#217 AS Float64)]
+                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                                  DataSourceExec: partitions=1, partition_sizes=[1]
+                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#152@0, #69@0), (#153@1, #70@1), (#154@2, #71@2)], NullsEqual: true
+                    CoalescePartitionsExec
                       AggregateExec: mode=FinalPartitioned, gby=[#152@0 as #152, #153@1 as #153, #154@2 as #154], aggr=[]
                         RepartitionExec: partitioning=Hash([#152@0, #153@1, #154@2], 4), input_partitions=4
                           AggregateExec: mode=Partial, gby=[#152@0 as #152, #153@1 as #153, #154@2 as #154], aggr=[]
@@ -2406,21 +2406,21 @@ data:
                                     DataSourceExec: partitions=1, partition_sizes=[1]
                                   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                     DataSourceExec: partitions=1, partition_sizes=[1]
-                  AggregateExec: mode=FinalPartitioned, gby=[#235@0 as #235, #236@1 as #236, #237@2 as #237], aggr=[]
-                    RepartitionExec: partitioning=Hash([#235@0, #236@1, #237@2], 4), input_partitions=4
-                      AggregateExec: mode=Partial, gby=[#235@0 as #235, #236@1 as #236, #237@2 as #237], aggr=[]
-                        ProjectionExec: expr=[#226@1 as #235, #225@0 as #236, #191@2 as #237]
-                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#189 AS Float64)@1, _0@2)], projection=[#225@2, #226@3, #191@0]
-                            CoalescePartitionsExec
-                              ProjectionExec: expr=[_2@0 as #191, CAST(_0@1 AS Float64) as CAST(date_dim.#189 AS Float64)]
-                                FilterExec: _3@2 >= 1190 AND _3@2 <= 1201, projection=[_2@1, _0@0]
-                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                    DataSourceExec: partitions=1, partition_sizes=[1]
-                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#217 AS Float64)@2, _4@1)], projection=[#225@0, #226@1, _0@3]
-                                ProjectionExec: expr=[_8@1 as #225, _9@2 as #226, CAST(_0@0 AS Float64) as CAST(customer.#217 AS Float64)]
+                    AggregateExec: mode=FinalPartitioned, gby=[#69@0 as #69, #70@1 as #70, #71@2 as #71], aggr=[]
+                      RepartitionExec: partitioning=Hash([#69@0, #70@1, #71@2], 4), input_partitions=4
+                        AggregateExec: mode=Partial, gby=[#69@0 as #69, #70@1 as #70, #71@2 as #71], aggr=[]
+                          ProjectionExec: expr=[#60@1 as #69, #59@0 as #70, #25@2 as #71]
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#23 AS Float64)@1, _0@2)], projection=[#59@2, #60@3, #25@0]
+                              CoalescePartitionsExec
+                                ProjectionExec: expr=[_2@0 as #25, CAST(_0@1 AS Float64) as CAST(date_dim.#23 AS Float64)]
+                                  FilterExec: _3@2 >= 1190 AND _3@2 <= 1201, projection=[_2@1, _0@0]
+                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#51 AS Float64)@2, _3@1)], projection=[#59@0, #60@1, _0@3]
+                                ProjectionExec: expr=[_8@1 as #59, _9@2 as #60, CAST(_0@0 AS Float64) as CAST(customer.#51 AS Float64)]
                                   DataSourceExec: partitions=1, partition_sizes=[1]
-                                DataSourceExec: partitions=1, partition_sizes=[1]
+                                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                  DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpcds_query_plan[39]"
 data:
@@ -2708,20 +2708,20 @@ data:
                         FilterExec: _0@0 IN (SET) ([2, 3, 5, 7, 11, 13, 17, 19, 23, 29]), projection=[_1@1]
                           DataSourceExec: partitions=1, partition_sizes=[1]
                       ProjectionExec: expr=[_21@3 as #21, _6@0 as #58, _9@1 as #61, _1@2 as #94]
-                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#65 AS Float64)@0, _0@3)], projection=[_6@1, _9@2, _1@3, _21@5]
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@3, CAST(date_dim.#65 AS Float64)@0)], projection=[_6@0, _9@1, _1@2, _21@4]
                           CoalescePartitionsExec
-                            ProjectionExec: expr=[CAST(_0@0 AS Float64) as CAST(date_dim.#65 AS Float64)]
-                              FilterExec: _6@1 = 2000 AND _10@2 = 2, projection=[_0@0]
-                                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                  DataSourceExec: partitions=1, partition_sizes=[1]
-                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#34 AS Float64)@2, _4@2)], projection=[_6@0, _9@1, _1@3, _0@4, _21@6]
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#38@0, _0@0)], projection=[_6@3, _9@4, CAST(customer.#34 AS Float64)@1]
-                              ProjectionExec: expr=[_4@1 as #38, CAST(_0@0 AS Float64) as CAST(customer.#34 AS Float64)]
-                                DataSourceExec: partitions=1, partition_sizes=[1]
-                              DataSourceExec: partitions=1, partition_sizes=[1]
-                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_4@2, CAST(customer.#34 AS Float64)@2)], projection=[_6@4, _9@5, _1@0, _0@1, _21@3]
                               HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _3@1)], projection=[_1@1, _0@2, _4@4, _21@5]
                                 DataSourceExec: partitions=1, partition_sizes=[1]
+                                DataSourceExec: partitions=1, partition_sizes=[1]
+                              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#38@0, _0@0)], projection=[_6@3, _9@4, CAST(customer.#34 AS Float64)@1]
+                                  ProjectionExec: expr=[_4@1 as #38, CAST(_0@0 AS Float64) as CAST(customer.#34 AS Float64)]
+                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                                  DataSourceExec: partitions=1, partition_sizes=[1]
+                          ProjectionExec: expr=[CAST(_0@0 AS Float64) as CAST(date_dim.#65 AS Float64)]
+                            FilterExec: _6@1 = 2000 AND _10@2 = 2, projection=[_0@0]
+                              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                 DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpcds_query_plan[46]"
@@ -2778,42 +2778,42 @@ data:
         SortPreservingMergeExec: [#155@6 - #154@5 ASC, #157@8 ASC], fetch=100
           SortExec: TopK(fetch=100), expr=[#155@6 - #154@5 ASC, #157@8 ASC], preserve_partitioning=[true]
             ProjectionExec: expr=[#104@0 as #149, #105@1 as #150, #106@2 as #151, #107@3 as #152, #108@4 as #153, #111@6 as #154, #110@5 as #155, #119@7 as #156, #128@8 as #157]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#122@0, #104@0), (#123@1, #105@1), (#124@2, #106@2), (#125@3, #107@3), (v1_lead.#130 - Int32(1)@5, #112@7)], projection=[#104@6, #105@7, #106@8, #107@9, #108@10, #110@11, #111@12, #119@14, #128@4]
+              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#104@0, #122@0), (#105@1, #123@1), (#106@2, #124@2), (#107@3, #125@3), (#112@7, v1_lead.#130 - Int32(1)@5)], projection=[#104@0, #105@1, #106@2, #107@3, #108@4, #110@5, #111@6, #119@8, #128@13]
                 CoalescePartitionsExec
-                  ProjectionExec: expr=[#104@0 as #122, #105@1 as #123, #106@2 as #124, #107@3 as #125, #110@4 as #128, CAST(rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@5 AS Int32) - 1 as v1_lead.#130 - Int32(1)]
-                    SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4, 5]
-                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#104@0, #113@0), (#105@1, #114@1), (#106@2, #115@2), (#107@3, #116@3), (#112@7, v1_lag.#121 + Int32(1)@5)], projection=[#104@0, #105@1, #106@2, #107@3, #108@4, #110@5, #111@6, #112@7, #119@12]
-                  CoalescePartitionsExec
-                    ProjectionExec: expr=[#12@0 as #104, #8@1 as #105, #78@2 as #106, #90@3 as #107, #51@4 as #108, sum(store_sales.#35)@5 as #110, avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@6 as #111, CAST(rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@7 AS Int32) as #112]
-                      FilterExec: __common_expr_3@0 AND #51@5 = 2001 AND CASE WHEN __common_expr_3@0 THEN abs(sum(store_sales.#35)@6 - avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7) / CASE WHEN avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(19, 6)) ELSE avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7 END END > 0.1000000000, projection=[#12@1, #8@2, #78@3, #90@4, #51@5, sum(store_sales.#35)@6, avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7, rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@8]
-                        ProjectionExec: expr=[avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7 > 0.000000 as __common_expr_3, #12@0 as #12, #8@1 as #8, #78@2 as #78, #90@3 as #90, #51@4 as #51, sum(store_sales.#35)@6 as sum(store_sales.#35), avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7 as avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@8 as rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
-                          BoundedWindowAggExec: wdw=[rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
-                            SortExec: expr=[#12@0 ASC NULLS LAST, #8@1 ASC NULLS LAST, #78@2 ASC NULLS LAST, #90@3 ASC NULLS LAST, #51@4 ASC, #53@5 ASC], preserve_partitioning=[true]
-                              RepartitionExec: partitioning=Hash([#12@0, #8@1, #78@2, #90@3], 4), input_partitions=4
-                                WindowAggExec: wdw=[avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Decimal128(19, 6), nullable: true }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
-                                  SortExec: expr=[#12@0 ASC NULLS LAST, #8@1 ASC NULLS LAST, #78@2 ASC NULLS LAST, #90@3 ASC NULLS LAST, #51@4 ASC NULLS LAST], preserve_partitioning=[true]
-                                    RepartitionExec: partitioning=Hash([#12@0, #8@1, #78@2, #90@3, #51@4], 4), input_partitions=4
-                                      AggregateExec: mode=FinalPartitioned, gby=[#12@0 as #12, #8@1 as #8, #78@2 as #78, #90@3 as #90, #51@4 as #51, #53@5 as #53], aggr=[sum(store_sales.#35)]
-                                        RepartitionExec: partitioning=Hash([#12@0, #8@1, #78@2, #90@3, #51@4, #53@5], 4), input_partitions=4
-                                          AggregateExec: mode=Partial, gby=[#12@1 as #12, #8@0 as #8, #78@5 as #78, #90@6 as #90, #51@3 as #51, #53@4 as #53], aggr=[sum(store_sales.#35)]
-                                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                              ProjectionExec: expr=[_8@0 as #8, _12@1 as #12, _13@4 as #35, #51@5 as #51, #53@6 as #53, #78@2 as #78, #90@3 as #90]
-                                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_2@2, _0@0)], projection=[_8@7, _12@8, #78@0, #90@1, _13@3, #51@4, #53@5]
-                                                  CoalescePartitionsExec
-                                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@2, CAST(date_dim.#45 AS Float64)@2)], projection=[#78@0, #90@1, _2@3, _13@4, #51@5, #53@6]
-                                                      CoalescePartitionsExec
-                                                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(store.#73 AS Float64)@2, _7@2)], projection=[#78@0, #90@1, _0@3, _2@4, _13@6]
-                                                          ProjectionExec: expr=[_5@1 as #78, _17@2 as #90, CAST(_0@0 AS Float64) as CAST(store.#73 AS Float64)]
-                                                            DataSourceExec: partitions=1, partition_sizes=[1]
-                                                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                                            DataSourceExec: partitions=1, partition_sizes=[1]
-                                                      ProjectionExec: expr=[_6@1 as #51, _8@2 as #53, CAST(_0@0 AS Float64) as CAST(date_dim.#45 AS Float64)]
-                                                        FilterExec: _6@1 = 2001 OR _6@1 = 2000 AND _8@2 = 12 OR _6@1 = 2002 AND _8@2 = 1
-                                                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                                            DataSourceExec: partitions=1, partition_sizes=[1]
-                                                  DataSourceExec: partitions=1, partition_sizes=[1]
-                  ProjectionExec: expr=[#104@0 as #113, #105@1 as #114, #106@2 as #115, #107@3 as #116, #110@4 as #119, CAST(rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@5 AS Int32) + 1 as v1_lag.#121 + Int32(1)]
-                    SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4, 5]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#104@0, #113@0), (#105@1, #114@1), (#106@2, #115@2), (#107@3, #116@3), (#112@7, v1_lag.#121 + Int32(1)@5)], projection=[#104@0, #105@1, #106@2, #107@3, #108@4, #110@5, #111@6, #112@7, #119@12]
+                    CoalescePartitionsExec
+                      ProjectionExec: expr=[#12@0 as #104, #8@1 as #105, #78@2 as #106, #90@3 as #107, #51@4 as #108, sum(store_sales.#35)@5 as #110, avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@6 as #111, CAST(rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@7 AS Int32) as #112]
+                        FilterExec: __common_expr_3@0 AND #51@5 = 2001 AND CASE WHEN __common_expr_3@0 THEN abs(sum(store_sales.#35)@6 - avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7) / CASE WHEN avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(19, 6)) ELSE avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7 END END > 0.1000000000, projection=[#12@1, #8@2, #78@3, #90@4, #51@5, sum(store_sales.#35)@6, avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7, rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@8]
+                          ProjectionExec: expr=[avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7 > 0.000000 as __common_expr_3, #12@0 as #12, #8@1 as #8, #78@2 as #78, #90@3 as #90, #51@4 as #51, sum(store_sales.#35)@6 as sum(store_sales.#35), avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7 as avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@8 as rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                            BoundedWindowAggExec: wdw=[rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+                              SortExec: expr=[#12@0 ASC NULLS LAST, #8@1 ASC NULLS LAST, #78@2 ASC NULLS LAST, #90@3 ASC NULLS LAST, #51@4 ASC, #53@5 ASC], preserve_partitioning=[true]
+                                RepartitionExec: partitioning=Hash([#12@0, #8@1, #78@2, #90@3], 4), input_partitions=4
+                                  WindowAggExec: wdw=[avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "avg(sum(store_sales.#35)) PARTITION BY [item.#12, item.#8, store.#78, store.#90, date_dim.#51] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Decimal128(19, 6), nullable: true }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+                                    SortExec: expr=[#12@0 ASC NULLS LAST, #8@1 ASC NULLS LAST, #78@2 ASC NULLS LAST, #90@3 ASC NULLS LAST, #51@4 ASC NULLS LAST], preserve_partitioning=[true]
+                                      RepartitionExec: partitioning=Hash([#12@0, #8@1, #78@2, #90@3, #51@4], 4), input_partitions=4
+                                        AggregateExec: mode=FinalPartitioned, gby=[#12@0 as #12, #8@1 as #8, #78@2 as #78, #90@3 as #90, #51@4 as #51, #53@5 as #53], aggr=[sum(store_sales.#35)]
+                                          RepartitionExec: partitioning=Hash([#12@0, #8@1, #78@2, #90@3, #51@4, #53@5], 4), input_partitions=4
+                                            AggregateExec: mode=Partial, gby=[#12@1 as #12, #8@0 as #8, #78@5 as #78, #90@6 as #90, #51@3 as #51, #53@4 as #53], aggr=[sum(store_sales.#35)]
+                                              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                                ProjectionExec: expr=[_8@0 as #8, _12@1 as #12, _13@4 as #35, #51@5 as #51, #53@6 as #53, #78@2 as #78, #90@3 as #90]
+                                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_2@2, _0@0)], projection=[_8@7, _12@8, #78@0, #90@1, _13@3, #51@4, #53@5]
+                                                    CoalescePartitionsExec
+                                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@2, CAST(date_dim.#45 AS Float64)@2)], projection=[#78@0, #90@1, _2@3, _13@4, #51@5, #53@6]
+                                                        CoalescePartitionsExec
+                                                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(store.#73 AS Float64)@2, _7@2)], projection=[#78@0, #90@1, _0@3, _2@4, _13@6]
+                                                            ProjectionExec: expr=[_5@1 as #78, _17@2 as #90, CAST(_0@0 AS Float64) as CAST(store.#73 AS Float64)]
+                                                              DataSourceExec: partitions=1, partition_sizes=[1]
+                                                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                                              DataSourceExec: partitions=1, partition_sizes=[1]
+                                                        ProjectionExec: expr=[_6@1 as #51, _8@2 as #53, CAST(_0@0 AS Float64) as CAST(date_dim.#45 AS Float64)]
+                                                          FilterExec: _6@1 = 2001 OR _6@1 = 2000 AND _8@2 = 12 OR _6@1 = 2002 AND _8@2 = 1
+                                                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                                              DataSourceExec: partitions=1, partition_sizes=[1]
+                                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                    ProjectionExec: expr=[#104@0 as #113, #105@1 as #114, #106@2 as #115, #107@3 as #116, #110@4 as #119, CAST(rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@5 AS Int32) + 1 as v1_lag.#121 + Int32(1)]
+                      SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4, 5]
+                ProjectionExec: expr=[#104@0 as #122, #105@1 as #123, #106@2 as #124, #107@3 as #125, #110@4 as #128, CAST(rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@5 AS Int32) - 1 as v1_lead.#130 - Int32(1)]
+                  SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4, 5]
         ProjectionExec: expr=[#12@0 as #104, #8@1 as #105, #78@2 as #106, #90@3 as #107, sum(store_sales.#35)@6 as #110, rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@7 as rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
           BoundedWindowAggExec: wdw=[rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [item.#12, item.#8, store.#78, store.#90] ORDER BY [date_dim.#51 ASC NULLS FIRST, date_dim.#53 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
             SortExec: expr=[#12@0 ASC NULLS LAST, #8@1 ASC NULLS LAST, #78@2 ASC NULLS LAST, #90@3 ASC NULLS LAST, #51@4 ASC, #53@5 ASC], preserve_partitioning=[true]
@@ -3304,40 +3304,40 @@ data:
         SortPreservingMergeExec: [#159@4 - #158@3 ASC, #160@5 ASC], fetch=100
           SortExec: TopK(fetch=100), expr=[#159@4 - #158@3 ASC, #160@5 ASC], preserve_partitioning=[true]
             ProjectionExec: expr=[#119@0 as #155, #120@1 as #156, #121@2 as #157, #123@4 as #158, #122@3 as #159, #130@5 as #160, #138@6 as #161]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#133@0, #117@0), (#134@1, #118@1), (#135@2, #119@2), (v1_lead.#140 - Int32(1)@4, #124@7)], projection=[#119@7, #120@8, #121@9, #122@10, #123@11, #130@13, #138@3]
+              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#117@0, #133@0), (#118@1, #134@1), (#119@2, #135@2), (#124@7, v1_lead.#140 - Int32(1)@4)], projection=[#119@2, #120@3, #121@4, #122@5, #123@6, #130@8, #138@12]
                 CoalescePartitionsExec
-                  ProjectionExec: expr=[#117@0 as #133, #118@1 as #134, #119@2 as #135, #122@3 as #138, CAST(rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 AS Int32) - 1 as v1_lead.#140 - Int32(1)]
-                    SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4]
-                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#117@0, #125@0), (#118@1, #126@1), (#119@2, #127@2), (#124@7, v1_lag.#132 + Int32(1)@4)], projection=[#117@0, #118@1, #119@2, #120@3, #121@4, #122@5, #123@6, #124@7, #130@11]
-                  CoalescePartitionsExec
-                    ProjectionExec: expr=[#12@0 as #117, #8@1 as #118, #90@2 as #119, #62@3 as #120, #64@4 as #121, sum(catalog_sales.#43)@5 as #122, avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@6 as #123, CAST(rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@7 AS Int32) as #124]
-                      FilterExec: __common_expr_3@0 AND #62@4 = 2000 AND CASE WHEN __common_expr_3@0 THEN abs(sum(catalog_sales.#43)@6 - avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7) / CASE WHEN avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(19, 6)) ELSE avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7 END END > 0.1000000000, projection=[#12@1, #8@2, #90@3, #62@4, #64@5, sum(catalog_sales.#43)@6, avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7, rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@8]
-                        ProjectionExec: expr=[avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@6 > 0.000000 as __common_expr_3, #12@0 as #12, #8@1 as #8, #90@2 as #90, #62@3 as #62, #64@4 as #64, sum(catalog_sales.#43)@5 as sum(catalog_sales.#43), avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@6 as avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@7 as rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
-                          BoundedWindowAggExec: wdw=[rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
-                            SortExec: expr=[#12@0 ASC NULLS LAST, #8@1 ASC NULLS LAST, #90@2 ASC NULLS LAST, #62@3 ASC, #64@4 ASC], preserve_partitioning=[true]
-                              RepartitionExec: partitioning=Hash([#12@0, #8@1, #90@2], 4), input_partitions=4
-                                WindowAggExec: wdw=[avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Decimal128(19, 6), nullable: true }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
-                                  SortExec: expr=[#12@0 ASC NULLS LAST, #8@1 ASC NULLS LAST, #90@2 ASC NULLS LAST, #62@3 ASC NULLS LAST], preserve_partitioning=[true]
-                                    RepartitionExec: partitioning=Hash([#12@0, #8@1, #90@2, #62@3], 4), input_partitions=4
-                                      AggregateExec: mode=FinalPartitioned, gby=[#12@0 as #12, #8@1 as #8, #90@2 as #90, #62@3 as #62, #64@4 as #64], aggr=[sum(catalog_sales.#43)]
-                                        RepartitionExec: partitioning=Hash([#12@0, #8@1, #90@2, #62@3, #64@4], 4), input_partitions=4
-                                          AggregateExec: mode=Partial, gby=[#12@1 as #12, #8@0 as #8, #90@5 as #90, #62@3 as #62, #64@4 as #64], aggr=[sum(catalog_sales.#43)]
-                                            ProjectionExec: expr=[_8@0 as #8, _12@1 as #12, _21@3 as #43, #62@4 as #62, #64@5 as #64, #90@2 as #90]
-                                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@3, CAST(date_dim.#56 AS Float64)@2)], projection=[_8@0, _12@1, #90@2, _21@4, #62@5, #64@6]
-                                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_15@2, _0@0)], projection=[_8@5, _12@6, #90@0, _0@1, _21@3]
-                                                  CoalescePartitionsExec
-                                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(call_center.#84 AS Float64)@1, _11@1)], projection=[#90@0, _0@2, _15@4, _21@5]
-                                                      ProjectionExec: expr=[_6@1 as #90, CAST(_0@0 AS Float64) as CAST(call_center.#84 AS Float64)]
-                                                        DataSourceExec: partitions=1, partition_sizes=[1]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#117@0, #125@0), (#118@1, #126@1), (#119@2, #127@2), (#124@7, v1_lag.#132 + Int32(1)@4)], projection=[#117@0, #118@1, #119@2, #120@3, #121@4, #122@5, #123@6, #124@7, #130@11]
+                    CoalescePartitionsExec
+                      ProjectionExec: expr=[#12@0 as #117, #8@1 as #118, #90@2 as #119, #62@3 as #120, #64@4 as #121, sum(catalog_sales.#43)@5 as #122, avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@6 as #123, CAST(rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@7 AS Int32) as #124]
+                        FilterExec: __common_expr_3@0 AND #62@4 = 2000 AND CASE WHEN __common_expr_3@0 THEN abs(sum(catalog_sales.#43)@6 - avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7) / CASE WHEN avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(19, 6)) ELSE avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7 END END > 0.1000000000, projection=[#12@1, #8@2, #90@3, #62@4, #64@5, sum(catalog_sales.#43)@6, avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@7, rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@8]
+                          ProjectionExec: expr=[avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@6 > 0.000000 as __common_expr_3, #12@0 as #12, #8@1 as #8, #90@2 as #90, #62@3 as #62, #64@4 as #64, sum(catalog_sales.#43)@5 as sum(catalog_sales.#43), avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@6 as avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@7 as rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                            BoundedWindowAggExec: wdw=[rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+                              SortExec: expr=[#12@0 ASC NULLS LAST, #8@1 ASC NULLS LAST, #90@2 ASC NULLS LAST, #62@3 ASC, #64@4 ASC], preserve_partitioning=[true]
+                                RepartitionExec: partitioning=Hash([#12@0, #8@1, #90@2], 4), input_partitions=4
+                                  WindowAggExec: wdw=[avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "avg(sum(catalog_sales.#43)) PARTITION BY [item.#12, item.#8, call_center.#90, date_dim.#62] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Decimal128(19, 6), nullable: true }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+                                    SortExec: expr=[#12@0 ASC NULLS LAST, #8@1 ASC NULLS LAST, #90@2 ASC NULLS LAST, #62@3 ASC NULLS LAST], preserve_partitioning=[true]
+                                      RepartitionExec: partitioning=Hash([#12@0, #8@1, #90@2, #62@3], 4), input_partitions=4
+                                        AggregateExec: mode=FinalPartitioned, gby=[#12@0 as #12, #8@1 as #8, #90@2 as #90, #62@3 as #62, #64@4 as #64], aggr=[sum(catalog_sales.#43)]
+                                          RepartitionExec: partitioning=Hash([#12@0, #8@1, #90@2, #62@3, #64@4], 4), input_partitions=4
+                                            AggregateExec: mode=Partial, gby=[#12@1 as #12, #8@0 as #8, #90@5 as #90, #62@3 as #62, #64@4 as #64], aggr=[sum(catalog_sales.#43)]
+                                              ProjectionExec: expr=[_8@0 as #8, _12@1 as #12, _21@3 as #43, #62@4 as #62, #64@5 as #64, #90@2 as #90]
+                                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@3, CAST(date_dim.#56 AS Float64)@2)], projection=[_8@0, _12@1, #90@2, _21@4, #62@5, #64@6]
+                                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_15@2, _0@0)], projection=[_8@5, _12@6, #90@0, _0@1, _21@3]
+                                                    CoalescePartitionsExec
+                                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(call_center.#84 AS Float64)@1, _11@1)], projection=[#90@0, _0@2, _15@4, _21@5]
+                                                        ProjectionExec: expr=[_6@1 as #90, CAST(_0@0 AS Float64) as CAST(call_center.#84 AS Float64)]
+                                                          DataSourceExec: partitions=1, partition_sizes=[1]
+                                                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                                          DataSourceExec: partitions=1, partition_sizes=[1]
+                                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                                                  ProjectionExec: expr=[_6@1 as #62, _8@2 as #64, CAST(_0@0 AS Float64) as CAST(date_dim.#56 AS Float64)]
+                                                    FilterExec: _6@1 = 2000 OR _6@1 = 1999 AND _8@2 = 12 OR _6@1 = 2001 AND _8@2 = 1
                                                       RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                                         DataSourceExec: partitions=1, partition_sizes=[1]
-                                                  DataSourceExec: partitions=1, partition_sizes=[1]
-                                                ProjectionExec: expr=[_6@1 as #62, _8@2 as #64, CAST(_0@0 AS Float64) as CAST(date_dim.#56 AS Float64)]
-                                                  FilterExec: _6@1 = 2000 OR _6@1 = 1999 AND _8@2 = 12 OR _6@1 = 2001 AND _8@2 = 1
-                                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                                      DataSourceExec: partitions=1, partition_sizes=[1]
-                  ProjectionExec: expr=[#117@0 as #125, #118@1 as #126, #119@2 as #127, #122@3 as #130, CAST(rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 AS Int32) + 1 as v1_lag.#132 + Int32(1)]
-                    SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4]
+                    ProjectionExec: expr=[#117@0 as #125, #118@1 as #126, #119@2 as #127, #122@3 as #130, CAST(rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 AS Int32) + 1 as v1_lag.#132 + Int32(1)]
+                      SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4]
+                ProjectionExec: expr=[#117@0 as #133, #118@1 as #134, #119@2 as #135, #122@3 as #138, CAST(rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 AS Int32) - 1 as v1_lead.#140 - Int32(1)]
+                  SharedCteScanExec: cte=v1#0, projection=[0, 1, 2, 3, 4]
         ProjectionExec: expr=[#12@0 as #117, #8@1 as #118, #90@2 as #119, sum(catalog_sales.#43)@5 as #122, rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@6 as rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
           BoundedWindowAggExec: wdw=[rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [item.#12, item.#8, call_center.#90] ORDER BY [date_dim.#62 ASC NULLS FIRST, date_dim.#64 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
             SortExec: expr=[#12@0 ASC NULLS LAST, #8@1 ASC NULLS LAST, #90@2 ASC NULLS LAST, #62@3 ASC, #64@4 ASC], preserve_partitioning=[true]
@@ -3671,10 +3671,8 @@ data:
                 AggregateExec: mode=Partial, gby=[substr(#36@1, 1, 20) as substr(warehouse.#36,Int32(1),Int32(20)), #50@2 as #50, #58@3 as #58], aggr=[sum(CASE WHEN __common_expr_1 <= 30 THEN 1 ELSE 0 END) as sum(CASE WHEN web_sales.#2 - web_sales.#0 <= Int32(30) THEN Int32(1) ELSE Int32(0) END), sum(CASE WHEN __common_expr_1 > 30 AND __common_expr_1 <= 60 THEN 1 ELSE 0 END) as sum(CASE WHEN web_sales.#2 - web_sales.#0 > Int32(30) AND web_sales.#2 - web_sales.#0 <= Int32(60) THEN Int32(1) ELSE Int32(0) END), sum(CASE WHEN __common_expr_1 > 60 AND __common_expr_1 <= 90 THEN 1 ELSE 0 END) as sum(CASE WHEN web_sales.#2 - web_sales.#0 > Int32(60) AND web_sales.#2 - web_sales.#0 <= Int32(90) THEN Int32(1) ELSE Int32(0) END), sum(CASE WHEN __common_expr_1 > 90 AND __common_expr_1 <= 120 THEN 1 ELSE 0 END) as sum(CASE WHEN web_sales.#2 - web_sales.#0 > Int32(90) AND web_sales.#2 - web_sales.#0 <= Int32(120) THEN Int32(1) ELSE Int32(0) END), sum(CASE WHEN __common_expr_1 > 120 THEN 1 ELSE 0 END) as sum(CASE WHEN web_sales.#2 - web_sales.#0 > Int32(120) THEN Int32(1) ELSE Int32(0) END)]
                   ProjectionExec: expr=[_2@4 - _0@3 as __common_expr_1, #36@1 as #36, #50@0 as #50, #58@2 as #58]
                     HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_2@4, CAST(date_dim.#80 AS Float64)@1)], projection=[#50@0, #36@1, #58@2, _0@3, _2@4, #80@5]
-                      CoalescePartitionsExec
-                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(ship_mode.#48 AS Float64)@1, _14@4)], projection=[#50@0, #36@2, #58@3, _0@4, _2@5]
-                          ProjectionExec: expr=[_2@1 as #50, CAST(_0@0 AS Float64) as CAST(ship_mode.#48 AS Float64)]
-                            DataSourceExec: partitions=1, partition_sizes=[1]
+                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_14@4, CAST(ship_mode.#48 AS Float64)@1)], projection=[#50@5, #36@0, #58@1, _0@2, _2@3]
+                        CoalescePartitionsExec
                           HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(warehouse.#34 AS Float64)@1, _15@4)], projection=[#36@0, #58@2, _0@3, _2@4, _14@5]
                             ProjectionExec: expr=[_2@1 as #36, CAST(_0@0 AS Float64) as CAST(warehouse.#34 AS Float64)]
                               DataSourceExec: partitions=1, partition_sizes=[1]
@@ -3683,6 +3681,8 @@ data:
                                 ProjectionExec: expr=[_4@1 as #58, CAST(_0@0 AS Float64) as CAST(web_site.#54 AS Float64)]
                                   DataSourceExec: partitions=1, partition_sizes=[1]
                                 DataSourceExec: partitions=1, partition_sizes=[1]
+                        ProjectionExec: expr=[_2@1 as #50, CAST(_0@0 AS Float64) as CAST(ship_mode.#48 AS Float64)]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
                       ProjectionExec: expr=[_0@0 as #80, CAST(_0@0 AS Float64) as CAST(date_dim.#80 AS Float64)]
                         FilterExec: _3@1 >= 1217 AND _3@1 <= 1228, projection=[_0@0]
                           RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
@@ -4376,66 +4376,66 @@ data:
                                 ProjectionExec: expr=[_1@1 as #76, _8@2 as #83, _9@3 as #84, CAST(_0@0 AS Float64) as CAST(customer.#75 AS Float64)]
                                   DataSourceExec: partitions=1, partition_sizes=[1]
                                 DataSourceExec: partitions=1, partition_sizes=[1]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#69@0, #167@0)], projection=[#69@0, #73@1, #161@2, #162@3, #163@4, #165@5, #171@7]
+              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#167@0, #69@0)], projection=[#69@2, #73@3, #161@4, #162@5, #163@6, #165@7, #171@1]
                 CoalescePartitionsExec
-                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#69@0, #161@0)]
-                    CoalescePartitionsExec
-                      ProjectionExec: expr=[#1@0 as #69, stddev(store_sales.#38)@1 as #73]
-                        FilterExec: stddev(store_sales.#38)@1 > 0
-                          ProjectionExec: expr=[#1@0 as #1, stddev(store_sales.#38)@4 as stddev(store_sales.#38)]
-                            AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #47@3 as #47], aggr=[stddev(store_sales.#38)]
-                              RepartitionExec: partitioning=Hash([#1@0, #8@1, #9@2, #47@3], 4), input_partitions=4
-                                AggregateExec: mode=Partial, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #47@4 as #47], aggr=[stddev(store_sales.#38)]
-                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                    ProjectionExec: expr=[#1@0 as #1, #8@1 as #8, #9@2 as #9, _20@4 as #38, #47@3 as #47]
-                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_3@1, CAST(customer.#0 AS Float64)@3)], projection=[#1@3, #8@4, #9@5, #47@0, _20@2]
-                                        CoalescePartitionsExec
-                                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#41 AS Float64)@1, _0@0)], projection=[#47@0, _3@3, _20@4]
-                                            CoalescePartitionsExec
-                                              ProjectionExec: expr=[_6@1 as #47, CAST(_0@0 AS Float64) as CAST(date_dim.#41 AS Float64)]
-                                                FilterExec: _6@1 IN (SET) ([2001, 2002]) AND _6@1 = 2001
-                                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                                    DataSourceExec: partitions=1, partition_sizes=[1]
-                                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                              DataSourceExec: partitions=1, partition_sizes=[1]
-                                        ProjectionExec: expr=[_1@1 as #1, _8@2 as #8, _9@3 as #9, CAST(_0@0 AS Float64) as CAST(customer.#0 AS Float64)]
-                                          DataSourceExec: partitions=1, partition_sizes=[1]
-                    ProjectionExec: expr=[#1@0 as #161, #8@1 as #162, #9@2 as #163, stddev(store_sales.#38)@4 as #165]
-                      AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #47@3 as #47], aggr=[stddev(store_sales.#38)]
-                        RepartitionExec: partitioning=Hash([#1@0, #8@1, #9@2, #47@3], 4), input_partitions=4
-                          AggregateExec: mode=Partial, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #47@4 as #47], aggr=[stddev(store_sales.#38)]
-                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                              ProjectionExec: expr=[#1@0 as #1, #8@1 as #8, #9@2 as #9, _20@4 as #38, #47@3 as #47]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_3@1, CAST(customer.#0 AS Float64)@3)], projection=[#1@3, #8@4, #9@5, #47@0, _20@2]
+                  ProjectionExec: expr=[#76@0 as #167, stddev(web_sales.#122)@1 as #171]
+                    FilterExec: stddev(web_sales.#122)@1 > 0
+                      ProjectionExec: expr=[#76@0 as #76, stddev(web_sales.#122)@4 as stddev(web_sales.#122)]
+                        AggregateExec: mode=FinalPartitioned, gby=[#76@0 as #76, #83@1 as #83, #84@2 as #84, #133@3 as #133], aggr=[stddev(web_sales.#122)]
+                          RepartitionExec: partitioning=Hash([#76@0, #83@1, #84@2, #133@3], 4), input_partitions=4
+                            AggregateExec: mode=Partial, gby=[#76@0 as #76, #83@1 as #83, #84@2 as #84, #133@4 as #133], aggr=[stddev(web_sales.#122)]
+                              ProjectionExec: expr=[#76@0 as #76, #83@1 as #83, #84@2 as #84, _29@3 as #122, #133@4 as #133]
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#127 AS Float64)@1, _0@3)], projection=[#76@2, #83@3, #84@4, _29@6, #133@0]
                                   CoalescePartitionsExec
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#41 AS Float64)@1, _0@0)], projection=[#47@0, _3@3, _20@4]
-                                      CoalescePartitionsExec
-                                        ProjectionExec: expr=[_6@1 as #47, CAST(_0@0 AS Float64) as CAST(date_dim.#41 AS Float64)]
-                                          FilterExec: _6@1 IN (SET) ([2001, 2002]) AND _6@1 = 2002
-                                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                              DataSourceExec: partitions=1, partition_sizes=[1]
-                                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                    ProjectionExec: expr=[_6@1 as #133, CAST(_0@0 AS Float64) as CAST(date_dim.#127 AS Float64)]
+                                      FilterExec: _6@1 IN (SET) ([2001, 2002]) AND _6@1 = 2001
+                                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                          DataSourceExec: partitions=1, partition_sizes=[1]
+                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#75 AS Float64)@3, _4@1)], projection=[#76@0, #83@1, #84@2, _0@4, _29@6]
+                                      ProjectionExec: expr=[_1@1 as #76, _8@2 as #83, _9@3 as #84, CAST(_0@0 AS Float64) as CAST(customer.#75 AS Float64)]
                                         DataSourceExec: partitions=1, partition_sizes=[1]
-                                  ProjectionExec: expr=[_1@1 as #1, _8@2 as #8, _9@3 as #9, CAST(_0@0 AS Float64) as CAST(customer.#0 AS Float64)]
-                                    DataSourceExec: partitions=1, partition_sizes=[1]
-                ProjectionExec: expr=[#76@0 as #167, stddev(web_sales.#122)@1 as #171]
-                  FilterExec: stddev(web_sales.#122)@1 > 0
-                    ProjectionExec: expr=[#76@0 as #76, stddev(web_sales.#122)@4 as stddev(web_sales.#122)]
-                      AggregateExec: mode=FinalPartitioned, gby=[#76@0 as #76, #83@1 as #83, #84@2 as #84, #133@3 as #133], aggr=[stddev(web_sales.#122)]
-                        RepartitionExec: partitioning=Hash([#76@0, #83@1, #84@2, #133@3], 4), input_partitions=4
-                          AggregateExec: mode=Partial, gby=[#76@0 as #76, #83@1 as #83, #84@2 as #84, #133@4 as #133], aggr=[stddev(web_sales.#122)]
-                            ProjectionExec: expr=[#76@0 as #76, #83@1 as #83, #84@2 as #84, _29@3 as #122, #133@4 as #133]
-                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#127 AS Float64)@1, _0@3)], projection=[#76@2, #83@3, #84@4, _29@6, #133@0]
-                                CoalescePartitionsExec
-                                  ProjectionExec: expr=[_6@1 as #133, CAST(_0@0 AS Float64) as CAST(date_dim.#127 AS Float64)]
-                                    FilterExec: _6@1 IN (SET) ([2001, 2002]) AND _6@1 = 2001
-                                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                        DataSourceExec: partitions=1, partition_sizes=[1]
-                                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#75 AS Float64)@3, _4@1)], projection=[#76@0, #83@1, #84@2, _0@4, _29@6]
-                                    ProjectionExec: expr=[_1@1 as #76, _8@2 as #83, _9@3 as #84, CAST(_0@0 AS Float64) as CAST(customer.#75 AS Float64)]
                                       DataSourceExec: partitions=1, partition_sizes=[1]
-                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#69@0, #161@0)]
+                  CoalescePartitionsExec
+                    ProjectionExec: expr=[#1@0 as #69, stddev(store_sales.#38)@1 as #73]
+                      FilterExec: stddev(store_sales.#38)@1 > 0
+                        ProjectionExec: expr=[#1@0 as #1, stddev(store_sales.#38)@4 as stddev(store_sales.#38)]
+                          AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #47@3 as #47], aggr=[stddev(store_sales.#38)]
+                            RepartitionExec: partitioning=Hash([#1@0, #8@1, #9@2, #47@3], 4), input_partitions=4
+                              AggregateExec: mode=Partial, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #47@4 as #47], aggr=[stddev(store_sales.#38)]
+                                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                  ProjectionExec: expr=[#1@0 as #1, #8@1 as #8, #9@2 as #9, _20@4 as #38, #47@3 as #47]
+                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_3@1, CAST(customer.#0 AS Float64)@3)], projection=[#1@3, #8@4, #9@5, #47@0, _20@2]
+                                      CoalescePartitionsExec
+                                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#41 AS Float64)@1, _0@0)], projection=[#47@0, _3@3, _20@4]
+                                          CoalescePartitionsExec
+                                            ProjectionExec: expr=[_6@1 as #47, CAST(_0@0 AS Float64) as CAST(date_dim.#41 AS Float64)]
+                                              FilterExec: _6@1 IN (SET) ([2001, 2002]) AND _6@1 = 2001
+                                                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                                  DataSourceExec: partitions=1, partition_sizes=[1]
+                                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                            DataSourceExec: partitions=1, partition_sizes=[1]
+                                      ProjectionExec: expr=[_1@1 as #1, _8@2 as #8, _9@3 as #9, CAST(_0@0 AS Float64) as CAST(customer.#0 AS Float64)]
+                                        DataSourceExec: partitions=1, partition_sizes=[1]
+                  ProjectionExec: expr=[#1@0 as #161, #8@1 as #162, #9@2 as #163, stddev(store_sales.#38)@4 as #165]
+                    AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #47@3 as #47], aggr=[stddev(store_sales.#38)]
+                      RepartitionExec: partitioning=Hash([#1@0, #8@1, #9@2, #47@3], 4), input_partitions=4
+                        AggregateExec: mode=Partial, gby=[#1@0 as #1, #8@1 as #8, #9@2 as #9, #47@4 as #47], aggr=[stddev(store_sales.#38)]
+                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                            ProjectionExec: expr=[#1@0 as #1, #8@1 as #8, #9@2 as #9, _20@4 as #38, #47@3 as #47]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_3@1, CAST(customer.#0 AS Float64)@3)], projection=[#1@3, #8@4, #9@5, #47@0, _20@2]
+                                CoalescePartitionsExec
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#41 AS Float64)@1, _0@0)], projection=[#47@0, _3@3, _20@4]
+                                    CoalescePartitionsExec
+                                      ProjectionExec: expr=[_6@1 as #47, CAST(_0@0 AS Float64) as CAST(date_dim.#41 AS Float64)]
+                                        FilterExec: _6@1 IN (SET) ([2001, 2002]) AND _6@1 = 2002
+                                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                            DataSourceExec: partitions=1, partition_sizes=[1]
+                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                                ProjectionExec: expr=[_1@1 as #1, _8@2 as #8, _9@3 as #9, CAST(_0@0 AS Float64) as CAST(customer.#0 AS Float64)]
+                                  DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpcds_query_plan[75]"
 data:
@@ -4946,38 +4946,36 @@ data:
         SortPreservingMergeExec: [#106@0 ASC, #107@1 ASC, #108@2 ASC, #109@3 ASC, #110@4 ASC, #111@5 ASC, #112@6 ASC, #113@7 ASC, #114@8 ASC, #115@9 ASC, #116@10 ASC, #117@11 ASC, #118@12 ASC, #119@13 ASC, #120@14 ASC, #121@15 ASC], fetch=100
           SortExec: TopK(fetch=100), expr=[#106@0 ASC, #107@1 ASC, #108@2 ASC, #109@3 ASC, #110@4 ASC, #111@5 ASC, #112@6 ASC, #113@7 ASC, #114@8 ASC, #115@9 ASC, #117@11 ASC, #118@12 ASC, #119@13 ASC, #120@14 ASC, #121@15 ASC], preserve_partitioning=[true]
             ProjectionExec: expr=[#85@0 as #106, #91@1 as #107, #92@2 as #108, #93@3 as #109, #73@4 as #110, #74@5 as #111, #75@6 as #112, #76@7 as #113, #77@8 as #114, #78@9 as #115, #79@10 as #116, #80@11 as #117, #81@12 as #118, #82@13 as #119, #83@14 as #120, #70@15 as #121]
-              HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#69@0, #103@1)], filter=CAST(#70@0 AS Decimal128(24, 7)) > #105@1, projection=[#85@13, #91@14, #92@15, #93@16, #73@2, #74@3, #75@4, #76@5, #77@6, #78@7, #79@8, #80@9, #81@10, #82@11, #83@12, #70@1]
+              HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#103@1, #69@0)], filter=CAST(#70@0 AS Decimal128(24, 7)) > #105@1, projection=[#85@13, #91@14, #92@15, #93@16, #73@2, #74@3, #75@4, #76@5, #77@6, #78@7, #79@8, #80@9, #81@10, #82@11, #83@12, #70@1]
                 CoalescePartitionsExec
-                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#71@0, #88@3)], projection=[#69@12, #70@13, #73@1, #74@2, #75@3, #76@4, #77@5, #78@6, #79@7, #80@8, #81@9, #82@10, #83@11, #85@14, #91@16, #92@17, #93@18]
-                    ProjectionExec: expr=[_0@0 as #71, _2@1 as #73, _3@2 as #74, _4@3 as #75, _5@4 as #76, _6@5 as #77, _7@6 as #78, _8@7 as #79, _9@8 as #80, _10@9 as #81, _11@10 as #82, _12@11 as #83]
-                      FilterExec: _8@7 = TX
+                  ProjectionExec: expr=[avg(ctr2.#104)@1 * 1.2 as #105, #103@0 as #103]
+                    AggregateExec: mode=FinalPartitioned, gby=[#103@0 as #103], aggr=[avg(#104) as avg(ctr2.#104)]
+                      RepartitionExec: partitioning=Hash([#103@0], 4), input_partitions=4
+                        AggregateExec: mode=Partial, gby=[#103@0 as #103], aggr=[avg(#104) as avg(ctr2.#104)]
+                          ProjectionExec: expr=[#69@0 as #103, #70@1 as #104]
+                            SharedCteScanExec: cte=customer_total_return#0, projection=[1, 2]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#71@0, #88@3)], projection=[#69@12, #70@13, #73@1, #74@2, #75@3, #76@4, #77@5, #78@6, #79@7, #80@8, #81@9, #82@10, #83@11, #85@14, #91@16, #92@17, #93@18]
+                  ProjectionExec: expr=[_0@0 as #71, _2@1 as #73, _3@2 as #74, _4@3 as #75, _5@4 as #76, _6@5 as #77, _7@6 as #78, _8@7 as #79, _9@8 as #80, _10@9 as #81, _11@10 as #82, _12@11 as #83]
+                    FilterExec: _8@7 = TX
+                      DataSourceExec: partitions=1, partition_sizes=[1]
+                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#68@0, CAST(customer.#84 AS Float64)@6)], projection=[#69@1, #70@2, #85@4, #88@5, #91@6, #92@7, #93@8]
+                      CoalescePartitionsExec
+                        SharedCteScanExec: cte=customer_total_return#0, projection=[0, 1, 2]
+                      ProjectionExec: expr=[_0@0 as #84, _1@1 as #85, _4@2 as #88, _7@3 as #91, _8@4 as #92, _9@5 as #93, CAST(_0@0 AS Float64) as CAST(customer.#84 AS Float64)]
                         DataSourceExec: partitions=1, partition_sizes=[1]
-                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#68@0, CAST(customer.#84 AS Float64)@6)], projection=[#69@1, #70@2, #85@4, #88@5, #91@6, #92@7, #93@8]
-                        CoalescePartitionsExec
-                          SharedCteScanExec: cte=customer_total_return#0, projection=[0, 1, 2]
-                        ProjectionExec: expr=[_0@0 as #84, _1@1 as #85, _4@2 as #88, _7@3 as #91, _8@4 as #92, _9@5 as #93, CAST(_0@0 AS Float64) as CAST(customer.#84 AS Float64)]
-                          DataSourceExec: partitions=1, partition_sizes=[1]
-                ProjectionExec: expr=[avg(ctr2.#104)@1 * 1.2 as #105, #103@0 as #103]
-                  AggregateExec: mode=FinalPartitioned, gby=[#103@0 as #103], aggr=[avg(#104) as avg(ctr2.#104)]
-                    RepartitionExec: partitioning=Hash([#103@0], 4), input_partitions=4
-                      AggregateExec: mode=Partial, gby=[#103@0 as #103], aggr=[avg(#104) as avg(ctr2.#104)]
-                        ProjectionExec: expr=[#69@0 as #103, #70@1 as #104]
-                          SharedCteScanExec: cte=customer_total_return#0, projection=[1, 2]
         ProjectionExec: expr=[#7@0 as #68, #63@1 as #69, sum(catalog_returns.#20)@2 as #70]
           AggregateExec: mode=FinalPartitioned, gby=[#7@0 as #7, #63@1 as #63], aggr=[sum(catalog_returns.#20)]
             RepartitionExec: partitioning=Hash([#7@0, #63@1], 4), input_partitions=4
               AggregateExec: mode=Partial, gby=[#7@0 as #7, #63@2 as #63], aggr=[sum(catalog_returns.#20)]
                 ProjectionExec: expr=[_7@1 as #7, _20@2 as #20, #63@0 as #63]
-                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _0@1)], projection=[#63@1, _7@3, _20@4]
-                    CoalescePartitionsExec
-                      FilterExec: _6@1 = 1998, projection=[_0@0]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                          DataSourceExec: partitions=1, partition_sizes=[1]
-                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer_address.#55 AS Float64)@1, _10@2)], projection=[#63@0, _0@2, _7@3, _20@5]
-                        ProjectionExec: expr=[_8@1 as #63, CAST(_0@0 AS Float64) as CAST(customer_address.#55 AS Float64)]
-                          DataSourceExec: partitions=1, partition_sizes=[1]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@1, _0@0)], projection=[#63@0, _7@2, _20@3]
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer_address.#55 AS Float64)@1, _10@2)], projection=[#63@0, _0@2, _7@3, _20@5]
+                      ProjectionExec: expr=[_8@1 as #63, CAST(_0@0 AS Float64) as CAST(customer_address.#55 AS Float64)]
+                        DataSourceExec: partitions=1, partition_sizes=[1]
+                      DataSourceExec: partitions=1, partition_sizes=[1]
+                    FilterExec: _6@1 = 1998, projection=[_0@0]
+                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                         DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpcds_query_plan[82]"
@@ -5027,77 +5025,77 @@ data:
                       AggregateExec: mode=FinalPartitioned, gby=[#292@0 as #292], aggr=[sum(web_returns.#281)]
                         RepartitionExec: partitioning=Hash([#292@0], 4), input_partitions=4
                           AggregateExec: mode=Partial, gby=[#292@1 as #292], aggr=[sum(web_returns.#281)]
-                            HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#398@0, #315@2)], projection=[#281@0, #292@1]
+                            HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#315@2, #398@0)], projection=[#281@0, #292@1]
                               CoalescePartitionsExec
-                                ProjectionExec: expr=[#343@0 as #398]
-                                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#397@0, #345@1)], projection=[#343@0]
-                                    CoalescePartitionsExec
-                                      ProjectionExec: expr=[_4@0 as #397]
-                                        FilterExec: _2@0 = 2000-04-29 OR _2@0 = 2000-09-09 OR _2@0 = 2000-11-02, projection=[_4@1]
-                                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                            DataSourceExec: partitions=1, partition_sizes=[1]
-                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                      ProjectionExec: expr=[_2@0 as #343, _4@1 as #345]
-                                        DataSourceExec: partitions=1, partition_sizes=[1]
-                              ProjectionExec: expr=[_14@1 as #281, _1@0 as #292, #315@2 as #315]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@1, CAST(date_dim.#313 AS Float64)@1)], projection=[_1@0, _14@2, #315@3]
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _2@1)], projection=[_1@1, _0@2, _14@4]
-                                    DataSourceExec: partitions=1, partition_sizes=[1]
-                                    DataSourceExec: partitions=1, partition_sizes=[1]
-                                  ProjectionExec: expr=[#315@1 as #315, CAST(#313@0 AS Float64) as CAST(date_dim.#313 AS Float64)]
-                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                      ProjectionExec: expr=[_0@0 as #313, _2@1 as #315]
-                                        DataSourceExec: partitions=1, partition_sizes=[1]
+                                ProjectionExec: expr=[_14@1 as #281, _1@0 as #292, #315@2 as #315]
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@1, CAST(date_dim.#313 AS Float64)@1)], projection=[_1@0, _14@2, #315@3]
+                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _2@1)], projection=[_1@1, _0@2, _14@4]
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                                    ProjectionExec: expr=[#315@1 as #315, CAST(#313@0 AS Float64) as CAST(date_dim.#313 AS Float64)]
+                                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                        ProjectionExec: expr=[_0@0 as #313, _2@1 as #315]
+                                          DataSourceExec: partitions=1, partition_sizes=[1]
+                              ProjectionExec: expr=[#343@0 as #398]
+                                HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#397@0, #345@1)], projection=[#343@0]
+                                  CoalescePartitionsExec
+                                    ProjectionExec: expr=[_4@0 as #397]
+                                      FilterExec: _2@0 = 2000-04-29 OR _2@0 = 2000-09-09 OR _2@0 = 2000-11-02, projection=[_4@1]
+                                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                          DataSourceExec: partitions=1, partition_sizes=[1]
+                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                    ProjectionExec: expr=[_2@0 as #343, _4@1 as #345]
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
                   HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#128@0, #265@0)], projection=[#128@0, #129@1, #266@3]
                     CoalescePartitionsExec
                       ProjectionExec: expr=[#21@0 as #128, sum(store_returns.#10)@1 as #129]
                         AggregateExec: mode=FinalPartitioned, gby=[#21@0 as #21], aggr=[sum(store_returns.#10)]
                           RepartitionExec: partitioning=Hash([#21@0], 4), input_partitions=4
                             AggregateExec: mode=Partial, gby=[#21@1 as #21], aggr=[sum(store_returns.#10)]
-                              HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#127@0, #44@2)], projection=[#10@0, #21@1]
+                              HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#44@2, #127@0)], projection=[#10@0, #21@1]
                                 CoalescePartitionsExec
-                                  ProjectionExec: expr=[#72@0 as #127]
-                                    HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#126@0, #74@1)], projection=[#72@0]
-                                      CoalescePartitionsExec
-                                        ProjectionExec: expr=[_4@0 as #126]
-                                          FilterExec: _2@0 = 2000-04-29 OR _2@0 = 2000-09-09 OR _2@0 = 2000-11-02, projection=[_4@1]
-                                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                              DataSourceExec: partitions=1, partition_sizes=[1]
-                                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                        ProjectionExec: expr=[_2@0 as #72, _4@1 as #74]
-                                          DataSourceExec: partitions=1, partition_sizes=[1]
-                                ProjectionExec: expr=[_10@1 as #10, _1@0 as #21, #44@2 as #44]
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@1, CAST(date_dim.#42 AS Float64)@1)], projection=[_1@0, _10@2, #44@3]
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _2@1)], projection=[_1@1, _0@2, _10@4]
-                                      DataSourceExec: partitions=1, partition_sizes=[1]
-                                      DataSourceExec: partitions=1, partition_sizes=[1]
-                                    ProjectionExec: expr=[#44@1 as #44, CAST(#42@0 AS Float64) as CAST(date_dim.#42 AS Float64)]
-                                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                        ProjectionExec: expr=[_0@0 as #42, _2@1 as #44]
-                                          DataSourceExec: partitions=1, partition_sizes=[1]
-                    ProjectionExec: expr=[#158@0 as #265, sum(catalog_returns.#147)@1 as #266]
-                      AggregateExec: mode=FinalPartitioned, gby=[#158@0 as #158], aggr=[sum(catalog_returns.#147)]
-                        RepartitionExec: partitioning=Hash([#158@0], 4), input_partitions=4
-                          AggregateExec: mode=Partial, gby=[#158@1 as #158], aggr=[sum(catalog_returns.#147)]
-                            HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#264@0, #181@2)], projection=[#147@0, #158@1]
-                              CoalescePartitionsExec
-                                ProjectionExec: expr=[#209@0 as #264]
-                                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#263@0, #211@1)], projection=[#209@0]
+                                  ProjectionExec: expr=[_10@1 as #10, _1@0 as #21, #44@2 as #44]
+                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@1, CAST(date_dim.#42 AS Float64)@1)], projection=[_1@0, _10@2, #44@3]
+                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _2@1)], projection=[_1@1, _0@2, _10@4]
+                                        DataSourceExec: partitions=1, partition_sizes=[1]
+                                        DataSourceExec: partitions=1, partition_sizes=[1]
+                                      ProjectionExec: expr=[#44@1 as #44, CAST(#42@0 AS Float64) as CAST(date_dim.#42 AS Float64)]
+                                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                          ProjectionExec: expr=[_0@0 as #42, _2@1 as #44]
+                                            DataSourceExec: partitions=1, partition_sizes=[1]
+                                ProjectionExec: expr=[#72@0 as #127]
+                                  HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#126@0, #74@1)], projection=[#72@0]
                                     CoalescePartitionsExec
-                                      ProjectionExec: expr=[_4@0 as #263]
+                                      ProjectionExec: expr=[_4@0 as #126]
                                         FilterExec: _2@0 = 2000-04-29 OR _2@0 = 2000-09-09 OR _2@0 = 2000-11-02, projection=[_4@1]
                                           RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                             DataSourceExec: partitions=1, partition_sizes=[1]
                                     RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                      ProjectionExec: expr=[_2@0 as #209, _4@1 as #211]
+                                      ProjectionExec: expr=[_2@0 as #72, _4@1 as #74]
                                         DataSourceExec: partitions=1, partition_sizes=[1]
-                              ProjectionExec: expr=[_17@1 as #147, _1@0 as #158, _2@2 as #181]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@1, _0@0)], projection=[_1@0, _17@2, _2@4]
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _2@1)], projection=[_1@1, _0@2, _17@4]
-                                    DataSourceExec: partitions=1, partition_sizes=[1]
-                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                    ProjectionExec: expr=[#158@0 as #265, sum(catalog_returns.#147)@1 as #266]
+                      AggregateExec: mode=FinalPartitioned, gby=[#158@0 as #158], aggr=[sum(catalog_returns.#147)]
+                        RepartitionExec: partitioning=Hash([#158@0], 4), input_partitions=4
+                          AggregateExec: mode=Partial, gby=[#158@1 as #158], aggr=[sum(catalog_returns.#147)]
+                            HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#181@2, #264@0)], projection=[#147@0, #158@1]
+                              CoalescePartitionsExec
+                                ProjectionExec: expr=[_17@1 as #147, _1@0 as #158, _2@2 as #181]
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@1, _0@0)], projection=[_1@0, _17@2, _2@4]
+                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _2@1)], projection=[_1@1, _0@2, _17@4]
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                              ProjectionExec: expr=[#209@0 as #264]
+                                HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#263@0, #211@1)], projection=[#209@0]
+                                  CoalescePartitionsExec
+                                    ProjectionExec: expr=[_4@0 as #263]
+                                      FilterExec: _2@0 = 2000-04-29 OR _2@0 = 2000-09-09 OR _2@0 = 2000-11-02, projection=[_4@1]
+                                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                          DataSourceExec: partitions=1, partition_sizes=[1]
                                   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                                    ProjectionExec: expr=[_2@0 as #209, _4@1 as #211]
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpcds_query_plan[84]"
 data:
@@ -5195,16 +5193,14 @@ data:
                       RepartitionExec: partitioning=Hash([#74@0, #72@1, __grouping_id@2], 4), input_partitions=4
                         AggregateExec: mode=Partial, gby=[(NULL as #74, NULL as #72), (#74@2 as #74, NULL as #72), (#74@2 as #74, #72@1 as #72)], aggr=[sum(web_sales.#29)]
                           ProjectionExec: expr=[_29@2 as #29, _10@0 as #72, _12@1 as #74]
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(d1.#34 AS Float64)@0, _0@2)], projection=[_10@1, _12@2, _29@4]
-                              CoalescePartitionsExec
-                                ProjectionExec: expr=[CAST(_0@0 AS Float64) as CAST(d1.#34 AS Float64)]
-                                  FilterExec: _3@1 >= 1205 AND _3@1 <= 1216, projection=[_0@0]
-                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                      DataSourceExec: partitions=1, partition_sizes=[1]
-                              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _3@1)], projection=[_10@1, _12@2, _0@3, _29@5]
-                                  DataSourceExec: partitions=1, partition_sizes=[1]
-                                  DataSourceExec: partitions=1, partition_sizes=[1]
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@2, CAST(d1.#34 AS Float64)@0)], projection=[_10@0, _12@1, _29@3]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _3@1)], projection=[_10@1, _12@2, _0@3, _29@5]
+                                DataSourceExec: partitions=1, partition_sizes=[1]
+                                DataSourceExec: partitions=1, partition_sizes=[1]
+                              ProjectionExec: expr=[CAST(_0@0 AS Float64) as CAST(d1.#34 AS Float64)]
+                                FilterExec: _3@1 >= 1205 AND _3@1 <= 1216, projection=[_0@0]
+                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                    DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpcds_query_plan[87]"
 data:
@@ -5215,25 +5211,25 @@ data:
         AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
           CoalescePartitionsExec
             AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
-              HashJoinExec: mode=CollectLeft, join_type=LeftAnti, on=[(#69@0, #235@0), (#70@1, #236@1), (#71@2, #237@2)], projection=[], NullsEqual: true
+              HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(#235@0, #69@0), (#236@1, #70@1), (#237@2, #71@2)], projection=[], NullsEqual: true
                 CoalescePartitionsExec
-                  HashJoinExec: mode=CollectLeft, join_type=LeftAnti, on=[(#69@0, #152@0), (#70@1, #153@1), (#71@2, #154@2)], NullsEqual: true
-                    CoalescePartitionsExec
-                      AggregateExec: mode=FinalPartitioned, gby=[#69@0 as #69, #70@1 as #70, #71@2 as #71], aggr=[]
-                        RepartitionExec: partitioning=Hash([#69@0, #70@1, #71@2], 4), input_partitions=4
-                          AggregateExec: mode=Partial, gby=[#69@0 as #69, #70@1 as #70, #71@2 as #71], aggr=[]
-                            ProjectionExec: expr=[#60@1 as #69, #59@0 as #70, #25@2 as #71]
-                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#23 AS Float64)@1, _0@2)], projection=[#59@2, #60@3, #25@0]
-                                CoalescePartitionsExec
-                                  ProjectionExec: expr=[_2@0 as #25, CAST(_0@1 AS Float64) as CAST(date_dim.#23 AS Float64)]
-                                    FilterExec: _3@2 >= 1189 AND _3@2 <= 1200, projection=[_2@1, _0@0]
-                                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                        DataSourceExec: partitions=1, partition_sizes=[1]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#51 AS Float64)@2, _3@1)], projection=[#59@0, #60@1, _0@3]
-                                  ProjectionExec: expr=[_8@1 as #59, _9@2 as #60, CAST(_0@0 AS Float64) as CAST(customer.#51 AS Float64)]
-                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                  AggregateExec: mode=FinalPartitioned, gby=[#235@0 as #235, #236@1 as #236, #237@2 as #237], aggr=[]
+                    RepartitionExec: partitioning=Hash([#235@0, #236@1, #237@2], 4), input_partitions=4
+                      AggregateExec: mode=Partial, gby=[#235@0 as #235, #236@1 as #236, #237@2 as #237], aggr=[]
+                        ProjectionExec: expr=[#226@1 as #235, #225@0 as #236, #191@2 as #237]
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#189 AS Float64)@1, _0@2)], projection=[#225@2, #226@3, #191@0]
+                            CoalescePartitionsExec
+                              ProjectionExec: expr=[_2@0 as #191, CAST(_0@1 AS Float64) as CAST(date_dim.#189 AS Float64)]
+                                FilterExec: _3@2 >= 1189 AND _3@2 <= 1200, projection=[_2@1, _0@0]
                                   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                     DataSourceExec: partitions=1, partition_sizes=[1]
+                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#217 AS Float64)@2, _4@1)], projection=[#225@0, #226@1, _0@3]
+                                ProjectionExec: expr=[_8@1 as #225, _9@2 as #226, CAST(_0@0 AS Float64) as CAST(customer.#217 AS Float64)]
+                                  DataSourceExec: partitions=1, partition_sizes=[1]
+                                DataSourceExec: partitions=1, partition_sizes=[1]
+                HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(#152@0, #69@0), (#153@1, #70@1), (#154@2, #71@2)], NullsEqual: true
+                  CoalescePartitionsExec
                     AggregateExec: mode=FinalPartitioned, gby=[#152@0 as #152, #153@1 as #153, #154@2 as #154], aggr=[]
                       RepartitionExec: partitioning=Hash([#152@0, #153@1, #154@2], 4), input_partitions=4
                         AggregateExec: mode=Partial, gby=[#152@0 as #152, #153@1 as #153, #154@2 as #154], aggr=[]
@@ -5249,21 +5245,21 @@ data:
                                   DataSourceExec: partitions=1, partition_sizes=[1]
                                 RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                   DataSourceExec: partitions=1, partition_sizes=[1]
-                AggregateExec: mode=FinalPartitioned, gby=[#235@0 as #235, #236@1 as #236, #237@2 as #237], aggr=[]
-                  RepartitionExec: partitioning=Hash([#235@0, #236@1, #237@2], 4), input_partitions=4
-                    AggregateExec: mode=Partial, gby=[#235@0 as #235, #236@1 as #236, #237@2 as #237], aggr=[]
-                      ProjectionExec: expr=[#226@1 as #235, #225@0 as #236, #191@2 as #237]
-                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#189 AS Float64)@1, _0@2)], projection=[#225@2, #226@3, #191@0]
-                          CoalescePartitionsExec
-                            ProjectionExec: expr=[_2@0 as #191, CAST(_0@1 AS Float64) as CAST(date_dim.#189 AS Float64)]
-                              FilterExec: _3@2 >= 1189 AND _3@2 <= 1200, projection=[_2@1, _0@0]
-                                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                  DataSourceExec: partitions=1, partition_sizes=[1]
-                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#217 AS Float64)@2, _4@1)], projection=[#225@0, #226@1, _0@3]
-                              ProjectionExec: expr=[_8@1 as #225, _9@2 as #226, CAST(_0@0 AS Float64) as CAST(customer.#217 AS Float64)]
+                  AggregateExec: mode=FinalPartitioned, gby=[#69@0 as #69, #70@1 as #70, #71@2 as #71], aggr=[]
+                    RepartitionExec: partitioning=Hash([#69@0, #70@1, #71@2], 4), input_partitions=4
+                      AggregateExec: mode=Partial, gby=[#69@0 as #69, #70@1 as #70, #71@2 as #71], aggr=[]
+                        ProjectionExec: expr=[#60@1 as #69, #59@0 as #70, #25@2 as #71]
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(date_dim.#23 AS Float64)@1, _0@2)], projection=[#59@2, #60@3, #25@0]
+                            CoalescePartitionsExec
+                              ProjectionExec: expr=[_2@0 as #25, CAST(_0@1 AS Float64) as CAST(date_dim.#23 AS Float64)]
+                                FilterExec: _3@2 >= 1189 AND _3@2 <= 1200, projection=[_2@1, _0@0]
+                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(customer.#51 AS Float64)@2, _3@1)], projection=[#59@0, #60@1, _0@3]
+                              ProjectionExec: expr=[_8@1 as #59, _9@2 as #60, CAST(_0@0 AS Float64) as CAST(customer.#51 AS Float64)]
                                 DataSourceExec: partitions=1, partition_sizes=[1]
-                              DataSourceExec: partitions=1, partition_sizes=[1]
+                              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpcds_query_plan[88]"
 data:
@@ -5610,23 +5606,23 @@ data:
                         CoalescePartitionsExec
                           HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#88@5, CAST(customer_demographics.#117 AS Float64)@2)], projection=[#1@0, #6@1, #11@2, _0@3, _26@4, #119@6, #120@7]
                             CoalescePartitionsExec
-                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(household_demographics.#126 AS Float64)@0, #89@6)], projection=[#1@1, #6@2, #11@3, _0@4, _26@5, #88@6]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#89@6, CAST(household_demographics.#126 AS Float64)@0)], projection=[#1@0, #6@1, #11@2, _0@3, _26@4, #88@5]
                                 CoalescePartitionsExec
-                                  ProjectionExec: expr=[CAST(#126@0 AS Float64) as CAST(household_demographics.#126 AS Float64)]
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, #90@7)], projection=[#1@1, #6@2, #11@3, _0@4, _26@5, #88@6, #89@7]
+                                    FilterExec: _11@1 = -6.00, projection=[_0@0]
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
                                     RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                      ProjectionExec: expr=[_0@0 as #126]
-                                        FilterExec: _2@1 LIKE Unknown%, projection=[_0@0]
+                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_7@4, CAST(customer.#86 AS Float64)@3)], projection=[#1@0, #6@1, #11@2, _0@3, _26@5, #88@6, #89@7, #90@8]
+                                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(call_center.#0 AS Float64)@3, _11@2)], projection=[#1@0, #6@1, #11@2, _0@4, _7@5, _26@7]
+                                          ProjectionExec: expr=[_1@1 as #1, _6@2 as #6, _11@3 as #11, CAST(_0@0 AS Float64) as CAST(call_center.#0 AS Float64)]
+                                            DataSourceExec: partitions=1, partition_sizes=[1]
                                           DataSourceExec: partitions=1, partition_sizes=[1]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, #90@7)], projection=[#1@1, #6@2, #11@3, _0@4, _26@5, #88@6, #89@7]
-                                  FilterExec: _11@1 = -6.00, projection=[_0@0]
-                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                                        ProjectionExec: expr=[_2@1 as #88, _3@2 as #89, _4@3 as #90, CAST(_0@0 AS Float64) as CAST(customer.#86 AS Float64)]
+                                          DataSourceExec: partitions=1, partition_sizes=[1]
+                                ProjectionExec: expr=[CAST(#126@0 AS Float64) as CAST(household_demographics.#126 AS Float64)]
                                   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_7@4, CAST(customer.#86 AS Float64)@3)], projection=[#1@0, #6@1, #11@2, _0@3, _26@5, #88@6, #89@7, #90@8]
-                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(call_center.#0 AS Float64)@3, _11@2)], projection=[#1@0, #6@1, #11@2, _0@4, _7@5, _26@7]
-                                        ProjectionExec: expr=[_1@1 as #1, _6@2 as #6, _11@3 as #11, CAST(_0@0 AS Float64) as CAST(call_center.#0 AS Float64)]
-                                          DataSourceExec: partitions=1, partition_sizes=[1]
-                                        DataSourceExec: partitions=1, partition_sizes=[1]
-                                      ProjectionExec: expr=[_2@1 as #88, _3@2 as #89, _4@3 as #90, CAST(_0@0 AS Float64) as CAST(customer.#86 AS Float64)]
+                                    ProjectionExec: expr=[_0@0 as #126]
+                                      FilterExec: _2@1 LIKE Unknown%, projection=[_0@0]
                                         DataSourceExec: partitions=1, partition_sizes=[1]
                             ProjectionExec: expr=[_2@1 as #119, _3@2 as #120, CAST(_0@0 AS Float64) as CAST(customer_demographics.#117 AS Float64)]
                               FilterExec: _2@1 = M AND _3@2 = Unknown OR _2@1 = W AND _3@2 = Advanced Degree
@@ -5904,21 +5900,24 @@ data:
             AggregateExec: mode=FinalPartitioned, gby=[substr(warehouse.#36,Int32(1),Int32(20))@0 as substr(warehouse.#36,Int32(1),Int32(20)), #50@1 as #50, #60@2 as #60], aggr=[sum(CASE WHEN __common_expr_1 <= 30 THEN 1 ELSE 0 END) as sum(CASE WHEN catalog_sales.#2 - catalog_sales.#0 <= Int32(30) THEN Int32(1) ELSE Int32(0) END), sum(CASE WHEN __common_expr_1 > 30 AND __common_expr_1 <= 60 THEN 1 ELSE 0 END) as sum(CASE WHEN catalog_sales.#2 - catalog_sales.#0 > Int32(30) AND catalog_sales.#2 - catalog_sales.#0 <= Int32(60) THEN Int32(1) ELSE Int32(0) END), sum(CASE WHEN __common_expr_1 > 60 AND __common_expr_1 <= 90 THEN 1 ELSE 0 END) as sum(CASE WHEN catalog_sales.#2 - catalog_sales.#0 > Int32(60) AND catalog_sales.#2 - catalog_sales.#0 <= Int32(90) THEN Int32(1) ELSE Int32(0) END), sum(CASE WHEN __common_expr_1 > 90 AND __common_expr_1 <= 120 THEN 1 ELSE 0 END) as sum(CASE WHEN catalog_sales.#2 - catalog_sales.#0 > Int32(90) AND catalog_sales.#2 - catalog_sales.#0 <= Int32(120) THEN Int32(1) ELSE Int32(0) END), sum(CASE WHEN __common_expr_1 > 120 THEN 1 ELSE 0 END) as sum(CASE WHEN catalog_sales.#2 - catalog_sales.#0 > Int32(120) THEN Int32(1) ELSE Int32(0) END)]
               RepartitionExec: partitioning=Hash([substr(warehouse.#36,Int32(1),Int32(20))@0, #50@1, #60@2], 4), input_partitions=4
                 AggregateExec: mode=Partial, gby=[substr(#36@1, 1, 20) as substr(warehouse.#36,Int32(1),Int32(20)), #50@2 as #50, #60@3 as #60], aggr=[sum(CASE WHEN __common_expr_1 <= 30 THEN 1 ELSE 0 END) as sum(CASE WHEN catalog_sales.#2 - catalog_sales.#0 <= Int32(30) THEN Int32(1) ELSE Int32(0) END), sum(CASE WHEN __common_expr_1 > 30 AND __common_expr_1 <= 60 THEN 1 ELSE 0 END) as sum(CASE WHEN catalog_sales.#2 - catalog_sales.#0 > Int32(30) AND catalog_sales.#2 - catalog_sales.#0 <= Int32(60) THEN Int32(1) ELSE Int32(0) END), sum(CASE WHEN __common_expr_1 > 60 AND __common_expr_1 <= 90 THEN 1 ELSE 0 END) as sum(CASE WHEN catalog_sales.#2 - catalog_sales.#0 > Int32(60) AND catalog_sales.#2 - catalog_sales.#0 <= Int32(90) THEN Int32(1) ELSE Int32(0) END), sum(CASE WHEN __common_expr_1 > 90 AND __common_expr_1 <= 120 THEN 1 ELSE 0 END) as sum(CASE WHEN catalog_sales.#2 - catalog_sales.#0 > Int32(90) AND catalog_sales.#2 - catalog_sales.#0 <= Int32(120) THEN Int32(1) ELSE Int32(0) END), sum(CASE WHEN __common_expr_1 > 120 THEN 1 ELSE 0 END) as sum(CASE WHEN catalog_sales.#2 - catalog_sales.#0 > Int32(120) THEN Int32(1) ELSE Int32(0) END)]
-                  ProjectionExec: expr=[_2@4 - _0@3 as __common_expr_1, #36@1 as #36, #50@0 as #50, #60@2 as #60]
-                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(ship_mode.#48 AS Float64)@1, _13@4)], projection=[#50@0, #36@2, #60@3, _0@4, _2@5, #85@7]
-                      ProjectionExec: expr=[_2@1 as #50, CAST(_0@0 AS Float64) as CAST(ship_mode.#48 AS Float64)]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
-                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_2@3, CAST(date_dim.#85 AS Float64)@1)], projection=[#36@0, #60@1, _0@2, _2@3, _13@4, #85@5]
-                        CoalescePartitionsExec
-                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(warehouse.#34 AS Float64)@1, _14@4)], projection=[#36@0, #60@2, _0@3, _2@4, _13@5]
-                            ProjectionExec: expr=[_2@1 as #36, CAST(_0@0 AS Float64) as CAST(warehouse.#34 AS Float64)]
-                              DataSourceExec: partitions=1, partition_sizes=[1]
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(call_center.#54 AS Float64)@1, _11@2)], projection=[#60@0, _0@2, _2@3, _13@5, _14@6]
-                              ProjectionExec: expr=[_6@1 as #60, CAST(_0@0 AS Float64) as CAST(call_center.#54 AS Float64)]
-                                DataSourceExec: partitions=1, partition_sizes=[1]
-                              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                DataSourceExec: partitions=1, partition_sizes=[1]
-                        ProjectionExec: expr=[_0@0 as #85, CAST(_0@0 AS Float64) as CAST(date_dim.#85 AS Float64)]
-                          FilterExec: _3@1 >= 1188 AND _3@1 <= 1199, projection=[_0@0]
-                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                              DataSourceExec: partitions=1, partition_sizes=[1]
+                  ProjectionExec: expr=[#2@1 - #0@0 as __common_expr_1, #36@2 as #36, #50@3 as #50, #60@4 as #60]
+                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                      ProjectionExec: expr=[_0@3 as #0, _2@4 as #2, #36@1 as #36, #50@0 as #50, #60@2 as #60, #85@5 as #85]
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_13@4, CAST(ship_mode.#48 AS Float64)@1)], projection=[#50@6, #36@0, #60@1, _0@2, _2@3, #85@5]
+                          CoalescePartitionsExec
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_2@3, CAST(date_dim.#85 AS Float64)@1)], projection=[#36@0, #60@1, _0@2, _2@3, _13@4, #85@5]
+                              CoalescePartitionsExec
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(warehouse.#34 AS Float64)@1, _14@4)], projection=[#36@0, #60@2, _0@3, _2@4, _13@5]
+                                  ProjectionExec: expr=[_2@1 as #36, CAST(_0@0 AS Float64) as CAST(warehouse.#34 AS Float64)]
+                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(call_center.#54 AS Float64)@1, _11@2)], projection=[#60@0, _0@2, _2@3, _13@5, _14@6]
+                                    ProjectionExec: expr=[_6@1 as #60, CAST(_0@0 AS Float64) as CAST(call_center.#54 AS Float64)]
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                              ProjectionExec: expr=[_0@0 as #85, CAST(_0@0 AS Float64) as CAST(date_dim.#85 AS Float64)]
+                                FilterExec: _3@1 >= 1188 AND _3@1 <= 1199, projection=[_0@0]
+                                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                          ProjectionExec: expr=[_2@1 as #50, CAST(_0@0 AS Float64) as CAST(ship_mode.#48 AS Float64)]
+                            DataSourceExec: partitions=1, partition_sizes=[1]

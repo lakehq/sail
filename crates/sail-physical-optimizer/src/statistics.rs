@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, SchemaRef};
+use arrow::datatypes::{DataType, Field, IntervalUnit, SchemaRef};
 use datafusion::common::stats::Precision;
 use datafusion::common::{ColumnStatistics, JoinType, Result, ScalarValue, Statistics};
 use datafusion::functions_window::row_number::row_number_udwf;
@@ -286,16 +286,18 @@ impl StatisticsProvider for AggregateStatisticsProvider {
         let fixed_width = schema_is_fixed_width(&schema);
         let schema_bytes = output_rows.saturating_mul(estimated_row_width(&schema));
 
-        // Only tighten or scale byte estimates when the output schema is
-        // strictly fixed-width. Variable-width aggregates (e.g. `collect_list`,
-        // `array_agg`, or large string keys) can retain input payload bytes
-        // even when the group count decreases, so preserve existing byte stats.
+        // Only compute byte estimates from schema width when the output schema
+        // is strictly fixed-width. Variable-width aggregates (e.g.
+        // `collect_list`, `array_agg`, or large string keys) can retain input
+        // payload bytes even when the group count decreases, so preserve
+        // existing byte stats.
         let new_bytes = if fixed_width {
             match base.total_byte_size.get_value() {
-                Some(&builtin_bytes) if output_rows < input_rows => {
-                    Some(schema_bytes.min(builtin_bytes))
+                Some(&builtin_bytes)
+                    if output_rows < input_rows || schema_bytes != builtin_bytes =>
+                {
+                    Some(schema_bytes)
                 }
-                Some(&builtin_bytes) if schema_bytes < builtin_bytes => Some(schema_bytes),
                 Some(_) => None,
                 None if output_rows < input_rows => Some(schema_bytes),
                 None => None,
@@ -673,29 +675,114 @@ fn estimate_join_byte_size(
     if schema_is_fixed_width(schema) {
         return schema_bytes;
     }
-    let avg_width = |stats: &Statistics| -> Option<usize> {
-        let &rows = stats.num_rows.get_value()?;
-        let &bytes = stats.total_byte_size.get_value()?;
-        (rows > 0).then(|| ((bytes as f64) / (rows as f64)).ceil().max(1.0) as usize)
-    };
-    let derived_width = match join.join_type() {
-        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => avg_width(&input_bases[0]),
-        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
-            avg_width(&input_bases[1])
+
+    let side_retained_width = |side_schema: &SchemaRef,
+                               side_stats: &Statistics,
+                               retained: &[usize]|
+     -> usize {
+        if retained.is_empty() {
+            return 0;
         }
-        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
-            match (avg_width(&input_bases[0]), avg_width(&input_bases[1])) {
-                (Some(l), Some(r)) => Some(l.saturating_add(r)),
-                (Some(l), None) => Some(l),
-                (None, Some(r)) => Some(r),
-                (None, None) => None,
+        let mut fixed_sum = 0usize;
+        let mut has_var = false;
+        for &idx in retained {
+            if let Some(field) = side_schema.fields().get(idx) {
+                match fixed_data_type_width(field.data_type()) {
+                    Some(w) => fixed_sum = fixed_sum.saturating_add(w),
+                    None => has_var = true,
+                }
             }
         }
+        if !has_var {
+            return fixed_sum;
+        }
+        let fallback_width: usize = retained
+            .iter()
+            .filter_map(|&idx| side_schema.fields().get(idx))
+            .map(|f| fixed_data_type_width(f.data_type()).unwrap_or(DEFAULT_VARIABLE_WIDTH_BYTES))
+            .sum();
+        let Some(&rows) = side_stats.num_rows.get_value() else {
+            return fallback_width;
+        };
+        let Some(&bytes) = side_stats.total_byte_size.get_value() else {
+            return fallback_width;
+        };
+        if rows == 0 {
+            return fallback_width;
+        }
+        let side_avg_width = ((bytes as f64) / (rows as f64)).ceil().max(1.0) as usize;
+        let total_var_cols = side_schema
+            .fields()
+            .iter()
+            .filter(|f| fixed_data_type_width(f.data_type()).is_none())
+            .count();
+        let retained_var_cols = retained
+            .iter()
+            .filter_map(|&idx| side_schema.fields().get(idx))
+            .filter(|f| fixed_data_type_width(f.data_type()).is_none())
+            .count();
+        let total_fixed_width: usize = side_schema
+            .fields()
+            .iter()
+            .filter_map(|f| fixed_data_type_width(f.data_type()))
+            .sum();
+        let var_bytes_per_row = side_avg_width.saturating_sub(total_fixed_width);
+        let retained_var_bytes = if total_var_cols > 0 {
+            ((var_bytes_per_row as f64) * (retained_var_cols as f64) / (total_var_cols as f64))
+                .ceil() as usize
+        } else {
+            0
+        };
+        fixed_sum
+            .saturating_add(retained_var_bytes)
+            .max(fallback_width)
     };
-    match derived_width {
-        Some(width) => output_rows.saturating_mul(width).max(schema_bytes),
-        None => schema_bytes,
-    }
+
+    let left_schema = join.left().schema();
+    let right_schema = join.right().schema();
+    let left_len = left_schema.fields().len();
+    let right_len = right_schema.fields().len();
+
+    let row_width = match join.join_type() {
+        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
+            let retained: Vec<usize> = match join.projection.as_ref() {
+                Some(proj) => proj.iter().copied().filter(|&i| i < left_len).collect(),
+                None => (0..left_len).collect(),
+            };
+            side_retained_width(&left_schema, &input_bases[0], &retained)
+        }
+        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+            let retained: Vec<usize> = match join.projection.as_ref() {
+                Some(proj) => proj.iter().copied().filter(|&i| i < right_len).collect(),
+                None => (0..right_len).collect(),
+            };
+            side_retained_width(&right_schema, &input_bases[1], &retained)
+        }
+        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+            let (left_ret, right_ret): (Vec<usize>, Vec<usize>) = match join.projection.as_ref() {
+                Some(proj) => {
+                    let mut l = Vec::new();
+                    let mut r = Vec::new();
+                    for &idx in proj.iter() {
+                        if idx < left_len {
+                            l.push(idx);
+                        } else if idx - left_len < right_len {
+                            r.push(idx - left_len);
+                        }
+                    }
+                    (l, r)
+                }
+                None => ((0..left_len).collect(), (0..right_len).collect()),
+            };
+            side_retained_width(&left_schema, &input_bases[0], &left_ret).saturating_add(
+                side_retained_width(&right_schema, &input_bases[1], &right_ret),
+            )
+        }
+    };
+
+    output_rows
+        .saturating_mul(row_width.max(1))
+        .max(schema_bytes)
 }
 
 fn schema_is_fixed_width(schema: &SchemaRef) -> bool {
@@ -722,18 +809,19 @@ fn fixed_data_type_width(dt: &DataType) -> Option<usize> {
         | DataType::UInt32
         | DataType::Float32
         | DataType::Date32
-        | DataType::Time32(_) => Some(4),
+        | DataType::Time32(_)
+        | DataType::Interval(IntervalUnit::YearMonth) => Some(4),
         DataType::Int64
         | DataType::UInt64
         | DataType::Float64
         | DataType::Date64
         | DataType::Time64(_)
         | DataType::Timestamp(_, _)
-        | DataType::Duration(_) => Some(8),
-        DataType::Decimal128(_, _) | DataType::Interval(_) => Some(16),
+        | DataType::Duration(_)
+        | DataType::Interval(IntervalUnit::DayTime) => Some(8),
+        DataType::Decimal128(_, _) | DataType::Interval(IntervalUnit::MonthDayNano) => Some(16),
         DataType::Decimal256(_, _) => Some(32),
         DataType::FixedSizeBinary(n) => Some((*n).max(1) as usize),
-        DataType::Dictionary(_, value_type) => fixed_data_type_width(value_type),
         _ => None,
     }
 }
