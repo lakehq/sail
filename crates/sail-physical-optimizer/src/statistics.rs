@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::stats::Precision;
 use datafusion::common::{JoinType, Result, ScalarValue, Statistics};
-use datafusion::functions_window::rank::{dense_rank_udwf, rank_udwf};
+use datafusion::functions_window::rank::rank_udwf;
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
@@ -243,27 +243,22 @@ impl StatisticsProvider for AggregateStatisticsProvider {
         let fixed_width = schema_is_fixed_width(&schema);
         let schema_bytes = output_rows.saturating_mul(estimated_row_width(&schema));
 
-        // Never use the 32-byte variable-width fallback to cap an existing
-        // byte estimate; only tighten existing byte estimates when the output
-        // schema is strictly fixed-width, or scale them proportionally when
-        // the row count was narrowed.
-        let new_bytes = match base.total_byte_size.get_value() {
-            Some(&builtin_bytes) if output_rows < input_rows => {
-                let ratio = (output_rows as f64) / (input_rows as f64);
-                let scaled = ((builtin_bytes as f64) * ratio).ceil() as usize;
-                let bytes = if fixed_width {
-                    scaled.min(schema_bytes)
-                } else {
-                    scaled
-                };
-                Some(bytes.max(output_rows))
+        // Only tighten or scale byte estimates when the output schema is
+        // strictly fixed-width. Variable-width aggregates (e.g. `collect_list`,
+        // `array_agg`, or large string keys) can retain input payload bytes
+        // even when the group count decreases, so preserve existing byte stats.
+        let new_bytes = if fixed_width {
+            match base.total_byte_size.get_value() {
+                Some(&builtin_bytes) if output_rows < input_rows => {
+                    Some(schema_bytes.min(builtin_bytes))
+                }
+                Some(&builtin_bytes) if schema_bytes < builtin_bytes => Some(schema_bytes),
+                Some(_) => None,
+                None if output_rows < input_rows => Some(schema_bytes),
+                None => None,
             }
-            Some(&builtin_bytes) if fixed_width && schema_bytes < builtin_bytes => {
-                Some(schema_bytes)
-            }
-            Some(_) => None,
-            None if output_rows < input_rows => Some(schema_bytes),
-            None => None,
+        } else {
+            None
         };
 
         if output_rows == input_rows && new_bytes.is_none() {
@@ -335,8 +330,15 @@ impl StatisticsProvider for HashJoinStatisticsProvider {
 
         if base.total_byte_size.get_value().is_none() || modified {
             let schema = join.schema();
-            base.total_byte_size =
-                Precision::Inexact(adjusted_rows.saturating_mul(estimated_row_width(&schema)));
+            let estimated_bytes = if let Some(&builtin_bytes) = base.total_byte_size.get_value()
+                && rows > 0
+            {
+                let ratio = (adjusted_rows as f64) / (rows as f64);
+                ((builtin_bytes as f64) * ratio).ceil() as usize
+            } else {
+                estimate_join_byte_size(join, &input_bases, adjusted_rows, &schema)
+            };
+            base.total_byte_size = Precision::Inexact(estimated_bytes);
             modified = true;
         }
 
@@ -493,7 +495,7 @@ fn find_ranking_window_expr(
             return None;
         }
         let expr = window_exprs.get(col_idx - input_fields)?;
-        if is_bounded_ranking_window_fn(expr) {
+        if is_bounded_ranking_window_fn(expr, &window_input.schema()) {
             return Some((Arc::clone(expr), window_input));
         }
         return None;
@@ -501,11 +503,19 @@ fn find_ranking_window_expr(
 }
 
 /// Returns `true` for ranking window functions whose top-K filter yields a
-/// meaningful `Inexact` row-count estimate:
-/// - `ROW_NUMBER()` is always strictly bounded by `K` per partition.
-/// - `RANK()` and `DENSE_RANK()` require a non-empty `ORDER BY` (without
-///   `ORDER BY`, every row ties at rank 1 and the retained set is unbounded).
-fn is_bounded_ranking_window_fn(window_expr: &Arc<dyn WindowExpr>) -> bool {
+/// reliable `Inexact` row-count estimate:
+/// - `ROW_NUMBER()` is strictly bounded by `K` rows per partition.
+/// - `RANK()` is only estimated when it has at least one `ORDER BY` key outside
+///   `PARTITION BY` with a fractional numeric type (`Float32`, `Float64`, or
+///   `Decimal` with positive scale, e.g. `AVG(...)`), avoiding degenerate
+///   all-tie orderings (such as ordering by a partition key or low-cardinality
+///   discrete column).
+/// - `DENSE_RANK()` is excluded because ties do not skip ranks and can retain
+///   arbitrarily many rows.
+fn is_bounded_ranking_window_fn(
+    window_expr: &Arc<dyn WindowExpr>,
+    input_schema: &SchemaRef,
+) -> bool {
     let Some(std_expr) = window_expr.as_any().downcast_ref::<StandardWindowExpr>() else {
         return false;
     };
@@ -520,8 +530,19 @@ fn is_bounded_ranking_window_fn(window_expr: &Arc<dyn WindowExpr>) -> bool {
     if func == &row_number_udwf() {
         return true;
     }
-    if func == &rank_udwf() || func == &dense_rank_udwf() {
-        return !window_expr.order_by().is_empty();
+    if func == &rank_udwf() {
+        let partition_by = window_expr.partition_by();
+        return window_expr.order_by().iter().any(|sort_expr| {
+            let not_in_partition = !partition_by.iter().any(|p| p.eq(&sort_expr.expr));
+            if !not_in_partition {
+                return false;
+            }
+            match sort_expr.expr.data_type(input_schema) {
+                Ok(DataType::Float32 | DataType::Float64) => true,
+                Ok(DataType::Decimal128(_, s) | DataType::Decimal256(_, s)) => s > 0,
+                _ => false,
+            }
+        });
     }
     false
 }
@@ -588,6 +609,12 @@ fn scalar_integer_span(min: &ScalarValue, max: &ScalarValue) -> Option<usize> {
 
 fn scale_byte_size(child_stats: &Statistics, output_rows: usize, schema: &SchemaRef) -> usize {
     let schema_bytes = output_rows.saturating_mul(estimated_row_width(schema));
+    // For strictly fixed-width schemas, `schema_bytes` is the exact output
+    // byte size (including any appended ranking column and excluding dropped
+    // columns), so do not cap it with a pre-window byte estimate.
+    if schema_is_fixed_width(schema) {
+        return schema_bytes;
+    }
     if let (Some(&in_rows), Some(&in_bytes)) = (
         child_stats.num_rows.get_value(),
         child_stats.total_byte_size.get_value(),
@@ -595,14 +622,44 @@ fn scale_byte_size(child_stats: &Statistics, output_rows: usize, schema: &Schema
     {
         let ratio = (output_rows as f64) / (in_rows as f64);
         let scaled = ((in_bytes as f64) * ratio).ceil() as usize;
-        let bytes = if schema_is_fixed_width(schema) {
-            scaled.min(schema_bytes)
-        } else {
-            scaled
-        };
-        return bytes.max(output_rows);
+        return scaled.max(schema_bytes);
     }
     schema_bytes
+}
+
+fn estimate_join_byte_size(
+    join: &HashJoinExec,
+    input_bases: &[Arc<Statistics>; 2],
+    output_rows: usize,
+    schema: &SchemaRef,
+) -> usize {
+    let schema_bytes = output_rows.saturating_mul(estimated_row_width(schema));
+    if schema_is_fixed_width(schema) {
+        return schema_bytes;
+    }
+    let avg_width = |stats: &Statistics| -> Option<usize> {
+        let &rows = stats.num_rows.get_value()?;
+        let &bytes = stats.total_byte_size.get_value()?;
+        (rows > 0).then(|| (bytes / rows).max(1))
+    };
+    let derived_width = match join.join_type() {
+        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => avg_width(&input_bases[0]),
+        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+            avg_width(&input_bases[1])
+        }
+        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+            match (avg_width(&input_bases[0]), avg_width(&input_bases[1])) {
+                (Some(l), Some(r)) => Some(l.saturating_add(r)),
+                (Some(l), None) => Some(l),
+                (None, Some(r)) => Some(r),
+                (None, None) => None,
+            }
+        }
+    };
+    match derived_width {
+        Some(width) => output_rows.saturating_mul(width).max(schema_bytes),
+        None => schema_bytes,
+    }
 }
 
 fn schema_is_fixed_width(schema: &SchemaRef) -> bool {
@@ -732,7 +789,8 @@ mod tests {
         let ctx = StatisticsContext::new_with_registry(sail_statistics_registry());
         let stats = ctx.compute(filter.as_ref(), &StatisticsArgs::new())?;
         assert_eq!(stats.num_rows, Precision::Inexact(10));
-        assert!(stats.total_byte_size.get_value().is_some_and(|&b| b < 1024));
+        // Output schema is (Int32=4, Float64=8, UInt64=8) = 20 bytes/row -> 200 bytes.
+        assert_eq!(stats.total_byte_size, Precision::Inexact(200));
         Ok(())
     }
 
@@ -986,6 +1044,44 @@ mod tests {
         let ctx = StatisticsContext::new_with_registry(sail_statistics_registry());
         let stats = ctx.compute(&join, &StatisticsArgs::new())?;
         assert!(stats.total_byte_size.get_value().is_some());
+
+        // Large variable-width join inputs must preserve child payload widths.
+        let wide_right_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let wide_left = stats_exec(
+            Arc::clone(&left_schema),
+            200_000,
+            vec![ColumnStatistics::new_unknown()],
+        );
+        let wide_right = stats_exec_with_bytes(
+            Arc::clone(&wide_right_schema),
+            200_000,
+            200_000 * 1_024,
+            vec![
+                ColumnStatistics::new_unknown(),
+                ColumnStatistics::new_unknown(),
+            ],
+        );
+        let wide_join = HashJoinExec::try_new(
+            wide_left,
+            wide_right,
+            vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Auto,
+            datafusion::common::NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        let wide_stats = ctx.compute(&wide_join, &StatisticsArgs::new())?;
+        assert!(
+            wide_stats
+                .total_byte_size
+                .get_value()
+                .is_some_and(|&b| b >= 150_000_000)
+        );
         Ok(())
     }
 }

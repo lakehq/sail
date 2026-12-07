@@ -25,36 +25,36 @@ data:
       SortPreservingMergeExec: [#48@0 DESC NULLS LAST, #50@2 ASC, #49@1 ASC, #51@3 ASC], fetch=100
         SortExec: TopK(fetch=100), expr=[#48@0 DESC NULLS LAST, #50@2 ASC, #49@1 ASC, #51@3 ASC], preserve_partitioning=[true]
           ProjectionExec: expr=[#14@0 as #48, #10@1 as #49, #22@2 as #50, #0@3 as #51, #2@4 as #52, #11@5 as #53, #13@6 as #54, #15@7 as #55]
-            HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#0@0, #28@1), (#19@7, #47@0)], projection=[#14@5, #10@2, #22@8, #0@0, #2@1, #11@3, #13@4, #15@6]
+            HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#28@1, #0@0), (#47@0, #19@7)], projection=[#14@5, #10@2, #22@8, #0@0, #2@1, #11@3, #13@4, #15@6]
               CoalescePartitionsExec
-                ProjectionExec: expr=[_0@6 as #0, _2@7 as #2, _1@1 as #10, _2@2 as #11, _4@3 as #13, _5@4 as #14, _6@5 as #15, _3@8 as #19, _1@0 as #22]
-                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@1, _1@2)], projection=[_1@0, _1@2, _2@3, _4@4, _5@5, _6@6, _0@7, _2@8, _3@10]
-                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _3@3)], projection=[_1@1, _0@2, _1@3, _2@4, _4@6, _5@7, _6@8]
-                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _2@2)], projection=[_0@1, _1@2]
-                        FilterExec: _1@1 = ASIA, projection=[_0@0]
-                          DataSourceExec: partitions=1, partition_sizes=[1]
+                ProjectionExec: expr=[min(partsupp.#31)@1 as #47, #28@0 as #28]
+                  AggregateExec: mode=FinalPartitioned, gby=[#28@0 as #28], aggr=[min(#31) as min(partsupp.#31)]
+                    RepartitionExec: partitioning=Hash([#28@0], 4), input_partitions=4
+                      AggregateExec: mode=Partial, gby=[#28@0 as #28], aggr=[min(#31) as min(partsupp.#31)]
+                        HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#44@0, #42@2)], projection=[#28@0, #31@1]
+                          ProjectionExec: expr=[_0@0 as #44]
+                            FilterExec: _1@1 = ASIA, projection=[_0@0]
+                              DataSourceExec: partitions=1, partition_sizes=[1]
+                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                            ProjectionExec: expr=[_0@1 as #28, _3@2 as #31, _2@0 as #42]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _1@1)], projection=[_2@1, _0@2, _3@4]
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_3@1, _0@0)], projection=[_0@0, _2@3]
+                                  DataSourceExec: partitions=1, partition_sizes=[1]
+                                  DataSourceExec: partitions=1, partition_sizes=[1]
+                                DataSourceExec: partitions=1, partition_sizes=[1]
+              ProjectionExec: expr=[_0@6 as #0, _2@7 as #2, _1@1 as #10, _2@2 as #11, _4@3 as #13, _5@4 as #14, _6@5 as #15, _3@8 as #19, _1@0 as #22]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@1, _1@2)], projection=[_1@0, _1@2, _2@3, _4@4, _5@5, _6@6, _0@7, _2@8, _3@10]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _3@3)], projection=[_1@1, _0@2, _1@3, _2@4, _4@6, _5@7, _6@8]
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _2@2)], projection=[_0@1, _1@2]
+                      FilterExec: _1@1 = ASIA, projection=[_0@0]
                         DataSourceExec: partitions=1, partition_sizes=[1]
                       DataSourceExec: partitions=1, partition_sizes=[1]
-                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _0@0)], projection=[_0@0, _2@1, _1@3, _3@4]
-                        FilterExec: _5@3 = 48 AND _4@2 LIKE %TIN, projection=[_0@0, _2@1]
-                          DataSourceExec: partitions=1, partition_sizes=[1]
+                    DataSourceExec: partitions=1, partition_sizes=[1]
+                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _0@0)], projection=[_0@0, _2@1, _1@3, _3@4]
+                      FilterExec: _5@3 = 48 AND _4@2 LIKE %TIN, projection=[_0@0, _2@1]
                         DataSourceExec: partitions=1, partition_sizes=[1]
-              ProjectionExec: expr=[min(partsupp.#31)@1 as #47, #28@0 as #28]
-                AggregateExec: mode=FinalPartitioned, gby=[#28@0 as #28], aggr=[min(#31) as min(partsupp.#31)]
-                  RepartitionExec: partitioning=Hash([#28@0], 4), input_partitions=4
-                    AggregateExec: mode=Partial, gby=[#28@0 as #28], aggr=[min(#31) as min(partsupp.#31)]
-                      HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#44@0, #42@2)], projection=[#28@0, #31@1]
-                        ProjectionExec: expr=[_0@0 as #44]
-                          FilterExec: _1@1 = ASIA, projection=[_0@0]
-                            DataSourceExec: partitions=1, partition_sizes=[1]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                          ProjectionExec: expr=[_0@1 as #28, _3@2 as #31, _2@0 as #42]
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _1@1)], projection=[_2@1, _0@2, _3@4]
-                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_3@1, _0@0)], projection=[_0@0, _2@3]
-                                DataSourceExec: partitions=1, partition_sizes=[1]
-                                DataSourceExec: partitions=1, partition_sizes=[1]
-                              DataSourceExec: partitions=1, partition_sizes=[1]
+                      DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpch_query_plan[03]"
 data:
@@ -217,18 +217,18 @@ data:
               RepartitionExec: partitioning=Hash([#50@0, #51@1], 4), input_partitions=4
                 AggregateExec: mode=Partial, gby=[#50@0 as #50, #51@1 as #51], aggr=[sum(profit.#52)]
                   ProjectionExec: expr=[_1@2 as #50, date_part(year, _4@7) as #51, _5@5 * (1 - _6@6) - _3@3 * _4@4 as #52]
-                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _2@1)], projection=[_3@1, _0@2, _1@3, _3@4, _4@6, _5@7, _6@8, _4@9]
-                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_3@1, _0@0)]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
-                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_2@1, _1@1), (_1@0, _0@0)], projection=[_3@8, _2@1, _4@2, _5@3, _6@4, _4@5]
-                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _0@0)], projection=[_1@1, _2@2, _4@3, _5@4, _6@5, _4@7]
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _1@1)], projection=[_0@1, _1@2, _2@3, _4@4, _5@5, _6@6]
-                              FilterExec: _1@1 LIKE %moccasin%, projection=[_0@0]
-                                DataSourceExec: partitions=1, partition_sizes=[1]
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_2@1, _0@0)], projection=[_3@7, _0@8, _1@9, _3@0, _4@2, _5@3, _6@4, _4@5]
+                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_2@1, _1@1), (_1@0, _0@0)], projection=[_3@8, _2@1, _4@2, _5@3, _6@4, _4@5]
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _0@0)], projection=[_1@1, _2@2, _4@3, _5@4, _6@5, _4@7]
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _1@1)], projection=[_0@1, _1@2, _2@3, _4@4, _5@5, _6@6]
+                            FilterExec: _1@1 LIKE %moccasin%, projection=[_0@0]
                               DataSourceExec: partitions=1, partition_sizes=[1]
                             DataSourceExec: partitions=1, partition_sizes=[1]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
+                        DataSourceExec: partitions=1, partition_sizes=[1]
+                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_3@1, _0@0)]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
                           DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpch_query_plan[10]"
@@ -243,16 +243,18 @@ data:
               RepartitionExec: partitioning=Hash([#0@0, #1@1, #5@2, #4@3, #34@4, #2@5, #7@6], 4), input_partitions=4
                 AggregateExec: mode=Partial, gby=[#0@0 as #0, #1@1 as #1, #5@4 as #5, #4@3 as #4, #34@8 as #34, #2@2 as #2, #7@5 as #7], aggr=[sum(lineitem.#22 * 1 - lineitem.#23) as sum(lineitem.#22 * Int32(1) - lineitem.#23)]
                   ProjectionExec: expr=[_0@1 as #0, _1@2 as #1, _2@3 as #2, _4@4 as #4, _5@5 as #5, _7@6 as #7, _5@7 as #22, _6@8 as #23, _1@0 as #34]
-                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@1, _1@2)], projection=[_1@0, _0@1, _1@2, _2@3, _4@4, _5@5, _7@6, _5@7, _6@8]
-                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _3@3)], projection=[_1@1, _0@2, _1@3, _2@4, _4@6, _5@7, _7@8]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
-                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _0@0)], projection=[_5@3, _6@4, _1@1]
-                        FilterExec: _4@2 >= 1993-07-01 AND _4@2 < 1993-10-01, projection=[_0@0, _1@1]
-                          DataSourceExec: partitions=1, partition_sizes=[1]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                          FilterExec: _8@3 = R, projection=[_0@0, _5@1, _6@2]
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_1@2, _0@1)], projection=[_1@3, _0@4, _1@5, _2@6, _4@7, _5@8, _7@9, _5@0, _6@1]
+                      CoalescePartitionsExec
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _0@0)], projection=[_5@3, _6@4, _1@1]
+                          FilterExec: _4@2 >= 1993-07-01 AND _4@2 < 1993-10-01, projection=[_0@0, _1@1]
                             DataSourceExec: partitions=1, partition_sizes=[1]
+                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                            FilterExec: _8@3 = R, projection=[_0@0, _5@1, _6@2]
+                              DataSourceExec: partitions=1, partition_sizes=[1]
+                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_0@0, _3@3)], projection=[_1@1, _0@2, _1@3, _2@4, _4@6, _5@7, _7@8]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpch_query_plan[11]"
 data:
@@ -499,15 +501,9 @@ data:
     == Physical Plan ==
     ProjectionExec: expr=[#44@0 as s_name, #45@1 as s_address]
       SortPreservingMergeExec: [#44@0 ASC]
-        SortExec: expr=[#44@0 ASC], preserve_partitioning=[true]
-          ProjectionExec: expr=[#1@0 as #44, #2@1 as #45]
-            HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#0@0, #43@0)], projection=[#1@1, #2@2]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#7@0, #3@3)], projection=[#0@1, #1@2, #2@3]
-                ProjectionExec: expr=[_0@0 as #7]
-                  FilterExec: _1@1 = KENYA, projection=[_0@0]
-                    DataSourceExec: partitions=1, partition_sizes=[1]
-                ProjectionExec: expr=[_0@0 as #0, _1@1 as #1, _2@2 as #2, _3@3 as #3]
-                  DataSourceExec: partitions=1, partition_sizes=[1]
+        ProjectionExec: expr=[#1@0 as #44, #2@1 as #45]
+          HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#43@0, #0@0)], projection=[#1@1, #2@2]
+            CoalescePartitionsExec
               ProjectionExec: expr=[#12@0 as #43]
                 HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#11@0, #27@1), (#12@1, #28@2)], filter=CAST(#13@0 AS Decimal128(23, 3)) > #42@1, projection=[#12@1]
                   HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#25@0, #11@0)]
@@ -524,6 +520,15 @@ data:
                             ProjectionExec: expr=[_1@0 as #27, _2@1 as #28, _4@2 as #30]
                               FilterExec: _10@3 >= 1993-01-01 AND _10@3 < 1994-01-01, projection=[_1@0, _2@1, _4@2]
                                 DataSourceExec: partitions=1, partition_sizes=[1]
+            SortExec: expr=[#1@1 ASC], preserve_partitioning=[true]
+              FilterExec: DynamicFilter [ empty ]
+                RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#7@0, #3@3)], projection=[#0@1, #1@2, #2@3]
+                    ProjectionExec: expr=[_0@0 as #7]
+                      FilterExec: _1@1 = KENYA, projection=[_0@0]
+                        DataSourceExec: partitions=1, partition_sizes=[1]
+                    ProjectionExec: expr=[_0@0 as #0, _1@1 as #1, _2@2 as #2, _3@3 as #3]
+                      DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_derived_tpch_query_plan[21]"
 data:
