@@ -107,7 +107,7 @@ fn validate_telemetry_config(config: &TelemetryConfig) -> TelemetryResult<()> {
     for signal in &config.exporter.otlp.signals {
         if !seen.insert(*signal) {
             return Err(TelemetryError::invalid(
-                "duplicate signal in telemetry.exporter.otlp.signals",
+                "duplicate signal configured for the OTLP exporter",
             ));
         }
     }
@@ -115,7 +115,7 @@ fn validate_telemetry_config(config: &TelemetryConfig) -> TelemetryResult<()> {
         parse_otlp_endpoint(endpoint)?;
     } else if !config.exporter.otlp.signals.is_empty() {
         return Err(TelemetryError::invalid(
-            "telemetry.exporter.otlp.endpoint must be set when telemetry.exporter.otlp.signals is non-empty",
+            "the OTLP exporter requires an endpoint when any signals are configured for export",
         ));
     }
 
@@ -123,14 +123,14 @@ fn validate_telemetry_config(config: &TelemetryConfig) -> TelemetryResult<()> {
     for signal in &config.exporter.system.signals {
         if !seen.insert(*signal) {
             return Err(TelemetryError::invalid(
-                "duplicate signal in telemetry.exporter.system.signals",
+                "duplicate signal configured for the system exporter",
             ));
         }
     }
 
     if config.logs_export_batch_size > config.logs_export_max_queue_size {
         return Err(TelemetryError::invalid(
-            "telemetry.logs_export_batch_size must not exceed telemetry.logs_export_max_queue_size",
+            "the log export batch size must be at most the maximum log queue size",
         ));
     }
 
@@ -170,9 +170,7 @@ fn init_traces(
 ) -> TelemetryResult<()> {
     if config.exporter.otlp.exports_signal(TelemetrySignal::Traces) {
         let endpoint = config.exporter.otlp.endpoint.as_deref().ok_or_else(|| {
-            TelemetryError::invalid(
-                "telemetry.exporter.otlp.endpoint must be set when exporting traces via OTLP",
-            )
+            TelemetryError::invalid("exporting traces via OTLP requires an endpoint")
         })?;
         let exporter = build_otlp_span_exporter(endpoint, &config.exporter.otlp)?;
         let reporter = OpenTelemetryReporter::new(
@@ -227,9 +225,7 @@ fn init_metrics(
         }
         if export_otlp {
             let endpoint = config.exporter.otlp.endpoint.as_deref().ok_or_else(|| {
-                TelemetryError::invalid(
-                    "telemetry.exporter.otlp.endpoint must be set when exporting metrics via OTLP",
-                )
+                TelemetryError::invalid("exporting metrics via OTLP requires an endpoint")
             })?;
             let exporter = build_otlp_metric_exporter(endpoint, &config.exporter.otlp)?;
             let reader = PeriodicReader::builder(exporter)
@@ -280,9 +276,7 @@ fn init_logs(
     let export_otlp_logs = config.exporter.otlp.exports_signal(TelemetrySignal::Logs);
     if export_otlp_logs {
         let endpoint = config.exporter.otlp.endpoint.as_deref().ok_or_else(|| {
-            TelemetryError::invalid(
-                "telemetry.exporter.otlp.endpoint must be set when exporting logs via OTLP",
-            )
+            TelemetryError::invalid("exporting logs via OTLP requires an endpoint")
         })?;
         let exporter = build_otlp_log_exporter(endpoint, &config.exporter.otlp)?;
         let batch_config = BatchConfigBuilder::default()
