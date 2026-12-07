@@ -562,7 +562,7 @@ def test_base_path_splits_at_first_equals(spark, tmp_path):
 
 def test_base_path_rejects_empty_name_before_second_equals(spark, tmp_path):
     write_json_partition(tmp_path, "=key=value")
-    with pytest.raises(Exception, match="(?i)empty partition column name"):
+    with pytest.raises(Exception, match=r"(?i)empty partition column name"):
         spark.read.option("basePath", str(tmp_path)).json(str(tmp_path)).collect()
 
 

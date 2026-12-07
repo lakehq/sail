@@ -218,7 +218,7 @@ def test_partition_pruning_non_canonical_directories(spark, tmp_path):
         ("k=a%ZZb", "a%ZZb"),
         ("k=a%2", "a%2"),
         ("k=%%41", "%A"),
-        ("k=%C3%A9", "\u00c3\u00a9" if is_jvm_spark() else "é"),
+        ("k=%C3%A9", "Ã©"),
         ("k=%41", "A"),
         ("%6B=abc", "abc"),
         ("k=a%205", "a 5"),
@@ -242,9 +242,11 @@ def test_partition_pruning_non_canonical_directories(spark, tmp_path):
         if with_base_path:
             reader = reader.option("basePath", str(table))
         df = reader.parquet(str(table))
-        expected_all = sorted((1, val) for _, val in cases)
-        assert sorted((r.id, r.k) for r in df.collect()) == expected_all
-        for _, val in cases:
+        expected = [
+            "é" if raw == "k=%C3%A9" and not with_base_path and not is_jvm_spark() else val for raw, val in cases
+        ]
+        assert sorted((r.id, r.k) for r in df.collect()) == sorted((1, val) for val in expected)
+        for val in expected:
             matched = df.where(df["k"] == val).collect()
             assert [(r.id, r.k) for r in matched] == [(1, val)], (with_base_path, val)
 
@@ -485,3 +487,12 @@ def test_decimal_overflow_is_distinct_from_null_partition(spark, tmp_path):
     row.write.mode("overwrite").option("partitionOverwriteMode", "dynamic").partitionBy("k").json(str(tmp_path))
     assert original.is_file()
     assert (tmp_path / f"k={_DEFAULT_PARTITION}").is_dir()
+
+
+@pytest.mark.parametrize("file_format", ["csv", "json"])
+def test_staged_write_of_long_escaped_partition(spark, tmp_path, file_format):
+    key = ":" * 60
+    table = tmp_path / "table"
+    spark.createDataFrame([(1, key)], "id INT, k STRING").write.format(file_format).partitionBy("k").save(str(table))
+    assert (table / ("k=" + "%3A" * 60)).is_dir()
+    assert spark.read.format(file_format).schema("id INT, k STRING").load(str(table)).collect() == [(1, key)]

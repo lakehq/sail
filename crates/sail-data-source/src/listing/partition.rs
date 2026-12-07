@@ -844,6 +844,7 @@ fn sub_microsecond_nanos(unescaped: &str) -> i64 {
 
 /// The partition writer can emit more days than fit in a Spark microsecond interval.
 fn canonical_day_time_nanos(value: &str) -> Option<i128> {
+    #[expect(clippy::expect_used)]
     static CANONICAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^INTERVAL '(-?)([0-9]+) ([0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?)' DAY TO SECOND$")
             .expect("valid day-time partition pattern")
