@@ -22,10 +22,10 @@ use datafusion::logical_expr::{
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::utils::take_function_args;
 use datafusion_common::{
     Result, ScalarValue, exec_err, internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
+use datafusion_expr::TypeSignature;
 use object_store::path::{Path, PathPart};
 use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
 use sail_common::utils::hive_partition::{
@@ -259,12 +259,12 @@ pub(crate) fn is_string_partition_key(data_type: &DataType) -> bool {
 /// Formats a single scalar partition value as an unescaped Hive partition value string
 /// using the same type formatting and default-partition rules as listing partition writers.
 pub fn format_partition_scalar_value(
-    data_type: &DataType,
+    field: &Field,
     value: &ScalarValue,
     session_timezone: Option<&str>,
 ) -> Result<String> {
-    let field = Field::new("", data_type.clone(), true);
-    if !can_partition_on(&field) {
+    let data_type = field.data_type();
+    if !can_partition_on(field) {
         return plan_err!("partition column does not support data type {data_type}");
     }
     if let Some(tz) = session_timezone {
@@ -308,23 +308,15 @@ fn format_string_partition_value(value: Option<&str>, escape: bool) -> Cow<'_, s
 fn format_binary_values<'a>(
     iter: impl Iterator<Item = Option<&'a [u8]>>,
     escape: bool,
-) -> StringArray {
-    StringArray::from_iter_values(iter.map(|opt| match opt {
-        None | Some(b"") => Cow::Borrowed(DEFAULT_PARTITION_NAME),
-        Some(bytes) => match String::from_utf8_lossy(bytes) {
-            Cow::Borrowed(s) => format_string_partition_value(Some(s), escape),
-            Cow::Owned(s) => {
-                if escape {
-                    match escape_path_name(&s) {
-                        Cow::Borrowed(_) => Cow::Owned(s),
-                        Cow::Owned(escaped) => Cow::Owned(escaped),
-                    }
-                } else {
-                    Cow::Owned(s)
-                }
-            }
-        },
-    }))
+) -> Result<StringArray> {
+    let mut builder = StringBuilder::new();
+    for bytes in iter {
+        let value = bytes.map(std::str::from_utf8).transpose().map_err(|e| {
+            datafusion_common::exec_datafusion_err!("binary partition key is not valid UTF-8: {e}")
+        })?;
+        builder.append_value(format_string_partition_value(value, escape));
+    }
+    Ok(builder.finish())
 }
 
 fn format_partition_array(
@@ -392,25 +384,25 @@ fn format_partition_array(
             let Some(arr) = values.as_binary_opt::<i32>() else {
                 return internal_err!("expected Binary partition column");
             };
-            Ok(format_binary_values(arr.iter(), escape))
+            format_binary_values(arr.iter(), escape)
         }
         DataType::LargeBinary => {
             let Some(arr) = values.as_binary_opt::<i64>() else {
                 return internal_err!("expected LargeBinary partition column");
             };
-            Ok(format_binary_values(arr.iter(), escape))
+            format_binary_values(arr.iter(), escape)
         }
         DataType::BinaryView => {
             let Some(arr) = values.as_binary_view_opt() else {
                 return internal_err!("expected BinaryView partition column");
             };
-            Ok(format_binary_values(arr.iter(), escape))
+            format_binary_values(arr.iter(), escape)
         }
         DataType::FixedSizeBinary(_) => {
             let Some(arr) = values.as_any().downcast_ref::<FixedSizeBinaryArray>() else {
                 return internal_err!("expected FixedSizeBinary partition column");
             };
-            Ok(format_binary_values(arr.iter(), escape))
+            format_binary_values(arr.iter(), escape)
         }
         DataType::Float16 => {
             let Some(arr) = values.as_primitive_opt::<Float16Type>() else {
@@ -540,7 +532,10 @@ pub struct HivePartitionValue {
 impl Default for HivePartitionValue {
     fn default() -> Self {
         Self {
-            signature: Signature::any(1, Volatility::Immutable),
+            signature: Signature::one_of(
+                vec![TypeSignature::Any(1), TypeSignature::Any(2)],
+                Volatility::Stable,
+            ),
         }
     }
 }
@@ -555,7 +550,9 @@ impl ScalarUDFImpl for HivePartitionValue {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let [data_type] = take_function_args(self.name(), arg_types)?;
+        let data_type = arg_types
+            .first()
+            .ok_or_else(|| internal_datafusion_err!("missing partition value"))?;
         let field = Field::new("", data_type.clone(), true);
         if !can_partition_on(&field) {
             return plan_err!("{} does not support the data type {data_type}", self.name());
@@ -564,7 +561,10 @@ impl ScalarUDFImpl for HivePartitionValue {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
-        let [field] = take_function_args(self.name(), args.arg_fields)?;
+        let field = args
+            .arg_fields
+            .first()
+            .ok_or_else(|| internal_datafusion_err!("missing partition field"))?;
         if !can_partition_on(field) {
             return plan_err!(
                 "{} does not support the data type {} of partition column {}",
@@ -577,10 +577,20 @@ impl ScalarUDFImpl for HivePartitionValue {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [arg] = take_function_args(self.name(), &args.args)?;
-        let [field] = take_function_args(self.name(), &args.arg_fields)?;
+        let (arg, extra) = args
+            .args
+            .split_first()
+            .ok_or_else(|| internal_datafusion_err!("missing partition value"))?;
+        let field = args
+            .arg_fields
+            .first()
+            .ok_or_else(|| internal_datafusion_err!("missing partition field"))?;
         let values = arg.clone().into_array(args.number_rows)?;
-        let session_tz = spark_session_time_zone(&args.config_options);
+        let session_tz = match extra {
+            [] => spark_session_time_zone(&args.config_options),
+            [ColumnarValue::Scalar(ScalarValue::Utf8(Some(tz)))] => Some(tz.as_str()),
+            _ => return internal_err!("expected a literal partition time zone"),
+        };
         let names = partition_directory_values_for_field(field, &values, session_tz)?;
         Ok(ColumnarValue::Array(Arc::new(names)))
     }
@@ -723,7 +733,7 @@ mod tests {
                 },
             ]
         );
-        // Binary uses UTF-8 lossy decoding + ExternalCatalogUtils escaping, and empty binary -> default.
+        // Binary uses UTF-8 validation + ExternalCatalogUtils escaping, and empty binary -> default.
         assert_eq!(
             names(Arc::new(BinaryArray::from(vec![
                 Some(b"".as_slice()),

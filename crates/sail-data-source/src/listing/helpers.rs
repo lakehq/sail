@@ -2,181 +2,34 @@
 
 //! Helper functions for the table implementation
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray};
-use arrow::datatypes::{DataType, FieldRef, Metadata};
+#[cfg(test)]
+use arrow::datatypes::DataType;
+use arrow::datatypes::{FieldRef, Metadata};
 use arrow::record_batch::RecordBatch;
 use datafusion::catalog::Session;
 use datafusion::physical_expr::create_physical_expr;
-use datafusion_common::{
-    Column, DFSchema, HashMap, Result, ScalarValue, TableReference, assert_or_internal_err,
-};
+use datafusion_common::{DFSchema, Result, TableReference, assert_or_internal_err};
 use datafusion_datasource::{FileExtensions, ListingTableUrl, PartitionedFile};
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion_expr::{BinaryExpr, Expr, Operator, lit, utils};
+use datafusion_expr::{Expr, lit, utils};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
-use sail_common::utils::hive_partition::{
-    DEFAULT_PARTITION_NAME, needs_escaping_ascii, unescape_path_name,
-};
-use sail_common_datafusion::formatter::Date32Formatter;
+use sail_common::utils::hive_partition::unescape_path_name;
 
 use crate::listing::partition::{
     BasePathOptions, cast_partition_value_with_null_name, resolve_partition_read_options,
 };
-use crate::listing::partition_write::append_partition_directory;
 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog-listing/src/helpers.rs#L215-L499
-#[derive(Debug, PartialEq)]
-enum PartitionValue<'a> {
-    Single(&'a ScalarValue),
-    Null,
-    Multi,
-}
-
-fn record_partition_value<'a>(
-    partition_values: &mut HashMap<&'a str, PartitionValue<'a>>,
-    name: &'a str,
-    value: PartitionValue<'a>,
-) {
-    match partition_values.get(name) {
-        None => {
-            partition_values.insert(name, value);
-        }
-        Some(existing) if *existing == value => {}
-        Some(_) => {
-            partition_values.insert(name, PartitionValue::Multi);
-        }
-    }
-}
-
-fn populate_partition_values<'a>(
-    partition_values: &mut HashMap<&'a str, PartitionValue<'a>>,
-    filter: &'a Expr,
-) {
-    match filter {
-        Expr::IsNull(inner) => {
-            if let Expr::Column(Column { name, .. }) = inner.as_ref() {
-                record_partition_value(partition_values, name, PartitionValue::Null);
-            }
-        }
-        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
-            Operator::Eq => match (left.as_ref(), right.as_ref()) {
-                (Expr::Column(Column { name, .. }), Expr::Literal(val, _))
-                | (Expr::Literal(val, _), Expr::Column(Column { name, .. }))
-                    if !val.is_null() =>
-                {
-                    record_partition_value(partition_values, name, PartitionValue::Single(val));
-                }
-                _ => {}
-            },
-            Operator::IsNotDistinctFrom => match (left.as_ref(), right.as_ref()) {
-                (Expr::Column(Column { name, .. }), Expr::Literal(val, _))
-                | (Expr::Literal(val, _), Expr::Column(Column { name, .. })) => {
-                    let criterion = if val.is_null() {
-                        PartitionValue::Null
-                    } else {
-                        PartitionValue::Single(val)
-                    };
-                    record_partition_value(partition_values, name, criterion);
-                }
-                _ => {}
-            },
-            Operator::And => {
-                populate_partition_values(partition_values, left);
-                populate_partition_values(partition_values, right);
-            }
-            _ => {}
-        },
-        _ => {}
-    }
-}
-
-fn is_unambiguous_prefix_str(s: &str) -> bool {
-    // Prefix pruning is only sound when a single on-disk spelling maps to `s`.
-    // Exclude characters escaped by Spark (Unix + Windows), DataFusion, or legacy
-    // `object_store::PathPart::from`, plus Latin-1 `U+0080..=U+00FF` (`%80`..`%FF`).
-    !s.chars().any(|c| match c {
-        '\u{00}'..='\u{7F}' => {
-            let b = c as u8;
-            needs_escaping_ascii(b) || matches!(b, b' ' | b'<' | b'>' | b'|' | b'}' | b'`' | b'~')
-        }
-        '\u{80}'..='\u{FF}' => true,
-        _ => false,
-    })
-}
-
-fn format_prefix_value<'a>(col_type: &DataType, val: &'a ScalarValue) -> Option<Cow<'a, str>> {
-    match (col_type, val) {
-        (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, _) => {
-            let s = val.try_as_str().flatten()?;
-            if s.is_empty() || s == DEFAULT_PARTITION_NAME || !is_unambiguous_prefix_str(s) {
-                return None;
-            }
-            Some(Cow::Borrowed(s))
-        }
-        (DataType::Int8, ScalarValue::Int8(Some(v))) => Some(Cow::Owned(v.to_string())),
-        (DataType::Int16, ScalarValue::Int16(Some(v))) => Some(Cow::Owned(v.to_string())),
-        (DataType::Int32, ScalarValue::Int32(Some(v))) => Some(Cow::Owned(v.to_string())),
-        (DataType::Int64, ScalarValue::Int64(Some(v))) => Some(Cow::Owned(v.to_string())),
-        (DataType::UInt8, ScalarValue::UInt8(Some(v))) => Some(Cow::Owned(v.to_string())),
-        (DataType::UInt16, ScalarValue::UInt16(Some(v))) => Some(Cow::Owned(v.to_string())),
-        (DataType::UInt32, ScalarValue::UInt32(Some(v))) => Some(Cow::Owned(v.to_string())),
-        (DataType::UInt64, ScalarValue::UInt64(Some(v))) => Some(Cow::Owned(v.to_string())),
-        (DataType::Boolean, ScalarValue::Boolean(Some(b))) => {
-            Some(Cow::Borrowed(if *b { "true" } else { "false" }))
-        }
-        (DataType::Date32, ScalarValue::Date32(Some(days))) => {
-            let s = Date32Formatter(*days).to_string();
-            (s != "ERROR").then_some(Cow::Owned(s))
-        }
-        _ => None,
-    }
-}
-
-fn evaluate_partition_prefix(partition_fields: &[FieldRef], filters: &[Expr]) -> Option<Path> {
-    let mut partition_values = HashMap::new();
-    for filter in filters {
-        populate_partition_values(&mut partition_values, filter);
-    }
-
-    if partition_values.is_empty() {
-        return None;
-    }
-
-    let mut prefix: Option<Path> = None;
-    for field in partition_fields {
-        let (p, col_type) = (field.name().as_str(), field.data_type());
-        if !is_unambiguous_prefix_str(p) {
-            break;
-        }
-        let escaped_val = match partition_values.get(p) {
-            Some(PartitionValue::Null) if col_type.is_string() => {
-                Some(Cow::Borrowed(DEFAULT_PARTITION_NAME))
-            }
-            Some(PartitionValue::Single(val)) => format_prefix_value(col_type, val),
-            _ => None,
-        };
-        let Some(escaped_val) = escaped_val else {
-            break;
-        };
-        let base = prefix.take().unwrap_or(Path::ROOT);
-        let Ok(next) = append_partition_directory(base, p, &escaped_val) else {
-            break;
-        };
-        prefix = Some(next);
-    }
-    prefix
-}
-
 pub fn filter_partitioned_file(
     pf: PartitionedFile,
     filters: &[Expr],
@@ -321,12 +174,10 @@ async fn pruned_partition_list_inner<'a>(
     partition_fields: Vec<FieldRef>,
     partition_time_zone: Option<&'a str>,
 ) -> Result<BoxStream<'a, Result<PartitionedFile>>> {
-    let prefix = (!partition_fields.is_empty())
-        .then(|| evaluate_partition_prefix(&partition_fields, filters))
-        .flatten();
-
+    // Even plain ASCII keys can have escaped spellings, and typed values may
+    // have leading zeros. Apply filters after parsing the discovered paths.
     let objects = table_path
-        .list_prefixed_files(ctx, store, prefix, file_extension)
+        .list_prefixed_files(ctx, store, None, file_extension)
         .await?
         .try_filter(|object_meta| futures::future::ready(object_meta.size > 0));
 
@@ -438,6 +289,7 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use datafusion::prelude::SessionContext;
+    use datafusion_common::ScalarValue;
     use datafusion_expr::col;
     use futures::stream::BoxStream;
     use object_store::memory::InMemory;
@@ -446,7 +298,7 @@ mod tests {
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStoreExt,
         PutMultipartOptions, PutOptions, PutPayload, PutResult,
     };
-    use sail_common::utils::hive_partition::get_partition_value_string;
+    use sail_common::utils::hive_partition::{DEFAULT_PARTITION_NAME, get_partition_value_string};
 
     use super::*;
     use crate::listing::partition_write::append_partition_directory;
@@ -573,7 +425,7 @@ mod tests {
         let url = ListingTableUrl::parse("memory:///table/")?;
         let cols = vec![("k".to_string(), DataType::Utf8)];
 
-        // Unambiguous values prune directly to the single partition directory prefix.
+        // Decoded values are filtered using the table listing.
         for query_val in ["\u{65e5}\u{672c}", "a@b.com"] {
             let filter = col("k").eq(lit(query_val));
             let files: Vec<PartitionedFile> =
@@ -581,10 +433,9 @@ mod tests {
                     .await?
                     .try_collect()
                     .await?;
-            let expected_prefix = append_partition_directory(base.clone(), "k", query_val)?;
             assert_eq!(
                 store.take_list_prefixes(),
-                vec![Some(expected_prefix)],
+                vec![Some(base.clone())],
                 "list prefix for {query_val}"
             );
             assert_eq!(files.len(), 1, "matched files for {query_val}");
@@ -594,16 +445,14 @@ mod tests {
             );
         }
 
-        // `WHERE k IS NULL` prunes directly to `table/k=__HIVE_DEFAULT_PARTITION__`.
+        // The null marker is interpreted before evaluating IS NULL.
         let null_filter = col("k").is_null();
         let null_files: Vec<PartitionedFile> =
             pruned_partition_list(&state, &store, &url, &[null_filter], "", &cols)
                 .await?
                 .try_collect()
                 .await?;
-        let expected_null_prefix =
-            append_partition_directory(base.clone(), "k", DEFAULT_PARTITION_NAME)?;
-        assert_eq!(store.take_list_prefixes(), vec![Some(expected_null_prefix)]);
+        assert_eq!(store.take_list_prefixes(), vec![Some(base.clone())]);
         assert_eq!(null_files.len(), 1);
         assert_eq!(
             null_files[0].partition_values,
@@ -620,7 +469,7 @@ mod tests {
         assert_eq!(store.take_list_prefixes(), vec![Some(base.clone())]);
         assert!(empty_files.is_empty());
 
-        // Integer partition columns (`year = 2026`) prune directly to `table/year=2026`.
+        // Integer predicates use the parsed partition values.
         let int_store = CountingStore::new();
         for year in ["2025", "2026"] {
             let dir = append_partition_directory(base.clone(), "year", year)?;
@@ -637,10 +486,7 @@ mod tests {
                 .await?
                 .try_collect()
                 .await?;
-        assert_eq!(
-            int_store.take_list_prefixes(),
-            vec![Some(append_partition_directory(base, "year", "2026")?)]
-        );
+        assert_eq!(int_store.take_list_prefixes(), vec![Some(base)]);
         assert_eq!(int_files.len(), 1);
         assert_eq!(
             int_files[0].partition_values,
@@ -668,7 +514,7 @@ mod tests {
             ("k=a%ZZb", "a%ZZb"),
             ("k=a%2", "a%2"),
             ("k=%%41", "%A"),
-            ("k=%C3%A9", "\u{c3}\u{a9}"),
+            ("k=%C3%A9", "é"),
             ("k=a%205", "a 5"),
             ("k=x%3Cy%3E", "x<y>"),
             ("k=a%7Cb", "a|b"),

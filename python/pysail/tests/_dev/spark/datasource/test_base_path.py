@@ -11,6 +11,8 @@ import pyarrow.parquet as pq
 import pytest
 from pyspark.sql import Row
 
+from pysail.testing.spark.utils.common import is_jvm_spark
+
 
 @pytest.mark.parametrize("file_format", ["parquet", "json", "csv"])
 def test_base_path_partition_discovery(spark, tmp_path, file_format):
@@ -414,7 +416,7 @@ def test_base_path_overlapping_text_value(spark, tmp_path):
         ("0x1p-1074", "double", float.fromhex("0x1p-1074")),
         ("0x1.00000000000008p0", "double", 1.0),
         ("1.25d", "double", 1.25),
-        ("%C3%A9", "string", "Ã©"),
+        ("%C3%A9", "string", "Ã©" if is_jvm_spark() else "é"),
         ("雪%FF%2F%xx", "string", "雪ÿ/%xx"),
     ],
 )

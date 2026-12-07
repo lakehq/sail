@@ -745,7 +745,7 @@ impl DisplayAs for StagedFileWriteCommitExec {
         match &self.overwrite {
             FileWriteOverwriteMode::None => {}
             FileWriteOverwriteMode::Full => write!(f, ", overwrite")?,
-            FileWriteOverwriteMode::Static { prefix } => {
+            FileWriteOverwriteMode::Static { prefix, .. } => {
                 write!(f, ", overwrite_static={prefix}")?;
             }
             FileWriteOverwriteMode::Dynamic => write!(f, ", overwrite_dynamic")?,
@@ -1067,7 +1067,30 @@ async fn prepare_staged_commit(
         // Prefix the leaf file name with `write_id` so concurrent or repeated appends
         // never overwrite existing files in the same partition directory.
         let unique_rel = match rel.rsplit_once('/') {
-            Some((dir, file)) => format!("{dir}/part-{write_id}-{file}"),
+            Some((dir, file)) => {
+                // DataFusion applies PathPart encoding to the whole key=value
+                // segment in staging. Values already carry their Hive escapes.
+                let mut path = Path::ROOT;
+                for segment in dir.split('/') {
+                    let (key, value) = segment.rsplit_once('=').ok_or_else(|| {
+                        internal_datafusion_err!("invalid staged partition directory {segment}")
+                    })?;
+                    let key = percent_encoding::percent_decode_str(key)
+                        .decode_utf8()
+                        .map_err(|e| {
+                            internal_datafusion_err!("invalid staged partition name: {e}")
+                        })?;
+                    let value = percent_encoding::percent_decode_str(value)
+                        .decode_utf8()
+                        .map_err(|e| {
+                            internal_datafusion_err!("invalid staged partition value: {e}")
+                        })?;
+                    path = crate::listing::partition_write::append_partition_directory(
+                        path, &key, &value,
+                    )?;
+                }
+                format!("{path}/part-{write_id}-{file}")
+            }
             None => format!("part-{write_id}-{rel}"),
         };
         if !seen_rels.insert(unique_rel.clone()) {
@@ -1381,16 +1404,25 @@ async fn list_plain_old_files(
                 }
             }
         }
-        FileWriteOverwriteMode::Static { prefix } => {
-            let target = if prefix.as_ref().is_empty() {
-                table_path.clone()
-            } else {
-                join_raw_path(table_path, prefix.as_ref())?
-            };
-            let mut objects = store.list(Some(&target));
-            while let Some(object) = objects.try_next().await? {
-                if !is_staged_object(&object.location) && !own.contains(&object.location) {
-                    old_files.push(object.location);
+        FileWriteOverwriteMode::Static {
+            prefix,
+            fields,
+            time_zone,
+        } => {
+            for target in crate::listing::commit::static_partition_directories(
+                store.as_ref(),
+                table_path,
+                prefix,
+                fields,
+                time_zone.as_deref(),
+            )
+            .await?
+            {
+                let mut objects = store.list(Some(&target));
+                while let Some(object) = objects.try_next().await? {
+                    if !is_staged_object(&object.location) && !own.contains(&object.location) {
+                        old_files.push(object.location);
+                    }
                 }
             }
         }

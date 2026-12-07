@@ -46,7 +46,7 @@ pub(super) struct BasePathOptions {
     validate: bool,
     ansi: bool,
     ignore_invalid_paths: bool,
-    has_explicit_session_zone: bool,
+    value_time_zone: Option<String>,
     local_timestamp_parser: TimestampParser,
 }
 
@@ -58,21 +58,9 @@ impl BasePathOptions {
             &TimestampParser::Ntz
         }
     }
-
-    fn parse_timestamp(&self, ty: &DataType, value: &str) -> Result<i64> {
-        match ty {
-            DataType::Timestamp(_, Some(tz)) if !self.has_explicit_session_zone => {
-                TimestampParser::Ltz {
-                    default_timezone: tz.to_string(),
-                }
-                .parse_unformatted(value)
-            }
-            _ => self.timestamp_parser(ty).parse_unformatted(value),
-        }
-    }
 }
 
-pub(super) fn read_option<'a>(options: &'a [OptionLayer], name: &str) -> Option<&'a str> {
+pub fn read_option<'a>(options: &'a [OptionLayer], name: &str) -> Option<&'a str> {
     let property = format!("option.{name}");
     options.iter().rev().find_map(|layer| {
         let (items, key) = match layer {
@@ -173,7 +161,7 @@ pub(super) fn resolve_base_path(
         supports_time: service.is_none() || option("spark.sql.timeType.enabled")?.is_some(),
         validate: boolean("spark.sql.sources.validatePartitionColumns")?,
         ansi: boolean("spark.sql.ansi.enabled")?,
-        has_explicit_session_zone,
+        value_time_zone: has_explicit_session_zone.then(|| timezone.to_owned()),
         local_timestamp_parser: TimestampParser::Ltz {
             default_timezone: timezone.to_owned(),
         },
@@ -733,7 +721,7 @@ pub(super) fn cast_partition_value_with_null_name(
     if (!null_partition_name.is_empty() && value == null_partition_name) || *ty == DataType::Null {
         return ScalarValue::try_from(ty);
     }
-    let result = parse_partition_value(options, value, field);
+    let result = parse_partition_value(value, field, options.value_time_zone.as_deref());
     match result {
         Err(_)
             if !options.validate
@@ -780,10 +768,10 @@ fn is_negative_interval_literal(unescaped: &str) -> bool {
     outer_neg ^ inner_neg
 }
 
-fn parse_partition_value(
-    options: &BasePathOptions,
+pub(super) fn parse_partition_value(
     value: &str,
     field: &Field,
+    time_zone: Option<&str>,
 ) -> Result<ScalarValue> {
     let ty = field.data_type();
     match ty {
@@ -801,7 +789,13 @@ fn parse_partition_value(
             {
                 return Ok(scalar);
             }
-            let micros = options.parse_timestamp(ty, &unescaped)?;
+            let parser = match zone {
+                Some(zone) => TimestampParser::Ltz {
+                    default_timezone: time_zone.unwrap_or(zone).to_owned(),
+                },
+                None => TimestampParser::Ntz,
+            };
+            let micros = parser.parse_unformatted(&unescaped)?;
             if *unit == TimeUnit::Nanosecond {
                 let nanos = micros
                     .checked_mul(1_000)

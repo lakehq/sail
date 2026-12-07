@@ -165,6 +165,7 @@ pub struct ListingSinkInput {
     pub input: Arc<dyn ExecutionPlan>,
     pub sink: FileSinkConfig,
     pub sort_order: Option<LexRequirement>,
+    pub partition_time_zone: Option<String>,
     /// The identifier of the write, shared by all files that the write produces.
     pub write_id: Uuid,
     /// How the write replaces existing content in the table directory.
@@ -567,6 +568,12 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         });
         let proposed_table_layers =
             (catalog_commit.is_none() && catalog_managed).then(|| options.clone());
+        let partition_time_zone = read_option(&options, "timeZone").map(str::to_owned);
+        if !partition_by.is_empty()
+            && let Some(zone) = &partition_time_zone
+        {
+            sail_common_datafusion::utils::datetime::SparkZone::parse(zone)?;
+        }
         let write_format = T::write(ctx, options)?;
         let overwrite = match mode {
             SinkMode::ErrorIfExists | SinkMode::IgnoreIfExists | SinkMode::Append => {
@@ -576,18 +583,27 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 if overwrite_static_partition.is_empty() {
                     FileWriteOverwriteMode::Full
                 } else {
+                    let fields = overwrite_static_partition
+                        .iter()
+                        .map(|(name, _)| input.schema().field_with_unqualified_name(name).cloned())
+                        .collect::<Result<Vec<_>>>()?;
                     let prefix = overwrite_static_partition.into_iter().try_fold(
                         object_store::path::Path::default(),
                         |acc, (col, val)| {
                             let escaped = escape_path_name(&val);
-                            if write_format.writes_table_directory() {
-                                append_partition_directory(acc, &col, &escaped)
-                            } else {
-                                Ok(acc.join(format!("{col}={escaped}")))
-                            }
+                            append_partition_directory(acc, &col, &escaped)
                         },
                     )?;
-                    FileWriteOverwriteMode::Static { prefix }
+                    FileWriteOverwriteMode::Static {
+                        prefix,
+                        fields,
+                        time_zone: partition_time_zone.clone().or_else(|| {
+                            sail_common_datafusion::session::time_zone::spark_session_time_zone(
+                                ctx.config_options(),
+                            )
+                            .map(str::to_owned)
+                        }),
+                    }
                 }
             }
             SinkMode::OverwritePartitions => {
@@ -645,6 +661,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 Arc::new(input),
                 FileWriteOptions {
                     format: Arc::new(write_format),
+                    partition_time_zone,
                     url,
                     overwrite,
                     catalog_commit,

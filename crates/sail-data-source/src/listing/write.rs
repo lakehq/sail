@@ -21,6 +21,7 @@ pub struct FileWriteOptions {
     #[educe(PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
     pub format: Arc<dyn WriteFormat>,
     pub url: Url,
+    pub partition_time_zone: Option<String>,
     pub overwrite: FileWriteOverwriteMode,
     #[educe(PartialOrd(ignore))]
     pub catalog_commit: Option<CatalogFileCommit>,

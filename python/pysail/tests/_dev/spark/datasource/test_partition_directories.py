@@ -11,8 +11,6 @@ from pysail.testing.spark.utils.common import is_jvm_spark
 
 _DEFAULT_PARTITION = "__HIVE_DEFAULT_PARTITION__"
 _FORMATS = ["parquet", "csv", "json"]
-# CSV/JSON move off DataSinkExec (`Path::join`) in sibling workstream I4a; flip to `_FORMATS` on merge.
-_ESCAPED_FORMATS = _FORMATS if is_jvm_spark() else ["parquet"]
 _SPACE = "%20" if os.name == "nt" else " "
 
 
@@ -27,21 +25,20 @@ def _is_default_partition_value(value):
 
 
 @pytest.mark.parametrize(
-    ("data_type", "values", "names", "needs_escaped_sink"),
+    ("data_type", "values", "names"),
     [
-        ("TINYINT", [0, -3, None, 0], ["0", "-3"], False),
-        ("SMALLINT", [0, -3, None, 0], ["0", "-3"], False),
-        ("INT", [0, 2147483647, None, 0], ["0", "2147483647"], False),
-        ("BIGINT", [0, -9223372036854775808, None, 0], ["0", "-9223372036854775808"], False),
-        ("FLOAT", [1.0, 1.5, None, -0.5, 1.0], ["1.0", "1.5", "-0.5"], False),
-        ("DOUBLE", [1.0, 1e-05, None, 1e20, 1.0], ["1.0", "1.0E-5", "1.0E20"], False),
-        ("DECIMAL(10, 2)", [Decimal("1.50"), Decimal("-0.05"), None, Decimal("1.50")], ["1.50", "-0.05"], False),
-        ("BOOLEAN", [True, False, None, True], ["true", "false"], False),
+        ("TINYINT", [0, -3, None, 0], ["0", "-3"]),
+        ("SMALLINT", [0, -3, None, 0], ["0", "-3"]),
+        ("INT", [0, 2147483647, None, 0], ["0", "2147483647"]),
+        ("BIGINT", [0, -9223372036854775808, None, 0], ["0", "-9223372036854775808"]),
+        ("FLOAT", [1.0, 1.5, None, -0.5, 1.0], ["1.0", "1.5", "-0.5"]),
+        ("DOUBLE", [1.0, 1e-05, None, 1e20, 1.0], ["1.0", "1.0E-5", "1.0E20"]),
+        ("DECIMAL(10, 2)", [Decimal("1.50"), Decimal("-0.05"), None, Decimal("1.50")], ["1.50", "-0.05"]),
+        ("BOOLEAN", [True, False, None, True], ["true", "false"]),
         (
             "DATE",
             [datetime.date(2024, 2, 29), datetime.date(1969, 12, 31), None, datetime.date(2024, 2, 29)],
             ["2024-02-29", "1969-12-31"],
-            False,
         ),
         (
             "TIMESTAMP_NTZ",
@@ -51,7 +48,6 @@ def _is_default_partition_value(value):
                 None,
             ],
             [f"2024-01-02{_SPACE}03%3A04%3A05", f"2024-01-02{_SPACE}03%3A04%3A05.5"],
-            True,
         ),
         (
             "STRING",
@@ -68,26 +64,23 @@ def _is_default_partition_value(value):
                 "x%3Cy%3E" if os.name == "nt" else "x<y>",
                 "日本",
             ],
-            True,
         ),
         (
             "BINARY",
             [bytearray(b"a b"), bytearray(b""), None, bytearray(b"a b")],
             [f"a{_SPACE}b"],
-            os.name == "nt",
         ),
     ],
 )
-def test_partition_directory_names(spark, tmp_path, data_type, values, names, needs_escaped_sink):
+def test_partition_directory_names(spark, tmp_path, data_type, values, names):
     schema = f"id LONG, k {data_type}"
     rows = list(enumerate(values))
     df = spark.createDataFrame(rows, schema=schema)
     expected = {f"k={name}" for name in [*names, _DEFAULT_PARTITION]}
-    formats = _ESCAPED_FORMATS if needs_escaped_sink else _FORMATS
     expected_rows = [(i, None if _is_default_partition_value(v) else v) for i, v in rows]
     null_ids = [i for i, v in expected_rows if v is None]
 
-    for file_format in formats:
+    for file_format in _FORMATS:
         path = tmp_path / file_format
         df.repartition(2).write.partitionBy("k").format(file_format).save(str(path))
         assert partition_directories(path) == expected, file_format
@@ -97,7 +90,7 @@ def test_partition_directory_names(spark, tmp_path, data_type, values, names, ne
         assert sorted(r.id for r in actual.filter("k IS NULL").collect()) == null_ids, file_format
 
 
-@pytest.mark.parametrize("file_format", _ESCAPED_FORMATS)
+@pytest.mark.parametrize("file_format", _FORMATS)
 def test_partition_pruning_and_escaped_column_names(spark, tmp_path, file_format):
     path = tmp_path / f"pruning_{file_format}"
     rows = [
@@ -139,7 +132,7 @@ def test_partition_pruning_and_escaped_column_names(spark, tmp_path, file_format
         assert sorted(r.id for r in df.where(df["`a=b:k`"].isNull()).collect()) == [5, 6]
 
 
-@pytest.mark.parametrize("file_format", _ESCAPED_FORMATS)
+@pytest.mark.parametrize("file_format", _FORMATS)
 def test_partition_directory_timestamp_session_timezone(spark, tmp_path, file_format):
     path = tmp_path / f"ts_{file_format}"
     prev_tz = spark.conf.get("spark.sql.session.timeZone")
@@ -225,7 +218,9 @@ def test_partition_pruning_non_canonical_directories(spark, tmp_path):
         ("k=a%ZZb", "a%ZZb"),
         ("k=a%2", "a%2"),
         ("k=%%41", "%A"),
-        ("k=%C3%A9", "\u00c3\u00a9"),
+        ("k=%C3%A9", "\u00c3\u00a9" if is_jvm_spark() else "é"),
+        ("k=%41", "A"),
+        ("%6B=abc", "abc"),
         ("k=a%205", "a 5"),
         ("k=x%3Cy%3E", "x<y>"),
         ("k=a%7Cb", "a|b"),
@@ -265,3 +260,43 @@ def test_partition_pruning_non_canonical_directories(spark, tmp_path):
         df = reader.parquet(str(col_table))
         matched = df.where(df["`a=b`"] == "x/y").collect()
         assert [(r.id, r["a=b"]) for r in matched] == [(1, "x/y")], with_base_path
+
+
+@pytest.mark.parametrize("file_format", _FORMATS)
+def test_partition_writer_time_zone_option(spark, tmp_path, file_format):
+    path = tmp_path / file_format
+    df = spark.sql("SELECT 1 AS id, timestamp_micros(0) AS k")
+    df.write.option("timeZone", "Asia/Tokyo").partitionBy("k").format(file_format).save(str(path))
+    assert partition_directories(path) == {f"k=1970-01-01{_SPACE}09%3A00%3A00"}
+
+    read = spark.read.option("timeZone", "Asia/Tokyo").schema("id INT, k TIMESTAMP").format(file_format)
+    assert read.load(str(path)).selectExpr("unix_micros(k)").collect() == [(0,)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail rejects lossy binary partition keys")
+@pytest.mark.parametrize("file_format", _FORMATS)
+def test_partition_rejects_invalid_binary(spark, tmp_path, file_format):
+    df = spark.sql("SELECT 1 AS id, X'FF' AS k UNION ALL SELECT 2, X'FE'")
+    path = tmp_path / file_format
+    with pytest.raises(Exception, match="binary partition key is not valid UTF-8"):
+        df.write.partitionBy("k").format(file_format).save(str(path))
+    assert partition_directories(path) == set()
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Reads legacy Sail partition directory names")
+@pytest.mark.parametrize("file_format", _FORMATS)
+def test_static_overwrite_legacy_partition(spark, tmp_path, file_format):
+    table = f"legacy_overwrite_{file_format}"
+    path = tmp_path / "table"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, k INT, s STRING) USING {file_format} PARTITIONED BY (k, s) LOCATION '{path}'"
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1, 1, 'a=b'), (2, 1, 'keep'), (3, 2, 'a=b')")  # noqa: S608
+        (path / "k=1").rename(path / "k=001")
+        (path / "k=001" / "s=a%3Db").rename(path / "k=001" / "s=a=b")
+        assert sorted(r.id for r in spark.table(table).where("k = 1").collect()) == [1, 2]
+        spark.sql(f"INSERT OVERWRITE TABLE {table} PARTITION (k=1, s='a=b') SELECT 4")
+        assert sorted(r.id for r in spark.table(table).collect()) == [2, 3, 4]
+    finally:
+        spark.sql(f"DROP TABLE {table}")

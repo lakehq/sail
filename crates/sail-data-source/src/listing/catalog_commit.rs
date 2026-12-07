@@ -444,11 +444,7 @@ pub(crate) async fn prepare_catalog_commit(
             table_path.clone(),
             |acc, (col, val)| {
                 let escaped = escape_path_name(val);
-                if config.write_format.eq_ignore_ascii_case("parquet") {
-                    append_partition_directory(acc, col, &escaped)
-                } else {
-                    Ok(acc.join(format!("{col}={escaped}")))
-                }
+                append_partition_directory(acc, col, &escaped)
             },
         )?;
         let hadoop_location = format_hadoop_location(table_origin, &dir_path);
@@ -982,7 +978,11 @@ pub(crate) async fn prepare_catalog_commit(
                     }
                 }
             }
-            FileWriteOverwriteMode::Static { prefix } => {
+            FileWriteOverwriteMode::Static {
+                prefix,
+                fields,
+                time_zone,
+            } => {
                 for (store_url, dir) in resolved_written_dirs.values() {
                     insert_clear_dir(store_url.clone(), dir.clone())?;
                 }
@@ -995,12 +995,17 @@ pub(crate) async fn prepare_catalog_commit(
                 // Clear the default static partition directory as well as any custom location
                 // so stale files under the table root do not remain visible to path readers.
                 // Untouched partitions owning the default path are still protected below.
-                let static_target = if prefix.as_ref().is_empty() {
-                    table_path.clone()
-                } else {
-                    join_raw_path(table_path, prefix.as_ref())?
-                };
-                insert_clear_dir(table_store_url.clone(), static_target)?;
+                for dir in crate::listing::commit::static_partition_directories(
+                    table_store.as_ref(),
+                    table_path,
+                    prefix,
+                    fields,
+                    time_zone.as_deref(),
+                )
+                .await?
+                {
+                    insert_clear_dir(table_store_url.clone(), dir)?;
+                }
             }
             FileWriteOverwriteMode::Full => {
                 insert_clear_dir(table_store_url.clone(), table_path.clone())?;
@@ -2003,7 +2008,11 @@ fn normalize_partition_value(
     }
     match cast_catalog_partition_value(raw.to_string(), data_type, ansi_mode, session_timezone)
         .and_then(|scalar| {
-            format_partition_scalar_value(data_type, &scalar, Some(session_timezone))
+            format_partition_scalar_value(
+                &datafusion::arrow::datatypes::Field::new("", data_type.clone(), true),
+                &scalar,
+                Some(session_timezone),
+            )
         }) {
         Ok(normalized) => normalized,
         Err(_) => raw.to_string(),

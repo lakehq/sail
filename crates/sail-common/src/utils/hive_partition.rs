@@ -74,32 +74,42 @@ fn decode_hex_pair(hi: u8, lo: u8) -> Option<u8> {
     Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?)
 }
 
-/// Unescapes `%XX` sequences as single-byte code points (`U+0000..=U+00FF`) while preserving
-/// literal Unicode and malformed `%` sequences, matching Spark's `ExternalCatalogUtils.unescapePathName`.
+/// Accepts legacy percent-encoded UTF-8 as well as Hive single-byte escapes.
+/// Canonical Hive writers leave non-ASCII characters literal.
 pub fn unescape_path_name(path: &str) -> Cow<'_, str> {
-    let Some(first) = path.find('%') else {
-        return Cow::Borrowed(path);
-    };
-    if first + 2 >= path.len() {
+    if !path
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && decode_hex_pair(w[1], w[2]).is_some())
+    {
         return Cow::Borrowed(path);
     }
-    let mut result = String::with_capacity(path.len());
-    result.push_str(&path[..first]);
-    let mut rest = &path[first..];
-    while let Some((prefix, suffix)) = rest.split_once('%') {
-        result.push_str(prefix);
-        if let [hi, lo, ..] = suffix.as_bytes()
-            && let Some(byte) = decode_hex_pair(*hi, *lo)
-        {
-            result.push(char::from(byte));
-            rest = &suffix[2..];
-        } else {
-            result.push('%');
-            rest = suffix;
+    let bytes = unescape_path_bytes(path);
+    match String::from_utf8(bytes) {
+        Ok(value) => Cow::Owned(value),
+        Err(error) => {
+            let bytes = error.into_bytes();
+            let mut value = String::with_capacity(bytes.len());
+            for chunk in bytes.utf8_chunks() {
+                value.push_str(chunk.valid());
+                value.extend(chunk.invalid().iter().copied().map(char::from));
+            }
+            Cow::Owned(value)
         }
     }
-    result.push_str(rest);
-    Cow::Owned(result)
+}
+
+/// Matches a known partition column, including legacy names containing a raw equals sign.
+pub fn partition_value_for_column<'a>(
+    segment: &'a str,
+    column: &str,
+    case_sensitive: bool,
+) -> Option<&'a str> {
+    segment.match_indices('=').find_map(|(i, _)| {
+        let name = unescape_path_name(&segment[..i]);
+        (name == column || (!case_sensitive && name.eq_ignore_ascii_case(column)))
+            .then(|| &segment[i + 1..])
+    })
 }
 
 /// Unescapes `%XX` hex pairs back into raw bytes for `Binary` / `FixedSizeBinary` partition columns,
@@ -198,8 +208,8 @@ mod tests {
 
     #[test]
     fn test_unescape_single_byte_code_points_and_malformed_percent() {
-        // Spark unescapes each `%XX` as `char::from(byte)` (`U+0000..=U+00FF`), NOT UTF-8 bytes.
-        assert_eq!(unescape_path_name("%C3%A9").as_ref(), "\u{c3}\u{a9}");
+        // Legacy writers percent-encoded UTF-8. Lone escaped bytes still use Hive semantics.
+        assert_eq!(unescape_path_name("%C3%A9").as_ref(), "é");
         assert_eq!(unescape_path_name("%3a%3D").as_ref(), ":=");
         assert_eq!(unescape_path_name("%%41").as_ref(), "%A");
         assert_eq!(unescape_path_name("%ZZ%41%").as_ref(), "%ZZA%");

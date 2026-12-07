@@ -107,6 +107,7 @@ fn test_task(store: Arc<dyn ObjectStore>, partition: usize) -> ParquetWriteTask 
         partitions: TASK_PARTITIONS.max(partition + 1),
         file_suffix: ".parquet".to_string(),
         partition_columns: vec![],
+        partition_time_zone: None,
         options: TableParquetOptions::default(),
         ordering: None,
         write_sorting_columns: false,

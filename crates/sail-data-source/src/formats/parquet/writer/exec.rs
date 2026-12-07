@@ -102,6 +102,7 @@ pub struct ParquetWriteExec {
     table_path: Path,
     write_id: Uuid,
     partition_columns: Vec<String>,
+    partition_time_zone: Option<String>,
     options: TableParquetOptions,
     file_suffix: String,
     ordering: Option<LexOrdering>,
@@ -166,6 +167,7 @@ impl ParquetWriteExec {
             table_path,
             write_id,
             partition_columns,
+            partition_time_zone: None,
             options,
             file_suffix,
             ordering,
@@ -184,6 +186,15 @@ impl ParquetWriteExec {
         check_columns(&schema, &self.partition_columns, &self.options)?;
         self.schema = schema;
         Ok(self)
+    }
+
+    pub fn with_partition_time_zone(mut self, zone: Option<String>) -> Self {
+        self.partition_time_zone = zone;
+        self
+    }
+
+    pub fn partition_time_zone(&self) -> Option<&str> {
+        self.partition_time_zone.as_deref()
     }
 
     /// Returns the plan with the given limit on the rows of each file.
@@ -322,6 +333,7 @@ impl ExecutionPlan for ParquetWriteExec {
         plan.require_ordering = require_ordering;
         Ok(Arc::new(
             plan.try_with_schema(Arc::clone(&self.schema))?
+                .with_partition_time_zone(self.partition_time_zone.clone())
                 .with_max_records_per_file(self.max_records_per_file),
         ))
     }
@@ -352,6 +364,7 @@ impl ExecutionPlan for ParquetWriteExec {
             partitions: self.properties.partitioning.partition_count(),
             file_suffix: self.file_suffix.clone(),
             partition_columns: self.partition_columns.clone(),
+            partition_time_zone: self.partition_time_zone.clone(),
             options: self.options.clone(),
             ordering: self.ordering.clone(),
             write_sorting_columns: self.write_sorting_columns,

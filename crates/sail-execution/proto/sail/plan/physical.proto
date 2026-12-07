@@ -1113,6 +1113,7 @@ message ParquetWriteExecNode {
   uint64 max_open_files_per_task = 10;
   bytes schema = 11;
   uint64 max_records_per_file = 12;
+  optional string partition_time_zone = 13;
 }
 
 enum FileWriteOverwriteMode {
@@ -1120,6 +1121,11 @@ enum FileWriteOverwriteMode {
   FILE_WRITE_OVERWRITE_MODE_FULL = 1;
   FILE_WRITE_OVERWRITE_MODE_STATIC = 2;
   FILE_WRITE_OVERWRITE_MODE_DYNAMIC = 3;
+}
+
+message StaticPartitionOptions {
+  repeated bytes fields = 1;
+  optional string time_zone = 2;
 }
 
 message FileWriteCommitExecNode {
@@ -1132,6 +1138,7 @@ message FileWriteCommitExecNode {
   FileWriteOverwriteMode overwrite_mode = 7;
   string overwrite_static_prefix = 8;
   optional CatalogFileCommit catalog_commit = 9;
+  StaticPartitionOptions static_options = 10;
 }
 
 message StagedFileWriteExecNode {
@@ -1148,6 +1155,7 @@ message StagedFileWriteCommitExecNode {
   FileWriteOverwriteMode overwrite_mode = 5;
   string overwrite_static_prefix = 6;
   optional CatalogFileCommit catalog_commit = 7;
+  StaticPartitionOptions static_options = 8;
 }
 
 message OptionalPartitionValue {

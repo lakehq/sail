@@ -266,6 +266,7 @@ async fn plan_file_write(
         catalog_commit,
         partition_by,
         sort_by,
+        partition_time_zone,
     } = node.options();
     let table_path = ListingTableUrl::try_new(url.clone(), None)?;
     let object_store_url = table_path.object_store();
@@ -289,7 +290,8 @@ async fn plan_file_write(
     // as the strings that it writes in the names of the partition directories.
     let writes_table_directory = format.writes_table_directory();
     let use_staged_commit = !writes_table_directory
-        && (catalog_commit.is_some()
+        && (!partition_by.is_empty()
+            || catalog_commit.is_some()
             || matches!(
                 overwrite,
                 FileWriteOverwriteMode::Static { .. } | FileWriteOverwriteMode::Dynamic
@@ -314,9 +316,17 @@ async fn plan_file_write(
                     .iter()
                     .any(|(name, _)| name == field.name())
                 {
+                    let mut args = vec![column];
+                    if let Some(zone) = partition_time_zone {
+                        args.push(Arc::new(
+                            datafusion::physical_expr::expressions::Literal::new(
+                                datafusion_common::ScalarValue::from(zone.as_str()),
+                            ),
+                        ));
+                    }
                     Arc::new(ScalarFunctionExpr::try_new(
                         Arc::new(ScalarUDF::from(HivePartitionValue::default())),
-                        vec![column],
+                        args,
                         &schema,
                         Arc::clone(session.config().options()),
                     )?)
@@ -367,6 +377,7 @@ async fn plan_file_write(
             ListingSinkInput {
                 input: physical_input,
                 sink: conf,
+                partition_time_zone: partition_time_zone.clone(),
                 sort_order,
                 write_id,
                 overwrite: overwrite.clone(),
