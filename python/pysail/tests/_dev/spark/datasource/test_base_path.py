@@ -11,8 +11,6 @@ import pyarrow.parquet as pq
 import pytest
 from pyspark.sql import Row
 
-from pysail.testing.spark.utils.common import is_jvm_spark
-
 
 @pytest.mark.parametrize("file_format", ["parquet", "json", "csv"])
 def test_base_path_partition_discovery(spark, tmp_path, file_format):
@@ -416,7 +414,7 @@ def test_base_path_overlapping_text_value(spark, tmp_path):
         ("0x1p-1074", "double", float.fromhex("0x1p-1074")),
         ("0x1.00000000000008p0", "double", 1.0),
         ("1.25d", "double", 1.25),
-        ("%C3%A9", "string", "Ã©" if is_jvm_spark() else "é"),
+        ("%C3%A9", "string", "Ã©"),
         ("雪%FF%2F%xx", "string", "雪ÿ/%xx"),
     ],
 )
@@ -549,10 +547,29 @@ def test_base_path_validates_filtered_partition(spark, tmp_path):
         reader.json(str(tmp_path)).collect()
 
 
-def test_base_path_hive_escaped_partition_name(spark, tmp_path):
-    write_json_partition(tmp_path, "caf%E9=1")
+@pytest.mark.parametrize(("name", "decoded"), [("caf%E9", "café"), ("caf%C3%A9", "cafÃ©")])
+def test_base_path_hive_escaped_partition_name(spark, tmp_path, name, decoded):
+    write_json_partition(tmp_path, f"{name}=1")
     df = spark.read.option("basePath", str(tmp_path)).json(str(tmp_path))
-    assert df.select("café").collect() == [Row(1)]
+    assert df.select(decoded).collect() == [Row(1)]
+
+
+def test_base_path_splits_at_first_equals(spark, tmp_path):
+    write_json_partition(tmp_path, "a=b=c")
+    df = spark.read.option("basePath", str(tmp_path)).schema("id INT, `a=b` STRING").json(str(tmp_path))
+    assert df.select("id", "a=b", "a").collect() == [(1, None, "b=c")]
+
+
+def test_base_path_rejects_empty_name_before_second_equals(spark, tmp_path):
+    write_json_partition(tmp_path, "=key=value")
+    with pytest.raises(Exception, match="(?i)empty partition column name"):
+        spark.read.option("basePath", str(tmp_path)).json(str(tmp_path)).collect()
+
+
+def test_base_path_preserves_binary_partition_bytes(spark, tmp_path):
+    write_json_partition(tmp_path, "p=a%2Fb")
+    df = spark.read.option("basePath", str(tmp_path)).schema("id INT, p BINARY").json(str(tmp_path))
+    assert df.select("p").collect() == [(b"a%2Fb",)]
 
 
 @pytest.mark.parametrize(("pattern", "expected"), [(".snap*/p=*/row.json", [13]), ("*/p=*/row.json", [1, 13])])

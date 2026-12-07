@@ -320,20 +320,18 @@ def test_legacy_typed_partition_key(spark, tmp_path, token, ty, expected):
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Reads legacy Sail partition column names")
-@pytest.mark.parametrize("base_path", [False, True])
 @pytest.mark.parametrize("column", ["a=b", "=key"])
-def test_legacy_equals_in_partition_name(spark, tmp_path, base_path, column):
+def test_legacy_equals_in_partition_name(spark, tmp_path, column):
     legacy = tmp_path / f"{column}=old=value"
     legacy.mkdir()
     (legacy / "part.json").write_text('{"id":1}', encoding="utf-8")
-    options = {"basePath": str(tmp_path)} if base_path else {}
-    declared = spark.read.options(**options).schema(f"id INT, `{column}` STRING")
+    declared = spark.read.schema(f"id INT, `{column}` STRING")
     assert declared.json(str(tmp_path)).collect() == [(1, "old=value")]
 
     spark.sql("SELECT 2 AS id, 'new' AS k").withColumnRenamed("k", column).write.mode("append").partitionBy(
         column
     ).json(str(tmp_path))
-    inferred = spark.read.options(**options).json(str(tmp_path))
+    inferred = spark.read.json(str(tmp_path))
     assert sorted(inferred.select("id", column).collect()) == [(1, "old=value"), (2, "new")]
 
 
@@ -471,3 +469,19 @@ def test_overwrite_does_not_wrap_legacy_integers(spark, tmp_path, ty, token):
     row.write.mode("overwrite").option("partitionOverwriteMode", "dynamic").partitionBy("k").json(str(tmp_path))
     assert original.is_file()
     assert reader.json(str(tmp_path)).where("k = 0").collect() == [(2, 0)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Ordinary Sail listings use Arrow decimal overflow checks")
+def test_decimal_overflow_is_distinct_from_null_partition(spark, tmp_path):
+    directory = tmp_path / "k=1000"
+    directory.mkdir()
+    original = directory / "part.json"
+    original.write_text('{"id":1}', encoding="utf-8")
+    reader = spark.read.schema("id INT, k DECIMAL(3,0)")
+    with pytest.raises(Exception, match="1000"):
+        reader.json(str(tmp_path)).collect()
+
+    row = spark.sql("SELECT 2 AS id, CAST(NULL AS DECIMAL(3,0)) AS k")
+    row.write.mode("overwrite").option("partitionOverwriteMode", "dynamic").partitionBy("k").json(str(tmp_path))
+    assert original.is_file()
+    assert (tmp_path / f"k={_DEFAULT_PARTITION}").is_dir()

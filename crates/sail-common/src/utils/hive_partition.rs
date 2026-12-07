@@ -99,6 +99,29 @@ pub fn unescape_path_name(path: &str) -> Cow<'_, str> {
     }
 }
 
+/// Spark basePath discovery decodes each valid percent escape as a single character.
+pub fn unescape_hive_path_name(path: &str) -> Cow<'_, str> {
+    let Some(first) = path.find('%') else {
+        return Cow::Borrowed(path);
+    };
+    let mut decoded = path[..first].to_owned();
+    let mut rest = &path[first..];
+    while let Some((literal, suffix)) = rest.split_once('%') {
+        decoded.push_str(literal);
+        if let Some(&[hi, lo]) = suffix.as_bytes().get(..2)
+            && let Some(byte) = decode_hex_pair(hi, lo)
+        {
+            decoded.push(char::from(byte));
+            rest = &suffix[2..];
+        } else {
+            decoded.push('%');
+            rest = suffix;
+        }
+    }
+    decoded.push_str(rest);
+    Cow::Owned(decoded)
+}
+
 /// Matches a known partition column, including legacy names containing a raw equals sign.
 pub fn partition_value_for_column<'a>(
     segment: &'a str,
