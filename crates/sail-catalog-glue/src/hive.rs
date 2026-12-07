@@ -56,10 +56,11 @@ pub(crate) async fn create_hive_table(
 
     let (regular_columns, partition_columns) = build_glue_columns(columns, &partition_by)?;
 
+    let storage_location = location.map(sail_catalog::hive_format::hadoop_storage_location);
     let storage_descriptor = build_storage_descriptor(
         regular_columns,
         &format_info.storage_format,
-        location.as_deref(),
+        storage_location.as_deref(),
     );
 
     let table_input = build_table_input(
@@ -282,16 +283,6 @@ async fn replace_existing_hive_table(
         && let Some(existing_type) = existing_table.table_type().filter(|s| !s.is_empty())
     {
         table_input.table_type = Some(existing_type.to_string());
-    }
-    if let Some(existing_raw_location) = crate::provider::raw_table_location(existing_table)
-        && let Some(storage) = table_input.storage_descriptor.as_mut()
-        && storage.location.as_deref()
-            == Some(
-                sail_catalog::hive_format::file_source_location(existing_raw_location.to_string())
-                    .as_str(),
-            )
-    {
-        storage.location = Some(existing_raw_location.to_string());
     }
 
     // When partition keys change (especially arity), AWS Glue requires deleting old

@@ -2778,3 +2778,69 @@ def test_unpartitioned_recursive_json_append_validates_nested_compression(spark,
         assert spark.table(table).collect() == [(1,)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_ctas_and_ddl_with_percent_encoded_space_and_literal_percent_locations(spark, moto_endpoint, tmp_path):
+    glue = _glue_client(moto_endpoint)
+
+    space_dir = tmp_path / "space here"
+    space_uri = space_dir.as_uri()
+    assert space_uri.endswith("space%20here")
+    unpart_table = "test_db.ctas_space_uri"
+    try:
+        spark.sql(f"CREATE TABLE {unpart_table} USING parquet LOCATION '{space_uri}' AS SELECT 1 AS id")
+        assert any(space_dir.glob("*.parquet"))
+        assert spark.table(unpart_table).collect() == [(1,)]
+
+        spark.sql(f"INSERT INTO {unpart_table} VALUES (2)")
+        assert sorted(spark.table(unpart_table).collect()) == [(1,), (2,)]
+
+        spark.createDataFrame([(3,)], ["id"]).write.format("parquet").mode("overwrite").saveAsTable(unpart_table)
+        assert spark.table(unpart_table).collect() == [(3,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {unpart_table}")
+
+    part_space_dir = tmp_path / "part space here"
+    part_space_uri = part_space_dir.as_uri()
+    assert part_space_uri.endswith("part%20space%20here")
+    part_table = "test_db.ctas_part_space_uri"
+    try:
+        spark.sql(
+            f"CREATE TABLE {part_table} USING parquet PARTITIONED BY (p) LOCATION '{part_space_uri}' "
+            f"AS SELECT 1 AS id, 'a' AS p"
+        )
+        assert any((part_space_dir / "p=a").glob("*.parquet"))
+        assert spark.table(part_table).collect() == [(1, "a")]
+
+        spark.sql(f"INSERT INTO {part_table} VALUES (2, 'b')")
+        assert any((part_space_dir / "p=b").glob("*.parquet"))
+        assert sorted(spark.table(part_table).collect()) == [(1, "a"), (2, "b")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {part_table}")
+
+    literal_pct_dir = tmp_path / "literal%20here"
+    literal_pct_uri = literal_pct_dir.as_uri()
+    assert literal_pct_uri.endswith("literal%2520here")
+    literal_table = "test_db.ctas_literal_pct_uri"
+    try:
+        spark.sql(f"CREATE TABLE {literal_table} USING parquet LOCATION '{literal_pct_uri}' AS SELECT 7 AS id")
+        assert any(literal_pct_dir.glob("*.parquet"))
+        assert spark.table(literal_table).collect() == [(7,)]
+        stored = glue.get_table(DatabaseName="test_db", Name="ctas_literal_pct_uri")["Table"]
+        assert stored["StorageDescriptor"]["Location"].endswith("literal%20here")
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {literal_table}")
+
+    init_dir = tmp_path / "set_loc_initial"
+    moved_dir = tmp_path / "moved space here"
+    moved_uri = moved_dir.as_uri()
+    assert moved_uri.endswith("moved%20space%20here")
+    moved_table = "test_db.set_location_space_uri"
+    try:
+        spark.sql(f"CREATE TABLE {moved_table} (id INT) USING parquet LOCATION '{init_dir.as_uri()}'")
+        spark.sql(f"ALTER TABLE {moved_table} SET LOCATION '{moved_uri}'")
+        spark.sql(f"INSERT INTO {moved_table} VALUES (9)")
+        assert any(moved_dir.glob("*.parquet"))
+        assert spark.table(moved_table).collect() == [(9,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {moved_table}")

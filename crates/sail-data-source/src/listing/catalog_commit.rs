@@ -2165,6 +2165,46 @@ mod tests {
     }
 
     #[test]
+    fn glue_table_location_roundtrips_writer_and_reader_directory() {
+        for input in [
+            "file:///tmp/space%20here",
+            "file:/tmp/space%20here",
+            "s3://bucket/space%20here",
+            "file:///tmp/space here",
+            "file:///tmp/literal%2520root",
+            "file:/tmp/literal%2520root",
+            "file:///tmp/a%23b%3Fc",
+            "file:///tmp/a#b?c",
+            "file:///tmp/a%2Fb",
+            "file:///tmp/a%252Fb",
+            "file:///tmp/100%real",
+            "file:///tmp/{literal}",
+            "file:///tmp/%7Bliteral%7D",
+            "file:///tmp/caf%C3%A9",
+            "file:///tmp/café",
+            "/tmp/space%20here",
+            "/tmp/space here",
+            "abfss://a%25b@account/x%3F%23",
+        ] {
+            let writer_url = crate::resolve_catalog_writer_url(input.to_string()).unwrap();
+            let writer_listing =
+                datafusion::datasource::listing::ListingTableUrl::try_new(writer_url, None)
+                    .unwrap();
+            let stored = sail_catalog::hive_format::hadoop_storage_location(input.to_string());
+            let read_location = sail_catalog::hive_format::file_source_location(stored);
+            let reader_url = crate::resolve_catalog_writer_url(read_location).unwrap();
+            let reader_listing =
+                datafusion::datasource::listing::ListingTableUrl::try_new(reader_url, None)
+                    .unwrap();
+            assert_eq!(
+                reader_listing.prefix(),
+                writer_listing.prefix(),
+                "input={input}"
+            );
+        }
+    }
+
+    #[test]
     fn same_physical_store_normalizes_s3_and_gcs_aliases() {
         let s3 = ObjectStoreUrl::parse("s3://my-bucket").unwrap();
         let s3a = ObjectStoreUrl::parse("s3a://my-bucket").unwrap();

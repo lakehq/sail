@@ -247,8 +247,14 @@ impl GlueCatalogProvider {
         // Extract location. Spark data source tables store their actual data directory
         // in the SerDe `path` parameter and may populate `StorageDescriptor.Location`
         // with a `-__PLACEHOLDER__` path.
-        let location = raw_table_location(table)
-            .map(|s| sail_catalog::hive_format::file_source_location(s.to_string()));
+        let is_iceberg = iceberg::is_iceberg_parameters(table.parameters());
+        let location = raw_table_location(table).map(|s| {
+            if is_iceberg {
+                s.to_string()
+            } else {
+                sail_catalog::hive_format::file_source_location(s.to_string())
+            }
+        });
 
         let format = table_format(table);
 
@@ -3052,5 +3058,34 @@ mod tests {
             "option.partitionOverwriteMode".to_string(),
             "dynamic".to_string(),
         )));
+    }
+
+    #[test]
+    fn table_to_status_preserves_iceberg_url_without_double_escaping() {
+        let provider = GlueCatalogProvider::new("glue".to_string(), GlueCatalogConfig::default());
+        let table = Table::builder()
+            .name("ice_t")
+            .storage_descriptor(
+                StorageDescriptor::builder()
+                    .columns(view_column())
+                    .location("file:///tmp/space%20here")
+                    .build(),
+            )
+            .set_parameters(Some(HashMap::from([(
+                "table_type".to_string(),
+                "ICEBERG".to_string(),
+            )])))
+            .build()
+            .unwrap();
+        let status = provider
+            .table_to_status(
+                &super::Namespace::try_from(vec!["db".to_string()]).unwrap(),
+                &table,
+            )
+            .unwrap();
+        let TableKind::Table { location, .. } = status.kind else {
+            panic!("expected table status");
+        };
+        assert_eq!(location.as_deref(), Some("file:///tmp/space%20here"));
     }
 }

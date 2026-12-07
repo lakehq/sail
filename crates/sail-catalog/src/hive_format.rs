@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use percent_encoding::percent_decode_str;
+
 use crate::error::{CatalogError, CatalogResult};
 
-/// Hive storage descriptors use Hadoop Path strings, whose percent signs and URI delimiters are
-/// literal in the path component. File catalog consumers take ordinary URLs.
-pub fn file_source_location(location: String) -> String {
-    let Some((scheme, rest)) = location.split_once(':') else {
-        return location;
-    };
+fn split_uri_path(location: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = location.split_once(':')?;
     if scheme.len() <= 1 || scheme.contains(['/', '\\']) || !rest.starts_with('/') {
-        return location;
+        return None;
     }
     let path = match rest.strip_prefix("//") {
         Some(authority_path) => authority_path
@@ -19,12 +17,33 @@ pub fn file_source_location(location: String) -> String {
         None => rest,
     };
     let prefix = &location[..location.len() - path.len()];
+    Some((prefix, path))
+}
+
+/// Hive storage descriptors use Hadoop Path strings, whose percent signs and URI delimiters are
+/// literal in the path component. File catalog consumers take ordinary URLs.
+pub fn file_source_location(location: String) -> String {
+    let Some((prefix, path)) = split_uri_path(&location) else {
+        return location;
+    };
     format!(
         "{prefix}{}",
         path.replace('%', "%25")
             .replace('?', "%3F")
             .replace('#', "%23")
     )
+}
+
+/// Converts an ordinary file-source URL to a Hadoop Path string for Hive or Glue storage
+/// descriptors, where percent signs and URI delimiters are literal in the path component.
+pub fn hadoop_storage_location(location: String) -> String {
+    let Some((prefix, path)) = split_uri_path(&location) else {
+        return location;
+    };
+    match percent_decode_str(path).decode_utf8() {
+        Ok(decoded) => format!("{prefix}{decoded}"),
+        Err(_) => location,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,7 +260,29 @@ mod tests {
             ("abfss://a%25b@account/x?#", "abfss://a%25b@account/x%3F%23"),
             ("/tmp/a:/x%20y", "/tmp/a:/x%20y"),
         ] {
-            assert_eq!(super::file_source_location(raw.into()), expected);
+            let escaped = super::file_source_location(raw.into());
+            assert_eq!(escaped, expected);
+            assert_eq!(super::hadoop_storage_location(escaped), raw);
+        }
+    }
+
+    #[test]
+    fn hadoop_storage_locations_decode_only_the_uri_path() {
+        for (url, expected) in [
+            ("file:///tmp/space%20here", "file:///tmp/space here"),
+            ("file:/tmp/space%20here", "file:/tmp/space here"),
+            ("s3://bucket/space%20here", "s3://bucket/space here"),
+            ("file:///tmp/literal%2520root", "file:///tmp/literal%20root"),
+            ("s3://bucket/a%23b%3Fc", "s3://bucket/a#b?c"),
+            (
+                "abfss://a%25b@account/space%20here",
+                "abfss://a%25b@account/space here",
+            ),
+            ("file:///tmp/caf%C3%A9", "file:///tmp/café"),
+            ("file:///tmp/100%real", "file:///tmp/100%real"),
+            ("/tmp/space%20here", "/tmp/space%20here"),
+        ] {
+            assert_eq!(super::hadoop_storage_location(url.into()), expected);
         }
     }
 
