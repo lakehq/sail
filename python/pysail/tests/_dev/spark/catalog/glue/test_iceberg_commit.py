@@ -771,3 +771,33 @@ def test_dynamic_partition_overwrite_glue_catalog(
         assert observed_parts == parts
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_write_to_table_property_location_glue_iceberg(
+    spark: SparkSession,
+    moto_endpoint: str,
+    tmp_path: Path,
+) -> None:
+    """DataFrameWriterV2 tableProperty('location', ...) sets the Glue Iceberg table location."""
+    table_name = "write_to_prop_loc"
+    table = f"test_db.{table_name}"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(f"DROP TABLE IF EXISTS {table}")
+    try:
+        df = spark.createDataFrame([(1, "a"), (2, "b")], "id INT, name STRING")
+        (
+            df.writeTo(table)
+            .using("iceberg")
+            .tableProperty("location", location)
+            .tableProperty("custom.owner", "sail")
+            .create()
+        )
+
+        params = _glue_parameters(moto_endpoint, "test_db", table_name)
+        metadata_location = _metadata_location(moto_endpoint, "test_db", table_name)
+        assert metadata_location.startswith(location), metadata_location
+        assert params.get("custom.owner") == "sail", params
+        assert "location" not in params, params
+        assert sorted(spark.table(table).collect()) == [(1, "a"), (2, "b")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

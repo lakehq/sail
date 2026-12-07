@@ -601,14 +601,14 @@ impl PlanResolver<'_> {
                         },
                     );
                 } else {
-                    let write_options_had_location =
-                        find_path_in_options(&sink_info.options).is_some();
                     sink_info.options.insert(
                         0,
                         OptionLayer::TablePropertyList {
                             items: table_properties,
                         },
                     );
+                    let write_options_had_location =
+                        find_path_in_options(&sink_info.options).is_some();
                     // Create or replace the table
                     if write_format.is_empty() {
                         if let Some(format) = info.as_ref().map(|x| &x.format) {
@@ -650,7 +650,7 @@ impl PlanResolver<'_> {
                         sink_info.options.push(OptionLayer::OptionList {
                             items: vec![("path".to_string(), location.clone())],
                         });
-                    } else {
+                    } else if !write_options_had_location {
                         let default_target = spec::ObjectName::from(catalog_table.clone());
                         let default_location =
                             self.resolve_default_table_location(&default_target).await?;
@@ -660,7 +660,7 @@ impl PlanResolver<'_> {
                                 items: vec![("path".to_string(), default_location)],
                             },
                         );
-                    };
+                    }
                     if sink_info
                         .partition_by
                         .iter()
@@ -740,7 +740,13 @@ impl PlanResolver<'_> {
                                     }
                                 })
                                 .collect(),
-                            OptionLayer::TablePropertyList { items } => items,
+                            OptionLayer::TablePropertyList { items } => items
+                                .into_iter()
+                                .filter(|(k, _)| {
+                                    !k.eq_ignore_ascii_case("path")
+                                        && !k.eq_ignore_ascii_case("location")
+                                })
+                                .collect(),
                             _ => vec![],
                         })
                         .collect();

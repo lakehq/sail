@@ -9,7 +9,6 @@ use aws_sdk_glue::config::Region;
 use aws_sdk_glue::error::DisplayErrorContext;
 use aws_sdk_glue::types::{
     Partition, PartitionInput, PartitionValueList, StorageDescriptor, Table, TableInput,
-    ViewDefinitionInput, ViewRepresentationInput,
 };
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::{HiveCatalogFormat, HiveDetectedFormat, HiveStorageFormat};
@@ -505,6 +504,10 @@ impl GlueCatalogProvider {
     }
 
     /// Builds a Glue TableInput for a view.
+    ///
+    /// Uses Hive and Spark compatible view fields (`ViewOriginalText`, `ViewExpandedText`,
+    /// and `StorageDescriptor`) without `ViewDefinition`, because AWS Glue rejects
+    /// defining `StorageDescriptor` on validated Glue views.
     fn build_view_input(
         view_name: &str,
         columns: Vec<aws_sdk_glue::types::Column>,
@@ -522,18 +525,11 @@ impl GlueCatalogProvider {
             .set_columns(Some(columns))
             .build();
 
-        let view_representation = ViewRepresentationInput::builder()
-            .view_original_text(definition)
-            .build();
-
-        let view_definition = ViewDefinitionInput::builder()
-            .representations(view_representation)
-            .build();
-
         let mut builder = TableInput::builder()
             .name(view_name)
             .table_type("VIRTUAL_VIEW")
-            .view_definition(view_definition)
+            .view_original_text(definition)
+            .view_expanded_text(definition)
             .storage_descriptor(storage_descriptor);
 
         if let Some(desc) = comment {
@@ -819,7 +815,32 @@ fn storage_uses_lazy_simple_serde(storage: Option<&StorageDescriptor>) -> bool {
         })
 }
 
+const SEQUENCE_FILE_INPUT_FORMAT: &str = "org.apache.hadoop.mapred.SequenceFileInputFormat";
+const HIVE_SEQUENCE_FILE_OUTPUT_FORMAT: &str =
+    "org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat";
+
+fn storage_uses_sequence_file_placeholder(storage: Option<&StorageDescriptor>) -> bool {
+    let serde = storage
+        .and_then(|sd| sd.serde_info())
+        .and_then(|s| s.serialization_library())
+        .filter(|s| !s.is_empty());
+    let input = storage
+        .and_then(|sd| sd.input_format())
+        .filter(|s| !s.is_empty());
+    let output = storage
+        .and_then(|sd| sd.output_format())
+        .filter(|s| !s.is_empty());
+    serde.is_some_and(is_lazy_simple_serde)
+        && (input == Some(SEQUENCE_FILE_INPUT_FORMAT)
+            || output == Some(HIVE_SEQUENCE_FILE_OUTPUT_FORMAT))
+        && input.is_none_or(|i| i == SEQUENCE_FILE_INPUT_FORMAT)
+        && output.is_none_or(|o| o == HIVE_SEQUENCE_FILE_OUTPUT_FORMAT)
+}
+
 fn storage_uses_placeholder_lazy_simple(storage: Option<&StorageDescriptor>) -> bool {
+    if storage_uses_sequence_file_placeholder(storage) {
+        return true;
+    }
     let serde = storage
         .and_then(|sd| sd.serde_info())
         .and_then(|s| s.serialization_library())
@@ -892,6 +913,8 @@ fn registered_file_partition(
             }
         } else if inherit_lazy_simple {
             PartitionFileFormat::Inherit
+        } else if storage_uses_sequence_file_placeholder(storage) {
+            PartitionFileFormat::Explicit("sequencefile".to_string())
         } else {
             PartitionFileFormat::HiveLazySimple
         }
@@ -3093,5 +3116,59 @@ mod tests {
             panic!("expected table status");
         };
         assert_eq!(location.as_deref(), Some("file:///tmp/space%20here"));
+    }
+
+    #[test]
+    fn build_view_input_uses_hive_view_fields_without_view_definition() {
+        let input = GlueCatalogProvider::build_view_input(
+            "my_view",
+            vec![view_column()],
+            "SELECT 1 AS id",
+            Some("view comment"),
+            vec![("owner".to_string(), "alice".to_string())],
+        )
+        .unwrap();
+
+        assert_eq!(input.name(), "my_view");
+        assert_eq!(input.table_type(), Some("VIRTUAL_VIEW"));
+        assert_eq!(input.view_original_text(), Some("SELECT 1 AS id"));
+        assert_eq!(input.view_expanded_text(), Some("SELECT 1 AS id"));
+        assert!(input.view_definition().is_none());
+        assert!(input.storage_descriptor().is_some());
+        assert_eq!(input.description(), Some("view comment"));
+        assert_eq!(
+            input.parameters().and_then(|p| p.get("owner")),
+            Some(&"alice".to_string())
+        );
+    }
+
+    #[test]
+    fn registered_sequence_file_placeholder_partition_inherits_or_rejects() {
+        let partition = aws_sdk_glue::types::Partition::builder()
+            .values("1")
+            .storage_descriptor(
+                StorageDescriptor::builder()
+                    .location("file:///tmp/t/p=1")
+                    .input_format("org.apache.hadoop.mapred.SequenceFileInputFormat")
+                    .output_format("org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat")
+                    .serde_info(
+                        SerDeInfo::builder()
+                            .serialization_library(
+                                "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                            )
+                            .build(),
+                    )
+                    .build(),
+            )
+            .build();
+
+        assert!(super::storage_uses_placeholder_lazy_simple(
+            partition.storage_descriptor()
+        ));
+        let inherited = super::registered_file_partition(partition.clone(), true);
+        assert_eq!(inherited.format.resolve("json"), "json");
+
+        let rejected = super::registered_file_partition(partition, false);
+        assert_eq!(rejected.format.resolve("json"), "sequencefile");
     }
 }

@@ -99,6 +99,7 @@ message ExtendedPhysicalPlanNode {
     EmptyGroupingSetsExecNode empty_grouping_sets = 82;
     StagedFileWriteCommitExecNode staged_file_write_commit = 83;
     StagedFileWriteExecNode staged_file_write = 84;
+    AvroSinkExecNode avro_sink = 85;
   }
 }
 
@@ -1093,6 +1094,12 @@ message ArrowSinkExecNode {
   optional int32 compression_level = 3;
   uint64 alignment = 4;
   optional PhysicalSortExprNodeCollection sort_order = 5;
+}
+
+// The input is carried by the enclosing extension node.
+message AvroSinkExecNode {
+  bytes base_config = 1;
+  optional PhysicalSortExprNodeCollection sort_order = 2;
 }
 
 message FileDeleteExecNode {

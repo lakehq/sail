@@ -1002,3 +1002,52 @@ def test_read_csv_rejects_unsupported_skip_header_line_count(spark, moto_endpoin
         assert sorted(p.name for p in p2_dir.iterdir()) == ["data.csv"]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS test_db.{part_table_name}")
+
+
+def test_read_spark_json_table_with_sequence_file_placeholder_serde(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "spark_json_sequence_file_placeholder"
+    part_dir = tmp_path / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.json").write_text('{"id": 1, "label": "one"}\n')
+
+    sd = {
+        "Columns": [
+            {"Name": "id", "Type": "int"},
+            {"Name": "label", "Type": "string"},
+        ],
+        "Location": tmp_path.as_uri(),
+        "InputFormat": "org.apache.hadoop.mapred.SequenceFileInputFormat",
+        "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat",
+        "SerdeInfo": {
+            "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+            "Parameters": {"path": tmp_path.as_uri()},
+        },
+    }
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"spark.sql.sources.provider": "json"},
+            "StorageDescriptor": sd,
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        part_sd = {**sd, "Location": f"file://{part_dir}"}
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={"Values": ["1"], "StorageDescriptor": part_sd},
+        )
+        assert spark.table(f"test_db.{name}").collect() == [(1, "one", 1)]
+
+        spark.sql(f"INSERT INTO test_db.{name} VALUES (2, 'two', 1), (3, 'three', 2)")  # noqa: S608
+        assert sorted(spark.table(f"test_db.{name}").collect()) == [
+            (1, "one", 1),
+            (2, "two", 1),
+            (3, "three", 2),
+        ]
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
