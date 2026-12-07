@@ -47,7 +47,7 @@ pub(super) struct BasePathOptions {
     ansi: bool,
     ignore_invalid_paths: bool,
     value_time_zone: Option<String>,
-    legacy_arrow_booleans: bool,
+    legacy_arrow_values: bool,
     local_timestamp_parser: TimestampParser,
 }
 
@@ -162,7 +162,7 @@ pub(super) fn resolve_base_path(
         supports_time: service.is_none() || option("spark.sql.timeType.enabled")?.is_some(),
         validate: boolean("spark.sql.sources.validatePartitionColumns")?,
         ansi: boolean("spark.sql.ansi.enabled")?,
-        legacy_arrow_booleans: false,
+        legacy_arrow_values: false,
         value_time_zone: has_explicit_session_zone.then(|| timezone.to_owned()),
         local_timestamp_parser: TimestampParser::Ltz {
             default_timezone: timezone.to_owned(),
@@ -180,7 +180,7 @@ pub(super) fn resolve_partition_read_options(
     });
     let options = option_layer.as_slice();
     let mut options = resolve_base_path(ctx, true, options, &[], None)?;
-    options.legacy_arrow_booleans = true;
+    options.legacy_arrow_values = true;
     Ok(options)
 }
 
@@ -790,7 +790,7 @@ pub(super) fn cast_partition_value_with_null_name(
         value,
         field,
         options.value_time_zone.as_deref(),
-        options.legacy_arrow_booleans,
+        options.legacy_arrow_values,
     );
     match result {
         Err(_)
@@ -842,18 +842,18 @@ pub(super) fn parse_partition_value(
     value: &str,
     field: &Field,
     time_zone: Option<&str>,
-    legacy_arrow_booleans: bool,
+    legacy_arrow_values: bool,
 ) -> Result<ScalarValue> {
     let ty = field.data_type();
     match ty {
         DataType::Dictionary(key, inner) => {
             let inner = field.clone().with_data_type(inner.as_ref().clone());
-            let value = parse_partition_value(value, &inner, time_zone, legacy_arrow_booleans)?;
+            let value = parse_partition_value(value, &inner, time_zone, legacy_arrow_values)?;
             return Ok(ScalarValue::Dictionary(key.clone(), Box::new(value)));
         }
         DataType::RunEndEncoded(ends, values) => {
             let inner = field.clone().with_data_type(values.data_type().clone());
-            let value = parse_partition_value(value, &inner, time_zone, legacy_arrow_booleans)?;
+            let value = parse_partition_value(value, &inner, time_zone, legacy_arrow_values)?;
             return Ok(ScalarValue::RunEndEncoded(
                 Arc::clone(ends),
                 Arc::clone(values),
@@ -871,15 +871,35 @@ pub(super) fn parse_partition_value(
     ) {
         return ScalarValue::Binary(Some(unescape_path_bytes(value))).cast_to(ty);
     }
-    let decoded = unescape_path_name(value);
+    let result = parse_text_partition_value(unescape_path_name(value), field, time_zone);
+    if legacy_arrow_values && (ty.is_numeric() || *ty == DataType::Boolean) {
+        // Ordinary listing scans previously used Arrow casts, which also accept padded
+        // integers and boolean aliases. basePath follows Spark partition validation.
+        result.or_else(|error| {
+            ScalarValue::try_from_string(unescape_path_name(value).into_owned(), ty).or(Err(error))
+        })
+    } else {
+        result
+    }
+}
+
+fn parse_text_partition_value(
+    decoded: Cow<'_, str>,
+    field: &Field,
+    time_zone: Option<&str>,
+) -> Result<ScalarValue> {
+    let ty = field.data_type();
     let value = decoded.as_ref();
     match ty {
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-            let number = java_float::<f64>(catalog_float_literal(value)).ok_or_else(|| {
+        DataType::Float16 | DataType::Float32 => {
+            let number = java_float::<f32>(catalog_float_literal(value)).ok_or_else(|| {
                 plan_datafusion_err!("invalid floating-point partition value: {value}")
             })?;
-            ScalarValue::Float64(Some(number)).cast_to(ty)
+            ScalarValue::Float32(Some(number)).cast_to(ty)
         }
+        DataType::Float64 => java_float::<f64>(catalog_float_literal(value))
+            .map(|number| ScalarValue::Float64(Some(number)))
+            .ok_or_else(|| plan_datafusion_err!("invalid floating-point partition value: {value}")),
         DataType::Timestamp(unit, zone) => {
             if *unit == TimeUnit::Nanosecond
                 && zone.is_none()
@@ -911,9 +931,6 @@ pub(super) fn parse_partition_value(
                 .and_then(NaiveDate::try_from)
                 .map_err(|_| plan_datafusion_err!("invalid date partition value: {value}"))?;
             ScalarValue::Date32(Some(Date32Type::from_naive_date(date))).cast_to(ty)
-        }
-        DataType::Boolean if legacy_arrow_booleans => {
-            ScalarValue::try_from_string(decoded.into_owned(), ty)
         }
         DataType::Boolean => boolean_option("boolean partition value", Some(value), false)
             .map(|v| ScalarValue::Boolean(Some(v))),

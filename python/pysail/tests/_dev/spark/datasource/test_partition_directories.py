@@ -407,3 +407,20 @@ def test_physical_column_with_equals_in_legacy_directory(spark, tmp_path, base_p
     assert df.select("a=b").collect() == [("payload",)]
     if base_path:
         assert df.select("a").collect() == [("b=c",)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Ordinary Sail scans accept Arrow numeric partition strings")
+@pytest.mark.parametrize(
+    ("ty", "token", "value", "survives"),
+    [("INT", "%201%20", 1, False), ("FLOAT", "1.0000000596046448", 1.0000001192092896, True)],
+)
+def test_overwrite_legacy_numeric_partitions(spark, tmp_path, ty, token, value, survives):
+    directory = tmp_path / f"k={token}"
+    directory.mkdir()
+    (directory / "part.json").write_text('{"id":1}', encoding="utf-8")
+    reader = spark.read.schema(f"id INT, k {ty}")
+    assert reader.json(str(tmp_path)).collect() == [(1, value)]
+    row = spark.sql(f"SELECT 2 AS id, CAST(1 AS {ty}) AS k")
+    row.write.mode("overwrite").option("partitionOverwriteMode", "dynamic").partitionBy("k").json(str(tmp_path))
+    expected = [(1, value), (2, 1)] if survives else [(2, 1)]
+    assert sorted(reader.json(str(tmp_path)).collect()) == expected
