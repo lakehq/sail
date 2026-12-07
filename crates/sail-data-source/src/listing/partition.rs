@@ -930,7 +930,9 @@ fn parse_text_partition_value(
             ScalarValue::Float64(Some(number)).cast_to(ty)
         }
         DataType::Timestamp(unit, zone) => {
-            if *unit == TimeUnit::Nanosecond
+            // Arrow applies an explicit UTC offset before dropping the zone for an NTZ
+            // listing key. Spark basePath discovery keeps the written wall-clock time.
+            if legacy_arrow_values
                 && zone.is_none()
                 && let Ok(scalar) = ScalarValue::try_from_string(value.to_string(), ty)
             {
@@ -969,6 +971,9 @@ fn parse_text_partition_value(
             ScalarValue::Time64Nanosecond(Some(nanos)).cast_to(ty)
         }
         ty if ty.is_string() => ScalarValue::Utf8(Some(decoded.into_owned())).cast_to(ty),
+        DataType::Int8 | DataType::Int16 if legacy_arrow_values => {
+            ScalarValue::try_from_string(normalize_decimal_digits(value).into_owned(), ty)
+        }
         DataType::Int8 | DataType::Int16 | DataType::Int32 => {
             // Released Spark versions parse an Int and narrow it for byte and short partitions.
             let integer = normalize_decimal_digits(value)

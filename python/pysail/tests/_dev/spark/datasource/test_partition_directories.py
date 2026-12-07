@@ -438,3 +438,36 @@ def test_legacy_date_partition(spark, tmp_path):
     row = spark.sql("SELECT 2 AS id, DATE '2024-01-02' AS k")
     row.write.mode("overwrite").option("partitionOverwriteMode", "dynamic").partitionBy("k").json(str(tmp_path))
     assert reader.json(str(tmp_path)).collect() == [(2, datetime.date(2024, 1, 2))]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Ordinary Sail listings retain Arrow NTZ offset handling")
+def test_overwrite_legacy_ntz_partition_with_offset(spark, tmp_path):
+    directory = tmp_path / "k=2024-01-02T03%3A04%3A05%2B02%3A00"
+    directory.mkdir()
+    (directory / "part.json").write_text('{"id":1}', encoding="utf-8")
+    reader = spark.read.schema("id INT, k TIMESTAMP_NTZ")
+    assert reader.json(str(tmp_path)).selectExpr("CAST(k AS STRING)").collect() == [("2024-01-02 01:04:05",)]
+
+    row = spark.sql("SELECT 2 AS id, TIMESTAMP_NTZ '2024-01-02 03:04:05' AS k")
+    row.write.mode("overwrite").option("partitionOverwriteMode", "dynamic").partitionBy("k").json(str(tmp_path))
+    assert sorted(reader.json(str(tmp_path)).selectExpr("id", "CAST(k AS STRING)").collect()) == [
+        (1, "2024-01-02 01:04:05"),
+        (2, "2024-01-02 03:04:05"),
+    ]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Ordinary Sail listings reject integers outside the declared range")
+@pytest.mark.parametrize(("ty", "token"), [("TINYINT", "256"), ("SMALLINT", "65536")])
+def test_overwrite_does_not_wrap_legacy_integers(spark, tmp_path, ty, token):
+    directory = tmp_path / f"k={token}"
+    directory.mkdir()
+    original = directory / "part.json"
+    original.write_text('{"id":1}', encoding="utf-8")
+    reader = spark.read.schema(f"id INT, k {ty}")
+    with pytest.raises(Exception, match=token):
+        reader.json(str(tmp_path)).collect()
+
+    row = spark.sql(f"SELECT 2 AS id, CAST(0 AS {ty}) AS k")
+    row.write.mode("overwrite").option("partitionOverwriteMode", "dynamic").partitionBy("k").json(str(tmp_path))
+    assert original.is_file()
+    assert reader.json(str(tmp_path)).where("k = 0").collect() == [(2, 0)]
