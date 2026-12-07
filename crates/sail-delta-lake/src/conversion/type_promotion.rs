@@ -277,7 +277,14 @@ impl DeltaTypeConverter {
             return Ok(());
         }
 
-        if !can_cast_types(from_type, to_type) || !is_safe_primitive_cast(from_type, to_type) {
+        let is_allowed_primitive_cast = match (from_type, to_type) {
+            // Direct writes without schema evolution may adapt TIMESTAMP <-> TIMESTAMP_NTZ
+            // using the session timezone in `DeltaWriterExec`.
+            (DataType::Timestamp(_, _), DataType::Timestamp(_, _)) => true,
+            _ => is_safe_primitive_cast(from_type, to_type),
+        };
+
+        if !can_cast_types(from_type, to_type) || !is_allowed_primitive_cast {
             return Err(DataFusionError::Plan(format!(
                 "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
             )));
@@ -344,8 +351,13 @@ fn is_safe_primitive_cast(from_type: &DataType, to_type: &DataType) -> bool {
         // Date representation variants and Delta Date -> TimestampNTZ widening.
         (DataType::Date32 | DataType::Date64, DataType::Date32 | DataType::Date64)
         | (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, None)) => true,
-        // Timestamp timezone and unit adaptations handled by DeltaWriterExec.
-        (DataType::Timestamp(_, _), DataType::Timestamp(_, _)) => true,
+        // Same-kind timestamp timezone and unit adaptations (TIMESTAMP <-> TIMESTAMP
+        // or TIMESTAMP_NTZ <-> TIMESTAMP_NTZ). Cross-kind TIMESTAMP <-> TIMESTAMP_NTZ
+        // is incompatible for schema evolution and is allowed only in
+        // `validate_cast_safety` for direct write adaptation.
+        (DataType::Timestamp(_, from_tz), DataType::Timestamp(_, to_tz)) => {
+            from_tz.is_some() == to_tz.is_some()
+        }
         // Exact integer-to-decimal widening.
         (from_dt, to_dt) => {
             let Some((to_precision, to_scale)) = decimal_precision_scale(to_dt) else {

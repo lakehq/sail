@@ -1032,3 +1032,163 @@ def test_delta_schema_merge_type_widening_requires_table_property(spark, tmp_pat
     widened_df = spark.createDataFrame([Row(id=2)], schema=widened_schema)
     with pytest.raises(Exception, match=r"(?i)(type widening|enableTypeWidening|schema)"):
         widened_df.write.format("delta").mode("append").option("mergeSchema", "true").save(str(delta_path))
+
+
+@pytest.mark.parametrize("session_timezone", ["America/Los_Angeles"], indirect=True)
+@pytest.mark.parametrize("enable_type_widening", [False, True], ids=["widening_off", "widening_on"])
+def test_delta_schema_merge_rejects_timestamp_ntz_ltz_mismatch(spark, tmp_path, session_timezone, enable_type_widening):
+    """mergeSchema must reject TIMESTAMP_NTZ <-> TIMESTAMP writes in both directions and nested structs."""
+    _ = session_timezone
+    tbl_props = "TBLPROPERTIES ('delta.enableTypeWidening' = 'true')" if enable_type_widening else ""
+    cases = [
+        (
+            "ntz_into_ltz",
+            "ts TIMESTAMP",
+            "SELECT TIMESTAMP_NTZ '2025-01-15 12:00:00' AS ts",
+        ),
+        (
+            "ltz_into_ntz",
+            "ts TIMESTAMP_NTZ",
+            "SELECT TIMESTAMP '2025-01-15 12:00:00+00:00' AS ts",
+        ),
+        (
+            "nested_ntz_into_ltz",
+            "payload STRUCT<ts: TIMESTAMP>",
+            "SELECT named_struct('ts', TIMESTAMP_NTZ '2025-01-15 12:00:00') AS payload",
+        ),
+        (
+            "nested_ltz_into_ntz",
+            "payload STRUCT<ts: TIMESTAMP_NTZ>",
+            "SELECT named_struct('ts', TIMESTAMP '2025-01-15 12:00:00+00:00') AS payload",
+        ),
+    ]
+
+    for suffix, ddl, input_sql in cases:
+        delta_path = tmp_path / f"delta_ts_mismatch_{suffix}_{enable_type_widening}"
+        table_name = f"delta_ts_mismatch_{suffix}_{'on' if enable_type_widening else 'off'}"
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
+        try:
+            spark.sql(
+                f"CREATE TABLE {table_name} ({ddl}) USING DELTA "
+                f"LOCATION '{escape_sql_string_literal(str(delta_path))}' {tbl_props}"
+            ).collect()
+            with pytest.raises(Exception, match=r"(?i)(incompatible|schema evolution|cannot merge)"):
+                spark.sql(input_sql).write.format("delta").mode("append").option("mergeSchema", "true").save(
+                    str(delta_path)
+                )
+            assert [p.name for p in sorted((delta_path / "_delta_log").glob("*.json"))] == [
+                "00000000000000000000.json"
+            ], suffix
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
+
+
+@pytest.mark.parametrize("session_timezone", ["America/Los_Angeles"], indirect=True)
+def test_delta_schema_merge_same_kind_timestamps_and_date_widening(spark, tmp_path, session_timezone):
+    """Same-kind timestamp merges and enabled DATE -> TIMESTAMP_NTZ widening continue to succeed."""
+    _ = session_timezone
+
+    # 1. Same-kind TIMESTAMP -> TIMESTAMP with mergeSchema succeeds.
+    ltz_path = tmp_path / "delta_same_kind_ltz"
+    ltz_table = "delta_same_kind_ltz_tbl"
+    spark.sql(f"DROP TABLE IF EXISTS {ltz_table}").collect()
+    try:
+        spark.sql(
+            f"CREATE TABLE {ltz_table} (id INT, ts TIMESTAMP) USING DELTA "
+            f"LOCATION '{escape_sql_string_literal(str(ltz_path))}'"
+        ).collect()
+        spark.sql(f"INSERT INTO {ltz_table} VALUES (1, TIMESTAMP '2025-01-15 12:00:00+00:00')").collect()  # noqa: S608
+        spark.sql("SELECT 2 AS id, TIMESTAMP '2025-01-16 12:00:00+00:00' AS ts").write.format("delta").mode(
+            "append"
+        ).option("mergeSchema", "true").save(str(ltz_path))
+
+        ltz_df = spark.read.format("delta").load(str(ltz_path)).orderBy("id")
+        assert isinstance(ltz_df.schema["ts"].dataType, TimestampType)
+        assert [
+            (row.id, row.ts_epoch) for row in ltz_df.selectExpr("id", "unix_timestamp(ts) AS ts_epoch").collect()
+        ] == [
+            (1, int(datetime(2025, 1, 15, 12, 0, tzinfo=timezone.utc).timestamp())),
+            (2, int(datetime(2025, 1, 16, 12, 0, tzinfo=timezone.utc).timestamp())),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {ltz_table}").collect()
+
+    # 2. Same-kind TIMESTAMP_NTZ -> TIMESTAMP_NTZ with mergeSchema succeeds.
+    ntz_path = tmp_path / "delta_same_kind_ntz"
+    ntz_table = "delta_same_kind_ntz_tbl"
+    spark.sql(f"DROP TABLE IF EXISTS {ntz_table}").collect()
+    try:
+        spark.sql(
+            f"CREATE TABLE {ntz_table} (id INT, ts TIMESTAMP_NTZ) USING DELTA "
+            f"LOCATION '{escape_sql_string_literal(str(ntz_path))}'"
+        ).collect()
+        spark.sql(f"INSERT INTO {ntz_table} VALUES (1, TIMESTAMP_NTZ '2025-01-15 12:00:00')").collect()  # noqa: S608
+        spark.sql("SELECT 2 AS id, TIMESTAMP_NTZ '2025-01-16 13:30:00' AS ts").write.format("delta").mode(
+            "append"
+        ).option("mergeSchema", "true").save(str(ntz_path))
+
+        ntz_df = spark.read.format("delta").load(str(ntz_path)).orderBy("id")
+        assert isinstance(ntz_df.schema["ts"].dataType, TimestampNTZType)
+        assert [(row.id, row.ts) for row in ntz_df.collect()] == [
+            (1, datetime(2025, 1, 15, 12, 0)),  # noqa: DTZ001
+            (2, datetime(2025, 1, 16, 13, 30)),  # noqa: DTZ001
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {ntz_table}").collect()
+
+    # 3. DATE -> TIMESTAMP_NTZ widens when delta.enableTypeWidening=true (and timestampNtz supported),
+    # while DATE -> TIMESTAMP (LTZ) is rejected.
+    date_path = tmp_path / "delta_date_to_ntz_widening"
+    date_table = "delta_date_to_ntz_widening_tbl"
+    spark.sql(f"DROP TABLE IF EXISTS {date_table}").collect()
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {date_table} (id INT, d DATE)
+            USING DELTA
+            LOCATION '{escape_sql_string_literal(str(date_path))}'
+            TBLPROPERTIES (
+              'delta.enableTypeWidening' = 'true',
+              'delta.feature.timestampNtz' = 'supported'
+            )
+            """
+        ).collect()
+        spark.sql(f"INSERT INTO {date_table} VALUES (1, DATE '2025-01-10')").collect()  # noqa: S608
+
+        with pytest.raises(Exception, match=r"(?i)(incompatible|schema evolution|cannot merge)"):
+            spark.sql("SELECT 2 AS id, TIMESTAMP '2025-01-15 12:00:00+00:00' AS d").write.format("delta").mode(
+                "append"
+            ).option("mergeSchema", "true").save(str(date_path))
+
+        spark.sql("SELECT 2 AS id, TIMESTAMP_NTZ '2025-01-15 12:30:00' AS d").write.format("delta").mode(
+            "append"
+        ).option("mergeSchema", "true").save(str(date_path))
+
+        widened_df = spark.read.format("delta").load(str(date_path)).orderBy("id")
+        assert isinstance(widened_df.schema["d"].dataType, TimestampNTZType)
+        assert [(row.id, row.d) for row in widened_df.collect()] == [
+            (1, datetime(2025, 1, 10, 0, 0)),  # noqa: DTZ001
+            (2, datetime(2025, 1, 15, 12, 30)),  # noqa: DTZ001
+        ]
+        d_field = _delta_field(_latest_delta_schema(date_path), "d")
+        type_changes = d_field["metadata"]["delta.typeChanges"]
+        assert type_changes[-1]["fromType"] == "date"
+        assert type_changes[-1]["toType"] == "timestamp_ntz"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {date_table}").collect()
+
+    # 4. DATE -> TIMESTAMP_NTZ is rejected when delta.enableTypeWidening is not enabled.
+    date_no_tw_path = tmp_path / "delta_date_to_ntz_no_widening"
+    date_no_tw_table = "delta_date_to_ntz_no_widening_tbl"
+    spark.sql(f"DROP TABLE IF EXISTS {date_no_tw_table}").collect()
+    try:
+        spark.sql(
+            f"CREATE TABLE {date_no_tw_table} (id INT, d DATE) USING DELTA "
+            f"LOCATION '{escape_sql_string_literal(str(date_no_tw_path))}'"
+        ).collect()
+        with pytest.raises(Exception, match=r"(?i)(type widening|enableTypeWidening|schema)"):
+            spark.sql("SELECT 2 AS id, TIMESTAMP_NTZ '2025-01-15 12:30:00' AS d").write.format("delta").mode(
+                "append"
+            ).option("mergeSchema", "true").save(str(date_no_tw_path))
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {date_no_tw_table}").collect()
