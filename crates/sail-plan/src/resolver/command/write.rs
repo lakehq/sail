@@ -889,7 +889,7 @@ impl PlanResolver<'_> {
                 sink_info.mode = if let Some(replacement) = table_replacement {
                     SinkMode::ReplaceTable(Box::new(replacement))
                 } else if deferred_create_replacement {
-                    SinkMode::Append
+                    SinkMode::DeferredCreateReplace
                 } else if let Some(predicate) = partition_predicate {
                     SinkMode::OverwriteIf {
                         condition: Box::new(ExprWithSource::new(predicate, None)),

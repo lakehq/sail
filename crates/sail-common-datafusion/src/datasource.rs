@@ -193,11 +193,15 @@ pub trait MergeCapableSource: Send + Sync {
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
 pub enum SinkMode {
     ReplaceTable(Box<crate::catalog::TableReplacement>),
+    /// Deferred replacement of a missing table created by a preceding catalog command.
+    DeferredCreateReplace,
     ErrorIfExists,
     IgnoreIfExists,
     Append,
     Overwrite,
-    OverwriteIf { condition: Box<ExprWithSource> },
+    OverwriteIf {
+        condition: Box<ExprWithSource>,
+    },
     OverwritePartitions,
 }
 

@@ -711,6 +711,48 @@ impl IcebergRestCatalogProvider {
         Ok(())
     }
 
+    fn validate_create_table_write_location(
+        expected: Option<&str>,
+        result: &crate::r#gen::LoadTableResult,
+    ) -> CatalogResult<()> {
+        let (Some(expected), Some(actual)) = (expected, result.metadata.location.as_deref()) else {
+            return Ok(());
+        };
+        let normalize = |raw: &str| -> String {
+            let trimmed = raw.trim_end_matches('/');
+            if let Ok(url) = url::Url::parse(trimmed)
+                && url.scheme().eq_ignore_ascii_case("https")
+                && let Some(host) = url.host_str()
+                && let Some((account, suffix)) = host
+                    .strip_suffix(".dfs.fabric.microsoft.com")
+                    .map(|a| (a, "dfs.fabric.microsoft.com"))
+                    .or_else(|| {
+                        host.strip_suffix(".blob.fabric.microsoft.com")
+                            .map(|a| (a, "dfs.fabric.microsoft.com"))
+                    })
+                    .or_else(|| {
+                        host.strip_suffix(".dfs.core.windows.net")
+                            .map(|a| (a, "dfs.core.windows.net"))
+                    })
+                    .or_else(|| {
+                        host.strip_suffix(".blob.core.windows.net")
+                            .map(|a| (a, "dfs.core.windows.net"))
+                    })
+                && let Some(path) = url.path().strip_prefix('/')
+                && let Some((container, rest)) = path.split_once('/')
+            {
+                return format!("abfss://{container}@{account}.{suffix}/{rest}");
+            }
+            trimmed.to_string()
+        };
+        if normalize(actual) != normalize(expected) {
+            return Err(CatalogError::UnsupportedCapability(
+                "Iceberg REST catalog changed the table location for create+write; create the table first and then insert into it".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn validate_create_table_write_schema(
         expected: &crate::r#gen::Schema,
         result: &crate::r#gen::LoadTableResult,
@@ -1760,6 +1802,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
         if is_write_precondition {
             Self::validate_create_table_write_schema(&request.schema, &result)?;
+            Self::validate_create_table_write_location(request.location.as_deref(), &result)?;
             Self::validate_create_table_access_session_requirements(
                 &self.name,
                 database,
@@ -4897,6 +4940,27 @@ mod tests {
 
         assert!(matches!(err, CatalogError::UnsupportedCapability(_)));
         assert!(err.to_string().contains("server-side scan planning"));
+    }
+
+    #[tokio::test]
+    async fn create_table_validates_location_before_writing() {
+        let ctx = TestContext::new(Some("test")).await;
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let response = create_table_response_with_access_session_hints();
+        ctx.mock_post_json(&ctx.path("/namespaces/db1/tables"), response)
+            .await;
+
+        let mut options = simple_create_table_options();
+        options.is_write_precondition = true;
+        options.location = Some("s3://bucket/other-table".to_string());
+
+        let err = ctx
+            .catalog
+            .create_table(&namespace, "table1", options)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::UnsupportedCapability(_)));
+        assert!(err.to_string().contains("changed the table location"));
     }
 
     #[tokio::test]
