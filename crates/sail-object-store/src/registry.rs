@@ -324,15 +324,48 @@ pub async fn get_azure_object_store(url: &Url) -> object_store::Result<Microsoft
         && !account.is_empty()
         && !account.contains('.')
     {
+        let workspace =
+            decode_percent_encoded(url.username()).map_err(|e| object_store::Error::Generic {
+                store: "MicrosoftAzure",
+                source: Box::new(e),
+            })?;
         return MicrosoftAzureBuilder::from_env()
             .with_account(account)
-            .with_container_name(url.username())
+            .with_container_name(workspace)
             .with_use_fabric_endpoint(true)
             .build();
     }
     MicrosoftAzureBuilder::from_env()
         .with_url(url.to_string())
         .build()
+}
+
+fn decode_percent_encoded(input: &str) -> std::result::Result<String, std::string::FromUtf8Error> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub async fn get_gcs_object_store(url: &Url) -> object_store::Result<GoogleCloudStorage> {
@@ -491,10 +524,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn azure_object_store_accepts_dotted_onelake_workspace_name() {
-        let url = Url::parse("abfss://Finance.Prod@onelake.dfs.fabric.microsoft.com/lh/Tables/t")
-            .unwrap();
-        let store = super::get_azure_object_store(&url).await;
-        assert!(store.is_ok(), "unexpected error: {store:?}");
+    async fn azure_object_store_accepts_dotted_and_spaced_onelake_workspace_names() {
+        assert_eq!(
+            super::decode_percent_encoded("Finance%20Prod+1").unwrap(),
+            "Finance Prod+1"
+        );
+        for raw in [
+            "abfss://Finance.Prod@onelake.dfs.fabric.microsoft.com/lh/Tables/t",
+            "abfss://Finance%20Prod+1@onelake.dfs.fabric.microsoft.com/lh/Tables/t",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            let store = super::get_azure_object_store(&url).await;
+            assert!(store.is_ok(), "raw={raw}, unexpected error: {store:?}");
+        }
     }
 }
