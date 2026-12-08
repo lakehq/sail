@@ -481,16 +481,55 @@ mod tests {
         assert!(cache.contains_key(&vended_sibling));
         assert!(cache.contains_key(&non_bare));
 
-        // Multi-target invalidation across uppercase alias target vs lowercase fill key, cloud
-        // scheme aliases, and case-sensitive per-session `memory://` authorities.
+        // Single-target cross-scheme + DFS-vs-Blob Azure invalidation evicts `abfs`, `wasb`, and
+        // `az` entries on the same account/container while keeping Fabric private links distinct.
+        let abfs_dfs_single = put_raw(
+            Some("abfs://Cont@Acct.DFS.core.windows.net/ vended 1:1:1.1"),
+            "lake/single",
+        );
+        let wasb_blob_single = put_raw(
+            Some("wasb://Cont@Acct.blob.core.windows.net/ vended 1:1:2.0"),
+            "lake/single",
+        );
+        let fabric_plink_blob = put_raw(
+            Some("https://workspace.z28.blob.fabric.microsoft.com/"),
+            "cont/lake/single",
+        );
+        cache.invalidate_prefixes(
+            &[(
+                ObjectStoreUrl::parse("az://cont@acct.blob.core.windows.net")?,
+                Path::from("lake/single"),
+            )],
+            "s1",
+        );
+        assert!(!cache.contains_key(&abfs_dfs_single));
+        assert!(!cache.contains_key(&wasb_blob_single));
+        cache.invalidate_prefixes(
+            &[(
+                ObjectStoreUrl::parse("https://workspace.z28.dfs.fabric.microsoft.com")?,
+                Path::from("cont/lake/single"),
+            )],
+            "s1",
+        );
+        assert!(cache.contains_key(&fabric_plink_blob));
+
+        // Multi-target invalidation across uppercase alias target vs lowercase fill key, cross-
+        // scheme Azure aliases (qualified + container-only + HTTPS Fabric), and case-sensitive
+        // per-session `memory://` authorities.
         let s3_lower_fill = put_raw(Some("s3://my-bucket/ vended 2:3:1.1"), "warehouse/other");
         let abfs_fill = put_raw(
-            Some("abfs://Cont@Acct.dfs.core.windows.net/ vended 1:1:1.1"),
+            Some("abfs://Cont@Acct.DFS.core.windows.net/ vended 1:1:1.1"),
             "lake/t",
         );
         let wasb_fill = put_raw(
             Some("wasb://Cont@Acct.blob.core.windows.net/ vended 1:1:2.0"),
             "lake/t",
+        );
+        let azure_cont_fill = put_raw(Some("azure://Cont/"), "lake/c");
+        let adl_cont_fill = put_raw(Some("adl://Cont/"), "lake/c");
+        let https_fabric_blob = put_raw(
+            Some("https://acct.blob.fabric.microsoft.com/"),
+            "cont/lake/f",
         );
         let gs_fill = put_raw(Some("gs://Mixed-GCS/ vended 1:1:sub::3.1"), "lake");
         let mem_upper = put_raw(Some("memory://StoreA/ session s1 vended 1:1:1.1"), "lake/t");
@@ -504,12 +543,13 @@ mod tests {
                     Path::from("warehouse/other"),
                 ),
                 (
-                    ObjectStoreUrl::parse("abfss://cont@acct.dfs.core.windows.net")?,
-                    Path::from("lake/t"),
-                ),
-                (
                     ObjectStoreUrl::parse("wasbs://cont@acct.blob.core.windows.net")?,
                     Path::from("lake/t"),
+                ),
+                (ObjectStoreUrl::parse("abfss://cont")?, Path::from("lake/c")),
+                (
+                    ObjectStoreUrl::parse("https://acct.dfs.fabric.microsoft.com")?,
+                    Path::from("cont/lake/f"),
                 ),
                 (
                     ObjectStoreUrl::parse("gcs://mixed-gcs")?,
@@ -526,6 +566,10 @@ mod tests {
         assert!(!cache.contains_key(&s3_lower_fill));
         assert!(!cache.contains_key(&abfs_fill));
         assert!(!cache.contains_key(&wasb_fill));
+        assert!(!cache.contains_key(&azure_cont_fill));
+        assert!(!cache.contains_key(&adl_cont_fill));
+        assert!(!cache.contains_key(&https_fabric_blob));
+        assert!(cache.contains_key(&fabric_plink_blob));
         assert!(!cache.contains_key(&gs_fill));
         assert!(!cache.contains_key(&mem_upper));
         assert!(cache.contains_key(&mem_lower));

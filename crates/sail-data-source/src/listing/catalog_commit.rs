@@ -135,6 +135,19 @@ pub(crate) fn is_commit_state_unknown(error: &DataFusionError) -> bool {
     }
 }
 
+pub(crate) fn has_distinct_vended_routing_store(
+    context: &TaskContext,
+    existing_url: &ObjectStoreUrl,
+    target_url: &ObjectStoreUrl,
+) -> bool {
+    sail_common_datafusion::catalog::canonical_storage_key(existing_url.as_ref())
+        != sail_common_datafusion::catalog::canonical_storage_key(target_url.as_ref())
+        && context
+            .session_config()
+            .get_extension::<sail_object_store::VendedObjectStores>()
+            .is_some_and(|v| v.has_routing_store(target_url.as_ref()))
+}
+
 fn lookup_or_open_store(
     stores: &BTreeMap<ObjectStoreUrl, Arc<dyn ObjectStore>>,
     context: &TaskContext,
@@ -143,10 +156,10 @@ fn lookup_or_open_store(
     if let Some(store) = stores.get(store_url) {
         return Ok(Arc::clone(store));
     }
-    if let Some((_, existing)) = stores
-        .iter()
-        .find(|(registered_url, _)| same_physical_store(registered_url, store_url))
-    {
+    if let Some((_, existing)) = stores.iter().find(|(registered_url, _)| {
+        same_physical_store(registered_url, store_url)
+            && !has_distinct_vended_routing_store(context, registered_url, store_url)
+    }) {
         return Ok(Arc::clone(existing));
     }
     context.runtime_env().object_store(store_url)
@@ -169,19 +182,59 @@ fn ensure_store(
 /// target the same physical bucket/container (for example `s3://bucket` and `s3n://BUCKET`).
 pub(crate) fn canonical_store_identity(url: &ObjectStoreUrl) -> (String, String) {
     let parsed: &Url = url.as_ref();
-    let scheme =
-        sail_common_datafusion::catalog::canonical_storage_scheme(parsed.scheme()).into_owned();
-    let authority = if scheme == "memory" {
-        parsed.authority().to_string()
-    } else {
-        parsed.authority().to_ascii_lowercase()
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme == "memory" {
+        return (scheme, parsed.authority().to_string());
+    }
+    let canonical_scheme = match scheme.as_str() {
+        "s3" | "s3a" | "s3n" => "s3".to_string(),
+        "gs" | "gcs" => "gs".to_string(),
+        "azure" | "adl" if parsed.username().is_empty() => "az".to_string(),
+        "abfs" | "abfss" | "wasb" | "wasbs" => "az".to_string(),
+        _ => scheme,
     };
-    (scheme, authority)
+    let mut authority = parsed.authority().to_ascii_lowercase();
+    // The Azure builder maps both public blob and DFS hostnames to the same account.
+    // Fabric private links keep their explicit endpoint.
+    if (canonical_scheme == "https" || (canonical_scheme == "az" && !parsed.username().is_empty()))
+        && let Some(lower_host) = parsed.host_str().map(str::to_ascii_lowercase)
+        && let Some((account, domain)) = lower_host.split_once('.')
+        && let Some(service) = domain.strip_prefix("dfs.")
+        && matches!(service, "core.windows.net" | "fabric.microsoft.com")
+    {
+        let host = format!("{account}.blob.{service}");
+        let mut url = parsed.clone();
+        if url.set_host(Some(&host)).is_ok() {
+            authority = url.authority().to_ascii_lowercase();
+        }
+    }
+    (canonical_scheme, authority)
 }
 
 /// Returns whether two object store URLs refer to the same physical store/bucket.
 pub(crate) fn same_physical_store(a: &ObjectStoreUrl, b: &ObjectStoreUrl) -> bool {
     a == b || canonical_store_identity(a) == canonical_store_identity(b)
+}
+
+/// Compare catalog write destinations using the store and directory prefix used by the writer.
+pub fn same_catalog_write_location(left: &str, right: &str) -> Result<bool> {
+    let directory = |path: &str| {
+        ListingTableUrl::try_new(crate::resolve_catalog_writer_url(path.to_string())?, None)
+    };
+    let left = directory(left)?;
+    let right = directory(right)?;
+    if !same_physical_store(&left.object_store(), &right.object_store())
+        || left.get_url().query() != right.get_url().query()
+        || left.get_url().fragment() != right.get_url().fragment()
+    {
+        return Ok(false);
+    }
+    if left.prefix() == right.prefix() {
+        return Ok(true);
+    }
+    Ok(left.scheme() == "file"
+        && crate::canonical_local_path(left.get_url())?
+            == crate::canonical_local_path(right.get_url())?)
 }
 
 /// Returns the effective `(store, store_url)` to use when publishing/probing `dest_store_url`,
@@ -194,7 +247,9 @@ pub(crate) fn resolve_effective_store(
     context: &TaskContext,
     dest_store_url: ObjectStoreUrl,
 ) -> Result<(Arc<dyn ObjectStore>, ObjectStoreUrl)> {
-    if same_physical_store(table_store_url, &dest_store_url) {
+    if same_physical_store(table_store_url, &dest_store_url)
+        && !has_distinct_vended_routing_store(context, table_store_url, &dest_store_url)
+    {
         return Ok((Arc::clone(table_store), table_store_url.clone()));
     }
     let store = lookup_or_open_store(stores, context, &dest_store_url)?;
@@ -878,7 +933,10 @@ pub(crate) async fn prepare_catalog_commit(
             let Some((dest_store_url, dest_dir)) = resolved_written_dirs.get(values) else {
                 continue;
             };
-            if same_physical_store(dest_store_url, table_store_url) && dest_dir == default_dir {
+            if same_physical_store(dest_store_url, table_store_url)
+                && !has_distinct_vended_routing_store(context, table_store_url, dest_store_url)
+                && dest_dir == default_dir
+            {
                 continue;
             }
             let canonical_default_dir = canonicalize_store_path(table_store_url, default_dir)?;
@@ -1190,7 +1248,8 @@ pub(crate) async fn stage_aside_blockers_by_store(
     }
     let mut moved_by_store: BTreeMap<ObjectStoreUrl, Vec<(Path, Path)>> = BTreeMap::new();
     for (store_url, paths) in old_files.iter_mut() {
-        let is_table_store = same_physical_store(store_url, table_store_url);
+        let is_table_store = same_physical_store(store_url, table_store_url)
+            && !has_distinct_vended_routing_store(context, table_store_url, store_url);
         let is_rename_store = if is_table_store {
             table_use_atomic_rename
         } else {
@@ -1390,7 +1449,9 @@ pub(crate) async fn publish_object_to_store(
     dst: &Path,
     use_atomic_rename: bool,
 ) -> Result<PublishMoveOutcome> {
-    if same_physical_store(source_store_url, dest_store_url) {
+    if same_physical_store(source_store_url, dest_store_url)
+        && Arc::ptr_eq(source_store, dest_store)
+    {
         if src == dst {
             return Ok(PublishMoveOutcome::Renamed);
         }
@@ -2191,15 +2252,22 @@ mod tests {
             ("s3".to_string(), "my-bucket".to_string())
         );
 
-        let abfs = ObjectStoreUrl::parse("abfs://Container@Account.dfs.core.windows.net").unwrap();
+        let abfs = ObjectStoreUrl::parse("abfs://Container@Account.DFS.core.windows.net").unwrap();
         let abfss =
             ObjectStoreUrl::parse("abfss://container@account.dfs.core.windows.net").unwrap();
         assert!(same_physical_store(&abfs, &abfss));
         assert_eq!(
+            super::canonical_store_identity(&abfs),
+            (
+                "az".to_string(),
+                "container@account.blob.core.windows.net".to_string()
+            )
+        );
+        assert_eq!(
             super::canonical_store_identity(&abfss),
             (
-                "abfs".to_string(),
-                "container@account.dfs.core.windows.net".to_string()
+                "az".to_string(),
+                "container@account.blob.core.windows.net".to_string()
             )
         );
 
@@ -2207,10 +2275,11 @@ mod tests {
         let wasbs =
             ObjectStoreUrl::parse("wasbs://container@account.blob.core.windows.net").unwrap();
         assert!(same_physical_store(&wasb, &wasbs));
+        assert!(same_physical_store(&abfss, &wasbs));
         assert_eq!(
             super::canonical_store_identity(&wasbs),
             (
-                "wasb".to_string(),
+                "az".to_string(),
                 "container@account.blob.core.windows.net".to_string()
             )
         );
@@ -2231,6 +2300,63 @@ mod tests {
             super::canonical_store_identity(&mem_upper),
             ("memory".to_string(), "StoreA".to_string())
         );
+    }
+
+    #[test]
+    fn catalog_write_locations_compare_store_and_decoded_prefix() {
+        let path = "s3://bucket/a%2Bb";
+        assert!(super::same_catalog_write_location(path, "s3a://bucket/a+b/").unwrap());
+        assert!(!super::same_catalog_write_location(path, "s3a://other/a+b/").unwrap());
+        assert!(!super::same_catalog_write_location(path, "s3a://bucket/a%252Bb/").unwrap());
+    }
+
+    #[test]
+    fn catalog_write_locations_recognize_azure_aliases() {
+        for scheme in ["az", "adl", "abfs", "abfss"] {
+            let alias = format!("{scheme}://container/data");
+            assert!(super::same_catalog_write_location("azure://container/data", &alias).unwrap());
+            assert!(!super::same_catalog_write_location("azure://other/data", &alias).unwrap());
+        }
+        let qualified = "abfss://container@account.dfs.core.windows.net/data";
+        assert!(
+            super::same_catalog_write_location(
+                qualified,
+                "az://container@account.dfs.core.windows.net/data"
+            )
+            .unwrap()
+        );
+        assert!(
+            !super::same_catalog_write_location(
+                qualified,
+                "abfs://container@other.dfs.core.windows.net/data"
+            )
+            .unwrap()
+        );
+        for service in ["core.windows.net", "fabric.microsoft.com"] {
+            let dfs = format!("abfss://container@account.dfs.{service}/data");
+            let blob = format!("az://container@account.blob.{service}/data");
+            assert!(super::same_catalog_write_location(&dfs, &blob).unwrap());
+            let dfs = format!("https://account.dfs.{service}/container/data");
+            let blob = format!("https://account.blob.{service}/container/data");
+            let other = format!("https://account.blob.{service}/other/data");
+            assert!(super::same_catalog_write_location(&dfs, &blob).unwrap());
+            assert!(!super::same_catalog_write_location(&dfs, &other).unwrap());
+        }
+        assert!(
+            !super::same_catalog_write_location(
+                qualified,
+                "abfss://container@account.blob.fabric.microsoft.com/data"
+            )
+            .unwrap()
+        );
+        assert!(
+            !super::same_catalog_write_location(
+                "https://workspace.z28.dfs.fabric.microsoft.com/container/data",
+                "https://workspace.z28.blob.fabric.microsoft.com/container/data",
+            )
+            .unwrap()
+        );
+        assert!(!super::same_catalog_write_location(qualified, "azure://container/data").unwrap());
     }
 
     #[test]
@@ -2598,6 +2724,20 @@ mod tests {
         std::fs::create_dir_all(&target_dir).unwrap();
         std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
 
+        let target = target_dir.join("table");
+        let link = link_dir.join("table");
+        assert!(
+            super::same_catalog_write_location(target.to_str().unwrap(), link.to_str().unwrap())
+                .unwrap()
+        );
+        assert!(
+            !super::same_catalog_write_location(
+                target.to_str().unwrap(),
+                link_dir.to_str().unwrap()
+            )
+            .unwrap()
+        );
+
         let store_url = ObjectStoreUrl::parse("file:///").unwrap();
         let target_path = Path::from_filesystem_path(&target_dir).unwrap();
         let link_path = Path::from_filesystem_path(&link_dir).unwrap();
@@ -2954,5 +3094,211 @@ mod tests {
             let copied = sub_store.get(&dst).await.unwrap().bytes().await.unwrap();
             assert_eq!(copied.as_ref(), b"1,routed\n");
         }
+    }
+
+    #[tokio::test]
+    async fn distinct_vended_routing_store_is_not_shadowed_by_alias_reuse() {
+        use std::collections::BTreeMap;
+
+        use datafusion::execution::TaskContext;
+        use datafusion::execution::object_store::ObjectStoreRegistry;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::prelude::SessionConfig;
+        use sail_common::runtime::RuntimeHandle;
+        use sail_common_datafusion::catalog::{
+            StorageAccess, StorageCredential, TableStorageCredentials,
+        };
+        use sail_object_store::{
+            DynamicObjectStoreRegistry, ScopedRouteInstall, StorageCredentialFetch,
+            StorageRouteTarget, TableOwnerKey, VendedObjectStores, VendedRegistryTarget,
+            VendedStoreFactory,
+        };
+        use url::Url;
+
+        let handle = tokio::runtime::Handle::current();
+        let reg = Arc::new(DynamicObjectStoreRegistry::new(RuntimeHandle::new(
+            handle.clone(),
+            handle,
+        )));
+        let abfs_root = Url::parse("abfs://cont@acct.dfs.core.windows.net").unwrap();
+        let wasb_root = Url::parse("wasb://cont@acct.blob.core.windows.net").unwrap();
+        let abfs_base: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let wasb_base: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        reg.register_store(&abfs_root, Arc::clone(&abfs_base));
+        reg.register_store(&wasb_root, Arc::clone(&wasb_base));
+
+        let abfs_vended_sub: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let wasb_vended_sub: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let abfs_sub_for_factory = Arc::clone(&abfs_vended_sub);
+        let wasb_sub_for_factory = Arc::clone(&wasb_vended_sub);
+        let factory: VendedStoreFactory = Arc::new(move |req| {
+            if req.location.scheme().starts_with("wasb") {
+                Ok(Arc::clone(&wasb_sub_for_factory))
+            } else {
+                Ok(Arc::clone(&abfs_sub_for_factory))
+            }
+        });
+        let vended = Arc::new(VendedObjectStores::with_factory(
+            VendedRegistryTarget::Dynamic(Arc::clone(&reg)),
+            factory,
+        ));
+
+        let runtime_env = RuntimeEnvBuilder::new()
+            .with_object_store_registry(Arc::clone(&reg) as Arc<dyn ObjectStoreRegistry>)
+            .build_arc()
+            .unwrap();
+        let session_config = SessionConfig::new().with_extension(Arc::clone(&vended));
+        let ctx = TaskContext::new(
+            None,
+            "s1".to_string(),
+            session_config,
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            runtime_env,
+        );
+
+        let make_install = |target: StorageRouteTarget| {
+            let creds = TableStorageCredentials {
+                credential: StorageCredential::AzureSas {
+                    token: "sv=2022-11-02&sig=test".to_string(),
+                },
+                expires_at_ms: None,
+                access: StorageAccess::ReadWrite,
+            };
+            let creds_clone = creds.clone();
+            let fetch: StorageCredentialFetch =
+                Arc::new(move |_| Box::pin(futures::future::ready(Ok(creds_clone.clone()))));
+            ScopedRouteInstall::new(target, creds, fetch)
+        };
+
+        let abfs_url = ObjectStoreUrl::parse("abfs://cont@acct.dfs.core.windows.net").unwrap();
+        let abfss_url = ObjectStoreUrl::parse("abfss://cont@acct.dfs.core.windows.net").unwrap();
+        let wasbs_url = ObjectStoreUrl::parse("wasbs://cont@acct.blob.core.windows.net").unwrap();
+
+        // Install a vended route ONLY on `abfs://...`.
+        vended
+            .install_all(
+                &TableOwnerKey::new("cat", ["db"], "tbl", false),
+                vec![make_install(StorageRouteTarget::new(
+                    abfs_root.clone(),
+                    Path::from("tbl"),
+                ))],
+            )
+            .unwrap();
+        let abfs_routed = reg.get_store(&abfs_root).unwrap();
+        let mut stores = BTreeMap::new();
+        stores.insert(abfs_url.clone(), Arc::clone(&abfs_routed));
+
+        // Unrouted alias `wasbs://...` still reuses `abfs_routed`.
+        assert!(!super::has_distinct_vended_routing_store(
+            &ctx, &abfs_url, &wasbs_url
+        ));
+        let (eff_store, eff_url) = super::resolve_effective_store(
+            &abfs_routed,
+            &abfs_url,
+            &stores,
+            &ctx,
+            wasbs_url.clone(),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&eff_store, &abfs_routed));
+        assert_eq!(eff_url, abfs_url);
+        assert!(Arc::ptr_eq(
+            &super::lookup_or_open_store(&stores, &ctx, &wasbs_url).unwrap(),
+            &abfs_routed
+        ));
+
+        // Install an explicit vended route on the distinct alias key `wasb://...`.
+        let ext_part_owner = TableOwnerKey::new("cat", ["db"], "ext_part", false);
+        vended
+            .install_all(
+                &ext_part_owner,
+                vec![make_install(StorageRouteTarget::new(
+                    wasb_root.clone(),
+                    Path::from("relocated"),
+                ))],
+            )
+            .unwrap();
+        let wasb_routed = reg.get_store(&wasb_root).unwrap();
+        assert!(!Arc::ptr_eq(&abfs_routed, &wasb_routed));
+
+        // Same canonical_storage_key (`abfs` vs `abfss`) is NOT distinct; `wasbs` IS distinct.
+        assert!(!super::has_distinct_vended_routing_store(
+            &ctx, &abfs_url, &abfss_url
+        ));
+        assert!(super::has_distinct_vended_routing_store(
+            &ctx, &abfs_url, &wasbs_url
+        ));
+
+        let opened = super::lookup_or_open_store(&stores, &ctx, &wasbs_url).unwrap();
+        assert!(Arc::ptr_eq(&opened, &wasb_routed));
+        let (eff_store, eff_url) = super::resolve_effective_store(
+            &abfs_routed,
+            &abfs_url,
+            &stores,
+            &ctx,
+            wasbs_url.clone(),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&eff_store, &wasb_routed));
+        assert_eq!(eff_url, wasbs_url);
+
+        // Publishing from `abfs_routed` to `eff_store` streams through `wasb_routed`'s vended store.
+        let src = Path::from("tbl/._sail_staging/part-0.csv");
+        let dst = Path::from("relocated/part-0.csv");
+        abfs_vended_sub
+            .put(&src, b"1,vended\n".as_slice().into())
+            .await
+            .unwrap();
+        let outcome = publish_object_to_store(
+            &abfs_routed,
+            &abfs_url,
+            &src,
+            &eff_store,
+            &eff_url,
+            &dst,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, PublishMoveOutcome::Copied);
+        assert_eq!(
+            wasb_vended_sub
+                .get(&dst)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"1,vended\n"
+        );
+
+        // Removing the distinct alias route leaves the emptied `PrefixRoutingObjectStore` in
+        // `StoreMap` / the registry, while `has_distinct_vended_routing_store` returns `false`
+        // and alias reuse onto `table_store` (`abfs_routed`) is restored.
+        vended.remove(&ext_part_owner);
+        let emptied = reg.get_store(&wasb_root).unwrap();
+        assert!(Arc::ptr_eq(&emptied, &wasb_routed));
+        assert!(!vended.has_routing_store(&wasb_root));
+        assert!(!super::has_distinct_vended_routing_store(
+            &ctx, &abfs_url, &wasbs_url
+        ));
+        let (eff_store, eff_url) = super::resolve_effective_store(
+            &abfs_routed,
+            &abfs_url,
+            &stores,
+            &ctx,
+            wasbs_url.clone(),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&eff_store, &abfs_routed));
+        assert_eq!(eff_url, abfs_url);
+        assert!(Arc::ptr_eq(
+            &super::lookup_or_open_store(&stores, &ctx, &wasbs_url).unwrap(),
+            &abfs_routed
+        ));
     }
 }

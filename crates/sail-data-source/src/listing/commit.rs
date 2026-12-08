@@ -44,10 +44,10 @@ use uuid::Uuid;
 use crate::listing::catalog_commit::{
     PreparedCatalogCommit, PublishMoveOutcome, catalog_commit_cache_invalidation,
     combine_rollback_errors, delete_objects_by_store, execute_catalog_table_replace,
-    finalize_catalog_partitions, has_io_error_kind, is_commit_state_unknown, is_staged_object,
-    prepare_catalog_commit, probe_uncertain_destinations, publish_object_to_store,
-    resolve_effective_store, restore_moved_aside_by_store, same_physical_store,
-    stage_aside_blockers_by_store,
+    finalize_catalog_partitions, has_distinct_vended_routing_store, has_io_error_kind,
+    is_commit_state_unknown, is_staged_object, prepare_catalog_commit,
+    probe_uncertain_destinations, publish_object_to_store, resolve_effective_store,
+    restore_moved_aside_by_store, same_physical_store, stage_aside_blockers_by_store,
 };
 use crate::listing::staged_commit::{AbortedStagedWriteCleanup, StagedFileWriteCommitExec};
 use crate::listing::staging::{
@@ -1220,7 +1220,8 @@ impl WriteCommit {
         dest_store_url: ObjectStoreUrl,
         dest_path: Path,
     ) -> CatalogPublishOutcome {
-        let is_same_store = same_physical_store(&dest_store_url, table_store_url);
+        let is_same_store = same_physical_store(&dest_store_url, table_store_url)
+            && !has_distinct_vended_routing_store(context, table_store_url, &dest_store_url);
         if is_same_store && dest_path == file.location {
             return match self
                 .publisher

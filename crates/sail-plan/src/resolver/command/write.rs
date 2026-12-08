@@ -30,7 +30,7 @@ use sail_common_datafusion::column_features::{
 };
 use sail_common_datafusion::datasource::{
     BucketBy, CatalogFileCommit, DataSourceRegistry, OptionLayer, SinkInfo, SinkMode, SourceInfo,
-    find_path_in_options,
+    find_path_in_options, find_write_option, is_lakehouse_format,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::logical_expr::ExprWithSource;
@@ -38,6 +38,7 @@ use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::session::job::AccessCleanupNode;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_data_source::listing::catalog_commit::same_catalog_write_location;
 use sail_data_source::listing::format_partition_scalar_value;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
@@ -193,6 +194,7 @@ pub(super) struct WritePlanBuilder {
     cluster_by: Vec<spec::ObjectName>,
     options: Vec<Vec<(String, String)>>,
     table_properties: Vec<(String, String)>,
+    use_table_property_location: bool,
     table_comment: Option<String>,
     table_is_external: bool,
     sql_insert: bool,
@@ -213,6 +215,7 @@ impl WritePlanBuilder {
             cluster_by: vec![],
             options: vec![],
             table_properties: vec![],
+            use_table_property_location: false,
             table_comment: None,
             table_is_external: false,
             sql_insert: false,
@@ -290,6 +293,12 @@ impl WritePlanBuilder {
         self
     }
 
+    pub fn with_write_to_properties(mut self, properties: Vec<(String, String)>) -> Self {
+        self.table_properties = properties;
+        self.use_table_property_location = true;
+        self
+    }
+
     pub fn with_table_comment(mut self, comment: Option<String>) -> Self {
         self.table_comment = comment;
         self
@@ -298,6 +307,24 @@ impl WritePlanBuilder {
     pub fn with_table_is_external(mut self, is_external: bool) -> Self {
         self.table_is_external = is_external;
         self
+    }
+}
+
+fn same_write_location(format: &str, left: &str, right: &str) -> PlanResult<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    if format.eq_ignore_ascii_case("iceberg") {
+        let parse = |value: &str| {
+            parse_absolute_directory_url(value).ok_or_else(|| {
+                PlanError::invalid(format!(
+                    "Iceberg table location must be an absolute path or URL: {value}"
+                ))
+            })
+        };
+        Ok(parse(left)? == parse(right)?)
+    } else {
+        Ok(same_catalog_write_location(left, right)?)
     }
 }
 
@@ -319,7 +346,8 @@ impl PlanResolver<'_> {
             sort_by,
             cluster_by,
             options,
-            table_properties,
+            mut table_properties,
+            use_table_property_location,
             table_comment,
             table_is_external,
             sql_insert,
@@ -573,6 +601,7 @@ impl PlanResolver<'_> {
                         )
                         .await?;
                 } else {
+                    // Create or replace the table
                     let has_table_properties = !table_properties.is_empty();
                     let original_sink_options = matches!(
                         mode,
@@ -581,15 +610,7 @@ impl PlanResolver<'_> {
                         }
                     )
                     .then(|| sink_info.options.clone());
-                    let write_options_had_location =
-                        find_path_in_options(&sink_info.options).is_some();
-                    sink_info.options.insert(
-                        0,
-                        OptionLayer::TablePropertyList {
-                            items: table_properties,
-                        },
-                    );
-                    // Create or replace the table
+                    let is_replace = matches!(mode, WriteMode::Replace { .. });
                     if write_format.is_empty() {
                         if let Some(format) = info.as_ref().map(|x| &x.format) {
                             write_format = format.clone();
@@ -597,6 +618,32 @@ impl PlanResolver<'_> {
                             write_format = self.config.default_table_file_format.clone();
                         }
                     }
+                    let mut requested_location =
+                        find_write_option(&sink_info.options, "path").map(str::to_string);
+                    // Spark reserves the exact property "location". Lakehouse catalogs use it as a destination.
+                    if use_table_property_location
+                        && let Some(index) = table_properties
+                            .iter()
+                            .position(|(key, _)| key == "location")
+                    {
+                        let (_, location) = table_properties.remove(index);
+                        if is_lakehouse_format(&write_format) {
+                            requested_location.get_or_insert(location);
+                        }
+                    }
+                    if requested_location
+                        .as_ref()
+                        .is_some_and(|path| path.trim().is_empty())
+                    {
+                        return Err(PlanError::invalid("table path cannot be empty"));
+                    }
+                    let write_options_had_location = requested_location.is_some();
+                    sink_info.options.insert(
+                        0,
+                        OptionLayer::TablePropertyList {
+                            items: table_properties,
+                        },
+                    );
                     let catalog_table = info
                         .as_ref()
                         .and_then(|info| info.catalog_table.clone())
@@ -608,39 +655,26 @@ impl PlanResolver<'_> {
                                 .collect()
                         });
                     target_catalog_table = Some(catalog_table.clone());
-                    if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
-                        if write_format.eq_ignore_ascii_case("iceberg")
-                            && matches!(mode, WriteMode::Replace { .. })
-                            && let Some(requested) = find_path_in_options(&sink_info.options)
-                            && requested != *location
-                        {
-                            let parse_location = |value: &str| {
-                                parse_absolute_directory_url(value).ok_or_else(|| {
-                                    PlanError::invalid(format!(
-                                        "Iceberg table location must be an absolute path or URL: {value}"
-                                    ))
-                                })
-                            };
-                            if parse_location(&requested)? != parse_location(location)? {
+                    let table_location =
+                        if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
+                            if is_replace
+                                && let Some(requested) = requested_location
+                                && !same_write_location(&write_format, &requested, location)?
+                            {
                                 return Err(PlanError::unsupported(
-                                    "relocating an Iceberg table during replacement",
+                                    "relocating an existing table during replacement",
                                 ));
                             }
-                        }
-                        sink_info.options.push(OptionLayer::OptionList {
-                            items: vec![("path".to_string(), location.clone())],
-                        });
-                    } else {
-                        let default_target = spec::ObjectName::from(catalog_table.clone());
-                        let default_location =
-                            self.resolve_default_table_location(&default_target).await?;
-                        sink_info.options.insert(
-                            0,
-                            OptionLayer::OptionList {
-                                items: vec![("path".to_string(), default_location)],
-                            },
-                        );
-                    };
+                            location.clone()
+                        } else if let Some(requested) = requested_location {
+                            requested
+                        } else {
+                            let default_target = spec::ObjectName::from(catalog_table.clone());
+                            self.resolve_default_table_location(&default_target).await?
+                        };
+                    sink_info.options.push(OptionLayer::OptionList {
+                        items: vec![("path".to_string(), table_location.clone())],
+                    });
                     if sink_info
                         .partition_by
                         .iter()
@@ -651,7 +685,6 @@ impl PlanResolver<'_> {
                             "partition transforms are only supported for Iceberg tables",
                         ));
                     }
-                    let table_location = find_path_in_options(&sink_info.options);
                     let create_mode = match &mode {
                         WriteMode::Append { .. } => CreateTableMode::CreateIfNotExists,
                         WriteMode::Replace {
@@ -737,7 +770,7 @@ impl PlanResolver<'_> {
                         columns,
                         comment: table_comment,
                         constraints: vec![],
-                        location: table_location,
+                        location: Some(table_location),
                         format: write_format.clone(),
                         partition_by,
                         sort_by,
@@ -751,7 +784,6 @@ impl PlanResolver<'_> {
                         .ctx
                         .extension::<DataSourceRegistry>()?
                         .get_data_source_if_registered(&write_format)?;
-                    let is_replace = matches!(mode, WriteMode::Replace { .. });
                     if let Some(data_source) = data_source.as_ref() {
                         data_source.validate_write_options(
                             &self.ctx.state(),

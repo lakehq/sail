@@ -402,8 +402,10 @@ pub(crate) fn extract_base_listing_scope(table: &TableReference) -> Option<&str>
 }
 
 /// Normalizes a base listing-cache scope string strictly for invalidation equivalence matching,
-/// canonicalizing cloud scheme aliases and ASCII-lowercasing non-`memory:` authorities while
-/// keeping `memory:` authorities and session IDs case-sensitive.
+/// canonicalizing cloud scheme aliases (including Azure container-only and qualified schemes plus
+/// public Blob/DFS host aliases while preserving Fabric private-link endpoints) and
+/// ASCII-lowercasing non-`memory:` authorities while keeping `memory:` authorities and session IDs
+/// case-sensitive.
 pub(crate) fn invalidation_scope_key(base_scope: &str) -> Cow<'_, str> {
     if base_scope.starts_with("memory:") {
         return Cow::Borrowed(base_scope);
@@ -411,30 +413,90 @@ pub(crate) fn invalidation_scope_key(base_scope: &str) -> Cow<'_, str> {
     let Some((scheme, after_slashes)) = base_scope.split_once("://") else {
         return Cow::Borrowed(base_scope);
     };
-    let canonical = sail_common_datafusion::catalog::canonical_storage_scheme(scheme);
-    match after_slashes.split_once('/') {
-        Some((authority, tail)) => {
-            if canonical.as_ref() == scheme && !authority.bytes().any(|b| b.is_ascii_uppercase()) {
-                Cow::Borrowed(base_scope)
-            } else {
-                Cow::Owned(format!(
-                    "{canonical}://{}/{tail}",
-                    authority.to_ascii_lowercase()
-                ))
+    if scheme.eq_ignore_ascii_case("memory") {
+        return Cow::Owned(format!("memory://{after_slashes}"));
+    }
+    let (authority, tail) = match after_slashes.split_once('/') {
+        Some((authority, tail)) => (authority, Some(tail)),
+        None => (after_slashes, None),
+    };
+    let (userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((user, hp)) => (Some(user), hp),
+        None => (None, authority),
+    };
+    let username = userinfo.map_or("", |u| u.split_once(':').map_or(u, |(name, _)| name));
+    let canonical_scheme: Cow<'_, str> = if scheme.eq_ignore_ascii_case("s3")
+        || scheme.eq_ignore_ascii_case("s3a")
+        || scheme.eq_ignore_ascii_case("s3n")
+    {
+        Cow::Borrowed("s3")
+    } else if scheme.eq_ignore_ascii_case("gs") || scheme.eq_ignore_ascii_case("gcs") {
+        Cow::Borrowed("gs")
+    } else if scheme.eq_ignore_ascii_case("az")
+        || scheme.eq_ignore_ascii_case("abfs")
+        || scheme.eq_ignore_ascii_case("abfss")
+        || scheme.eq_ignore_ascii_case("wasb")
+        || scheme.eq_ignore_ascii_case("wasbs")
+        || ((scheme.eq_ignore_ascii_case("azure") || scheme.eq_ignore_ascii_case("adl"))
+            && username.is_empty())
+    {
+        Cow::Borrowed("az")
+    } else if scheme.bytes().all(|b| !b.is_ascii_uppercase()) {
+        Cow::Borrowed(scheme)
+    } else {
+        Cow::Owned(scheme.to_ascii_lowercase())
+    };
+    let rewritten_authority = if canonical_scheme.as_ref() == "https"
+        || (canonical_scheme.as_ref() == "az" && !username.is_empty())
+    {
+        let (host, port) = if host_port.starts_with('[') {
+            (host_port, None)
+        } else {
+            match host_port.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (host_port, None),
             }
+        };
+        let lower_host: Cow<'_, str> = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(host.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(host)
+        };
+        if let Some((account, domain)) = lower_host.split_once('.')
+            && let Some(service) = domain.strip_prefix("dfs.")
+            && matches!(service, "core.windows.net" | "fabric.microsoft.com")
+        {
+            let port_lower;
+            let (colon, port_str) = match port {
+                Some(p) => {
+                    port_lower = p.to_ascii_lowercase();
+                    (":", port_lower.as_str())
+                }
+                None => ("", ""),
+            };
+            Some(match userinfo {
+                Some(user) => format!(
+                    "{}@{account}.blob.{service}{colon}{port_str}",
+                    user.to_ascii_lowercase()
+                ),
+                None => format!("{account}.blob.{service}{colon}{port_str}"),
+            })
+        } else {
+            None
         }
-        None => {
-            if canonical.as_ref() == scheme
-                && !after_slashes.bytes().any(|b| b.is_ascii_uppercase())
-            {
-                Cow::Borrowed(base_scope)
-            } else {
-                Cow::Owned(format!(
-                    "{canonical}://{}",
-                    after_slashes.to_ascii_lowercase()
-                ))
-            }
-        }
+    } else {
+        None
+    };
+    if rewritten_authority.is_none()
+        && canonical_scheme.as_ref() == scheme
+        && !authority.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return Cow::Borrowed(base_scope);
+    }
+    let norm_authority = rewritten_authority.unwrap_or_else(|| authority.to_ascii_lowercase());
+    match tail {
+        Some(tail) => Cow::Owned(format!("{canonical_scheme}://{norm_authority}/{tail}")),
+        None => Cow::Owned(format!("{canonical_scheme}://{norm_authority}")),
     }
 }
 
@@ -2016,29 +2078,108 @@ mod tests {
         assert!(!cache.contains_key(&s3_subtree));
         assert!(cache.contains_key(&s3_sibling));
 
-        // Multi-target generic fallback across cloud scheme aliases + case-sensitive memory.
-        let abfs_hit = put_raw(
-            Some("abfs://Cont@Acct.dfs.core.windows.net/ vended 2:1:5.1"),
+        // Multi-target generic fallback across cloud scheme aliases, cross-scheme/DFS-vs-Blob
+        // Azure aliases, Fabric private-link non-collision, and case-sensitive memory.
+        let abfs_dfs_hit = put_raw(
+            Some("abfs://Cont@Acct.DFS.core.windows.net/ vended 2:1:5.1"),
             "dir/a",
         );
-        let wasb_hit = put_raw(Some("wasb://Cont@Acct.blob.core.windows.net/"), "dir/b");
+        let wasb_blob_hit = put_raw(Some("wasb://Cont@Acct.blob.core.windows.net/"), "dir/a");
+        let azure_cont_hit = put_raw(Some("azure://Cont/"), "dir/b");
+        let https_blob_hit = put_raw(
+            Some("https://acct.blob.fabric.microsoft.com/"),
+            "cont/dir/d",
+        );
+        let fabric_plink_blob = put_raw(
+            Some("https://workspace.z28.blob.fabric.microsoft.com/"),
+            "cont/dir/e",
+        );
         let gs_hit = put_raw(Some("gs://GCS-Bucket/ vended 3:1:1.1"), "dir/c");
 
         drop(ListingCacheInvalidation::for_locations(
             &ctx,
             [
-                "abfss://cont@acct.dfs.core.windows.net/dir/a",
-                "wasbs://cont@acct.blob.core.windows.net/dir/b",
+                "wasbs://cont@acct.blob.core.windows.net/dir/a",
+                "abfss://cont/dir/b",
                 "gcs://gcs-bucket/dir/c",
+                "https://acct.dfs.fabric.microsoft.com/cont/dir/d",
+                "https://workspace.z28.dfs.fabric.microsoft.com/cont/dir/e",
                 "memory://StoreA/t1",
             ],
         ));
-        assert!(!cache.contains_key(&abfs_hit));
-        assert!(!cache.contains_key(&wasb_hit));
+        assert!(!cache.contains_key(&abfs_dfs_hit));
+        assert!(!cache.contains_key(&wasb_blob_hit));
+        assert!(!cache.contains_key(&azure_cont_hit));
+        assert!(!cache.contains_key(&https_blob_hit));
+        assert!(cache.contains_key(&fabric_plink_blob));
         assert!(!cache.contains_key(&gs_hit));
         assert!(!cache.contains_key(&mem_upper));
         assert!(cache.contains_key(&mem_lower));
         assert!(cache.contains_key(&mem_other_sess));
         Ok(())
+    }
+
+    #[test]
+    fn invalidation_scope_key_aligns_azure_aliases_and_preserves_borrowed_fast_paths() {
+        for borrowed in [
+            "memory://StoreA/ session s1",
+            "s3://my-bucket/",
+            "gs://my-gcs/",
+            "file:///",
+            "az://container/",
+            "az://cont@acct.blob.core.windows.net/",
+            "https://acct.blob.core.windows.net/",
+            "https://workspace.z28.dfs.fabric.microsoft.com/",
+        ] {
+            assert!(
+                matches!(invalidation_scope_key(borrowed), Cow::Borrowed(s) if s == borrowed),
+                "expected Cow::Borrowed for {borrowed}"
+            );
+        }
+
+        // Container-only Azure aliases (without userinfo@) normalize to `az://<container>/`.
+        for scheme in ["az", "azure", "adl", "abfs", "abfss", "wasb", "wasbs"] {
+            assert_eq!(
+                invalidation_scope_key(&format!("{scheme}://Container/")).as_ref(),
+                "az://container/"
+            );
+        }
+        // `azure://` and `adl://` with non-empty `userinfo@` do not collapse to `az://`.
+        assert_eq!(
+            invalidation_scope_key("azure://user@acct.dfs.core.windows.net/").as_ref(),
+            "azure://user@acct.dfs.core.windows.net/"
+        );
+        assert_eq!(
+            invalidation_scope_key("adl://user@acct.dfs.core.windows.net/").as_ref(),
+            "adl://user@acct.dfs.core.windows.net/"
+        );
+
+        // Public Azure & Fabric DFS vs Blob hostnames normalize identically across schemes/cases.
+        for service in ["core.windows.net", "fabric.microsoft.com"] {
+            let expected_az = format!("az://cont@acct.blob.{service}/");
+            for raw in [
+                format!("az://Cont@Acct.DFS.{service}/"),
+                format!("abfs://Cont@Acct.DFS.{service}/"),
+                format!("abfss://cont@acct.dfs.{service}/"),
+                format!("wasb://Cont@Acct.blob.{service}/"),
+                format!("wasbs://cont@acct.dfs.{service}/"),
+            ] {
+                assert_eq!(invalidation_scope_key(&raw).as_ref(), expected_az);
+            }
+            assert_eq!(
+                invalidation_scope_key(&format!("https://Acct.DFS.{service}/")).as_ref(),
+                format!("https://acct.blob.{service}/")
+            );
+        }
+
+        // Fabric private links preserve `.dfs.` vs `.blob.` distinctness.
+        assert_ne!(
+            invalidation_scope_key("https://workspace.z28.dfs.fabric.microsoft.com/"),
+            invalidation_scope_key("https://workspace.z28.blob.fabric.microsoft.com/")
+        );
+        assert_ne!(
+            invalidation_scope_key("abfs://cont@workspace.z28.dfs.fabric.microsoft.com/"),
+            invalidation_scope_key("az://cont@workspace.z28.blob.fabric.microsoft.com/")
+        );
     }
 }

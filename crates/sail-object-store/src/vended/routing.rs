@@ -748,6 +748,12 @@ impl PrefixRoutingObjectStore {
         (Arc::clone(&self.default), self.default_multipart.clone())
     }
 
+    /// Returns whether any read or write prefix routes are currently installed.
+    pub(super) fn has_routes(&self) -> bool {
+        let routes = read_unpoisoned(&self.routes);
+        !routes.read.is_empty() || !routes.write.is_empty()
+    }
+
     /// Returns the [`MultipartStore`] active for writes under `path`, or `None` when
     /// the resolved route (or default store) does not support multipart uploads.
     pub(crate) fn multipart_for_path(&self, path: &Path) -> Option<Arc<dyn MultipartStore>> {

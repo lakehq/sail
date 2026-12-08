@@ -182,6 +182,17 @@ impl VendedObjectStores {
         self.routes_version.load(Ordering::Acquire)
     }
 
+    /// Returns whether a prefix-routing object store with active routes is installed for
+    /// `url`'s canonical scheme and verbatim authority in this session.
+    pub fn has_routing_store(&self, url: &Url) -> bool {
+        if self.routes_version() == 0 {
+            return false;
+        }
+        read_unpoisoned(&self.stores)
+            .get_by_url(url)
+            .is_some_and(|store| store.has_routes())
+    }
+
     /// Atomically captures the session `policy_version`, read cache isolation policy, and
     /// optional cold uninitialized route token for `path` under `url` in a single lock pass.
     pub fn read_route_cache_snapshot(

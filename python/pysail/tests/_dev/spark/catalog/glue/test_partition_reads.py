@@ -1036,6 +1036,122 @@ def test_read_csv_rejects_unsupported_skip_header_line_count(spark, moto_endpoin
         spark.sql(f"DROP TABLE IF EXISTS test_db.{part_table_name}")
 
 
+@pytest.mark.parametrize("table_parameters", [{}, {"classification": "json"}], ids=["unclassified", "stale_table_hint"])
+def test_spark_parquet_partition_classification_with_sequencefile_descriptor(
+    spark, moto_endpoint, tmp_path, table_parameters
+):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "classified_parquet_partition"
+    part_dir = tmp_path / "p=1"
+    part_dir.mkdir()
+    pq.write_table(pa.table({"id": [42]}), part_dir / "data.parquet")
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"spark.sql.sources.provider": "parquet", **table_parameters},
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+            "StorageDescriptor": {
+                "Columns": [{"Name": "id", "Type": "bigint"}],
+                "Location": tmp_path.as_uri(),
+                "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+                "SerdeInfo": {"SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe"},
+            },
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["1"],
+                "Parameters": {"classification": "parquet"},
+                "StorageDescriptor": {
+                    "Location": str(part_dir),
+                    "InputFormat": "org.apache.hadoop.mapred.SequenceFileInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat",
+                    "SerdeInfo": {"SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"},
+                },
+            },
+        )
+        table = spark.table(f"test_db.{name}")
+        assert table.collect() == [(42, 1)]
+        assert table.where("p = 1").collect() == [(42, 1)]
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
+@pytest.mark.parametrize(
+    "table_parameters", [{}, {"classification": "parquet"}], ids=["unclassified", "stale_table_hint"]
+)
+def test_read_spark_json_table_with_sequence_file_placeholder_serde(spark, moto_endpoint, tmp_path, table_parameters):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "spark_json_sequence_file_placeholder"
+    part_dir = tmp_path / "p=1"
+    part_dir.mkdir(parents=True)
+    (part_dir / "data.json").write_text('{"value": "one"}\n')
+
+    sd = {
+        "Columns": [{"Name": "value", "Type": "string"}],
+        "Location": tmp_path.as_uri(),
+        "InputFormat": "org.apache.hadoop.mapred.SequenceFileInputFormat",
+        "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat",
+        "SerdeInfo": {
+            "SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+            "Parameters": {"path": tmp_path.as_uri()},
+        },
+    }
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"spark.sql.sources.provider": "json", **table_parameters},
+            "StorageDescriptor": sd,
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+        },
+    )
+    try:
+        part_sd = {
+            **sd,
+            "Location": f"file://{part_dir}",
+            "OutputFormat": "org.apache.hadoop.mapred.SequenceFileOutputFormat",
+        }
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={"Values": ["1"], "StorageDescriptor": part_sd},
+        )
+        text_dir = tmp_path / "p=3"
+        text_dir.mkdir()
+        (text_dir / "data.txt").write_text("plain text\n")
+        text_sd = {
+            **sd,
+            "Location": f"file://{text_dir}",
+            "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+            "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+        }
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={"Values": ["3"], "StorageDescriptor": text_sd},
+        )
+        table = spark.table(f"test_db.{name}")
+        assert sorted(table.collect()) == [("one", 1), ("plain text", 3)]
+        assert table.where("p = 3").collect() == [("plain text", 3)]
+
+        spark.sql(f"INSERT INTO test_db.{name} VALUES ('two', 1), ('three', 2)")  # noqa: S608
+        assert sorted(spark.table(f"test_db.{name}").collect()) == [
+            ("one", 1),
+            ("plain text", 3),
+            ("three", 2),
+            ("two", 1),
+        ]
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
 _ICEBERG_REST_IMAGE = "apache/iceberg-rest-fixture:1.10.1"
 _ACCESS_DELEGATION_HEADER = "X-Iceberg-Access-Delegation"
 _STRIP_STORAGE_PREFIXES = ("s3.", "client.", "io-impl")
