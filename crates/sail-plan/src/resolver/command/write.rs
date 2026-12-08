@@ -639,12 +639,6 @@ impl PlanResolver<'_> {
                     }
                     let mut requested_location =
                         find_write_option(&sink_info.options, "path").map(str::to_string);
-                    if requested_location
-                        .as_ref()
-                        .is_some_and(|path| path.trim().is_empty())
-                    {
-                        return Err(PlanError::invalid("table path cannot be empty"));
-                    }
                     // Spark reserves the exact property "location". Lakehouse catalogs use it as a destination.
                     if use_table_property_location
                         && let Some(index) = table_properties
@@ -652,12 +646,15 @@ impl PlanResolver<'_> {
                             .position(|(key, _)| key == "location")
                     {
                         let (_, location) = table_properties.remove(index);
-                        if is_lakehouse_format(&write_format)
-                            && requested_location.is_none()
-                            && !location.trim().is_empty()
-                        {
-                            requested_location = Some(location);
+                        if is_lakehouse_format(&write_format) {
+                            requested_location.get_or_insert(location);
                         }
+                    }
+                    if requested_location
+                        .as_ref()
+                        .is_some_and(|path| path.trim().is_empty())
+                    {
+                        return Err(PlanError::invalid("table path cannot be empty"));
                     }
                     let write_options_had_location = requested_location.is_some();
                     sink_info.options.insert(

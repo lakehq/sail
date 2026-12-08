@@ -773,10 +773,13 @@ def test_dynamic_partition_overwrite_glue_catalog(
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.parametrize("use_path_option", [False, True], ids=["location_property", "path_option_wins"])
 def test_write_to_table_property_location_glue_iceberg(
     spark: SparkSession,
     moto_endpoint: str,
     tmp_path: Path,
+    *,
+    use_path_option: bool,
 ) -> None:
     """The reserved location sets the Glue Iceberg destination. Other properties remain metadata."""
     table_name = "write_to_prop_loc"
@@ -785,7 +788,15 @@ def test_write_to_table_property_location_glue_iceberg(
     spark.sql(f"DROP TABLE IF EXISTS {table}")
     try:
         df = spark.createDataFrame([(1, "a"), (2, "b")], "id INT, name STRING")
-        writer = df.writeTo(table).using("iceberg").tableProperty("location", location)
+        empty = df.writeTo(table).using("iceberg").tableProperty("location", "")
+        with pytest.raises(Exception, match="table path cannot be empty"):
+            empty.create()
+        assert not spark.catalog.tableExists(table)
+        writer = df.writeTo(table).using("iceberg")
+        if use_path_option:
+            writer = writer.option("path", location).tableProperty("location", "")
+        else:
+            writer = writer.tableProperty("location", location)
         writer = writer.tableProperty("path", "annotation")
         writer.tableProperty("custom.owner", "sail").create()
 
@@ -799,6 +810,9 @@ def test_write_to_table_property_location_glue_iceberg(
         assert params.get("custom.owner") == "sail", params
         assert "location" not in params, params
         assert metadata["properties"]["path"] == params["path"] == "annotation"
+        with pytest.raises(Exception, match="table path cannot be empty"):
+            empty.replace()
+        assert _metadata_location(moto_endpoint, "test_db", table_name) == metadata_location
         assert sorted(spark.table(table).collect()) == [(1, "a"), (2, "b")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
