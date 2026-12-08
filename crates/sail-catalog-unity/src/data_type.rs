@@ -517,8 +517,13 @@ pub(crate) fn unity_type_to_data_type(
                     && precision > 0
                 {
                     Ok(DataType::Decimal128(precision as u8, scale as i8))
-                } else {
+                } else if type_text.as_deref().is_some_and(|text| text.contains('(')) {
                     parse_from_text_or_json(type_text, type_json)
+                } else if let Some(json) = type_json {
+                    parse_unity_type_json(&json)
+                        .or_else(|_| parse_from_text_or_json(type_text, None))
+                } else {
+                    parse_from_text_or_json(type_text, None)
                 }
             }
             r#gen::ColumnTypeName::Interval => {
@@ -868,9 +873,9 @@ pub(crate) fn parse_complex_type_from_json_object(
 
             Ok(DataType::Struct(Fields::from(fields)))
         }
-        _ => Err(CatalogError::InvalidArgument(format!(
-            "Unsupported complex type: {type_field}"
-        ))),
+        _ => parse_simple_type_from_string(&type_field).map_err(|_| {
+            CatalogError::InvalidArgument(format!("Unsupported complex type: {type_field}"))
+        }),
     }
 }
 
@@ -1007,7 +1012,7 @@ mod tests {
         );
         assert_eq!(
             unity_type_to_data_type(
-                Some(fallback_dec),
+                Some(fallback_dec.clone()),
                 Some(r#"{"name":"price","type":"decimal(12,3)"}"#.to_string()),
                 Some("decimal(12,3)".to_string()),
                 Some(0),
@@ -1015,6 +1020,28 @@ mod tests {
                 None,
             )?,
             DataType::Decimal128(12, 3)
+        );
+        assert_eq!(
+            unity_type_to_data_type(
+                Some(fallback_dec.clone()),
+                Some(r#"{"name":"price","type":"decimal(18,4)"}"#.to_string()),
+                Some("decimal".to_string()),
+                Some(0),
+                Some(0),
+                None,
+            )?,
+            DataType::Decimal128(18, 4)
+        );
+        assert_eq!(
+            unity_type_to_data_type(
+                Some(fallback_dec),
+                Some(r#"{"type":{"type":"decimal","precision":18,"scale":4}}"#.to_string()),
+                Some("decimal".to_string()),
+                Some(0),
+                Some(0),
+                None,
+            )?,
+            DataType::Decimal128(18, 4)
         );
 
         assert_eq!(
