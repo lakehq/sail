@@ -597,6 +597,12 @@ where
     let Some(info) = load_catalog_managed_delta_bootstrap_info(ctx, catalog_table).await? else {
         return Ok(false);
     };
+    if info.columns.is_empty() {
+        return Err(DataFusionError::Plan(
+            "Cannot bootstrap catalog-managed Delta table without catalog column metadata"
+                .to_string(),
+        ));
+    }
     let (actions, operation) = catalog_managed_bootstrap_actions(info, table_url)?;
     let commit_properties = CommitProperties::from_session_config(&ctx.session_config())?;
     CommitBuilder::from(commit_properties)
