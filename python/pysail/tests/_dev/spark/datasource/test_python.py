@@ -1441,11 +1441,17 @@ def test_python_write_abort_on_failure(spark, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "write_to",
-    [False, pytest.param(True, marks=pytest.mark.spark(skip_if_jvm=True, reason="Checks Sail catalog write options"))],
-    ids=["save", "write_to"],
+    "path_property",
+    [
+        None,
+        pytest.param("PATH", marks=pytest.mark.spark(skip_if_jvm=True, reason="Checks Sail catalog write options")),
+        pytest.param(
+            "option.PATH", marks=pytest.mark.spark(skip_if_jvm=True, reason="Checks Sail catalog write options")
+        ),
+    ],
+    ids=["save", "write_to_path_property", "write_to_encoded_path_property"],
 )
-def test_python_write_save_path_passed(spark, tmp_path, write_to):
+def test_python_write_save_path_passed(spark, tmp_path, path_property):
     """The Python writer receives the resolved destination in its path option."""
     from pyspark.sql.datasource import DataSource, DataSourceReader, DataSourceWriter, InputPartition
 
@@ -1496,7 +1502,7 @@ def test_python_write_save_path_passed(spark, tmp_path, write_to):
 
     df = spark.createDataFrame([("row",)], "seen_path STRING")
     path = str(tmp_path / "data")
-    if write_to:
+    if path_property is not None:
         table = f"path_check_{uuid4().hex}"
         try:
             (
@@ -1504,7 +1510,7 @@ def test_python_write_save_path_passed(spark, tmp_path, write_to):
                 .using("path_check")
                 .option("state_path", str(state_path))
                 .option("location", path)
-                .tableProperty("PATH", "annotation")
+                .tableProperty(path_property, "annotation")
                 .create()
             )
             assert _read_test_state(state_path)["received_options"]["path"] == path
@@ -1516,7 +1522,7 @@ def test_python_write_save_path_passed(spark, tmp_path, write_to):
         assert _read_test_state(state_path)["received_options"]["path"] == path
 
 
-def test_python_read_load_path_passed(spark):
+def test_python_read_load_path_passed(spark, tmp_path):
     """Test that `.load("/my/path")` passes the path to DataSource via options["path"]."""
     import pyarrow as pa
     from pyspark.sql.datasource import DataSource, DataSourceReader, InputPartition
@@ -1550,6 +1556,15 @@ def test_python_read_load_path_passed(spark):
     # An explicit option keeps precedence over the positional path.
     rows = spark.read.format("load_path_check").option("path", "/explicit").load("/positional").collect()
     assert [row.path for row in rows] == ["/explicit"]
+
+    # SQL tables can store their provider path as an encoded catalog option.
+    table = f"load_path_check_{uuid4().hex}"
+    path = tmp_path.as_uri()
+    try:
+        spark.sql(f"CREATE TABLE {table} (path STRING) USING load_path_check OPTIONS (path '{path}')")
+        assert spark.table(table).collect() == [(path,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
 def test_python_write_commit_failure_triggers_abort(spark, tmp_path):
