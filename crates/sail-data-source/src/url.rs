@@ -8,12 +8,16 @@ use chumsky::prelude::{any, choice, end, just, none_of, recursive};
 use chumsky::{IterParser, Parser};
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::execution::cache::TableScopedPath;
+use datafusion::execution::cache::cache_manager::CachedFileList;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_datafusion_err, plan_err};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use glob::Pattern;
 use log::debug;
 use object_store::ObjectStoreExt;
 use percent_encoding::{percent_decode, percent_encode_byte};
+use sail_cache::file_listing_cache::MokaFileListingCache;
+use sail_cache::scope::listing_table_ref;
 use sail_common_datafusion::utils::items::ItemTaker;
 use url::Url;
 
@@ -832,49 +836,63 @@ async fn resolve_read_urls_with_syntax(
     expand_input_globs: bool,
     syntax: ReadPathSyntax,
 ) -> Result<Vec<Vec<ListingTableUrl>>> {
+    let meta_fetch_concurrency: usize =
+        ctx.config_options().execution.meta_fetch_concurrency.into();
+    let resolved: Vec<(bool, Vec<ListingTableUrl>)> = stream::iter(paths)
+        .map(|path| async move {
+            let mut matches = vec![];
+            let input = GlobUrl::parse_with_syntax(&path, syntax)?;
+            for url in input.urls {
+                let url = rewrite_directory_url(url, ctx).await?;
+                if expand_input_globs && let Some(pattern) = url.glob {
+                    matches.extend(expand_listing_roots(ctx, url.base, &pattern).await?);
+                } else {
+                    let url: ListingTableUrl = if expand_input_globs {
+                        url
+                    } else {
+                        attach_default_glob(url)?
+                    }
+                    .try_into()?;
+                    // Missing brace alternatives can be skipped as long as the input has a match.
+                    if expand_input_globs
+                        && url.is_collection()
+                        && !directory_exists(ctx, &url).await?
+                    {
+                        continue;
+                    }
+                    matches.push(url);
+                }
+            }
+            if expand_input_globs {
+                if matches.is_empty() {
+                    return plan_err!("[PATH_NOT_FOUND] Path does not exist: {path}");
+                }
+                matches.retain(|url| {
+                    !url.prefix()
+                        .parts()
+                        .any(|part| part.as_ref() == "_spark_metadata")
+                });
+                // Hadoop sorts globStatus results across all brace alternatives of one input.
+                matches.sort_by_cached_key(|url| {
+                    (
+                        hadoop_path_sort_key(url.prefix().as_ref()),
+                        url.is_collection(),
+                    )
+                });
+                matches.dedup_by(|a, b| a.as_str() == b.as_str());
+            }
+            Ok((input.is_glob, matches))
+        })
+        .buffered(meta_fetch_concurrency)
+        .try_collect()
+        .await?;
+
     let mut urls = vec![];
     let mut literal_inputs = vec![];
-    for path in paths {
-        let mut matches = vec![];
-        let input = GlobUrl::parse_with_syntax(&path, syntax)?;
-        for url in input.urls {
-            let url = rewrite_directory_url(url, ctx).await?;
-            if expand_input_globs && let Some(pattern) = url.glob {
-                matches.extend(expand_listing_roots(ctx, url.base, &pattern).await?);
-            } else {
-                let url: ListingTableUrl = if expand_input_globs {
-                    url
-                } else {
-                    attach_default_glob(url)?
-                }
-                .try_into()?;
-                // Missing brace alternatives can be skipped as long as the input has a match.
-                if expand_input_globs && url.is_collection() && !directory_exists(ctx, &url).await?
-                {
-                    continue;
-                }
-                matches.push(url);
-            }
-        }
+    for (is_glob, matches) in resolved {
         if expand_input_globs {
-            if matches.is_empty() {
-                return plan_err!("[PATH_NOT_FOUND] Path does not exist: {path}");
-            }
-            matches.retain(|url| {
-                !url.prefix()
-                    .parts()
-                    .any(|part| part.as_ref() == "_spark_metadata")
-            });
-            // Hadoop sorts globStatus results across all brace alternatives of one input.
-            matches.sort_by_cached_key(|url| {
-                (
-                    hadoop_path_sort_key(url.prefix().as_ref()),
-                    url.is_collection(),
-                )
-            });
-            matches.dedup_by(|a, b| a.as_str() == b.as_str());
             // Spark visits glob inputs first, keeping caller order within each group.
-            if input.is_glob {
+            if is_glob {
                 urls.push(matches);
             } else {
                 literal_inputs.push(matches);
@@ -1184,8 +1202,45 @@ pub async fn rewrite_directory_url(mut url: GlobUrl, session: &dyn Session) -> R
     let store = session.runtime_env().object_store(&url)?;
     let path =
         object_store::path::Path::from_url_path(url.base.path()).map_err(DataFusionError::from)?;
+    let cache = session.runtime_env().cache_manager.get_list_files_cache();
+    let cache_key = cache.as_ref().and_then(|_| {
+        ListingTableUrl::try_new(url.base.clone(), None)
+            .ok()
+            .filter(|listing_url| !listing_url.is_collection())
+            .map(|listing_url| TableScopedPath {
+                table: Some(listing_table_ref(&listing_url, session.session_id())),
+                path: path.clone(),
+            })
+    });
+    if let (Some(cache), Some(key)) = (&cache, &cache_key)
+        && cache.get(key).is_some()
+    {
+        return Ok(url);
+    }
+    let moka_fill = cache.as_ref().and_then(|cache| {
+        session
+            .config()
+            .get_extension::<MokaFileListingCache>()
+            .filter(|moka| {
+                std::ptr::addr_eq(std::sync::Arc::as_ptr(moka), std::sync::Arc::as_ptr(cache))
+            })
+            .map(|moka| {
+                let generation = moka.generation();
+                (moka, generation)
+            })
+    });
     match store.head(&path).await {
-        Ok(_) => Ok(url),
+        Ok(meta) => {
+            if let (Some(cache), Some(key)) = (cache, cache_key) {
+                let cached = CachedFileList::new(vec![meta]);
+                if let Some((moka, generation)) = moka_fill {
+                    moka.put_if_generation(generation, &key, cached);
+                } else {
+                    cache.put(&key, cached);
+                }
+            }
+            Ok(url)
+        }
         Err(object_store::Error::NotFound { .. }) => {
             let mut url = url;
             // The object at the path does not exist, so we treat it as a directory.

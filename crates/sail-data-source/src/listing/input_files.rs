@@ -7,7 +7,7 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::expr_rewriter::unnormalize_cols;
 use datafusion::prelude::SessionContext;
 use datafusion_common::{DataFusionError, Result};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use url::Url;
 
 use crate::listing::registered::RegisteredTableSource;
@@ -33,6 +33,10 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
     // List each path with the same options once, even when a scan is repeated.
     let mut listed = HashSet::new();
 
+    let meta_fetch_concurrency: usize =
+        state.config_options().execution.meta_fetch_concurrency.into();
+    let mut tasks = Vec::new();
+
     for (source, filters) in scans {
         let source = if let Some(registered) = source.downcast_ref::<RegisteredTableSource>() {
             let Some(resolved) = registered.resolve(&state, &filters).await? else {
@@ -46,14 +50,15 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
             continue;
         };
         let config = source.config();
-        let path_glob_filter = config.path_glob_filter.as_ref();
+        let path_glob_filter = config.path_glob_filter.clone();
         let direct_only = config.direct_files_only();
+        let partition_directories_only = config.partition_directories_only;
         for (table_path, values) in &config.table_paths {
             if !listed.insert((
                 table_path.as_str().to_string(),
-                path_glob_filter.map(|filter| filter.as_str().to_string()),
+                path_glob_filter.as_ref().map(|filter| filter.as_str().to_string()),
                 direct_only,
-                config.partition_directories_only,
+                partition_directories_only,
                 values.is_some(),
             )) {
                 continue;
@@ -61,35 +66,21 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
             let store = ctx.runtime_env().object_store(table_path)?;
             let base = Url::parse(table_path.object_store().as_str())
                 .map_err(|e| DataFusionError::Internal(format!("invalid object store URL: {e}")))?;
-            let metas = if values.is_some() {
-                list_partition_files(table_path, store.as_ref(), path_glob_filter).await?
-            } else {
-                list_all_files(
-                    table_path,
-                    &state,
-                    store.as_ref(),
-                    path_glob_filter,
-                    config.partition_directories_only,
-                )
-                .await?
-            }
-            .try_collect::<Vec<_>>()
-            .await?;
-            for meta in metas {
-                if direct_only && !is_direct_input(table_path, &meta.location) {
-                    continue;
-                }
-                // Percent-encode the path, as Spark returns encoded URIs.
-                let mut uri = base.clone();
-                uri.path_segments_mut()
-                    .map_err(|()| {
-                        DataFusionError::Internal("object store URL cannot be a base".to_string())
-                    })?
-                    .clear()
-                    .extend(meta.location.parts().map(|part| part.as_ref().to_string()));
-                files.push(uri.to_string());
-            }
+            tasks.push((
+                table_path.clone(),
+                values.is_some(),
+                store,
+                base,
+                path_glob_filter.clone(),
+                direct_only,
+                partition_directories_only,
+            ));
         }
+    }
+
+    let listed_groups = list_input_tasks(tasks, state, meta_fetch_concurrency).await?;
+    for group in listed_groups {
+        files.extend(group);
     }
 
     // Deduplicate, matching Spark's semantics.
@@ -97,4 +88,76 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
     files.dedup();
 
     Ok(files)
+}
+
+#[allow(clippy::type_complexity)]
+async fn list_input_tasks(
+    tasks: Vec<(
+        datafusion_datasource::ListingTableUrl,
+        bool,
+        std::sync::Arc<dyn object_store::ObjectStore>,
+        Url,
+        Option<crate::url::PathGlobFilter>,
+        bool,
+        bool,
+    )>,
+    state: datafusion::execution::SessionState,
+    concurrency: usize,
+) -> Result<Vec<Vec<String>>> {
+    let state = std::sync::Arc::new(state);
+    let futs: Vec<futures::future::BoxFuture<'static, Result<Vec<String>>>> = tasks
+        .into_iter()
+        .map(
+            |(
+                table_path,
+                is_registered,
+                store,
+                base,
+                path_glob_filter,
+                direct_only,
+                partition_directories_only,
+            )| {
+                let state = std::sync::Arc::clone(&state);
+                Box::pin(async move {
+                    let metas = if is_registered {
+                        list_partition_files(&table_path, store.as_ref(), path_glob_filter.as_ref())
+                            .await?
+                    } else {
+                        list_all_files(
+                            &table_path,
+                            state.as_ref(),
+                            store.as_ref(),
+                            path_glob_filter.as_ref(),
+                            partition_directories_only,
+                        )
+                        .await?
+                    }
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                    let mut group_files = Vec::with_capacity(metas.len());
+                    for meta in metas {
+                        if direct_only && !is_direct_input(&table_path, &meta.location) {
+                            continue;
+                        }
+                        // Percent-encode the path, as Spark returns encoded URIs.
+                        let mut uri = base.clone();
+                        uri.path_segments_mut()
+                            .map_err(|()| {
+                                DataFusionError::Internal(
+                                    "object store URL cannot be a base".to_string(),
+                                )
+                            })?
+                            .clear()
+                            .extend(meta.location.parts().map(|part| part.as_ref().to_string()));
+                        group_files.push(uri.to_string());
+                    }
+                    Ok(group_files)
+                }) as futures::future::BoxFuture<'static, Result<Vec<String>>>
+            },
+        )
+        .collect();
+    stream::iter(futs)
+        .buffered(concurrency)
+        .try_collect()
+        .await
 }

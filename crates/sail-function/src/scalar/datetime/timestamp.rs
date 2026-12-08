@@ -96,10 +96,69 @@ fn local_timestamp_micros(
     )
 }
 
+enum FixedDateTimePattern {
+    /// `yyyy/MM/dd HH:mm:ss` or `yyyy-MM-dd HH:mm:ss`
+    YmdHms { date_sep: u8 },
+}
+
+impl FixedDateTimePattern {
+    fn from_format(format: &str) -> Option<Self> {
+        match format {
+            "yyyy/MM/dd HH:mm:ss" => Some(Self::YmdHms { date_sep: b'/' }),
+            "yyyy-MM-dd HH:mm:ss" => Some(Self::YmdHms { date_sep: b'-' }),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn parse_local_micros(&self, value: &str) -> Option<i64> {
+        let bytes = value.as_bytes();
+        match *self {
+            Self::YmdHms { date_sep } => {
+                if bytes.len() != 19
+                    || bytes[4] != date_sep
+                    || bytes[7] != date_sep
+                    || bytes[10] != b' '
+                    || bytes[13] != b':'
+                    || bytes[16] != b':'
+                {
+                    return None;
+                }
+                let year = parse_4_digits(&bytes[0..4])? as i64;
+                let month = parse_2_digits(&bytes[5..7])?;
+                let day = parse_2_digits(&bytes[8..10])?;
+                let hour = parse_2_digits(&bytes[11..13])?;
+                let minute = parse_2_digits(&bytes[14..16])?;
+                let second = parse_2_digits(&bytes[17..19])?;
+                let micros = local_timestamp_micros(year, month, day, hour, minute, second, 0)?;
+                i64::try_from(micros).ok()
+            }
+        }
+    }
+}
+
+#[inline]
+fn parse_2_digits(b: &[u8]) -> Option<u32> {
+    let d0 = b[0].wrapping_sub(b'0');
+    let d1 = b[1].wrapping_sub(b'0');
+    if d0 <= 9 && d1 <= 9 {
+        Some(u32::from(d0) * 10 + u32::from(d1))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_4_digits(b: &[u8]) -> Option<u32> {
+    let hi = parse_2_digits(&b[0..2])?;
+    let lo = parse_2_digits(&b[2..4])?;
+    Some(hi * 100 + lo)
+}
+
 enum ScalarFormat {
     Omitted,
     Null,
-    Format(DateTimeFormat),
+    Format(DateTimeFormat, Option<FixedDateTimePattern>),
 }
 
 impl TimestampParser {
@@ -107,10 +166,11 @@ impl TimestampParser {
         parse_timestamp_string(value).is_some_and(|parsed| parsed.timezone.is_some())
     }
 
-    fn formatted_string_to_microseconds(
+    fn formatted_string_to_microseconds_with_zone(
         &self,
         value: &str,
         format: &DateTimeFormat,
+        default_zone: Option<&SparkZone>,
         is_try: bool,
     ) -> Result<Option<i64>> {
         let parsed = match format.parse_datetime_value(value) {
@@ -128,15 +188,27 @@ impl TimestampParser {
                         .map(|x| x.to_utc())
                         .ok_or_else(|| exec_datafusion_err!("cannot apply parsed offset"))?
                 } else {
-                    let timezone_name = parsed.timezone.as_deref().unwrap_or(default_timezone);
-                    let timezone = match SparkZone::parse(timezone_name) {
-                        Ok(v) => v,
-                        Err(_e) if is_try => return Ok(None),
-                        Err(e) => return Err(e),
+                    let owned_zone;
+                    let timezone = if let Some(tz_name) = parsed.timezone.as_deref() {
+                        owned_zone = match SparkZone::parse(tz_name) {
+                            Ok(v) => v,
+                            Err(_e) if is_try => return Ok(None),
+                            Err(e) => return Err(e),
+                        };
+                        &owned_zone
+                    } else if let Some(zone) = default_zone {
+                        zone
+                    } else {
+                        owned_zone = match SparkZone::parse(default_timezone) {
+                            Ok(v) => v,
+                            Err(_e) if is_try => return Ok(None),
+                            Err(e) => return Err(e),
+                        };
+                        &owned_zone
                     };
                     let localized = match timezone {
-                        SparkZone::Fixed(zone) => localize_with_fallback(&zone, &parsed.datetime),
-                        SparkZone::Named(zone) => localize_with_fallback(&zone, &parsed.datetime),
+                        SparkZone::Fixed(zone) => localize_with_fallback(zone, &parsed.datetime),
+                        SparkZone::Named(zone) => localize_with_fallback(zone, &parsed.datetime),
                     };
                     match localized {
                         Ok(v) => v,
@@ -152,15 +224,41 @@ impl TimestampParser {
         }
     }
 
-    fn string_to_microseconds(&self, value: &str, safe: bool) -> Result<Option<i64>> {
-        match self.parse_unformatted(value) {
+    fn formatted_string_to_microseconds(
+        &self,
+        value: &str,
+        format: &DateTimeFormat,
+        is_try: bool,
+    ) -> Result<Option<i64>> {
+        self.formatted_string_to_microseconds_with_zone(value, format, None, is_try)
+    }
+
+    fn string_to_microseconds_with_zone(
+        &self,
+        value: &str,
+        default_zone: Option<&SparkZone>,
+        safe: bool,
+    ) -> Result<Option<i64>> {
+        match self.parse_unformatted_with_zone(value, default_zone) {
             Ok(value) => Ok(Some(value)),
             Err(_error) if safe => Ok(None),
             Err(error) => Err(error),
         }
     }
 
+    fn string_to_microseconds(&self, value: &str, safe: bool) -> Result<Option<i64>> {
+        self.string_to_microseconds_with_zone(value, None, safe)
+    }
+
     pub fn parse_unformatted(&self, value: &str) -> Result<i64> {
+        self.parse_unformatted_with_zone(value, None)
+    }
+
+    fn parse_unformatted_with_zone(
+        &self,
+        value: &str,
+        default_zone: Option<&SparkZone>,
+    ) -> Result<i64> {
         let ParsedTimestamp {
             segments,
             timezone,
@@ -169,11 +267,19 @@ impl TimestampParser {
             .ok_or_else(|| exec_datafusion_err!("invalid timestamp: {value}"))?;
 
         let parsed_zone = timezone.as_deref().map(SparkZone::parse).transpose()?;
+        let owned_session_zone;
         let session_zone = match self {
-            TimestampParser::Ltz { default_timezone } => Some(SparkZone::parse(default_timezone)?),
+            TimestampParser::Ltz { default_timezone } => {
+                if let Some(zone) = default_zone {
+                    Some(zone)
+                } else {
+                    owned_session_zone = SparkZone::parse(default_timezone)?;
+                    Some(&owned_session_zone)
+                }
+            }
             TimestampParser::Ntz => None,
         };
-        let effective_zone = parsed_zone.as_ref().or(session_zone.as_ref());
+        let effective_zone = parsed_zone.as_ref().or(session_zone);
 
         let (year, month, day) = if just_time {
             match self {
@@ -389,17 +495,63 @@ impl ScalarUDFImpl for Timestamp {
             }
             (ColumnarValue::Array(array), format) => {
                 let format = parse_scalar_format(format)?;
+                let default_zone = match &self.parser {
+                    TimestampParser::Ltz { default_timezone } => {
+                        SparkZone::parse(default_timezone).ok()
+                    }
+                    TimestampParser::Ntz => None,
+                };
+                let fixed_offset_micros = match (&self.parser, &default_zone) {
+                    (TimestampParser::Ntz, _) => Some(0i64),
+                    (TimestampParser::Ltz { .. }, Some(SparkZone::Fixed(offset))) => {
+                        Some(i64::from(offset.local_minus_utc()) * 1_000_000)
+                    }
+                    (TimestampParser::Ltz { default_timezone }, Some(SparkZone::Named(_)))
+                        if matches!(
+                            default_timezone.as_str(),
+                            "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT" | "Z"
+                        ) =>
+                    {
+                        Some(0i64)
+                    }
+                    _ => None,
+                };
                 let array: PrimitiveArray<TimestampMicrosecondType> =
                     string_array_iter(array.as_ref())?
                         .map(|value| {
                             value
                                 .map(|value| match &format {
-                                    ScalarFormat::Format(format) => self
-                                        .parser
-                                        .formatted_string_to_microseconds(value, format, safe),
-                                    ScalarFormat::Omitted => {
-                                        self.parser.string_to_microseconds(value, safe)
+                                    ScalarFormat::Format(format, Some(fast))
+                                        if fixed_offset_micros.is_some() =>
+                                    {
+                                        if let Some(local_micros) = fast.parse_local_micros(value)
+                                            && let Some(utc_micros) = local_micros
+                                                .checked_sub(fixed_offset_micros.unwrap_or(0))
+                                        {
+                                            return Ok(Some(utc_micros));
+                                        }
+                                        self.parser.formatted_string_to_microseconds_with_zone(
+                                            value,
+                                            format,
+                                            default_zone.as_ref(),
+                                            safe,
+                                        )
                                     }
+                                    ScalarFormat::Format(format, _) => {
+                                        self.parser.formatted_string_to_microseconds_with_zone(
+                                            value,
+                                            format,
+                                            default_zone.as_ref(),
+                                            safe,
+                                        )
+                                    }
+                                    ScalarFormat::Omitted => self
+                                        .parser
+                                        .string_to_microseconds_with_zone(
+                                            value,
+                                            default_zone.as_ref(),
+                                            safe,
+                                        ),
                                     ScalarFormat::Null => Ok(None),
                                 })
                                 .transpose()
@@ -421,7 +573,7 @@ impl ScalarUDFImpl for Timestamp {
                 let value = match scalar.try_as_str() {
                     Some(x) => x
                         .map(|v| match &format {
-                            ScalarFormat::Format(format) => self
+                            ScalarFormat::Format(format, _) => self
                                 .parser
                                 .formatted_string_to_microseconds(v, format, safe),
                             ScalarFormat::Omitted => self.parser.string_to_microseconds(v, safe),
@@ -445,7 +597,10 @@ impl ScalarUDFImpl for Timestamp {
 fn parse_scalar_format(format: Option<ColumnarValue>) -> Result<ScalarFormat> {
     match format {
         Some(ColumnarValue::Scalar(scalar)) => match scalar.try_as_str() {
-            Some(Some(format)) => Ok(ScalarFormat::Format(DateTimeFormat::for_parsing(format)?)),
+            Some(Some(format)) => Ok(ScalarFormat::Format(
+                DateTimeFormat::for_parsing(format)?,
+                FixedDateTimePattern::from_format(format),
+            )),
             Some(None) => Ok(ScalarFormat::Null),
             None => exec_err!("spark_timestamp format argument must be a string scalar"),
         },
@@ -578,6 +733,43 @@ mod tests {
         ] {
             assert_eq!(parser.string_to_microseconds(value, true)?, None);
             assert!(parser.string_to_microseconds(value, false).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_datetime_fast_path_matches_general_parser() -> Result<()> {
+        for (fmt, samples) in [
+            (
+                "yyyy/MM/dd HH:mm:ss",
+                vec![
+                    "2026/11/28 04:05:00",
+                    "2024/02/29 23:59:59",
+                    "1970/01/01 00:00:00",
+                    "2023/02/29 00:00:00",
+                    "invalid",
+                ],
+            ),
+            (
+                "yyyy-MM-dd HH:mm:ss",
+                vec![
+                    "2026-11-28 04:05:00",
+                    "2000-01-01 12:34:56",
+                    "2024-13-01 00:00:00",
+                ],
+            ),
+        ] {
+            let general = DateTimeFormat::for_parsing(fmt)?;
+            let fast = FixedDateTimePattern::from_format(fmt)
+                .ok_or_else(|| exec_datafusion_err!("expected fast path for {fmt}"))?;
+            let parser = TimestampParser::Ltz {
+                default_timezone: "UTC".to_string(),
+            };
+            for sample in samples {
+                let expected = parser.formatted_string_to_microseconds(sample, &general, true)?;
+                let actual = fast.parse_local_micros(sample);
+                assert_eq!(actual, expected, "fmt={fmt} sample={sample}");
+            }
         }
         Ok(())
     }

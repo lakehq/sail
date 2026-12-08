@@ -96,6 +96,13 @@ pub trait ReadFormat: Debug + Send + Sync + 'static {
         files: &[ListingFileSample<'_>],
     ) -> Result<CompressionTypeVariant>;
 
+    /// Whether an explicit user schema needs physical file schema inference
+    /// for case-insensitive column-name reconciliation. Formats without
+    /// embedded column names (e.g. headerless CSV) return `false`.
+    fn needs_physical_schema_reconciliation(&self) -> bool {
+        true
+    }
+
     /// Infer the file schema from the given files.
     async fn infer_schema(
         &self,
@@ -287,6 +294,8 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 // including case-insensitive matches.
                 let physical = if matches!(T::name(), "parquet" | "arrow" | "avro")
                     || (read_case_sensitive && !positional_partitions)
+                    || (!positional_partitions
+                        && !read_format.needs_physical_schema_reconciliation())
                 {
                     None
                 } else {
