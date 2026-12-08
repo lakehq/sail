@@ -574,18 +574,23 @@ impl CatalogCommand {
                     .list_tables_and_views(&database, Some(pattern.as_str()))
                     .await?;
                 let formatter = service.plan_formatter();
-                let rows = rows
-                    .into_iter()
-                    .map(|row| {
-                        Ok(ShowTableExtendedRow {
-                            database: quote_names_if_needed(&row.database),
-                            table_name: row.name.clone(),
-                            is_temporary: row.kind.is_temporary(),
-                            information: row.show_table_extended_information(formatter)?,
-                        })
-                    })
-                    .collect::<CatalogResult<Vec<_>>>()?;
-                ArrowSerializer::default().build_record_batch(&rows)?
+                let mut out = Vec::with_capacity(rows.len());
+                for mut row in rows {
+                    let mut table_name = Vec::new();
+                    if let Some(catalog) = &row.catalog {
+                        table_name.push(catalog.clone());
+                    }
+                    table_name.extend(row.database.iter().cloned());
+                    table_name.push(row.name.clone());
+                    hydrate_missing_lakehouse_columns(ctx, manager, &table_name, &mut row).await?;
+                    out.push(ShowTableExtendedRow {
+                        database: quote_names_if_needed(&row.database),
+                        table_name: row.name.clone(),
+                        is_temporary: row.kind.is_temporary(),
+                        information: row.show_table_extended_information(formatter)?,
+                    });
+                }
+                ArrowSerializer::default().build_record_batch(&out)?
             }
             CatalogCommand::ShowFunctions {
                 database,
