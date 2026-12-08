@@ -800,18 +800,31 @@ impl PlanResolver<'_> {
                         {
                             create_options.location = None;
                         }
-                        let replacement = self
+                        match self
                             .ctx
                             .extension::<CatalogManager>()?
                             .stage_table_replacement(&catalog_table, create_options.clone())
-                            .await?;
-                        sink_info.options.push(OptionLayer::OptionList {
-                            items: vec![("path".to_string(), replacement.location.clone())],
-                        });
-                        if let Some(execution) = replacement.authority.execution() {
-                            sink_info.lakehouse_table = Some(execution.clone());
+                            .await
+                        {
+                            Ok(replacement) => {
+                                sink_info.options.push(OptionLayer::OptionList {
+                                    items: vec![("path".to_string(), replacement.location.clone())],
+                                });
+                                if let Some(execution) = replacement.authority.execution() {
+                                    sink_info.lakehouse_table = Some(execution.clone());
+                                }
+                                table_replacement = Some(replacement);
+                            }
+                            Err(CatalogError::UnsupportedCapability(_))
+                                if info.is_none()
+                                    && !create_options.mode.replace_requires_existing() =>
+                            {
+                                // Defer non-staged table creation to execution so planning and
+                                // `EXPLAIN` do not mutate visible catalog state.
+                                create_options.mode = spec::CreateTableMode::Create;
+                            }
+                            Err(error) => return Err(error.into()),
                         }
-                        table_replacement = Some(replacement);
                     }
                     if table_replacement.is_none() {
                         let manager = self.ctx.extension::<CatalogManager>()?;
