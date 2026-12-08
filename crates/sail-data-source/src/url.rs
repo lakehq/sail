@@ -1073,7 +1073,11 @@ pub fn parse_absolute_url(raw: &str) -> Option<Url> {
 }
 
 fn normalize_azure_https_url(url: &Url) -> Option<Url> {
-    if url.scheme() != "https" || !url.username().is_empty() || url.port().is_some() {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
         return None;
     }
     let host = url.host_str()?;

@@ -313,6 +313,23 @@ fn is_aliyun_oss_url(url: &Url) -> bool {
 
 // The following implementations are basic for now just to get preliminary functionality.
 pub async fn get_azure_object_store(url: &Url) -> object_store::Result<MicrosoftAzure> {
+    // Fabric OneLake workspace names may contain dots (e.g. `Finance.Prod`), which
+    // `object_store`'s ABFSS URL parser rejects as an invalid container name when passed
+    // through `with_url`. Configure account, container, and fabric endpoint explicitly.
+    if matches!(url.scheme(), "abfs" | "abfss")
+        && !url.username().is_empty()
+        && url.password().is_none()
+        && let Some(host) = url.host_str()
+        && let Some(account) = host.strip_suffix(".dfs.fabric.microsoft.com")
+        && !account.is_empty()
+        && !account.contains('.')
+    {
+        return MicrosoftAzureBuilder::from_env()
+            .with_account(account)
+            .with_container_name(url.username())
+            .with_use_fabric_endpoint(true)
+            .build();
+    }
     MicrosoftAzureBuilder::from_env()
         .with_url(url.to_string())
         .build()
@@ -471,5 +488,13 @@ mod tests {
         assert!(!is_aliyun_oss_url(
             &Url::parse("https://bucket.oss-cn-hangzhou.aliyuncs.com/path").unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn azure_object_store_accepts_dotted_onelake_workspace_name() {
+        let url = Url::parse("abfss://Finance.Prod@onelake.dfs.fabric.microsoft.com/lh/Tables/t")
+            .unwrap();
+        let store = super::get_azure_object_store(&url).await;
+        assert!(store.is_ok(), "unexpected error: {store:?}");
     }
 }

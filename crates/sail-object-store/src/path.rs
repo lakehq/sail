@@ -75,7 +75,11 @@ fn collapse_consecutive_slashes(path: &str) -> Cow<'_, str> {
 }
 
 fn normalize_azure_https_url(url: &Url) -> Option<Url> {
-    if url.scheme() != "https" || !url.username().is_empty() || url.port().is_some() {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
         return None;
     }
     let host = url.host_str()?;
@@ -375,6 +379,15 @@ mod tests {
             parse_object_store_location("https://example.com/bucket/file.parquet")?;
         assert_eq!(http_store.as_str(), "https://example.com/");
         assert_eq!(http_prefix, Path::from("bucket/file.parquet"));
+
+        let (pw_store, pw_prefix) = parse_object_store_location(
+            "https://:secret@acct.dfs.core.windows.net/container/table/file",
+        )?;
+        assert_eq!(
+            pw_store.as_str(),
+            "https://:secret@acct.dfs.core.windows.net/"
+        );
+        assert_eq!(pw_prefix, Path::from("container/table/file"));
         Ok(())
     }
 }
