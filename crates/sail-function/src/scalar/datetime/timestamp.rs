@@ -233,15 +233,32 @@ impl TimestampParser {
         self.formatted_string_to_microseconds_with_zone(value, format, None, is_try)
     }
 
-    fn string_to_microseconds(&self, value: &str, safe: bool) -> Result<Option<i64>> {
-        match self.parse_unformatted(value) {
+    fn string_to_microseconds_with_zone(
+        &self,
+        value: &str,
+        default_zone: Option<&SparkZone>,
+        safe: bool,
+    ) -> Result<Option<i64>> {
+        match self.parse_unformatted_with_zone(value, default_zone) {
             Ok(value) => Ok(Some(value)),
             Err(_error) if safe => Ok(None),
             Err(error) => Err(error),
         }
     }
 
+    fn string_to_microseconds(&self, value: &str, safe: bool) -> Result<Option<i64>> {
+        self.string_to_microseconds_with_zone(value, None, safe)
+    }
+
     pub fn parse_unformatted(&self, value: &str) -> Result<i64> {
+        self.parse_unformatted_with_zone(value, None)
+    }
+
+    fn parse_unformatted_with_zone(
+        &self,
+        value: &str,
+        default_zone: Option<&SparkZone>,
+    ) -> Result<i64> {
         let ParsedTimestamp {
             segments,
             timezone,
@@ -250,11 +267,19 @@ impl TimestampParser {
             .ok_or_else(|| exec_datafusion_err!("invalid timestamp: {value}"))?;
 
         let parsed_zone = timezone.as_deref().map(SparkZone::parse).transpose()?;
+        let owned_session_zone;
         let session_zone = match self {
-            TimestampParser::Ltz { default_timezone } => Some(SparkZone::parse(default_timezone)?),
+            TimestampParser::Ltz { default_timezone } => {
+                if let Some(zone) = default_zone {
+                    Some(zone)
+                } else {
+                    owned_session_zone = SparkZone::parse(default_timezone)?;
+                    Some(&owned_session_zone)
+                }
+            }
             TimestampParser::Ntz => None,
         };
-        let effective_zone = parsed_zone.as_ref().or(session_zone.as_ref());
+        let effective_zone = parsed_zone.as_ref().or(session_zone);
 
         let (year, month, day) = if just_time {
             match self {
@@ -520,9 +545,13 @@ impl ScalarUDFImpl for Timestamp {
                                             safe,
                                         )
                                     }
-                                    ScalarFormat::Omitted => {
-                                        self.parser.string_to_microseconds(value, safe)
-                                    }
+                                    ScalarFormat::Omitted => self
+                                        .parser
+                                        .string_to_microseconds_with_zone(
+                                            value,
+                                            default_zone.as_ref(),
+                                            safe,
+                                        ),
                                     ScalarFormat::Null => Ok(None),
                                 })
                                 .transpose()

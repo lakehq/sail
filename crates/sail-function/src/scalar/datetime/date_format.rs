@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use chrono::{Offset, TimeZone};
@@ -124,7 +123,8 @@ impl ScalarUDFImpl for DateFormat {
                     ScalarValue::Utf8(Some(value))
                     | ScalarValue::LargeUtf8(Some(value))
                     | ScalarValue::Utf8View(Some(value)) => {
-                        let micros = parse_timestamp_string(&value, &self.session_timezone)?;
+                        let default_zone = SparkZone::parse(&self.session_timezone).ok();
+                    let micros = parse_timestamp_string(&value, default_zone.as_ref())?;
                         match micros {
                             Some(micros) => format_timestamp_value(
                                 micros,
@@ -190,22 +190,31 @@ fn null_string_array(len: usize) -> ColumnarValue {
 }
 
 /// Parse a timestamp string to microseconds since epoch.
-fn parse_timestamp_string(value: &str, timezone: &str) -> Result<Option<i64>> {
+fn parse_timestamp_string(
+    value: &str,
+    default_zone: Option<&SparkZone>,
+) -> Result<Option<i64>> {
     let parsed = parse_timestamp(value).and_then(|x| x.into_naive());
     let (datetime, parsed_timezone) = match parsed {
         Ok(v) => v,
         Err(_e) => return Ok(None),
     };
-    // Use the timezone from the parsed string if present, otherwise use the provided timezone
+    let owned_zone;
     let zone = if parsed_timezone.is_empty() {
-        timezone
+        let Some(zone) = default_zone else {
+            return Ok(None);
+        };
+        zone
     } else {
-        parsed_timezone
+        owned_zone = match SparkZone::parse(parsed_timezone) {
+            Ok(z) => z,
+            Err(_) => return Ok(None),
+        };
+        &owned_zone
     };
-    let localized = match SparkZone::parse(zone) {
-        Ok(SparkZone::Fixed(zone)) => localize_with_fallback(&zone, &datetime),
-        Ok(SparkZone::Named(zone)) => localize_with_fallback(&zone, &datetime),
-        Err(_) => return Ok(None),
+    let localized = match zone {
+        SparkZone::Fixed(zone) => localize_with_fallback(zone, &datetime),
+        SparkZone::Named(zone) => localize_with_fallback(zone, &datetime),
     };
     let Ok(datetime) = localized else {
         return Ok(None);
@@ -219,13 +228,14 @@ fn parse_string_array_to_timestamp(
     timezone: &str,
 ) -> Result<TimestampMicrosecondArray> {
     let mut builder = TimestampMicrosecondArray::builder(array.len());
+    let default_zone = SparkZone::parse(timezone).ok();
 
     match array.data_type() {
         DataType::Utf8 => {
             let string_array = as_string_array(array)?;
             for value in string_array.iter() {
                 match value {
-                    Some(v) => match parse_timestamp_string(v, timezone)? {
+                    Some(v) => match parse_timestamp_string(v, default_zone.as_ref())? {
                         Some(micros) => builder.append_value(micros),
                         None => builder.append_null(),
                     },
@@ -237,7 +247,7 @@ fn parse_string_array_to_timestamp(
             let string_array = as_large_string_array(array)?;
             for value in string_array.iter() {
                 match value {
-                    Some(v) => match parse_timestamp_string(v, timezone)? {
+                    Some(v) => match parse_timestamp_string(v, default_zone.as_ref())? {
                         Some(micros) => builder.append_value(micros),
                         None => builder.append_null(),
                     },
@@ -249,7 +259,7 @@ fn parse_string_array_to_timestamp(
             let string_array = as_string_view_array(array)?;
             for value in string_array.iter() {
                 match value {
-                    Some(v) => match parse_timestamp_string(v, timezone)? {
+                    Some(v) => match parse_timestamp_string(v, default_zone.as_ref())? {
                         Some(micros) => builder.append_value(micros),
                         None => builder.append_null(),
                     },
@@ -439,12 +449,20 @@ fn format_timestamp_values<'v, 'f>(
     tz: Option<&Arc<str>>,
     cache: &mut HashMap<String, DateTimeFormat>,
 ) -> Result<StringArray> {
+    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
     values
         .zip(formats)
         .map(|(value, format)| match (value, format) {
             (Some(value), Some(format)) => {
                 let format = get_or_parse_format(cache, format)?;
-                format_timestamp_value(value, time_unit, tz, format).map(Some)
+                format_timestamp_value_with_zone(
+                    value,
+                    time_unit,
+                    tz,
+                    parsed_zone.as_ref(),
+                    format,
+                )
+                .map(Some)
             }
             _ => Ok(None),
         })
@@ -455,16 +473,30 @@ fn get_or_parse_format<'a>(
     cache: &'a mut HashMap<String, DateTimeFormat>,
     pattern: &str,
 ) -> Result<&'a DateTimeFormat> {
-    match cache.entry(pattern.to_string()) {
-        Entry::Occupied(entry) => Ok(entry.into_mut()),
-        Entry::Vacant(entry) => Ok(entry.insert(DateTimeFormat::for_formatting(pattern)?)),
+    if !cache.contains_key(pattern) {
+        let parsed = DateTimeFormat::for_formatting(pattern)?;
+        cache.insert(pattern.to_string(), parsed);
     }
+    cache
+        .get(pattern)
+        .ok_or_else(|| exec_datafusion_err!("spark_date_format: missing cached format"))
 }
 
 pub(crate) fn format_timestamp_value(
     value: i64,
     time_unit: &TimeUnit,
     tz: Option<&Arc<str>>,
+    format: &DateTimeFormat,
+) -> Result<String> {
+    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
+    format_timestamp_value_with_zone(value, time_unit, tz, parsed_zone.as_ref(), format)
+}
+
+fn format_timestamp_value_with_zone(
+    value: i64,
+    time_unit: &TimeUnit,
+    tz: Option<&Arc<str>>,
+    parsed_zone: Option<&SparkZone>,
     format: &DateTimeFormat,
 ) -> Result<String> {
     let naive_datetime = match time_unit {
@@ -486,10 +518,10 @@ pub(crate) fn format_timestamp_value(
         )
     })?;
 
-    match tz {
-        Some(tz_str) => {
-            let offset = match SparkZone::parse(tz_str)? {
-                SparkZone::Fixed(offset) => offset,
+    match (tz, parsed_zone) {
+        (Some(tz_str), Some(zone)) => {
+            let offset = match zone {
+                SparkZone::Fixed(offset) => *offset,
                 SparkZone::Named(zone) => zone.offset_from_utc_datetime(&naive_datetime).fix(),
             };
             // The wall-clock time can be out of Chrono's range near its limits.
@@ -510,7 +542,7 @@ pub(crate) fn format_timestamp_value(
                 precision: TimePrecision::Microsecond,
             })
         }
-        None => format.format(DateTimeFormatInput {
+        _ => format.format(DateTimeFormatInput {
             datetime: naive_datetime,
             timezone: None,
             zone_id: None,
@@ -604,11 +636,20 @@ fn format_timestamp_array_microsecond(
             )
         })?;
 
+    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
     let result: Vec<Option<String>> = ts_array
         .iter()
         .map(|opt| {
-            opt.map(|value| format_timestamp_value(value, &TimeUnit::Microsecond, tz, format))
-                .transpose()
+            opt.map(|value| {
+                format_timestamp_value_with_zone(
+                    value,
+                    &TimeUnit::Microsecond,
+                    tz,
+                    parsed_zone.as_ref(),
+                    format,
+                )
+            })
+            .transpose()
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -629,11 +670,20 @@ fn format_timestamp_array_millisecond(
             )
         })?;
 
+    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
     let result: Vec<Option<String>> = ts_array
         .iter()
         .map(|opt| {
-            opt.map(|value| format_timestamp_value(value, &TimeUnit::Millisecond, tz, format))
-                .transpose()
+            opt.map(|value| {
+                format_timestamp_value_with_zone(
+                    value,
+                    &TimeUnit::Millisecond,
+                    tz,
+                    parsed_zone.as_ref(),
+                    format,
+                )
+            })
+            .transpose()
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -652,11 +702,20 @@ fn format_timestamp_array_second(
             exec_datafusion_err!("spark_date_format: failed to downcast to TimestampSecondArray")
         })?;
 
+    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
     let result: Vec<Option<String>> = ts_array
         .iter()
         .map(|opt| {
-            opt.map(|value| format_timestamp_value(value, &TimeUnit::Second, tz, format))
-                .transpose()
+            opt.map(|value| {
+                format_timestamp_value_with_zone(
+                    value,
+                    &TimeUnit::Second,
+                    tz,
+                    parsed_zone.as_ref(),
+                    format,
+                )
+            })
+            .transpose()
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -677,11 +736,20 @@ fn format_timestamp_array_nanosecond(
             )
         })?;
 
+    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
     let result: Vec<Option<String>> = ts_array
         .iter()
         .map(|opt| {
-            opt.map(|value| format_timestamp_value(value, &TimeUnit::Nanosecond, tz, format))
-                .transpose()
+            opt.map(|value| {
+                format_timestamp_value_with_zone(
+                    value,
+                    &TimeUnit::Nanosecond,
+                    tz,
+                    parsed_zone.as_ref(),
+                    format,
+                )
+            })
+            .transpose()
         })
         .collect::<Result<Vec<_>>>()?;
 
