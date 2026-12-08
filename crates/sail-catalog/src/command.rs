@@ -1447,19 +1447,20 @@ async fn hydrate_missing_lakehouse_columns(
     else {
         return Ok(());
     };
-    let lakehouse_table = manager
-        .resolve_lakehouse_table(
-            table,
-            crate::lakehouse::ResolveLakehouseTableRequest {
-                catalog_table: table.to_vec(),
-                operation: sail_common_datafusion::catalog::LakehouseOperation::Read,
-                requested_format: None,
-                options: vec![],
-            },
-        )
-        .await
-        .ok()
-        .map(|resolved| resolved.execution);
+    let lakehouse_table = Some(
+        manager
+            .resolve_lakehouse_table(
+                table,
+                crate::lakehouse::ResolveLakehouseTableRequest {
+                    catalog_table: table.to_vec(),
+                    operation: sail_common_datafusion::catalog::LakehouseOperation::Read,
+                    requested_format: None,
+                    options: vec![],
+                },
+            )
+            .await?
+            .execution,
+    );
     let Some(metadata) = lake_source
         .infer_table_metadata(ctx, &location, lakehouse_table)
         .await
