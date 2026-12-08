@@ -208,11 +208,19 @@ impl DataSource for PythonDataSourceAdapter {
         _ctx: &dyn Session,
         info: SourceInfo,
     ) -> Result<Arc<dyn TableSource>> {
-        // Create PythonDataSource from options
         let opaque_options: Vec<HashMap<String, String>> = info
             .options
             .into_iter()
-            .map(|l| l.into_opaque_options())
+            .map(|mut layer| {
+                if info.paths.len() == 1
+                    && let OptionLayer::TablePropertyList { items } = &mut layer
+                {
+                    // The catalog supplies the table location in paths. A plain path
+                    // property can be unrelated user metadata.
+                    items.retain(|(key, _)| !key.eq_ignore_ascii_case("path"));
+                }
+                layer.into_opaque_options()
+            })
             .collect();
         let adapter = self.clone();
         // Data-source setup and schema discovery can run user code during planning.

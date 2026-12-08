@@ -1447,7 +1447,7 @@ def test_python_write_abort_on_failure(spark, tmp_path):
 )
 def test_python_write_save_path_passed(spark, tmp_path, write_to):
     """The Python writer receives the resolved destination in its path option."""
-    from pyspark.sql.datasource import DataSource, DataSourceWriter
+    from pyspark.sql.datasource import DataSource, DataSourceReader, DataSourceWriter, InputPartition
 
     state_path = tmp_path / "save_path_state.json"
 
@@ -1463,6 +1463,16 @@ def test_python_write_save_path_passed(spark, tmp_path, write_to):
         def commit(self, messages):
             pass
 
+    class PathCheckReader(DataSourceReader):
+        def __init__(self, path):
+            self.path = path
+
+        def partitions(self):
+            return [InputPartition(0)]
+
+        def read(self, partition):  # noqa: ARG002
+            yield (self.path,)
+
     class PathCheckDataSource(DataSource):
         def __init__(self, options):
             self.options = options
@@ -1474,14 +1484,17 @@ def test_python_write_save_path_passed(spark, tmp_path, write_to):
             return "path_check"
 
         def schema(self):
-            return "id INT"
+            return "seen_path STRING"
+
+        def reader(self, schema):  # noqa: ARG002
+            return PathCheckReader(self.options["path"])
 
         def writer(self, schema, overwrite):
             return PathCheckWriter(schema, overwrite)
 
     spark.dataSource.register(PathCheckDataSource)
 
-    df = spark.createDataFrame([(1,), (2,)], ["id"])
+    df = spark.createDataFrame([("row",)], "seen_path STRING")
     path = str(tmp_path / "data")
     if write_to:
         table = f"path_check_{uuid4().hex}"
@@ -1495,6 +1508,7 @@ def test_python_write_save_path_passed(spark, tmp_path, write_to):
                 .create()
             )
             assert _read_test_state(state_path)["received_options"]["path"] == path
+            assert spark.table(table).collect() == [(path,)]
         finally:
             spark.sql(f"DROP TABLE IF EXISTS {table}")
     else:
