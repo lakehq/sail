@@ -6964,7 +6964,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sail-build-scripts"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "chumsky 0.14.2",
  "lazy_static",
@@ -6980,7 +6980,7 @@ dependencies = [
 
 [[package]]
 name = "sail-cache"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "datafusion",
@@ -6996,7 +6996,7 @@ dependencies = [
 
 [[package]]
 name = "sail-catalog"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -7023,7 +7023,7 @@ dependencies = [
 
 [[package]]
 name = "sail-catalog-glue"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -7039,7 +7039,7 @@ dependencies = [
 
 [[package]]
 name = "sail-catalog-hms"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -7058,7 +7058,7 @@ dependencies = [
 
 [[package]]
 name = "sail-catalog-iceberg"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -7092,7 +7092,7 @@ dependencies = [
 
 [[package]]
 name = "sail-catalog-memory"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -7104,7 +7104,7 @@ dependencies = [
 
 [[package]]
 name = "sail-catalog-onelake"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "object_store",
@@ -7118,7 +7118,7 @@ dependencies = [
 
 [[package]]
 name = "sail-catalog-system"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -7136,7 +7136,7 @@ dependencies = [
 
 [[package]]
 name = "sail-catalog-unity"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -7159,7 +7159,7 @@ dependencies = [
 
 [[package]]
 name = "sail-celeborn"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -7181,7 +7181,7 @@ dependencies = [
 
 [[package]]
 name = "sail-cli"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "clap",
  "log",
@@ -7199,7 +7199,7 @@ dependencies = [
 
 [[package]]
 name = "sail-common"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -7235,7 +7235,7 @@ dependencies = [
 
 [[package]]
 name = "sail-common-datafusion"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -7278,7 +7278,7 @@ dependencies = [
 
 [[package]]
 name = "sail-common-hms"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "sail-build-scripts",
@@ -7289,7 +7289,7 @@ dependencies = [
 
 [[package]]
 name = "sail-common-spark"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "chumsky 0.14.2",
  "monostate",
@@ -7300,7 +7300,7 @@ dependencies = [
 
 [[package]]
 name = "sail-data-source"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow",
  "arrow-pyarrow",
@@ -7355,7 +7355,7 @@ dependencies = [
 
 [[package]]
 name = "sail-delta-lake"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -7402,7 +7402,7 @@ dependencies = [
 
 [[package]]
 name = "sail-execution"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow-flight",
  "arrow-select",
@@ -7462,7 +7462,7 @@ dependencies = [
 
 [[package]]
 name = "sail-flight"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -7490,7 +7490,7 @@ dependencies = [
 
 [[package]]
 name = "sail-function"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -7557,7 +7557,7 @@ dependencies = [
 
 [[package]]
 name = "sail-gold-test"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "clap",
  "regex",
@@ -7568,7 +7568,7 @@ dependencies = [
 
 [[package]]
 name = "sail-iceberg"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "apache-avro",
  "arrow-schema",
@@ -7619,7 +7619,7 @@ dependencies = [
 
 [[package]]
 name = "sail-logical-optimizer"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow",
  "chrono",
@@ -7639,7 +7639,7 @@ dependencies = [
 
 [[package]]
 name = "sail-logical-plan"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "comfy-table",
  "datafusion",
@@ -7655,14 +7655,14 @@ dependencies = [
 
 [[package]]
 name = "sail-mimalloc"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "rustfs-mimalloc-sys",
 ]
 
 [[package]]
 name = "sail-object-store"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -7697,7 +7697,7 @@ dependencies = [
 
 [[package]]
 name = "sail-physical-optimizer"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow",
  "datafusion",
@@ -7716,7 +7716,7 @@ dependencies = [
 
 [[package]]
 name = "sail-physical-plan"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "datafusion",
  "datafusion-common",
@@ -7742,7 +7742,7 @@ dependencies = [
 
 [[package]]
 name = "sail-plan"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -7793,7 +7793,7 @@ dependencies = [
 
 [[package]]
 name = "sail-python"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow-schema",
  "bytes",
@@ -7819,7 +7819,7 @@ dependencies = [
 
 [[package]]
 name = "sail-python-udf"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow-pyarrow",
  "datafusion",
@@ -7839,7 +7839,7 @@ dependencies = [
 
 [[package]]
 name = "sail-session"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -7890,7 +7890,7 @@ dependencies = [
 
 [[package]]
 name = "sail-spark-connect"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow-schema",
  "async-stream",
@@ -7936,7 +7936,7 @@ dependencies = [
 
 [[package]]
 name = "sail-sql-analyzer"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "chumsky 0.14.2",
@@ -7952,7 +7952,7 @@ dependencies = [
 
 [[package]]
 name = "sail-sql-macro"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7961,7 +7961,7 @@ dependencies = [
 
 [[package]]
 name = "sail-sql-parser"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "chumsky 0.14.2",
  "either",
@@ -7978,7 +7978,7 @@ dependencies = [
 
 [[package]]
 name = "sail-system-store"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "arrow-schema",
  "chrono",
@@ -8006,7 +8006,7 @@ dependencies = [
 
 [[package]]
 name = "sail-telemetry"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "datafusion",
@@ -8050,7 +8050,7 @@ dependencies = [
 
 [[package]]
 name = "sail-thrift"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "num_enum",
