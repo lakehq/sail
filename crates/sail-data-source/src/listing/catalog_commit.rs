@@ -156,7 +156,8 @@ pub(crate) fn canonical_store_identity(url: &ObjectStoreUrl) -> (String, String)
     let canonical_scheme = match scheme.as_str() {
         "s3" | "s3a" | "s3n" => "s3".to_string(),
         "gs" | "gcs" => "gs".to_string(),
-        "abfs" | "abfss" => "abfss".to_string(),
+        "azure" | "adl" if parsed.username().is_empty() => "az".to_string(),
+        "abfs" | "abfss" => "az".to_string(),
         _ => scheme,
     };
     let authority = parsed.authority().to_ascii_lowercase();
@@ -2185,6 +2186,31 @@ mod tests {
         assert!(super::same_catalog_write_location(path, "s3a://bucket/a+b/").unwrap());
         assert!(!super::same_catalog_write_location(path, "s3a://other/a+b/").unwrap());
         assert!(!super::same_catalog_write_location(path, "s3a://bucket/a%252Bb/").unwrap());
+    }
+
+    #[test]
+    fn catalog_write_locations_recognize_azure_aliases() {
+        for scheme in ["az", "adl", "abfs", "abfss"] {
+            let alias = format!("{scheme}://container/data");
+            assert!(super::same_catalog_write_location("azure://container/data", &alias).unwrap());
+            assert!(!super::same_catalog_write_location("azure://other/data", &alias).unwrap());
+        }
+        let qualified = "abfss://container@account.dfs.core.windows.net/data";
+        assert!(
+            super::same_catalog_write_location(
+                qualified,
+                "az://container@account.dfs.core.windows.net/data"
+            )
+            .unwrap()
+        );
+        assert!(
+            !super::same_catalog_write_location(
+                qualified,
+                "abfs://container@other.dfs.core.windows.net/data"
+            )
+            .unwrap()
+        );
+        assert!(!super::same_catalog_write_location(qualified, "azure://container/data").unwrap());
     }
 
     #[test]
