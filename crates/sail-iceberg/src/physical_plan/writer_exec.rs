@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use datafusion::arrow::compute::{SortOptions, concat_batches};
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::context::TaskContext;
 use datafusion::physical_expr::expressions::{
@@ -604,7 +605,43 @@ impl ExecutionPlan for IcebergWriterExec {
                 .operation
                 .map(crate::operation_metrics::IcebergActionSummary::new);
             let mut removed_data_file_paths = BTreeSet::new();
-            let mut data = stream;
+            // Decouple upstream scan/transform from Parquet encoding and object-store uploads
+            // using a small bounded channel when running inside a Tokio runtime so I/O and CPU
+            // overlap without unbounded buffering.
+            enum InputBatches {
+                Prefetched {
+                    rx: tokio::sync::mpsc::Receiver<Result<RecordBatch>>,
+                    _producer: SpawnedTask<()>,
+                },
+                Direct(SendableRecordBatchStream),
+            }
+            impl InputBatches {
+                async fn next(&mut self) -> Option<Result<RecordBatch>> {
+                    match self {
+                        Self::Prefetched { rx, .. } => rx.recv().await,
+                        Self::Direct(stream) => stream.next().await,
+                    }
+                }
+            }
+            const WRITE_PREFETCH_BATCHES: usize = 4;
+            let mut data = if tokio::runtime::Handle::try_current().is_ok() {
+                let (tx, rx) = tokio::sync::mpsc::channel(WRITE_PREFETCH_BATCHES);
+                let producer = SpawnedTask::spawn(async move {
+                    let mut stream = stream;
+                    while let Some(batch_result) = stream.next().await {
+                        let is_err = batch_result.is_err();
+                        if tx.send(batch_result).await.is_err() || is_err {
+                            break;
+                        }
+                    }
+                });
+                InputBatches::Prefetched {
+                    rx,
+                    _producer: producer,
+                }
+            } else {
+                InputBatches::Direct(stream)
+            };
             while let Some(batch_result) = data.next().await {
                 let input_batch = batch_result?;
                 if let Some(summary) = &mut action_summary {
