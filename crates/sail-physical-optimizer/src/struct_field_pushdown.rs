@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaBuilder};
@@ -68,18 +68,25 @@ fn push_down_field_access(projection: &ProjectionExec) -> Result<Option<Arc<dyn 
         return Ok(None);
     }
     let input = projection.input();
-    let rewritten = if let Some(filter) = input.downcast_ref::<FilterExec>() {
-        push_below_filter(projection, filter)?
-    } else if input.is::<UnionExec>()
+    let filter = input.downcast_ref::<FilterExec>();
+    let inner = input.downcast_ref::<ProjectionExec>();
+    let below_children = input.is::<UnionExec>()
         || input
             .downcast_ref::<RepartitionExec>()
-            .is_some_and(|r| matches!(r.partitioning(), Partitioning::RoundRobinBatch(_)))
-    {
-        push_below_children(projection, input)?
-    } else if let Some(inner) = input.downcast_ref::<ProjectionExec>() {
+            .is_some_and(|r| matches!(r.partitioning(), Partitioning::RoundRobinBatch(_)));
+    if filter.is_none() && inner.is_none() && !below_children {
+        return Ok(None);
+    }
+    // The extraction below only pays off when some struct field is accessed.
+    if !accesses_struct_field(projection, filter)? {
+        return Ok(None);
+    }
+    let rewritten = if let Some(filter) = filter {
+        push_below_filter(projection, filter)?
+    } else if let Some(inner) = inner {
         push_below_projection(projection, inner)?
     } else {
-        None
+        push_below_children(projection, input)?
     };
     let Some((exprs, input)) = rewritten else {
         return Ok(None);
@@ -124,6 +131,24 @@ fn field_access_root(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Op
     }
 }
 
+fn contains_field_access(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<bool> {
+    expr.exists(|expr| Ok(field_access_root(expr, schema)?.is_some()))
+}
+
+/// Whether the projection, or the predicate of the filter below it, accesses a struct field.
+fn accesses_struct_field(projection: &ProjectionExec, filter: Option<&FilterExec>) -> Result<bool> {
+    let schema = projection.input().schema();
+    for expr in projection.expr() {
+        if contains_field_access(&expr.expr, &schema)? {
+            return Ok(true);
+        }
+    }
+    match filter {
+        Some(filter) => contains_field_access(filter.predicate(), &filter.input().schema()),
+        None => Ok(false),
+    }
+}
+
 fn contains_lambda(expr: &Arc<dyn PhysicalExpr>) -> bool {
     expr.exists(|expr| Ok(expr.is::<LambdaVariable>() || expr.is::<LambdaExpr>()))
         .unwrap_or(true)
@@ -133,6 +158,7 @@ fn contains_lambda(expr: &Arc<dyn PhysicalExpr>) -> bool {
 struct Extraction<'a> {
     schema: &'a Schema,
     exprs: Vec<ProjectionExpr>,
+    indices: HashMap<Arc<dyn PhysicalExpr>, usize>,
     names: HashSet<String>,
 }
 
@@ -141,6 +167,7 @@ impl<'a> Extraction<'a> {
         Self {
             schema,
             exprs: vec![],
+            indices: HashMap::new(),
             names: HashSet::new(),
         }
     }
@@ -188,8 +215,8 @@ impl<'a> Extraction<'a> {
     /// middle of a larger expression gets a `__sail_field_N` name, like the
     /// `__datafusion_extracted_N` names of the logical leaf extraction in DataFusion.
     fn add(&mut self, expr: &Arc<dyn PhysicalExpr>, alias: Option<&str>) -> Arc<dyn PhysicalExpr> {
-        let index = match self.exprs.iter().position(|e| e.expr.eq(expr)) {
-            Some(index) => index,
+        let index = match self.indices.get(expr) {
+            Some(index) => *index,
             None => {
                 let base = match (alias, expr.downcast_ref::<Column>()) {
                     (Some(alias), _) => alias.to_string(),
@@ -203,6 +230,7 @@ impl<'a> Extraction<'a> {
                     name = format!("{base}_{suffix}");
                 }
                 self.exprs.push(ProjectionExpr::new(Arc::clone(expr), name));
+                self.indices.insert(Arc::clone(expr), self.exprs.len() - 1);
                 self.exprs.len() - 1
             }
         };
