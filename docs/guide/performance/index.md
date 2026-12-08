@@ -85,7 +85,8 @@ By contrast, fetching once per producer task would multiply shuffle requests by 
 ## Shuffle Write Buffer Size
 
 `cluster.shuffle_write_buffer_size` sets the byte limit of the shuffle write buffer for each producer task, defaulting to `33554432` bytes (32 MiB).
-Each producer task buffers rows up to this limit and then splits and writes them across all output partitions in one step.
+For bounded, row-partitioning shuffles (such as hash repartitioning), each producer task buffers rows until the byte budget or row-count threshold is reached, then splits and writes them across output partitions.
+The sizing advice below applies to this path; batch-level round-robin shuffles can pass through large input batches immediately, and unbounded inputs flush as batches arrive.
 
 As parallelism $p$ increases, a fixed buffer is split across more output partitions, so each partition receives a smaller piece per write (about $\text{buffer size} / p$ for evenly distributed data).
 To avoid shrinking writes into many small batches as you raise parallelism, scale `cluster.shuffle_write_buffer_size` roughly in proportion to the partition count.
@@ -108,7 +109,7 @@ For example, with `parallelism=768`, `worker_count=8`, `factor=1`, and `partitio
 
 Increasing `cluster.shuffle_write_buffer_size` involves two trade-offs:
 
-- **Memory usage and backpressure:** Each active shuffle-writing task can hold up to `cluster.shuffle_write_buffer_size` bytes in its write buffer.
+- **Memory usage and backpressure:** Each active shuffle-writing task uses `cluster.shuffle_write_buffer_size` as a flush threshold, not a hard memory cap: whole input batches can exceed it, and building output batches can temporarily require additional memory.
   In pipelined Arrow Flight shuffles, this setting is also the amount of unread output each task can queue without waiting when worker stream memory reaches `cluster.task_stream_memory_limit` (which defaults to one third of available worker memory).
   Because multiple tasks run concurrently on each worker, raising this limit increases peak worker memory usage and can lead to out-of-memory errors.
 - **Interaction with `execution.batch_size`:** A task also flushes when buffered rows approach `execution.batch_size` per output partition.
