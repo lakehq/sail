@@ -11,7 +11,6 @@ use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Extension, LogicalPlan, LogicalPlanBuilder, Operator,
     Projection, ScalarUDF, col, lit, when,
 };
-use object_store::ObjectStoreScheme;
 use sail_catalog::command::CatalogCommand;
 use sail_catalog::error::{CatalogError, CatalogObject};
 use sail_catalog::lakehouse::LakehouseCreateRequest;
@@ -31,7 +30,7 @@ use sail_common_datafusion::column_features::{
 };
 use sail_common_datafusion::datasource::{
     BucketBy, CatalogFileCommit, DataSourceRegistry, OptionLayer, SinkInfo, SinkMode, SourceInfo,
-    find_path_in_options,
+    find_path_in_options, find_write_option,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::logical_expr::ExprWithSource;
@@ -285,53 +284,6 @@ fn same_write_location(format: &str, left: &str, right: &str) -> PlanResult<bool
     } else {
         Ok(same_catalog_write_location(left, right)?)
     }
-}
-
-fn resolve_destination_candidates(
-    mut destinations: Vec<String>,
-    format: &str,
-) -> PlanResult<Option<String>> {
-    if destinations.len() > 1 {
-        // Prefer a spelling the default store registry can open (e.g. gs:// over gcs://).
-        // Break ties deterministically because Spark Connect sends options as maps.
-        destinations.sort_by_cached_key(|value| {
-            let recognized = parse_absolute_directory_url(value)
-                .is_some_and(|url| ObjectStoreScheme::parse(&url).is_ok());
-            (!recognized, value.clone())
-        });
-    }
-    let mut destinations = destinations.into_iter();
-    let Some(first) = destinations.next() else {
-        return Ok(None);
-    };
-    for other in destinations {
-        if !same_write_location(format, &first, &other)? {
-            return Err(PlanError::invalid("conflicting table destination options"));
-        }
-    }
-    Ok(Some(first))
-}
-
-fn find_table_write_destination(
-    options: &[OptionLayer],
-    format: &str,
-) -> PlanResult<Option<String>> {
-    for key in ["path", "location"] {
-        for layer in options.iter().rev() {
-            let OptionLayer::OptionList { items } = layer else {
-                continue;
-            };
-            let destinations = items
-                .iter()
-                .filter(|(name, value)| name.eq_ignore_ascii_case(key) && !value.trim().is_empty())
-                .map(|(_, value)| value.clone())
-                .collect();
-            if let Some(location) = resolve_destination_candidates(destinations, format)? {
-                return Ok(Some(location));
-            }
-        }
-    }
-    Ok(None)
 }
 
 impl PlanResolver<'_> {
@@ -686,7 +638,13 @@ impl PlanResolver<'_> {
                         }
                     }
                     let mut requested_location =
-                        find_table_write_destination(&sink_info.options, &write_format)?;
+                        find_write_option(&sink_info.options, "path").map(str::to_string);
+                    if requested_location
+                        .as_ref()
+                        .is_some_and(|path| path.trim().is_empty())
+                    {
+                        return Err(PlanError::invalid("table path cannot be empty"));
+                    }
                     // Table properties are case-sensitive. Spark reserves the exact key "location".
                     if use_table_property_location
                         && let Some(index) = table_properties
@@ -2721,23 +2679,6 @@ mod tests {
 
     use crate::error::PlanResult;
     use crate::resolver::PlanResolver;
-
-    #[test]
-    fn equivalent_gcs_destinations_prefer_the_supported_scheme() -> PlanResult<()> {
-        let gs = "gs://bucket/table";
-        let gcs = "gcs://bucket/table";
-        for (first, second) in [(gs, gcs), (gcs, gs)] {
-            let options = [OptionLayer::OptionList {
-                items: vec![
-                    ("path".into(), first.into()),
-                    ("PATH".into(), second.into()),
-                ],
-            }];
-            let destination = super::find_table_write_destination(&options, "parquet")?;
-            assert_eq!(destination.as_deref(), Some(gs));
-        }
-        Ok(())
-    }
 
     #[test]
     fn take_listing_partition_overwrite_mode_reads_table_properties_for_table_targets()

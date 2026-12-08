@@ -332,28 +332,34 @@ def test_save_as_table_overwrite_accepts_new_path(spark, tmp_path):
     assert spark.table("t3").collect() == [(1,)]
 
 
-@pytest.mark.spark(skip_if_jvm=True, reason="Checks case-insensitive Sail write destinations")
-@pytest.mark.parametrize("key", ["location", "path"])
-def test_write_to_rejects_conflicting_destinations(spark, tmp_path, key):
+def test_write_to_accepts_case_variants_of_path(spark, tmp_path):
     first = tmp_path / "first"
     second = tmp_path / "second"
-    writer = spark.range(1).writeTo("t3").using("parquet")
-    writer.option(key, first.as_uri()).option(key.upper(), second.as_uri())
-    with pytest.raises(Exception, match="conflicting table destination"):
-        writer.create()
+    spark.range(1).writeTo("t3").using("parquet").option("path", first.as_uri()).option(
+        "PATH", second.as_uri()
+    ).create()
+    destinations = [path for path in (first, second) if path.is_dir()]
+    assert len(destinations) == 1
+    assert spark.read.parquet(str(destinations[0])).collect() == spark.table("t3").collect() == [(0,)]
+
+
+@pytest.mark.parametrize("writer", ["write_to", "save_as_table"])
+def test_location_option_keeps_managed_parquet_destination(spark, tmp_path, writer):
+    location = tmp_path / "unused"
+    df = spark.range(1)
+    if writer == "write_to":
+        df.writeTo("t3").using("parquet").option("location", location.as_uri()).create()
+    else:
+        df.write.format("parquet").option("location", location.as_uri()).saveAsTable("t3")
+    assert spark.catalog.getTable("t3").tableType == "MANAGED"
+    assert spark.table("t3").collect() == [(0,)]
+    assert not location.exists()
+
+
+def test_empty_save_as_table_path_is_rejected(spark):
+    with pytest.raises(Exception, match=r"(?i)empty"):
+        spark.range(1).write.format("parquet").option("path", "").saveAsTable("t3")
     assert not spark.catalog.tableExists("t3")
-    assert not first.exists()
-    assert not second.exists()
-
-    writer.option(key.upper(), str(first)).create()
-    assert spark.table("t3").collect() == [(0,)]
-    assert first.is_dir()
-
-    writer.option(key.upper(), second.as_uri())
-    with pytest.raises(Exception, match="conflicting table destination"):
-        writer.replace()
-    assert spark.table("t3").collect() == [(0,)]
-    assert not second.exists()
 
 
 @pytest.mark.skipif(not is_jvm_spark(), reason="the options overwrite logic is not fully compatible yet")

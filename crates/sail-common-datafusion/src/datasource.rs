@@ -524,30 +524,26 @@ pub enum DeltaConstraintViolation {
     ReplaceWhere,
 }
 
-/// Returns the destination from write options, ignoring ordinary table properties.
-/// Checks the `"path"` key first, then `"location"`.
-/// Key comparison is case-insensitive.
+/// Returns a case-insensitive write option from the highest-precedence matching layer.
+pub fn find_write_option<'a>(options: &'a [OptionLayer], key: &str) -> Option<&'a str> {
+    options.iter().rev().find_map(|layer| {
+        let OptionLayer::OptionList { items } = layer else {
+            return None;
+        };
+        items
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
+    })
+}
+
+/// Returns the destination accepted by a data source sink.
 pub fn find_path_in_options(options: &[OptionLayer]) -> Option<String> {
-    let find = |key: &str| -> Option<String> {
-        for layer in options.iter().rev() {
-            let OptionLayer::OptionList { items } = layer else {
-                continue;
-            };
-            if let Some(v) = items.iter().find_map(|(k, v)| {
-                if k.eq_ignore_ascii_case(key) {
-                    Some(v.clone())
-                } else {
-                    None
-                }
-            }) {
-                return Some(v);
-            }
-        }
-        None
-    };
-    find("path")
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| find("location").filter(|v| !v.trim().is_empty()))
+    ["path", "location"].into_iter().find_map(|key| {
+        find_write_option(options, key)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// The kind of row-level DML command being executed.
