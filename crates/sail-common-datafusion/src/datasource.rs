@@ -524,16 +524,14 @@ pub enum DeltaConstraintViolation {
     ReplaceWhere,
 }
 
-/// Returns the path from options, or `None` if not set.
+/// Returns the destination from write options, ignoring ordinary table properties.
 /// Checks the `"path"` key first, then `"location"`.
 /// Key comparison is case-insensitive.
 pub fn find_path_in_options(options: &[OptionLayer]) -> Option<String> {
     let find = |key: &str| -> Option<String> {
         for layer in options.iter().rev() {
-            let items = match layer {
-                OptionLayer::OptionList { items } => items,
-                OptionLayer::TablePropertyList { items } => items,
-                _ => continue,
+            let OptionLayer::OptionList { items } = layer else {
+                continue;
             };
             if let Some(v) = items.iter().find_map(|(k, v)| {
                 if k.eq_ignore_ascii_case(key) {

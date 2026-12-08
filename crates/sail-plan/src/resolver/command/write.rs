@@ -740,13 +740,7 @@ impl PlanResolver<'_> {
                                     }
                                 })
                                 .collect(),
-                            OptionLayer::TablePropertyList { items } => items
-                                .into_iter()
-                                .filter(|(k, _)| {
-                                    !k.eq_ignore_ascii_case("path")
-                                        && !k.eq_ignore_ascii_case("location")
-                                })
-                                .collect(),
+                            OptionLayer::TablePropertyList { items } => items,
                             _ => vec![],
                         })
                         .collect();

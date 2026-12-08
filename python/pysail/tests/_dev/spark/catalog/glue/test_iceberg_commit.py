@@ -773,31 +773,36 @@ def test_dynamic_partition_overwrite_glue_catalog(
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.parametrize("destination_key", ["location", "path"])
 def test_write_to_table_property_location_glue_iceberg(
     spark: SparkSession,
     moto_endpoint: str,
     tmp_path: Path,
+    destination_key: str,
 ) -> None:
-    """DataFrameWriterV2 tableProperty('location', ...) sets the Glue Iceberg table location."""
+    """A destination property sets the Glue Iceberg location and is consumed by the writer."""
     table_name = "write_to_prop_loc"
     table = f"test_db.{table_name}"
     location = (tmp_path / table_name).as_uri()
     spark.sql(f"DROP TABLE IF EXISTS {table}")
     try:
         df = spark.createDataFrame([(1, "a"), (2, "b")], "id INT, name STRING")
-        (
-            df.writeTo(table)
-            .using("iceberg")
-            .tableProperty("location", location)
-            .tableProperty("custom.owner", "sail")
-            .create()
-        )
+        writer = df.writeTo(table).using("iceberg").tableProperty(destination_key, location)
+        if destination_key == "location":
+            writer = writer.tableProperty("path", "annotation")
+        writer.tableProperty("custom.owner", "sail").create()
 
         params = _glue_parameters(moto_endpoint, "test_db", table_name)
         metadata_location = _metadata_location(moto_endpoint, "test_db", table_name)
-        assert metadata_location.startswith(location), metadata_location
+        metadata = _load_metadata_json(metadata_location)
+        assert metadata["location"].rstrip("/") == location
+        assert destination_key not in metadata["properties"]
+        assert metadata["properties"]["custom.owner"] == "sail"
+        assert metadata_location.startswith(f"{location}/metadata/"), metadata_location
         assert params.get("custom.owner") == "sail", params
-        assert "location" not in params, params
+        assert destination_key not in params, params
+        if destination_key == "location":
+            assert metadata["properties"]["path"] == params["path"] == "annotation"
         assert sorted(spark.table(table).collect()) == [(1, "a"), (2, "b")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

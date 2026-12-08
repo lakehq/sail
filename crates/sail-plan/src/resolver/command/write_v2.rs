@@ -24,13 +24,36 @@ impl PlanResolver<'_> {
             mode,
             partitioning_columns,
             clustering_columns,
-            options,
-            table_properties,
+            mut options,
+            mut table_properties,
         } = write_to;
 
         let input = self.resolve_write_input(*input, state).await?;
         let partition_by = self.resolve_write_partition_by_expressions(partitioning_columns)?;
         let cluster_by = self.resolve_write_cluster_by_columns(clustering_columns)?;
+
+        if matches!(
+            mode,
+            WriteToMode::Create | WriteToMode::CreateOrReplace | WriteToMode::Replace
+        ) {
+            // Spark reserves the location property. Keep the path property alias for
+            // writers that supply it as their only destination.
+            let has_write_location = spec::has_path_or_location(None, &options);
+            let has_location_property = table_properties.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("location") && !value.trim().is_empty()
+            });
+            table_properties.retain(|(key, value)| {
+                let location = key.eq_ignore_ascii_case("location");
+                let path_alias = key.eq_ignore_ascii_case("path")
+                    && !has_write_location
+                    && !has_location_property
+                    && !value.trim().is_empty();
+                if (location || path_alias) && !has_write_location && !value.trim().is_empty() {
+                    options.insert(0, ("path".to_string(), value.clone()));
+                }
+                !location && !path_alias
+            });
+        }
 
         let mut builder = WritePlanBuilder::new()
             .with_partition_by(partition_by)

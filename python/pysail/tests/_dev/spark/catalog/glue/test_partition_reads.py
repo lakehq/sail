@@ -1009,13 +1009,10 @@ def test_read_spark_json_table_with_sequence_file_placeholder_serde(spark, moto_
     name = "spark_json_sequence_file_placeholder"
     part_dir = tmp_path / "p=1"
     part_dir.mkdir(parents=True)
-    (part_dir / "data.json").write_text('{"id": 1, "label": "one"}\n')
+    (part_dir / "data.json").write_text('{"value": "one"}\n')
 
     sd = {
-        "Columns": [
-            {"Name": "id", "Type": "int"},
-            {"Name": "label", "Type": "string"},
-        ],
+        "Columns": [{"Name": "value", "Type": "string"}],
         "Location": tmp_path.as_uri(),
         "InputFormat": "org.apache.hadoop.mapred.SequenceFileInputFormat",
         "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat",
@@ -1041,13 +1038,30 @@ def test_read_spark_json_table_with_sequence_file_placeholder_serde(spark, moto_
             TableName=name,
             PartitionInput={"Values": ["1"], "StorageDescriptor": part_sd},
         )
-        assert spark.table(f"test_db.{name}").collect() == [(1, "one", 1)]
+        text_dir = tmp_path / "p=3"
+        text_dir.mkdir()
+        (text_dir / "data.txt").write_text("plain text\n")
+        text_sd = {
+            **sd,
+            "Location": f"file://{text_dir}",
+            "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+            "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+        }
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={"Values": ["3"], "StorageDescriptor": text_sd},
+        )
+        table = spark.table(f"test_db.{name}")
+        assert sorted(table.collect()) == [("one", 1), ("plain text", 3)]
+        assert table.where("p = 3").collect() == [("plain text", 3)]
 
-        spark.sql(f"INSERT INTO test_db.{name} VALUES (2, 'two', 1), (3, 'three', 2)")  # noqa: S608
+        spark.sql(f"INSERT INTO test_db.{name} VALUES ('two', 1), ('three', 2)")  # noqa: S608
         assert sorted(spark.table(f"test_db.{name}").collect()) == [
-            (1, "one", 1),
-            (2, "two", 1),
-            (3, "three", 2),
+            ("one", 1),
+            ("plain text", 3),
+            ("three", 2),
+            ("two", 1),
         ]
     finally:
         glue.delete_table(DatabaseName="test_db", Name=name)
