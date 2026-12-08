@@ -67,6 +67,14 @@ impl Actor for WorkerActor {
 
     async fn start(&mut self, ctx: &mut ActorContext<Self>) {
         let worker = ctx.handle().clone();
+        if let Some(shutdown) = self.options.manager_shutdown.clone() {
+            let worker = worker.clone();
+            ctx.spawn(async move {
+                shutdown.cancelled().await;
+                let _ = worker.send(WorkerMessage::Shutdown).await;
+            });
+        }
+
         let local_streams = LocalStreamManager::new((&self.options).into());
         let storage_streams = match &self.options.shuffle_backend {
             ShuffleBackendKind::Storage {

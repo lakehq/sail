@@ -25,14 +25,16 @@ use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
 use sail_delta_lake::session_extension::DeltaTableCache;
 use sail_execution::job_runner::apply_cluster_constraints;
 use sail_object_store::VendedObjectStores;
-use sail_physical_optimizer::{PhysicalOptimizerOptions, get_physical_optimizers};
+use sail_physical_optimizer::{
+    PhysicalOptimizerOptions, get_physical_optimizers, sail_statistics_registry,
+};
 use sail_telemetry::telemetry::global_system_store_reader;
 
 use crate::catalog::create_catalog_manager;
 use crate::formats::create_data_source_registry;
 use crate::optimizer::{default_analyzer_rules, default_optimizer_rules};
 use crate::planner::new_query_planner;
-use crate::runtime::RuntimeEnvFactory;
+use crate::runtime::{RegisteredSessionRuntime, RuntimeEnvFactory};
 use crate::session_factory::SessionFactory;
 use crate::session_manager::SessionManagerActor;
 
@@ -172,18 +174,24 @@ impl ServerSessionFactory {
     }
 
     fn create_session_state(&mut self, info: &mut ServerSessionInfo) -> Result<SessionState> {
-        let config = self.create_session_config(info)?;
-        let (runtime, multipart, registry_target) = self
+        let mut config = self.create_session_config(info)?;
+        let RegisteredSessionRuntime {
+            runtime_env,
+            multipart,
+            file_listing_cache,
+            registry_target,
+        } = self
             .runtime_env
             .create_with_registry(|builder| self.mutator.mutate_runtime_env(builder, info))?;
-        let config = if let Some(multipart) = multipart {
-            config.with_extension(multipart)
-        } else {
-            config
-        };
+        if let Some(multipart) = multipart {
+            config.set_extension(multipart);
+        }
+        if let Some(cache) = file_listing_cache {
+            config.set_extension(cache);
+        }
         // The storage credentials issued by catalogs stay in the session.
         // In cluster mode, the workers of the session request them from the driver.
-        let config = config.with_extension(Arc::new(VendedObjectStores::new(
+        config.set_extension(Arc::new(VendedObjectStores::new(
             self.runtime.clone(),
             registry_target,
         )));
@@ -191,13 +199,14 @@ impl ServerSessionFactory {
         // since we manage data sources and functions ourselves.
         let builder = SessionStateBuilder::new()
             .with_config(config)
-            .with_runtime_env(runtime)
+            .with_runtime_env(runtime_env)
             .with_analyzer_rules(default_analyzer_rules())
             .with_optimizer_rules(default_optimizer_rules())
             .with_physical_optimizer_rules(get_physical_optimizers(PhysicalOptimizerOptions {
                 enable_join_reorder: self.config.optimizer.enable_join_reorder,
                 ..Default::default()
             }))
+            .with_statistics_registry(sail_statistics_registry())
             .with_query_planner(new_query_planner());
         let builder = self.mutator.mutate_state(builder, info)?;
         Ok(builder.build())
@@ -239,6 +248,7 @@ impl ServerSessionFactory {
         optimizer.prefer_hash_join = self.config.optimizer.prefer_hash_join;
         optimizer.enable_window_topn = self.config.optimizer.enable_window_topn;
         optimizer.expand_views_at_output = self.config.optimizer.expand_views_at_output;
+        optimizer.hash_join_single_partition_threshold = 10 * 1024 * 1024;
         Ok(())
     }
 }

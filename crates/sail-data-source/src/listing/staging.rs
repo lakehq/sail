@@ -367,10 +367,41 @@ impl Publisher {
         let result: Result<()> = match (self, &file.publish) {
             (Self::Rename { store }, Publish::Rename(id)) => {
                 let staged = staged_file_path(table_path, write_id, id);
-                store
-                    .rename(&staged, &file.location)
-                    .await
-                    .map_err(DataFusionError::from)
+                match store.rename(&staged, &file.location).await {
+                    Ok(()) => Ok(()),
+                    Err(
+                        object_store::Error::NotSupported { .. }
+                        | object_store::Error::NotImplemented { .. },
+                    ) => {
+                        let copy_result = match store.copy(&staged, &file.location).await {
+                            Ok(()) => Ok(()),
+                            Err(
+                                object_store::Error::NotSupported { .. }
+                                | object_store::Error::NotImplemented { .. },
+                            ) => {
+                                crate::listing::catalog_commit::stream_copy_across_stores(
+                                    store,
+                                    &staged,
+                                    store,
+                                    &file.location,
+                                )
+                                .await
+                            }
+                            Err(err) => Err(DataFusionError::from(err)),
+                        };
+                        if copy_result.is_ok()
+                            && let Err(e) = store.delete(&staged).await
+                            && !matches!(e, object_store::Error::NotFound { .. })
+                        {
+                            log::warn!(
+                                "failed to remove the staged file for {}: {e}",
+                                file.location
+                            );
+                        }
+                        copy_result
+                    }
+                    Err(err) => Err(DataFusionError::from(err)),
+                }
             }
             (Self::Multipart { multipart, .. }, Publish::Multipart { upload_id, parts }) => {
                 match multipart.resolve(&file.location) {
@@ -1563,6 +1594,97 @@ mod tests {
                 .abort_unpublished(&table, &WRITE_ID, std::slice::from_ref(&file))
                 .await,
             vec![location]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publish_rename_falls_back_to_stream_copy_across_vended_routes() -> Result<()> {
+        use datafusion::execution::object_store::ObjectStoreRegistry;
+        use futures::TryStreamExt;
+        use object_store::memory::InMemory;
+        use sail_common_datafusion::catalog::{
+            StorageAccess, StorageCredential, TableStorageCredentials,
+        };
+        use sail_object_store::{
+            DynamicObjectStoreRegistry, ScopedRouteInstall, StorageCredentialFetch,
+            StorageRouteTarget, TableOwnerKey, VendedObjectStores, VendedRegistryTarget,
+            VendedStoreFactory,
+        };
+        use url::Url;
+
+        let handle = tokio::runtime::Handle::current();
+        let reg = Arc::new(DynamicObjectStoreRegistry::new(RuntimeHandle::new(
+            handle.clone(),
+            handle,
+        )));
+        let root_url =
+            Url::parse("s3://bucket").map_err(|e| internal_datafusion_err!("invalid url: {e}"))?;
+        let base_store = Arc::new(InMemory::new());
+        let sub_store = Arc::new(InMemory::new());
+        reg.register_store(&root_url, Arc::clone(&base_store) as Arc<dyn ObjectStore>);
+
+        let sub_for_factory = Arc::clone(&sub_store);
+        let factory: VendedStoreFactory =
+            Arc::new(move |_| Ok(Arc::clone(&sub_for_factory) as Arc<dyn ObjectStore>));
+        let vended = VendedObjectStores::with_factory(
+            VendedRegistryTarget::Dynamic(Arc::clone(&reg)),
+            factory,
+        );
+        let creds = TableStorageCredentials {
+            credential: StorageCredential::S3 {
+                access_key_id: "sub-key".to_string(),
+                secret_access_key: "secret".to_string(),
+                session_token: None,
+                endpoint: None,
+            },
+            expires_at_ms: None,
+            access: StorageAccess::ReadWrite,
+        };
+        let creds_for_fetch = creds.clone();
+        let fetch: StorageCredentialFetch =
+            Arc::new(move |_| Box::pin(futures::future::ready(Ok(creds_for_fetch.clone()))));
+        vended.install_all(
+            &TableOwnerKey::new("cat", ["db"], "tbl", false),
+            vec![ScopedRouteInstall::new(
+                StorageRouteTarget::new(root_url.clone(), Path::from("table/p=2")),
+                creds,
+                fetch,
+            )],
+        )?;
+
+        let routed_store = reg.get_store(&root_url)?;
+        let publisher = Publisher::Rename {
+            store: routed_store,
+        };
+        let table = Path::from("table");
+        let file = stage_file(
+            &publisher,
+            &table,
+            "table/p=2/file.parquet",
+            b"cross-route-bytes",
+        )
+        .await?;
+        assert_eq!(
+            base_store.list(None).try_collect::<Vec<_>>().await?.len(),
+            1
+        );
+
+        publisher.publish(&table, &WRITE_ID, &file).await?;
+
+        let published = sub_store
+            .get(&Path::from("table/p=2/file.parquet"))
+            .await?
+            .bytes()
+            .await?;
+        assert_eq!(published.as_ref(), b"cross-route-bytes");
+        assert!(
+            base_store
+                .list(None)
+                .try_collect::<Vec<_>>()
+                .await?
+                .is_empty(),
+            "staged source file on base route must be cleaned up after cross-route copy"
         );
         Ok(())
     }

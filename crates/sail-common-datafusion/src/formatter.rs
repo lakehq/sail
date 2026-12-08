@@ -285,21 +285,8 @@ pub struct IntervalDayTimeFormatter(pub IntervalDayTime);
 impl Display for IntervalDayTimeFormatter {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let Self(value) = self;
-        let days = value.days + (value.milliseconds / 86_400_000); // Add days from milliseconds
-        let milliseconds = value.milliseconds % 86_400_000; // Get remaining sub-day milliseconds
-        let prepend = if days == 0 && milliseconds < 0 {
-            "-"
-        } else {
-            ""
-        };
-        let hours = ((milliseconds % 86_400_000) / 3_600_000).abs();
-        let minutes = ((milliseconds % 3_600_000) / 60_000).abs();
-        let seconds = ((milliseconds % 60_000) / 1_000).abs();
-        let fraction = FractionFormatter::<3>((milliseconds % 1_000).unsigned_abs());
-        write!(
-            f,
-            "INTERVAL '{prepend}{days} {hours:02}:{minutes:02}:{seconds:02}{fraction}' DAY TO SECOND"
-        )
+        let millis = i64::from(value.days) * 86_400_000 + i64::from(value.milliseconds);
+        DurationMillisecondFormatter(millis).fmt(f)
     }
 }
 

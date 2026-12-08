@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use datafusion::catalog::Session;
-use datafusion::common::{DataFusionError, Result, TableReference};
+use datafusion::common::{DataFusionError, HashMap, Result, TableReference};
 use datafusion::datasource::physical_plan::parquet::file_format::ObjectStoreFetch;
 use datafusion::datasource::physical_plan::parquet::metadata::{
     CachedParquetMetaData, DFParquetMetadata,
@@ -35,7 +35,10 @@ use datafusion::datasource::physical_plan::parquet::metadata::{
 use datafusion::datasource::physical_plan::parquet::{
     DefaultParquetFileReaderFactory, ParquetFileReaderFactory,
 };
-use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileMetadataCache};
+use datafusion::execution::cache::TableScopedPath;
+use datafusion::execution::cache::cache_manager::{
+    CachedFileMetadataEntry, FileMetadataCache, ListFilesCache,
+};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::{SessionState, TaskContext};
 use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
@@ -56,6 +59,8 @@ use sail_common_datafusion::scan::ParquetMetadataFetcher;
 use sail_object_store::{ColdReadRouteToken, RouteReadToken, VendedObjectStores};
 pub use sail_object_store::{RouteCachePolicy, RouteCacheScope};
 use url::Url;
+
+use crate::file_listing_cache::MokaFileListingCache;
 
 /// Session or task context used to compute cache isolation scopes.
 pub trait CacheScopeContext {
@@ -182,17 +187,44 @@ fn can_cache_after_read_fetch(
     )
 }
 
+fn canonical_object_store_url_str(object_store_url: &ObjectStoreUrl) -> Cow<'_, str> {
+    let raw = object_store_url.as_str();
+    let scheme = AsRef::<Url>::as_ref(object_store_url).scheme();
+    let canonical = sail_common_datafusion::catalog::canonical_storage_scheme(scheme);
+    if canonical.as_ref() == scheme {
+        Cow::Borrowed(raw)
+    } else if let Some(after_scheme) = raw.strip_prefix(scheme) {
+        Cow::Owned(format!("{canonical}{after_scheme}"))
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
 /// Returns the base cache scope of the object store at `object_store_url` in `ctx`.
 /// Only `memory` URLs include the session ID in the base scope.
 fn base_cache_scope<'a, C: CacheScopeContext + ?Sized>(
     object_store_url: &'a ObjectStoreUrl,
     ctx: &C,
 ) -> Cow<'a, str> {
-    let url = object_store_url.as_str();
+    let url = canonical_object_store_url_str(object_store_url);
     if url.starts_with("memory:") {
         Cow::Owned(format!("{url} session {}", ctx.cache_session_id()))
     } else {
-        Cow::Borrowed(url)
+        url
+    }
+}
+
+/// Returns the base cache scope of the object store at `object_store_url` in the session with
+/// `session_id`. Only `memory` URLs include the session ID in the base scope.
+pub(crate) fn base_cache_scope_for_session<'a>(
+    object_store_url: &'a ObjectStoreUrl,
+    session_id: &str,
+) -> Cow<'a, str> {
+    let url = canonical_object_store_url_str(object_store_url);
+    if url.starts_with("memory:") {
+        Cow::Owned(format!("{url} session {session_id}"))
+    } else {
+        url
     }
 }
 
@@ -322,6 +354,460 @@ pub fn try_listing_table_ref_for_prefix<C: CacheScopeContext + ?Sized>(
     ctx: &C,
 ) -> Option<TableReference> {
     try_listing_table_ref_for_prefix_with_version(object_store_url, prefix, ctx).2
+}
+
+/// Returns the uniform [`TableReference`] that scopes file listing cache entries across the
+/// entire subtree under `prefix` in the object store at `object_store_url` in `ctx`, or `None`
+/// when the listing cache must be bypassed, a route transition is in flight, or descendant
+/// routes split the subtree (`RouteCacheScope::Subtree`).
+pub fn try_uniform_listing_table_ref_for_subtree<C: CacheScopeContext + ?Sized>(
+    object_store_url: &ObjectStoreUrl,
+    prefix: &Path,
+    ctx: &C,
+) -> Option<TableReference> {
+    let vended = ctx.vended_object_stores();
+    let (policy_version, policy) =
+        sample_listing_policy(vended.as_deref(), object_store_url, prefix);
+    if policy_version & 1 == 1
+        || matches!(
+            policy,
+            RouteCachePolicy::Bypass | RouteCachePolicy::Scoped(RouteCacheScope::Subtree { .. })
+        )
+    {
+        return None;
+    }
+    resolve_cache_scope(object_store_url, ctx, &policy).map(|s| TableReference::bare(s.as_ref()))
+}
+
+/// Extracts the base object-store scope from a bare listing-cache [`TableReference`], stripping
+/// any trailing `" vended <instance_id>:<store_id>:<token>"` suffix.
+pub(crate) fn extract_base_listing_scope(table: &TableReference) -> Option<&str> {
+    let TableReference::Bare { table } = table else {
+        return None;
+    };
+    let raw = table.as_ref();
+    if let Some((base, suffix)) = raw.rsplit_once(" vended ") {
+        let mut parts = suffix.splitn(3, ':');
+        if let (Some(inst), Some(store), Some(rest)) = (parts.next(), parts.next(), parts.next())
+            && !inst.is_empty()
+            && inst.bytes().all(|b| b.is_ascii_digit())
+            && !store.is_empty()
+            && store.bytes().all(|b| b.is_ascii_digit())
+            && !rest.is_empty()
+        {
+            return Some(base);
+        }
+    }
+    Some(raw)
+}
+
+/// Normalizes a base listing-cache scope string strictly for invalidation equivalence matching,
+/// canonicalizing cloud scheme aliases (including Azure container-only and qualified schemes plus
+/// public Blob/DFS host aliases while preserving Fabric private-link endpoints) and
+/// ASCII-lowercasing non-`memory:` authorities while keeping `memory:` authorities and session IDs
+/// case-sensitive.
+pub(crate) fn invalidation_scope_key(base_scope: &str) -> Cow<'_, str> {
+    if base_scope.starts_with("memory:") {
+        return Cow::Borrowed(base_scope);
+    }
+    let Some((scheme, after_slashes)) = base_scope.split_once("://") else {
+        return Cow::Borrowed(base_scope);
+    };
+    if scheme.eq_ignore_ascii_case("memory") {
+        return Cow::Owned(format!("memory://{after_slashes}"));
+    }
+    let (authority, tail) = match after_slashes.split_once('/') {
+        Some((authority, tail)) => (authority, Some(tail)),
+        None => (after_slashes, None),
+    };
+    let (userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((user, hp)) => (Some(user), hp),
+        None => (None, authority),
+    };
+    let username = userinfo.map_or("", |u| u.split_once(':').map_or(u, |(name, _)| name));
+    let canonical_scheme: Cow<'_, str> = if scheme.eq_ignore_ascii_case("s3")
+        || scheme.eq_ignore_ascii_case("s3a")
+        || scheme.eq_ignore_ascii_case("s3n")
+    {
+        Cow::Borrowed("s3")
+    } else if scheme.eq_ignore_ascii_case("gs") || scheme.eq_ignore_ascii_case("gcs") {
+        Cow::Borrowed("gs")
+    } else if scheme.eq_ignore_ascii_case("az")
+        || scheme.eq_ignore_ascii_case("abfs")
+        || scheme.eq_ignore_ascii_case("abfss")
+        || scheme.eq_ignore_ascii_case("wasb")
+        || scheme.eq_ignore_ascii_case("wasbs")
+        || ((scheme.eq_ignore_ascii_case("azure") || scheme.eq_ignore_ascii_case("adl"))
+            && username.is_empty())
+    {
+        Cow::Borrowed("az")
+    } else if scheme.bytes().all(|b| !b.is_ascii_uppercase()) {
+        Cow::Borrowed(scheme)
+    } else {
+        Cow::Owned(scheme.to_ascii_lowercase())
+    };
+    let rewritten_authority = if canonical_scheme.as_ref() == "https"
+        || (canonical_scheme.as_ref() == "az" && !username.is_empty())
+    {
+        let (host, port) = if host_port.starts_with('[') {
+            (host_port, None)
+        } else {
+            match host_port.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (host_port, None),
+            }
+        };
+        let lower_host: Cow<'_, str> = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(host.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(host)
+        };
+        if let Some((account, domain)) = lower_host.split_once('.')
+            && let Some(service) = domain.strip_prefix("dfs.")
+            && matches!(service, "core.windows.net" | "fabric.microsoft.com")
+        {
+            let port_lower;
+            let (colon, port_str) = match port {
+                Some(p) => {
+                    port_lower = p.to_ascii_lowercase();
+                    (":", port_lower.as_str())
+                }
+                None => ("", ""),
+            };
+            Some(match userinfo {
+                Some(user) => format!(
+                    "{}@{account}.blob.{service}{colon}{port_str}",
+                    user.to_ascii_lowercase()
+                ),
+                None => format!("{account}.blob.{service}{colon}{port_str}"),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if rewritten_authority.is_none()
+        && canonical_scheme.as_ref() == scheme
+        && !authority.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return Cow::Borrowed(base_scope);
+    }
+    let norm_authority = rewritten_authority.unwrap_or_else(|| authority.to_ascii_lowercase());
+    match tail {
+        Some(tail) => Cow::Owned(format!("{canonical_scheme}://{norm_authority}/{tail}")),
+        None => Cow::Owned(format!("{canonical_scheme}://{norm_authority}")),
+    }
+}
+
+/// Prunes duplicate and descendant paths when an ancestor path is already present.
+///
+/// Component-wise lexicographical sorting places every descendant immediately after its
+/// ancestor (before any sibling sharing a string prefix such as `db-other`), and root `""` first.
+fn prune_prefixes(mut paths: Vec<Path>) -> Vec<Path> {
+    paths.sort_by(|a, b| a.parts().cmp(b.parts()));
+    let mut pruned: Vec<Path> = Vec::with_capacity(paths.len());
+    for path in paths {
+        if path.as_ref().is_empty() {
+            return vec![path];
+        }
+        if !pruned.last().is_some_and(|anc| path.prefix_matches(anc)) {
+            pruned.push(path);
+        }
+    }
+    pruned
+}
+
+/// Returns `true` when `a` and `b` are equal or one is an ancestor of the other.
+#[inline]
+pub(crate) fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.prefix_matches(b) || b.prefix_matches(a)
+}
+
+/// Returns `true` when `key` is unscoped or its extracted invalidation scope matches
+/// `target_invalidation_scope` and its path overlaps `prefix`.
+#[inline]
+pub(crate) fn key_matches_prefix(
+    key: &TableScopedPath,
+    target_invalidation_scope: &str,
+    prefix: &Path,
+) -> bool {
+    key.table.as_ref().is_none_or(|t| {
+        extract_base_listing_scope(t)
+            .is_some_and(|b| invalidation_scope_key(b).as_ref() == target_invalidation_scope)
+    }) && paths_overlap(&key.path, prefix)
+}
+
+/// Pre-grouped, ancestor-pruned prefix matcher for single-pass batch invalidation.
+pub(crate) struct ScopedPrefixMatcher {
+    by_scope: HashMap<String, Vec<Path>>,
+    unscoped: Vec<Path>,
+}
+
+impl ScopedPrefixMatcher {
+    pub(crate) fn new(targets: &[(ObjectStoreUrl, Path)], session_id: &str) -> Option<Self> {
+        if targets.is_empty() {
+            return None;
+        }
+        let mut by_scope: HashMap<String, Vec<Path>> = HashMap::new();
+        for (url, prefix) in targets {
+            let base = base_cache_scope_for_session(url, session_id);
+            by_scope
+                .entry(invalidation_scope_key(base.as_ref()).into_owned())
+                .or_default()
+                .push(prefix.clone());
+        }
+        let mut all_prefixes = Vec::new();
+        for prefixes in by_scope.values_mut() {
+            *prefixes = prune_prefixes(std::mem::take(prefixes));
+            all_prefixes.extend(prefixes.iter().cloned());
+        }
+        let unscoped = prune_prefixes(all_prefixes);
+        Some(Self { by_scope, unscoped })
+    }
+
+    pub(crate) fn matches(&self, key: &TableScopedPath) -> bool {
+        let prefixes = match &key.table {
+            Some(scope) => {
+                let Some(base) = extract_base_listing_scope(scope) else {
+                    return false;
+                };
+                let norm = invalidation_scope_key(base);
+                match self.by_scope.get(norm.as_ref()) {
+                    Some(prefixes) => prefixes,
+                    None => return false,
+                }
+            }
+            None => &self.unscoped,
+        };
+        prefixes
+            .iter()
+            .any(|prefix| paths_overlap(&key.path, prefix))
+    }
+}
+
+#[derive(Clone)]
+enum ListingCacheTarget {
+    Moka(Arc<MokaFileListingCache>),
+    Generic(Arc<ListFilesCache>),
+}
+
+impl fmt::Debug for ListingCacheTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Moka(_) => f.write_str("Moka(..)"),
+            Self::Generic(_) => f.write_str("Generic(..)"),
+        }
+    }
+}
+
+impl ListingCacheTarget {
+    fn resolve(context: &TaskContext) -> Option<Self> {
+        let runtime_cache = context.runtime_env().cache_manager.get_list_files_cache()?;
+        let target = match context
+            .session_config()
+            .get_extension::<MokaFileListingCache>()
+            .filter(|moka| std::ptr::addr_eq(Arc::as_ptr(moka), Arc::as_ptr(&runtime_cache)))
+        {
+            Some(moka) => Self::Moka(moka),
+            None => Self::Generic(runtime_cache),
+        };
+        Some(target)
+    }
+
+    fn invalidate(&self, targets: &[(ObjectStoreUrl, Path)], session_id: &str) {
+        match self {
+            Self::Moka(cache) => cache.invalidate_prefixes(targets, session_id),
+            Self::Generic(cache) => match targets {
+                [] => {}
+                [(url, prefix)] => {
+                    let base = base_cache_scope_for_session(url, session_id);
+                    let target_scope = invalidation_scope_key(base.as_ref());
+                    for key in cache.list_entries().into_keys() {
+                        if key_matches_prefix(&key, target_scope.as_ref(), prefix) {
+                            cache.remove(&key);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(matcher) = ScopedPrefixMatcher::new(targets, session_id) {
+                        for key in cache.list_entries().into_keys() {
+                            if matcher.matches(&key) {
+                                cache.remove(&key);
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Resolved file listing cache handle + session ID that can be moved into a completion-preserving
+/// task to invalidate locations discovered before or after a storage mutation.
+#[derive(Clone, Debug)]
+pub struct ListingCacheScope {
+    target: ListingCacheTarget,
+    session_id: String,
+}
+
+impl ListingCacheScope {
+    /// Resolves the listing cache scope from `context`, or returns `None` when no file listing
+    /// cache is configured on the runtime.
+    pub fn resolve(context: &TaskContext) -> Option<Self> {
+        let target = ListingCacheTarget::resolve(context)?;
+        Some(Self {
+            target,
+            session_id: context.session_id(),
+        })
+    }
+
+    /// Parses `location` and invalidates overlapping cached file listings immediately.
+    pub fn invalidate_location(&self, location: &str) {
+        if let Ok(target) = sail_object_store::parse_object_store_location(location) {
+            self.target.invalidate(&[target], &self.session_id);
+        }
+    }
+
+    /// Parses `location` and returns an RAII guard that invalidates overlapping cached file
+    /// listings when dropped.
+    pub fn guard_location(&self, location: &str) -> Option<ListingCacheGuard> {
+        self.guard_locations([location])
+    }
+
+    /// Parses `locations` and returns an RAII guard that invalidates overlapping cached file
+    /// listings across all valid locations in a single cache pass when dropped.
+    pub fn guard_locations<I, S>(&self, locations: I) -> Option<ListingCacheGuard>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let targets: Arc<[(ObjectStoreUrl, Path)]> = locations
+            .into_iter()
+            .filter_map(|location| {
+                sail_object_store::parse_object_store_location(location.as_ref()).ok()
+            })
+            .collect();
+        if targets.is_empty() {
+            return None;
+        }
+        Some(ListingCacheGuard(ListingCacheInvalidation {
+            target: self.target.clone(),
+            session_id: self.session_id.clone(),
+            targets,
+        }))
+    }
+}
+
+/// Captured file listing cache invalidation handle for one or more `(object_store_url, prefix)`
+/// targets.
+///
+/// Uses [`MokaFileListingCache::invalidate_prefixes`] directly when attached to the session
+/// config and matching the runtime cache (avoiding `list_entries()` cloning), falling back
+/// to the generic [`ListFilesCache`] trait otherwise.
+#[derive(Clone, Debug)]
+pub struct ListingCacheInvalidation {
+    target: ListingCacheTarget,
+    session_id: String,
+    targets: Arc<[(ObjectStoreUrl, Path)]>,
+}
+
+/// RAII guard that invalidates overlapping file listing cache entries when dropped.
+///
+/// Ensures cache invalidation runs on every exit path (success, error, or panic)
+/// after storage mutations may have already occurred.
+#[must_use = "the guard invalidates the cache when dropped; bind it to keep it alive across the mutation"]
+#[derive(Debug)]
+pub struct ListingCacheGuard(ListingCacheInvalidation);
+
+impl Drop for ListingCacheGuard {
+    fn drop(&mut self) {
+        self.0
+            .target
+            .invalidate(&self.0.targets, &self.0.session_id);
+    }
+}
+
+impl ListingCacheInvalidation {
+    /// Captures the listing cache invalidation handle for `(object_store_url, prefix)`,
+    /// or returns `None` when no file listing cache is configured on the runtime.
+    pub fn new(
+        context: &TaskContext,
+        object_store_url: ObjectStoreUrl,
+        prefix: Path,
+    ) -> Option<Self> {
+        Self::from_targets(context, vec![(object_store_url, prefix)])
+    }
+
+    /// Captures the listing cache invalidation handle for multiple `(object_store_url, prefix)`
+    /// targets, or returns `None` when no file listing cache is configured or `targets` is empty.
+    pub fn from_targets(
+        context: &TaskContext,
+        targets: Vec<(ObjectStoreUrl, Path)>,
+    ) -> Option<Self> {
+        if targets.is_empty() {
+            return None;
+        }
+        let target = ListingCacheTarget::resolve(context)?;
+        Some(Self {
+            target,
+            session_id: context.session_id(),
+            targets: Arc::from(targets),
+        })
+    }
+
+    /// Captures the listing cache invalidation handle for a local filesystem `path`, or
+    /// returns `None` when no file listing cache is configured or `path` is invalid.
+    ///
+    /// Call [`Self::guard`] right before mutating storage so pre-mutation validation errors do
+    /// not trigger cache eviction.
+    pub fn from_local_path(context: &TaskContext, path: &std::path::Path) -> Option<Self> {
+        let target = ListingCacheTarget::resolve(context)?;
+        let (object_store_url, prefix) =
+            sail_object_store::parse_local_object_store_path(path).ok()?;
+        Some(Self {
+            target,
+            session_id: context.session_id(),
+            targets: Arc::from([(object_store_url, prefix)]),
+        })
+    }
+
+    /// Arms this handle as an RAII [`ListingCacheGuard`].
+    pub fn guard(self) -> ListingCacheGuard {
+        ListingCacheGuard(self)
+    }
+
+    /// Parses `location` and returns an RAII guard that invalidates overlapping cached file
+    /// listings when dropped, or `None` when no file listing cache is configured or `location`
+    /// cannot be parsed.
+    pub fn for_location(context: &TaskContext, location: &str) -> Option<ListingCacheGuard> {
+        Self::for_locations(context, [location])
+    }
+
+    /// Parses `locations` and returns an RAII guard that invalidates overlapping cached file
+    /// listings across all valid locations in a single cache pass when dropped, or `None` when
+    /// no file listing cache is configured or no valid locations are provided.
+    pub fn for_locations<I, S>(context: &TaskContext, locations: I) -> Option<ListingCacheGuard>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let target = ListingCacheTarget::resolve(context)?;
+        let targets: Arc<[(ObjectStoreUrl, Path)]> = locations
+            .into_iter()
+            .filter_map(|location| {
+                sail_object_store::parse_object_store_location(location.as_ref()).ok()
+            })
+            .collect();
+        if targets.is_empty() {
+            return None;
+        }
+        Some(ListingCacheGuard(Self {
+            target,
+            session_id: context.session_id(),
+            targets,
+        }))
+    }
 }
 
 fn vended_table_cache_scope_for_stores(
@@ -700,14 +1186,15 @@ impl ParquetMetadataFetcher for ScopedParquetMetadataFetcher {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use std::any::Any;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use datafusion::arrow::array::{ArrayRef, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::common::HashMap;
     use datafusion::datasource::listing::ListingTableUrl;
+    use datafusion::execution::cache::Cache;
     use datafusion::execution::cache::cache_manager::{
-        CacheManager, CacheManagerConfig, FileMetadata,
+        CacheManager, CacheManagerConfig, CachedFileList, FileMetadata,
     };
     use datafusion::execution::object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry};
     use datafusion::parquet::arrow::ArrowWriter;
@@ -1272,5 +1759,427 @@ mod tests {
             try_scoped_path(&object_store_url, &ambient, &file_path)
         );
         Ok(())
+    }
+
+    fn task_context_with_cache(
+        runtime_cache: Option<Arc<MokaFileListingCache>>,
+        extension_cache: Option<Arc<MokaFileListingCache>>,
+    ) -> Result<TaskContext> {
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        let cache_config = match runtime_cache {
+            Some(cache) => CacheManagerConfig::default()
+                .with_list_files_cache(Some(cache as Arc<ListFilesCache>)),
+            None => CacheManagerConfig::default().with_list_files_cache_limit(0),
+        };
+        let runtime_env = RuntimeEnvBuilder::new()
+            .with_cache_manager(cache_config)
+            .build_arc()?;
+        let session_config = match extension_cache {
+            Some(ext) => SessionConfig::new().with_extension(ext),
+            None => SessionConfig::new(),
+        };
+        Ok(TaskContext::new(
+            None,
+            "s1".to_string(),
+            session_config,
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            runtime_env,
+        ))
+    }
+
+    #[test]
+    fn listing_cache_invalidation_selects_moka_only_when_matching_runtime_cache() -> Result<()> {
+        let s3 = ObjectStoreUrl::parse("s3://bucket-a")?;
+        let prefix = Path::from("warehouse/t");
+
+        let ctx_none = task_context_with_cache(None, None)?;
+        assert!(ListingCacheInvalidation::new(&ctx_none, s3.clone(), prefix.clone()).is_none());
+
+        let runtime_cache = Arc::new(MokaFileListingCache::new(None, None));
+        let ctx_matching = task_context_with_cache(
+            Some(Arc::clone(&runtime_cache)),
+            Some(Arc::clone(&runtime_cache)),
+        )?;
+        assert!(matches!(
+            ListingCacheInvalidation::new(&ctx_matching, s3.clone(), prefix.clone())
+                .map(|inv| inv.target),
+            Some(ListingCacheTarget::Moka(_))
+        ));
+
+        let ctx_generic = task_context_with_cache(Some(Arc::clone(&runtime_cache)), None)?;
+        assert!(matches!(
+            ListingCacheInvalidation::new(&ctx_generic, s3.clone(), prefix.clone())
+                .map(|inv| inv.target),
+            Some(ListingCacheTarget::Generic(_))
+        ));
+
+        let other_cache = Arc::new(MokaFileListingCache::new(None, None));
+        let ctx_mismatch =
+            task_context_with_cache(Some(Arc::clone(&runtime_cache)), Some(other_cache))?;
+        assert!(matches!(
+            ListingCacheInvalidation::new(&ctx_mismatch, s3, prefix).map(|inv| inv.target),
+            Some(ListingCacheTarget::Generic(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn prune_prefixes_collapses_descendants_duplicates_and_root() {
+        let pruned = prune_prefixes(vec![
+            Path::from("warehouse/db/t1/p=1"),
+            Path::from("warehouse/db/t2"),
+            Path::from("warehouse/db"),
+            Path::from("warehouse/db"),
+            Path::from("warehouse/db-other"),
+            Path::from("warehouse/db_other/t3"),
+        ]);
+        assert_eq!(
+            pruned,
+            vec![
+                Path::from("warehouse/db"),
+                Path::from("warehouse/db-other"),
+                Path::from("warehouse/db_other/t3"),
+            ]
+        );
+        assert_eq!(
+            prune_prefixes(vec![
+                Path::from("warehouse/db"),
+                Path::default(),
+                Path::from("other"),
+            ]),
+            vec![Path::default()]
+        );
+    }
+
+    #[test]
+    fn for_locations_filters_invalid_urls_and_evicts_via_generic_fallback() -> Result<()> {
+        let cache = Arc::new(MokaFileListingCache::new(None, None));
+        let ctx = task_context_with_cache(Some(Arc::clone(&cache)), None)?;
+        let s3_a = ObjectStoreUrl::parse("s3://bucket-a")?;
+        let s3_b = ObjectStoreUrl::parse("s3://bucket-b")?;
+        let put = |url: &ObjectStoreUrl, path: &str| {
+            let key = TableScopedPath {
+                table: Some(TableReference::bare(
+                    base_cache_scope_for_session(url, "s1").as_ref(),
+                )),
+                path: Path::from(path),
+            };
+            cache.put(&key, CachedFileList::new(vec![]));
+            key
+        };
+        let hit_a = put(&s3_a, "warehouse/db/t1/p=1");
+        let sibling_a = put(&s3_a, "warehouse/db_other");
+        let hit_b = put(&s3_b, "ext/t2");
+
+        assert!(
+            ListingCacheInvalidation::for_locations(&ctx, ["", "urn:foo", "s3://[bad/path"])
+                .is_none()
+        );
+        drop(ListingCacheInvalidation::for_locations(
+            &ctx,
+            [
+                "",
+                "urn:foo",
+                "s3://[bad/path",
+                "s3://bucket-a/warehouse/db",
+                "s3://bucket-b/ext/t2",
+            ],
+        ));
+        assert!(!cache.contains_key(&hit_a));
+        assert!(!cache.contains_key(&hit_b));
+        assert!(cache.contains_key(&sibling_a));
+        Ok(())
+    }
+
+    #[test]
+    fn scheme_only_fill_scope_preserves_case_and_skips_non_memory_session_id() -> Result<()> {
+        struct CountingScope {
+            calls: AtomicUsize,
+        }
+
+        impl CacheScopeContext for CountingScope {
+            fn cache_session_id(&self) -> Cow<'_, str> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Cow::Borrowed("counted-session")
+            }
+
+            fn vended_object_stores(&self) -> Option<Arc<VendedObjectStores>> {
+                None
+            }
+        }
+
+        let ctx = CountingScope {
+            calls: AtomicUsize::new(0),
+        };
+        let path = Path::from("warehouse/table/part-0.parquet");
+        for (raw, expected) in [
+            ("s3://my-bucket", "s3://my-bucket/"),
+            ("s3a://MY-Bucket", "s3://MY-Bucket/"),
+            ("s3n://MY-BUCKET", "s3://MY-BUCKET/"),
+            (
+                "abfss://Cont@Acct.dfs.core.windows.net",
+                "abfs://Cont@Acct.dfs.core.windows.net/",
+            ),
+            (
+                "wasbs://Cont@Acct.blob.core.windows.net",
+                "wasb://Cont@Acct.blob.core.windows.net/",
+            ),
+            ("gcs://Mixed-GCS-Bucket", "gs://Mixed-GCS-Bucket/"),
+            ("file:///", "file:///"),
+        ] {
+            let url = ObjectStoreUrl::parse(raw)?;
+            let base = base_cache_scope(&url, &ctx);
+            assert_eq!(base.as_ref(), expected);
+            if raw.starts_with("s3://") || raw == "file:///" {
+                assert!(
+                    matches!(base, Cow::Borrowed(_)),
+                    "expected borrowed Cow for {raw}"
+                );
+            }
+            assert_eq!(
+                try_listing_table_ref_for_prefix(&url, &path, &ctx),
+                Some(TableReference::bare(expected))
+            );
+            assert_eq!(
+                try_uniform_listing_table_ref_for_subtree(&url, &path, &ctx),
+                Some(TableReference::bare(expected))
+            );
+            let _ = try_scoped_path(&url, &ctx, &path);
+            let _ = FileMetadataScope::new(&url, &ctx);
+        }
+        assert_eq!(
+            ctx.calls.load(Ordering::Relaxed),
+            0,
+            "non-memory URLs must never invoke cache_session_id()"
+        );
+
+        let mem = ObjectStoreUrl::parse("memory://MixedCaseMem")?;
+        let mem_base = base_cache_scope(&mem, &ctx);
+        assert_eq!(
+            mem_base.as_ref(),
+            "memory://MixedCaseMem/ session counted-session"
+        );
+        assert_eq!(ctx.calls.load(Ordering::Relaxed), 1);
+
+        // Also confirm `TaskContext` (whose `cache_session_id` owns a String) resolves canonical
+        // non-memory scopes as borrowed slices.
+        let task_ctx = task_context_with_cache(None, None)?;
+        let canonical_s3 = ObjectStoreUrl::parse("s3://Mixed-Bucket")?;
+        assert!(matches!(
+            base_cache_scope(&canonical_s3, &task_ctx),
+            Cow::Borrowed("s3://Mixed-Bucket/")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn uniform_subtree_listing_ref_matches_route_and_rejects_subtree_or_bypass() -> Result<()> {
+        let bucket_url = Url::parse("s3://shared-bucket").unwrap();
+        let object_store_url = ObjectStoreUrl::parse("s3://shared-bucket")?;
+        let table_url = Url::parse("s3://shared-bucket/warehouse/table").unwrap();
+        let table_prefix = Path::from("warehouse/table");
+        let parent_prefix = Path::from("warehouse");
+        let owner = test_owner();
+
+        let ambient = TestScope::new("s1");
+        assert_eq!(
+            try_uniform_listing_table_ref_for_subtree(&object_store_url, &table_prefix, &ambient),
+            Some(TableReference::bare("s3://shared-bucket/"))
+        );
+
+        let (vended, _reg) =
+            vended_stores_with_route(&bucket_url, &table_url, &owner, "http://127.0.0.1:9001");
+        let scoped = TestScope::with_vended("s1", Arc::clone(&vended));
+
+        // Uniform vended `Route` returns the exact key written by `list_with_cache`, without any
+        // double `"vended "` prefix.
+        let uniform =
+            try_uniform_listing_table_ref_for_subtree(&object_store_url, &table_prefix, &scoped)
+                .unwrap();
+        assert_eq!(
+            Some(uniform.clone()),
+            try_listing_table_ref_for_prefix(&object_store_url, &table_prefix, &scoped)
+        );
+        let TableReference::Bare { table: raw } = &uniform else {
+            return Err(DataFusionError::Internal(
+                "expected bare TableReference".to_string(),
+            ));
+        };
+        assert!(raw.starts_with("s3://shared-bucket/ vended "));
+        assert!(!raw.contains("vended vended"));
+
+        // Parent `warehouse` has descendant route `warehouse/table` (`RouteCacheScope::Subtree`),
+        // so `try_listing_table_ref_for_prefix` scopes it as `:sub:`, whereas
+        // `try_uniform_listing_table_ref_for_subtree` rejects it (`None`).
+        assert!(
+            try_listing_table_ref_for_prefix(&object_store_url, &parent_prefix, &scoped).is_some()
+        );
+        assert_eq!(
+            try_uniform_listing_table_ref_for_subtree(&object_store_url, &parent_prefix, &scoped),
+            None
+        );
+
+        // Expired (`Bypass`) route returns `None`.
+        let (expired_creds, expired_fetch) =
+            s3_creds_and_fetch("k", "s", "http://127.0.0.1:9001", Some(1));
+        vended.remove(&owner);
+        vended
+            .install_all(
+                &owner,
+                vec![ScopedRouteInstall::new(
+                    StorageRouteTarget::from_url(&table_url).unwrap(),
+                    expired_creds,
+                    expired_fetch,
+                )],
+            )
+            .unwrap();
+        assert_eq!(
+            try_uniform_listing_table_ref_for_subtree(&object_store_url, &table_prefix, &scoped),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn generic_fallback_invalidation_evicts_vended_aliases_and_mixed_case() -> Result<()> {
+        let cache = Arc::new(MokaFileListingCache::new(None, None));
+        let ctx = task_context_with_cache(Some(Arc::clone(&cache)), None)?;
+        let put_raw = |raw_table: Option<&str>, path: &str| {
+            let key = TableScopedPath {
+                table: raw_table.map(TableReference::bare),
+                path: Path::from(path),
+            };
+            cache.put(&key, CachedFileList::new(vec![]));
+            key
+        };
+
+        // Verbatim mixed-case fill keys across ambient, Route, NotIssued (epoch 0), and Subtree.
+        let s3_ambient = put_raw(Some("s3://MY-BUCKET/"), "warehouse/t1");
+        let s3_route = put_raw(Some("s3://MY-BUCKET/ vended 1:2:3.1"), "warehouse/t1/p=1");
+        let s3_not_issued = put_raw(Some("s3://my-bucket/ vended 1:2:4.0"), "warehouse/t1");
+        let s3_subtree = put_raw(Some("s3://MY-BUCKET/ vended 1:2:sub::3.1,4.0"), "warehouse");
+        let s3_sibling = put_raw(Some("s3://MY-BUCKET/ vended 1:2:3.1"), "warehouse/t2");
+        let mem_upper = put_raw(Some("memory://StoreA/ session s1 vended 1:1:1.1"), "t1");
+        let mem_lower = put_raw(Some("memory://storea/ session s1 vended 1:1:1.1"), "t1");
+        let mem_other_sess = put_raw(Some("memory://StoreA/ session s2"), "t1");
+
+        // Single-target generic fallback invalidation via `s3n://my-bucket/...`.
+        drop(ListingCacheInvalidation::for_location(
+            &ctx,
+            "s3n://my-bucket/warehouse/t1",
+        ));
+        assert!(!cache.contains_key(&s3_ambient));
+        assert!(!cache.contains_key(&s3_route));
+        assert!(!cache.contains_key(&s3_not_issued));
+        assert!(!cache.contains_key(&s3_subtree));
+        assert!(cache.contains_key(&s3_sibling));
+
+        // Multi-target generic fallback across cloud scheme aliases, cross-scheme/DFS-vs-Blob
+        // Azure aliases, Fabric private-link non-collision, and case-sensitive memory.
+        let abfs_dfs_hit = put_raw(
+            Some("abfs://Cont@Acct.DFS.core.windows.net/ vended 2:1:5.1"),
+            "dir/a",
+        );
+        let wasb_blob_hit = put_raw(Some("wasb://Cont@Acct.blob.core.windows.net/"), "dir/a");
+        let azure_cont_hit = put_raw(Some("azure://Cont/"), "dir/b");
+        let https_blob_hit = put_raw(
+            Some("https://acct.blob.fabric.microsoft.com/"),
+            "cont/dir/d",
+        );
+        let fabric_plink_blob = put_raw(
+            Some("https://workspace.z28.blob.fabric.microsoft.com/"),
+            "cont/dir/e",
+        );
+        let gs_hit = put_raw(Some("gs://GCS-Bucket/ vended 3:1:1.1"), "dir/c");
+
+        drop(ListingCacheInvalidation::for_locations(
+            &ctx,
+            [
+                "wasbs://cont@acct.blob.core.windows.net/dir/a",
+                "abfss://cont/dir/b",
+                "gcs://gcs-bucket/dir/c",
+                "https://acct.dfs.fabric.microsoft.com/cont/dir/d",
+                "https://workspace.z28.dfs.fabric.microsoft.com/cont/dir/e",
+                "memory://StoreA/t1",
+            ],
+        ));
+        assert!(!cache.contains_key(&abfs_dfs_hit));
+        assert!(!cache.contains_key(&wasb_blob_hit));
+        assert!(!cache.contains_key(&azure_cont_hit));
+        assert!(!cache.contains_key(&https_blob_hit));
+        assert!(cache.contains_key(&fabric_plink_blob));
+        assert!(!cache.contains_key(&gs_hit));
+        assert!(!cache.contains_key(&mem_upper));
+        assert!(cache.contains_key(&mem_lower));
+        assert!(cache.contains_key(&mem_other_sess));
+        Ok(())
+    }
+
+    #[test]
+    fn invalidation_scope_key_aligns_azure_aliases_and_preserves_borrowed_fast_paths() {
+        for borrowed in [
+            "memory://StoreA/ session s1",
+            "s3://my-bucket/",
+            "gs://my-gcs/",
+            "file:///",
+            "az://container/",
+            "az://cont@acct.blob.core.windows.net/",
+            "https://acct.blob.core.windows.net/",
+            "https://workspace.z28.dfs.fabric.microsoft.com/",
+        ] {
+            assert!(
+                matches!(invalidation_scope_key(borrowed), Cow::Borrowed(s) if s == borrowed),
+                "expected Cow::Borrowed for {borrowed}"
+            );
+        }
+
+        // Container-only Azure aliases (without userinfo@) normalize to `az://<container>/`.
+        for scheme in ["az", "azure", "adl", "abfs", "abfss", "wasb", "wasbs"] {
+            assert_eq!(
+                invalidation_scope_key(&format!("{scheme}://Container/")).as_ref(),
+                "az://container/"
+            );
+        }
+        // `azure://` and `adl://` with non-empty `userinfo@` do not collapse to `az://`.
+        assert_eq!(
+            invalidation_scope_key("azure://user@acct.dfs.core.windows.net/").as_ref(),
+            "azure://user@acct.dfs.core.windows.net/"
+        );
+        assert_eq!(
+            invalidation_scope_key("adl://user@acct.dfs.core.windows.net/").as_ref(),
+            "adl://user@acct.dfs.core.windows.net/"
+        );
+
+        // Public Azure & Fabric DFS vs Blob hostnames normalize identically across schemes/cases.
+        for service in ["core.windows.net", "fabric.microsoft.com"] {
+            let expected_az = format!("az://cont@acct.blob.{service}/");
+            for raw in [
+                format!("az://Cont@Acct.DFS.{service}/"),
+                format!("abfs://Cont@Acct.DFS.{service}/"),
+                format!("abfss://cont@acct.dfs.{service}/"),
+                format!("wasb://Cont@Acct.blob.{service}/"),
+                format!("wasbs://cont@acct.dfs.{service}/"),
+            ] {
+                assert_eq!(invalidation_scope_key(&raw).as_ref(), expected_az);
+            }
+            assert_eq!(
+                invalidation_scope_key(&format!("https://Acct.DFS.{service}/")).as_ref(),
+                format!("https://acct.blob.{service}/")
+            );
+        }
+
+        // Fabric private links preserve `.dfs.` vs `.blob.` distinctness.
+        assert_ne!(
+            invalidation_scope_key("https://workspace.z28.dfs.fabric.microsoft.com/"),
+            invalidation_scope_key("https://workspace.z28.blob.fabric.microsoft.com/")
+        );
+        assert_ne!(
+            invalidation_scope_key("abfs://cont@workspace.z28.dfs.fabric.microsoft.com/"),
+            invalidation_scope_key("az://cont@workspace.z28.blob.fabric.microsoft.com/")
+        );
     }
 }

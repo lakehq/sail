@@ -361,6 +361,8 @@ pub enum PartitionFileFormat {
     Explicit(String),
     /// Hive text input/output classes without a SerDe to distinguish CSV, JSON, or text.
     HiveText,
+    /// Hive text input/output classes with `LazySimpleSerDe`, readable as text but not as CSV.
+    HiveLazySimple,
 }
 
 impl PartitionFileFormat {
@@ -368,6 +370,8 @@ impl PartitionFileFormat {
         let format = match self {
             Self::Explicit(format) => format.as_str(),
             Self::HiveText if !matches!(table_format, "csv" | "json") => "text",
+            Self::HiveLazySimple if table_format == "csv" => "LazySimpleSerDe",
+            Self::HiveLazySimple => "text",
             Self::HiveText | Self::Inherit => table_format,
         };
         match format {
@@ -377,12 +381,26 @@ impl PartitionFileFormat {
     }
 }
 
-/// A registered file-table partition. Values follow the table's partition-column order.
+/// A registered file-table partition. Values follow the table partition column order.
 #[derive(Debug, Clone)]
 pub struct CatalogFilePartition {
+    /// Time zone in the partition storage descriptor for interpreting timestamp values.
+    pub time_zone: Option<String>,
     pub values: Vec<String>,
     pub location: Option<String>,
     pub format: PartitionFileFormat,
     /// Reader options declared in the partition storage descriptor.
     pub read_options: Vec<(String, String)>,
+}
+
+/// Input for registering a file-table partition in a catalog.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct CreateFilePartitionOptions {
+    /// Raw partition values in the table partition column order.
+    pub values: Vec<String>,
+    /// Partition storage location.
+    pub location: Option<String>,
+    /// Effective writer options used to validate concurrently registered partitions.
+    #[serde(default)]
+    pub expected_options: Vec<(String, String)>,
 }

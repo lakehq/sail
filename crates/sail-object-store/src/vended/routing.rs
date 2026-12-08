@@ -111,6 +111,14 @@ pub enum RouteCachePolicy {
     Bypass,
 }
 
+/// An immediate child prefix under a parent prefix that leads to at least one active
+/// descendant read route backed by an underlying object store distinct from the parent's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DescendantReadChild {
+    pub path: Path,
+    pub has_own_reader: bool,
+}
+
 /// Shared atomic state for a `NotIssued` ambient fallback route, owned directly by
 /// `SessionRoute` and shared into [`PrefixRoutingObjectStore`] and [`NotIssued`].
 ///
@@ -740,6 +748,12 @@ impl PrefixRoutingObjectStore {
         (Arc::clone(&self.default), self.default_multipart.clone())
     }
 
+    /// Returns whether any read or write prefix routes are currently installed.
+    pub(super) fn has_routes(&self) -> bool {
+        let routes = read_unpoisoned(&self.routes);
+        !routes.read.is_empty() || !routes.write.is_empty()
+    }
+
     /// Returns the [`MultipartStore`] active for writes under `path`, or `None` when
     /// the resolved route (or default store) does not support multipart uploads.
     pub(crate) fn multipart_for_path(&self, path: &Path) -> Option<Arc<dyn MultipartStore>> {
@@ -874,6 +888,53 @@ impl PrefixRoutingObjectStore {
                 descendants,
             })
         }
+    }
+
+    fn underlying_reader<'a>(&'a self, route: Option<&'a Route>) -> &'a Arc<dyn ObjectStore> {
+        match route.map(|r| &r.read) {
+            Some(ReadRouteSide::Vended { store, .. }) => store,
+            Some(ReadRouteSide::NotIssued { .. } | ReadRouteSide::DefaultStore { .. }) | None => {
+                &self.default
+            }
+        }
+    }
+
+    pub(super) fn descendant_read_child_prefixes(&self, parent: &Path) -> Vec<DescendantReadChild> {
+        let table = read_unpoisoned(&self.routes);
+        let parent_underlying = self.underlying_reader(select_route(&table.read, parent));
+        let mut seen_prefixes: HashSet<&Path> = HashSet::new();
+        let mut seen_children: HashSet<object_store::path::PathPart<'_>> = HashSet::new();
+        let mut children = Vec::new();
+        for route in table.read.iter() {
+            if route.prefix == *parent || !route.prefix.prefix_matches(parent) {
+                continue;
+            }
+            if !seen_prefixes.insert(&route.prefix) {
+                continue;
+            }
+            if Arc::ptr_eq(self.underlying_reader(Some(route)), parent_underlying) {
+                continue;
+            }
+            let Some(next_part) = route
+                .prefix
+                .prefix_match(parent)
+                .and_then(|mut parts| parts.next())
+            else {
+                continue;
+            };
+            if seen_children.insert(next_part.clone()) {
+                let child_path = Path::from_iter(parent.parts().chain(std::iter::once(next_part)));
+                let has_own_reader = !Arc::ptr_eq(
+                    self.underlying_reader(select_route(&table.read, &child_path)),
+                    parent_underlying,
+                );
+                children.push(DescendantReadChild {
+                    path: child_path,
+                    has_own_reader,
+                });
+            }
+        }
+        children
     }
 
     fn next_sequence(&self) -> u64 {

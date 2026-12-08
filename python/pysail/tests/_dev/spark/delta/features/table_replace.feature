@@ -190,3 +190,55 @@ Feature: Delta Lake Table Replacement
       Then query result ordered
         | id |
         | 99 |
+
+  Rule: Non-Glue listing tables support CREATE OR REPLACE TABLE AS SELECT
+
+    Scenario: CREATE OR REPLACE TABLE AS SELECT replaces data, schema, and TBLPROPERTIES on a Parquet table
+      Given variable location for temporary directory parquet_cortas_replace
+      Given final statement
+        """
+        DROP TABLE IF EXISTS parquet_cortas_replace_test
+        """
+      Given statement template
+        """
+        CREATE OR REPLACE TABLE parquet_cortas_replace_test
+        USING PARQUET
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES ('custom.stage' = 'v1', 'custom.stale' = 'remove_me')
+        AS SELECT CAST(1 AS BIGINT) AS id, 'alice' AS name
+        """
+      When query
+        """
+        SELECT id, name FROM parquet_cortas_replace_test
+        """
+      Then query result
+        | id | name  |
+        | 1  | alice |
+      Given statement template
+        """
+        CREATE OR REPLACE TABLE parquet_cortas_replace_test
+        USING PARQUET
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES ('custom.stage' = 'v2')
+        AS SELECT CAST(id AS BIGINT) AS id, score FROM VALUES (10, 100), (20, 200) AS v(id, score)
+        """
+      When query
+        """
+        SHOW TBLPROPERTIES parquet_cortas_replace_test ('custom.stage')
+        """
+      Then query result
+        | key          | value |
+        | custom.stage | v2    |
+      When query
+        """
+        SHOW TBLPROPERTIES parquet_cortas_replace_test ('custom.stale')
+        """
+      Then query result row where "key" is "custom.stale" has "value" containing "does not have property"
+      When query
+        """
+        SELECT id, score FROM parquet_cortas_replace_test ORDER BY id
+        """
+      Then query result ordered
+        | id | score |
+        | 10 | 100   |
+        | 20 | 200   |

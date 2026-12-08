@@ -578,69 +578,75 @@ pub async fn install_replacement_storage_credentials<C: SessionExtensionAccessor
         .flatten())
 }
 
-/// Stops accessing the storage location of the table with the storage credentials
-/// that the catalog issued for the table, e.g. after the table is dropped.
-pub fn remove_table_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
-    ctx: &C,
-    table: &[String],
-) {
-    let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
-        return;
-    };
-    if stores.routes_version() == 0 {
-        return;
-    }
-    let Ok(manager) = ctx.extension::<CatalogManager>() else {
-        return;
-    };
-    if let Ok((_, owner, _)) = table_owner(&manager, table) {
-        stores.remove(&owner);
+/// Pre-captured `'static` handle that evicts vended storage credentials for a table
+/// or database namespace without borrowing session state inside a detached task.
+pub(crate) struct PreparedCredentialEviction(Box<dyn FnOnce() + Send + 'static>);
+
+impl PreparedCredentialEviction {
+    pub(crate) fn evict(self) {
+        (self.0)();
     }
 }
 
-/// Evicts any vended storage credentials for an already-resolved table reference
+/// Captures a `'static` eviction handle that stops accessing the table's storage
+/// location with vended credentials once a drop completes or becomes indeterminate.
+pub(crate) fn prepare_table_storage_credentials_eviction<C: SessionExtensionAccessor + ?Sized>(
+    ctx: &C,
+    manager: &CatalogManager,
+    table: &[String],
+) -> Option<PreparedCredentialEviction> {
+    let stores = ctx.extension::<VendedObjectStores>().ok()?;
+    if stores.routes_version() == 0 {
+        return None;
+    }
+    let (_, owner, _) = table_owner(manager, table).ok()?;
+    Some(PreparedCredentialEviction(Box::new(move || {
+        stores.remove(&owner);
+    })))
+}
+
+/// Captures a `'static` eviction handle for an already-resolved table reference
 /// without re-resolving it through [`CatalogManager`].
-pub(crate) fn remove_resolved_table_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
+pub(crate) fn prepare_resolved_table_storage_credentials_eviction<
+    C: SessionExtensionAccessor + ?Sized,
+>(
     ctx: &C,
     catalog: &str,
     database: &Namespace,
     table: &str,
     provider: &dyn CatalogProvider,
-) {
-    let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
-        return;
-    };
+) -> Option<PreparedCredentialEviction> {
+    let stores = ctx.extension::<VendedObjectStores>().ok()?;
     if stores.routes_version() == 0 {
-        return;
+        return None;
     }
     let (_, owner) = canonical_table_owner(catalog, database, table, provider);
-    stores.remove(&owner);
+    Some(PreparedCredentialEviction(Box::new(move || {
+        stores.remove(&owner);
+    })))
 }
 
-/// Evicts any vended storage credentials for all tables within `database`
-/// (including nested child namespaces) with a single atomic update and zero
-/// catalog RPCs.
-pub(crate) fn remove_database_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
+/// Captures a `'static` eviction handle for all tables within `database` (including
+/// nested child namespaces) with a single atomic update and zero catalog RPCs.
+pub(crate) fn prepare_database_storage_credentials_eviction<
+    C: SessionExtensionAccessor + ?Sized,
+>(
     ctx: &C,
     manager: &CatalogManager,
     database: &[String],
-) {
-    let Ok(stores) = ctx.extension::<VendedObjectStores>() else {
-        return;
-    };
+) -> Option<PreparedCredentialEviction> {
+    let stores = ctx.extension::<VendedObjectStores>().ok()?;
     if stores.routes_version() == 0 {
-        return;
+        return None;
     }
-    let Ok(resolved) = manager.resolve_database_with_provider(database) else {
-        return;
-    };
+    let resolved = manager.resolve_database_with_provider(database).ok()?;
+    let catalog = resolved.catalog;
     let canonical_db =
         Vec::<String>::from(resolved.provider.canonical_namespace(&resolved.database));
-    stores.remove_by_namespace(
-        &resolved.catalog,
-        &canonical_db,
-        resolved.provider.case_insensitive_identifiers(),
-    );
+    let case_insensitive = resolved.provider.case_insensitive_identifiers();
+    Some(PreparedCredentialEviction(Box::new(move || {
+        stores.remove_by_namespace(&catalog, &canonical_db, case_insensitive);
+    })))
 }
 
 #[cfg(test)]
