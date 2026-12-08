@@ -463,8 +463,10 @@ impl UnityCatalogProvider {
         // Only `MANAGED` and `MANAGED_SHALLOW_CLONE` are managed tables; unknown and
         // non-managed table types are treated as external.
         let is_external = table_type.as_deref().is_none_or(|t| {
-            !matches!(t, r#gen::TableType::Managed)
-                && !matches!(t, r#gen::TableType::Unknown(s) if s.eq_ignore_ascii_case("MANAGED_SHALLOW_CLONE"))
+            !matches!(
+                t,
+                r#gen::TableType::Managed | r#gen::TableType::ManagedShallowClone
+            )
         });
 
         let storage_location = storage_location.map(|loc| self.normalize_location(loc));

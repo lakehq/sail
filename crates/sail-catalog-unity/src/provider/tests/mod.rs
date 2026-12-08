@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use sail_catalog::credentials::{CatalogCredentials, EmptyCatalogCredentials};
-use sail_catalog::error::CatalogResult;
+use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::lakehouse::{DeltaRatifiedCommitResponse, ResolveLakehouseTableRequest};
 use sail_catalog::provider::{
     CatalogProvider, CreateDatabaseOptions, DropDatabaseOptions, DropTableOptions, Namespace,
@@ -23,7 +23,10 @@ use secrecy::ExposeSecret;
 use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::{DEFAULT_URI, MAX_LIST_PAGES, PageTokens, UnityCatalogOptions, UnityCatalogProvider};
+use super::{
+    DEFAULT_URI, MAX_LIST_PAGES, PageTokens, UnityCatalogOptions, UnityCatalogProvider,
+    ensure_table_access, parse_data_source_format,
+};
 use crate::config::UnityCatalogConfig;
 use crate::r#gen;
 
@@ -674,4 +677,124 @@ fn test_page_tokens_are_bounded() {
         error.to_string().contains("more than 10000 pages"),
         "{error:?}"
     );
+}
+
+#[test]
+fn test_databricks_table_types_and_data_source_formats() {
+    fn round_trip<T>(raw: &str) -> T
+    where
+        T: std::fmt::Display + serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let value: T = serde_json::from_value(serde_json::json!(raw)).unwrap();
+        assert_eq!(value.to_string(), raw);
+        assert_eq!(
+            serde_json::to_value(&value).unwrap(),
+            serde_json::json!(raw)
+        );
+        value
+    }
+
+    assert!(matches!(
+        round_trip("MANAGED_SHALLOW_CLONE"),
+        r#gen::TableType::ManagedShallowClone
+    ));
+    assert!(matches!(round_trip("FOREIGN"), r#gen::TableType::Foreign));
+    assert!(matches!(
+        round_trip("EXTERNAL_SHALLOW_CLONE"),
+        r#gen::TableType::ExternalShallowClone
+    ));
+    assert!(matches!(
+        round_trip("FUTURE_TABLE_TYPE"),
+        r#gen::TableType::Unknown(value) if value == "FUTURE_TABLE_TYPE"
+    ));
+
+    assert!(matches!(
+        round_trip("DELTA_UNIFORM_ICEBERG"),
+        r#gen::DataSourceFormat::DeltaUniformIceberg
+    ));
+    assert!(matches!(
+        round_trip("UNITY_CATALOG"),
+        r#gen::DataSourceFormat::UnityCatalog
+    ));
+    assert!(matches!(
+        round_trip("FUTURE_FORMAT"),
+        r#gen::DataSourceFormat::Unknown(value) if value == "FUTURE_FORMAT"
+    ));
+
+    let provider = UnityCatalogProvider::new("test".to_string(), empty_options("catalog")).unwrap();
+    let status_for = |table_type: &str, data_source_format: &str| {
+        let info: r#gen::TableInfo = serde_json::from_value(serde_json::json!({
+            "catalog_name": "catalog",
+            "schema_name": "schema",
+            "name": "tbl",
+            "table_type": table_type,
+            "data_source_format": data_source_format,
+            "columns": []
+        }))
+        .unwrap();
+        provider
+            .table_info_to_table_status(info, "catalog", "schema", false)
+            .unwrap()
+    };
+
+    for (raw_type, raw_format, expected_external, expected_format) in [
+        ("MANAGED", "DELTA", false, "delta"),
+        ("MANAGED_SHALLOW_CLONE", "DELTA", false, "delta"),
+        ("EXTERNAL", "PARQUET", true, "parquet"),
+        (
+            "EXTERNAL_SHALLOW_CLONE",
+            "DELTA_UNIFORM_ICEBERG",
+            true,
+            "delta_uniform_iceberg",
+        ),
+        ("FUTURE_TABLE_TYPE", "UNITY_CATALOG", true, "unity_catalog"),
+    ] {
+        let status = status_for(raw_type, raw_format);
+        assert!(
+            matches!(
+                &status.kind,
+                TableKind::Table { is_external, format, .. }
+                    if *is_external == expected_external && format == expected_format
+            ),
+            "unexpected status for ({raw_type}, {raw_format}): {status:?}"
+        );
+        ensure_table_access(&status).unwrap();
+    }
+
+    let foreign_status = status_for("FOREIGN", "UNITY_CATALOG");
+    assert!(matches!(
+        &foreign_status.kind,
+        TableKind::Table {
+            is_external: true,
+            format,
+            ..
+        } if format == "unity_catalog"
+    ));
+    assert!(matches!(
+        ensure_table_access(&foreign_status),
+        Err(CatalogError::NotSupported(message)) if message.contains("FOREIGN")
+    ));
+
+    assert!(matches!(
+        parse_data_source_format("delta"),
+        Ok(r#gen::DataSourceFormat::Delta)
+    ));
+    assert!(matches!(
+        parse_data_source_format("iceberg"),
+        Ok(r#gen::DataSourceFormat::Iceberg)
+    ));
+    for unsupported in [
+        "UNITY_CATALOG",
+        "DELTA_UNIFORM_ICEBERG",
+        "HIVE",
+        "FUTURE_FORMAT",
+    ] {
+        assert!(
+            matches!(
+                parse_data_source_format(unsupported),
+                Err(CatalogError::InvalidArgument(_))
+            ),
+            "expected {unsupported} to be rejected for table creation"
+        );
+    }
 }

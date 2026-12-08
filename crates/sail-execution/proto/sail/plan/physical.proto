@@ -996,8 +996,6 @@ message DeltaWriterExecNode {
   PhysicalSinkMode sink_mode = 7;
   map<string, string> metadata_configuration = 8;
   DeltaWriteContext write_context = 9;
-  reserved 10;
-  reserved "lakehouse_table_json";
 }
 
 enum CommandOutput {
@@ -1042,14 +1040,12 @@ message DeltaScanByAddsExecNode {
   optional bytes pushdown_filter = 8;
   int64 version = 9;
   optional bytes statistics = 10;
-  reserved 11;
-  reserved "lakehouse_table_json";
   // The catalog commits that the snapshot of the plan was loaded with, for a catalog-managed
   // table. The scan loads the table with them.
-  string catalog_managed_commits_json = 12;
-  repeated PhysicalProjectionExpr input_file_projection = 13;
-  bool preserve_file_groups = 14;
-  string table_id = 15;
+  string catalog_managed_commits_json = 11;
+  repeated PhysicalProjectionExpr input_file_projection = 12;
+  bool preserve_file_groups = 13;
+  string table_id = 14;
   // TODO: Consider snapshot hints (partition columns, kernel schema) to avoid worker log reads.
 }
 
@@ -1196,7 +1192,6 @@ message CatalogFileCommit {
   repeated CatalogWriteOption table_options = 8;
   bool is_existing_table = 9;
   optional string path_glob_filter = 10;
-  reserved 11 to 13;
 }
 
 message StreamCollectorExecNode {
