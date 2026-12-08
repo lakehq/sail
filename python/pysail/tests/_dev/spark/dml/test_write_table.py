@@ -324,6 +324,15 @@ def test_write_to_preserves_case_sensitive_location_metadata(spark, tmp_path):
     assert spark.read.parquet(str(location)).collect() == [(0,)]
 
 
+def test_write_to_parquet_location_property_keeps_managed_destination(spark, tmp_path):
+    location = tmp_path / "unused"
+    spark.range(1).writeTo("t3").using("parquet").tableProperty("location", location.as_uri()).create()
+    assert spark.catalog.getTable("t3").tableType == "MANAGED"
+    assert "location" not in {row.key for row in spark.sql("SHOW TBLPROPERTIES t3").collect()}
+    assert spark.table("t3").collect() == [(0,)]
+    assert not location.exists()
+
+
 def test_save_as_table_overwrite_accepts_new_path(spark, tmp_path):
     spark.range(1).write.format("parquet").option("path", str(tmp_path / "first")).saveAsTable("t3")
     spark.range(1, 2).write.format("parquet").mode("overwrite").option("path", str(tmp_path / "second")).saveAsTable(

@@ -30,7 +30,7 @@ use sail_common_datafusion::column_features::{
 };
 use sail_common_datafusion::datasource::{
     BucketBy, CatalogFileCommit, DataSourceRegistry, OptionLayer, SinkInfo, SinkMode, SourceInfo,
-    find_path_in_options, find_write_option,
+    find_path_in_options, find_write_option, is_lakehouse_format,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::logical_expr::ExprWithSource;
@@ -645,14 +645,17 @@ impl PlanResolver<'_> {
                     {
                         return Err(PlanError::invalid("table path cannot be empty"));
                     }
-                    // Table properties are case-sensitive. Spark reserves the exact key "location".
+                    // Spark reserves the exact property "location". Lakehouse catalogs use it as a destination.
                     if use_table_property_location
                         && let Some(index) = table_properties
                             .iter()
                             .position(|(key, _)| key == "location")
                     {
                         let (_, location) = table_properties.remove(index);
-                        if requested_location.is_none() && !location.trim().is_empty() {
+                        if is_lakehouse_format(&write_format)
+                            && requested_location.is_none()
+                            && !location.trim().is_empty()
+                        {
                             requested_location = Some(location);
                         }
                     }
