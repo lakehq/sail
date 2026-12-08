@@ -599,15 +599,28 @@ impl WriteCommit {
                         partition_dirs.insert(parent);
                     }
                 }
-                for dir in partition_dirs {
-                    // List recursively so stale nested files under a touched partition
-                    // directory are removed during dynamic overwrite, matching Spark.
-                    let mut objects = self.publisher.store().list(Some(&dir));
-                    while let Some(object) = objects.try_next().await? {
-                        if !is_staged_object(&object.location) && !own.contains(&object.location) {
-                            locations.push(object.location);
+                let store = self.publisher.store();
+                let own_ref = &own;
+                let per_dir: Vec<Vec<Path>> = futures::stream::iter(partition_dirs)
+                    .map(|dir| async move {
+                        // List recursively so stale nested files under a touched partition
+                        // directory are removed during dynamic overwrite, matching Spark.
+                        let mut found = Vec::new();
+                        let mut objects = store.list(Some(&dir));
+                        while let Some(object) = objects.try_next().await? {
+                            if !is_staged_object(&object.location)
+                                && !own_ref.contains(&object.location)
+                            {
+                                found.push(object.location);
+                            }
                         }
-                    }
+                        Ok::<_, DataFusionError>(found)
+                    })
+                    .buffer_unordered(32)
+                    .try_collect()
+                    .await?;
+                for found in per_dir {
+                    locations.extend(found);
                 }
             }
         }
