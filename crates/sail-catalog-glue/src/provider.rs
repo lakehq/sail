@@ -547,6 +547,9 @@ impl GlueCatalogProvider {
 }
 
 fn hive_storage_format(storage: Option<&StorageDescriptor>) -> String {
+    if lazy_simple_placeholder(storage) == Some(LazySimplePlaceholder::SequenceFile) {
+        return "sequencefile".to_string();
+    }
     HiveDetectedFormat::detect(
         storage
             .and_then(|sd| sd.serde_info())
@@ -816,6 +819,7 @@ fn storage_uses_lazy_simple_serde(storage: Option<&StorageDescriptor>) -> bool {
 }
 
 const SEQUENCE_FILE_INPUT_FORMAT: &str = "org.apache.hadoop.mapred.SequenceFileInputFormat";
+const SEQUENCE_FILE_OUTPUT_FORMAT: &str = "org.apache.hadoop.mapred.SequenceFileOutputFormat";
 const HIVE_SEQUENCE_FILE_OUTPUT_FORMAT: &str =
     "org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat";
 
@@ -838,7 +842,10 @@ fn lazy_simple_placeholder(storage: Option<&StorageDescriptor>) -> Option<LazySi
     {
         Some(LazySimplePlaceholder::Text)
     } else if input.is_none_or(|i| i == SEQUENCE_FILE_INPUT_FORMAT)
-        && output.is_none_or(|o| o == HIVE_SEQUENCE_FILE_OUTPUT_FORMAT)
+        && matches!(
+            output,
+            None | Some(SEQUENCE_FILE_OUTPUT_FORMAT | HIVE_SEQUENCE_FILE_OUTPUT_FORMAT)
+        )
     {
         Some(LazySimplePlaceholder::SequenceFile)
     } else {
@@ -3133,31 +3140,40 @@ mod tests {
 
     #[test]
     fn registered_sequence_file_placeholder_partition_inherits_or_rejects() {
-        let partition = aws_sdk_glue::types::Partition::builder()
-            .values("1")
-            .storage_descriptor(
-                StorageDescriptor::builder()
-                    .location("file:///tmp/t/p=1")
-                    .input_format("org.apache.hadoop.mapred.SequenceFileInputFormat")
-                    .output_format("org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat")
-                    .serde_info(
-                        SerDeInfo::builder()
-                            .serialization_library(
-                                "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
-                            )
-                            .build(),
-                    )
-                    .build(),
-            )
-            .build();
+        for output in [
+            super::SEQUENCE_FILE_OUTPUT_FORMAT,
+            super::HIVE_SEQUENCE_FILE_OUTPUT_FORMAT,
+        ] {
+            let partition = aws_sdk_glue::types::Partition::builder()
+                .values("1")
+                .storage_descriptor(
+                    StorageDescriptor::builder()
+                        .location("file:///tmp/t/p=1")
+                        .input_format("org.apache.hadoop.mapred.SequenceFileInputFormat")
+                        .output_format(output)
+                        .serde_info(
+                            SerDeInfo::builder()
+                                .serialization_library(
+                                    "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                                )
+                                .build(),
+                        )
+                        .build(),
+                )
+                .build();
 
-        let inherited = super::registered_file_partition(
-            partition.clone(),
-            Some(super::LazySimplePlaceholder::SequenceFile),
-        );
-        assert_eq!(inherited.format.resolve("json"), "json");
+            assert_eq!(
+                super::hive_storage_format(partition.storage_descriptor()),
+                "sequencefile"
+            );
+            let inherited = super::registered_file_partition(
+                partition.clone(),
+                Some(super::LazySimplePlaceholder::SequenceFile),
+            );
+            assert_eq!(inherited.format.resolve("json"), "json");
 
-        let rejected = super::registered_file_partition(partition, None);
-        assert_eq!(rejected.format.resolve("json"), "sequencefile");
+            let rejected = super::registered_file_partition(partition, None);
+            assert_eq!(rejected.format.resolve("json"), "sequencefile");
+        }
     }
 }

@@ -1032,7 +1032,11 @@ def test_read_spark_json_table_with_sequence_file_placeholder_serde(spark, moto_
         },
     )
     try:
-        part_sd = {**sd, "Location": f"file://{part_dir}"}
+        part_sd = {
+            **sd,
+            "Location": f"file://{part_dir}",
+            "OutputFormat": "org.apache.hadoop.mapred.SequenceFileOutputFormat",
+        }
         glue.create_partition(
             DatabaseName="test_db",
             TableName=name,

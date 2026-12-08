@@ -629,12 +629,14 @@ impl PlanResolver<'_> {
                         });
                     target_catalog_table = Some(catalog_table.clone());
                     if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
-                        if write_format.eq_ignore_ascii_case("iceberg")
-                            && matches!(mode, WriteMode::Replace { .. })
+                        if matches!(mode, WriteMode::Replace { .. })
                             && let Some(requested) = find_path_in_options(&sink_info.options)
                             && requested != *location
                         {
                             let parse_location = |value: &str| {
+                                if !write_format.eq_ignore_ascii_case("iceberg") {
+                                    return Ok(resolve_catalog_writer_url(value.to_string())?);
+                                }
                                 parse_absolute_directory_url(value).ok_or_else(|| {
                                     PlanError::invalid(format!(
                                         "Iceberg table location must be an absolute path or URL: {value}"
@@ -643,7 +645,7 @@ impl PlanResolver<'_> {
                             };
                             if parse_location(&requested)? != parse_location(location)? {
                                 return Err(PlanError::unsupported(
-                                    "relocating an Iceberg table during replacement",
+                                    "relocating an existing table during replacement",
                                 ));
                             }
                         }

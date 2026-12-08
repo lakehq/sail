@@ -297,6 +297,24 @@ def test_write_to(spark, tmp_path):
     assert_frame_equal(actual, expected(1))
 
 
+@pytest.mark.spark(skip_if_jvm=True, reason="Checks Sail table replacement semantics")
+@pytest.mark.parametrize("provider", ["parquet", "delta"])
+def test_write_to_rejects_relocation(spark, tmp_path, provider):
+    original = tmp_path / "original"
+    other = tmp_path / "other"
+    spark.range(1).writeTo("t3").using(provider).tableProperty("location", original.as_uri()).create()
+    writer = spark.range(1, 2).writeTo("t3").using(provider)
+    writer.tableProperty("location", other.as_uri())
+    for replace in (writer.replace, writer.createOrReplace):
+        with pytest.raises(Exception, match="relocating an existing table"):
+            replace()
+        assert spark.table("t3").collect() == [(0,)]
+        assert not other.exists()
+
+    writer.tableProperty("location", str(original)).replace()
+    assert spark.table("t3").collect() == [(1,)]
+
+
 @pytest.mark.skipif(not is_jvm_spark(), reason="the options overwrite logic is not fully compatible yet")
 def test_write_options(spark, tmp_path):
     location = str(tmp_path / "t4")
