@@ -566,6 +566,9 @@ impl GlobUrl {
                         } else {
                             url.set_path(&prefix.replace('%', "%25"));
                         }
+                        if let Some(normalized) = normalize_azure_https_url(&url) {
+                            url = normalized;
+                        }
                         Self::new(url, suffix)
                     })
                     .collect();
@@ -1065,7 +1068,55 @@ pub fn parse_absolute_directory_url(path: &str) -> Option<Url> {
 }
 
 pub fn parse_absolute_url(raw: &str) -> Option<Url> {
-    Url::parse(raw).ok().filter(|url| url.scheme().len() > 1)
+    let url = Url::parse(raw).ok().filter(|url| url.scheme().len() > 1)?;
+    Some(normalize_azure_https_url(&url).unwrap_or(url))
+}
+
+// FIXME: Rewriting Azure/OneLake HTTPS URLs to `abfss://` in low-level URL parsing utilities
+// is intrusive and can surprise callers expecting the original URL form. Look for a cleaner
+// solution at the object-store/listing boundary.
+fn normalize_azure_https_url(url: &Url) -> Option<Url> {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    let target_host = if let Some(account) = host.strip_suffix(".blob.fabric.microsoft.com") {
+        if account.is_empty() || account.contains('.') {
+            return None;
+        }
+        format!("{account}.dfs.fabric.microsoft.com")
+    } else if host.ends_with(".dfs.fabric.microsoft.com")
+        || host.ends_with(".dfs.core.windows.net")
+        || host.ends_with(".blob.core.windows.net")
+    {
+        host.to_string()
+    } else {
+        return None;
+    };
+
+    let trimmed = url.path().trim_start_matches('/');
+    let (container, rest) = match trimmed.split_once('/') {
+        Some((container, rest)) => (container, rest),
+        None => (trimmed, ""),
+    };
+    if container.is_empty() {
+        return None;
+    }
+
+    let mut rewritten = format!("abfss://{container}@{target_host}/{rest}");
+    if let Some(query) = url.query() {
+        rewritten.push('?');
+        rewritten.push_str(query);
+    }
+    if let Some(fragment) = url.fragment() {
+        rewritten.push('#');
+        rewritten.push_str(fragment);
+    }
+    Url::parse(&rewritten).ok()
 }
 
 pub fn file_url_from_absolute_path(path: &str) -> Option<Url> {
@@ -1782,5 +1833,26 @@ mod tests {
         test("./foo/", &[(&format!("{cwd}foo/",), None)]);
         test("./foo/.", &[(&format!("{cwd}foo",), None)]);
         test("foo/../bar", &[(&format!("{cwd}bar",), None)]);
+        test(
+            "https://onelake.dfs.fabric.microsoft.com/ws-id/lh-id/Files/*.parquet",
+            &[(
+                "abfss://ws-id@onelake.dfs.fabric.microsoft.com/lh-id/Files/",
+                Some("*.parquet"),
+            )],
+        );
+        test(
+            "https://onelake.blob.fabric.microsoft.com/ws-id/lh-id/Files/data",
+            &[(
+                "abfss://ws-id@onelake.dfs.fabric.microsoft.com/lh-id/Files/data",
+                None,
+            )],
+        );
+        test(
+            "https://acct.dfs.core.windows.net/container/dir/file.parquet",
+            &[(
+                "abfss://container@acct.dfs.core.windows.net/dir/file.parquet",
+                None,
+            )],
+        );
     }
 }

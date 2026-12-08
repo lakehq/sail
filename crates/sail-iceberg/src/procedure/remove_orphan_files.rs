@@ -98,14 +98,26 @@ impl Prefixes {
         map.get(&left).unwrap_or(&left) == map.get(&right).unwrap_or(&right)
     }
 
+    fn authority<'a>(raw: &'a str, location: &'a Url) -> &'a str {
+        if raw
+            .split_once(':')
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+            && location.scheme() == "abfss"
+        {
+            location.authority()
+        } else {
+            Self::raw_authority(raw)
+        }
+    }
+
     fn same_store(&self, table: &Url, raw: &str, location: &Url) -> bool {
-        let authority = Self::raw_authority(raw);
+        let authority = Self::authority(raw, location);
         Self::equivalent(&self.schemes, location.scheme(), table.scheme())
             && Self::equivalent(&self.authorities, authority, table.authority())
     }
 
     fn matches(&self, table: &Url, raw: &str, location: &Url) -> bool {
-        let authority = Self::raw_authority(raw);
+        let authority = Self::authority(raw, location);
         Self::equivalent(&self.schemes, location.scheme(), table.scheme())
             && (authority.is_empty()
                 || Self::equivalent(&self.authorities, authority, table.authority()))
@@ -991,5 +1003,51 @@ mod tests {
         assert!(base.head(&orphan).await.is_err());
         assert!(base.head(&replaced).await.is_ok());
         assert!(base.head(&wrong_version).await.is_ok());
+    }
+
+    #[test]
+    fn prefixes_match_normalized_azure_and_onelake_https_urls() -> Result<()> {
+        let prefixes = Prefixes {
+            schemes: std::collections::BTreeMap::new(),
+            authorities: std::collections::BTreeMap::new(),
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        let adls_table =
+            crate::utils::parse_absolute_url("https://acct.dfs.core.windows.net/container/table/")
+                .expect("adls table url");
+        let adls_ctx = StoreContext::new(store.clone(), &adls_table)?;
+        let adls_raw = "https://acct.dfs.core.windows.net/container/table/data/f%201.parquet";
+        let adls_loc = crate::utils::parse_absolute_url(adls_raw).expect("adls file url");
+        assert!(prefixes.same_store(&adls_table, adls_raw, &adls_loc));
+        assert!(prefixes.matches(&adls_table, adls_raw, &adls_loc));
+        assert_eq!(
+            prefixes.store_path(&adls_ctx, &adls_table, adls_raw)?,
+            Path::parse("table/data/f%201.parquet")?
+        );
+
+        let other_raw = "https://acct.dfs.core.windows.net/other/table/data/f.parquet";
+        let other_loc = crate::utils::parse_absolute_url(other_raw).expect("other container");
+        assert!(!prefixes.same_store(&adls_table, other_raw, &other_loc));
+        assert!(
+            prefixes
+                .store_path(&adls_ctx, &adls_table, other_raw)
+                .is_err()
+        );
+
+        let ol_table = crate::utils::parse_absolute_url(
+            "https://onelake.dfs.fabric.microsoft.com/ws-id/lh-id/Tables/dbo/t/",
+        )
+        .expect("onelake table url");
+        let ol_ctx = StoreContext::new(store, &ol_table)?;
+        let ol_raw = "https://onelake.blob.fabric.microsoft.com/ws-id/lh-id/Tables/dbo/t/metadata/v1.metadata.json";
+        let ol_loc = crate::utils::parse_absolute_url(ol_raw).expect("onelake metadata url");
+        assert!(prefixes.same_store(&ol_table, ol_raw, &ol_loc));
+        assert!(prefixes.matches(&ol_table, ol_raw, &ol_loc));
+        assert_eq!(
+            prefixes.store_path(&ol_ctx, &ol_table, ol_raw)?,
+            Path::parse("lh-id/Tables/dbo/t/metadata/v1.metadata.json")?
+        );
+        Ok(())
     }
 }

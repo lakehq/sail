@@ -313,9 +313,59 @@ fn is_aliyun_oss_url(url: &Url) -> bool {
 
 // The following implementations are basic for now just to get preliminary functionality.
 pub async fn get_azure_object_store(url: &Url) -> object_store::Result<MicrosoftAzure> {
+    // Fabric OneLake workspace names may contain dots (e.g. `Finance.Prod`), which
+    // `object_store`'s ABFSS URL parser rejects as an invalid container name when passed
+    // through `with_url`. Configure account, container, and fabric endpoint explicitly.
+    if matches!(url.scheme(), "abfs" | "abfss")
+        && !url.username().is_empty()
+        && url.password().is_none()
+        && let Some(host) = url.host_str()
+        && let Some(account) = host.strip_suffix(".dfs.fabric.microsoft.com")
+        && !account.is_empty()
+        && !account.contains('.')
+    {
+        let workspace =
+            decode_percent_encoded(url.username()).map_err(|e| object_store::Error::Generic {
+                store: "MicrosoftAzure",
+                source: Box::new(e),
+            })?;
+        return MicrosoftAzureBuilder::from_env()
+            .with_account(account)
+            .with_container_name(workspace)
+            .with_use_fabric_endpoint(true)
+            .build();
+    }
     MicrosoftAzureBuilder::from_env()
         .with_url(url.to_string())
         .build()
+}
+
+fn decode_percent_encoded(input: &str) -> std::result::Result<String, std::string::FromUtf8Error> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub async fn get_gcs_object_store(url: &Url) -> object_store::Result<GoogleCloudStorage> {
@@ -471,5 +521,21 @@ mod tests {
         assert!(!is_aliyun_oss_url(
             &Url::parse("https://bucket.oss-cn-hangzhou.aliyuncs.com/path").unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn azure_object_store_accepts_dotted_and_spaced_onelake_workspace_names() {
+        assert_eq!(
+            super::decode_percent_encoded("Finance%20Prod+1").unwrap(),
+            "Finance Prod+1"
+        );
+        for raw in [
+            "abfss://Finance.Prod@onelake.dfs.fabric.microsoft.com/lh/Tables/t",
+            "abfss://Finance%20Prod+1@onelake.dfs.fabric.microsoft.com/lh/Tables/t",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            let store = super::get_azure_object_store(&url).await;
+            assert!(store.is_ok(), "raw={raw}, unexpected error: {store:?}");
+        }
     }
 }
