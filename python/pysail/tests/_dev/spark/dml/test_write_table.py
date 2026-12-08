@@ -333,11 +333,48 @@ def test_write_to_parquet_location_property_keeps_managed_destination(spark, tmp
     assert not location.exists()
 
 
-def test_save_as_table_overwrite_accepts_new_path(spark, tmp_path):
-    spark.range(1).write.format("parquet").option("path", str(tmp_path / "first")).saveAsTable("t3")
-    spark.range(1, 2).write.format("parquet").mode("overwrite").option("path", str(tmp_path / "second")).saveAsTable(
-        "t3"
+@pytest.mark.spark(skip_if_jvm=True, reason="Checks Sail table replacement semantics")
+def test_replace_rejects_relocation_for_save_as_table_and_ctas(spark, tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    spark.range(1).write.format("parquet").option("path", str(first)).saveAsTable("t3")
+
+    with pytest.raises(Exception, match="relocating an existing table"):
+        spark.range(1, 2).write.format("parquet").mode("overwrite").option("path", str(second)).saveAsTable("t3")
+    assert spark.table("t3").collect() == [(0,)]
+    assert spark.read.parquet(str(first)).collect() == [(0,)]
+    assert not second.exists()
+
+    spark.range(1, 2).write.format("parquet").mode("overwrite").option("path", first.as_uri()).saveAsTable("t3")
+    assert spark.table("t3").collect() == [(1,)]
+
+    with pytest.raises(Exception, match="relocating an existing table"):
+        spark.sql(
+            f"CREATE OR REPLACE TABLE t3 USING parquet LOCATION '{escape_sql_string_literal(str(second))}' AS SELECT 2 AS id"
+        )
+    assert spark.table("t3").collect() == [(1,)]
+    assert not second.exists()
+
+    spark.sql(
+        f"CREATE OR REPLACE TABLE t3 USING parquet LOCATION '{escape_sql_string_literal(str(first))}' AS SELECT 2 AS id"
     )
+    assert spark.table("t3").collect() == [(2,)]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Checks Sail CTAS LOCATION precedence over path option")
+def test_ctas_location_overrides_path_option(spark, tmp_path):
+    wrong = tmp_path / "wrong"
+    right = tmp_path / "right"
+    spark.sql(
+        f"""
+        CREATE TABLE t3 USING parquet
+        OPTIONS ('path' '{escape_sql_string_literal(str(wrong))}')
+        LOCATION '{escape_sql_string_literal(str(right))}'
+        AS SELECT 1 AS id
+        """
+    )
+    assert not wrong.exists()
+    assert spark.read.parquet(str(right)).collect() == [(1,)]
     assert spark.table("t3").collect() == [(1,)]
 
 

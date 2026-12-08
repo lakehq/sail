@@ -35,11 +35,7 @@ pub(crate) fn apply_alter_table_input(
             sail_catalog::hive_format::hadoop_storage_location(location.clone())
         };
         let is_spark_datasource = !crate::iceberg::is_iceberg_parameters(input.parameters.as_ref())
-            && input.parameters.as_ref().is_some_and(|params| {
-                params
-                    .get(crate::hive::SPARK_DATASOURCE_PROVIDER_KEY)
-                    .is_some_and(|value| !value.is_empty())
-            });
+            && crate::provider::table_provider_format(input.parameters.as_ref()).is_some();
         storage.location = Some(location.clone());
         if let Some(serde) = storage.serde_info.as_mut() {
             if let Some(parameters) = serde.parameters.as_mut() {
@@ -526,5 +522,45 @@ mod tests {
                 .map(String::as_str),
             Some("s3://bucket/new")
         );
+
+        for provider in ["hive", "HIVE", "   "] {
+            let mut hive_provider_input = aws_sdk_glue::types::TableInput::builder()
+                .name("hive_provider_t")
+                .storage_descriptor(
+                    aws_sdk_glue::types::StorageDescriptor::builder()
+                        .location("s3://bucket/old")
+                        .serde_info(
+                            aws_sdk_glue::types::SerDeInfo::builder()
+                                .serialization_library(
+                                    "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                                )
+                                .build(),
+                        )
+                        .build(),
+                )
+                .set_parameters(Some(HashMap::from([(
+                    crate::hive::SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
+                    provider.to_string(),
+                )])))
+                .build()
+                .unwrap();
+            super::apply_alter_table_input(
+                "default",
+                "hive_provider_t",
+                &mut hive_provider_input,
+                AlterTableOptions::SetLocation {
+                    location: "s3://bucket/new".to_string(),
+                },
+            )
+            .unwrap();
+            let sd = hive_provider_input.storage_descriptor().unwrap();
+            assert_eq!(sd.location(), Some("s3://bucket/new"));
+            assert!(
+                sd.serde_info()
+                    .and_then(|s| s.parameters())
+                    .and_then(|p| p.get(crate::hive::SPARK_DATASOURCE_PATH_KEY))
+                    .is_none()
+            );
+        }
     }
 }

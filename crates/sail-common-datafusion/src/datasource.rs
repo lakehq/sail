@@ -532,6 +532,7 @@ pub fn find_write_option<'a>(options: &'a [OptionLayer], key: &str) -> Option<&'
         };
         items
             .iter()
+            .rev()
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, value)| value.as_str())
     })
@@ -1002,5 +1003,39 @@ mod tests {
             "Error during planning: No lake source found for: unknown"
         );
         Ok(())
+    }
+
+    #[test]
+    fn find_write_option_prefers_last_entry_within_and_across_layers() {
+        let options = vec![
+            OptionLayer::OptionList {
+                items: vec![
+                    ("path".to_string(), "/layer0-first".to_string()),
+                    ("PATH".to_string(), "/layer0-last".to_string()),
+                ],
+            },
+            OptionLayer::TablePropertyList {
+                items: vec![("path".to_string(), "/table-prop".to_string())],
+            },
+        ];
+        assert_eq!(find_write_option(&options, "path"), Some("/layer0-last"));
+        assert_eq!(
+            find_path_in_options(&options).as_deref(),
+            Some("/layer0-last")
+        );
+
+        let layered = vec![
+            OptionLayer::OptionList {
+                items: vec![("path".to_string(), "/first".to_string())],
+            },
+            OptionLayer::OptionList {
+                items: vec![
+                    ("PATH".to_string(), "/second".to_string()),
+                    ("path".to_string(), "/third".to_string()),
+                ],
+            },
+        ];
+        assert_eq!(find_write_option(&layered, "path"), Some("/third"));
+        assert_eq!(find_path_in_options(&layered).as_deref(), Some("/third"));
     }
 }

@@ -677,8 +677,6 @@ impl PlanResolver<'_> {
                     let table_location =
                         if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
                             if matches!(mode, WriteMode::Replace { .. })
-                                && (use_table_property_location
-                                    || write_format.eq_ignore_ascii_case("iceberg"))
                                 && let Some(requested) = requested_location
                                 && !same_write_location(&write_format, &requested, location)?
                             {

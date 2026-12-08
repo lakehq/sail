@@ -962,7 +962,9 @@ fn registered_file_partition(
     }
 }
 
-fn table_provider_format(parameters: Option<&HashMap<String, String>>) -> Option<String> {
+pub(crate) fn table_provider_format(
+    parameters: Option<&HashMap<String, String>>,
+) -> Option<String> {
     let provider = parameters?
         .get(hive::SPARK_DATASOURCE_PROVIDER_KEY)?
         .trim()
