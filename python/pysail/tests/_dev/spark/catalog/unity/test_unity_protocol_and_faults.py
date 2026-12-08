@@ -25,7 +25,6 @@ import pyarrow.parquet as pq
 import pytest
 import requests
 from pyspark.errors import IllegalArgumentException
-from pyspark.sql import SparkSession
 
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
 from pysail.testing._dev.isolated_server import isolated_spark_connect_server
@@ -61,6 +60,8 @@ from pysail.tests._dev.spark.delta.utils import _commits
 if TYPE_CHECKING:
     from collections.abc import Generator
     from pathlib import Path
+
+    from pyspark.sql import SparkSession
 
 _BEARER_SECRET = "SUPER-SECRET-UC-BEARER-TOKEN-999"
 
@@ -423,78 +424,78 @@ def test_concurrent_commit_409_rebase_for_blind_append_vs_self_read_and_dml(
     _require_v1(unity_uses_delta_api)
     table = f"{database}.race_tbl"
     unity_fault_proxy.reset()
-    spark_b = SparkSession.builder.remote(remote).create()
-    try:
-        spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
-        spark.sql(f"INSERT INTO {table} VALUES (1)")
-        location = _location_to_path(_table_location(spark, table))
+    with spark_session_factory(remote) as sessions:
+        spark_b = sessions.create()
+        try:
+            spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+            spark.sql(f"INSERT INTO {table} VALUES (1)")
+            location = _location_to_path(_table_location(spark, table))
 
-        def is_commit(path: str) -> bool:
-            return "/delta/v1/" in path and path.endswith("/tables/race_tbl")
+            def is_commit(path: str) -> bool:
+                return "/delta/v1/" in path and path.endswith("/tables/race_tbl")
 
-        # 1. Blind append vs concurrent blind append -> real UC 409 -> rebases onto v2 -> commits v3!
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                "main",
-                "POST",
-                is_commit,
-                "before_forward",
-                callback=lambda: spark_b.sql(f"INSERT INTO {table} VALUES (99)").collect(),
-                remaining=1,
+            # 1. Blind append vs concurrent blind append -> real UC 409 -> rebases onto v2 -> commits v3!
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    "main",
+                    "POST",
+                    is_commit,
+                    "before_forward",
+                    callback=lambda: spark_b.sql(f"INSERT INTO {table} VALUES (99)").collect(),
+                    remaining=1,
+                )
             )
-        )
-        spark.sql(f"INSERT INTO {table} VALUES (2)")
-        assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,), (99,)]
-        assert _published_versions(location) == [0, 1, 2, 3]
-        assert len(_staged_delta_commit_files(location, 2)) == 1
+            spark.sql(f"INSERT INTO {table} VALUES (2)")
+            assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,), (99,)]
+            assert _published_versions(location) == [0, 1, 2, 3]
+            assert len(_staged_delta_commit_files(location, 2)) == 1
 
-        # 2. Blind append vs concurrent ALTER TABLE (metadata change) -> real UC 409 -> conflict error!
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                "main",
-                "POST",
-                is_commit,
-                "before_forward",
-                callback=lambda: spark_b.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('concurrent'='1')").collect(),
-                remaining=1,
+            # 2. Blind append vs concurrent ALTER TABLE (metadata change) -> real UC 409 -> conflict error!
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    "main",
+                    "POST",
+                    is_commit,
+                    "before_forward",
+                    callback=lambda: spark_b.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('concurrent'='1')").collect(),
+                    remaining=1,
+                )
             )
-        )
-        with pytest.raises(Exception, match=r"(?i)conflict|metadata"):
-            spark.sql(f"INSERT INTO {table} VALUES (3)")
-        assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,), (99,)]
+            with pytest.raises(Exception, match=r"(?i)conflict|metadata"):
+                spark.sql(f"INSERT INTO {table} VALUES (3)")
+            assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,), (99,)]
 
-        # 3. Self-reading append vs concurrent DELETE -> real UC 409 -> MUST NOT rebase (`isBlindAppend=false`).
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                "main",
-                "POST",
-                is_commit,
-                "before_forward",
-                callback=lambda: spark_b.sql(f"DELETE FROM {table} WHERE id = 99").collect(),
-                remaining=1,
+            # 3. Self-reading append vs concurrent DELETE -> real UC 409 -> MUST NOT rebase (`isBlindAppend=false`).
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    "main",
+                    "POST",
+                    is_commit,
+                    "before_forward",
+                    callback=lambda: spark_b.sql(f"DELETE FROM {table} WHERE id = 99").collect(),
+                    remaining=1,
+                )
             )
-        )
-        with pytest.raises(Exception, match=r"(?i)conflict"):
-            spark.sql(f"INSERT INTO {table} SELECT id + 100 FROM {table}")
-        assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,)]
+            with pytest.raises(Exception, match=r"(?i)conflict"):
+                spark.sql(f"INSERT INTO {table} SELECT id + 100 FROM {table}")
+            assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,)]
 
-        # 4. Non-blind UPDATE vs concurrent INSERT -> real UC 409 -> fails without rebase.
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                "main",
-                "POST",
-                is_commit,
-                "before_forward",
-                callback=lambda: spark_b.sql(f"INSERT INTO {table} VALUES (50)").collect(),
-                remaining=1,
+            # 4. Non-blind UPDATE vs concurrent INSERT -> real UC 409 -> fails without rebase.
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    "main",
+                    "POST",
+                    is_commit,
+                    "before_forward",
+                    callback=lambda: spark_b.sql(f"INSERT INTO {table} VALUES (50)").collect(),
+                    remaining=1,
+                )
             )
-        )
-        with pytest.raises(Exception, match=r"(?i)conflict"):
-            spark.sql(f"UPDATE {table} SET id = id + 10 WHERE id = 1")
-        assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,), (50,)]
-    finally:
-        unity_fault_proxy.reset()
-        spark_b.stop()
+            with pytest.raises(Exception, match=r"(?i)conflict"):
+                spark.sql(f"UPDATE {table} SET id = id + 10 WHERE id = 1")
+            assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,), (50,)]
+        finally:
+            unity_fault_proxy.reset()
 
 
 def test_backfill_limit_429_retries_after_backfill_and_names_blocked_version(
@@ -905,380 +906,384 @@ def test_catalog_managed_v1_reconciliation_scenarios(
     """Verify filesystem-vs-catalog commit reconciliation scenarios on real uc-0.7.0."""
     _require_v1(unity_uses_delta_api)
     unity_fault_proxy.reset()
-    spark_b = SparkSession.builder.remote(remote).create()
-    try:
-        # Published commit of another writer / overwritten corrupt published commit stops backfill
-        # and reports the blocking commit path without overwriting the foreign file.
-        foreign_pub_tbl = f"{database}.foreign_pub_other"
-        spark.sql(f"CREATE TABLE {foreign_pub_tbl} (id INT, val STRING) USING delta")
-        foreign_pub_loc = _location_to_path(_table_location(spark, foreign_pub_tbl))
-        v1_foreign = _delta_commit_file(foreign_pub_loc, 1)
-        v1_foreign.mkdir(parents=True)
+    with spark_session_factory(remote) as sessions:
+        spark_b = sessions.create()
         try:
-            spark.sql(f"INSERT INTO {foreign_pub_tbl} VALUES (2, 'ratified')")
-        finally:
-            shutil.rmtree(v1_foreign)
-        other_bytes = b'{"commitInfo":{"txnId":"different-writer","operation":"WRITE"}}\n'
-        v1_foreign.write_bytes(other_bytes)
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="main",
-                method="POST",
-                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/foreign_pub_other"),
-                action="respond",
-                status=429,
-                body=delta_error_bytes("ResourceExhaustedException", 429, "unbackfilled commit limit reached"),
-                remaining=None,
-            )
-        )
-        with pytest.raises(Exception, match=r"(?i)00000000000000000001\.json|publish|backfill|limit"):
-            spark.sql(f"INSERT INTO {foreign_pub_tbl} VALUES (3, 'blocked')")
-        assert v1_foreign.read_bytes() == other_bytes
-        unity_fault_proxy.reset()
-
-        # Rewritten published JSONL (CRLF + trailing blank line + reordered JSON keys) recognized as ratified.
-        rewritten_tbl = f"{database}.rewritten_pub"
-        spark.sql(f"CREATE TABLE {rewritten_tbl} (id INT, val STRING) USING delta")
-        rewritten_loc = _location_to_path(_table_location(spark, rewritten_tbl))
-        v1_rewritten = _delta_commit_file(rewritten_loc, 1)
-        v1_rewritten.mkdir(parents=True)
-        try:
-            spark.sql(f"INSERT INTO {rewritten_tbl} VALUES (2, 'rew')")
-            (staged_v1,) = _staged_delta_commit_files(rewritten_loc, 1)
-            raw_rf1 = staged_v1.read_bytes()
-            reordered_lines = [
-                json.dumps(json.loads(line), sort_keys=True)
-                for line in raw_rf1.decode("utf-8").splitlines()
-                if line.strip()
-            ]
-            rewritten_bytes = ("\r\n".join(reordered_lines) + "\r\n\r\n").encode("utf-8")
-
-            def _swap_block_for_rewritten() -> None:
-                if v1_rewritten.is_dir():
-                    shutil.rmtree(v1_rewritten)
-                v1_rewritten.write_bytes(rewritten_bytes)
-
-            # Keep v1 blocked on attempt 1 so Sail does not backfill beforehand; when proxy returns 429,
-            # replace the block with the rewritten CRLF/reordered JSONL so reconciliation recognizes it as
-            # ratified, sends set-latest-backfilled-version=1, and commits v2 cleanly.
+            # Published commit of another writer / overwritten corrupt published commit stops backfill
+            # and reports the blocking commit path without overwriting the foreign file.
+            foreign_pub_tbl = f"{database}.foreign_pub_other"
+            spark.sql(f"CREATE TABLE {foreign_pub_tbl} (id INT, val STRING) USING delta")
+            foreign_pub_loc = _location_to_path(_table_location(spark, foreign_pub_tbl))
+            v1_foreign = _delta_commit_file(foreign_pub_loc, 1)
+            v1_foreign.mkdir(parents=True)
+            try:
+                spark.sql(f"INSERT INTO {foreign_pub_tbl} VALUES (2, 'ratified')")
+            finally:
+                shutil.rmtree(v1_foreign)
+            other_bytes = b'{"commitInfo":{"txnId":"different-writer","operation":"WRITE"}}\n'
+            v1_foreign.write_bytes(other_bytes)
             unity_fault_proxy.add_rule(
                 FaultRule(
                     route_tag="main",
                     method="POST",
-                    path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/rewritten_pub"),
+                    path_predicate=lambda p: "/delta/v1/" in p
+                    and urlsplit(p).path.endswith("/tables/foreign_pub_other"),
                     action="respond",
                     status=429,
-                    body=delta_error_bytes("ResourceExhaustedException", 429, "please backfill"),
-                    callback=_swap_block_for_rewritten,
-                    remaining=1,
-                )
-            )
-            spark.sql(f"INSERT INTO {rewritten_tbl} VALUES (3, 'after_rew')")
-        finally:
-            if v1_rewritten.is_dir():
-                shutil.rmtree(v1_rewritten)
-        assert 2 in _published_versions(rewritten_loc)
-        rewritten_posts = [
-            json.loads(r.body.decode("utf-8"))
-            for r in unity_fault_proxy.records("main")
-            if r.method == "POST"
-            and "/delta/v1/" in r.rel_path
-            and urlsplit(r.rel_path).path.endswith("/tables/rewritten_pub")
-        ]
-        assert any(
-            u.get("action") == "set-latest-backfilled-version" and u.get("latest-published-version") == 1
-            for post in rewritten_posts
-            for u in post.get("updates", [])
-        ), rewritten_posts
-        assert _rows(spark, f"SELECT id, val FROM {rewritten_tbl} ORDER BY id") == [(2, "rew"), (3, "after_rew")]
-        unity_fault_proxy.reset()
-
-        # Losing staged commit after 500 unknown outcome (another writer won v1 and its staged file
-        # is missing from storage) -> non-blind INSERT OVERWRITE conflicts immediately.
-        lost_overwrite_tbl = f"{database}.lost_overwrite"
-        spark.sql(f"CREATE TABLE {lost_overwrite_tbl} (id INT, val STRING) USING delta")
-        lost_overwrite_loc = _location_to_path(_table_location(spark, lost_overwrite_tbl))
-
-        def _other_wins_v1_missing_staged(record: RecordedRequest) -> None:
-            payload = json.loads(record.body.decode("utf-8"))
-            my_fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
-            spark_b.sql(f"INSERT INTO {lost_overwrite_tbl} VALUES (50, 'winner')").collect()
-            for staged_path in _staged_delta_commit_files(lost_overwrite_loc, 1):
-                if staged_path.name != my_fname:
-                    staged_path.unlink()
-
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="main",
-                method="POST",
-                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/lost_overwrite"),
-                action="respond",
-                status=500,
-                body=delta_error_bytes("InternalError", 500, "unknown 500 while other won"),
-                request_callback=_other_wins_v1_missing_staged,
-                remaining=1,
-            )
-        )
-        with pytest.raises(Exception, match=r"(?i)conflict|concurrent|version"):
-            spark.sql(f"INSERT OVERWRITE {lost_overwrite_tbl} VALUES (51, 'should_conflict')")
-        unity_fault_proxy.reset()
-
-        # Winning writer's v1 is published & backfilled in UC (commits=[], latest-table-version=1) ->
-        # blind append after 500 Lost rebases cleanly to v2.
-        lost_rebase_tbl = f"{database}.lost_rebase"
-        spark.sql(f"CREATE TABLE {lost_rebase_tbl} (id INT, val STRING) USING delta")
-        lost_rebase_loc = _location_to_path(_table_location(spark, lost_rebase_tbl))
-
-        def _strip_v1_commit(
-            _record: RecordedRequest,
-            status: int,
-            headers: dict[str, str],
-            body: bytes,
-        ) -> tuple[int, dict[str, str], bytes]:
-            if status == 200 and body:
-                data = json.loads(body.decode("utf-8"))
-                data["commits"] = [c for c in (data.get("commits") or []) if c.get("version") != 1]
-                return status, headers, json.dumps(data).encode("utf-8")
-            return status, headers, body
-
-        def _other_wins_v1_backfilled(record: RecordedRequest) -> None:
-            payload = json.loads(record.body.decode("utf-8"))
-            my_fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
-            spark_b.sql(f"INSERT INTO {lost_rebase_tbl} VALUES (50, 'winner')").collect()
-            for staged_path in _staged_delta_commit_files(lost_rebase_loc, 1):
-                if staged_path.name != my_fname:
-                    staged_path.unlink()
-            # Keep v1 stripped from UC's unbackfilled commits across both reconciliation and rebase reloads,
-            # accurately reflecting that v1 was already published & backfilled while leaving v2 intact.
-            unity_fault_proxy.add_rule(
-                FaultRule(
-                    route_tag="main",
-                    method="GET",
-                    path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/lost_rebase"),
-                    action="response_transform",
-                    response_transform=_strip_v1_commit,
+                    body=delta_error_bytes("ResourceExhaustedException", 429, "unbackfilled commit limit reached"),
                     remaining=None,
                 )
             )
+            with pytest.raises(Exception, match=r"(?i)00000000000000000001\.json|publish|backfill|limit"):
+                spark.sql(f"INSERT INTO {foreign_pub_tbl} VALUES (3, 'blocked')")
+            assert v1_foreign.read_bytes() == other_bytes
+            unity_fault_proxy.reset()
 
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="main",
-                method="POST",
-                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/lost_rebase"),
-                action="respond",
-                status=500,
-                body=delta_error_bytes("InternalError", 500, "unknown 500 while other won"),
-                request_callback=_other_wins_v1_backfilled,
-                remaining=1,
-            )
-        )
-        spark.sql(f"INSERT INTO {lost_rebase_tbl} VALUES (51, 'rebased_after_lost')")
-        assert _rows(spark, f"SELECT id, val FROM {lost_rebase_tbl} ORDER BY id") == [
-            (50, "winner"),
-            (51, "rebased_after_lost"),
-        ]
-        unity_fault_proxy.reset()
-
-        # Staged commit externally published to 000...001.json (and backfilled so commits=[] with
-        # latest-table-version=1) before 500 unknown outcome -> recognized as ratified by content comparison.
-        ext_pub_tbl = f"{database}.ext_pub_ratified"
-        spark.sql(f"CREATE TABLE {ext_pub_tbl} (id INT, val STRING) USING delta")
-        ext_pub_loc = _location_to_path(_table_location(spark, ext_pub_tbl))
-
-        def _external_publish_and_backfill(record: RecordedRequest) -> None:
-            payload = json.loads(record.body.decode("utf-8"))
-            fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
-            staged_bytes = (ext_pub_loc / "_delta_log" / "_staged_commits" / fname).read_bytes()
-            _delta_commit_file(ext_pub_loc, 1).write_bytes(staged_bytes)
-            unity_fault_proxy.add_rule(
-                FaultRule(
-                    route_tag="main",
-                    method="GET",
-                    path_predicate=lambda p: "/delta/v1/" in p
-                    and urlsplit(p).path.endswith("/tables/ext_pub_ratified"),
-                    action="response_transform",
-                    response_transform=_strip_v1_commit,
-                    remaining=None,
-                )
-            )
-            unity_fault_proxy.add_rule(
-                FaultRule(
-                    route_tag="main",
-                    method="POST",
-                    path_predicate=lambda p: "/delta/v1/" in p
-                    and urlsplit(p).path.endswith("/tables/ext_pub_ratified"),
-                    action="respond",
-                    status=500,
-                    body=delta_error_bytes("InternalError", 500, "500 on commit resend"),
-                    remaining=None,
-                )
-            )
-
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="main",
-                method="POST",
-                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/ext_pub_ratified"),
-                action="forward_then_respond",
-                status=500,
-                body=delta_error_bytes("InternalError", 500, "500 after external publish"),
-                request_callback=_external_publish_and_backfill,
-                remaining=1,
-            )
-        )
-        spark.sql(f"INSERT INTO {ext_pub_tbl} VALUES (60, 'ext_published')")
-        assert _rows(spark, f"SELECT id, val FROM {ext_pub_tbl} ORDER BY id") == [(60, "ext_published")]
-        unity_fault_proxy.reset()
-
-        # Mismatched-version `file-name` in reconciliation GET /delta/v1/.../tables/<t> fails closed
-        # with CommitStateUnknown even when published 00000000000000000001.json is present on storage.
-        mismatch_tbl = f"{database}.reconcile_mismatch_fname"
-        spark.sql(f"CREATE TABLE {mismatch_tbl} (id INT, val STRING) USING delta")
-        mismatch_loc = _location_to_path(_table_location(spark, mismatch_tbl))
-        mismatch_hits = [0]
-
-        def _rewrite_v1_fname_mismatch(
-            _record: RecordedRequest,
-            status: int,
-            headers: dict[str, str],
-            body: bytes,
-        ) -> tuple[int, dict[str, str], bytes]:
-            if status == 200 and body:
-                data = json.loads(body.decode("utf-8"))
-                for commit in data.get("commits") or []:
-                    if commit.get("version") == 1:
-                        commit["file-name"] = f"00000000000000000000.{uuid.uuid4()}.json"
-                        mismatch_hits[0] += 1
-                return status, headers, json.dumps(data).encode("utf-8")
-            return status, headers, body
-
-        def _publish_v1_and_arm_mismatch(record: RecordedRequest) -> None:
-            payload = json.loads(record.body.decode("utf-8"))
-            fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
-            staged_bytes = (mismatch_loc / "_delta_log" / "_staged_commits" / fname).read_bytes()
-            _delta_commit_file(mismatch_loc, 1).write_bytes(staged_bytes)
-            unity_fault_proxy.add_rule(
-                FaultRule(
-                    route_tag="main",
-                    method="GET",
-                    path_predicate=lambda p: "/delta/v1/" in p
-                    and urlsplit(p).path.endswith("/tables/reconcile_mismatch_fname"),
-                    action="response_transform",
-                    response_transform=_rewrite_v1_fname_mismatch,
-                    remaining=1,
-                )
-            )
-            unity_fault_proxy.add_rule(
-                FaultRule(
-                    route_tag="main",
-                    method="POST",
-                    path_predicate=lambda p: "/delta/v1/" in p
-                    and urlsplit(p).path.endswith("/tables/reconcile_mismatch_fname"),
-                    action="respond",
-                    status=500,
-                    body=delta_error_bytes("InternalError", 500, "500 on commit resend"),
-                    remaining=None,
-                )
-            )
-
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="main",
-                method="POST",
-                path_predicate=lambda p: "/delta/v1/" in p
-                and urlsplit(p).path.endswith("/tables/reconcile_mismatch_fname"),
-                action="forward_then_respond",
-                status=500,
-                body=delta_error_bytes("InternalError", 500, "500 before mismatched-filename reconciliation"),
-                request_callback=_publish_v1_and_arm_mismatch,
-                remaining=1,
-            )
-        )
-        with pytest.raises(Exception, match=r"(?i)did not tell whether version 1.*staged commit is kept"):
-            spark.sql(f"INSERT INTO {mismatch_tbl} VALUES (70, 'mismatch')")
-        assert mismatch_hits[0] == 1, f"expected mismatched-filename transform to fire once, got {mismatch_hits[0]}"
-        assert _staged_delta_commit_files(mismatch_loc, 1), "expected staged commit file to be preserved on unknown"
-        unity_fault_proxy.reset()
-        assert _rows(spark, f"SELECT id, val FROM {mismatch_tbl} ORDER BY id") == [(70, "mismatch")]
-
-        # Reconciliation response with only a v0 entry in `commits` while `latest-table-version == 1`
-        # reconciles cleanly via published `00000000000000000001.json`.
-        only_v0_tbl = f"{database}.reconcile_only_v0"
-        spark.sql(f"CREATE TABLE {only_v0_tbl} (id INT, val STRING) USING delta")
-        only_v0_loc = _location_to_path(_table_location(spark, only_v0_tbl))
-        v0_size = _delta_commit_file(only_v0_loc, 0).stat().st_size
-        only_v0_hits = [0]
-
-        def _replace_commits_with_only_v0(
-            _record: RecordedRequest,
-            status: int,
-            headers: dict[str, str],
-            body: bytes,
-        ) -> tuple[int, dict[str, str], bytes]:
-            if status == 200 and body:
-                data = json.loads(body.decode("utf-8"))
-                data["latest-table-version"] = 1
-                data["commits"] = [
-                    {
-                        "version": 0,
-                        "timestamp": 1,
-                        "file-name": "00000000000000000000.json",
-                        "file-size": v0_size,
-                        "file-modification-timestamp": 1,
-                    }
+            # Rewritten published JSONL (CRLF + trailing blank line + reordered JSON keys) recognized as ratified.
+            rewritten_tbl = f"{database}.rewritten_pub"
+            spark.sql(f"CREATE TABLE {rewritten_tbl} (id INT, val STRING) USING delta")
+            rewritten_loc = _location_to_path(_table_location(spark, rewritten_tbl))
+            v1_rewritten = _delta_commit_file(rewritten_loc, 1)
+            v1_rewritten.mkdir(parents=True)
+            try:
+                spark.sql(f"INSERT INTO {rewritten_tbl} VALUES (2, 'rew')")
+                (staged_v1,) = _staged_delta_commit_files(rewritten_loc, 1)
+                raw_rf1 = staged_v1.read_bytes()
+                reordered_lines = [
+                    json.dumps(json.loads(line), sort_keys=True)
+                    for line in raw_rf1.decode("utf-8").splitlines()
+                    if line.strip()
                 ]
-                only_v0_hits[0] += 1
-                return status, headers, json.dumps(data).encode("utf-8")
-            return status, headers, body
+                rewritten_bytes = ("\r\n".join(reordered_lines) + "\r\n\r\n").encode("utf-8")
 
-        def _publish_v1_and_arm_only_v0(record: RecordedRequest) -> None:
-            payload = json.loads(record.body.decode("utf-8"))
-            fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
-            staged_bytes = (only_v0_loc / "_delta_log" / "_staged_commits" / fname).read_bytes()
-            _delta_commit_file(only_v0_loc, 1).write_bytes(staged_bytes)
+                def _swap_block_for_rewritten() -> None:
+                    if v1_rewritten.is_dir():
+                        shutil.rmtree(v1_rewritten)
+                    v1_rewritten.write_bytes(rewritten_bytes)
+
+                # Keep v1 blocked on attempt 1 so Sail does not backfill beforehand; when proxy returns 429,
+                # replace the block with the rewritten CRLF/reordered JSONL so reconciliation recognizes it as
+                # ratified, sends set-latest-backfilled-version=1, and commits v2 cleanly.
+                unity_fault_proxy.add_rule(
+                    FaultRule(
+                        route_tag="main",
+                        method="POST",
+                        path_predicate=lambda p: "/delta/v1/" in p
+                        and urlsplit(p).path.endswith("/tables/rewritten_pub"),
+                        action="respond",
+                        status=429,
+                        body=delta_error_bytes("ResourceExhaustedException", 429, "please backfill"),
+                        callback=_swap_block_for_rewritten,
+                        remaining=1,
+                    )
+                )
+                spark.sql(f"INSERT INTO {rewritten_tbl} VALUES (3, 'after_rew')")
+            finally:
+                if v1_rewritten.is_dir():
+                    shutil.rmtree(v1_rewritten)
+            assert 2 in _published_versions(rewritten_loc)
+            rewritten_posts = [
+                json.loads(r.body.decode("utf-8"))
+                for r in unity_fault_proxy.records("main")
+                if r.method == "POST"
+                and "/delta/v1/" in r.rel_path
+                and urlsplit(r.rel_path).path.endswith("/tables/rewritten_pub")
+            ]
+            assert any(
+                u.get("action") == "set-latest-backfilled-version" and u.get("latest-published-version") == 1
+                for post in rewritten_posts
+                for u in post.get("updates", [])
+            ), rewritten_posts
+            assert _rows(spark, f"SELECT id, val FROM {rewritten_tbl} ORDER BY id") == [(2, "rew"), (3, "after_rew")]
+            unity_fault_proxy.reset()
+
+            # Losing staged commit after 500 unknown outcome (another writer won v1 and its staged file
+            # is missing from storage) -> non-blind INSERT OVERWRITE conflicts immediately.
+            lost_overwrite_tbl = f"{database}.lost_overwrite"
+            spark.sql(f"CREATE TABLE {lost_overwrite_tbl} (id INT, val STRING) USING delta")
+            lost_overwrite_loc = _location_to_path(_table_location(spark, lost_overwrite_tbl))
+
+            def _other_wins_v1_missing_staged(record: RecordedRequest) -> None:
+                payload = json.loads(record.body.decode("utf-8"))
+                my_fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
+                spark_b.sql(f"INSERT INTO {lost_overwrite_tbl} VALUES (50, 'winner')").collect()
+                for staged_path in _staged_delta_commit_files(lost_overwrite_loc, 1):
+                    if staged_path.name != my_fname:
+                        staged_path.unlink()
+
             unity_fault_proxy.add_rule(
                 FaultRule(
                     route_tag="main",
-                    method="GET",
-                    path_predicate=lambda p: "/delta/v1/" in p
-                    and urlsplit(p).path.endswith("/tables/reconcile_only_v0"),
-                    action="response_transform",
-                    response_transform=_replace_commits_with_only_v0,
+                    method="POST",
+                    path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/lost_overwrite"),
+                    action="respond",
+                    status=500,
+                    body=delta_error_bytes("InternalError", 500, "unknown 500 while other won"),
+                    request_callback=_other_wins_v1_missing_staged,
                     remaining=1,
                 )
             )
+            with pytest.raises(Exception, match=r"(?i)conflict|concurrent|version"):
+                spark.sql(f"INSERT OVERWRITE {lost_overwrite_tbl} VALUES (51, 'should_conflict')")
+            unity_fault_proxy.reset()
+
+            # Winning writer's v1 is published & backfilled in UC (commits=[], latest-table-version=1) ->
+            # blind append after 500 Lost rebases cleanly to v2.
+            lost_rebase_tbl = f"{database}.lost_rebase"
+            spark.sql(f"CREATE TABLE {lost_rebase_tbl} (id INT, val STRING) USING delta")
+            lost_rebase_loc = _location_to_path(_table_location(spark, lost_rebase_tbl))
+
+            def _strip_v1_commit(
+                _record: RecordedRequest,
+                status: int,
+                headers: dict[str, str],
+                body: bytes,
+            ) -> tuple[int, dict[str, str], bytes]:
+                if status == 200 and body:
+                    data = json.loads(body.decode("utf-8"))
+                    data["commits"] = [c for c in (data.get("commits") or []) if c.get("version") != 1]
+                    return status, headers, json.dumps(data).encode("utf-8")
+                return status, headers, body
+
+            def _other_wins_v1_backfilled(record: RecordedRequest) -> None:
+                payload = json.loads(record.body.decode("utf-8"))
+                my_fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
+                spark_b.sql(f"INSERT INTO {lost_rebase_tbl} VALUES (50, 'winner')").collect()
+                for staged_path in _staged_delta_commit_files(lost_rebase_loc, 1):
+                    if staged_path.name != my_fname:
+                        staged_path.unlink()
+                # Keep v1 stripped from UC's unbackfilled commits across both reconciliation and rebase reloads,
+                # accurately reflecting that v1 was already published & backfilled while leaving v2 intact.
+                unity_fault_proxy.add_rule(
+                    FaultRule(
+                        route_tag="main",
+                        method="GET",
+                        path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/lost_rebase"),
+                        action="response_transform",
+                        response_transform=_strip_v1_commit,
+                        remaining=None,
+                    )
+                )
+
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="main",
+                    method="POST",
+                    path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/lost_rebase"),
+                    action="respond",
+                    status=500,
+                    body=delta_error_bytes("InternalError", 500, "unknown 500 while other won"),
+                    request_callback=_other_wins_v1_backfilled,
+                    remaining=1,
+                )
+            )
+            spark.sql(f"INSERT INTO {lost_rebase_tbl} VALUES (51, 'rebased_after_lost')")
+            assert _rows(spark, f"SELECT id, val FROM {lost_rebase_tbl} ORDER BY id") == [
+                (50, "winner"),
+                (51, "rebased_after_lost"),
+            ]
+            unity_fault_proxy.reset()
+
+            # Staged commit externally published to 000...001.json (and backfilled so commits=[] with
+            # latest-table-version=1) before 500 unknown outcome -> recognized as ratified by content comparison.
+            ext_pub_tbl = f"{database}.ext_pub_ratified"
+            spark.sql(f"CREATE TABLE {ext_pub_tbl} (id INT, val STRING) USING delta")
+            ext_pub_loc = _location_to_path(_table_location(spark, ext_pub_tbl))
+
+            def _external_publish_and_backfill(record: RecordedRequest) -> None:
+                payload = json.loads(record.body.decode("utf-8"))
+                fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
+                staged_bytes = (ext_pub_loc / "_delta_log" / "_staged_commits" / fname).read_bytes()
+                _delta_commit_file(ext_pub_loc, 1).write_bytes(staged_bytes)
+                unity_fault_proxy.add_rule(
+                    FaultRule(
+                        route_tag="main",
+                        method="GET",
+                        path_predicate=lambda p: "/delta/v1/" in p
+                        and urlsplit(p).path.endswith("/tables/ext_pub_ratified"),
+                        action="response_transform",
+                        response_transform=_strip_v1_commit,
+                        remaining=None,
+                    )
+                )
+                unity_fault_proxy.add_rule(
+                    FaultRule(
+                        route_tag="main",
+                        method="POST",
+                        path_predicate=lambda p: "/delta/v1/" in p
+                        and urlsplit(p).path.endswith("/tables/ext_pub_ratified"),
+                        action="respond",
+                        status=500,
+                        body=delta_error_bytes("InternalError", 500, "500 on commit resend"),
+                        remaining=None,
+                    )
+                )
+
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="main",
+                    method="POST",
+                    path_predicate=lambda p: "/delta/v1/" in p
+                    and urlsplit(p).path.endswith("/tables/ext_pub_ratified"),
+                    action="forward_then_respond",
+                    status=500,
+                    body=delta_error_bytes("InternalError", 500, "500 after external publish"),
+                    request_callback=_external_publish_and_backfill,
+                    remaining=1,
+                )
+            )
+            spark.sql(f"INSERT INTO {ext_pub_tbl} VALUES (60, 'ext_published')")
+            assert _rows(spark, f"SELECT id, val FROM {ext_pub_tbl} ORDER BY id") == [(60, "ext_published")]
+            unity_fault_proxy.reset()
+
+            # Mismatched-version `file-name` in reconciliation GET /delta/v1/.../tables/<t> fails closed
+            # with CommitStateUnknown even when published 00000000000000000001.json is present on storage.
+            mismatch_tbl = f"{database}.reconcile_mismatch_fname"
+            spark.sql(f"CREATE TABLE {mismatch_tbl} (id INT, val STRING) USING delta")
+            mismatch_loc = _location_to_path(_table_location(spark, mismatch_tbl))
+            mismatch_hits = [0]
+
+            def _rewrite_v1_fname_mismatch(
+                _record: RecordedRequest,
+                status: int,
+                headers: dict[str, str],
+                body: bytes,
+            ) -> tuple[int, dict[str, str], bytes]:
+                if status == 200 and body:
+                    data = json.loads(body.decode("utf-8"))
+                    for commit in data.get("commits") or []:
+                        if commit.get("version") == 1:
+                            commit["file-name"] = f"00000000000000000000.{uuid.uuid4()}.json"
+                            mismatch_hits[0] += 1
+                    return status, headers, json.dumps(data).encode("utf-8")
+                return status, headers, body
+
+            def _publish_v1_and_arm_mismatch(record: RecordedRequest) -> None:
+                payload = json.loads(record.body.decode("utf-8"))
+                fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
+                staged_bytes = (mismatch_loc / "_delta_log" / "_staged_commits" / fname).read_bytes()
+                _delta_commit_file(mismatch_loc, 1).write_bytes(staged_bytes)
+                unity_fault_proxy.add_rule(
+                    FaultRule(
+                        route_tag="main",
+                        method="GET",
+                        path_predicate=lambda p: "/delta/v1/" in p
+                        and urlsplit(p).path.endswith("/tables/reconcile_mismatch_fname"),
+                        action="response_transform",
+                        response_transform=_rewrite_v1_fname_mismatch,
+                        remaining=1,
+                    )
+                )
+                unity_fault_proxy.add_rule(
+                    FaultRule(
+                        route_tag="main",
+                        method="POST",
+                        path_predicate=lambda p: "/delta/v1/" in p
+                        and urlsplit(p).path.endswith("/tables/reconcile_mismatch_fname"),
+                        action="respond",
+                        status=500,
+                        body=delta_error_bytes("InternalError", 500, "500 on commit resend"),
+                        remaining=None,
+                    )
+                )
+
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="main",
+                    method="POST",
+                    path_predicate=lambda p: "/delta/v1/" in p
+                    and urlsplit(p).path.endswith("/tables/reconcile_mismatch_fname"),
+                    action="forward_then_respond",
+                    status=500,
+                    body=delta_error_bytes("InternalError", 500, "500 before mismatched-filename reconciliation"),
+                    request_callback=_publish_v1_and_arm_mismatch,
+                    remaining=1,
+                )
+            )
+            with pytest.raises(Exception, match=r"(?i)did not tell whether version 1.*staged commit is kept"):
+                spark.sql(f"INSERT INTO {mismatch_tbl} VALUES (70, 'mismatch')")
+            assert mismatch_hits[0] == 1, f"expected mismatched-filename transform to fire once, got {mismatch_hits[0]}"
+            assert _staged_delta_commit_files(mismatch_loc, 1), "expected staged commit file to be preserved on unknown"
+            unity_fault_proxy.reset()
+            assert _rows(spark, f"SELECT id, val FROM {mismatch_tbl} ORDER BY id") == [(70, "mismatch")]
+
+            # Reconciliation response with only a v0 entry in `commits` while `latest-table-version == 1`
+            # reconciles cleanly via published `00000000000000000001.json`.
+            only_v0_tbl = f"{database}.reconcile_only_v0"
+            spark.sql(f"CREATE TABLE {only_v0_tbl} (id INT, val STRING) USING delta")
+            only_v0_loc = _location_to_path(_table_location(spark, only_v0_tbl))
+            v0_size = _delta_commit_file(only_v0_loc, 0).stat().st_size
+            only_v0_hits = [0]
+
+            def _replace_commits_with_only_v0(
+                _record: RecordedRequest,
+                status: int,
+                headers: dict[str, str],
+                body: bytes,
+            ) -> tuple[int, dict[str, str], bytes]:
+                if status == 200 and body:
+                    data = json.loads(body.decode("utf-8"))
+                    data["latest-table-version"] = 1
+                    data["commits"] = [
+                        {
+                            "version": 0,
+                            "timestamp": 1,
+                            "file-name": "00000000000000000000.json",
+                            "file-size": v0_size,
+                            "file-modification-timestamp": 1,
+                        }
+                    ]
+                    only_v0_hits[0] += 1
+                    return status, headers, json.dumps(data).encode("utf-8")
+                return status, headers, body
+
+            def _publish_v1_and_arm_only_v0(record: RecordedRequest) -> None:
+                payload = json.loads(record.body.decode("utf-8"))
+                fname = next(u["commit"]["file-name"] for u in payload["updates"] if u["action"] == "add-commit")
+                staged_bytes = (only_v0_loc / "_delta_log" / "_staged_commits" / fname).read_bytes()
+                _delta_commit_file(only_v0_loc, 1).write_bytes(staged_bytes)
+                unity_fault_proxy.add_rule(
+                    FaultRule(
+                        route_tag="main",
+                        method="GET",
+                        path_predicate=lambda p: "/delta/v1/" in p
+                        and urlsplit(p).path.endswith("/tables/reconcile_only_v0"),
+                        action="response_transform",
+                        response_transform=_replace_commits_with_only_v0,
+                        remaining=1,
+                    )
+                )
+                unity_fault_proxy.add_rule(
+                    FaultRule(
+                        route_tag="main",
+                        method="POST",
+                        path_predicate=lambda p: "/delta/v1/" in p
+                        and urlsplit(p).path.endswith("/tables/reconcile_only_v0"),
+                        action="respond",
+                        status=500,
+                        body=delta_error_bytes("InternalError", 500, "500 on commit resend"),
+                        remaining=None,
+                    )
+                )
+
             unity_fault_proxy.add_rule(
                 FaultRule(
                     route_tag="main",
                     method="POST",
                     path_predicate=lambda p: "/delta/v1/" in p
                     and urlsplit(p).path.endswith("/tables/reconcile_only_v0"),
-                    action="respond",
+                    action="forward_then_respond",
                     status=500,
-                    body=delta_error_bytes("InternalError", 500, "500 on commit resend"),
-                    remaining=None,
+                    body=delta_error_bytes("InternalError", 500, "500 before only-v0 reconciliation"),
+                    request_callback=_publish_v1_and_arm_only_v0,
+                    remaining=1,
                 )
             )
-
-        unity_fault_proxy.add_rule(
-            FaultRule(
-                route_tag="main",
-                method="POST",
-                path_predicate=lambda p: "/delta/v1/" in p and urlsplit(p).path.endswith("/tables/reconcile_only_v0"),
-                action="forward_then_respond",
-                status=500,
-                body=delta_error_bytes("InternalError", 500, "500 before only-v0 reconciliation"),
-                request_callback=_publish_v1_and_arm_only_v0,
-                remaining=1,
-            )
-        )
-        spark.sql(f"INSERT INTO {only_v0_tbl} VALUES (71, 'only_v0_reconciled')")
-        assert only_v0_hits[0] == 1, f"expected only-v0 transform to fire once, got {only_v0_hits[0]}"
-        assert _rows(spark, f"SELECT id, val FROM {only_v0_tbl} ORDER BY id") == [(71, "only_v0_reconciled")]
-    finally:
-        unity_fault_proxy.reset()
-        spark_b.stop()
+            spark.sql(f"INSERT INTO {only_v0_tbl} VALUES (71, 'only_v0_reconciled')")
+            assert only_v0_hits[0] == 1, f"expected only-v0 transform to fire once, got {only_v0_hits[0]}"
+            assert _rows(spark, f"SELECT id, val FROM {only_v0_tbl} ORDER BY id") == [(71, "only_v0_reconciled")]
+        finally:
+            unity_fault_proxy.reset()
 
 
 def test_legacy_uc_multipage_bootstrap_ctas_adopt_and_no_credentials(
@@ -3853,7 +3858,8 @@ def test_unlatched_staged_ctas_preserves_staging_api_mode_across_v1_latch(
             assert len(ine_legacy_posts) == 1, ine_records
             assert ine_legacy_posts[0][1].status in (400, 409), ine_records
             assert ine_seed_v1_indices[0] < ine_legacy_posts[0][0], ine_records
-            assert len(ine_v1_posts) == 1 and ine_v1_posts[0].status == 200, ine_records
+            assert len(ine_v1_posts) == 1, ine_records
+            assert ine_v1_posts[0].status == 200, ine_records
             assert _rows(spark_a, f"SELECT id, val FROM ine_cat.{db}.ine_raced_ctas") == [(99, "winner")]
     finally:
         proxy.close()

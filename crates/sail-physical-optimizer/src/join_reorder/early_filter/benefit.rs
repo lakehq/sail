@@ -17,15 +17,16 @@ pub(super) fn worthwhile(
     downstream_work: f64,
     options: &super::super::JoinReorderOptions,
 ) -> Result<bool> {
-    let target_stats = StatisticsContext::new().compute(target.as_ref(), &StatisticsArgs::new())?;
+    let target_stats = StatisticsContext::new_with_registry(crate::sail_statistics_registry())
+        .compute(target.as_ref(), &StatisticsArgs::new())?;
     let Some(&target_rows) = target_stats.num_rows.get_value() else {
         return Ok(false);
     };
     if target_rows <= restriction.rows.saturating_mul(4) {
         return Ok(false);
     }
-    let source_stats =
-        StatisticsContext::new().compute(restriction.keys.as_ref(), &StatisticsArgs::new())?;
+    let source_stats = StatisticsContext::new_with_registry(crate::sail_statistics_registry())
+        .compute(restriction.keys.as_ref(), &StatisticsArgs::new())?;
     let retained = keys
         .iter()
         .enumerate()

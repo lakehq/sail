@@ -14,6 +14,7 @@ use sail_object_store::{
     AmbientObjectStoreFallback, DynamicObjectStoreRegistry, VendedObjectStores,
     VendedRegistryTarget,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::error::ExecutionResult;
 use crate::id::WorkerId;
@@ -25,6 +26,7 @@ type WorkerSessionFactoryFn = Box<dyn Fn() -> ExecutionResult<SessionContext> + 
 pub struct LocalWorkerManager {
     runtime: RuntimeHandle,
     session_factory: WorkerSessionFactoryFn,
+    shutdown: CancellationToken,
 }
 
 impl LocalWorkerManager {
@@ -83,6 +85,7 @@ impl LocalWorkerManager {
         Self {
             runtime,
             session_factory: Box::new(session_factory),
+            shutdown: CancellationToken::new(),
         }
     }
 }
@@ -99,12 +102,16 @@ impl WorkerManager for LocalWorkerManager {
             Ok(session) => session,
             Err(error) => return Box::pin(std::future::ready(Err(error))),
         };
-        let options = WorkerOptions::local(id, options, self.runtime.clone(), session);
+        let options = WorkerOptions::local(id, options, self.runtime.clone(), session)
+            .with_manager_shutdown(self.shutdown.clone());
         system.spawn::<WorkerActor>(options);
         Box::pin(std::future::ready(Ok(())))
     }
 
     async fn stop(&self) -> ExecutionResult<()> {
+        // The driver joins the worker actors after this. Signal workers that are still registering
+        // so their registration retries cannot delay shutdown.
+        self.shutdown.cancel();
         Ok(())
     }
 }

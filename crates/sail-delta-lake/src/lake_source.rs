@@ -179,6 +179,8 @@ impl DataSource for DeltaLakeSource {
             options,
             lakehouse_table,
             snapshot_pins,
+            overwrite_static_partition: _,
+            catalog_commit: _,
         } = info;
         if matches!(mode, SinkMode::ReplaceTable(_)) {
             return plan_err!("staged table replacement is not supported for Delta format");

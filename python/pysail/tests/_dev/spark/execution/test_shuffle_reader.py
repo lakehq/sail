@@ -40,6 +40,31 @@ def remote(request):
         yield server.remote
 
 
+def test_shuffle_preserves_boolean_dictionaries_from_arrow_streams(spark, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    for i, values in enumerate(([False, True], [True, False])):
+        batch = pa.record_batch(
+            {
+                "id": pa.array(range(3 * i, 3 * i + 3)),
+                "value": pa.DictionaryArray.from_arrays(pa.array([0, 1, None], pa.int8()), pa.array(values)),
+            }
+        )
+        with pa.ipc.new_stream(source / f"{i}.arrows", batch.schema) as writer:
+            writer.write_batch(batch)
+
+    target = str(tmp_path / "target")
+    spark.read.format("arrow").load(str(source)).repartition(2).write.parquet(target)
+    assert [row.value for row in spark.read.parquet(target).orderBy("id").collect()] == [
+        False,
+        True,
+        None,
+        True,
+        False,
+        None,
+    ]
+
+
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     ("input_sizes", "partitions", "completed_sizes"),

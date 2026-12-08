@@ -27,7 +27,9 @@ use url::Url;
 use self::builders::StoreFactory;
 use self::credentials::PolicyChangeCallback;
 pub(crate) use self::routing::PrefixRoutingObjectStore;
-pub use self::routing::{ColdReadRouteToken, RouteCachePolicy, RouteCacheScope, RouteReadToken};
+pub use self::routing::{
+    ColdReadRouteToken, DescendantReadChild, RouteCachePolicy, RouteCacheScope, RouteReadToken,
+};
 use self::state::{SessionRoutes, StoreMap};
 pub use self::types::*;
 use crate::s3::BucketRegions;
@@ -180,6 +182,17 @@ impl VendedObjectStores {
         self.routes_version.load(Ordering::Acquire)
     }
 
+    /// Returns whether a prefix-routing object store with active routes is installed for
+    /// `url`'s canonical scheme and verbatim authority in this session.
+    pub fn has_routing_store(&self, url: &Url) -> bool {
+        if self.routes_version() == 0 {
+            return false;
+        }
+        read_unpoisoned(&self.stores)
+            .get_by_url(url)
+            .is_some_and(|store| store.has_routes())
+    }
+
     /// Atomically captures the session `policy_version`, read cache isolation policy, and
     /// optional cold uninitialized route token for `path` under `url` in a single lock pass.
     pub fn read_route_cache_snapshot(
@@ -225,6 +238,22 @@ impl VendedObjectStores {
             .map_or(RouteCachePolicy::Ambient, |store| {
                 store.listing_route_cache_policy(self.instance_id, prefix)
             })
+    }
+
+    /// Returns immediate child prefixes under `parent` that lead to active descendant read
+    /// routes backed by an underlying reader distinct from `parent`'s effective reader.
+    pub fn descendant_read_child_prefixes(
+        &self,
+        url: &Url,
+        parent: &Path,
+    ) -> Vec<DescendantReadChild> {
+        if self.routes_version() == 0 {
+            return Vec::new();
+        }
+        let stores = read_unpoisoned(&self.stores);
+        stores.get_by_url(url).map_or_else(Vec::new, |store| {
+            store.descendant_read_child_prefixes(parent)
+        })
     }
 
     /// Reports once for the owner that the catalog refuses to issue storage credentials.

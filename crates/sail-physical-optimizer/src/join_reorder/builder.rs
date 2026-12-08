@@ -775,6 +775,26 @@ impl GraphBuilder {
                 adjusted.total_byte_size = adjusted
                     .total_byte_size
                     .with_estimated_selectivity(peeled.selectivity);
+                let mut estimated_card = base * peeled.selectivity;
+
+                // Also consult the full post-filter statistics so custom providers
+                // (e.g. window ranking top-K bounds) tighten row and byte estimates
+                // while retaining the pre-filter column statistics for TDom.
+                if let Ok(post_stats) = overall_statistics(plan.as_ref())
+                    && let Some(&post_rows) = post_stats.num_rows.get_value()
+                {
+                    let tighter = match adjusted.num_rows.get_value() {
+                        Some(&adj_rows) => post_rows < adj_rows,
+                        None => true,
+                    };
+                    if tighter {
+                        adjusted.num_rows = Precision::Inexact(post_rows);
+                        estimated_card = (post_rows as f64).min(estimated_card);
+                        if let Some(&post_bytes) = post_stats.total_byte_size.get_value() {
+                            adjusted.total_byte_size = Precision::Inexact(post_bytes);
+                        }
+                    }
+                }
                 for proj in peeled.projections.into_iter().rev() {
                     adjusted.column_statistics =
                         proj.into_iter()
@@ -786,7 +806,7 @@ impl GraphBuilder {
                             .collect();
                 }
 
-                (adjusted, base * peeled.selectivity, base)
+                (adjusted, estimated_card, base)
             } else if plan.is::<ProjectionExec>() {
                 // Preserve ProjectionExec as a relation leaf, preferring row-count statistics from
                 // beneath the projection chain while remapping `column_statistics` to align 1-to-1
@@ -1852,7 +1872,8 @@ impl GraphBuilder {
 }
 
 fn overall_statistics(plan: &dyn ExecutionPlan) -> Result<datafusion::common::Statistics> {
-    let stats = StatisticsContext::new().compute(plan, &StatisticsArgs::new())?;
+    let stats = StatisticsContext::new_with_registry(crate::sail_statistics_registry())
+        .compute(plan, &StatisticsArgs::new())?;
     Ok(Arc::unwrap_or_clone(stats))
 }
 

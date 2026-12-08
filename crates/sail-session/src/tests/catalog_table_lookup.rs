@@ -74,6 +74,10 @@ struct SnapshotCatalogProvider {
     ratified_version: AtomicI64,
     /// The requests for the commits that the catalog ratified.
     ratified_commit_requests: AtomicUsize,
+    /// The number of `get_database` requests received by the catalog.
+    database_lookups: AtomicUsize,
+    /// The number of `list_tables` requests received by the catalog.
+    table_listings: AtomicUsize,
 }
 
 /// How a catalog finds a table and which name it returns for the table.
@@ -106,6 +110,8 @@ impl SnapshotCatalogProvider {
             ratifies_delta_commits: AtomicBool::new(false),
             ratified_version: AtomicI64::new(0),
             ratified_commit_requests: AtomicUsize::new(0),
+            database_lookups: AtomicUsize::new(0),
+            table_listings: AtomicUsize::new(0),
         }
     }
 
@@ -171,6 +177,7 @@ impl CatalogProvider for SnapshotCatalogProvider {
     }
 
     async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+        self.database_lookups.fetch_add(1, Ordering::SeqCst);
         self.inner.get_database(database).await
     }
 
@@ -261,6 +268,7 @@ impl CatalogProvider for SnapshotCatalogProvider {
     }
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+        self.table_listings.fetch_add(1, Ordering::SeqCst);
         self.inner.list_tables(database).await
     }
 
@@ -271,6 +279,18 @@ impl CatalogProvider for SnapshotCatalogProvider {
         options: DropTableOptions,
     ) -> CatalogResult<()> {
         self.inner.drop_table(database, table, options).await
+    }
+
+    async fn rename_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        destination_database: &Namespace,
+        destination_table: &str,
+    ) -> CatalogResult<()> {
+        self.inner
+            .rename_table(database, table, destination_database, destination_table)
+            .await
     }
 
     async fn alter_table(
@@ -2067,6 +2087,111 @@ async fn test_same_location_tables_with_changed_format_do_not_coalesce() -> Test
     assert_ne!(
         pq_created[0].snapshot, csv_created[0].snapshot,
         "format change at same location must not coalesce"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_drop_commands_make_zero_extra_catalog_rpcs_when_file_listing_cache_disabled()
+-> TestResult {
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::execution::cache::cache_manager::{CacheManagerConfig, ListFilesCache};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use sail_cache::file_listing_cache::MokaFileListingCache;
+
+    // Default Sail sessions (`file_listing_cache.type = none`) configure the list files cache
+    // limit to 0 so `get_list_files_cache()` returns `None`.
+    let mut fixture = Fixture::try_new(&["CREATE DATABASE db"]).await?;
+    fixture.create_table(&["db", "t1"], &["k", "v"]).await?;
+    let runtime_no_cache = RuntimeEnvBuilder::new()
+        .with_cache_manager(CacheManagerConfig::default().with_list_files_cache_limit(0))
+        .build_arc()?;
+    let state_no_cache = SessionStateBuilder::new_from_existing(fixture.session.state())
+        .with_runtime_env(runtime_no_cache)
+        .build();
+    fixture.session = SessionContext::new_with_state(state_no_cache);
+    assert!(
+        fixture
+            .session
+            .state()
+            .runtime_env()
+            .cache_manager
+            .get_list_files_cache()
+            .is_none()
+    );
+
+    let loads_before = fixture.catalog.loads.load(Ordering::SeqCst);
+    let db_lookups_before = fixture.catalog.database_lookups.load(Ordering::SeqCst);
+    let table_listings_before = fixture.catalog.table_listings.load(Ordering::SeqCst);
+    take(&fixture.catalog.requests)?;
+
+    for sql in [
+        "ALTER TABLE t RENAME TO t_renamed",
+        "DROP TABLE t_renamed",
+        "DROP TABLE IF EXISTS missing_table",
+        "DROP DATABASE db CASCADE",
+        "DROP DATABASE IF EXISTS missing_db CASCADE",
+    ] {
+        fixture.execute(sql).await?;
+    }
+
+    assert_eq!(
+        fixture.catalog.loads.load(Ordering::SeqCst) - loads_before,
+        0,
+        "DROP commands must not load tables when file listing cache is disabled"
+    );
+    assert_eq!(
+        take(&fixture.catalog.requests)?,
+        Vec::<String>::new(),
+        "DROP commands must make zero get_table/get_view RPCs when file listing cache is disabled"
+    );
+    assert_eq!(
+        fixture.catalog.database_lookups.load(Ordering::SeqCst) - db_lookups_before,
+        0,
+        "DROP DATABASE CASCADE must make zero get_database RPCs when file listing cache is disabled"
+    );
+    assert_eq!(
+        fixture.catalog.table_listings.load(Ordering::SeqCst) - table_listings_before,
+        0,
+        "DROP DATABASE CASCADE must make zero list_tables RPCs when file listing cache is disabled"
+    );
+
+    // Even when a file listing cache is enabled, non-cascade DROP DATABASE must not issue
+    // pre-drop `get_database` or `list_tables` lookups.
+    fixture.execute("CREATE DATABASE empty_db").await?;
+    let cache = Arc::new(MokaFileListingCache::new(None, None));
+    let runtime_with_cache = RuntimeEnvBuilder::new()
+        .with_cache_manager(
+            CacheManagerConfig::default()
+                .with_list_files_cache(Some(Arc::clone(&cache) as Arc<ListFilesCache>)),
+        )
+        .build_arc()?;
+    let mut state_with_cache = SessionStateBuilder::new_from_existing(fixture.session.state())
+        .with_runtime_env(runtime_with_cache)
+        .build();
+    state_with_cache.config_mut().set_extension(cache);
+    fixture.session = SessionContext::new_with_state(state_with_cache);
+
+    let db_lookups_before = fixture.catalog.database_lookups.load(Ordering::SeqCst);
+    let table_listings_before = fixture.catalog.table_listings.load(Ordering::SeqCst);
+    take(&fixture.catalog.requests)?;
+
+    fixture.execute("DROP DATABASE empty_db").await?;
+
+    assert_eq!(
+        take(&fixture.catalog.requests)?,
+        Vec::<String>::new(),
+        "non-cascade DROP DATABASE must make zero get_table/get_view RPCs"
+    );
+    assert_eq!(
+        fixture.catalog.database_lookups.load(Ordering::SeqCst) - db_lookups_before,
+        0,
+        "non-cascade DROP DATABASE must make zero get_database RPCs"
+    );
+    assert_eq!(
+        fixture.catalog.table_listings.load(Ordering::SeqCst) - table_listings_before,
+        0,
+        "non-cascade DROP DATABASE must make zero list_tables RPCs"
     );
     Ok(())
 }

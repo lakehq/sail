@@ -420,25 +420,11 @@ pub fn arrow_primitive_to_iceberg(arrow_type: &ArrowDataType) -> Result<Primitiv
         ArrowDataType::Time32(TimeUnit::Microsecond)
         | ArrowDataType::Time64(TimeUnit::Microsecond) => PrimitiveType::Time,
         ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => PrimitiveType::Timestamp,
-        ArrowDataType::Timestamp(TimeUnit::Microsecond, Some(tz)) => {
-            if tz.as_ref() == "UTC" || tz.as_ref() == "+00:00" {
-                PrimitiveType::Timestamptz
-            } else {
-                return plan_err!(
-                    "Unsupported timezone for Iceberg Timestamptz conversion: {tz}. Timezone must be UTC or +00:00"
-                );
-            }
-        }
+        // Arrow timezone-aware timestamps always store UTC epoch instants; the timezone
+        // string is session/display metadata only, which maps directly to Iceberg `timestamptz`.
+        ArrowDataType::Timestamp(TimeUnit::Microsecond, Some(_)) => PrimitiveType::Timestamptz,
         ArrowDataType::Timestamp(TimeUnit::Nanosecond, None) => PrimitiveType::TimestampNs,
-        ArrowDataType::Timestamp(TimeUnit::Nanosecond, Some(tz)) => {
-            if tz.as_ref() == "UTC" || tz.as_ref() == "+00:00" {
-                PrimitiveType::TimestamptzNs
-            } else {
-                return plan_err!(
-                    "Unsupported timezone for Iceberg TimestamptzNs conversion: {tz}. Timezone must be UTC or +00:00"
-                );
-            }
-        }
+        ArrowDataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => PrimitiveType::TimestamptzNs,
         ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View => {
             PrimitiveType::String
         }
@@ -605,6 +591,10 @@ mod tests {
                 PrimitiveType::Timestamptz,
             ),
             (
+                ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("Asia/Shanghai".into())),
+                PrimitiveType::Timestamptz,
+            ),
+            (
                 ArrowDataType::Timestamp(TimeUnit::Nanosecond, None),
                 PrimitiveType::TimestampNs,
             ),
@@ -614,6 +604,10 @@ mod tests {
             ),
             (
                 ArrowDataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
+                PrimitiveType::TimestamptzNs,
+            ),
+            (
+                ArrowDataType::Timestamp(TimeUnit::Nanosecond, Some("America/New_York".into())),
                 PrimitiveType::TimestamptzNs,
             ),
             (ArrowDataType::FixedSizeBinary(16), PrimitiveType::Fixed(16)),

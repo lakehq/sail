@@ -70,6 +70,51 @@ Partitions are distributed across workers, and each slot is a logical assignment
 Narrower stages can still distribute their partitions evenly across available workers.
 Increasing the slot count alone therefore does not further restrict the worker resources available to each partition.
 
+One partition per worker vCPU is a simple starting point, though you do not need to limit parallelism to the total worker vCPU count.
+For large datasets, you can set `execution.default_parallelism` to match the partition count of the input data and size `cluster.worker_task_slots` to at least $\lceil p \cdot k / w \rceil$ for that parallelism.
+
+Higher partition counts scale well with pipelined Arrow Flight shuffles (the default, where `cluster.shuffle_backend.type` is `flight`) because each reader fetches once per worker rather than once per producer task.
+On each worker, Sail combines the output of all local producer tasks for a reader into a single stream.
+Reads from the local worker stay in-process, while reads from each remote worker use one Arrow Flight (HTTP/2) stream.
+For $p$ reader partitions across $w$ workers, a shuffle therefore requires up to $p \cdot w$ per-worker fetches and $p \cdot (w - 1)$ remote HTTP/2 streams, scaling linearly with $p$ rather than growing as $p^2$.
+Ordered merge inputs are an exception and still open one stream per input partition.
+
+For example, on an 8-worker cluster, tripling parallelism from 256 to 768 partitions increases per-worker fetches by 3x, from $256 \times 8 = 2{,}048$ to $768 \times 8 = 6{,}144$ (from 1,792 to 5,376 remote HTTP/2 streams).
+By contrast, fetching once per producer task would multiply shuffle requests by 9x, from $256 \times 256 = 65{,}536$ to $768 \times 768 = 589{,}824$.
+
+## Shuffle Write Buffer Size
+
+`cluster.shuffle_write_buffer_size` sets the byte limit of the shuffle write buffer for each producer task, defaulting to `33554432` bytes (32 MiB).
+For bounded, row-partitioning shuffles (such as hash repartitioning), each producer task buffers rows until the byte budget or row-count threshold is reached, then splits and writes them across output partitions.
+The sizing advice below applies to this path; batch-level round-robin shuffles can pass through large input batches immediately, and unbounded inputs flush as batches arrive.
+
+As parallelism $p$ increases, a fixed buffer is split across more output partitions, so each partition receives a smaller piece per write (about $\text{buffer size} / p$ for evenly distributed data).
+To avoid shrinking writes into many small batches as you raise parallelism, scale `cluster.shuffle_write_buffer_size` roughly in proportion to the partition count.
+
+For example, at 256 partitions, the 32 MiB default gives each output partition 128 KiB per write (32 MiB / 256).
+Doubling `cluster.shuffle_write_buffer_size` to 64 MiB (`67108864` bytes) gives 256 KiB per partition per write.
+At 768 partitions (3x as many partitions), keeping a 64 MiB buffer shrinks each partition's share to about 85 KiB per write (64 MiB / 768).
+Raising the buffer 3x to 192 MiB (`201326592` bytes) keeps each partition at 256 KiB per write.
+
+You can tune parallelism, task slots, and the shuffle write buffer together from a target per-partition write size.
+Set `parallelism`, `worker_count`, `factor`, and `partition_write_bytes` for your deployment before applying these settings.
+
+```bash
+export SAIL_EXECUTION__DEFAULT_PARALLELISM="$parallelism"
+export SAIL_CLUSTER__WORKER_TASK_SLOTS="$(( (parallelism * factor + worker_count - 1) / worker_count ))"
+export SAIL_CLUSTER__SHUFFLE_WRITE_BUFFER_SIZE="$((parallelism * partition_write_bytes))"
+```
+
+For example, with `parallelism=768`, `worker_count=8`, `factor=1`, and `partition_write_bytes=262144` (256 KiB), these settings configure 768 partitions, 96 task slots per worker, and a 192 MiB (`201326592` bytes) shuffle write buffer.
+
+Increasing `cluster.shuffle_write_buffer_size` involves two trade-offs:
+
+- **Memory usage and backpressure:** Each active shuffle-writing task uses `cluster.shuffle_write_buffer_size` as a flush threshold, not a hard memory cap: whole input batches can exceed it, and building output batches can temporarily require additional memory.
+  In pipelined Arrow Flight shuffles, this setting is also the amount of unread output each task can queue without waiting when worker stream memory reaches `cluster.task_stream_memory_limit` (which defaults to one third of available worker memory).
+  Because multiple tasks run concurrently on each worker, raising this limit increases peak worker memory usage and can lead to out-of-memory errors.
+- **Interaction with `execution.batch_size`:** A task also flushes when buffered rows approach `execution.batch_size` per output partition.
+  Raising `cluster.shuffle_write_buffer_size` therefore only enlarges writes when the byte limit triggers flushes.
+
 ## Kubernetes Worker Resources
 
 For Kubernetes deployments, use `kubernetes.worker_pod_template` to configure the resources available to each worker pod.

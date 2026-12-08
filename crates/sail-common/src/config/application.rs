@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt::{Display, Formatter};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::str::FromStr;
 
 use figment::providers::Env;
@@ -1027,16 +1027,36 @@ pub struct FlightConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetryConfig {
-    pub export_traces: bool,
-    pub export_metrics: bool,
-    pub export_logs: bool,
     pub exporter: TelemetryExporterConfig,
-    pub traces_export_interval_secs: u64,
-    pub metrics_export_interval_secs: u64,
-    pub metrics_collection_interval_secs: u64,
-    pub logs_export_interval_secs: u64,
-    pub logs_export_max_queue_size: u64,
-    pub logs_export_batch_size: u64,
+    pub traces_export_interval_secs: NonZeroU64,
+    pub metrics_export_interval_secs: NonZeroU64,
+    pub metrics_collection_interval_secs: NonZeroU64,
+    pub logs_export_interval_secs: NonZeroU64,
+    pub logs_export_max_queue_size: NonZeroUsize,
+    pub logs_export_batch_size: NonZeroUsize,
+}
+
+impl TelemetryConfig {
+    pub fn disable(&mut self) {
+        self.exporter.otlp.signals.clear();
+        self.exporter.system.signals.clear();
+    }
+
+    pub fn export_traces(&self) -> bool {
+        self.exporter.otlp.exports_signal(TelemetrySignal::Traces)
+    }
+
+    pub fn export_metrics(&self) -> bool {
+        self.exporter.otlp.exports_signal(TelemetrySignal::Metrics)
+            || self
+                .exporter
+                .system
+                .exports_signal(SystemTelemetrySignal::Metrics)
+    }
+
+    pub fn export_logs(&self) -> bool {
+        self.exporter.otlp.exports_signal(TelemetrySignal::Logs)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1046,31 +1066,64 @@ pub struct TelemetryExporterConfig {
     pub system: TelemetrySystemExporterConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetrySignal {
+    Traces,
+    Metrics,
+    Logs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemTelemetrySignal {
+    Metrics,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetrySystemExporterConfig {
-    pub enabled: bool,
+    pub signals: Vec<SystemTelemetrySignal>,
+}
+
+impl TelemetrySystemExporterConfig {
+    pub fn exports_signal(&self, signal: SystemTelemetrySignal) -> bool {
+        self.signals.contains(&signal)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetryOtlpExporterConfig {
+    pub signals: Vec<TelemetrySignal>,
     #[serde(
         serialize_with = "serialize_non_empty_string",
         deserialize_with = "deserialize_non_empty_string"
     )]
     pub endpoint: Option<String>,
     pub protocol: OtlpProtocol,
-    pub timeout_secs: u64,
+    pub timeout_secs: NonZeroU64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl TelemetryOtlpExporterConfig {
+    pub fn exports_signal(&self, signal: TelemetrySignal) -> bool {
+        self.signals.contains(&signal)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OtlpProtocol {
     Grpc,
-    #[serde(alias = "http-binary")]
+    #[serde(
+        rename = "http/protobuf",
+        alias = "http_protobuf",
+        alias = "http-protobuf",
+        alias = "http_binary",
+        alias = "http-binary"
+    )]
     HttpBinary,
-    #[serde(alias = "http-json")]
+    #[serde(rename = "http/json", alias = "http_json", alias = "http-json")]
     HttpJson,
 }
 
@@ -1119,7 +1172,23 @@ impl ClusterConfigEnv {
 
 #[cfg(test)]
 mod tests {
-    use super::CelebornCompressionCodec;
+    use std::num::NonZeroU64;
+
+    use figment::Figment;
+    use serde::Deserialize;
+
+    use super::{
+        APP_CONFIG, AppConfig, CelebornCompressionCodec, InternalConfigPlaceholder, OtlpProtocol,
+        SystemTelemetrySignal, TelemetryConfig, TelemetrySignal,
+    };
+    use crate::config::loader::ConfigDefinition;
+
+    fn default_telemetry_config() -> Result<TelemetryConfig, Box<dyn std::error::Error>> {
+        let config: AppConfig = Figment::from(ConfigDefinition::new(APP_CONFIG))
+            .merge(InternalConfigPlaceholder)
+            .extract()?;
+        Ok(config.telemetry)
+    }
 
     #[test]
     fn parses_celeborn_compression() {
@@ -1136,5 +1205,79 @@ mod tests {
         );
         assert!("zstd(-6)".parse::<CelebornCompressionCodec>().is_err());
         assert!("zstd(127)".parse::<CelebornCompressionCodec>().is_err());
+    }
+
+    #[test]
+    fn telemetry_config_signals() -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = default_telemetry_config()?;
+        assert!(!config.export_traces());
+        assert!(!config.export_metrics());
+        assert!(!config.export_logs());
+
+        config.exporter.otlp.signals = vec![TelemetrySignal::Traces];
+        config.exporter.system.signals = vec![SystemTelemetrySignal::Metrics];
+        assert!(config.export_traces());
+        assert!(config.export_metrics());
+        assert!(!config.export_logs());
+        assert!(
+            !config
+                .exporter
+                .otlp
+                .exports_signal(TelemetrySignal::Metrics)
+        );
+
+        config.disable();
+        assert!(!config.export_traces());
+        assert!(!config.export_metrics());
+        assert!(!config.export_logs());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_otlp_protocol_aliases_and_system_signals() -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(serde::Serialize, Deserialize)]
+        struct Wrapper<T> {
+            value: T,
+        }
+
+        for (raw, expected) in [
+            ("grpc", OtlpProtocol::Grpc),
+            ("http_binary", OtlpProtocol::HttpBinary),
+            ("http-binary", OtlpProtocol::HttpBinary),
+            ("http_protobuf", OtlpProtocol::HttpBinary),
+            ("http-protobuf", OtlpProtocol::HttpBinary),
+            ("http/protobuf", OtlpProtocol::HttpBinary),
+            ("http_json", OtlpProtocol::HttpJson),
+            ("http-json", OtlpProtocol::HttpJson),
+            ("http/json", OtlpProtocol::HttpJson),
+        ] {
+            let parsed: Wrapper<OtlpProtocol> = toml::from_str(&format!("value = \"{raw}\""))?;
+            assert_eq!(parsed.value, expected);
+            let value: figment::value::Value = raw.parse()?;
+            let figment_parsed: Wrapper<OtlpProtocol> =
+                Figment::from(figment::providers::Serialized::default("value", value)).extract()?;
+            assert_eq!(figment_parsed.value, expected);
+        }
+
+        assert_eq!(
+            toml::to_string(&Wrapper {
+                value: OtlpProtocol::HttpBinary
+            })?
+            .trim(),
+            "value = \"http/protobuf\""
+        );
+        assert_eq!(
+            toml::to_string(&Wrapper {
+                value: OtlpProtocol::HttpJson
+            })?
+            .trim(),
+            "value = \"http/json\""
+        );
+
+        assert!(toml::from_str::<Wrapper<SystemTelemetrySignal>>("value = \"metrics\"").is_ok());
+        assert!(toml::from_str::<Wrapper<SystemTelemetrySignal>>("value = \"traces\"").is_err());
+        assert!(toml::from_str::<Wrapper<SystemTelemetrySignal>>("value = \"logs\"").is_err());
+        assert!(toml::from_str::<Wrapper<NonZeroU64>>("value = 0").is_err());
+        Ok(())
     }
 }

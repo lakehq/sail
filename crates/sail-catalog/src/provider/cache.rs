@@ -285,12 +285,14 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
-        let status = self.inner.create_table(database, table, options).await?;
-        if let Some(c) = self.table_cache.as_ref() {
+        let result = self.inner.create_table(database, table, options).await;
+        if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
+            && let Some(c) = self.table_cache.as_ref()
+        {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(status)
+        result
     }
 
     async fn create_table_with_credentials(
@@ -302,12 +304,14 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         let result = self
             .inner
             .create_table_with_credentials(database, table, options)
-            .await?;
-        if let Some(c) = self.table_cache.as_ref() {
+            .await;
+        if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
+            && let Some(c) = self.table_cache.as_ref()
+        {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(result)
+        result
     }
 
     async fn register_iceberg_table(
@@ -532,6 +536,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             .await
     }
 
+    fn tracks_file_partitions(&self) -> bool {
+        self.inner.tracks_file_partitions()
+    }
+
     async fn list_file_partitions(
         &self,
         database: &Namespace,
@@ -540,6 +548,30 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
     ) -> CatalogResult<Option<Vec<super::CatalogFilePartition>>> {
         self.inner
             .list_file_partitions(database, table, partition_values)
+            .await
+    }
+
+    async fn create_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partitions: Vec<super::CreateFilePartitionOptions>,
+        if_not_exists: bool,
+    ) -> CatalogResult<()> {
+        self.inner
+            .create_file_partitions(database, table, partitions, if_not_exists)
+            .await
+    }
+
+    async fn drop_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: Vec<Vec<String>>,
+        if_exists: bool,
+    ) -> CatalogResult<()> {
+        self.inner
+            .drop_file_partitions(database, table, partition_values, if_exists)
             .await
     }
 
@@ -719,6 +751,7 @@ mod tests {
         commit_calls: AtomicUsize,
         delta_commit_calls: AtomicUsize,
         last_commit_format: Mutex<Option<String>>,
+        create_with_creds_error: Mutex<Option<CatalogError>>,
         vended_credentials: bool,
     }
 
@@ -733,6 +766,7 @@ mod tests {
                 commit_calls: AtomicUsize::new(0),
                 delta_commit_calls: AtomicUsize::new(0),
                 last_commit_format: Mutex::new(None),
+                create_with_creds_error: Mutex::new(None),
                 vended_credentials: false,
             }
         }
@@ -826,6 +860,19 @@ mod tests {
                 },
                 catalog_metadata: vec![],
             })
+        }
+
+        async fn create_table_with_credentials(
+            &self,
+            database: &Namespace,
+            table: &str,
+            options: CreateTableOptions,
+        ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+            if let Some(err) = self.create_with_creds_error.lock().unwrap().take() {
+                return Err(err);
+            }
+            let status = self.create_table(database, table, options).await?;
+            Ok((status, TableStorageCredentialsUpdate::NotLoaded))
         }
 
         async fn begin_table_access(
@@ -1332,5 +1379,69 @@ mod tests {
 
         let _ = provider.list_tables(&ns).await.unwrap();
         assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_create_table_with_credentials_invalidates_only_on_ok_or_unknown() {
+        let mock = mock_provider();
+        let config = CatalogCacheConfig {
+            table_cache_type: sail_common::config::CacheType::Session,
+            table_cache_size: Some(10),
+            table_cache_ttl_secs: Some(60),
+            ..Default::default()
+        };
+        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        let ns = Namespace::try_from(vec!["db1"]).unwrap();
+        let options = CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: None,
+            format: "parquet".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            mode: crate::provider::CreateTableMode::Create,
+            properties: vec![],
+            is_external: false,
+            is_write_precondition: false,
+        };
+
+        // Prime cache
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+
+        // Definitive rejection (AlreadyExists) must NOT invalidate cache
+        *mock.create_with_creds_error.lock().unwrap() = Some(CatalogError::AlreadyExists(
+            crate::error::CatalogObject::Table,
+            "t1".to_string(),
+        ));
+        let err = provider
+            .create_table_with_credentials(&ns, "t1", options.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::AlreadyExists(_, _)));
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+
+        // Indeterminate outcome (CommitStateUnknown) MUST invalidate cache
+        *mock.create_with_creds_error.lock().unwrap() = Some(CatalogError::CommitStateUnknown(
+            "timeout".to_string().into(),
+        ));
+        let err = provider
+            .create_table_with_credentials(&ns, "t1", options.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::CommitStateUnknown(_)));
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
+
+        // Success MUST invalidate cache
+        provider
+            .create_table_with_credentials(&ns, "t2", options)
+            .await
+            .unwrap();
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 3);
     }
 }

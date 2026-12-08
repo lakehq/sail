@@ -18,6 +18,7 @@ use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::session::job::extract_access_cleanups;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::listing::commit::{AbortedWriteCleanup, FileWriteCommitExec};
+use sail_data_source::listing::staged_commit::{StagedFileWriteCommitExec, StagedFileWriteExec};
 use sail_python_udf::error::PyErrExtractor;
 use sail_system_store::SystemEvent;
 use sail_telemetry::events::SystemEventReporter;
@@ -128,11 +129,11 @@ impl JobScheduler {
     fn is_persisted_commit_input(
         graph: &JobGraph,
         stage_idx: usize,
-        write: &FileWriteCommitExec,
+        input: &Arc<dyn ExecutionPlan>,
     ) -> bool {
         let stage = &graph.stages()[stage_idx];
         let mut persisted = false;
-        let _ = write.input().apply(|node| {
+        let _ = input.apply(|node| {
             if let Some(placeholder) = node.downcast_ref::<StageInputExec<usize>>()
                 && let Some(input) = stage.inputs.get(*placeholder.input())
                 && let Some(producer) = graph.stages().get(input.stage)
@@ -152,13 +153,31 @@ impl JobScheduler {
         context: &Arc<TaskContext>,
     ) -> ExecutionResult<(Arc<TaskContext>, Vec<JobAbortCleanup>)> {
         let mut writes = Vec::new();
+        let mut staged_writes = Vec::new();
         let mut writer_stages: HashMap<Uuid, Vec<usize>> = HashMap::new();
+        let mut staged_writer_stages: HashMap<object_store::path::Path, Vec<usize>> =
+            HashMap::new();
         for (s, stage) in graph.stages().iter().enumerate() {
             stage.plan.apply(|node| {
                 if let Some(write) = node.downcast_ref::<FileWriteCommitExec>() {
-                    writes.push((write, Self::is_persisted_commit_input(graph, s, write)));
+                    writes.push((
+                        write,
+                        Self::is_persisted_commit_input(graph, s, write.input()),
+                    ));
+                } else if let Some(write) = node.downcast_ref::<StagedFileWriteCommitExec>() {
+                    staged_writes.push((
+                        write,
+                        Self::is_persisted_commit_input(graph, s, write.input()),
+                    ));
                 } else if let Some(writer) = node.downcast_ref::<ParquetWriteExec>() {
                     let stages = writer_stages.entry(*writer.write_id()).or_default();
+                    if !stages.contains(&s) {
+                        stages.push(s);
+                    }
+                } else if let Some(writer) = node.downcast_ref::<StagedFileWriteExec>() {
+                    let stages = staged_writer_stages
+                        .entry(writer.staging_path().clone())
+                        .or_default();
                     if !stages.contains(&s) {
                         stages.push(s);
                     }
@@ -166,7 +185,20 @@ impl JobScheduler {
                 Ok(TreeNodeRecursion::Continue)
             })?;
         }
-        let (context, cleanups) = AbortedWriteCleanup::from_writes(writes, context)?;
+        for (write, _) in &staged_writes {
+            let staging_dir = sail_data_source::listing::staged_commit::staging_directory_path(
+                write.table_path(),
+                write.write_id(),
+            );
+            if let Some(stages) = staged_writer_stages.get(&staging_dir) {
+                writer_stages
+                    .entry(*write.write_id())
+                    .or_default()
+                    .extend(stages.iter().copied());
+            }
+        }
+        let (context, cleanups) =
+            AbortedWriteCleanup::from_writes_and_staged(writes, staged_writes, context)?;
         let abort_cleanups = cleanups
             .into_iter()
             .map(|cleanup| {
@@ -1490,9 +1522,7 @@ pub(super) mod tests {
 
         let mut config = AppConfig::load()?;
         config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
+        config.telemetry.disable();
         let reporter = event_reporter(&config)?;
         let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
@@ -1564,9 +1594,7 @@ pub(super) mod tests {
         config.cluster.worker_task_slots = 1;
         config.cluster.worker_max_count = 1;
         config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
+        config.telemetry.disable();
         let reporter = event_reporter(&config)?;
         let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
@@ -1696,9 +1724,7 @@ pub(super) mod tests {
         let mut config = AppConfig::load()?;
         config.cluster.task_max_attempts = 4;
         config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
+        config.telemetry.disable();
         let reporter = event_reporter(&config)?;
         let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
@@ -1819,9 +1845,7 @@ pub(super) mod tests {
 
         let mut config = AppConfig::load()?;
         config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
+        config.telemetry.disable();
         let reporter = event_reporter(&config)?;
         let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
@@ -2319,9 +2343,7 @@ pub(super) mod tests {
 
         let mut config = AppConfig::load()?;
         config.catalog.system.store = SystemCatalogStore::Memory;
-        config.telemetry.export_traces = false;
-        config.telemetry.export_metrics = false;
-        config.telemetry.export_logs = false;
+        config.telemetry.disable();
         let reporter = event_reporter(&config)?;
         let runtime = RuntimeHandle::current();
         let options = DriverOptions::try_new(
@@ -2784,9 +2806,7 @@ pub(super) mod tests {
         for (label, shuffle_backend) in backends {
             let mut config = AppConfig::load()?;
             config.catalog.system.store = SystemCatalogStore::Memory;
-            config.telemetry.export_traces = false;
-            config.telemetry.export_metrics = false;
-            config.telemetry.export_logs = false;
+            config.telemetry.disable();
             config.cluster.shuffle_backend = shuffle_backend;
             let reporter = event_reporter(&config)?;
             let runtime = RuntimeHandle::current();
@@ -2969,13 +2989,83 @@ pub(super) mod tests {
             for (s, stage) in graph.stages().iter().enumerate() {
                 stage.plan.apply(|node| {
                     if let Some(write) = node.downcast_ref::<FileWriteCommitExec>() {
-                        found.push(JobScheduler::is_persisted_commit_input(&graph, s, write));
+                        found.push(JobScheduler::is_persisted_commit_input(
+                            &graph,
+                            s,
+                            write.input(),
+                        ));
                     }
                     Ok(TreeNodeRecursion::Continue)
                 })?;
             }
             assert_eq!(found, vec![expected], "{label}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_register_abort_cleanups_tracks_staged_writer_stages()
+    -> crate::error::ExecutionResult<()> {
+        use std::num::NonZeroUsize;
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_plan::ExecutionPlan;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use sail_data_source::listing::commit::FileWriteOverwriteMode;
+        use sail_data_source::listing::staged_commit::{
+            StagedFileWriteCommitExec, StagedFileWriteExec, staging_directory_path,
+        };
+        use uuid::Uuid;
+
+        use super::JobScheduler;
+        use crate::job_graph::{JobGraph, JobGraphOptions};
+        use crate::shuffle::{ShuffleBackendKind, ShuffleCompression};
+
+        let store_url = ObjectStoreUrl::parse("memory://staged-test/")?;
+        let table_path = ObjectPath::from("tbl");
+        let write_id = Uuid::new_v4();
+        let staging_path = staging_directory_path(&table_path, &write_id);
+
+        let source =
+            MemorySourceConfig::try_new_exec(&[vec![], vec![]], Arc::new(Schema::empty()), None)?;
+        let writer = Arc::new(StagedFileWriteExec::new(
+            source,
+            store_url.clone(),
+            staging_path,
+        ));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(StagedFileWriteCommitExec::new(
+            Arc::new(CoalescePartitionsExec::new(writer)),
+            store_url.clone(),
+            table_path,
+            write_id,
+            FileWriteOverwriteMode::Full,
+            None,
+        ));
+        let shuffle_backend = ShuffleBackendKind::Flight {
+            compression: ShuffleCompression::None,
+            connection_count: NonZeroUsize::MIN,
+            initial_stream_window_size: None,
+            initial_connection_window_size: None,
+        };
+        let graph = JobGraph::try_new(plan, JobGraphOptions { shuffle_backend })?;
+        let context = Arc::new(TaskContext::default());
+        context
+            .runtime_env()
+            .register_object_store(store_url.as_ref(), Arc::new(InMemory::new()));
+
+        let (_ctx, cleanups) = JobScheduler::register_abort_cleanups(&graph, &context)?;
+        assert_eq!(cleanups.len(), 1);
+        assert_eq!(*cleanups[0].cleanup.write_id(), write_id);
+        assert!(
+            !cleanups[0].writer_stages.is_empty(),
+            "staged writer stage must be registered for late abort cleanup"
+        );
         Ok(())
     }
 }

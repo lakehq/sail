@@ -86,6 +86,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ProtoBuilder::new("plan", &["physical.proto"])
         .boxed_fields(&[
             ".sail.plan.ExtendedPhysicalPlanNode.NodeKind.delta_writer",
+            ".sail.plan.ExtendedPhysicalPlanNode.NodeKind.file_write_commit",
+            ".sail.plan.ExtendedPhysicalPlanNode.NodeKind.staged_file_write_commit",
             ".sail.plan.DeltaCommitExecNode.staged_create",
         ])
         .build()?;

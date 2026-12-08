@@ -101,10 +101,19 @@ impl RegisteredTableSource {
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields.clone())), columns)?;
         let predicate = session.create_physical_expr(predicate, &batch.schema().to_dfschema()?)?;
         let mask = predicate.evaluate(&batch)?.into_array(batch.num_rows())?;
+        if matches!(mask.data_type(), arrow::datatypes::DataType::Null) {
+            return Ok(vec![]);
+        }
+        let mask = mask.as_boolean_opt().ok_or_else(|| {
+            internal_datafusion_err!(
+                "expected boolean partition pruning predicate, got {}",
+                mask.data_type()
+            )
+        })?;
         Ok(self
             .partitions
             .iter()
-            .zip(mask.as_boolean().iter())
+            .zip(mask.iter())
             .filter(|(_, keep)| *keep == Some(true))
             .map(|(partition, _)| partition.clone())
             .collect())
@@ -236,6 +245,10 @@ mod tests {
         let kept = source.prune_partitions(&ctx.state(), &[col("p").is_null()])?;
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].values, vec![ScalarValue::Int32(None)]);
+
+        let none_kept =
+            source.prune_partitions(&ctx.state(), &[datafusion_expr::lit(ScalarValue::Null)])?;
+        assert!(none_kept.is_empty());
         Ok(())
     }
 }

@@ -159,10 +159,17 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
     ) -> CatalogResult<TableStatus> {
         let database = database.clone();
         let table = table.to_string();
-        self.run_write("create_table", move |inner| async move {
-            inner.create_table(&database, &table, options).await
-        })
-        .await
+        if options.mode.is_replace() {
+            self.run_commit(move |inner| async move {
+                inner.create_table(&database, &table, options).await
+            })
+            .await
+        } else {
+            self.run_write("create_table", move |inner| async move {
+                inner.create_table(&database, &table, options).await
+            })
+            .await
+        }
     }
 
     async fn create_table_with_credentials(
@@ -173,12 +180,21 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
     ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         let database = database.clone();
         let table = table.to_string();
-        self.run_write("create_table_with_credentials", move |inner| async move {
-            inner
-                .create_table_with_credentials(&database, &table, options)
-                .await
-        })
-        .await
+        if options.mode.is_replace() {
+            self.run_commit(move |inner| async move {
+                inner
+                    .create_table_with_credentials(&database, &table, options)
+                    .await
+            })
+            .await
+        } else {
+            self.run_write("create_table_with_credentials", move |inner| async move {
+                inner
+                    .create_table_with_credentials(&database, &table, options)
+                    .await
+            })
+            .await
+        }
     }
 
     async fn register_iceberg_table(
@@ -416,6 +432,10 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
+    fn tracks_file_partitions(&self) -> bool {
+        self.inner.tracks_file_partitions()
+    }
+
     async fn list_file_partitions(
         &self,
         database: &Namespace,
@@ -428,6 +448,40 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.run_read("list_file_partitions", move |inner| async move {
             inner
                 .list_file_partitions(&database, &table, &partition_values)
+                .await
+        })
+        .await
+    }
+
+    async fn create_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partitions: Vec<super::CreateFilePartitionOptions>,
+        if_not_exists: bool,
+    ) -> CatalogResult<()> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_write("create_file_partitions", move |inner| async move {
+            inner
+                .create_file_partitions(&database, &table, partitions, if_not_exists)
+                .await
+        })
+        .await
+    }
+
+    async fn drop_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: Vec<Vec<String>>,
+        if_exists: bool,
+    ) -> CatalogResult<()> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_write("drop_file_partitions", move |inner| async move {
+            inner
+                .drop_file_partitions(&database, &table, partition_values, if_exists)
                 .await
         })
         .await
@@ -721,6 +775,264 @@ mod tests {
         )?;
         assert!(!shared.is_session_local());
         assert!(shared.vended_credentials_enabled());
+        Ok(())
+    }
+
+    struct BlockingCreateCatalog {
+        started: Arc<tokio::sync::Notify>,
+        proceed: Arc<tokio::sync::Notify>,
+        completed: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl CatalogProvider for BlockingCreateCatalog {
+        fn get_name(&self) -> &str {
+            "blocking"
+        }
+
+        async fn create_database(
+            &self,
+            _database: &Namespace,
+            _options: CreateDatabaseOptions,
+        ) -> CatalogResult<DatabaseStatus> {
+            unimplemented!()
+        }
+
+        async fn get_database(&self, _database: &Namespace) -> CatalogResult<DatabaseStatus> {
+            unimplemented!()
+        }
+
+        async fn list_databases(
+            &self,
+            _prefix: Option<&Namespace>,
+        ) -> CatalogResult<Vec<DatabaseStatus>> {
+            unimplemented!()
+        }
+
+        async fn drop_database(
+            &self,
+            _database: &Namespace,
+            _options: DropDatabaseOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+
+        async fn create_table(
+            &self,
+            database: &Namespace,
+            table: &str,
+            _options: CreateTableOptions,
+        ) -> CatalogResult<TableStatus> {
+            self.started.notify_one();
+            self.proceed.notified().await;
+            self.completed.notify_one();
+            Ok(TableStatus {
+                catalog: Some("blocking".to_string()),
+                database: database.clone().into(),
+                name: table.to_string(),
+                kind: sail_common_datafusion::catalog::TableKind::Table {
+                    columns: vec![],
+                    comment: None,
+                    constraints: vec![],
+                    location: None,
+                    format: "parquet".to_string(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    properties: vec![],
+                    is_external: false,
+                },
+                catalog_metadata: vec![],
+            })
+        }
+
+        async fn get_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+        ) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn list_tables(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unimplemented!()
+        }
+
+        async fn drop_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: DropTableOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+
+        async fn alter_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: AlterTableOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+
+        async fn create_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: CreateViewOptions,
+        ) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn get_view(&self, _database: &Namespace, _view: &str) -> CatalogResult<TableStatus> {
+            unimplemented!()
+        }
+
+        async fn list_views(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unimplemented!()
+        }
+
+        async fn drop_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: DropViewOptions,
+        ) -> CatalogResult<()> {
+            unimplemented!()
+        }
+    }
+
+    fn test_create_options(mode: crate::provider::CreateTableMode) -> CreateTableOptions {
+        CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: None,
+            format: "parquet".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            mode,
+            properties: vec![],
+            is_external: false,
+            is_write_precondition: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_table_with_credentials_replace_is_cancel_safe_commit() -> CatalogResult<()>
+    {
+        let ns = Namespace::try_from(vec!["db"])?;
+
+        // 1. Dropping the caller future during replace still runs detached commit to completion.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let started_c = Arc::clone(&started);
+        let proceed_c = Arc::clone(&proceed);
+        let completed_c = Arc::clone(&completed);
+        let provider = RuntimeAwareCatalogProvider::try_new(
+            move || {
+                Ok(BlockingCreateCatalog {
+                    started: started_c,
+                    proceed: proceed_c,
+                    completed: completed_c,
+                })
+            },
+            Handle::current(),
+        )?;
+        let mut fut = Box::pin(provider.create_table_with_credentials(
+            &ns,
+            "tbl",
+            test_create_options(crate::provider::CreateTableMode::CreateOrReplace),
+        ));
+        tokio::select! {
+            _ = &mut fut => return Err(CatalogError::Internal("unexpected early completion".to_string())),
+            () = started.notified() => {}
+        }
+        drop(fut);
+        proceed.notify_one();
+        completed.notified().await;
+
+        // 2. Runtime task cancellation maps `is_replace()` modes to `CommitStateUnknown`,
+        //    whereas non-replace `Create` maps to `External`.
+        let replace_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| CatalogError::Internal(e.to_string()))?;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let started_c = Arc::clone(&started);
+        let replace_provider = RuntimeAwareCatalogProvider::try_new(
+            move || {
+                Ok(BlockingCreateCatalog {
+                    started: started_c,
+                    proceed,
+                    completed,
+                })
+            },
+            replace_rt.handle().clone(),
+        )?;
+        let replace_task = tokio::spawn({
+            let ns = ns.clone();
+            async move {
+                replace_provider
+                    .create_table_with_credentials(
+                        &ns,
+                        "tbl",
+                        test_create_options(crate::provider::CreateTableMode::Replace),
+                    )
+                    .await
+            }
+        });
+        started.notified().await;
+        replace_rt.shutdown_background();
+        let replace_res = replace_task
+            .await
+            .map_err(|e| CatalogError::Internal(e.to_string()))?;
+        assert!(matches!(
+            replace_res,
+            Err(CatalogError::CommitStateUnknown(_))
+        ));
+
+        let create_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| CatalogError::Internal(e.to_string()))?;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let started_c = Arc::clone(&started);
+        let create_provider = RuntimeAwareCatalogProvider::try_new(
+            move || {
+                Ok(BlockingCreateCatalog {
+                    started: started_c,
+                    proceed,
+                    completed,
+                })
+            },
+            create_rt.handle().clone(),
+        )?;
+        let create_task = tokio::spawn(async move {
+            create_provider
+                .create_table_with_credentials(
+                    &ns,
+                    "tbl",
+                    test_create_options(crate::provider::CreateTableMode::Create),
+                )
+                .await
+        });
+        started.notified().await;
+        create_rt.shutdown_background();
+        let create_res = create_task
+            .await
+            .map_err(|e| CatalogError::Internal(e.to_string()))?;
+        assert!(matches!(create_res, Err(CatalogError::External(_))));
+
         Ok(())
     }
 }

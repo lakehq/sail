@@ -27,6 +27,8 @@ cases and regression coverage that Lakekeeper does not emit:
 
 from __future__ import annotations
 
+import datetime
+import io
 import json
 import socket
 import threading
@@ -35,10 +37,13 @@ import urllib.parse
 import uuid
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING, Any, Literal
 
 import boto3
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import requests
 from botocore.auth import S3SigV4Auth
@@ -46,12 +51,24 @@ from botocore.awsrequest import AWSRequest
 from botocore.config import Config
 from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
+from testcontainers.core.container import DockerContainer
+from testcontainers.core.wait_strategies import HttpWaitStrategy
 
 from pysail.testing._dev.containers.cloud_storage import (
+    assume_silo_role,
     namespaced_s3_proxy,
     read_request_body,
     s3_passthrough_proxy,
     serve_local_http,
+)
+from pysail.testing._dev.containers.silo_sts import (
+    SILO_ADMIN_PASSWORD,
+    SILO_ADMIN_USER,
+    SILO_IMAGE,
+    SILO_PORT,
+    SILO_REGION,
+    published_host,
+    pull_image,
 )
 from pysail.testing._dev.isolated_server import SailMode, isolated_spark_connect_server
 from pysail.testing.spark.session import spark_session_factory
@@ -59,6 +76,7 @@ from pysail.tests._dev.spark.catalog.iceberg.conftest import ACCESS_DELEGATION
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator, Mapping
+    from pathlib import Path
 
     from pyspark.sql import SparkSession
 
@@ -3603,13 +3621,20 @@ def test_namespace_and_table_409_error_classification_and_utf8_truncation(
             vending_catalog.clear_register_fault(name)
 
 
-def test_vended_subpartition_listing_cache_isolation(
+def test_vended_credentials_sub_partition_route_isolates_listing_cache(
     iceberg_rest_endpoint: str,
     seaweedfs_host_endpoint: str,
     sail_mode: SailMode,
 ) -> None:
-    """Verify P1-12b: a live sub-partition vended route R never serves table_base_path's cached
-    Subtree listing entry, and evicted routes never poison the global Ambient listing cache."""
+    """Verify P1-12b & virtual sub-partition route discovery:
+    - A live sub-partition vended route R never serves table_base_path's cached Subtree listing
+      entry, and evicted routes never poison the global Ambient listing cache.
+    - Unseeded single-level (`p=3`) and multi-level (`sub_multi/a=1/b=2` on sibling-only `a=0/b=0`
+      `ep_base`) sub-partition routes are discovered via `spark.read.parquet(...)`.
+    - Explicit-schema non-HMS SQL `CREATE TABLE ... USING PARQUET PARTITIONED BY (a, b) LOCATION ...`
+      with completely empty `ep_base` discovers `a=1/b=2` from `ep_sub` and evicts cleanly after
+      `DROP TABLE`.
+    """
     uid = uuid.uuid4().hex[:8]
     ns = f"{NAMESPACE}_subpart_{uid}"
     virtual_bucket = f"subpart-cache-{uid}"
@@ -3617,8 +3642,14 @@ def test_vended_subpartition_listing_cache_isolation(
     sub_backend_prefix = f"subpart_iso_{uid}/ep_sub"
     table_base = f"s3://{virtual_bucket}/part_tbl"
     sub_prefix = f"{table_base}/p=2"
+    sub_p3_prefix = f"{table_base}/p=3"
+    multi_base = f"s3://{virtual_bucket}/sub_multi"
+    sub_multi_prefix = f"{multi_base}/a=1/b=2"
+    empty_base = f"s3://{virtual_bucket}/sub_empty_multi"
+    sub_empty_prefix = f"{empty_base}/a=1/b=2"
     sub_tbl_name = _unique_name("sub_route")
     sub_tbl = f"{ns}.{sub_tbl_name}"
+    sql_empty_tbl = f"mem.default.empty_multi_{uid}"
 
     with (
         namespaced_s3_proxy(
@@ -3646,7 +3677,13 @@ def test_vended_subpartition_listing_cache_isolation(
             proxy.url,
             mode=sail_mode,
             invalid_env=False,
+            catalogs_toml=(
+                f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", '
+                f'vended_credentials=true, access_delegation="{DELEGATION_VALUE}"}}, '
+                '{name="mem", type="memory", initial_database=["default"]}]'
+            ),
             extra_envs={
+                "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
                 # Ambient AWS env points at ep_base with VALID credentials.
                 "AWS_ACCESS_KEY_ID": _VALID_ACCESS_KEY,
                 "AWS_SECRET_ACCESS_KEY": _VALID_SECRET_KEY,
@@ -3675,20 +3712,33 @@ def test_vended_subpartition_listing_cache_isolation(
                         "prefix": sub_prefix,
                         "config": proxy.s3_credential_config(valid=True, endpoint_override=ep_sub),
                     },
+                    {
+                        "prefix": sub_p3_prefix,
+                        "config": proxy.s3_credential_config(valid=True, endpoint_override=ep_sub),
+                    },
+                    {
+                        "prefix": sub_multi_prefix,
+                        "config": proxy.s3_credential_config(valid=True, endpoint_override=ep_sub),
+                    },
+                    {
+                        "prefix": sub_empty_prefix,
+                        "config": proxy.s3_credential_config(valid=True, endpoint_override=ep_sub),
+                    },
                 ],
             ),
         )
         seeder_base = sessions.create()
         seeder_sub = sessions.create()
         try:
-            # Seed ep_base with Hive partitions p=1 and p=2 BEFORE creating `sub_tbl`, so
-            # `seeder_base` uses pure Ambient credentials pointing at ep_base.
+            # Seed ep_base with Hive partitions p=1 and p=2 (NO p=3!), sibling-only `sub_multi/a=0/b=0`
+            # (NO `a=1`!), and leave `sub_empty_multi` completely empty on ep_base.
             seeder_base.sql("SELECT CAST(10 AS BIGINT) AS id, 'base_p1' AS src").write.mode("overwrite").parquet(
                 f"{table_base}/p=1"
             )
             seeder_base.sql("SELECT CAST(20 AS BIGINT) AS id, 'base_p2' AS src").write.mode("overwrite").parquet(
                 f"{table_base}/p=2"
             )
+            seeder_base.sql("SELECT CAST(1 AS INT) AS v").write.mode("overwrite").parquet(f"{multi_base}/a=0/b=0")
 
             # Copy ep_base's p=2 parquet object byte-for-byte into ep_sub so schema inference on
             # table_base never hits 404/size mismatch, then append a second file ONLY on ep_sub.
@@ -3710,10 +3760,24 @@ def test_vended_subpartition_listing_cache_isolation(
             seeder_sub.sql("SELECT CAST(201 AS BIGINT) AS id, 'sub_p2_only' AS src").write.mode("append").parquet(
                 sub_prefix
             )
+            seeder_sub.sql("SELECT CAST(301 AS BIGINT) AS id, 'sub_p3_only' AS src").write.mode("overwrite").parquet(
+                sub_p3_prefix
+            )
+            seeder_sub.sql("SELECT CAST(42 AS INT) AS v").write.mode("overwrite").parquet(sub_multi_prefix)
+            seeder_sub.sql("SELECT CAST(77 AS INT) AS v").write.mode("overwrite").parquet(sub_empty_prefix)
+
             sub_p2_prefix = f"{sub_backend_prefix}/part_tbl/p=2/"
             listed_sub_p2 = s3.list_objects_v2(Bucket=_BUCKET, Prefix=sub_p2_prefix).get("Contents", [])
             sub_parquet_keys = [obj["Key"] for obj in listed_sub_p2 if obj["Key"].endswith(".parquet")]
             assert len(sub_parquet_keys) == 2, sub_parquet_keys
+            for unseeded_rel in ("part_tbl/p=3/", "sub_multi/a=1/", "sub_empty_multi/"):
+                assert (
+                    s3.list_objects_v2(
+                        Bucket=_BUCKET,
+                        Prefix=f"{base_backend_prefix}/{unseeded_rel}",
+                    ).get("Contents", [])
+                    == []
+                ), unseeded_rel
 
             # 1. Warm the global Ambient listing cache on an unrouted session first.
             ambient_before = sessions.create()
@@ -3722,12 +3786,24 @@ def test_vended_subpartition_listing_cache_isolation(
                 for r in ambient_before.read.parquet(table_base).filter("p = '2'").orderBy("id").collect()
             ]
             assert rows_ambient_before == [(20, "base_p2", "2")], rows_ambient_before
+            assert ambient_before.read.parquet(table_base).filter("p = '3'").collect() == []
+            assert (
+                ambient_before.read.schema("v INT, a INT, b INT")
+                .parquet(multi_base)
+                .filter("a = 1 AND b = 2")
+                .collect()
+                == []
+            )
 
-            # 2. On `sess` with live sub-partition vended route R (`part_tbl/p=2 -> ep_sub`):
+            # 2. On `sess` with live sub-partition vended routes (`ep_sub`):
             #    (a) `filter("p < '2'")` lists `table_base` and populates `ListFilesCache` under
             #        `Subtree` with ep_base's files (`p=1` + single `p=2` file).
-            #    (b) `filter("p = '2'")` MUST skip `table_base`'s cached `Subtree` entry and list
+            #    (b) `filter("p = '2'")` skips `table_base`'s cached `Subtree` entry and lists
             #        `ep_sub` directly, returning BOTH files from `ep_sub`.
+            #    (c) Unseeded virtual single-level `p = 3` and multi-level `sub_multi/a=1/b=2`
+            #        (where `ep_base` only has `a=0/b=0`) are discovered via `spark.read.parquet`.
+            #    (d) Explicit-schema non-HMS SQL `CREATE TABLE ... USING PARQUET PARTITIONED BY (a, b)`
+            #        with completely empty `ep_base` discovers `a=1/b=2` from `ep_sub`.
             sess = sessions.create()
             sess.sql(f"SELECT id FROM {sub_tbl}").collect()
             rows_p1 = [
@@ -3740,13 +3816,56 @@ def test_vended_subpartition_listing_cache_isolation(
             ]
             assert rows_p2_vended == [(20, "base_p2", "2"), (201, "sub_p2_only", "2")], rows_p2_vended
 
+            rows_p3_str = [
+                (r.id, r.src, r.p) for r in sess.read.parquet(table_base).filter("p = '3'").orderBy("id").collect()
+            ]
+            assert rows_p3_str == [(301, "sub_p3_only", "3")], rows_p3_str
+            rows_p3_int = [
+                (r.id, r.src, r.p)
+                for r in sess.read.schema("id BIGINT, src STRING, p INT")
+                .parquet(table_base)
+                .filter("p = 3")
+                .orderBy("id")
+                .collect()
+            ]
+            assert rows_p3_int == [(301, "sub_p3_only", 3)], rows_p3_int
+
+            rows_multi_str = [
+                (r.v, r.a, r.b) for r in sess.read.parquet(multi_base).filter("a = '1' AND b = '2'").collect()
+            ]
+            assert rows_multi_str == [(42, "1", "2")], rows_multi_str
+            rows_multi_int = [
+                (r.v, r.a, r.b)
+                for r in sess.read.schema("v INT, a INT, b INT").parquet(multi_base).filter("a = 1 AND b = 2").collect()
+            ]
+            assert rows_multi_int == [(42, 1, 2)], rows_multi_int
+            rows_multi_sibling = [
+                (r.v, r.a, r.b)
+                for r in sess.read.schema("v INT, a INT, b INT").parquet(multi_base).filter("a = 0 AND b = 0").collect()
+            ]
+            assert rows_multi_sibling == [(1, 0, 0)], rows_multi_sibling
+
+            sess.sql(
+                f"CREATE TABLE {sql_empty_tbl} (v INT, a INT, b INT) USING PARQUET "
+                f"PARTITIONED BY (a, b) LOCATION '{empty_base}'"
+            )
+            rows_empty_sql = [
+                (r.v, r.a, r.b)
+                for r in sess.sql(f"SELECT v, a, b FROM {sql_empty_tbl} WHERE a = 1 AND b = 2").collect()
+            ]
+            assert rows_empty_sql == [(77, 1, 2)], rows_empty_sql
+            assert sess.sql(f"SELECT v, a, b FROM {sql_empty_tbl} WHERE a = 1 AND b = 99").collect() == []
+
             # 3. Evicting R via DROP TABLE returns `sess` to Ambient (ep_base), and neither `sess`
-            #    nor a fresh Ambient session sees R's listing in the global Ambient listing cache.
+            #    nor a fresh Ambient session sees R's listing or virtual sub-partitions.
             sess.sql(f"DROP TABLE {sub_tbl}").collect()
             rows_p2_after_evict = [
                 (r.id, r.src, r.p) for r in sess.read.parquet(table_base).filter("p = '2'").orderBy("id").collect()
             ]
             assert rows_p2_after_evict == [(20, "base_p2", "2")], rows_p2_after_evict
+            assert sess.read.parquet(table_base).filter("p = '3'").collect() == []
+            assert sess.read.schema("v INT, a INT, b INT").parquet(multi_base).filter("a = 1 AND b = 2").collect() == []
+            assert sess.sql(f"SELECT v, a, b FROM {sql_empty_tbl} WHERE a = 1 AND b = 2").collect() == []
 
             ambient_after = sessions.create()
             rows_ambient_after = [
@@ -3754,8 +3873,15 @@ def test_vended_subpartition_listing_cache_isolation(
                 for r in ambient_after.read.parquet(table_base).filter("p = '2'").orderBy("id").collect()
             ]
             assert rows_ambient_after == [(20, "base_p2", "2")], rows_ambient_after
+            assert ambient_after.read.parquet(table_base).filter("p = '3'").collect() == []
+            assert (
+                ambient_after.read.schema("v INT, a INT, b INT").parquet(multi_base).filter("a = 1 AND b = 2").collect()
+                == []
+            )
         finally:
             proxy.clear_policy(sub_tbl_name)
+            with suppress(Exception):
+                sess.sql(f"DROP TABLE IF EXISTS {sql_empty_tbl}")
             seeder_sub.sql(f"DROP TABLE IF EXISTS {sub_tbl}").collect()
 
 
@@ -4411,3 +4537,633 @@ def test_remote_signing_subprefix_shadows_vended_ancestor_route(
             cleanup = sessions.create()
             cleanup.sql(f"DROP TABLE IF EXISTS {tbl2}").collect()
             cleanup.sql(f"DROP TABLE IF EXISTS {tbl3}").collect()
+
+
+_SILO_CACHE_BUCKET = "vendedcache"
+
+
+def _silo_admin_s3_client(silo_endpoint: str) -> Any:
+    return boto3.client(
+        "s3",
+        endpoint_url=silo_endpoint,
+        aws_access_key_id=SILO_ADMIN_USER,
+        aws_secret_access_key=SILO_ADMIN_PASSWORD,
+        region_name=SILO_REGION,
+        config=Config(signature_version="s3v4"),
+    )
+
+
+@pytest.fixture(scope="module")
+def silo_cache_endpoint() -> Generator[str, None, None]:
+    """Start a real Silo S3/STS container for vended listing-cache invalidation tests."""
+    pull_image(SILO_IMAGE)
+    container = (
+        DockerContainer(SILO_IMAGE)
+        .with_exposed_ports(SILO_PORT)
+        .with_env("MINIO_ROOT_USER", SILO_ADMIN_USER)
+        .with_env("MINIO_ROOT_PASSWORD", SILO_ADMIN_PASSWORD)
+        .with_command("server /data")
+        .waiting_for(HttpWaitStrategy(SILO_PORT, "/minio/health/ready").with_startup_timeout(120))
+    )
+    with container:
+        endpoint = f"http://{published_host(container)}:{container.get_exposed_port(SILO_PORT)}"
+        _silo_admin_s3_client(endpoint).create_bucket(Bucket=_SILO_CACHE_BUCKET)
+        yield endpoint
+
+
+def _parquet_bytes(table: pa.Table) -> bytes:
+    buf = io.BytesIO()
+    pq.write_table(table, buf)
+    return buf.getvalue()
+
+
+def _silo_sts_cred_config(sts: Mapping[str, Any], endpoint: str) -> dict[str, str]:
+    return {
+        "s3.access-key-id": str(sts["access_key_id"]),
+        "s3.secret-access-key": str(sts["secret_access_key"]),
+        "s3.session-token": str(sts["session_token"]),
+        "s3.session-token-expires-at-ms": str(sts["expiration_ms"]),
+        "s3.endpoint": endpoint,
+        "client.region": SILO_REGION,
+        "s3.path-style-access": "true",
+    }
+
+
+def _silo_replace_prefix_objects(
+    s3_client: Any,
+    bucket: str,
+    prefix: str,
+    new_objects: Mapping[str, bytes],
+) -> None:
+    norm = f"{prefix.strip('/')}/"
+    paginator = s3_client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket, Prefix=norm):
+        for obj in page.get("Contents", []):
+            s3_client.delete_object(Bucket=bucket, Key=obj["Key"])
+    for rel_name, payload in new_objects.items():
+        s3_client.put_object(Bucket=bucket, Key=f"{norm}{rel_name.lstrip('/')}", Body=payload)
+
+
+@pytest.mark.parametrize("cache_mode", ["session", "global", "local-cluster"])
+def test_vended_credentials_file_listing_cache_invalidation_across_modes_formats_and_ddl(
+    iceberg_rest_endpoint: str,
+    seaweedfs_host_endpoint: str,
+    silo_cache_endpoint: str,
+    tmp_path: Path,
+    cache_mode: str,
+) -> None:
+    """Verify vended-credential file listing cache invalidation across `session`, `global`, and
+    `local-cluster` modes for Parquet, staged CSV, staged JSON, cross-session distinct-STS-token
+    writes, TRUNCATE TABLE, ALTER TABLE RENAME, DROP TABLE (out-of-band boto3 `[99]`), and
+    DROP DATABASE CASCADE.
+    """
+    uid = uuid.uuid4().hex[:8]
+    ns = f"{NAMESPACE}_cache_inv_{uid}"
+    shared_prefix = f"cache_inv_{cache_mode.replace('-', '_')}_{uid}"
+    shared_root = f"s3://{_SILO_CACHE_BUCKET}/{shared_prefix}"
+    anchor_a_name = _unique_name("anchor_a")
+    anchor_b_name = _unique_name("anchor_b")
+    anchor_a = f"sail.{ns}.{anchor_a_name}"
+    anchor_b = f"sail.{ns}.{anchor_b_name}"
+
+    sts_a = assume_silo_role(silo_cache_endpoint, _SILO_CACHE_BUCKET, prefix=shared_prefix, session_name="sess-a")
+    sts_b = assume_silo_role(silo_cache_endpoint, _SILO_CACHE_BUCKET, prefix=shared_prefix, session_name="sess-b")
+    assert sts_a["access_key_id"] != sts_b["access_key_id"]
+    assert sts_a["session_token"] != sts_b["session_token"]
+
+    mode: SailMode = "local-cluster" if cache_mode == "local-cluster" else "local"
+    cache_type = "session" if cache_mode == "session" else "global"
+    is_shared_cache = cache_mode in {"global", "local-cluster"}
+    silo_s3 = _silo_admin_s3_client(silo_cache_endpoint)
+
+    with (
+        _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
+        _vended_server(
+            proxy.url,
+            mode=mode,
+            invalid_env=True,
+            catalogs_toml=(
+                f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", '
+                f'vended_credentials=true, access_delegation="{DELEGATION_VALUE}"}}, '
+                '{name="mem", type="memory", initial_database=["default"]}]'
+            ),
+            extra_envs={
+                "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                "SAIL_EXECUTION__FILE_LISTING_CACHE__TYPE": cache_type,
+                "SAIL_EXECUTION__FILE_LISTING_CACHE__TTL": "300",
+                "SAIL_PARQUET__FILE_STATISTICS_CACHE__TYPE": cache_type,
+                "SAIL_PARQUET__FILE_STATISTICS_CACHE__TTL": "300",
+                "SAIL_PARQUET__FILE_METADATA_CACHE__TYPE": cache_type,
+                "SAIL_PARQUET__FILE_METADATA_CACHE__TTL": "300",
+            },
+        ) as server_remote,
+        spark_session_factory(server_remote) as sessions,
+    ):
+        proxy.set_policy(
+            anchor_a_name,
+            _TableVendPolicy(
+                mode="storage_credentials",
+                raw_storage_credentials=[
+                    {"prefix": "{location}", "config": proxy.s3_credential_config(valid=True)},
+                    {"prefix": shared_root, "config": _silo_sts_cred_config(sts_a, silo_cache_endpoint)},
+                ],
+            ),
+        )
+        proxy.set_policy(
+            anchor_b_name,
+            _TableVendPolicy(
+                mode="storage_credentials",
+                raw_storage_credentials=[
+                    {"prefix": "{location}", "config": proxy.s3_credential_config(valid=True)},
+                    {"prefix": shared_root, "config": _silo_sts_cred_config(sts_b, silo_cache_endpoint)},
+                ],
+            ),
+        )
+
+        sess_a = sessions.create()
+        sess_b = sessions.create()
+        try:
+            sess_a.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{ns}")
+            sess_a.sql(f"CREATE TABLE {anchor_a} (id BIGINT) USING iceberg")
+            sess_a.sql(f"SELECT id FROM {anchor_a}").collect()
+
+            sess_b.sql(f"CREATE TABLE {anchor_b} (id BIGINT) USING iceberg")
+            sess_b.sql(f"SELECT id FROM {anchor_b}").collect()
+
+            # 1. Parquet, staged CSV, and staged JSON writes/overwrites under vended STS credentials.
+            pq_loc = f"{shared_root}/pq"
+            sess_a.sql(f"CREATE TABLE mem.default.pq_t (id INT, label STRING) USING PARQUET LOCATION '{pq_loc}'")
+            sess_a.sql("INSERT INTO mem.default.pq_t VALUES (1, 'a'), (2, 'b')")
+            assert sorted((r.id, r.label) for r in sess_a.table("mem.default.pq_t").collect()) == [(1, "a"), (2, "b")]
+            assert sorted((r.id, r.label) for r in sess_a.read.parquet(pq_loc).collect()) == [(1, "a"), (2, "b")]
+            sess_a.sql("INSERT INTO mem.default.pq_t VALUES (3, 'c')")
+            assert sorted((r.id, r.label) for r in sess_a.read.parquet(pq_loc).collect()) == [
+                (1, "a"),
+                (2, "b"),
+                (3, "c"),
+            ]
+            sess_a.sql("INSERT OVERWRITE mem.default.pq_t VALUES (10, 'pq_over')")
+            assert [(r.id, r.label) for r in sess_a.table("mem.default.pq_t").collect()] == [(10, "pq_over")]
+            assert [(r.id, r.label) for r in sess_a.read.parquet(pq_loc).collect()] == [(10, "pq_over")]
+
+            csv_loc = f"{shared_root}/csv"
+            sess_a.sql(
+                f"CREATE TABLE mem.default.csv_t (id INT, label STRING, p INT) USING CSV "
+                f"OPTIONS (header 'true') PARTITIONED BY (p) LOCATION '{csv_loc}'"
+            )
+            sess_a.sql("INSERT INTO mem.default.csv_t VALUES (1, 'c1', 10), (2, 'c2', 20)")
+            assert sorted((r.id, r.label, r.p) for r in sess_a.table("mem.default.csv_t").collect()) == [
+                (1, "c1", 10),
+                (2, "c2", 20),
+            ]
+            assert sorted(
+                (r.id, r.label, r.p)
+                for r in sess_a.read.option("header", "true")
+                .schema("id INT, label STRING, p INT")
+                .csv(csv_loc)
+                .collect()
+            ) == [(1, "c1", 10), (2, "c2", 20)]
+            sess_a.sql("INSERT INTO mem.default.csv_t VALUES (3, 'c3', 10)")
+            assert sorted((r.id, r.label, r.p) for r in sess_a.table("mem.default.csv_t").collect()) == [
+                (1, "c1", 10),
+                (2, "c2", 20),
+                (3, "c3", 10),
+            ]
+            assert sorted(
+                (r.id, r.label, r.p)
+                for r in sess_a.read.option("header", "true")
+                .schema("id INT, label STRING, p INT")
+                .csv(csv_loc)
+                .collect()
+            ) == [(1, "c1", 10), (2, "c2", 20), (3, "c3", 10)]
+            sess_a.sql("INSERT OVERWRITE mem.default.csv_t VALUES (20, 'csv_over', 30)")
+            assert [(r.id, r.label, r.p) for r in sess_a.table("mem.default.csv_t").collect()] == [(20, "csv_over", 30)]
+            assert [
+                (r.id, r.label, r.p)
+                for r in sess_a.read.option("header", "true")
+                .schema("id INT, label STRING, p INT")
+                .csv(csv_loc)
+                .collect()
+            ] == [(20, "csv_over", 30)]
+
+            json_loc = f"{shared_root}/json"
+            sess_a.sql(
+                f"CREATE TABLE mem.default.json_t (id INT, label STRING, p INT) USING JSON "
+                f"PARTITIONED BY (p) LOCATION '{json_loc}'"
+            )
+            sess_a.sql("INSERT INTO mem.default.json_t VALUES (1, 'j1', 10), (2, 'j2', 20)")
+            assert sorted((r.id, r.label, r.p) for r in sess_a.table("mem.default.json_t").collect()) == [
+                (1, "j1", 10),
+                (2, "j2", 20),
+            ]
+            assert sorted(
+                (r.id, r.label, r.p) for r in sess_a.read.schema("id INT, label STRING, p INT").json(json_loc).collect()
+            ) == [(1, "j1", 10), (2, "j2", 20)]
+            sess_a.sql("INSERT INTO mem.default.json_t VALUES (3, 'j3', 10)")
+            assert sorted((r.id, r.label, r.p) for r in sess_a.table("mem.default.json_t").collect()) == [
+                (1, "j1", 10),
+                (2, "j2", 20),
+                (3, "j3", 10),
+            ]
+            assert sorted(
+                (r.id, r.label, r.p) for r in sess_a.read.schema("id INT, label STRING, p INT").json(json_loc).collect()
+            ) == [(1, "j1", 10), (2, "j2", 20), (3, "j3", 10)]
+            sess_a.sql("INSERT OVERWRITE mem.default.json_t VALUES (30, 'json_over', 30)")
+            assert [(r.id, r.label, r.p) for r in sess_a.table("mem.default.json_t").collect()] == [
+                (30, "json_over", 30)
+            ]
+            assert [
+                (r.id, r.label, r.p) for r in sess_a.read.schema("id INT, label STRING, p INT").json(json_loc).collect()
+            ] == [(30, "json_over", 30)]
+
+            # 2. Cross-session distinct-STS-token write invalidation in `global` and `local-cluster`.
+            xsession_loc = f"{shared_root}/xsession"
+            sess_a.createDataFrame([(1, "a1"), (2, "a2")], schema="id INT, label STRING").write.mode(
+                "overwrite"
+            ).parquet(xsession_loc)
+            assert sorted((r.id, r.label) for r in sess_a.read.parquet(xsession_loc).collect()) == [
+                (1, "a1"),
+                (2, "a2"),
+            ]
+            if is_shared_cache:
+                sess_b.createDataFrame([(50, "b_over")], schema="id INT, label STRING").write.mode("overwrite").parquet(
+                    xsession_loc
+                )
+                assert [(r.id, r.label) for r in sess_a.read.parquet(xsession_loc).collect()] == [(50, "b_over")]
+                sess_b.createDataFrame([(51, "b_app")], schema="id INT, label STRING").write.mode("append").parquet(
+                    xsession_loc
+                )
+                assert sorted((r.id, r.label) for r in sess_a.read.parquet(xsession_loc).collect()) == [
+                    (50, "b_over"),
+                    (51, "b_app"),
+                ]
+            else:
+                sess_a.createDataFrame([(60, "a_over")], schema="id INT, label STRING").write.mode("overwrite").parquet(
+                    xsession_loc
+                )
+                assert [(r.id, r.label) for r in sess_a.read.parquet(xsession_loc).collect()] == [(60, "a_over")]
+
+            # 3. TRUNCATE TABLE on managed partitioned table while vended routes are active.
+            wh_dir = tmp_path / f"wh_{cache_mode}"
+            sess_a.conf.set("spark.sql.warehouse.dir", str(wh_dir))
+            sess_a.sql("CREATE TABLE mem.default.trunc_t (id INT, p INT) USING PARQUET PARTITIONED BY (p)")
+            sess_a.sql("INSERT INTO mem.default.trunc_t VALUES (1, 10), (2, 20)")
+            assert sess_a.table("mem.default.trunc_t").count() == 2
+            assert [r.id for r in sess_a.table("mem.default.trunc_t").filter("p = 10").collect()] == [1]
+            sess_a.sql("TRUNCATE TABLE mem.default.trunc_t")
+            assert sess_a.table("mem.default.trunc_t").count() == 0
+            assert sess_a.table("mem.default.trunc_t").filter("p = 10").collect() == []
+            assert sess_a.table("mem.default.trunc_t").inputFiles() == []
+            sess_a.sql("INSERT INTO mem.default.trunc_t VALUES (7, 10)")
+            assert [(r.id, r.p) for r in sess_a.table("mem.default.trunc_t").collect()] == [(7, 10)]
+
+            # 4. ALTER TABLE RENAME invalidates the vended listing cache (verified via out-of-band boto3 swap).
+            ren_rel = f"{shared_prefix}/rename_dir"
+            ren_loc = f"s3://{_SILO_CACHE_BUCKET}/{ren_rel}"
+            sess_a.sql(f"CREATE TABLE mem.default.ren_old (id INT) USING PARQUET LOCATION '{ren_loc}'")
+            sess_a.sql("INSERT INTO mem.default.ren_old VALUES (1), (2)")
+            assert sorted(r.id for r in sess_a.table("mem.default.ren_old").collect()) == [1, 2]
+            assert sorted(r.id for r in sess_a.read.parquet(ren_loc).collect()) == [1, 2]
+            if is_shared_cache:
+                assert sorted(r.id for r in sess_b.read.parquet(ren_loc).collect()) == [1, 2]
+
+            sess_a.sql("ALTER TABLE mem.default.ren_old RENAME TO ren_new")
+            _silo_replace_prefix_objects(
+                silo_s3,
+                _SILO_CACHE_BUCKET,
+                ren_rel,
+                {"oob-77.parquet": _parquet_bytes(pa.table({"id": pa.array([77], type=pa.int32())}))},
+            )
+            assert [r.id for r in sess_a.table("mem.default.ren_new").collect()] == [77]
+            assert [r.id for r in sess_a.read.parquet(ren_loc).collect()] == [77]
+            if is_shared_cache:
+                assert [r.id for r in sess_b.read.parquet(ren_loc).collect()] == [77]
+
+            # 5. DROP TABLE invalidation proven via out-of-band boto3 `[99]` replacement (zero post-drop Sail write).
+            drop_rel = f"{shared_prefix}/drop_dir"
+            drop_loc = f"s3://{_SILO_CACHE_BUCKET}/{drop_rel}"
+            sess_a.sql(f"CREATE TABLE mem.default.drop_t (id INT) USING PARQUET LOCATION '{drop_loc}'")
+            sess_a.sql("INSERT INTO mem.default.drop_t VALUES (1), (2)")
+            assert sorted(r.id for r in sess_a.table("mem.default.drop_t").collect()) == [1, 2]
+            assert sorted(r.id for r in sess_a.read.parquet(drop_loc).collect()) == [1, 2]
+            if is_shared_cache:
+                assert sorted(r.id for r in sess_b.read.parquet(drop_loc).collect()) == [1, 2]
+
+            sess_a.sql("DROP TABLE mem.default.drop_t")
+            _silo_replace_prefix_objects(
+                silo_s3,
+                _SILO_CACHE_BUCKET,
+                drop_rel,
+                {"oob-99.parquet": _parquet_bytes(pa.table({"id": pa.array([99], type=pa.int32())}))},
+            )
+            assert [r.id for r in sess_a.read.parquet(drop_loc).collect()] == [99]
+            sess_a.sql(f"CREATE TABLE mem.default.drop_t (id INT) USING PARQUET LOCATION '{drop_loc}'")
+            assert [r.id for r in sess_a.table("mem.default.drop_t").collect()] == [99]
+            if is_shared_cache:
+                assert [r.id for r in sess_b.read.parquet(drop_loc).collect()] == [99]
+
+            # 6. DROP DATABASE CASCADE invalidates all vended table locations in the database.
+            cas_pq_rel = f"{shared_prefix}/cas_pq"
+            cas_json_rel = f"{shared_prefix}/cas_json"
+            cas_pq_loc = f"s3://{_SILO_CACHE_BUCKET}/{cas_pq_rel}"
+            cas_json_loc = f"s3://{_SILO_CACHE_BUCKET}/{cas_json_rel}"
+            sess_a.sql("CREATE DATABASE mem.cas_db")
+            sess_a.sql(f"CREATE TABLE mem.cas_db.t_pq (id INT) USING PARQUET LOCATION '{cas_pq_loc}'")
+            sess_a.sql(f"CREATE TABLE mem.cas_db.t_json (id INT, label STRING) USING JSON LOCATION '{cas_json_loc}'")
+            sess_a.sql("INSERT INTO mem.cas_db.t_pq VALUES (1), (2)")
+            sess_a.sql("INSERT INTO mem.cas_db.t_json VALUES (3, 'before')")
+
+            assert sorted(r.id for r in sess_a.read.parquet(cas_pq_loc).collect()) == [1, 2]
+            assert [
+                (r.id, r.label) for r in sess_a.read.schema("id INT, label STRING").json(cas_json_loc).collect()
+            ] == [(3, "before")]
+            if is_shared_cache:
+                assert sorted(r.id for r in sess_b.read.parquet(cas_pq_loc).collect()) == [1, 2]
+                assert [
+                    (r.id, r.label) for r in sess_b.read.schema("id INT, label STRING").json(cas_json_loc).collect()
+                ] == [(3, "before")]
+
+            sess_a.sql("DROP DATABASE mem.cas_db CASCADE")
+            _silo_replace_prefix_objects(
+                silo_s3,
+                _SILO_CACHE_BUCKET,
+                cas_pq_rel,
+                {"oob-88.parquet": _parquet_bytes(pa.table({"id": pa.array([88], type=pa.int32())}))},
+            )
+            _silo_replace_prefix_objects(
+                silo_s3,
+                _SILO_CACHE_BUCKET,
+                cas_json_rel,
+                {"oob-89.json": b'{"id": 89, "label": "after"}\n'},
+            )
+            assert [r.id for r in sess_a.read.parquet(cas_pq_loc).collect()] == [88]
+            assert [
+                (r.id, r.label) for r in sess_a.read.schema("id INT, label STRING").json(cas_json_loc).collect()
+            ] == [(89, "after")]
+            if is_shared_cache:
+                assert [r.id for r in sess_b.read.parquet(cas_pq_loc).collect()] == [88]
+                assert [
+                    (r.id, r.label) for r in sess_b.read.schema("id INT, label STRING").json(cas_json_loc).collect()
+                ] == [(89, "after")]
+        finally:
+            proxy.clear_policy(anchor_a_name)
+            proxy.clear_policy(anchor_b_name)
+            with suppress(Exception):
+                sess_a.sql(f"DROP TABLE IF EXISTS {anchor_a}")
+                sess_a.sql(f"DROP TABLE IF EXISTS {anchor_b}")
+
+
+def test_vended_credentials_multitype_hive_partition_pruning_and_cache_invalidation(
+    iceberg_rest_endpoint: str,
+    seaweedfs_host_endpoint: str,
+    silo_cache_endpoint: str,
+    sail_mode: SailMode,
+) -> None:
+    """Verify multi-type Arrow/Spark Hive partition pruning, warm vended base-cache hit, and
+    Sail write invalidation across TINYINT, SMALLINT, leading-zero INT (`07`), BIGINT, DOUBLE,
+    DECIMAL(6,2) (`12.50`), BOOLEAN, DATE, wall-clock TIMESTAMP without trailing `Z` + reader
+    `.option("timeZone", "Asia/Tokyo")` overriding `spark.sql.session.timeZone="UTC"` (verified via
+    SQL `CAST(p_ts AS STRING)`), TIMESTAMP_NTZ, `%XX`-escaped STRING, and `__HIVE_DEFAULT_PARTITION__`.
+    """
+    uid = uuid.uuid4().hex[:8]
+    ns = f"{NAMESPACE}_multitype_{uid}"
+    shared_prefix = f"multitype_{sail_mode.replace('-', '_')}_{uid}"
+    shared_root = f"s3://{_SILO_CACHE_BUCKET}/{shared_prefix}"
+    multi_rel = f"{shared_prefix}/tbl"
+    multi_loc = f"s3://{_SILO_CACHE_BUCKET}/{multi_rel}"
+    anchor_name = _unique_name("mt_anchor")
+    anchor_tbl = f"sail.{ns}.{anchor_name}"
+    mt_sql_tbl = f"mem.default.mt_tbl_{uid}"
+
+    sts = assume_silo_role(silo_cache_endpoint, _SILO_CACHE_BUCKET, prefix=shared_prefix, session_name="mt-sess")
+    silo_s3 = _silo_admin_s3_client(silo_cache_endpoint)
+
+    part_cols = (
+        "p_tiny",
+        "p_small",
+        "p_int",
+        "p_big",
+        "p_dbl",
+        "p_dec",
+        "p_bool",
+        "p_date",
+        "p_ts",
+        "p_ntz",
+        "p_str",
+    )
+    full_schema = (
+        "id INT, "
+        "p_tiny TINYINT, "
+        "p_small SMALLINT, "
+        "p_int INT, "
+        "p_big BIGINT, "
+        "p_dbl DOUBLE, "
+        "p_dec DECIMAL(6, 2), "
+        "p_bool BOOLEAN, "
+        "p_date DATE, "
+        "p_ts TIMESTAMP, "
+        "p_ntz TIMESTAMP_NTZ, "
+        "p_str STRING"
+    )
+    non_null_rel_dir = (
+        "p_tiny=-3/"
+        "p_small=1200/"
+        "p_int=07/"
+        "p_big=-9000000000000/"
+        "p_dbl=1.5/"
+        "p_dec=12.50/"
+        "p_bool=true/"
+        "p_date=2025-02-28/"
+        "p_ts=2025-01-02 09%3A30%3A00/"
+        "p_ntz=2025-01-02 09%3A30%3A00/"
+        "p_str=a%2Fb%3Dc%20d"
+    )
+    null_rel_dir = "/".join(f"{col}=__HIVE_DEFAULT_PARTITION__" for col in part_cols)
+
+    silo_s3.put_object(
+        Bucket=_SILO_CACHE_BUCKET,
+        Key=f"{multi_rel}/{non_null_rel_dir}/part-initial.parquet",
+        Body=_parquet_bytes(pa.table({"id": pa.array([1], type=pa.int32())})),
+    )
+    silo_s3.put_object(
+        Bucket=_SILO_CACHE_BUCKET,
+        Key=f"{multi_rel}/{null_rel_dir}/part-null.parquet",
+        Body=_parquet_bytes(pa.table({"id": pa.array([2], type=pa.int32())})),
+    )
+
+    with (
+        _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint) as proxy,
+        _vended_server(
+            proxy.url,
+            mode=sail_mode,
+            invalid_env=True,
+            catalogs_toml=(
+                f'[{{name="sail", type="iceberg-rest", uri="{proxy.url}", '
+                f'vended_credentials=true, access_delegation="{DELEGATION_VALUE}"}}, '
+                '{name="mem", type="memory", initial_database=["default"]}]'
+            ),
+            extra_envs={
+                "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                "SAIL_EXECUTION__FILE_LISTING_CACHE__TYPE": "global",
+                "SAIL_EXECUTION__FILE_LISTING_CACHE__TTL": "300",
+            },
+        ) as server_remote,
+        spark_session_factory(server_remote) as sessions,
+    ):
+        proxy.set_policy(
+            anchor_name,
+            _TableVendPolicy(
+                mode="storage_credentials",
+                raw_storage_credentials=[
+                    {"prefix": "{location}", "config": proxy.s3_credential_config(valid=True)},
+                    {"prefix": shared_root, "config": _silo_sts_cred_config(sts, silo_cache_endpoint)},
+                ],
+            ),
+        )
+        sess = sessions.create()
+        sess.conf.set("spark.sql.session.timeZone", "UTC")
+        try:
+            sess.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{ns}")
+            sess.sql(f"CREATE TABLE {anchor_tbl} (id BIGINT) USING iceberg")
+            sess.sql(f"SELECT id FROM {anchor_tbl}").collect()
+
+            sess.sql(
+                f"CREATE TABLE {mt_sql_tbl} ({full_schema}) USING PARQUET "
+                f"OPTIONS (timeZone 'Asia/Tokyo') "
+                f"PARTITIONED BY ({', '.join(part_cols)}) LOCATION '{multi_loc}'"
+            )
+
+            def _read_tokyo() -> Any:
+                return sess.read.option("timeZone", "Asia/Tokyo").schema(full_schema).parquet(multi_loc)
+
+            # 1. Initial unpruned scan warms the vended base-table listing cache at `multi_loc`
+            #    and validates every partition type + reader `timeZone` override (`Asia/Tokyo` -> `UTC`).
+            warm_rows = (
+                _read_tokyo()
+                .selectExpr(
+                    "id",
+                    "p_tiny",
+                    "p_small",
+                    "p_int",
+                    "p_big",
+                    "p_dbl",
+                    "p_dec",
+                    "p_bool",
+                    "p_date",
+                    "CAST(p_ts AS STRING) AS ts_str",
+                    "CAST(p_ntz AS STRING) AS ntz_str",
+                    "p_str",
+                )
+                .orderBy("id")
+                .collect()
+            )
+            assert len(warm_rows) == 2, warm_rows
+            r1, r2 = warm_rows
+            assert (
+                r1.id,
+                r1.p_tiny,
+                r1.p_small,
+                r1.p_int,
+                r1.p_big,
+                r1.p_dbl,
+                r1.p_dec,
+                r1.p_bool,
+                r1.p_date,
+                r1.ts_str,
+                r1.ntz_str,
+                r1.p_str,
+            ) == (
+                1,
+                -3,
+                1200,
+                7,
+                -9000000000000,
+                1.5,
+                Decimal("12.50"),
+                True,
+                datetime.date(2025, 2, 28),
+                "2025-01-02 00:30:00",
+                "2025-01-02 09:30:00",
+                "a/b=c d",
+            )
+            assert (
+                r2.id,
+                r2.p_tiny,
+                r2.p_small,
+                r2.p_int,
+                r2.p_big,
+                r2.p_dbl,
+                r2.p_dec,
+                r2.p_bool,
+                r2.p_date,
+                r2.ts_str,
+                r2.ntz_str,
+                r2.p_str,
+            ) == (2, None, None, None, None, None, None, None, None, None, None, None)
+
+            # 2. Upload `part-oob.parquet` (`id = 99`) out-of-band via boto3 right after the warm scan.
+            #    While the vended base-table listing cache is warm, pruned queries MUST hit the warm
+            #    base-cache entry (`try_uniform_listing_table_ref_for_subtree`) and still see count = 1.
+            silo_s3.put_object(
+                Bucket=_SILO_CACHE_BUCKET,
+                Key=f"{multi_rel}/{non_null_rel_dir}/part-oob.parquet",
+                Body=_parquet_bytes(pa.table({"id": pa.array([99], type=pa.int32())})),
+            )
+
+            pruned_pred = (
+                "p_tiny = -3 AND p_small = 1200 AND p_int = 7 AND p_big = -9000000000000 "
+                "AND p_dbl = 1.5 AND p_dec = CAST('12.50' AS DECIMAL(6, 2)) AND p_bool = true "
+                "AND p_date = DATE '2025-02-28' AND p_ts = TIMESTAMP '2025-01-02 00:30:00' "
+                "AND p_ntz = TIMESTAMP_NTZ '2025-01-02 09:30:00' AND p_str = 'a/b=c d'"
+            )
+            null_pred = (
+                "p_tiny IS NULL AND p_small IS NULL AND p_int IS NULL AND p_big IS NULL "
+                "AND p_dbl IS NULL AND p_dec IS NULL AND p_bool IS NULL AND p_date IS NULL "
+                "AND p_ts IS NULL AND p_ntz IS NULL AND p_str IS NULL"
+            )
+
+            warm_pruned = (
+                _read_tokyo()
+                .where(pruned_pred)
+                .selectExpr("id", "CAST(p_ts AS STRING) AS ts_str", "CAST(p_ntz AS STRING) AS ntz_str")
+                .orderBy("id")
+                .collect()
+            )
+            assert [(r.id, r.ts_str, r.ntz_str) for r in warm_pruned] == [
+                (1, "2025-01-02 00:30:00", "2025-01-02 09:30:00")
+            ]
+            sql_warm_pruned = sess.sql(
+                f"SELECT id, CAST(p_ts AS STRING) AS ts_str, CAST(p_ntz AS STRING) AS ntz_str "
+                f"FROM {mt_sql_tbl} WHERE {pruned_pred} ORDER BY id"
+            ).collect()
+            assert [(r.id, r.ts_str, r.ntz_str) for r in sql_warm_pruned] == [
+                (1, "2025-01-02 00:30:00", "2025-01-02 09:30:00")
+            ]
+            assert [r.id for r in _read_tokyo().where(null_pred).collect()] == [2]
+            assert _read_tokyo().where("p_tiny = -3 AND p_small = 1200 AND p_int = 8").collect() == []
+
+            # 3. Execute a Sail append write into the NULL partition of `mt_sql_tbl`; `FileWriteCommitExec`
+            #    invalidates the warm vended base-table listing cache, so the pruned query on `p_int = 7`
+            #    now re-lists S3 and sees the out-of-band `[99]` file (`[1, 99]`), while the NULL
+            #    partition query sees `[2, 3]`.
+            sess.sql(
+                f"INSERT INTO {mt_sql_tbl} VALUES (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"
+            )
+
+            post_inv_pruned = (
+                _read_tokyo()
+                .where(pruned_pred)
+                .selectExpr("id", "CAST(p_ts AS STRING) AS ts_str", "CAST(p_ntz AS STRING) AS ntz_str")
+                .orderBy("id")
+                .collect()
+            )
+            assert [(r.id, r.ts_str, r.ntz_str) for r in post_inv_pruned] == [
+                (1, "2025-01-02 00:30:00", "2025-01-02 09:30:00"),
+                (99, "2025-01-02 00:30:00", "2025-01-02 09:30:00"),
+            ]
+            assert sorted(r.id for r in _read_tokyo().where(null_pred).collect()) == [2, 3]
+        finally:
+            proxy.clear_policy(anchor_name)
+            with suppress(Exception):
+                sess.sql(f"DROP TABLE IF EXISTS {mt_sql_tbl}")
+                sess.sql(f"DROP TABLE IF EXISTS {anchor_tbl}")

@@ -27,6 +27,7 @@ use datafusion_proto::protobuf::{
 };
 use prost::Message;
 use sail_data_source::formats::arrow::ArrowSink;
+use sail_data_source::formats::avro::AvroSink;
 
 use crate::plan::r#gen::extended_physical_expr_node::ExprKind;
 use crate::plan::r#gen::extended_physical_plan_node::NodeKind;
@@ -73,10 +74,10 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
         plan: &Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
     ) -> Result<PhysicalPlanNode> {
-        let arrow_sink = plan
+        let custom_file_sink = plan
             .downcast_ref::<DataSinkExec>()
-            .is_some_and(|exec| exec.sink().is::<ArrowSink>());
-        if arrow_sink || plan.is::<PartitionedTopKExec>() {
+            .is_some_and(|exec| exec.sink().is::<ArrowSink>() || exec.sink().is::<AvroSink>());
+        if custom_file_sink || plan.is::<PartitionedTopKExec>() {
             // The DataFusion fallback extension encoder bypasses the converter for
             // extension inputs. These nodes consume inputs instead of embedded plans.
             let mut node = vec![];
