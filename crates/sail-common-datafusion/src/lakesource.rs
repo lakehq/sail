@@ -216,6 +216,16 @@ pub trait LakeSource: DataSource {
         })
     }
 
+    /// Infers table metadata from storage during catalog command execution
+    /// (for example `DESCRIBE TABLE` and `LIST COLUMNS` when catalog column metadata is absent).
+    async fn infer_table_metadata(
+        &self,
+        _ctx: &TaskContext,
+        _path: &str,
+    ) -> Result<Option<LakeSourceMetadata>> {
+        Ok(None)
+    }
+
     /// Returns public table properties from the current storage metadata.
     async fn table_properties(
         &self,

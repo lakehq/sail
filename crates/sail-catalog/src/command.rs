@@ -938,11 +938,14 @@ impl CatalogCommand {
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::ListColumns { table } => {
-                let rows = manager.get_table_or_view(&table).await?.kind.columns();
+                let mut table_status = manager.get_table_or_view(&table).await?;
+                hydrate_missing_lakehouse_columns(ctx, &mut table_status).await?;
+                let rows = table_status.kind.columns();
                 display.table_columns().to_record_batch(rows)?
             }
             CatalogCommand::DescribeTable { table, extended } => {
-                let table_status = manager.get_table_or_view(&table).await?;
+                let mut table_status = manager.get_table_or_view(&table).await?;
+                hydrate_missing_lakehouse_columns(ctx, &mut table_status).await?;
                 let formatter = service.plan_formatter();
                 let serializer = ArrowSerializer::default();
 
@@ -1411,6 +1414,68 @@ async fn prepare_created_table_storage_metadata(
     )
     .await
     .map(|_| ())
+}
+
+async fn hydrate_missing_lakehouse_columns(
+    ctx: &TaskContext,
+    table_status: &mut sail_common_datafusion::catalog::TableStatus,
+) -> CatalogResult<()> {
+    let TableKind::Table {
+        columns,
+        location: Some(location),
+        format,
+        partition_by,
+        ..
+    } = &mut table_status.kind
+    else {
+        return Ok(());
+    };
+    if !columns.is_empty() || !is_lakehouse_format(format) {
+        return Ok(());
+    }
+    let Ok(registry) = ctx.extension::<DataSourceRegistry>() else {
+        return Ok(());
+    };
+    let Some(lake_source) = registry
+        .get_lake_source_if_supported(format)
+        .map_err(|e| CatalogError::External(e.to_string()))?
+    else {
+        return Ok(());
+    };
+    let Some(metadata) = lake_source
+        .infer_table_metadata(ctx, location)
+        .await
+        .map_err(|e| CatalogError::External(e.to_string()))?
+    else {
+        return Ok(());
+    };
+    let inferred_partitions = metadata.partition_by.unwrap_or_default();
+    if partition_by.is_empty() {
+        *partition_by = inferred_partitions.clone();
+    }
+    let partition_names: std::collections::HashSet<&str> = partition_by
+        .iter()
+        .map(|field| field.column.as_str())
+        .collect();
+    *columns = metadata
+        .schema
+        .fields()
+        .iter()
+        .map(|field| sail_common_datafusion::catalog::TableColumnStatus {
+            metadata: field.metadata().clone().into(),
+            name: field.name().clone(),
+            data_type: field.data_type().clone(),
+            nullable: field.is_nullable(),
+            comment: field.metadata().get("comment").cloned(),
+            default: None,
+            generated_always_as: None,
+            identity: None,
+            is_partition: partition_names.contains(field.name().as_str()),
+            is_bucket: false,
+            is_cluster: false,
+        })
+        .collect();
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]

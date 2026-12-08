@@ -325,6 +325,44 @@ impl LakeSource for DeltaLakeSource {
         .await
     }
 
+    async fn infer_table_metadata(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+        path: &str,
+    ) -> Result<Option<LakeSourceMetadata>> {
+        let table_url = resolve_table_url(path.to_string())?;
+        let object_store_url = datafusion::execution::object_store::ObjectStoreUrl::parse(
+            &table_url[..url::Position::BeforePath],
+        )?;
+        let object_store = ctx.runtime_env().object_store(&object_store_url)?;
+        let table = crate::table::open_table_with_object_store_and_table_config(
+            table_url,
+            object_store,
+            Default::default(),
+            DeltaSnapshotConfig {
+                require_files: false,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let snapshot = table.snapshot()?;
+        let schema =
+            crate::datasource::df_logical_schema(snapshot, &None, &None, &None, &None, None)?;
+        let properties = snapshot
+            .metadata()
+            .configuration()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Ok(Some(LakeSourceMetadata {
+            schema,
+            properties,
+            partition_by: Some(sail_common_datafusion::catalog::identity_partition_fields(
+                snapshot.metadata().partition_columns(),
+            )),
+        }))
+    }
+
     async fn create_table_metadata(
         &self,
         ctx: &datafusion::execution::TaskContext,

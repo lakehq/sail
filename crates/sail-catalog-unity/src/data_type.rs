@@ -508,14 +508,8 @@ pub(crate) fn unity_type_to_data_type(
                     && precision > 0
                 {
                     Ok(DataType::Decimal128(precision as u8, scale as i8))
-                } else if let Some(type_json) = type_json {
-                    parse_unity_type_json(&type_json)
-                } else if let Some(type_text) = type_text {
-                    parse_simple_type_from_string(&type_text)
                 } else {
-                    Err(CatalogError::NotSupported(
-                        "Unable to parse precision and scale for Decimal type".to_string(),
-                    ))
+                    parse_from_text_or_json(type_text, type_json)
                 }
             }
             r#gen::ColumnTypeName::Interval => {
@@ -993,9 +987,20 @@ mod tests {
         let fallback_dec: r#gen::ColumnTypeName = serde_json::from_str(r#""decimal""#)?;
         assert_eq!(
             unity_type_to_data_type(
-                Some(fallback_dec),
+                Some(fallback_dec.clone()),
                 None,
                 Some("decimal(12, 3)".to_string()),
+                Some(0),
+                Some(0),
+                None,
+            )?,
+            DataType::Decimal128(12, 3)
+        );
+        assert_eq!(
+            unity_type_to_data_type(
+                Some(fallback_dec),
+                Some(r#"{"name":"price","type":"decimal(12,3)"}"#.to_string()),
+                Some("decimal(12,3)".to_string()),
                 Some(0),
                 Some(0),
                 None,
