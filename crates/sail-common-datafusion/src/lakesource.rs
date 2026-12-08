@@ -222,6 +222,7 @@ pub trait LakeSource: DataSource {
         &self,
         _ctx: &TaskContext,
         _path: &str,
+        _lakehouse_table: Option<LakehouseExecutionContext>,
     ) -> Result<Option<LakeSourceMetadata>> {
         Ok(None)
     }

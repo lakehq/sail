@@ -939,13 +939,13 @@ impl CatalogCommand {
             }
             CatalogCommand::ListColumns { table } => {
                 let mut table_status = manager.get_table_or_view(&table).await?;
-                hydrate_missing_lakehouse_columns(ctx, &mut table_status).await?;
+                hydrate_missing_lakehouse_columns(ctx, manager, &table, &mut table_status).await?;
                 let rows = table_status.kind.columns();
                 display.table_columns().to_record_batch(rows)?
             }
             CatalogCommand::DescribeTable { table, extended } => {
                 let mut table_status = manager.get_table_or_view(&table).await?;
-                hydrate_missing_lakehouse_columns(ctx, &mut table_status).await?;
+                hydrate_missing_lakehouse_columns(ctx, manager, &table, &mut table_status).await?;
                 let formatter = service.plan_formatter();
                 let serializer = ArrowSerializer::default();
 
@@ -1418,34 +1418,51 @@ async fn prepare_created_table_storage_metadata(
 
 async fn hydrate_missing_lakehouse_columns(
     ctx: &TaskContext,
+    manager: &CatalogManager,
+    table: &[String],
     table_status: &mut sail_common_datafusion::catalog::TableStatus,
 ) -> CatalogResult<()> {
-    let TableKind::Table {
-        columns,
-        location: Some(location),
-        format,
-        partition_by,
-        ..
-    } = &mut table_status.kind
-    else {
-        return Ok(());
+    let (location, format) = match &table_status.kind {
+        TableKind::Table {
+            columns,
+            location: Some(location),
+            format,
+            ..
+        } if columns.is_empty() && is_lakehouse_format(format) => {
+            (location.clone(), format.clone())
+        }
+        _ => return Ok(()),
     };
-    if !columns.is_empty() || !is_lakehouse_format(format) {
-        return Ok(());
-    }
     let Ok(registry) = ctx.extension::<DataSourceRegistry>() else {
         return Ok(());
     };
     let Some(lake_source) = registry
-        .get_lake_source_if_supported(format)
+        .get_lake_source_if_supported(&format)
         .map_err(|e| CatalogError::External(e.to_string()))?
     else {
         return Ok(());
     };
+    let lakehouse_table = manager
+        .resolve_lakehouse_table_status(
+            table,
+            table_status,
+            sail_common_datafusion::catalog::LakehouseOperation::Read,
+        )
+        .await
+        .ok()
+        .map(|resolved| resolved.execution);
     let Some(metadata) = lake_source
-        .infer_table_metadata(ctx, location)
+        .infer_table_metadata(ctx, &location, lakehouse_table)
         .await
         .map_err(|e| CatalogError::External(e.to_string()))?
+    else {
+        return Ok(());
+    };
+    let TableKind::Table {
+        columns,
+        partition_by,
+        ..
+    } = &mut table_status.kind
     else {
         return Ok(());
     };

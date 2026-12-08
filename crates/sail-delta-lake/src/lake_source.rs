@@ -329,22 +329,37 @@ impl LakeSource for DeltaLakeSource {
         &self,
         ctx: &datafusion::execution::TaskContext,
         path: &str,
+        lakehouse_table: Option<LakehouseExecutionContext>,
     ) -> Result<Option<LakeSourceMetadata>> {
         let table_url = resolve_table_url(path.to_string())?;
-        let object_store_url = datafusion::execution::object_store::ObjectStoreUrl::parse(
-            &table_url[..url::Position::BeforePath],
-        )?;
-        let object_store = ctx.runtime_env().object_store(&object_store_url)?;
-        let table = crate::table::open_table_with_object_store_and_table_config(
-            table_url,
-            object_store,
-            Default::default(),
+        let object_store = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&table_url)?;
+        let log_store =
+            create_logstore_with_object_store(object_store, table_url.clone(), Default::default())?;
+        let catalog_managed_commits = match lakehouse_table.as_ref() {
+            Some(lakehouse_table) => {
+                crate::table::load_catalog_managed_commits_for_snapshot(
+                    ctx,
+                    lakehouse_table,
+                    &table_url,
+                    log_store.clone(),
+                    None,
+                )
+                .await?
+            }
+            None => None,
+        };
+        let mut table = crate::table::DeltaTable::new(
+            log_store,
             DeltaSnapshotConfig {
                 require_files: false,
+                catalog_managed_commits,
                 ..Default::default()
             },
-        )
-        .await?;
+        );
+        table.load().await?;
         let snapshot = table.snapshot()?;
         let schema =
             crate::datasource::df_logical_schema(snapshot, &None, &None, &None, &None, None)?;
