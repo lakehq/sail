@@ -137,11 +137,11 @@ impl PythonDataSourceAdapter {
             }
         };
 
-        // Fold keys before merging so later layers win in the Python case-insensitive dictionary.
+        // Merge options
         let mut merged_options: HashMap<String, String> = options
             .iter()
             .flat_map(|m| m.iter())
-            .map(|(k, v)| (k.to_lowercase(), v.clone()))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         inject_load_path(&mut merged_options, paths);
 
@@ -208,19 +208,11 @@ impl DataSource for PythonDataSourceAdapter {
         _ctx: &dyn Session,
         info: SourceInfo,
     ) -> Result<Arc<dyn TableSource>> {
+        // Create PythonDataSource from options
         let opaque_options: Vec<HashMap<String, String>> = info
             .options
             .into_iter()
-            .map(|mut layer| {
-                if info.paths.len() == 1
-                    && let OptionLayer::TablePropertyList { items } = &mut layer
-                {
-                    // The catalog supplies the table location in paths. A plain path
-                    // property can be unrelated user metadata.
-                    items.retain(|(key, _)| !key.eq_ignore_ascii_case("path"));
-                }
-                layer.into_opaque_options()
-            })
+            .map(|l| l.into_opaque_options())
             .collect();
         let adapter = self.clone();
         // Data-source setup and schema discovery can run user code during planning.

@@ -500,7 +500,7 @@ Feature: Glue catalog table operations
     Given statement template
       """
       CREATE TABLE ctas_path_property USING parquet LOCATION {{ location.sql }}
-      TBLPROPERTIES ('path' = 'annotation') AS SELECT 1 AS id
+      TBLPROPERTIES ('path' = 'annotation', 'option.path' = 'second annotation') AS SELECT 1 AS id
       """
     When query
       """
@@ -509,6 +509,13 @@ Feature: Glue catalog table operations
     Then query result
       | key  | value      |
       | path | annotation |
+    When query
+      """
+      SHOW TBLPROPERTIES ctas_path_property ('option.path')
+      """
+    Then query result
+      | key         | value             |
+      | option.path | second annotation |
     When query
       """
       SELECT id FROM ctas_path_property

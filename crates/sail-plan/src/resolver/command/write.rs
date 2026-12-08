@@ -844,15 +844,7 @@ impl PlanResolver<'_> {
                                     }
                                 })
                                 .collect(),
-                            // The catalog stores provider options with an `option.` prefix.
-                            // Persist the writer destination only in the table location.
-                            OptionLayer::TablePropertyList { items } => items
-                                .into_iter()
-                                .filter(|(key, _)| {
-                                    !key.strip_prefix("option.")
-                                        .is_some_and(|name| name.eq_ignore_ascii_case("path"))
-                                })
-                                .collect(),
+                            OptionLayer::TablePropertyList { items } => items,
                             _ => vec![],
                         })
                         .collect();
