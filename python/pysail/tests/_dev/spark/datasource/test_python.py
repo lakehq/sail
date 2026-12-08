@@ -1522,8 +1522,22 @@ def test_python_write_save_path_passed(spark, tmp_path, path_property):
         assert _read_test_state(state_path)["received_options"]["path"] == path
 
 
-def test_python_read_load_path_passed(spark, tmp_path):
-    """Test that `.load("/my/path")` passes the path to DataSource via options["path"]."""
+@pytest.mark.parametrize(
+    "read_api",
+    [
+        "load",
+        pytest.param(
+            "load_with_option",
+            marks=pytest.mark.spark(skip_if_jvm=True, reason="Sail gives the explicit path option precedence"),
+        ),
+        pytest.param(
+            "catalog",
+            marks=pytest.mark.spark(skip_if_jvm=True, reason="Sail forwards SQL catalog paths to Python readers"),
+        ),
+    ],
+)
+def test_python_read_load_path_passed(spark, tmp_path, read_api):
+    """The Python reader receives the effective path in its options."""
     import pyarrow as pa
     from pyspark.sql.datasource import DataSource, DataSourceReader, InputPartition
 
@@ -1543,28 +1557,26 @@ def test_python_read_load_path_passed(spark, tmp_path):
             return "load_path_check"
 
         def schema(self):
-            return pa.schema([("path", pa.string())])
+            return "path STRING"
 
         def reader(self, schema):  # noqa: ARG002
             return LoadPathReader(self.options.get("path", "<missing>"))
 
     spark.dataSource.register(LoadPathDataSource)
 
-    rows = spark.read.format("load_path_check").load("/my/test/path").collect()
-    assert [row.path for row in rows] == ["/my/test/path"]
-
-    # An explicit option keeps precedence over the positional path.
-    rows = spark.read.format("load_path_check").option("path", "/explicit").load("/positional").collect()
-    assert [row.path for row in rows] == ["/explicit"]
-
-    # SQL tables can store their provider path as an encoded catalog option.
-    table = f"load_path_check_{uuid4().hex}"
-    path = tmp_path.as_uri()
-    try:
-        spark.sql(f"CREATE TABLE {table} (path STRING) USING load_path_check OPTIONS (path '{path}')")
-        assert spark.table(table).collect() == [(path,)]
-    finally:
-        spark.sql(f"DROP TABLE IF EXISTS {table}")
+    reader = spark.read.format("load_path_check")
+    if read_api == "load":
+        assert reader.load("/my/test/path").collect() == [("/my/test/path",)]
+    elif read_api == "load_with_option":
+        assert reader.option("path", "/explicit").load("/positional").collect() == [("/explicit",)]
+    else:
+        table = f"load_path_check_{uuid4().hex}"
+        path = tmp_path.as_uri()
+        try:
+            spark.sql(f"CREATE TABLE {table} (path STRING) USING load_path_check OPTIONS (path '{path}')")
+            assert spark.table(table).collect() == [(path,)]
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
 def test_python_write_commit_failure_triggers_abort(spark, tmp_path):
