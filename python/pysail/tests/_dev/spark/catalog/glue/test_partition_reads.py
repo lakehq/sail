@@ -1004,6 +1004,49 @@ def test_read_csv_rejects_unsupported_skip_header_line_count(spark, moto_endpoin
         spark.sql(f"DROP TABLE IF EXISTS test_db.{part_table_name}")
 
 
+def test_spark_parquet_partition_classification_with_sequencefile_descriptor(spark, moto_endpoint, tmp_path):
+    glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    name = "classified_parquet_partition"
+    part_dir = tmp_path / "p=1"
+    part_dir.mkdir()
+    pq.write_table(pa.table({"id": [42]}), part_dir / "data.parquet")
+    glue.create_table(
+        DatabaseName="test_db",
+        TableInput={
+            "Name": name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"spark.sql.sources.provider": "parquet"},
+            "PartitionKeys": [{"Name": "p", "Type": "int"}],
+            "StorageDescriptor": {
+                "Columns": [{"Name": "id", "Type": "bigint"}],
+                "Location": tmp_path.as_uri(),
+                "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+                "SerdeInfo": {"SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe"},
+            },
+        },
+    )
+    try:
+        glue.create_partition(
+            DatabaseName="test_db",
+            TableName=name,
+            PartitionInput={
+                "Values": ["1"],
+                "Parameters": {"classification": "parquet"},
+                "StorageDescriptor": {
+                    "Location": part_dir.as_uri(),
+                    "InputFormat": "org.apache.hadoop.mapred.SequenceFileInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat",
+                    "SerdeInfo": {"SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"},
+                },
+            },
+        )
+        table = spark.table(f"test_db.{name}")
+        assert table.collect() == [(42, 1)]
+        assert table.where("p = 1").collect() == [(42, 1)]
+    finally:
+        glue.delete_table(DatabaseName="test_db", Name=name)
+
+
 def test_read_spark_json_table_with_sequence_file_placeholder_serde(spark, moto_endpoint, tmp_path):
     glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
     name = "spark_json_sequence_file_placeholder"

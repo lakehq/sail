@@ -853,19 +853,25 @@ fn lazy_simple_placeholder(storage: Option<&StorageDescriptor>) -> Option<LazySi
     }
 }
 
-fn table_placeholder(table: &Table) -> Option<LazySimplePlaceholder> {
-    let provider = table_provider_format(table.parameters())?;
-    if table_classification_format(table.parameters())
-        .is_some_and(|c| c != canonical_file_format(&provider))
-    {
+struct SparkTableFormat {
+    provider: String,
+    placeholder: Option<LazySimplePlaceholder>,
+}
+
+fn spark_table_format(table: &Table) -> Option<SparkTableFormat> {
+    let provider = canonical_file_format(&table_provider_format(table.parameters())?);
+    if table_classification_format(table.parameters()).is_some_and(|c| c != provider) {
         return None;
     }
-    lazy_simple_placeholder(table.storage_descriptor())
+    Some(SparkTableFormat {
+        provider,
+        placeholder: lazy_simple_placeholder(table.storage_descriptor()),
+    })
 }
 
 fn registered_file_partition(
     partition: Partition,
-    parent_placeholder: Option<LazySimplePlaceholder>,
+    spark_table: Option<&SparkTableFormat>,
 ) -> CatalogFilePartition {
     let storage = partition.storage_descriptor();
     let serde = storage
@@ -901,10 +907,15 @@ fn registered_file_partition(
             PartitionFileFormat::HiveText
         }
     } else if let Some(placeholder) = lazy_simple_placeholder(storage) {
-        let inherits = parent_placeholder == Some(placeholder);
+        let classification = table_classification_format(partition.parameters());
+        let inherits = spark_table.is_some_and(|table| {
+            table.placeholder == Some(placeholder)
+                || (placeholder == LazySimplePlaceholder::SequenceFile
+                    && classification.as_ref() == Some(&table.provider))
+        });
         if placeholder == LazySimplePlaceholder::SequenceFile && !inherits {
             PartitionFileFormat::Explicit("sequencefile".to_string())
-        } else if let Some(classification) = table_classification_format(partition.parameters()) {
+        } else if let Some(classification) = classification {
             if classification == "csv" && !inherits {
                 PartitionFileFormat::Explicit("LazySimpleSerDe".to_string())
             } else {
@@ -1049,7 +1060,7 @@ async fn verify_concurrent_partition(
     database_name: &str,
     table: &str,
     values: &[String],
-    parent_placeholder: Option<LazySimplePlaceholder>,
+    spark_table: Option<&SparkTableFormat>,
     expected_table_format: &str,
     table_csv_options: &[(String, String)],
     expected_options: Option<&[(String, String)]>,
@@ -1082,7 +1093,7 @@ async fn verify_concurrent_partition(
         .and_then(|sd| sd.location())
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let registered = registered_file_partition(winning, parent_placeholder);
+    let registered = registered_file_partition(winning, spark_table);
     let winning_format = canonical_file_format(&registered.format.resolve(expected_table_format));
     if winning_format != expected_table_format {
         return Err(CatalogError::External(format!(
@@ -1896,14 +1907,14 @@ impl CatalogProvider for GlueCatalogProvider {
                     let partition = page.partition.ok_or_else(|| {
                         CatalogError::External("Empty Glue partition response".into())
                     })?;
-                    let parent_placeholder =
+                    let spark_table =
                         if lazy_simple_placeholder(partition.storage_descriptor()).is_some() {
                             let glue_table = self.fetch_table(database, table).await?;
-                            table_placeholder(&glue_table)
+                            spark_table_format(&glue_table)
                         } else {
                             None
                         };
-                    let registered = registered_file_partition(partition, parent_placeholder);
+                    let registered = registered_file_partition(partition, spark_table.as_ref());
                     Ok(Some(vec![registered]))
                 }
                 Err(error)
@@ -1927,7 +1938,7 @@ impl CatalogProvider for GlueCatalogProvider {
             .into_paginator()
             .send();
         let mut partitions = Vec::new();
-        let mut cached_table_placeholder = None;
+        let mut cached_spark_table = None;
         while let Some(page) =
             pages.next().await.transpose().map_err(|e| {
                 CatalogError::External(format!("Failed to list Glue partitions: {e}"))
@@ -1944,20 +1955,17 @@ impl CatalogProvider for GlueCatalogProvider {
                     .zip(partition.values())
                     .all(|(key, value)| key.as_ref().is_none_or(|v| v == value))
                 {
-                    let parent_placeholder =
+                    let spark_table =
                         if lazy_simple_placeholder(partition.storage_descriptor()).is_some() {
-                            if let Some(cached) = cached_table_placeholder {
-                                cached
-                            } else {
+                            if cached_spark_table.is_none() {
                                 let glue_table = self.fetch_table(database, table).await?;
-                                let placeholder = table_placeholder(&glue_table);
-                                cached_table_placeholder = Some(placeholder);
-                                placeholder
+                                cached_spark_table = Some(spark_table_format(&glue_table));
                             }
+                            cached_spark_table.as_ref().and_then(Option::as_ref)
                         } else {
                             None
                         };
-                    let registered = registered_file_partition(partition, parent_placeholder);
+                    let registered = registered_file_partition(partition, spark_table);
                     partitions.push(registered);
                 }
             }
@@ -1982,7 +1990,7 @@ impl CatalogProvider for GlueCatalogProvider {
         // TODO: Carry the planned table format and partition keys into partition registration
         // and reject descriptor changes before registering partitions against a replaced table.
         let glue_table = self.fetch_table(database, table).await?;
-        let parent_placeholder = table_placeholder(&glue_table);
+        let spark_table = spark_table_format(&glue_table);
         let expected_table_format = canonical_file_format(&table_format(&glue_table));
         let csv_option_overrides = if expected_table_format == "csv" {
             csv_table_option_overrides(glue_table.parameters())
@@ -2115,7 +2123,7 @@ impl CatalogProvider for GlueCatalogProvider {
                         &database_name,
                         table,
                         values,
-                        parent_placeholder,
+                        spark_table.as_ref(),
                         &expected_table_format,
                         &table_csv_options,
                         expected_options_by_values.get(values).map(Vec::as_slice),
@@ -2967,8 +2975,13 @@ mod tests {
         assert_eq!(registered.format.resolve("json"), "text");
         assert_eq!(registered.format.resolve("parquet"), "text");
 
-        let inherited =
-            super::registered_file_partition(partition, Some(super::LazySimplePlaceholder::Text));
+        let inherited = super::registered_file_partition(
+            partition,
+            Some(&super::SparkTableFormat {
+                provider: "json".into(),
+                placeholder: Some(super::LazySimplePlaceholder::Text),
+            }),
+        );
         assert_eq!(inherited.format.resolve("json"), "json");
         assert_eq!(inherited.format.resolve("csv"), "csv");
     }
@@ -3034,8 +3047,13 @@ mod tests {
         let rejected = super::registered_file_partition(partition.clone(), None);
         assert_eq!(rejected.format.resolve("csv"), "LazySimpleSerDe");
 
-        let inherited =
-            super::registered_file_partition(partition, Some(super::LazySimplePlaceholder::Text));
+        let inherited = super::registered_file_partition(
+            partition,
+            Some(&super::SparkTableFormat {
+                provider: "csv".into(),
+                placeholder: Some(super::LazySimplePlaceholder::Text),
+            }),
+        );
         assert_eq!(inherited.format.resolve("csv"), "csv");
     }
 
@@ -3168,7 +3186,10 @@ mod tests {
             );
             let inherited = super::registered_file_partition(
                 partition.clone(),
-                Some(super::LazySimplePlaceholder::SequenceFile),
+                Some(&super::SparkTableFormat {
+                    provider: "json".into(),
+                    placeholder: Some(super::LazySimplePlaceholder::SequenceFile),
+                }),
             );
             assert_eq!(inherited.format.resolve("json"), "json");
 
