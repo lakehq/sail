@@ -60,7 +60,8 @@ use crate::utils::get_object_store_from_session;
 mod planning;
 pub(crate) use planning::{IcebergScanPlan, ManifestDataFile};
 
-fn iceberg_schema_evolution_adapter() -> Arc<dyn PhysicalExprAdapterFactory> {
+/// Matches physical file columns to Iceberg schema fields by field ID.
+pub fn iceberg_schema_evolution_adapter() -> Arc<dyn PhysicalExprAdapterFactory> {
     Arc::new(SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new(
         StructFieldMatching::FieldId,
     ))

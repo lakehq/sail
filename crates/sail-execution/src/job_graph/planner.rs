@@ -10,7 +10,7 @@ use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::ScalarSubqueryResults;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
@@ -403,6 +403,26 @@ fn ensure_single_input_partition_for_global_limit(
     Ok(result.data()?)
 }
 
+fn coalesce_below_probe_projection(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
+        return Ok(None);
+    };
+    let input = match coalesce_below_probe_projection(projection.input())? {
+        Some(input) => input,
+        None if projection
+            .expr()
+            .iter()
+            .any(|item| !item.expr.is::<Column>() && !item.expr.is::<Literal>()) =>
+        {
+            Arc::new(CoalescePartitionsExec::new(Arc::clone(projection.input())))
+        }
+        None => return Ok(None),
+    };
+    replace_children_if_necessary(Arc::clone(plan), vec![input]).map(Some)
+}
+
 fn ensure_partitioned_hash_join_if_build_side_emits_unmatched_rows(
     plan: Arc<dyn ExecutionPlan>,
 ) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
@@ -470,6 +490,20 @@ fn ensure_partitioned_hash_join_if_build_side_emits_unmatched_rows(
             // row matching is not shared across partitions.
             // So we need to turn the join into a partitioned hash join for now.
             return Ok(Transformed::no(plan));
+        }
+
+        // Hash repartitioning would evaluate computed probe keys even when an
+        // empty build means the join never reads them. A single probe task can
+        // keep the build-side match bitmap and evaluate the projections on demand.
+        if join.join_type.empty_build_side_produces_empty_result()
+            && join.left.output_partitioning().partition_count() == 1
+            && !join.right.boundedness().is_unbounded()
+            && let Some(probe) = coalesce_below_probe_projection(&join.right)?
+        {
+            let children = vec![Arc::clone(&join.left), probe];
+            return Ok(Transformed::yes(replace_children_if_necessary(
+                plan, children,
+            )?));
         }
 
         // Convert the join to a partitioned hash join with explicit repartitioning on both sides,
