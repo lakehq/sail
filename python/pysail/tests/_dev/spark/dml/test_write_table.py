@@ -315,22 +315,31 @@ def test_write_to_rejects_relocation(spark, tmp_path, provider):
     assert spark.table("t3").collect() == [(1,)]
 
 
-@pytest.mark.spark(skip_if_jvm=True, reason="Checks case-insensitive Sail destination properties")
+@pytest.mark.spark(skip_if_jvm=True, reason="Checks case-insensitive Sail write destinations")
+@pytest.mark.parametrize("source", ["option", "tableProperty"])
 @pytest.mark.parametrize("key", ["location", "path"])
-def test_write_to_rejects_conflicting_destination_properties(spark, tmp_path, key):
+def test_write_to_rejects_conflicting_destinations(spark, tmp_path, key, source):
     first = tmp_path / "first"
     second = tmp_path / "second"
     writer = spark.range(1).writeTo("t3").using("parquet")
-    writer.tableProperty(key, first.as_uri()).tableProperty(key.upper(), second.as_uri())
-    with pytest.raises(Exception, match="conflicting table destination properties"):
+    set_destination = getattr(writer, source)
+    set_destination(key, first.as_uri())
+    set_destination(key.upper(), second.as_uri())
+    with pytest.raises(Exception, match="conflicting table destination"):
         writer.create()
     assert not spark.catalog.tableExists("t3")
     assert not first.exists()
     assert not second.exists()
 
-    writer.tableProperty(key.upper(), str(first)).create()
+    set_destination(key.upper(), str(first)).create()
     assert spark.table("t3").collect() == [(0,)]
     assert first.is_dir()
+
+    set_destination(key.upper(), second.as_uri())
+    with pytest.raises(Exception, match="conflicting table destination"):
+        writer.replace()
+    assert spark.table("t3").collect() == [(0,)]
+    assert not second.exists()
 
 
 @pytest.mark.skipif(not is_jvm_spark(), reason="the options overwrite logic is not fully compatible yet")

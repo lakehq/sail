@@ -286,6 +286,51 @@ fn same_write_location(format: &str, left: &str, right: &str) -> PlanResult<bool
     }
 }
 
+fn resolve_destination_candidates(
+    mut destinations: Vec<String>,
+    format: &str,
+    conflict: &str,
+) -> PlanResult<Option<String>> {
+    // Spark Connect sends options and properties as maps. Choose a stable spelling.
+    destinations.sort_unstable();
+    let mut destinations = destinations.into_iter();
+    let Some(first) = destinations.next() else {
+        return Ok(None);
+    };
+    for other in destinations {
+        if !same_write_location(format, &first, &other)? {
+            return Err(PlanError::invalid(conflict));
+        }
+    }
+    Ok(Some(first))
+}
+
+fn find_table_write_destination(
+    options: &[OptionLayer],
+    format: &str,
+) -> PlanResult<Option<String>> {
+    for key in ["path", "location"] {
+        for layer in options.iter().rev() {
+            let OptionLayer::OptionList { items } = layer else {
+                continue;
+            };
+            let destinations = items
+                .iter()
+                .filter(|(name, value)| name.eq_ignore_ascii_case(key) && !value.trim().is_empty())
+                .map(|(_, value)| value.clone())
+                .collect();
+            if let Some(location) = resolve_destination_candidates(
+                destinations,
+                format,
+                "conflicting table destination options",
+            )? {
+                return Ok(Some(location));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn take_write_to_location(
     properties: &mut Vec<(String, String)>,
     has_write_location: bool,
@@ -296,7 +341,7 @@ fn take_write_to_location(
     let has_location_property = properties
         .iter()
         .any(|(key, value)| key.eq_ignore_ascii_case("location") && !value.trim().is_empty());
-    let mut destinations: Vec<_> = properties
+    let destinations = properties
         .extract_if(.., |(key, value)| {
             key.eq_ignore_ascii_case("location")
                 || (key.eq_ignore_ascii_case("path")
@@ -307,20 +352,11 @@ fn take_write_to_location(
         .map(|(_, value)| value)
         .filter(|value| !has_write_location && !value.trim().is_empty())
         .collect();
-    // Spark Connect sends properties as a map. Choose a stable spelling for the catalog.
-    destinations.sort_unstable();
-    let mut destinations = destinations.into_iter();
-    let Some(first) = destinations.next() else {
-        return Ok(None);
-    };
-    for other in destinations {
-        if !same_write_location(format, &first, &other)? {
-            return Err(PlanError::invalid(
-                "conflicting table destination properties",
-            ));
-        }
-    }
-    Ok(Some(first))
+    resolve_destination_candidates(
+        destinations,
+        format,
+        "conflicting table destination properties",
+    )
 }
 
 impl PlanResolver<'_> {
@@ -674,7 +710,8 @@ impl PlanResolver<'_> {
                             write_format = self.config.default_table_file_format.clone();
                         }
                     }
-                    let mut requested_location = find_path_in_options(&sink_info.options);
+                    let mut requested_location =
+                        find_table_write_destination(&sink_info.options, &write_format)?;
                     if use_table_property_location {
                         let property_location = take_write_to_location(
                             &mut table_properties,
