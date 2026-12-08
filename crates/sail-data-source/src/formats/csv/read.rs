@@ -60,6 +60,10 @@ impl ReadFormat for CsvReadFormat {
         Ok(infer_listing_compression(files)?.unwrap_or(CompressionTypeVariant::UNCOMPRESSED))
     }
 
+    fn needs_physical_schema_reconciliation(&self) -> bool {
+        self.options.header
+    }
+
     // SPDX-SnippetBegin
     // SPDX-License-Identifier: Apache-2.0
     // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/0d1f2ebe2cc97c91b736bc0a160b5b73cf40437a/datafusion/datasource-csv/src/file_format.rs

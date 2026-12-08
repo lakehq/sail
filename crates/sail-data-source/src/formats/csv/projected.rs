@@ -47,6 +47,9 @@ pub struct ProjectedCsvOptions {
     pub ignore_extra_fields: bool,
     pub null_regex: Option<Regex>,
     pub batch_size: usize,
+    /// Optional conjunctive equality predicates `(file_column_index, expected_utf8_bytes)`
+    /// pushed down from `FilterExec` to skip building non-matching rows.
+    pub eq_filters: Vec<(usize, Vec<u8>)>,
 }
 
 #[derive(Debug)]
@@ -54,7 +57,11 @@ pub struct ProjectedCsvDecoder {
     schema: SchemaRef,
     // The delimiter splatted into every byte, for `eq_mask`
     delimiter_pattern: u64,
+    // The quote byte splatted into every byte, for `eq_mask`
+    quote_pattern: u64,
+    delimiter: u8,
     quote: u8,
+    escape: Option<u8>,
     comment: Option<u8>,
     terminator: Option<u8>,
     num_columns: usize,
@@ -64,6 +71,10 @@ pub struct ProjectedCsvDecoder {
     batch_size: usize,
     // `(file column, output column)` sorted by file column
     wanted: Vec<(usize, usize)>,
+    // `(file column, expected bytes)` sorted by file column
+    eq_filters: Vec<(usize, Vec<u8>)>,
+    // Largest file column index needed across `wanted` and `eq_filters` (plus 1)
+    needed_ends: usize,
     builders: Vec<BinaryBuilder>,
     rows: usize,
     to_skip: usize,
@@ -100,6 +111,7 @@ impl ProjectedCsvDecoder {
             ignore_extra_fields,
             null_regex,
             batch_size,
+            mut eq_filters,
         } = options;
         let projected = Arc::new(schema.project(&projection)?);
         let mut wanted: Vec<(usize, usize)> = projection
@@ -108,6 +120,11 @@ impl ProjectedCsvDecoder {
             .map(|(output, file)| (*file, output))
             .collect();
         wanted.sort_unstable();
+        eq_filters.sort_unstable_by_key(|(col, _)| *col);
+        let needed_ends = wanted
+            .last()
+            .map_or(0, |&(column, _)| column + 1)
+            .max(eq_filters.last().map_or(0, |&(column, _)| column + 1));
 
         // same parser configuration as arrow `Format::build_parser` (reader/mod.rs:426-441)
         let mut builder = ReaderBuilder::new();
@@ -127,7 +144,10 @@ impl ProjectedCsvDecoder {
         Ok(Self {
             schema: projected,
             delimiter_pattern: u64::from(delimiter) * 0x0101_0101_0101_0101,
+            quote_pattern: u64::from(quote) * 0x0101_0101_0101_0101,
+            delimiter,
             quote,
+            escape,
             comment,
             terminator,
             num_columns: schema.fields().len(),
@@ -139,8 +159,10 @@ impl ProjectedCsvDecoder {
                 .iter()
                 .map(|_| BinaryBuilder::with_capacity(batch_size, batch_size * 16))
                 .collect(),
-            ends: Vec::with_capacity(wanted.last().map_or(0, |&(column, _)| column + 1)),
+            ends: Vec::with_capacity(needed_ends),
             wanted,
+            eq_filters,
+            needed_ends,
             rows: 0,
             to_skip: usize::from(has_header),
             line_number: 1,
@@ -161,6 +183,14 @@ impl ProjectedCsvDecoder {
         match self.terminator {
             Some(t) => byte == t,
             None => byte == b'\n' || byte == b'\r',
+        }
+    }
+
+    #[inline]
+    fn find_terminator(&self, haystack: &[u8]) -> Option<usize> {
+        match self.terminator {
+            Some(t) => memchr::memchr(t, haystack),
+            None => memchr::memchr2(b'\n', b'\r', haystack),
         }
     }
 
@@ -221,8 +251,7 @@ impl ProjectedCsvDecoder {
     #[inline]
     fn process_line(&mut self, line: &[u8]) -> Result<(), ArrowError> {
         let pattern = self.delimiter_pattern;
-        // the delimiters closing the fields up to the largest projected column are needed
-        let needed = self.wanted.last().map_or(0, |&(column, _)| column + 1);
+        let needed = self.needed_ends;
         let mut ends = std::mem::take(&mut self.ends);
         ends.clear();
         let mut num_fields = 1;
@@ -251,6 +280,110 @@ impl ProjectedCsvDecoder {
         result
     }
 
+    // Fast path for a single-line record containing simple quoted fields (`"..."` at field
+    // boundaries, no embedded escapes or doubled quotes, and balanced quotes on this line).
+    // Returns `Ok(true)` if handled, or `Ok(false)` to delegate the line to `csv_core`.
+    #[inline]
+    fn try_process_quoted_line(&mut self, line: &[u8]) -> Result<bool, ArrowError> {
+        if self.delimiter == self.quote {
+            return Ok(false);
+        }
+        if let Some(escape) = self.escape
+            && memchr::memchr(escape, line).is_some()
+        {
+            return Ok(false);
+        }
+        let delim_pattern = self.delimiter_pattern;
+        let quote_pattern = self.quote_pattern;
+        let delimiter = self.delimiter;
+        let quote = self.quote;
+        let needed = self.needed_ends;
+        let mut ends = std::mem::take(&mut self.ends);
+        ends.clear();
+        let mut num_fields = 1usize;
+        let mut in_quote = false;
+
+        let (blocks, tail) = line.as_chunks::<64>();
+        for (i, block) in blocks.iter().enumerate() {
+            let dmask = delimiter_mask(block, delim_pattern);
+            let qmask = delimiter_mask(block, quote_pattern);
+            let mut active = if qmask == 0 {
+                if in_quote { 0 } else { dmask }
+            } else {
+                let inside = prefix_xor(qmask) ^ if in_quote { !0u64 } else { 0 };
+                let mut qm = qmask;
+                while qm != 0 {
+                    let q_pos = i * 64 + qm.trailing_zeros() as usize;
+                    if !in_quote {
+                        if q_pos != 0 && line[q_pos - 1] != delimiter {
+                            self.ends = ends;
+                            return Ok(false);
+                        }
+                    } else if q_pos + 1 != line.len() && line[q_pos + 1] != delimiter {
+                        self.ends = ends;
+                        return Ok(false);
+                    }
+                    in_quote = !in_quote;
+                    qm &= qm - 1;
+                }
+                dmask & !inside
+            };
+            let count = active.count_ones() as usize;
+            num_fields += count;
+            for _ in 0..count.min(needed - ends.len()) {
+                ends.push(i * 64 + active.trailing_zeros() as usize);
+                active &= active - 1;
+            }
+        }
+        if !tail.is_empty() {
+            let base = blocks.len() * 64;
+            let dmask = delimiter_mask(tail, delim_pattern);
+            let qmask = delimiter_mask(tail, quote_pattern);
+            let mut active = if qmask == 0 {
+                if in_quote { 0 } else { dmask }
+            } else {
+                let inside = prefix_xor(qmask) ^ if in_quote { !0u64 } else { 0 };
+                let mut qm = qmask;
+                while qm != 0 {
+                    let q_pos = base + qm.trailing_zeros() as usize;
+                    if !in_quote {
+                        if q_pos != 0 && line[q_pos - 1] != delimiter {
+                            self.ends = ends;
+                            return Ok(false);
+                        }
+                    } else if q_pos + 1 != line.len() && line[q_pos + 1] != delimiter {
+                        self.ends = ends;
+                        return Ok(false);
+                    }
+                    in_quote = !in_quote;
+                    qm &= qm - 1;
+                }
+                dmask & !inside
+            };
+            let count = active.count_ones() as usize;
+            num_fields += count;
+            for _ in 0..count.min(needed - ends.len()) {
+                ends.push(base + active.trailing_zeros() as usize);
+                active &= active - 1;
+            }
+        }
+        if in_quote {
+            self.ends = ends;
+            return Ok(false);
+        }
+        let result = self.emit_record(num_fields, |_, column| {
+            let start = if column == 0 { 0 } else { ends[column - 1] + 1 };
+            let slice = &line[start..ends.get(column).copied().unwrap_or(line.len())];
+            if slice.len() >= 2 && slice[0] == quote && slice[slice.len() - 1] == quote {
+                &slice[1..slice.len() - 1]
+            } else {
+                slice
+            }
+        });
+        self.ends = ends;
+        result.map(|()| true)
+    }
+
     // Validates the field count like arrow `RecordDecoder` and appends the projected fields.
     // `field(w, column)` returns the bytes of file `column` (`w`-th projected col in file order).
     #[inline]
@@ -271,6 +404,11 @@ impl ProjectedCsvDecoder {
             self.to_skip -= 1;
             return Ok(());
         }
+        for &(column, ref expected) in &self.eq_filters {
+            if column >= num_fields || field(0, column) != expected.as_slice() {
+                return Ok(());
+            }
+        }
         for (w, &(column, output)) in self.wanted.iter().enumerate() {
             if column < num_fields {
                 let value = field(w, column);
@@ -290,6 +428,17 @@ impl ProjectedCsvDecoder {
         self.rows += 1;
         Ok(())
     }
+}
+
+#[inline]
+fn prefix_xor(mut x: u64) -> u64 {
+    x ^= x << 1;
+    x ^= x << 2;
+    x ^= x << 4;
+    x ^= x << 8;
+    x ^= x << 16;
+    x ^= x << 32;
+    x
 }
 
 // Bit `i` of the result is set iff byte `i` (little-endian) of `word` equals the byte splatted
@@ -390,8 +539,17 @@ impl Decoder for ProjectedCsvDecoder {
                     pos = buf.len();
                 }
                 Some(i) if buf[pos + i] == self.quote => {
-                    // the record contains the quote byte: csv_core parses it from the
-                    // record start, continuing with `buf[pos..]` on the next iteration
+                    if self.pending.is_empty()
+                        && let Some(j) = self.find_terminator(&buf[pos + i + 1..])
+                    {
+                        let line_end = pos + i + 1 + j;
+                        if self.try_process_quoted_line(&buf[pos..line_end])? {
+                            pos = line_end + 1;
+                            continue;
+                        }
+                    }
+                    // the record contains quotes that need csv_core (e.g. multiline,
+                    // escaped, or doubled quotes), continuing with `buf[pos..]` next
                     self.slow = true;
                     self.slow_out_len = 0;
                     self.slow_ends_len = 0;
@@ -499,6 +657,7 @@ mod tests {
             ignore_extra_fields: false,
             null_regex: None,
             batch_size: 8192,
+            eq_filters: Vec::new(),
         }
     }
 
@@ -881,6 +1040,78 @@ mod tests {
             let batches = run(decoder, input, 4096).map_err(ArrowError::CsvError)?;
             let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
             assert_eq!(rows, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_projected_decoder_quoted_fast_path_and_eq_filters() -> Result<(), ArrowError> {
+        use datafusion::arrow::array::Array;
+        let input = concat!(
+            "D,DUNIT,,3,\"2026/11/28 04:05:00\",10.5\n",
+            "D,DISPATCH,,1,\"2026/11/28 04:05:00\",20.0\n",
+            "D,DUNIT,,3,\"2026/11/28 04:10:00\",\"a,b\"\n",
+            "D,DUNIT,,3,\"2026/11/28 04:15:00\",\"x\"\"y\"\n",
+            "C,HEADER\n",
+        );
+        // Without filters: must match arrow-csv across chunk & batch sizes
+        assert_matches_arrow(
+            input.as_bytes(),
+            ProjectedCsvOptions {
+                has_header: false,
+                truncated_rows: true,
+                ..options(6, &[1, 4, 5])
+            },
+        );
+        // With eq_filters: keeps only I='D', UNIT='DUNIT', VERSION='3' (3 of 5 rows)
+        for chunk in [1, 7, 64, 4096] {
+            let decoder = ProjectedCsvDecoder::try_new(ProjectedCsvOptions {
+                has_header: false,
+                truncated_rows: true,
+                eq_filters: vec![
+                    (0, b"D".to_vec()),
+                    (1, b"DUNIT".to_vec()),
+                    (3, b"3".to_vec()),
+                ],
+                ..options(6, &[4, 5])
+            })?;
+            let batches = run(decoder, input.as_bytes(), chunk).map_err(ArrowError::CsvError)?;
+            let mut values = Vec::new();
+            for b in &batches {
+                let c0 = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| ArrowError::CsvError("expected utf8".to_string()))?;
+                let c1 = b
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| ArrowError::CsvError("expected utf8".to_string()))?;
+                for i in 0..b.num_rows() {
+                    values.push((
+                        c0.is_valid(i).then(|| c0.value(i).to_string()),
+                        c1.is_valid(i).then(|| c1.value(i).to_string()),
+                    ));
+                }
+            }
+            assert_eq!(
+                values,
+                vec![
+                    (
+                        Some("2026/11/28 04:05:00".to_string()),
+                        Some("10.5".to_string())
+                    ),
+                    (
+                        Some("2026/11/28 04:10:00".to_string()),
+                        Some("a,b".to_string())
+                    ),
+                    (
+                        Some("2026/11/28 04:15:00".to_string()),
+                        Some("x\"y".to_string())
+                    ),
+                ]
+            );
         }
         Ok(())
     }

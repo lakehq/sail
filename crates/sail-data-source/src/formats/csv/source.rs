@@ -15,11 +15,13 @@ use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::file_format::csv::CsvDecoder;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_expr::projection::ProjectionExprs;
+use datafusion::physical_plan::filter_pushdown::{FilterPushdownPropagation, PushedDown};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet};
 use datafusion::physical_plan::{DisplayFormatType, apply_expression_roots};
-use datafusion_common::config::CsvOptions;
-use datafusion_common::{DataFusionError, Result, exec_datafusion_err};
+use datafusion_common::config::{ConfigOptions, CsvOptions};
+use datafusion_common::{DataFusionError, Result, ScalarValue, exec_datafusion_err};
 use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
 use datafusion_datasource::decoder::{DecoderDeserializer, deserialize_stream};
 use datafusion_datasource::file::FileSource;
@@ -28,6 +30,7 @@ use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::file_stream::{FileOpenFuture, FileOpener};
 use datafusion_datasource::projection::{ProjectionOpener, SplitProjection};
 use datafusion_datasource::{FileRange, PartitionedFile, TableSchema};
+use datafusion_expr::Operator;
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{GetOptions, GetResultPayload, ObjectStore};
@@ -120,6 +123,7 @@ pub struct CsvSource {
     batch_size: Option<usize>,
     table_schema: TableSchema,
     projection: SplitProjection,
+    eq_filters: Vec<(usize, Vec<u8>)>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -130,6 +134,7 @@ impl CsvSource {
             options: CsvOptions::default(),
             batch_size: None,
             projection: SplitProjection::unprojected(&table_schema),
+            eq_filters: Vec::new(),
             table_schema,
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -235,8 +240,64 @@ impl CsvSource {
             ignore_extra_fields: self.permissive_multiline(),
             null_regex,
             batch_size: self.batch_size()?,
+            eq_filters: self.eq_filters.clone(),
         })?;
         Ok(Some(decoder))
+    }
+
+    fn extract_eq_filters(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        null_regex: Option<&Regex>,
+        out: &mut Vec<(usize, Vec<u8>)>,
+    ) {
+        let Some(binary) = (expr.as_ref() as &dyn std::any::Any).downcast_ref::<BinaryExpr>()
+        else {
+            return;
+        };
+        match binary.op() {
+            Operator::And => {
+                self.extract_eq_filters(binary.left(), null_regex, out);
+                self.extract_eq_filters(binary.right(), null_regex, out);
+            }
+            Operator::Eq => {
+                let pair = match (
+                    (binary.left().as_ref() as &dyn std::any::Any).downcast_ref::<Column>(),
+                    (binary.right().as_ref() as &dyn std::any::Any).downcast_ref::<Literal>(),
+                ) {
+                    (Some(col), Some(lit)) => Some((col, lit)),
+                    _ => match (
+                        (binary.right().as_ref() as &dyn std::any::Any).downcast_ref::<Column>(),
+                        (binary.left().as_ref() as &dyn std::any::Any).downcast_ref::<Literal>(),
+                    ) {
+                        (Some(col), Some(lit)) => Some((col, lit)),
+                        _ => None,
+                    },
+                };
+                if let Some((col, lit)) = pair
+                    && let Ok(file_idx) = self.table_schema.file_schema().index_of(col.name())
+                    && self.table_schema.file_schema().field(file_idx).data_type()
+                        == &DataType::Utf8
+                {
+                    let value = match lit.value() {
+                        ScalarValue::Utf8(Some(s))
+                        | ScalarValue::LargeUtf8(Some(s))
+                        | ScalarValue::Utf8View(Some(s)) => Some(s.as_str()),
+                        _ => None,
+                    };
+                    if let Some(s) = value {
+                        let is_null_value = match null_regex {
+                            Some(regex) => regex.is_match(s),
+                            None => s.is_empty(),
+                        };
+                        if !is_null_value {
+                            out.push((file_idx, s.as_bytes().to_vec()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn builder(&self, schema: &SchemaRef) -> Result<csv::ReaderBuilder> {
@@ -316,6 +377,35 @@ impl FileSource for CsvSource {
         Ok(Some(Arc::new(source)))
     }
 
+    fn try_pushdown_filters(
+        &self,
+        filters: Vec<Arc<dyn PhysicalExpr>>,
+        _config: &ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn FileSource>>> {
+        let parent_result = vec![PushedDown::No; filters.len()];
+        if !self.all_string_fields() || filters.is_empty() {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                parent_result,
+            ));
+        }
+        let null_regex = self.compile_null_regex()?;
+        let mut extracted = self.eq_filters.clone();
+        for filter in &filters {
+            self.extract_eq_filters(filter, null_regex.as_ref(), &mut extracted);
+        }
+        if extracted.len() == self.eq_filters.len() {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                parent_result,
+            ));
+        }
+        let mut source = self.clone();
+        source.eq_filters = extracted;
+        Ok(
+            FilterPushdownPropagation::with_parent_pushdown_result(parent_result)
+                .with_updated_node(Arc::new(source)),
+        )
+    }
+
     fn projection(&self) -> Option<&ProjectionExprs> {
         Some(&self.projection.source)
     }
@@ -391,25 +481,37 @@ impl FileOpener for CsvOpener {
                     exec_datafusion_err!("Expected end range to fit in u64, got {}", file_range.end)
                 })?;
 
-                let aligned_stream = AlignedBoundaryStream::new(
-                    Arc::clone(&object_store),
-                    location.clone(),
-                    raw_start,
-                    raw_end,
-                    file_size,
-                    terminator.unwrap_or(b'\n'),
-                )
-                .await?
-                .map_err(DataFusionError::from);
-                let decoder = config
-                    .builder(config.table_schema.file_schema())?
-                    .build_decoder();
-                let input = file_compression_type.convert_stream(aligned_stream.boxed())?;
-                let input =
-                    decode_csv_input_stream(input, CsvInputDecoder::new(&config.options)).fuse();
-                let stream =
-                    deserialize_stream(input, DecoderDeserializer::new(CsvDecoder::new(decoder)));
-                return Ok(stream.map_err(DataFusionError::from).boxed());
+                if raw_start > 0 || raw_end < file_size {
+                    let aligned_stream = AlignedBoundaryStream::new(
+                        Arc::clone(&object_store),
+                        location.clone(),
+                        raw_start,
+                        raw_end,
+                        file_size,
+                        terminator.unwrap_or(b'\n'),
+                    )
+                    .await?
+                    .map_err(DataFusionError::from);
+                    let input = file_compression_type.convert_stream(aligned_stream.boxed())?;
+                    let input =
+                        decode_csv_input_stream(input, CsvInputDecoder::new(&config.options))
+                            .fuse();
+                    let stream = match config.projected_decoder()? {
+                        Some(decoder) => {
+                            deserialize_stream(input, DecoderDeserializer::new(decoder))
+                        }
+                        None => {
+                            let decoder = config
+                                .builder(config.table_schema.file_schema())?
+                                .build_decoder();
+                            deserialize_stream(
+                                input,
+                                DecoderDeserializer::new(CsvDecoder::new(decoder)),
+                            )
+                        }
+                    };
+                    return Ok(stream.map_err(DataFusionError::from).boxed());
+                }
             }
 
             let result = object_store

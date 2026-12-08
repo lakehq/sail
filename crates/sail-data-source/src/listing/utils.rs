@@ -376,22 +376,75 @@ pub(super) async fn sample_listing_files<'a>(
     let mut footer = None;
     let mut direct_footer = None;
 
-    for roots in inputs {
-        let Some(first) = roots.first() else { continue };
-        // Glob alternatives from one input use the same object store.
-        let store = ctx.runtime_env().object_store(first)?;
+    let meta_fetch_concurrency: usize =
+        ctx.config_options().execution.meta_fetch_concurrency.into();
+    let listed_inputs: Vec<_> = futures::stream::iter(0..inputs.len())
+        .map(|idx| async move {
+            let roots = &inputs[idx];
+            let Some(first) = roots.first() else {
+                return Ok::<_, DataFusionError>(None);
+            };
+            // Glob alternatives from one input use the same object store.
+            let store = ctx.runtime_env().object_store(first)?;
+            let mut per_url = Vec::with_capacity(roots.len());
+            let mut counted = 0usize;
+            'roots: for url in roots {
+                let mut files = if registered {
+                    list_partition_files(url, store.as_ref(), None).await?
+                } else {
+                    list_all_files(url, ctx, store.as_ref(), None, partition_directories_only)
+                        .await?
+                };
+                let mut collected = Vec::new();
+                while let Some(file) = files.try_next().await? {
+                    let selected = matches_path_glob_filter(path_glob_filter, &file.location);
+                    let name = file.location.filename().unwrap_or_default();
+                    let metadata_file = is_metadata_file(name);
+                    let parquet_summary = matches!(name, "_common_metadata" | "_metadata");
+                    let counts_toward_sample = selected
+                        && !((metadata_file
+                            && matches!(
+                                sampling,
+                                SchemaSampling::Sample | SchemaSampling::MultilineCsv
+                            ))
+                            || (!parquet_summary && file.size == 0))
+                        && !(sampling == SchemaSampling::SingleParquet
+                            || (sampling == SchemaSampling::SampleParquet && parquet_summary))
+                        && !(!parquet_summary
+                            && matches!(
+                                sampling,
+                                SchemaSampling::MergeParquet {
+                                    summaries_only: true
+                                }
+                            ));
+                    collected.push(file);
+                    if counts_toward_sample {
+                        counted += 1;
+                        if base_path.is_none() && !all_files && counted == SAMPLE_SIZE {
+                            per_url.push((url, collected));
+                            break 'roots;
+                        }
+                    }
+                }
+                per_url.push((url, collected));
+            }
+            Ok(Some((first, store, per_url)))
+        })
+        .buffered(meta_fetch_concurrency)
+        .try_collect()
+        .await?;
+
+    for item in listed_inputs {
+        let Some((first, store, per_url)) = item else {
+            continue;
+        };
         let mut objects = Vec::new();
         let mut direct = Vec::new();
         let mut has_listed_file = false;
         let mut has_direct_file = false;
-        'roots: for url in roots {
+        'roots: for (url, files) in per_url {
             let start = objects.len();
-            let mut files = if registered {
-                list_partition_files(url, store.as_ref(), None).await?
-            } else {
-                list_all_files(url, ctx, store.as_ref(), None, partition_directories_only).await?
-            };
-            while let Some(file) = files.try_next().await? {
+            for file in files {
                 let selected = matches_path_glob_filter(path_glob_filter, &file.location);
                 let name = file.location.filename().unwrap_or_default();
                 let metadata_file = is_metadata_file(name);
@@ -654,7 +707,39 @@ pub async fn list_all_files<'a>(
                 }
             }
         },
-        false => futures::stream::once(store.head(url.prefix())).boxed(),
+        false => match ctx.runtime_env().cache_manager.get_list_files_cache() {
+            None => futures::stream::once(store.head(url.prefix())).boxed(),
+            Some(cache) => {
+                let key = TableScopedPath {
+                    table: Some(listing_table_ref(url, ctx.session_id())),
+                    path: url.prefix().clone(),
+                };
+                if let Some(res) = cache.get(&key) {
+                    debug!("Hit list all files cache for single file");
+                    let files = res.files;
+                    futures::stream::iter(0..files.len())
+                        .map(move |index| Ok(files[index].clone()))
+                        .boxed()
+                } else {
+                    let moka_fill = ctx
+                        .config()
+                        .get_extension::<MokaFileListingCache>()
+                        .filter(|moka| std::ptr::addr_eq(Arc::as_ptr(moka), Arc::as_ptr(&cache)))
+                        .map(|moka| {
+                            let generation = moka.generation();
+                            (moka, generation)
+                        });
+                    let meta = store.head(url.prefix()).await?;
+                    let cached = CachedFileList::new(vec![meta.clone()]);
+                    if let Some((moka, generation)) = moka_fill {
+                        moka.put_if_generation(generation, &key, cached);
+                    } else {
+                        cache.put(&key, cached);
+                    }
+                    futures::stream::once(async move { Ok(meta) }).boxed()
+                }
+            }
+        },
     };
     Ok(list
         .try_filter(move |meta| {
