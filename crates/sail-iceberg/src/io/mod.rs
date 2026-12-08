@@ -109,12 +109,21 @@ impl StoreContext {
         if let Some(url) = crate::utils::parse_absolute_url(raw_path) {
             // Hadoop Path strings in manifests contain literal object keys, including
             // spaces and Hive percent escapes. URL parsing would re-encode them.
-            if let Some((_, rest)) = raw_path.split_once(':') {
+            if let Some((raw_scheme, rest)) = raw_path.split_once(':') {
                 let path = match rest.strip_prefix("//") {
                     Some(authority_path) => authority_path.split_once('/').map(|(_, path)| path),
                     None => rest.strip_prefix('/'),
                 };
-                if let Some(path) = path {
+                if let Some(mut path) = path {
+                    // When an Azure/OneLake HTTPS URL was normalized to `abfss://`, its first
+                    // path segment (container/workspace) was moved into the URL authority.
+                    if raw_scheme.eq_ignore_ascii_case("https") && url.scheme() == "abfss" {
+                        path = path
+                            .trim_start_matches('/')
+                            .split_once('/')
+                            .map(|(_, rest)| rest)
+                            .unwrap_or("");
+                    }
                     #[cfg(windows)]
                     if url.scheme() == "file" {
                         let path = url::Url::parse(&raw_path.replace('%', "%25"))
@@ -363,4 +372,48 @@ pub(crate) async fn load_delete_file_index(
         }
     }
     Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+
+    use super::StoreContext;
+
+    #[test]
+    fn resolve_to_absolute_path_strips_relocated_azure_https_container_and_preserves_escapes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let table_url = url::Url::parse("abfss://container@acct.dfs.core.windows.net/table/")?;
+        let ctx = StoreContext::new(store, &table_url)?;
+
+        assert_eq!(
+            ctx.resolve_to_absolute_path(
+                "https://acct.dfs.core.windows.net/container/table/part%3D1/data%2520file.parquet"
+            )?,
+            ObjectPath::parse("table/part%3D1/data%2520file.parquet")?
+        );
+        assert_eq!(
+            ctx.resolve_to_absolute_path(
+                "https://onelake.dfs.fabric.microsoft.com/ws-id/lh-id/Tables/dbo/t/data/file%201.parquet"
+            )?,
+            ObjectPath::parse("lh-id/Tables/dbo/t/data/file%201.parquet")?
+        );
+        assert_eq!(
+            ctx.resolve_to_absolute_path(
+                "https://onelake.blob.fabric.microsoft.com/ws-id/lh-id/metadata/v1.metadata.json"
+            )?,
+            ObjectPath::parse("lh-id/metadata/v1.metadata.json")?
+        );
+        assert_eq!(
+            ctx.resolve_to_absolute_path(
+                "abfss://container@acct.dfs.core.windows.net/table/data.parquet"
+            )?,
+            ObjectPath::parse("table/data.parquet")?
+        );
+        Ok(())
+    }
 }
