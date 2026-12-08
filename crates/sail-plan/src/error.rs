@@ -95,7 +95,8 @@ impl From<CatalogError> for PlanError {
             e @ CatalogError::AlreadyExists(_, _) => PlanError::AnalysisError(e.to_string()),
             CatalogError::Conflict(message) => PlanError::AnalysisError(message),
             CatalogError::NotSupported(message) => PlanError::NotSupported(message),
-            CatalogError::UnsupportedCapability(message) => PlanError::NotSupported(message),
+            CatalogError::UnsupportedCapability(message)
+            | CatalogError::StageCreateNotSupported(message) => PlanError::NotSupported(message),
             e @ CatalogError::CommitStateUnknown(_) => {
                 PlanError::DataFusionError(DataFusionError::External(Box::new(e)))
             }

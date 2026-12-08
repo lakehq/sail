@@ -1342,6 +1342,19 @@ pub(crate) async fn plan_iceberg_write(
         write_context.commit_writer_schema = true;
         write_context.commit_writer_partition_spec = true;
         write_context.requirements.clear();
+    } else if is_deferred_create_replacement {
+        // The CreateTable precondition establishes schema 0 and spec 0; do not overwrite them
+        // on commit, and assert they remain unchanged when publishing the initial snapshot.
+        write_context.commit_writer_schema = false;
+        write_context.commit_writer_partition_spec = false;
+        write_context
+            .requirements
+            .push(crate::spec::TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: 0,
+            });
+        write_context
+            .requirements
+            .push(crate::spec::TableRequirement::DefaultSpecIdMatch { default_spec_id: 0 });
     }
     if !defer_commit && matches!(mode, PhysicalSinkMode::Append) {
         write_context.operation = Some(crate::operation_metrics::IcebergOperation::Insert);

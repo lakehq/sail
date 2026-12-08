@@ -817,7 +817,7 @@ impl PlanResolver<'_> {
                                 }
                                 table_replacement = Some(replacement);
                             }
-                            Err(CatalogError::UnsupportedCapability(_))
+                            Err(CatalogError::StageCreateNotSupported(_))
                                 if info.is_none()
                                     && !create_options.mode.replace_requires_existing() =>
                             {

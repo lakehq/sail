@@ -1935,7 +1935,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                             )
                         ) =>
                     {
-                        return Err(CatalogError::UnsupportedCapability(format!(
+                        return Err(CatalogError::StageCreateNotSupported(format!(
                             "staged Iceberg table creation: {error}"
                         )));
                     }
@@ -3568,8 +3568,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(error, CatalogError::UnsupportedCapability(_)),
-            "expected UnsupportedCapability, got {error:?}"
+            matches!(error, CatalogError::StageCreateNotSupported(_)),
+            "expected StageCreateNotSupported, got {error:?}"
         );
     }
 

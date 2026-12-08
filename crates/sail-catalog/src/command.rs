@@ -499,7 +499,7 @@ impl CatalogCommand {
                                 return Ok(display.bools().to_record_batch(vec![true])?);
                             }
                         }
-                        Err(CatalogError::UnsupportedCapability(_))
+                        Err(CatalogError::StageCreateNotSupported(_))
                             if !options.mode.replace_requires_existing() =>
                         {
                             options = stage_options;
