@@ -338,19 +338,20 @@ impl LakeSource for DeltaLakeSource {
             .get_store(&table_url)?;
         let log_store =
             create_logstore_with_object_store(object_store, table_url.clone(), Default::default())?;
-        let catalog_managed_commits = match lakehouse_table.as_ref() {
-            Some(lakehouse_table) => {
-                crate::table::load_catalog_managed_commits_for_snapshot(
-                    ctx,
-                    lakehouse_table,
-                    &table_url,
-                    log_store.clone(),
-                    None,
-                )
-                .await?
-            }
-            None => None,
-        };
+        let catalog_managed_commits =
+            match crate::table::catalog_managed_commit_context(lakehouse_table.as_ref()) {
+                Some(lakehouse_table) => Some(
+                    crate::table::load_catalog_managed_commits(
+                        ctx,
+                        lakehouse_table,
+                        &table_url,
+                        log_store.clone(),
+                        None,
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
         let mut table = crate::table::DeltaTable::new(
             log_store,
             DeltaSnapshotConfig {

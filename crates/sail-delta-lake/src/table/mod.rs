@@ -607,7 +607,7 @@ where
         .map_err(|e| DataFusionError::External(Box::new(e)))
 }
 
-async fn load_catalog_managed_commits<C>(
+pub(crate) async fn load_catalog_managed_commits<C>(
     ctx: &C,
     lakehouse_table: &LakehouseExecutionContext,
     table_url: &Url,
