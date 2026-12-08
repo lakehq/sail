@@ -1448,10 +1448,14 @@ async fn hydrate_missing_lakehouse_columns(
         return Ok(());
     };
     let lakehouse_table = manager
-        .resolve_lakehouse_table_status(
+        .resolve_lakehouse_table(
             table,
-            table_status,
-            sail_common_datafusion::catalog::LakehouseOperation::Read,
+            crate::lakehouse::ResolveLakehouseTableRequest {
+                catalog_table: table.to_vec(),
+                operation: sail_common_datafusion::catalog::LakehouseOperation::Read,
+                requested_format: None,
+                options: vec![],
+            },
         )
         .await
         .ok()
