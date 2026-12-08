@@ -300,7 +300,7 @@ def test_write_to(spark, tmp_path):
 @pytest.mark.spark(skip_if_jvm=True, reason="Checks Sail table replacement semantics")
 @pytest.mark.parametrize("provider", ["parquet", "delta"])
 def test_write_to_rejects_relocation(spark, tmp_path, provider):
-    original = tmp_path / "original"
+    original = tmp_path / "original+table"
     other = tmp_path / "other"
     spark.range(1).writeTo("t3").using(provider).tableProperty("location", original.as_uri()).create()
     writer = spark.range(1, 2).writeTo("t3").using(provider)

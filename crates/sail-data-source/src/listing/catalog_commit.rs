@@ -168,6 +168,21 @@ pub(crate) fn same_physical_store(a: &ObjectStoreUrl, b: &ObjectStoreUrl) -> boo
     a == b || canonical_store_identity(a) == canonical_store_identity(b)
 }
 
+/// Compare catalog write destinations using the store and directory prefix used by the writer.
+pub fn same_catalog_write_location(left: &str, right: &str) -> Result<bool> {
+    let directory = |path: &str| {
+        ListingTableUrl::try_new(crate::resolve_catalog_writer_url(path.to_string())?, None)
+    };
+    let left = directory(left)?;
+    let right = directory(right)?;
+    Ok(
+        same_physical_store(&left.object_store(), &right.object_store())
+            && left.prefix() == right.prefix()
+            && left.get_url().query() == right.get_url().query()
+            && left.get_url().fragment() == right.get_url().fragment(),
+    )
+}
+
 /// Returns the effective `(store, store_url)` to use when publishing/probing `dest_store_url`,
 /// normalizing alias URLs (such as `s3a://` vs `s3://`) onto `table_store` when they target
 /// the same physical store.
@@ -2156,6 +2171,14 @@ mod tests {
         assert!(same_physical_store(&s3, &s3a));
         assert!(same_physical_store(&s3, &s3n));
         assert!(!same_physical_store(&s3, &other));
+    }
+
+    #[test]
+    fn catalog_write_locations_compare_store_and_decoded_prefix() {
+        let path = "s3://bucket/a%2Bb";
+        assert!(super::same_catalog_write_location(path, "s3a://bucket/a+b/").unwrap());
+        assert!(!super::same_catalog_write_location(path, "s3a://other/a+b/").unwrap());
+        assert!(!super::same_catalog_write_location(path, "s3a://bucket/a%252Bb/").unwrap());
     }
 
     #[test]

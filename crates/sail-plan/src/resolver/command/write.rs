@@ -37,6 +37,7 @@ use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_data_source::listing::catalog_commit::same_catalog_write_location;
 use sail_data_source::listing::format_partition_scalar_value;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
@@ -633,17 +634,19 @@ impl PlanResolver<'_> {
                             && let Some(requested) = find_path_in_options(&sink_info.options)
                             && requested != *location
                         {
-                            let parse_location = |value: &str| {
-                                if !write_format.eq_ignore_ascii_case("iceberg") {
-                                    return Ok(resolve_catalog_writer_url(value.to_string())?);
-                                }
-                                parse_absolute_directory_url(value).ok_or_else(|| {
-                                    PlanError::invalid(format!(
-                                        "Iceberg table location must be an absolute path or URL: {value}"
-                                    ))
-                                })
+                            let same_location = if write_format.eq_ignore_ascii_case("iceberg") {
+                                let parse_location = |value: &str| {
+                                    parse_absolute_directory_url(value).ok_or_else(|| {
+                                        PlanError::invalid(format!(
+                                            "Iceberg table location must be an absolute path or URL: {value}"
+                                        ))
+                                    })
+                                };
+                                parse_location(&requested)? == parse_location(location)?
+                            } else {
+                                same_catalog_write_location(&requested, location)?
                             };
-                            if parse_location(&requested)? != parse_location(location)? {
+                            if !same_location {
                                 return Err(PlanError::unsupported(
                                     "relocating an existing table during replacement",
                                 ));
