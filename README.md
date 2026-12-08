@@ -78,7 +78,9 @@ Please refer to the [Getting Started](https://docs.lakesail.com/sail/latest/intr
 
 Sail is designed to be compatible with Spark 3.5.x, Spark 4.x, and later versions. Existing PySpark code works out of the box once you connect your Spark client session to Sail over the Spark Connect protocol.
 
-As a starting point, Sail ships with an **experimental** [PySpark function compatibility check script](https://docs.lakesail.com/sail/latest/introduction/migrating-from-spark/#check-your-code-for-compatibility) that scans your codebase for PySpark functions and reports their Sail support status.
+As a starting point, the [Spark-to-Sail scanner](https://migrate.lakesail.com/) reports which Spark features your code uses and whether Sail supports them today. It runs as WebAssembly in your browser or offline from the CLI.
+
+Sail also ships with an **experimental** [PySpark function compatibility check script](https://docs.lakesail.com/sail/latest/introduction/migrating-from-spark/#check-your-code-for-compatibility) that scans your codebase for PySpark functions and reports their Sail support status.
 
 ```bash
 python -m pysail.examples.spark.compatibility_check <directory>
