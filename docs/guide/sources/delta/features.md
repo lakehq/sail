@@ -85,7 +85,7 @@ The write behavior of individual table features varies. The table below shows wh
 | Default columns (`allowColumnDefaults`)                      | :white_check_mark: | Omitted columns and explicit `DEFAULT`. `ALTER COLUMN SET/DROP DEFAULT`.                                                                       |
 | Identity columns (`identityColumns`)                         | :white_check_mark: | Non-partition `BIGINT` columns with nonzero positive or negative steps. `GENERATED ALWAYS` rejects explicit values. `BY DEFAULT` accepts them. |
 | In-commit timestamps (`inCommitTimestamp`)                   | :white_check_mark: | Writes commit timestamps and uses enablement metadata for time travel.                                                                         |
-| Change Data Feed (`changeDataFeed`)                          | :white_check_mark: | Generates changes for supported writes and DML when enabled. Batch reads use `readChangeFeed`; see [Change Data Feed](#change-data-feed).      |
+| Change Data Feed (`changeDataFeed`)                          | :white_check_mark: | Generates changes for supported writes and DML when enabled. See [Change Data Feed](#change-data-feed) for batch reads using `readChangeFeed`. |
 | Row tracking (`rowTracking`)                                 | :construction:     | No row-tracking write support.                                                                                                                 |
 | Domain metadata (`domainMetadata`)                           | :construction:     | Replaying existing actions does not enable writes requiring this feature.                                                                      |
 | Iceberg compatibility (`icebergCompatV1`, `icebergCompatV2`) | :construction:     | No UniForm/Iceberg-compatible writer.                                                                                                          |
@@ -123,7 +123,7 @@ Delta tables can be registered through [Unity Catalog](../../catalog/unity), [AW
 | Capability              | Supported          | Options / output                                                                                                             |
 | ----------------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
 | Batch change generation | :white_check_mark: | Enable `delta.enableChangeDataFeed` before writing.                                                                          |
-| Batch reads             | :white_check_mark: | `readChangeFeed=true`; requires retained CDF history.                                                                        |
+| Batch reads             | :white_check_mark: | Requires `readChangeFeed=true` and retained CDF history.                                                                     |
 | Version range           | :white_check_mark: | `startingVersion`, optional inclusive `endingVersion`.                                                                       |
 | Timestamp range         | :white_check_mark: | `startingTimestamp`, optional inclusive `endingTimestamp`.                                                                   |
 | Change metadata         | :white_check_mark: | `_change_type`, `_commit_version`, `_commit_timestamp`.                                                                      |
@@ -137,7 +137,7 @@ See the [batch example](./examples#change-data-feed).
 | Operation                   | Supported          | Notes                                                        |
 | --------------------------- | ------------------ | ------------------------------------------------------------ |
 | `DESCRIBE DETAIL`           | :white_check_mark: | Table metadata and current file statistics.                  |
-| `DESCRIBE HISTORY`          | :white_check_mark: | Retained commit information; optional `LIMIT`.               |
+| `DESCRIBE HISTORY`          | :white_check_mark: | Retained commit information with an optional `LIMIT`.        |
 | `VACUUM FULL`               | :white_check_mark: | FULL-mode file discovery, retention controls, and `DRY RUN`. |
 | `OPTIMIZE` file compaction  | :white_check_mark: | File compaction with optional partition-column filters.      |
 | `VACUUM LITE`               | :construction:     | —                                                            |

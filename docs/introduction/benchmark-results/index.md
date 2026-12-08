@@ -42,7 +42,7 @@ The data was generated using [`tpchgen-cli`](https://pypi.org/project/tpchgen-cl
 | Peak Memory Usage          | 72 GB          | **26 GB**         |
 | Disk Write (Shuffle Spill) | 115 GB         | **0 GB**          |
 
-From the results, we can see that Sail completes the workload 10x faster than Spark. The timing difference alone translates to a 90% cost reduction. Moreover, note that Sail can comfortably fit within an instance of 32 GB memory for this experiment. If we assume that memory is the dominant instance-sizing and pricing factor, the hardware size contributes another factor of 4x so the total cost reduction is 1 − 1/10 × 1/4, or nearly 98%.
+From the results, we can see that Sail completes the workload 10x faster than Spark. The timing difference alone translates to a 90% cost reduction. Moreover, note that Sail can comfortably fit within an instance with 32 GB of memory for this experiment. If we assume that memory is the dominant instance-sizing and pricing factor, the hardware size contributes another factor of 4, so the total cost reduction is 1 − 1/10 × 1/4, or nearly 98%.
 
 ### Query Time
 
@@ -88,7 +88,7 @@ The data was generated using a modified [`tpchgen-rs`](https://github.com/clflus
 | 1000         | 430.9 GB          | 256             | 2065       |
 | 3000         | 1.3 TB            | 768             | 6161       |
 
-The queries are from [SQLBench-DS](https://github.com/sql-benchmarks/sqlbench-ds). Queries q14, q23, q24, and q39 have two statements each, and their time is the sum of both.
+The queries are from [SQLBench-DS](https://github.com/sql-benchmarks/sqlbench-ds). Queries q14, q23, q24, and q39 have two statements each, and the reported time for each query is the sum of its two statement times.
 The queries ran sequentially from a PySpark client over Spark Connect, on an `r8g.xlarge` instance in the same availability zone.
 Each time is measured at the client from submission until the results arrive with `toArrow()`, so it includes planning, execution, and result transfer.
 
