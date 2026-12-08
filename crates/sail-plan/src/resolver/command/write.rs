@@ -11,6 +11,7 @@ use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Extension, LogicalPlan, LogicalPlanBuilder, Operator,
     Projection, ScalarUDF, col, lit, when,
 };
+use object_store::ObjectStoreScheme;
 use sail_catalog::command::CatalogCommand;
 use sail_catalog::error::{CatalogError, CatalogObject};
 use sail_catalog::lakehouse::LakehouseCreateRequest;
@@ -291,8 +292,15 @@ fn resolve_destination_candidates(
     format: &str,
     conflict: &str,
 ) -> PlanResult<Option<String>> {
-    // Spark Connect sends options and properties as maps. Choose a stable spelling.
-    destinations.sort_unstable();
+    if destinations.len() > 1 {
+        // Prefer a spelling the default store registry can open (e.g. gs:// over gcs://).
+        // Break ties deterministically because Spark Connect sends options as maps.
+        destinations.sort_by_cached_key(|value| {
+            let recognized = parse_absolute_directory_url(value)
+                .is_some_and(|url| ObjectStoreScheme::parse(&url).is_ok());
+            (!recognized, value.clone())
+        });
+    }
     let mut destinations = destinations.into_iter();
     let Some(first) = destinations.next() else {
         return Ok(None);
@@ -2749,6 +2757,23 @@ mod tests {
 
     use crate::error::PlanResult;
     use crate::resolver::PlanResolver;
+
+    #[test]
+    fn equivalent_gcs_destinations_prefer_the_supported_scheme() -> PlanResult<()> {
+        let gs = "gs://bucket/table";
+        let gcs = "gcs://bucket/table";
+        for (first, second) in [(gs, gcs), (gcs, gs)] {
+            let options = [OptionLayer::OptionList {
+                items: vec![
+                    ("path".into(), first.into()),
+                    ("PATH".into(), second.into()),
+                ],
+            }];
+            let destination = super::find_table_write_destination(&options, "parquet")?;
+            assert_eq!(destination.as_deref(), Some(gs));
+        }
+        Ok(())
+    }
 
     #[test]
     fn take_listing_partition_overwrite_mode_reads_table_properties_for_table_targets()
