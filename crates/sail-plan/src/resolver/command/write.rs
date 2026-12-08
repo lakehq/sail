@@ -326,6 +326,7 @@ impl PlanResolver<'_> {
         let mut preconditions = vec![];
         let mut skip_preconditions_on_empty_exec = false;
         let mut table_replacement = None;
+        let mut deferred_create_replacement = false;
         let mut target_catalog_table: Option<Vec<String>> = None;
         let mut is_existing_catalog_table = false;
         let mut listing_static_values = vec![];
@@ -795,15 +796,16 @@ impl PlanResolver<'_> {
                     if write_format.eq_ignore_ascii_case("iceberg")
                         && matches!(mode, WriteMode::Replace { .. })
                     {
+                        let mut stage_options = create_options.clone();
                         if info.is_none() && !write_options_had_location
                             && sink_info.lakehouse_table.as_ref().is_some_and(|binding| matches!(binding.commit, sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit))
                         {
-                            create_options.location = None;
+                            stage_options.location = None;
                         }
                         match self
                             .ctx
                             .extension::<CatalogManager>()?
-                            .stage_table_replacement(&catalog_table, create_options.clone())
+                            .stage_table_replacement(&catalog_table, stage_options)
                             .await
                         {
                             Ok(replacement) => {
@@ -822,6 +824,7 @@ impl PlanResolver<'_> {
                                 // Defer non-staged table creation to execution so planning and
                                 // `EXPLAIN` do not mutate visible catalog state.
                                 create_options.mode = spec::CreateTableMode::Create;
+                                deferred_create_replacement = true;
                             }
                             Err(error) => return Err(error.into()),
                         }
@@ -885,6 +888,8 @@ impl PlanResolver<'_> {
 
                 sink_info.mode = if let Some(replacement) = table_replacement {
                     SinkMode::ReplaceTable(Box::new(replacement))
+                } else if deferred_create_replacement {
+                    SinkMode::Overwrite
                 } else if let Some(predicate) = partition_predicate {
                     SinkMode::OverwriteIf {
                         condition: Box::new(ExprWithSource::new(predicate, None)),

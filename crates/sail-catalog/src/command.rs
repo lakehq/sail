@@ -474,7 +474,10 @@ impl CatalogCommand {
                             stage_options.location = Some(existing_location.clone());
                         }
                     }
-                    match manager.stage_table_replacement(&table, stage_options).await {
+                    match manager
+                        .stage_table_replacement(&table, stage_options.clone())
+                        .await
+                    {
                         Ok(replacement) => {
                             if !matches!(
                                 replacement.authority,
@@ -499,6 +502,7 @@ impl CatalogCommand {
                         Err(CatalogError::UnsupportedCapability(_))
                             if !options.mode.replace_requires_existing() =>
                         {
+                            options = stage_options;
                             options.mode = crate::provider::CreateTableMode::Create;
                         }
                         Err(error) => return Err(error),

@@ -1686,7 +1686,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
         let catalog_config = self.resolved_catalog_config().await?;
         let format_version = requested_iceberg_format_version(&properties)?;
-        let fields = columns_to_nested_fields(&columns, format_version)?;
+        let schema_version = if columns.iter().any(|column| column.default.is_some()) {
+            format_version.max(FormatVersion::V3)
+        } else {
+            format_version
+        };
+        let fields = columns_to_nested_fields(&columns, schema_version)?;
 
         let struct_type = StructType::new(fields.clone());
 
@@ -1721,6 +1726,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         }
         for (k, v) in properties {
             props.insert(k, v);
+        }
+        let minimum = sail_iceberg::operations::helpers::format_version_for_schema(&schema);
+        if minimum > FormatVersion::V1 {
+            props.insert(
+                "format-version".into(),
+                (minimum.max(format_version) as i32).to_string(),
+            );
         }
 
         let request = crate::r#gen::CreateTableRequest {
