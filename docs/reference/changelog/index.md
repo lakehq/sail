@@ -62,7 +62,7 @@ _December 8, 2026_
 - Added per-exporter telemetry signal configuration and validation ([#3220](https://github.com/lakehq/sail/pull/3220) and [#3224](https://github.com/lakehq/sail/pull/3224)).
 - Fixed an issue with merging duplicate execution metrics before emitting ([#2970](https://github.com/lakehq/sail/pull/2970)).
 - Fixed an issue with loading system TLS root certificates for HTTPS OTLP exporters ([#3196](https://github.com/lakehq/sail/pull/3196)).
-- Upgraded DataFusion to 56.0.0 and Arrow to 60.1.0 ([#3103](https://github.com/lakehq/sail/pull/3103), [#3107](https://github.com/lakehq/sail/pull/3107), [#3114](https://github.com/lakehq/sail/pull/3114), and [#3143](https://github.com/lakehq/sail/pull/3143)).
+- Upgraded DataFusion to 56.0.0 and Arrow to 60.2.0 ([#3103](https://github.com/lakehq/sail/pull/3103), [#3107](https://github.com/lakehq/sail/pull/3107), [#3114](https://github.com/lakehq/sail/pull/3114), and [#3143](https://github.com/lakehq/sail/pull/3143)).
 - Increased the Rust MSRV to 1.99.1 ([#3039](https://github.com/lakehq/sail/pull/3039)).
 
 ### Breaking Changes
