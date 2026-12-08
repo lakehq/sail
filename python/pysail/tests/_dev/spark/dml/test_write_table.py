@@ -302,40 +302,54 @@ def test_write_to(spark, tmp_path):
 def test_write_to_rejects_relocation(spark, tmp_path, provider):
     original = tmp_path / "original+table"
     other = tmp_path / "other"
-    spark.range(1).writeTo("t3").using(provider).tableProperty("location", original.as_uri()).create()
+    spark.range(1).writeTo("t3").using(provider).option("path", original.as_uri()).create()
     writer = spark.range(1, 2).writeTo("t3").using(provider)
-    writer.tableProperty("location", other.as_uri())
+    writer.option("path", other.as_uri())
     for replace in (writer.replace, writer.createOrReplace):
         with pytest.raises(Exception, match="relocating an existing table"):
             replace()
         assert spark.table("t3").collect() == [(0,)]
         assert not other.exists()
 
-    writer.tableProperty("location", str(original)).replace()
+    writer.option("path", str(original)).replace()
+    assert spark.table("t3").collect() == [(1,)]
+
+
+def test_write_to_preserves_case_sensitive_location_metadata(spark, tmp_path):
+    location = tmp_path / "actual"
+    spark.range(1).writeTo("t3").using("parquet").option("path", location.as_uri()).tableProperty(
+        "LOCATION", "annotation"
+    ).create()
+    assert spark.sql("SHOW TBLPROPERTIES t3 ('LOCATION')").collect() == [("LOCATION", "annotation")]
+    assert spark.read.parquet(str(location)).collect() == [(0,)]
+
+
+def test_save_as_table_overwrite_accepts_new_path(spark, tmp_path):
+    spark.range(1).write.format("parquet").option("path", str(tmp_path / "first")).saveAsTable("t3")
+    spark.range(1, 2).write.format("parquet").mode("overwrite").option("path", str(tmp_path / "second")).saveAsTable(
+        "t3"
+    )
     assert spark.table("t3").collect() == [(1,)]
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Checks case-insensitive Sail write destinations")
-@pytest.mark.parametrize("source", ["option", "tableProperty"])
 @pytest.mark.parametrize("key", ["location", "path"])
-def test_write_to_rejects_conflicting_destinations(spark, tmp_path, key, source):
+def test_write_to_rejects_conflicting_destinations(spark, tmp_path, key):
     first = tmp_path / "first"
     second = tmp_path / "second"
     writer = spark.range(1).writeTo("t3").using("parquet")
-    set_destination = getattr(writer, source)
-    set_destination(key, first.as_uri())
-    set_destination(key.upper(), second.as_uri())
+    writer.option(key, first.as_uri()).option(key.upper(), second.as_uri())
     with pytest.raises(Exception, match="conflicting table destination"):
         writer.create()
     assert not spark.catalog.tableExists("t3")
     assert not first.exists()
     assert not second.exists()
 
-    set_destination(key.upper(), str(first)).create()
+    writer.option(key.upper(), str(first)).create()
     assert spark.table("t3").collect() == [(0,)]
     assert first.is_dir()
 
-    set_destination(key.upper(), second.as_uri())
+    writer.option(key.upper(), second.as_uri())
     with pytest.raises(Exception, match="conflicting table destination"):
         writer.replace()
     assert spark.table("t3").collect() == [(0,)]

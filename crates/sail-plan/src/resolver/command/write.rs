@@ -290,7 +290,6 @@ fn same_write_location(format: &str, left: &str, right: &str) -> PlanResult<bool
 fn resolve_destination_candidates(
     mut destinations: Vec<String>,
     format: &str,
-    conflict: &str,
 ) -> PlanResult<Option<String>> {
     if destinations.len() > 1 {
         // Prefer a spelling the default store registry can open (e.g. gs:// over gcs://).
@@ -307,7 +306,7 @@ fn resolve_destination_candidates(
     };
     for other in destinations {
         if !same_write_location(format, &first, &other)? {
-            return Err(PlanError::invalid(conflict));
+            return Err(PlanError::invalid("conflicting table destination options"));
         }
     }
     Ok(Some(first))
@@ -327,44 +326,12 @@ fn find_table_write_destination(
                 .filter(|(name, value)| name.eq_ignore_ascii_case(key) && !value.trim().is_empty())
                 .map(|(_, value)| value.clone())
                 .collect();
-            if let Some(location) = resolve_destination_candidates(
-                destinations,
-                format,
-                "conflicting table destination options",
-            )? {
+            if let Some(location) = resolve_destination_candidates(destinations, format)? {
                 return Ok(Some(location));
             }
         }
     }
     Ok(None)
-}
-
-fn take_write_to_location(
-    properties: &mut Vec<(String, String)>,
-    has_write_location: bool,
-    format: &str,
-) -> PlanResult<Option<String>> {
-    // Spark reserves the location property. Keep the path property alias for
-    // writers that supply it as their only destination.
-    let has_location_property = properties
-        .iter()
-        .any(|(key, value)| key.eq_ignore_ascii_case("location") && !value.trim().is_empty());
-    let destinations = properties
-        .extract_if(.., |(key, value)| {
-            key.eq_ignore_ascii_case("location")
-                || (key.eq_ignore_ascii_case("path")
-                    && !has_write_location
-                    && !has_location_property
-                    && !value.trim().is_empty())
-        })
-        .map(|(_, value)| value)
-        .filter(|value| !has_write_location && !value.trim().is_empty())
-        .collect();
-    resolve_destination_candidates(
-        destinations,
-        format,
-        "conflicting table destination properties",
-    )
 }
 
 impl PlanResolver<'_> {
@@ -720,13 +687,16 @@ impl PlanResolver<'_> {
                     }
                     let mut requested_location =
                         find_table_write_destination(&sink_info.options, &write_format)?;
-                    if use_table_property_location {
-                        let property_location = take_write_to_location(
-                            &mut table_properties,
-                            requested_location.is_some(),
-                            &write_format,
-                        )?;
-                        requested_location = requested_location.or(property_location);
+                    // Table properties are case-sensitive. Spark reserves the exact key "location".
+                    if use_table_property_location
+                        && let Some(index) = table_properties
+                            .iter()
+                            .position(|(key, _)| key == "location")
+                    {
+                        let (_, location) = table_properties.remove(index);
+                        if requested_location.is_none() && !location.trim().is_empty() {
+                            requested_location = Some(location);
+                        }
                     }
                     let write_options_had_location = requested_location.is_some();
                     sink_info.options.insert(
@@ -749,6 +719,8 @@ impl PlanResolver<'_> {
                     let table_location =
                         if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
                             if matches!(mode, WriteMode::Replace { .. })
+                                && (use_table_property_location
+                                    || write_format.eq_ignore_ascii_case("iceberg"))
                                 && let Some(requested) = requested_location
                                 && !same_write_location(&write_format, &requested, location)?
                             {
