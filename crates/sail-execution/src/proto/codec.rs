@@ -326,6 +326,7 @@ use sail_function::scalar::xml::to_xml::ToXml;
 use sail_function::scalar::xml::xpath::Xpath;
 use sail_function::scalar::xml::xpath_typed::{XpathTyped, xpath_typed_name_to_kind};
 use sail_function::window::{FirstLastValue, FirstLastValueKind, Ntile};
+use sail_iceberg::datasource::iceberg_schema_evolution_adapter;
 use sail_iceberg::datasource::imported_source::IcebergImportedFileSource;
 use sail_iceberg::physical_plan::merge_metadata_exec::UnsupportedIcebergRowScanExec;
 use sail_iceberg::physical_plan::{
@@ -921,18 +922,21 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::Arrow(r#gen::ArrowExecNode {
                 base_config,
                 struct_field_matching,
+                stream,
             }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
                 let field_matching = Self::try_decode_struct_field_matching(struct_field_matching)?;
+                let source = if stream {
+                    ArrowSource::new_stream_file_source(table_schema)
+                } else {
+                    ArrowSource::new_file_source(table_schema)
+                };
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(
-                        ArrowSource::new_file_source(table_schema)
-                            .with_field_matching(field_matching),
-                    ),
+                    Arc::new(source.with_field_matching(field_matching)),
                 )?;
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
@@ -982,6 +986,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::IcebergImported(r#gen::IcebergImportedExecNode {
                 base_config,
                 format,
+                schema_evolution,
             }) => {
                 if format != "avro" {
                     return plan_err!("Unsupported imported Iceberg file format: {format}");
@@ -994,6 +999,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     proto_converter,
                     Arc::new(IcebergImportedFileSource::new(table_schema)),
                 )?;
+                let source = if schema_evolution {
+                    FileScanConfigBuilder::from(source)
+                        .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
+                        .build()
+                } else {
+                    source
+                };
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
             NodeKind::Avro(r#gen::AvroExecNode {
@@ -3197,16 +3209,21 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     NodeKind::Arrow(r#gen::ArrowExecNode {
                         base_config,
                         struct_field_matching,
+                        stream: arrow_source.is_stream(),
                     })
                 } else if file_source.is::<IcebergImportedFileSource>() {
+                    // Reconstruct the field-ID adapter separately from the base file scan.
+                    let mut base_scan = file_scan.clone();
+                    let schema_evolution = base_scan.expr_adapter_factory.take().is_some();
                     let base_config = try_encode_message(serialize_file_scan_config(
-                        file_scan,
+                        &base_scan,
                         self,
                         proto_converter,
                     )?)?;
                     NodeKind::IcebergImported(r#gen::IcebergImportedExecNode {
                         base_config,
                         format: "avro".into(),
+                        schema_evolution,
                     })
                 } else if let Some(avro_source) = file_source.downcast_ref::<AvroSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(

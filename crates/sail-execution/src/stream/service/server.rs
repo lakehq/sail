@@ -3,7 +3,7 @@
 use std::fmt::Debug;
 use std::pin::Pin;
 
-use arrow_flight::encode::FlightDataEncoderBuilder;
+use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::FlightService;
 use arrow_flight::{
@@ -120,9 +120,8 @@ impl<K> TaskStreamFlightServer<K> {
 type BoxedFlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
 /// Encodes a task stream as Flight data. The stream can have the data of several
-/// tasks in arbitrary order, since the encoder keeps no state from one batch to the
-/// next other than the schema of the first batch, and the sink of a task gives the
-/// batches of all tasks of a stage the schema of the stage.
+/// tasks in arbitrary order. The sink gives every batch the stage schema, and
+/// the encoder sends dictionary values with the batches that use them.
 pub(super) fn encode_task_stream(
     stream: TaskStreamSource,
     compression: ShuffleCompression,
@@ -134,6 +133,7 @@ pub(super) fn encode_task_stream(
     let stream = stream.map_err(|e| FlightError::Tonic(Box::new(e.into())));
     let stream = FlightDataEncoderBuilder::new()
         .with_options(options)
+        .with_dictionary_handling(DictionaryHandling::Resend)
         .build(stream)
         .map_err(Status::from);
     Ok(runtime.compute().spawn_stream(stream, |e| {
