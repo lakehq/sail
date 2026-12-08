@@ -2768,4 +2768,403 @@ mod tests {
         assert!(cache.contains_key(&sibling_key));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn hydrate_missing_lakehouse_columns_recovers_empty_schema_and_bypasses_populated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
+        use sail_common_datafusion::catalog::{
+            CatalogPartitionField, TableColumnStatus, TableKind, TableStatus,
+        };
+        use sail_common_datafusion::lakesource::LakeSourceMetadata;
+
+        #[derive(Default)]
+        struct HydrationCatalogObjectDisplay;
+
+        impl CatalogObjectDisplay for HydrationCatalogObjectDisplay {
+            type Catalog = TestCatalogOutput;
+            type Database = TestCatalogOutput;
+            type Table = TestCatalogOutput;
+            type TableColumn = TestCatalogOutput;
+            type Function = TestCatalogOutput;
+
+            fn catalog(name: String) -> Self::Catalog {
+                TestCatalogOutput { value: name }
+            }
+
+            fn database(status: DatabaseStatus) -> Self::Database {
+                TestCatalogOutput {
+                    value: status.database.join("."),
+                }
+            }
+
+            fn table(status: TableStatus) -> Self::Table {
+                TestCatalogOutput { value: status.name }
+            }
+
+            fn table_column(status: TableColumnStatus) -> Self::TableColumn {
+                TestCatalogOutput {
+                    value: format!(
+                        "{}|{}|{}|{}|{}",
+                        status.name,
+                        status.data_type,
+                        status.nullable,
+                        status.is_partition,
+                        status.comment.as_deref().unwrap_or("")
+                    ),
+                }
+            }
+
+            fn function(status: sail_common_datafusion::catalog::FunctionStatus) -> Self::Function {
+                TestCatalogOutput { value: status.name }
+            }
+        }
+
+        struct HydrationTestLakeSource {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl DataSource for HydrationTestLakeSource {
+            fn name(&self) -> &str {
+                "delta"
+            }
+
+            fn as_lake_source(self: Arc<Self>) -> Option<Arc<dyn LakeSource>> {
+                Some(self)
+            }
+
+            async fn create_source(
+                &self,
+                _ctx: &dyn Session,
+                _info: SourceInfo,
+            ) -> datafusion_common::Result<Arc<dyn TableSource>> {
+                not_impl_err!("unused in test")
+            }
+
+            async fn create_writer(
+                &self,
+                _ctx: &dyn Session,
+                _info: SinkInfo,
+            ) -> datafusion_common::Result<LogicalPlan> {
+                not_impl_err!("unused in test")
+            }
+        }
+
+        #[async_trait]
+        impl LakeSource for HydrationTestLakeSource {
+            async fn infer_table_metadata(
+                &self,
+                _ctx: &datafusion::execution::TaskContext,
+                _path: &str,
+                _lakehouse_table: Option<
+                    sail_common_datafusion::catalog::LakehouseExecutionContext,
+                >,
+            ) -> datafusion_common::Result<Option<LakeSourceMetadata>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut meta = std::collections::HashMap::new();
+                meta.insert("comment".to_string(), "nested payload".to_string());
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new(
+                        "payload",
+                        DataType::Struct(Fields::from(vec![Field::new("k", DataType::Utf8, true)])),
+                        true,
+                    )
+                    .with_metadata(meta),
+                    Field::new("dt", DataType::Utf8, true),
+                ]));
+                Ok(Some(LakeSourceMetadata {
+                    schema,
+                    properties: vec![],
+                    partition_by: Some(vec![CatalogPartitionField {
+                        column: "dt".to_string(),
+                        transform: None,
+                    }]),
+                }))
+            }
+        }
+
+        struct HydrationTestProvider {
+            empty_table: TableStatus,
+            populated_table: TableStatus,
+        }
+
+        #[async_trait]
+        impl CatalogProvider for HydrationTestProvider {
+            fn get_name(&self) -> &str {
+                "unity"
+            }
+
+            async fn create_database(
+                &self,
+                _database: &crate::provider::Namespace,
+                _options: CreateDatabaseOptions,
+            ) -> CatalogResult<sail_common_datafusion::catalog::DatabaseStatus> {
+                unreachable!()
+            }
+
+            async fn get_database(
+                &self,
+                database: &crate::provider::Namespace,
+            ) -> CatalogResult<sail_common_datafusion::catalog::DatabaseStatus> {
+                Ok(sail_common_datafusion::catalog::DatabaseStatus {
+                    catalog: "unity".to_string(),
+                    database: Vec::<String>::from(database.clone()),
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                })
+            }
+
+            async fn list_databases(
+                &self,
+                _prefix: Option<&crate::provider::Namespace>,
+            ) -> CatalogResult<Vec<sail_common_datafusion::catalog::DatabaseStatus>> {
+                unreachable!()
+            }
+
+            async fn drop_database(
+                &self,
+                _database: &crate::provider::Namespace,
+                _options: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn create_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn get_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                table: &str,
+            ) -> CatalogResult<TableStatus> {
+                match table {
+                    "empty_cols" => Ok(self.empty_table.clone()),
+                    "populated_cols" => Ok(self.populated_table.clone()),
+                    other => Err(CatalogError::NotFound(
+                        CatalogObject::Table,
+                        other.to_string(),
+                    )),
+                }
+            }
+
+            async fn list_tables(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<Vec<TableStatus>> {
+                Ok(vec![self.empty_table.clone(), self.populated_table.clone()])
+            }
+
+            async fn drop_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: DropTableOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn alter_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn create_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+                _options: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn get_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                view: &str,
+            ) -> CatalogResult<TableStatus> {
+                Err(CatalogError::NotFound(
+                    CatalogObject::View,
+                    view.to_string(),
+                ))
+            }
+
+            async fn list_views(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<Vec<TableStatus>> {
+                Ok(vec![])
+            }
+
+            async fn drop_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+                _options: DropViewOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(DataSourceRegistry::new());
+        registry.register_data_source(Arc::new(HydrationTestLakeSource {
+            calls: Arc::clone(&calls),
+        }))?;
+        let plan_service = Arc::new(PlanService::new(
+            Box::new(DefaultCatalogDisplay::<HydrationCatalogObjectDisplay>::default()),
+            Box::new(TestPlanFormatter),
+        ));
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_extension(registry)
+                .with_extension(plan_service),
+        );
+
+        let empty_table = TableStatus {
+            catalog: Some("unity".to_string()),
+            database: vec!["dbo".to_string()],
+            name: "empty_cols".to_string(),
+            kind: TableKind::Table {
+                columns: vec![],
+                comment: None,
+                constraints: vec![],
+                location: Some("memory:///empty_cols".to_string()),
+                format: "delta".to_string(),
+                partition_by: vec![],
+                sort_by: vec![],
+                bucket_by: None,
+                properties: vec![],
+                is_external: true,
+            },
+        };
+        let populated_table = TableStatus {
+            catalog: Some("unity".to_string()),
+            database: vec!["dbo".to_string()],
+            name: "populated_cols".to_string(),
+            kind: TableKind::Table {
+                columns: vec![TableColumnStatus {
+                    name: "existing".to_string(),
+                    data_type: DataType::Int32,
+                    nullable: false,
+                    comment: Some("from catalog".to_string()),
+                    default: None,
+                    generated_always_as: None,
+                    identity: None,
+                    is_partition: false,
+                    is_bucket: false,
+                    is_cluster: false,
+                    metadata: Default::default(),
+                }],
+                comment: None,
+                constraints: vec![],
+                location: Some("memory:///populated_cols".to_string()),
+                format: "delta".to_string(),
+                partition_by: vec![],
+                sort_by: vec![],
+                bucket_by: None,
+                properties: vec![],
+                is_external: true,
+            },
+        };
+
+        let mut catalogs = HashMap::new();
+        catalogs.insert(
+            "unity".to_string(),
+            Arc::new(HydrationTestProvider {
+                empty_table,
+                populated_table,
+            }) as Arc<dyn CatalogProvider>,
+        );
+        let manager = CatalogManager::try_new(crate::manager::CatalogManagerOptions {
+            catalogs,
+            default_catalog: "unity".to_string(),
+            default_database: vec!["dbo".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+        let task_ctx = ctx.task_ctx();
+
+        // Populated catalog columns must bypass storage inference.
+        let _ = CatalogCommand::DescribeTable {
+            table: vec!["dbo".to_string(), "populated_cols".to_string()],
+            extended: false,
+        }
+        .execute(task_ctx.as_ref(), &manager)
+        .await?;
+        let _ = CatalogCommand::ListColumns {
+            table: vec!["dbo".to_string(), "populated_cols".to_string()],
+        }
+        .execute(task_ctx.as_ref(), &manager)
+        .await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let str_val = |col: &datafusion::arrow::array::ArrayRef, row: usize| -> String {
+            datafusion::arrow::util::display::array_value_to_string(col, row).unwrap_or_default()
+        };
+
+        // DESCRIBE TABLE recovers nested types, comments, and partition columns.
+        let desc = CatalogCommand::DescribeTable {
+            table: vec!["dbo".to_string(), "empty_cols".to_string()],
+            extended: true,
+        }
+        .execute(task_ctx.as_ref(), &manager)
+        .await?;
+        let names: Vec<String> = (0..desc.num_rows())
+            .map(|i| str_val(desc.column(0), i))
+            .collect();
+        assert!(names.iter().any(|n| n == "id"));
+        assert!(names.iter().any(|n| n == "payload"));
+        assert!(names.iter().any(|n| n == "# Partition Information"));
+        let payload_idx = names
+            .iter()
+            .position(|n| n == "payload")
+            .ok_or("missing payload row")?;
+        assert_eq!(str_val(desc.column(2), payload_idx), "nested payload");
+
+        // LIST COLUMNS recovers nested types, nullability, comments, and partition flags.
+        let listed = CatalogCommand::ListColumns {
+            table: vec!["dbo".to_string(), "empty_cols".to_string()],
+        }
+        .execute(task_ctx.as_ref(), &manager)
+        .await?;
+        assert_eq!(listed.num_rows(), 3);
+        let listed_rows: Vec<String> = (0..listed.num_rows())
+            .map(|i| str_val(listed.column(0), i))
+            .collect();
+        assert_eq!(listed_rows[0], "id|Int64|false|false|");
+        assert!(listed_rows[1].starts_with("payload|Struct("));
+        assert!(listed_rows[1].ends_with("|true|false|nested payload"));
+        assert_eq!(listed_rows[2], "dt|Utf8|true|true|");
+
+        // SHOW TABLE EXTENDED hydrates empty-column tables and leaves populated ones untouched.
+        let calls_before_show = calls.load(Ordering::SeqCst);
+        let extended = CatalogCommand::ShowTableExtended {
+            database: vec!["dbo".to_string()],
+            pattern: "*".to_string(),
+        }
+        .execute(task_ctx.as_ref(), &manager)
+        .await?;
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before_show + 1);
+        let empty_idx = (0..extended.num_rows())
+            .find(|&i| str_val(extended.column(1), i) == "empty_cols")
+            .ok_or("missing empty_cols in SHOW TABLE EXTENDED")?;
+        assert!(str_val(extended.column(3), empty_idx).contains("payload"));
+
+        Ok(())
+    }
 }
