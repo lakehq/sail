@@ -501,6 +501,15 @@ pub(crate) fn unity_type_to_data_type(
             r#gen::ColumnTypeName::Binary => Ok(DataType::Binary),
             r#gen::ColumnTypeName::Null => Ok(DataType::Null),
             r#gen::ColumnTypeName::DecimalWithParams(precision, scale) => {
+                if precision == 0
+                    || precision > DECIMAL128_MAX_PRECISION
+                    || scale > DECIMAL128_MAX_SCALE
+                    || scale > precision as i8
+                {
+                    return Err(CatalogError::InvalidArgument(format!(
+                        "Invalid Decimal precision ({precision}) or scale ({scale})"
+                    )));
+                }
                 Ok(DataType::Decimal128(precision, scale))
             }
             r#gen::ColumnTypeName::Decimal => {
