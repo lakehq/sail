@@ -160,7 +160,21 @@ pub(crate) fn canonical_store_identity(url: &ObjectStoreUrl) -> (String, String)
         "abfs" | "abfss" => "az".to_string(),
         _ => scheme,
     };
-    let authority = parsed.authority().to_ascii_lowercase();
+    let mut authority = parsed.authority().to_ascii_lowercase();
+    // The Azure builder maps both public blob and DFS hostnames to the same account.
+    // Fabric private links keep their explicit endpoint.
+    if canonical_scheme == "az"
+        && !parsed.username().is_empty()
+        && let Some((account, domain)) = parsed.host_str().and_then(|host| host.split_once('.'))
+        && let Some(service) = domain.strip_prefix("dfs.")
+        && matches!(service, "core.windows.net" | "fabric.microsoft.com")
+    {
+        let host = format!("{account}.blob.{service}");
+        let mut url = parsed.clone();
+        if url.set_host(Some(&host)).is_ok() {
+            authority = url.authority().to_ascii_lowercase();
+        }
+    }
     (canonical_scheme, authority)
 }
 
@@ -2207,6 +2221,18 @@ mod tests {
             !super::same_catalog_write_location(
                 qualified,
                 "abfs://container@other.dfs.core.windows.net/data"
+            )
+            .unwrap()
+        );
+        for service in ["core.windows.net", "fabric.microsoft.com"] {
+            let dfs = format!("abfss://container@account.dfs.{service}/data");
+            let blob = format!("az://container@account.blob.{service}/data");
+            assert!(super::same_catalog_write_location(&dfs, &blob).unwrap());
+        }
+        assert!(
+            !super::same_catalog_write_location(
+                qualified,
+                "abfss://container@account.blob.fabric.microsoft.com/data"
             )
             .unwrap()
         );
