@@ -674,20 +674,16 @@ impl PlanResolver<'_> {
                             write_format = self.config.default_table_file_format.clone();
                         }
                     }
-                    let mut write_options_had_location =
-                        find_path_in_options(&sink_info.options).is_some();
-                    if use_table_property_location
-                        && let Some(path) = take_write_to_location(
+                    let mut requested_location = find_path_in_options(&sink_info.options);
+                    if use_table_property_location {
+                        let property_location = take_write_to_location(
                             &mut table_properties,
-                            write_options_had_location,
+                            requested_location.is_some(),
                             &write_format,
-                        )?
-                    {
-                        sink_info.options.push(OptionLayer::OptionList {
-                            items: vec![("path".to_string(), path)],
-                        });
-                        write_options_had_location = true;
+                        )?;
+                        requested_location = requested_location.or(property_location);
                     }
+                    let write_options_had_location = requested_location.is_some();
                     sink_info.options.insert(
                         0,
                         OptionLayer::TablePropertyList {
@@ -705,29 +701,26 @@ impl PlanResolver<'_> {
                                 .collect()
                         });
                     target_catalog_table = Some(catalog_table.clone());
-                    if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
-                        if matches!(mode, WriteMode::Replace { .. })
-                            && let Some(requested) = find_path_in_options(&sink_info.options)
-                            && !same_write_location(&write_format, &requested, location)?
-                        {
-                            return Err(PlanError::unsupported(
-                                "relocating an existing table during replacement",
-                            ));
-                        }
-                        sink_info.options.push(OptionLayer::OptionList {
-                            items: vec![("path".to_string(), location.clone())],
-                        });
-                    } else if !write_options_had_location {
-                        let default_target = spec::ObjectName::from(catalog_table.clone());
-                        let default_location =
-                            self.resolve_default_table_location(&default_target).await?;
-                        sink_info.options.insert(
-                            0,
-                            OptionLayer::OptionList {
-                                items: vec![("path".to_string(), default_location)],
-                            },
-                        );
-                    }
+                    let table_location =
+                        if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
+                            if matches!(mode, WriteMode::Replace { .. })
+                                && let Some(requested) = requested_location
+                                && !same_write_location(&write_format, &requested, location)?
+                            {
+                                return Err(PlanError::unsupported(
+                                    "relocating an existing table during replacement",
+                                ));
+                            }
+                            location.clone()
+                        } else if let Some(requested) = requested_location {
+                            requested
+                        } else {
+                            let default_target = spec::ObjectName::from(catalog_table.clone());
+                            self.resolve_default_table_location(&default_target).await?
+                        };
+                    sink_info.options.push(OptionLayer::OptionList {
+                        items: vec![("path".to_string(), table_location.clone())],
+                    });
                     if sink_info
                         .partition_by
                         .iter()
@@ -738,7 +731,6 @@ impl PlanResolver<'_> {
                             "partition transforms are only supported for Iceberg tables",
                         ));
                     }
-                    let table_location = find_path_in_options(&sink_info.options);
                     let create_mode = match &mode {
                         WriteMode::Append { .. } => CreateTableMode::CreateIfNotExists,
                         WriteMode::Replace {
@@ -824,7 +816,7 @@ impl PlanResolver<'_> {
                         columns,
                         comment: table_comment,
                         constraints: vec![],
-                        location: table_location,
+                        location: Some(table_location),
                         format: write_format.clone(),
                         partition_by,
                         sort_by,

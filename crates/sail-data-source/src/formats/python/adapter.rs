@@ -137,11 +137,11 @@ impl PythonDataSourceAdapter {
             }
         };
 
-        // Merge options
+        // Fold keys before merging so later layers win in the Python case-insensitive dictionary.
         let mut merged_options: HashMap<String, String> = options
             .iter()
             .flat_map(|m| m.iter())
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (k.to_lowercase(), v.clone()))
             .collect();
         inject_load_path(&mut merged_options, paths);
 
