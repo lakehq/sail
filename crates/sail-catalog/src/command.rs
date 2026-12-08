@@ -423,7 +423,7 @@ impl CatalogCommand {
                 }
                 display.bools().to_record_batch(vec![true])?
             }
-            CatalogCommand::CreateTable { table, options } => {
+            CatalogCommand::CreateTable { table, mut options } => {
                 if options.format.eq_ignore_ascii_case("iceberg") && options.mode.is_replace() {
                     if options
                         .columns
@@ -474,23 +474,38 @@ impl CatalogCommand {
                             stage_options.location = Some(existing_location.clone());
                         }
                     }
-                    let replacement = manager
-                        .stage_table_replacement(&table, stage_options)
-                        .await?;
-                    if !matches!(
-                        replacement.authority,
-                        sail_common_datafusion::catalog::ReplacementAuthority::Path { .. }
-                    ) {
-                        let registry = ctx.extension::<DataSourceRegistry>().map_err(|e| {
-                            CatalogError::External(format!(
-                                "missing DataSourceRegistry for empty Iceberg table replacement: {e}"
-                            ))
-                        })?;
-                        let lake_source = registry.get_lake_source("iceberg").map_err(|e| {
-                            CatalogError::External(format!("unknown lake source 'iceberg': {e}"))
-                        })?;
-                        lake_source.replace_empty_table(ctx, replacement).await?;
-                        return Ok(display.bools().to_record_batch(vec![true])?);
+                    match manager
+                        .stage_table_replacement(&table, stage_options.clone())
+                        .await
+                    {
+                        Ok(replacement) => {
+                            if !matches!(
+                                replacement.authority,
+                                sail_common_datafusion::catalog::ReplacementAuthority::Path { .. }
+                            ) {
+                                let registry =
+                                    ctx.extension::<DataSourceRegistry>().map_err(|e| {
+                                        CatalogError::External(format!(
+                                            "missing DataSourceRegistry for empty Iceberg table replacement: {e}"
+                                        ))
+                                    })?;
+                                let lake_source =
+                                    registry.get_lake_source("iceberg").map_err(|e| {
+                                        CatalogError::External(format!(
+                                            "unknown lake source 'iceberg': {e}"
+                                        ))
+                                    })?;
+                                lake_source.replace_empty_table(ctx, replacement).await?;
+                                return Ok(display.bools().to_record_batch(vec![true])?);
+                            }
+                        }
+                        Err(CatalogError::StageCreateNotSupported(_))
+                            if !options.mode.replace_requires_existing() =>
+                        {
+                            options = stage_options;
+                            options.mode = crate::provider::CreateTableMode::Create;
+                        }
+                        Err(error) => return Err(error),
                     }
                 }
                 let existed_before = if options.mode.ignore_if_exists() {

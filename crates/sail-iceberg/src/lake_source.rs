@@ -953,12 +953,14 @@ pub(crate) async fn plan_iceberg_write(
         rewrite_lineage,
     } = node.options().clone();
 
+    let is_deferred_create_replacement = matches!(mode, SinkMode::DeferredCreateReplace);
     let replacement = match &mode {
         SinkMode::ReplaceTable(replacement) => Some((**replacement).clone()),
         _ => None,
     };
     let mut mode = match mode {
         SinkMode::ReplaceTable(_) => PhysicalSinkMode::Overwrite,
+        SinkMode::DeferredCreateReplace => PhysicalSinkMode::Append,
         SinkMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
         SinkMode::IgnoreIfExists => PhysicalSinkMode::IgnoreIfExists,
         SinkMode::Append => PhysicalSinkMode::Append,
@@ -979,6 +981,7 @@ pub(crate) async fn plan_iceberg_write(
     let iceberg_options = IcebergWriteOptions::resolve(ctx, clean_options)?;
     if let Some(overwrite_mode) = iceberg_options.overwrite_mode.as_deref()
         && replacement.is_none()
+        && !is_deferred_create_replacement
     {
         match overwrite_mode.to_ascii_lowercase().as_str() {
             "dynamic"
@@ -1029,8 +1032,9 @@ pub(crate) async fn plan_iceberg_write(
     // Authorize storage access through actual reads/writes, not a missing-object HEAD:
     // S3 can return 403 without ListBucket even with valid GetObject/PutObject access.
     // Failed writer/manifest writes stop publication; REST session credentials remain unused.
-    let metadata_path = if captured_metadata.is_some() {
-        // REST metadata is authoritative; no path discovery or metadata-file read is needed.
+    let metadata_path = if captured_metadata.is_some() || is_deferred_create_replacement {
+        // REST metadata is authoritative, or the missing table will be created by a
+        // precondition before execution; do not discover storage files during planning.
         None
     } else if is_replacement_cas {
         // Catalog metadata_location is authoritative; never discover storage files for a
@@ -1055,10 +1059,14 @@ pub(crate) async fn plan_iceberg_write(
             Err(error) => return plan_err!("cannot resolve Iceberg table metadata: {error}"),
         }
     };
-    let table_exists = replacement
-        .as_ref()
-        .filter(|_| captured_metadata.is_some() || is_replacement_cas)
-        .map_or(metadata_path.is_some(), |replacement| replacement.existing);
+    let table_exists = if is_deferred_create_replacement {
+        false
+    } else {
+        replacement
+            .as_ref()
+            .filter(|_| captured_metadata.is_some() || is_replacement_cas)
+            .map_or(metadata_path.is_some(), |replacement| replacement.existing)
+    };
 
     match mode {
         PhysicalSinkMode::ErrorIfExists if table_exists => {
@@ -1099,7 +1107,7 @@ pub(crate) async fn plan_iceberg_write(
         .as_ref()
         .map(IcebergLakeSource::partition_columns_from_metadata)
         .transpose()?;
-    let resolved_write_target = if replacement.is_some() {
+    let resolved_write_target = if replacement.is_some() || is_deferred_create_replacement {
         if iceberg_options.branch.is_some() {
             return plan_err!("Cannot replace a table with an explicit branch target");
         }
@@ -1246,7 +1254,7 @@ pub(crate) async fn plan_iceberg_write(
     } else {
         writer_input_schema
     };
-    let writer_input_schema = if replacement.is_some() {
+    let writer_input_schema = if replacement.is_some() || is_deferred_create_replacement {
         Arc::new(ArrowSchema::new_with_metadata(
             writer_input_schema
                 .fields()
@@ -1276,6 +1284,9 @@ pub(crate) async fn plan_iceberg_write(
         options.merge_schema = false;
         options.overwrite_schema = false;
         options.table_properties = replacement.catalog.properties.clone();
+    } else if is_deferred_create_replacement {
+        options.merge_schema = false;
+        options.overwrite_schema = false;
     }
     let writer_input_schema = if replacement.is_some() {
         // Replacement validation already checked the logical schema. The writer casts
@@ -1331,6 +1342,19 @@ pub(crate) async fn plan_iceberg_write(
         write_context.commit_writer_schema = true;
         write_context.commit_writer_partition_spec = true;
         write_context.requirements.clear();
+    } else if is_deferred_create_replacement {
+        // The CreateTable precondition establishes schema 0 and spec 0; do not overwrite them
+        // on commit, and assert they remain unchanged when publishing the initial snapshot.
+        write_context.commit_writer_schema = false;
+        write_context.commit_writer_partition_spec = false;
+        write_context
+            .requirements
+            .push(crate::spec::TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: 0,
+            });
+        write_context
+            .requirements
+            .push(crate::spec::TableRequirement::DefaultSpecIdMatch { default_spec_id: 0 });
     }
     if !defer_commit && matches!(mode, PhysicalSinkMode::Append) {
         write_context.operation = Some(crate::operation_metrics::IcebergOperation::Insert);
@@ -1356,7 +1380,10 @@ pub(crate) async fn plan_iceberg_write(
     if preserve_input_partitions {
         builder = builder.preserve_input_partitions();
     }
-    if matches!(mode, PhysicalSinkMode::Overwrite) {
+    if is_deferred_create_replacement {
+        // Ensure commit fails if another writer published a snapshot after CreateTable.
+        builder = builder.with_expected_snapshot_id(Some(None));
+    } else if matches!(mode, PhysicalSinkMode::Overwrite) {
         // Keep the planned snapshot fixed so commit retries cannot overwrite concurrent writes.
         builder = builder.with_expected_snapshot_id(expected_snapshot_id);
     } else if matches!(mode, PhysicalSinkMode::OverwriteIf { .. }) {
@@ -2340,5 +2367,102 @@ mod tests {
         assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "101")])));
         assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
         assert!(!source.pins_snapshot(&opts(&[("tag", "")])));
+    }
+
+    #[tokio::test]
+    async fn deferred_create_replacement_bypasses_wap_and_rejects_explicit_branch() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::execution::context::SessionContext;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion_common::ScalarValue;
+
+        let table_url = "file:///nonexistent-deferred-create-test/";
+        let mut config = datafusion::prelude::SessionConfig::new();
+        config.options_mut().set("spark.wap.id", "wap-123").ok();
+        let ctx = SessionContext::new_with_config(config);
+        let state = ctx.state();
+
+        let input_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let logical_input =
+            datafusion_expr::LogicalPlanBuilder::values(vec![vec![datafusion_expr::lit(
+                ScalarValue::Int32(Some(1)),
+            )]])?
+            .build()?;
+        let physical_input = Arc::new(EmptyExec::new(input_schema));
+
+        // Deferred create replacement with write.wap.enabled=true and overwrite-mode=dynamic
+        // must publish to main without WAP staging and without failing on missing table.
+        let node = IcebergWriteNode::new(
+            Arc::new(logical_input.clone()),
+            IcebergWriteNodeOptions {
+                output: CommandOutput::Empty,
+                path: table_url.to_string(),
+                mode: SinkMode::DeferredCreateReplace,
+                partition_by: vec![],
+                bucket_by: None,
+                sort_order: vec![],
+                options: vec![
+                    OptionLayer::OptionList {
+                        items: vec![("overwrite-mode".to_string(), "dynamic".to_string())],
+                    },
+                    OptionLayer::TablePropertyList {
+                        items: vec![("write.wap.enabled".to_string(), "true".to_string())],
+                    },
+                ],
+                lakehouse_table: None,
+                planned_metadata_location: None,
+                defer_commit: false,
+                target_file_size: None,
+                preserve_input_partitions: false,
+                rewrite_lineage: false,
+            },
+        )?;
+        let plan =
+            plan_iceberg_write(&state, &logical_input, physical_input.clone(), &node).await?;
+        let commit_exec = (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<crate::physical_plan::IcebergCommitExec>()
+            .ok_or_else(|| DataFusionError::Internal("expected IcebergCommitExec".to_string()))?;
+        assert_eq!(
+            commit_exec.commit_target(),
+            &crate::wap::SnapshotCommitTarget::default()
+        );
+        assert_eq!(commit_exec.expected_snapshot_id(), Some(None));
+
+        // Explicit branch target must be rejected just like ReplaceTable.
+        let branch_node = IcebergWriteNode::new(
+            Arc::new(logical_input.clone()),
+            IcebergWriteNodeOptions {
+                output: CommandOutput::Empty,
+                path: table_url.to_string(),
+                mode: SinkMode::DeferredCreateReplace,
+                partition_by: vec![],
+                bucket_by: None,
+                sort_order: vec![],
+                options: vec![OptionLayer::OptionList {
+                    items: vec![("branch".to_string(), "audit".to_string())],
+                }],
+                lakehouse_table: None,
+                planned_metadata_location: None,
+                defer_commit: false,
+                target_file_size: None,
+                preserve_input_partitions: false,
+                rewrite_lineage: false,
+            },
+        )?;
+        let Err(err) =
+            plan_iceberg_write(&state, &logical_input, physical_input, &branch_node).await
+        else {
+            return datafusion_common::internal_err!("expected explicit branch target to fail");
+        };
+        assert!(
+            err.to_string()
+                .contains("Cannot replace a table with an explicit branch target"),
+            "unexpected error: {err}"
+        );
+        Ok(())
     }
 }

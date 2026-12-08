@@ -66,6 +66,8 @@ pub enum CatalogError {
     ReadOnly(String),
     #[error("unsupported catalog capability: {0}")]
     UnsupportedCapability(String),
+    #[error("staged table creation is not supported: {0}")]
+    StageCreateNotSupported(String),
     #[error("stale lakehouse metadata: {0}")]
     StaleMetadata(String),
     #[error("{0}")]

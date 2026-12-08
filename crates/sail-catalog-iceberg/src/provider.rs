@@ -711,6 +711,60 @@ impl IcebergRestCatalogProvider {
         Ok(())
     }
 
+    fn validate_create_table_write_location(
+        expected: Option<&str>,
+        result: &crate::r#gen::LoadTableResult,
+    ) -> CatalogResult<()> {
+        let (Some(expected), Some(actual)) = (expected, result.metadata.location.as_deref()) else {
+            return Ok(());
+        };
+        let normalize = |raw: &str| -> String {
+            let trimmed = raw.trim_end_matches('/');
+            if let Ok(url) = url::Url::parse(trimmed) {
+                let scheme = url.scheme().to_ascii_lowercase();
+                if scheme == "https"
+                    && let Some(host) = url.host_str()
+                    && let Some((account, suffix)) = host
+                        .strip_suffix(".dfs.fabric.microsoft.com")
+                        .map(|a| (a, "dfs.fabric.microsoft.com"))
+                        .or_else(|| {
+                            host.strip_suffix(".blob.fabric.microsoft.com")
+                                .map(|a| (a, "dfs.fabric.microsoft.com"))
+                        })
+                        .or_else(|| {
+                            host.strip_suffix(".dfs.core.windows.net")
+                                .map(|a| (a, "dfs.core.windows.net"))
+                        })
+                        .or_else(|| {
+                            host.strip_suffix(".blob.core.windows.net")
+                                .map(|a| (a, "dfs.core.windows.net"))
+                        })
+                    && let Some(path) = url.path().strip_prefix('/')
+                    && let Some((container, rest)) = path.split_once('/')
+                {
+                    return format!("abfss://{container}@{account}.{suffix}/{rest}");
+                }
+                if matches!(scheme.as_str(), "s3a" | "s3n")
+                    && let Some(rest) = trimmed.get(url.scheme().len()..)
+                {
+                    return format!("s3{rest}");
+                }
+                if scheme == "abfs"
+                    && let Some(rest) = trimmed.get(url.scheme().len()..)
+                {
+                    return format!("abfss{rest}");
+                }
+            }
+            trimmed.to_string()
+        };
+        if normalize(actual) != normalize(expected) {
+            return Err(CatalogError::UnsupportedCapability(
+                "Iceberg REST catalog changed the table location for create+write; create the table first and then insert into it".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn validate_create_table_write_schema(
         expected: &crate::r#gen::Schema,
         result: &crate::r#gen::LoadTableResult,
@@ -1686,7 +1740,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
         let catalog_config = self.resolved_catalog_config().await?;
         let format_version = requested_iceberg_format_version(&properties)?;
-        let fields = columns_to_nested_fields(&columns, format_version)?;
+        let schema_version = if columns.iter().any(|column| column.default.is_some()) {
+            format_version.max(FormatVersion::V3)
+        } else {
+            format_version
+        };
+        let fields = columns_to_nested_fields(&columns, schema_version)?;
 
         let struct_type = StructType::new(fields.clone());
 
@@ -1722,6 +1781,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         for (k, v) in properties {
             props.insert(k, v);
         }
+        let minimum = sail_iceberg::operations::helpers::format_version_for_schema(&schema);
+        if minimum > FormatVersion::V1 {
+            props.insert(
+                "format-version".into(),
+                (minimum.max(format_version) as i32).to_string(),
+            );
+        }
 
         let request = crate::r#gen::CreateTableRequest {
             name: table.to_string(),
@@ -1748,6 +1814,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
         if is_write_precondition {
             Self::validate_create_table_write_schema(&request.schema, &result)?;
+            Self::validate_create_table_write_location(request.location.as_deref(), &result)?;
             Self::validate_create_table_access_session_requirements(
                 &self.name,
                 database,
@@ -1848,18 +1915,36 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 };
                 let prefix = config.prefix().map(ToOwned::to_owned);
                 let namespace = config.namespace_string(database)?;
-                let response = self
+                let staged = self
                     .with_auth_retry(|client| {
                         let prefix = prefix.clone();
                         let namespace = namespace.clone();
                         let request = request.clone();
                         async move { client.create_table(prefix, namespace, None, request).await }
                     })
-                    .await?
-                    .map_err(|error| {
-                        CatalogError::External(format!("Failed to stage Iceberg table: {error}"))
-                    })?;
-                (response.inner, false)
+                    .await?;
+                match staged {
+                    Ok(response) => (response.inner, false),
+                    Err(error)
+                        if matches!(
+                            error.status(),
+                            Some(
+                                reqwest::StatusCode::BAD_REQUEST
+                                    | reqwest::StatusCode::NOT_ACCEPTABLE
+                                    | reqwest::StatusCode::NOT_IMPLEMENTED
+                            )
+                        ) =>
+                    {
+                        return Err(CatalogError::StageCreateNotSupported(format!(
+                            "staged Iceberg table creation: {error}"
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(CatalogError::External(format!(
+                            "Failed to stage Iceberg table: {error}"
+                        )));
+                    }
+                }
             }
             Err(error) => return Err(error),
         };
@@ -3440,6 +3525,54 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stage_table_replacement_reports_unsupported_when_stage_create_rejected() {
+        let context = TestContext::new(Some("rest")).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/db1/tables/table1"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "not found",
+                    "type": "NoSuchTableException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&context.server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/tables"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"stage-create": true}),
+            ))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Malformed request",
+                    "type": "BadRequestException",
+                    "code": 400
+                }
+            })))
+            .expect(1)
+            .mount(&context.server)
+            .await;
+
+        let mut options = simple_create_table_options();
+        options.mode = spec::CreateTableMode::CreateOrReplace;
+        let error = context
+            .catalog
+            .stage_table_replacement(
+                &Namespace::try_from(vec!["db1"]).unwrap(),
+                "table1",
+                options.into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CatalogError::StageCreateNotSupported(_)),
+            "expected StageCreateNotSupported, got {error:?}"
+        );
+    }
+
     fn create_table_response_with_access_session_hints() -> serde_json::Value {
         serde_json::json!({
             "metadata-location": "s3://bucket/table/metadata/v1.metadata.json",
@@ -4819,6 +4952,38 @@ mod tests {
 
         assert!(matches!(err, CatalogError::UnsupportedCapability(_)));
         assert!(err.to_string().contains("server-side scan planning"));
+    }
+
+    #[tokio::test]
+    async fn create_table_validates_location_before_writing() {
+        let ctx = TestContext::new(Some("test")).await;
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let response = create_table_response_with_access_session_hints();
+        ctx.mock_post_json(&ctx.path("/namespaces/db1/tables"), response)
+            .await;
+
+        let mut options = simple_create_table_options();
+        options.is_write_precondition = true;
+        options.location = Some("s3://bucket/other-table".to_string());
+
+        let err = ctx
+            .catalog
+            .create_table(&namespace, "table1", options)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::UnsupportedCapability(_)));
+        assert!(err.to_string().contains("changed the table location"));
+
+        // Equivalent S3 scheme aliases (s3a:// vs s3://) must be accepted.
+        let mut alias_options = simple_create_table_options();
+        alias_options.is_write_precondition = true;
+        alias_options.location = Some("s3a://bucket/table/".to_string());
+        let status = ctx
+            .catalog
+            .create_table(&namespace, "table1", alias_options)
+            .await
+            .unwrap();
+        assert_eq!(status.name, "table1");
     }
 
     #[tokio::test]
