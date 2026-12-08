@@ -152,6 +152,7 @@ pub(super) struct WritePlanBuilder {
     cluster_by: Vec<spec::ObjectName>,
     options: Vec<Vec<(String, String)>>,
     table_properties: Vec<(String, String)>,
+    use_table_property_location: bool,
     table_comment: Option<String>,
     table_is_external: bool,
     sql_insert: bool,
@@ -172,6 +173,7 @@ impl WritePlanBuilder {
             cluster_by: vec![],
             options: vec![],
             table_properties: vec![],
+            use_table_property_location: false,
             table_comment: None,
             table_is_external: false,
             sql_insert: false,
@@ -249,6 +251,12 @@ impl WritePlanBuilder {
         self
     }
 
+    pub fn with_write_to_properties(mut self, properties: Vec<(String, String)>) -> Self {
+        self.table_properties = properties;
+        self.use_table_property_location = true;
+        self
+    }
+
     pub fn with_table_comment(mut self, comment: Option<String>) -> Self {
         self.table_comment = comment;
         self
@@ -258,6 +266,61 @@ impl WritePlanBuilder {
         self.table_is_external = is_external;
         self
     }
+}
+
+fn same_write_location(format: &str, left: &str, right: &str) -> PlanResult<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    if format.eq_ignore_ascii_case("iceberg") {
+        let parse = |value: &str| {
+            parse_absolute_directory_url(value).ok_or_else(|| {
+                PlanError::invalid(format!(
+                    "Iceberg table location must be an absolute path or URL: {value}"
+                ))
+            })
+        };
+        Ok(parse(left)? == parse(right)?)
+    } else {
+        Ok(same_catalog_write_location(left, right)?)
+    }
+}
+
+fn take_write_to_location(
+    properties: &mut Vec<(String, String)>,
+    has_write_location: bool,
+    format: &str,
+) -> PlanResult<Option<String>> {
+    // Spark reserves the location property. Keep the path property alias for
+    // writers that supply it as their only destination.
+    let has_location_property = properties
+        .iter()
+        .any(|(key, value)| key.eq_ignore_ascii_case("location") && !value.trim().is_empty());
+    let mut destinations: Vec<_> = properties
+        .extract_if(.., |(key, value)| {
+            key.eq_ignore_ascii_case("location")
+                || (key.eq_ignore_ascii_case("path")
+                    && !has_write_location
+                    && !has_location_property
+                    && !value.trim().is_empty())
+        })
+        .map(|(_, value)| value)
+        .filter(|value| !has_write_location && !value.trim().is_empty())
+        .collect();
+    // Spark Connect sends properties as a map. Choose a stable spelling for the catalog.
+    destinations.sort_unstable();
+    let mut destinations = destinations.into_iter();
+    let Some(first) = destinations.next() else {
+        return Ok(None);
+    };
+    for other in destinations {
+        if !same_write_location(format, &first, &other)? {
+            return Err(PlanError::invalid(
+                "conflicting table destination properties",
+            ));
+        }
+    }
+    Ok(Some(first))
 }
 
 impl PlanResolver<'_> {
@@ -278,7 +341,8 @@ impl PlanResolver<'_> {
             sort_by,
             cluster_by,
             options,
-            table_properties,
+            mut table_properties,
+            use_table_property_location,
             table_comment,
             table_is_external,
             sql_insert,
@@ -602,14 +666,6 @@ impl PlanResolver<'_> {
                         },
                     );
                 } else {
-                    sink_info.options.insert(
-                        0,
-                        OptionLayer::TablePropertyList {
-                            items: table_properties,
-                        },
-                    );
-                    let write_options_had_location =
-                        find_path_in_options(&sink_info.options).is_some();
                     // Create or replace the table
                     if write_format.is_empty() {
                         if let Some(format) = info.as_ref().map(|x| &x.format) {
@@ -618,6 +674,26 @@ impl PlanResolver<'_> {
                             write_format = self.config.default_table_file_format.clone();
                         }
                     }
+                    let mut write_options_had_location =
+                        find_path_in_options(&sink_info.options).is_some();
+                    if use_table_property_location
+                        && let Some(path) = take_write_to_location(
+                            &mut table_properties,
+                            write_options_had_location,
+                            &write_format,
+                        )?
+                    {
+                        sink_info.options.push(OptionLayer::OptionList {
+                            items: vec![("path".to_string(), path)],
+                        });
+                        write_options_had_location = true;
+                    }
+                    sink_info.options.insert(
+                        0,
+                        OptionLayer::TablePropertyList {
+                            items: table_properties,
+                        },
+                    );
                     let catalog_table = info
                         .as_ref()
                         .and_then(|info| info.catalog_table.clone())
@@ -632,25 +708,11 @@ impl PlanResolver<'_> {
                     if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
                         if matches!(mode, WriteMode::Replace { .. })
                             && let Some(requested) = find_path_in_options(&sink_info.options)
-                            && requested != *location
+                            && !same_write_location(&write_format, &requested, location)?
                         {
-                            let same_location = if write_format.eq_ignore_ascii_case("iceberg") {
-                                let parse_location = |value: &str| {
-                                    parse_absolute_directory_url(value).ok_or_else(|| {
-                                        PlanError::invalid(format!(
-                                            "Iceberg table location must be an absolute path or URL: {value}"
-                                        ))
-                                    })
-                                };
-                                parse_location(&requested)? == parse_location(location)?
-                            } else {
-                                same_catalog_write_location(&requested, location)?
-                            };
-                            if !same_location {
-                                return Err(PlanError::unsupported(
-                                    "relocating an existing table during replacement",
-                                ));
-                            }
+                            return Err(PlanError::unsupported(
+                                "relocating an existing table during replacement",
+                            ));
                         }
                         sink_info.options.push(OptionLayer::OptionList {
                             items: vec![("path".to_string(), location.clone())],

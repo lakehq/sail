@@ -328,6 +328,10 @@ def test_write_to_rejects_conflicting_destination_properties(spark, tmp_path, ke
     assert not first.exists()
     assert not second.exists()
 
+    writer.tableProperty(key.upper(), str(first)).create()
+    assert spark.table("t3").collect() == [(0,)]
+    assert first.is_dir()
+
 
 @pytest.mark.skipif(not is_jvm_spark(), reason="the options overwrite logic is not fully compatible yet")
 def test_write_options(spark, tmp_path):
