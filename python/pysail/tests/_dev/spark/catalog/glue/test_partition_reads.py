@@ -1050,7 +1050,10 @@ def test_spark_parquet_partition_classification_with_sequencefile_descriptor(
         glue.delete_table(DatabaseName="test_db", Name=name)
 
 
-def test_read_spark_json_table_with_sequence_file_placeholder_serde(spark, moto_endpoint, tmp_path):
+@pytest.mark.parametrize(
+    "table_parameters", [{}, {"classification": "parquet"}], ids=["unclassified", "stale_table_hint"]
+)
+def test_read_spark_json_table_with_sequence_file_placeholder_serde(spark, moto_endpoint, tmp_path, table_parameters):
     glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
     name = "spark_json_sequence_file_placeholder"
     part_dir = tmp_path / "p=1"
@@ -1072,7 +1075,7 @@ def test_read_spark_json_table_with_sequence_file_placeholder_serde(spark, moto_
         TableInput={
             "Name": name,
             "TableType": "EXTERNAL_TABLE",
-            "Parameters": {"spark.sql.sources.provider": "json"},
+            "Parameters": {"spark.sql.sources.provider": "json", **table_parameters},
             "StorageDescriptor": sd,
             "PartitionKeys": [{"Name": "p", "Type": "int"}],
         },

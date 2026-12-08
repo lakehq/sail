@@ -859,14 +859,9 @@ struct SparkTableFormat {
 }
 
 fn spark_table_format(table: &Table) -> Option<SparkTableFormat> {
-    let provider = canonical_file_format(&table_provider_format(table.parameters())?);
-    let placeholder = match table_classification_format(table.parameters()) {
-        Some(classification) if classification != provider => None,
-        _ => lazy_simple_placeholder(table.storage_descriptor()),
-    };
     Some(SparkTableFormat {
-        provider,
-        placeholder,
+        provider: canonical_file_format(&table_provider_format(table.parameters())?),
+        placeholder: lazy_simple_placeholder(table.storage_descriptor()),
     })
 }
 
@@ -2057,7 +2052,13 @@ impl CatalogProvider for GlueCatalogProvider {
             .parameters
             .as_ref()
             .and_then(|params| params.get("classification"))
-            .map(|value| HashMap::from([("classification".to_string(), value.clone())]));
+            .map(|classification| {
+                // A new partition contains files written by the Spark provider.
+                let format = spark_table
+                    .as_ref()
+                    .map_or(classification, |table| &table.provider);
+                HashMap::from([("classification".to_string(), format.clone())])
+            });
 
         let mut expected_locations: HashMap<Vec<String>, Option<String>> =
             HashMap::with_capacity(partitions.len());
