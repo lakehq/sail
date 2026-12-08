@@ -9,7 +9,7 @@ The AWS Glue catalog provider in Sail allows you to connect to an external [AWS 
 
 ## Options
 
-AWS Glue catalog can be configured using the following options.
+You can configure the AWS Glue catalog using the following options.
 
 - `type` (required): The catalog provider. Set this option to `glue`.
 - `name` (required): The catalog name.

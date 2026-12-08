@@ -16,7 +16,7 @@ Refer to the [Configuration Guide](../configuration/) for more information on ho
 
 `execution.batch_size` controls the number of rows processed in each batch during execution.
 Increasing this value can improve performance by reducing the overhead of processing many small batches.
-However, setting it too high may lead to potential out-of-memory errors.
+Setting it too high may cause out-of-memory errors.
 Experiment with different batch sizes to find the optimal value for your workload.
 
 ## Task Regions and Slot Sharing
@@ -86,14 +86,14 @@ By contrast, fetching once per producer task would multiply shuffle requests by 
 
 `cluster.shuffle_write_buffer_size` sets the byte limit of the shuffle write buffer for each producer task, defaulting to `33554432` bytes (32 MiB).
 For bounded, row-partitioning shuffles (such as hash repartitioning), each producer task buffers rows until the byte budget or row-count threshold is reached, then splits and writes them across output partitions.
-The sizing advice below applies to this path; batch-level round-robin shuffles can pass through large input batches immediately, and unbounded inputs flush as batches arrive.
+The sizing advice below applies to this path. Batch-level round-robin shuffles can pass through large input batches immediately, and unbounded inputs flush as batches arrive.
 
 As parallelism $p$ increases, a fixed buffer is split across more output partitions, so each partition receives a smaller piece per write (about $\text{buffer size} / p$ for evenly distributed data).
 To avoid shrinking writes into many small batches as you raise parallelism, scale `cluster.shuffle_write_buffer_size` roughly in proportion to the partition count.
 
 For example, at 256 partitions, the 32 MiB default gives each output partition 128 KiB per write (32 MiB / 256).
 Doubling `cluster.shuffle_write_buffer_size` to 64 MiB (`67108864` bytes) gives 256 KiB per partition per write.
-At 768 partitions (3x as many partitions), keeping a 64 MiB buffer shrinks each partition's share to about 85 KiB per write (64 MiB / 768).
+At 768 partitions (three times as many), keeping a 64 MiB buffer reduces the write size to about 85 KiB per partition (64 MiB / 768).
 Raising the buffer 3x to 192 MiB (`201326592` bytes) keeps each partition at 256 KiB per write.
 
 You can tune parallelism, task slots, and the shuffle write buffer together from a target per-partition write size.
