@@ -773,3 +773,48 @@ def test_dynamic_partition_overwrite_glue_catalog(
         assert observed_parts == parts
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("use_path_option", [False, True], ids=["location_property", "path_option_wins"])
+def test_write_to_table_property_location_glue_iceberg(
+    spark: SparkSession,
+    moto_endpoint: str,
+    tmp_path: Path,
+    *,
+    use_path_option: bool,
+) -> None:
+    """The reserved location sets the Glue Iceberg destination. Other properties remain metadata."""
+    table_name = "write_to_prop_loc"
+    table = f"test_db.{table_name}"
+    location = (tmp_path / table_name).as_uri()
+    spark.sql(f"DROP TABLE IF EXISTS {table}")
+    try:
+        df = spark.createDataFrame([(1, "a"), (2, "b")], "id INT, name STRING")
+        empty = df.writeTo(table).using("iceberg").tableProperty("location", "")
+        with pytest.raises(Exception, match="table path cannot be empty"):
+            empty.create()
+        assert not spark.catalog.tableExists(table)
+        writer = df.writeTo(table).using("iceberg")
+        if use_path_option:
+            writer = writer.option("path", location).tableProperty("location", "")
+        else:
+            writer = writer.tableProperty("location", location)
+        writer = writer.tableProperty("path", "annotation")
+        writer.tableProperty("custom.owner", "sail").create()
+
+        params = _glue_parameters(moto_endpoint, "test_db", table_name)
+        metadata_location = _metadata_location(moto_endpoint, "test_db", table_name)
+        metadata = _load_metadata_json(metadata_location)
+        assert metadata["location"].rstrip("/") == location
+        assert "location" not in metadata["properties"]
+        assert metadata["properties"]["custom.owner"] == "sail"
+        assert metadata_location.startswith(f"{location}/metadata/"), metadata_location
+        assert params.get("custom.owner") == "sail", params
+        assert "location" not in params, params
+        assert metadata["properties"]["path"] == params["path"] == "annotation"
+        with pytest.raises(Exception, match="table path cannot be empty"):
+            empty.replace()
+        assert _metadata_location(moto_endpoint, "test_db", table_name) == metadata_location
+        assert sorted(spark.table(table).collect()) == [(1, "a"), (2, "b")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

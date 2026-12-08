@@ -524,32 +524,27 @@ pub enum DeltaConstraintViolation {
     ReplaceWhere,
 }
 
-/// Returns the path from options, or `None` if not set.
-/// Checks the `"path"` key first, then `"location"`.
-/// Key comparison is case-insensitive.
+/// Returns a case-insensitive write option from the highest-precedence matching layer.
+pub fn find_write_option<'a>(options: &'a [OptionLayer], key: &str) -> Option<&'a str> {
+    options.iter().rev().find_map(|layer| {
+        let OptionLayer::OptionList { items } = layer else {
+            return None;
+        };
+        items
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
+    })
+}
+
+/// Returns the destination accepted by a data source sink.
 pub fn find_path_in_options(options: &[OptionLayer]) -> Option<String> {
-    let find = |key: &str| -> Option<String> {
-        for layer in options.iter().rev() {
-            let items = match layer {
-                OptionLayer::OptionList { items } => items,
-                OptionLayer::TablePropertyList { items } => items,
-                _ => continue,
-            };
-            if let Some(v) = items.iter().find_map(|(k, v)| {
-                if k.eq_ignore_ascii_case(key) {
-                    Some(v.clone())
-                } else {
-                    None
-                }
-            }) {
-                return Some(v);
-            }
-        }
-        None
-    };
-    find("path")
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| find("location").filter(|v| !v.trim().is_empty()))
+    ["path", "location"].into_iter().find_map(|key| {
+        find_write_option(options, key)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// The kind of row-level DML command being executed.
@@ -1008,5 +1003,39 @@ mod tests {
             "Error during planning: No lake source found for: unknown"
         );
         Ok(())
+    }
+
+    #[test]
+    fn find_write_option_prefers_last_entry_within_and_across_layers() {
+        let options = vec![
+            OptionLayer::OptionList {
+                items: vec![
+                    ("path".to_string(), "/layer0-first".to_string()),
+                    ("PATH".to_string(), "/layer0-last".to_string()),
+                ],
+            },
+            OptionLayer::TablePropertyList {
+                items: vec![("path".to_string(), "/table-prop".to_string())],
+            },
+        ];
+        assert_eq!(find_write_option(&options, "path"), Some("/layer0-last"));
+        assert_eq!(
+            find_path_in_options(&options).as_deref(),
+            Some("/layer0-last")
+        );
+
+        let layered = vec![
+            OptionLayer::OptionList {
+                items: vec![("path".to_string(), "/first".to_string())],
+            },
+            OptionLayer::OptionList {
+                items: vec![
+                    ("PATH".to_string(), "/second".to_string()),
+                    ("path".to_string(), "/third".to_string()),
+                ],
+            },
+        ];
+        assert_eq!(find_write_option(&layered, "path"), Some("/third"));
+        assert_eq!(find_path_in_options(&layered).as_deref(), Some("/third"));
     }
 }

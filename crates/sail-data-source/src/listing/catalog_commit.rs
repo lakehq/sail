@@ -156,16 +156,51 @@ pub(crate) fn canonical_store_identity(url: &ObjectStoreUrl) -> (String, String)
     let canonical_scheme = match scheme.as_str() {
         "s3" | "s3a" | "s3n" => "s3".to_string(),
         "gs" | "gcs" => "gs".to_string(),
-        "abfs" | "abfss" => "abfss".to_string(),
+        "azure" | "adl" if parsed.username().is_empty() => "az".to_string(),
+        "abfs" | "abfss" => "az".to_string(),
         _ => scheme,
     };
-    let authority = parsed.authority().to_ascii_lowercase();
+    let mut authority = parsed.authority().to_ascii_lowercase();
+    // The Azure builder maps both public blob and DFS hostnames to the same account.
+    // Fabric private links keep their explicit endpoint.
+    if (canonical_scheme == "https" || (canonical_scheme == "az" && !parsed.username().is_empty()))
+        && let Some((account, domain)) = parsed.host_str().and_then(|host| host.split_once('.'))
+        && let Some(service) = domain.strip_prefix("dfs.")
+        && matches!(service, "core.windows.net" | "fabric.microsoft.com")
+    {
+        let host = format!("{account}.blob.{service}");
+        let mut url = parsed.clone();
+        if url.set_host(Some(&host)).is_ok() {
+            authority = url.authority().to_ascii_lowercase();
+        }
+    }
     (canonical_scheme, authority)
 }
 
 /// Returns whether two object store URLs refer to the same physical store/bucket.
 pub(crate) fn same_physical_store(a: &ObjectStoreUrl, b: &ObjectStoreUrl) -> bool {
     a == b || canonical_store_identity(a) == canonical_store_identity(b)
+}
+
+/// Compare catalog write destinations using the store and directory prefix used by the writer.
+pub fn same_catalog_write_location(left: &str, right: &str) -> Result<bool> {
+    let directory = |path: &str| {
+        ListingTableUrl::try_new(crate::resolve_catalog_writer_url(path.to_string())?, None)
+    };
+    let left = directory(left)?;
+    let right = directory(right)?;
+    if !same_physical_store(&left.object_store(), &right.object_store())
+        || left.get_url().query() != right.get_url().query()
+        || left.get_url().fragment() != right.get_url().fragment()
+    {
+        return Ok(false);
+    }
+    if left.prefix() == right.prefix() {
+        return Ok(true);
+    }
+    Ok(left.scheme() == "file"
+        && crate::canonical_local_path(left.get_url())?
+            == crate::canonical_local_path(right.get_url())?)
 }
 
 /// Returns the effective `(store, store_url)` to use when publishing/probing `dest_store_url`,
@@ -2159,6 +2194,63 @@ mod tests {
     }
 
     #[test]
+    fn catalog_write_locations_compare_store_and_decoded_prefix() {
+        let path = "s3://bucket/a%2Bb";
+        assert!(super::same_catalog_write_location(path, "s3a://bucket/a+b/").unwrap());
+        assert!(!super::same_catalog_write_location(path, "s3a://other/a+b/").unwrap());
+        assert!(!super::same_catalog_write_location(path, "s3a://bucket/a%252Bb/").unwrap());
+    }
+
+    #[test]
+    fn catalog_write_locations_recognize_azure_aliases() {
+        for scheme in ["az", "adl", "abfs", "abfss"] {
+            let alias = format!("{scheme}://container/data");
+            assert!(super::same_catalog_write_location("azure://container/data", &alias).unwrap());
+            assert!(!super::same_catalog_write_location("azure://other/data", &alias).unwrap());
+        }
+        let qualified = "abfss://container@account.dfs.core.windows.net/data";
+        assert!(
+            super::same_catalog_write_location(
+                qualified,
+                "az://container@account.dfs.core.windows.net/data"
+            )
+            .unwrap()
+        );
+        assert!(
+            !super::same_catalog_write_location(
+                qualified,
+                "abfs://container@other.dfs.core.windows.net/data"
+            )
+            .unwrap()
+        );
+        for service in ["core.windows.net", "fabric.microsoft.com"] {
+            let dfs = format!("abfss://container@account.dfs.{service}/data");
+            let blob = format!("az://container@account.blob.{service}/data");
+            assert!(super::same_catalog_write_location(&dfs, &blob).unwrap());
+            let dfs = format!("https://account.dfs.{service}/container/data");
+            let blob = format!("https://account.blob.{service}/container/data");
+            let other = format!("https://account.blob.{service}/other/data");
+            assert!(super::same_catalog_write_location(&dfs, &blob).unwrap());
+            assert!(!super::same_catalog_write_location(&dfs, &other).unwrap());
+        }
+        assert!(
+            !super::same_catalog_write_location(
+                qualified,
+                "abfss://container@account.blob.fabric.microsoft.com/data"
+            )
+            .unwrap()
+        );
+        assert!(
+            !super::same_catalog_write_location(
+                "https://workspace.z28.dfs.fabric.microsoft.com/container/data",
+                "https://workspace.z28.blob.fabric.microsoft.com/container/data",
+            )
+            .unwrap()
+        );
+        assert!(!super::same_catalog_write_location(qualified, "azure://container/data").unwrap());
+    }
+
+    #[test]
     fn matches_static_filter_requires_equal_length() {
         assert!(matches_static_filter(
             &["1".into(), "a".into()],
@@ -2522,6 +2614,20 @@ mod tests {
         let link_dir = temp_dir.path().join("p2_link");
         std::fs::create_dir_all(&target_dir).unwrap();
         std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+
+        let target = target_dir.join("table");
+        let link = link_dir.join("table");
+        assert!(
+            super::same_catalog_write_location(target.to_str().unwrap(), link.to_str().unwrap())
+                .unwrap()
+        );
+        assert!(
+            !super::same_catalog_write_location(
+                target.to_str().unwrap(),
+                link_dir.to_str().unwrap()
+            )
+            .unwrap()
+        );
 
         let store_url = ObjectStoreUrl::parse("file:///").unwrap();
         let target_path = Path::from_filesystem_path(&target_dir).unwrap();

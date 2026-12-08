@@ -8,8 +8,7 @@ use aws_sdk_glue::Client;
 use aws_sdk_glue::config::Region;
 use aws_sdk_glue::error::DisplayErrorContext;
 use aws_sdk_glue::types::{
-    Partition, PartitionInput, PartitionValueList, StorageDescriptor, Table, TableInput,
-    ViewDefinitionInput, ViewRepresentationInput,
+    Partition, PartitionInput, PartitionValueList, SerDeInfo, StorageDescriptor, Table, TableInput,
 };
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::{HiveCatalogFormat, HiveDetectedFormat, HiveStorageFormat};
@@ -505,6 +504,10 @@ impl GlueCatalogProvider {
     }
 
     /// Builds a Glue TableInput for a view.
+    ///
+    /// Uses Hive and Spark compatible view fields (`ViewOriginalText`, `ViewExpandedText`,
+    /// and `StorageDescriptor`) without `ViewDefinition`, because AWS Glue rejects
+    /// defining `StorageDescriptor` on validated Glue views.
     fn build_view_input(
         view_name: &str,
         columns: Vec<aws_sdk_glue::types::Column>,
@@ -518,22 +521,20 @@ impl GlueCatalogProvider {
             Some(properties.into_iter().collect())
         };
 
+        let serde_info = SerDeInfo::builder()
+            .serialization_library(HiveStorageFormat::textfile().serde_library)
+            .build();
+
         let storage_descriptor = StorageDescriptor::builder()
             .set_columns(Some(columns))
-            .build();
-
-        let view_representation = ViewRepresentationInput::builder()
-            .view_original_text(definition)
-            .build();
-
-        let view_definition = ViewDefinitionInput::builder()
-            .representations(view_representation)
+            .serde_info(serde_info)
             .build();
 
         let mut builder = TableInput::builder()
             .name(view_name)
             .table_type("VIRTUAL_VIEW")
-            .view_definition(view_definition)
+            .view_original_text(definition)
+            .view_expanded_text(definition)
             .storage_descriptor(storage_descriptor);
 
         if let Some(desc) = comment {
@@ -551,6 +552,9 @@ impl GlueCatalogProvider {
 }
 
 fn hive_storage_format(storage: Option<&StorageDescriptor>) -> String {
+    if lazy_simple_placeholder(storage) == Some(LazySimplePlaceholder::SequenceFile) {
+        return "sequencefile".to_string();
+    }
     HiveDetectedFormat::detect(
         storage
             .and_then(|sd| sd.serde_info())
@@ -819,36 +823,56 @@ fn storage_uses_lazy_simple_serde(storage: Option<&StorageDescriptor>) -> bool {
         })
 }
 
-fn storage_uses_placeholder_lazy_simple(storage: Option<&StorageDescriptor>) -> bool {
-    let serde = storage
-        .and_then(|sd| sd.serde_info())
-        .and_then(|s| s.serialization_library())
-        .filter(|s| !s.is_empty());
-    let input = storage
-        .and_then(|sd| sd.input_format())
-        .filter(|s| !s.is_empty());
-    let output = storage
-        .and_then(|sd| sd.output_format())
-        .filter(|s| !s.is_empty());
-    let is_lazy_simple = serde.is_some_and(is_lazy_simple_serde);
-    let text = HiveStorageFormat::textfile();
-    is_lazy_simple
-        && input.is_none_or(|i| i == text.input_format)
-        && output.is_none_or(|o| o == text.output_format)
+const SEQUENCE_FILE_INPUT_FORMAT: &str = "org.apache.hadoop.mapred.SequenceFileInputFormat";
+const SEQUENCE_FILE_OUTPUT_FORMAT: &str = "org.apache.hadoop.mapred.SequenceFileOutputFormat";
+const HIVE_SEQUENCE_FILE_OUTPUT_FORMAT: &str =
+    "org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LazySimplePlaceholder {
+    Text,
+    SequenceFile,
 }
 
-fn table_uses_placeholder_lazy_simple(table: &Table) -> bool {
-    let Some(provider) = table_provider_format(table.parameters()) else {
-        return false;
-    };
-    let canonical = canonical_file_format(&provider);
-    table_classification_format(table.parameters()).is_none_or(|c| c == canonical)
-        && storage_uses_placeholder_lazy_simple(table.storage_descriptor())
+fn lazy_simple_placeholder(storage: Option<&StorageDescriptor>) -> Option<LazySimplePlaceholder> {
+    let storage = storage?;
+    if !is_lazy_simple_serde(storage.serde_info()?.serialization_library()?) {
+        return None;
+    }
+    let input = storage.input_format().filter(|s| !s.is_empty());
+    let output = storage.output_format().filter(|s| !s.is_empty());
+    let text = HiveStorageFormat::textfile();
+    if input.is_none_or(|i| i == text.input_format)
+        && output.is_none_or(|o| o == text.output_format)
+    {
+        Some(LazySimplePlaceholder::Text)
+    } else if input.is_none_or(|i| i == SEQUENCE_FILE_INPUT_FORMAT)
+        && matches!(
+            output,
+            None | Some(SEQUENCE_FILE_OUTPUT_FORMAT | HIVE_SEQUENCE_FILE_OUTPUT_FORMAT)
+        )
+    {
+        Some(LazySimplePlaceholder::SequenceFile)
+    } else {
+        None
+    }
+}
+
+struct SparkTableFormat {
+    provider: String,
+    placeholder: Option<LazySimplePlaceholder>,
+}
+
+fn spark_table_format(table: &Table) -> Option<SparkTableFormat> {
+    Some(SparkTableFormat {
+        provider: canonical_file_format(&table_provider_format(table.parameters())?),
+        placeholder: lazy_simple_placeholder(table.storage_descriptor()),
+    })
 }
 
 fn registered_file_partition(
     partition: Partition,
-    inherit_lazy_simple: bool,
+    spark_table: Option<&SparkTableFormat>,
 ) -> CatalogFilePartition {
     let storage = partition.storage_descriptor();
     let serde = storage
@@ -883,14 +907,22 @@ fn registered_file_partition(
         } else {
             PartitionFileFormat::HiveText
         }
-    } else if storage_uses_placeholder_lazy_simple(storage) {
-        if let Some(classification) = table_classification_format(partition.parameters()) {
-            if classification == "csv" && !inherit_lazy_simple {
+    } else if let Some(placeholder) = lazy_simple_placeholder(storage) {
+        let classification = table_classification_format(partition.parameters());
+        let inherits = spark_table.is_some_and(|table| {
+            table.placeholder == Some(placeholder)
+                || (placeholder == LazySimplePlaceholder::SequenceFile
+                    && classification.as_ref() == Some(&table.provider))
+        });
+        if placeholder == LazySimplePlaceholder::SequenceFile && !inherits {
+            PartitionFileFormat::Explicit("sequencefile".to_string())
+        } else if let Some(classification) = classification {
+            if classification == "csv" && !inherits {
                 PartitionFileFormat::Explicit("LazySimpleSerDe".to_string())
             } else {
                 PartitionFileFormat::Explicit(classification)
             }
-        } else if inherit_lazy_simple {
+        } else if inherits {
             PartitionFileFormat::Inherit
         } else {
             PartitionFileFormat::HiveLazySimple
@@ -930,7 +962,9 @@ fn registered_file_partition(
     }
 }
 
-fn table_provider_format(parameters: Option<&HashMap<String, String>>) -> Option<String> {
+pub(crate) fn table_provider_format(
+    parameters: Option<&HashMap<String, String>>,
+) -> Option<String> {
     let provider = parameters?
         .get(hive::SPARK_DATASOURCE_PROVIDER_KEY)?
         .trim()
@@ -1029,7 +1063,7 @@ async fn verify_concurrent_partition(
     database_name: &str,
     table: &str,
     values: &[String],
-    inherit_lazy_simple: bool,
+    spark_table: Option<&SparkTableFormat>,
     expected_table_format: &str,
     table_csv_options: &[(String, String)],
     expected_options: Option<&[(String, String)]>,
@@ -1062,7 +1096,7 @@ async fn verify_concurrent_partition(
         .and_then(|sd| sd.location())
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let registered = registered_file_partition(winning, inherit_lazy_simple);
+    let registered = registered_file_partition(winning, spark_table);
     let winning_format = canonical_file_format(&registered.format.resolve(expected_table_format));
     if winning_format != expected_table_format {
         return Err(CatalogError::External(format!(
@@ -1876,14 +1910,14 @@ impl CatalogProvider for GlueCatalogProvider {
                     let partition = page.partition.ok_or_else(|| {
                         CatalogError::External("Empty Glue partition response".into())
                     })?;
-                    let inherit_lazy_simple =
-                        if storage_uses_placeholder_lazy_simple(partition.storage_descriptor()) {
+                    let spark_table =
+                        if lazy_simple_placeholder(partition.storage_descriptor()).is_some() {
                             let glue_table = self.fetch_table(database, table).await?;
-                            table_uses_placeholder_lazy_simple(&glue_table)
+                            spark_table_format(&glue_table)
                         } else {
-                            false
+                            None
                         };
-                    let registered = registered_file_partition(partition, inherit_lazy_simple);
+                    let registered = registered_file_partition(partition, spark_table.as_ref());
                     Ok(Some(vec![registered]))
                 }
                 Err(error)
@@ -1907,7 +1941,7 @@ impl CatalogProvider for GlueCatalogProvider {
             .into_paginator()
             .send();
         let mut partitions = Vec::new();
-        let mut inherit_lazy_simple: Option<bool> = None;
+        let mut cached_spark_table = None;
         while let Some(page) =
             pages.next().await.transpose().map_err(|e| {
                 CatalogError::External(format!("Failed to list Glue partitions: {e}"))
@@ -1924,20 +1958,17 @@ impl CatalogProvider for GlueCatalogProvider {
                     .zip(partition.values())
                     .all(|(key, value)| key.as_ref().is_none_or(|v| v == value))
                 {
-                    let inherits =
-                        if storage_uses_placeholder_lazy_simple(partition.storage_descriptor()) {
-                            if let Some(cached) = inherit_lazy_simple {
-                                cached
-                            } else {
+                    let spark_table =
+                        if lazy_simple_placeholder(partition.storage_descriptor()).is_some() {
+                            if cached_spark_table.is_none() {
                                 let glue_table = self.fetch_table(database, table).await?;
-                                let inherits = table_uses_placeholder_lazy_simple(&glue_table);
-                                inherit_lazy_simple = Some(inherits);
-                                inherits
+                                cached_spark_table = Some(spark_table_format(&glue_table));
                             }
+                            cached_spark_table.as_ref().and_then(Option::as_ref)
                         } else {
-                            false
+                            None
                         };
-                    let registered = registered_file_partition(partition, inherits);
+                    let registered = registered_file_partition(partition, spark_table);
                     partitions.push(registered);
                 }
             }
@@ -1962,7 +1993,7 @@ impl CatalogProvider for GlueCatalogProvider {
         // TODO: Carry the planned table format and partition keys into partition registration
         // and reject descriptor changes before registering partitions against a replaced table.
         let glue_table = self.fetch_table(database, table).await?;
-        let inherit_lazy_simple = table_uses_placeholder_lazy_simple(&glue_table);
+        let spark_table = spark_table_format(&glue_table);
         let expected_table_format = canonical_file_format(&table_format(&glue_table));
         let csv_option_overrides = if expected_table_format == "csv" {
             csv_table_option_overrides(glue_table.parameters())
@@ -2028,7 +2059,13 @@ impl CatalogProvider for GlueCatalogProvider {
             .parameters
             .as_ref()
             .and_then(|params| params.get("classification"))
-            .map(|value| HashMap::from([("classification".to_string(), value.clone())]));
+            .map(|classification| {
+                // A new partition contains files written by the Spark provider.
+                let format = spark_table
+                    .as_ref()
+                    .map_or(classification, |table| &table.provider);
+                HashMap::from([("classification".to_string(), format.clone())])
+            });
 
         let mut expected_locations: HashMap<Vec<String>, Option<String>> =
             HashMap::with_capacity(partitions.len());
@@ -2095,7 +2132,7 @@ impl CatalogProvider for GlueCatalogProvider {
                         &database_name,
                         table,
                         values,
-                        inherit_lazy_simple,
+                        spark_table.as_ref(),
                         &expected_table_format,
                         &table_csv_options,
                         expected_options_by_values.get(values).map(Vec::as_slice),
@@ -2858,7 +2895,7 @@ mod tests {
                 "csv".to_string(),
             )])))
             .build();
-        let registered = super::registered_file_partition(partition, false);
+        let registered = super::registered_file_partition(partition, None);
         assert_eq!(registered.values, vec!["2025".to_string()]);
         assert_eq!(registered.location, None);
         assert_eq!(registered.format.resolve("parquet"), "LazySimpleSerDe");
@@ -2942,12 +2979,18 @@ mod tests {
                     .build(),
             )
             .build();
-        let registered = super::registered_file_partition(partition.clone(), false);
+        let registered = super::registered_file_partition(partition.clone(), None);
         assert_eq!(registered.format.resolve("csv"), "LazySimpleSerDe");
         assert_eq!(registered.format.resolve("json"), "text");
         assert_eq!(registered.format.resolve("parquet"), "text");
 
-        let inherited = super::registered_file_partition(partition, true);
+        let inherited = super::registered_file_partition(
+            partition,
+            Some(&super::SparkTableFormat {
+                provider: "json".into(),
+                placeholder: Some(super::LazySimplePlaceholder::Text),
+            }),
+        );
         assert_eq!(inherited.format.resolve("json"), "json");
         assert_eq!(inherited.format.resolve("csv"), "csv");
     }
@@ -3010,13 +3053,16 @@ mod tests {
             )])))
             .build();
 
-        assert!(super::storage_uses_placeholder_lazy_simple(
-            partition.storage_descriptor()
-        ));
-        let rejected = super::registered_file_partition(partition.clone(), false);
+        let rejected = super::registered_file_partition(partition.clone(), None);
         assert_eq!(rejected.format.resolve("csv"), "LazySimpleSerDe");
 
-        let inherited = super::registered_file_partition(partition, true);
+        let inherited = super::registered_file_partition(
+            partition,
+            Some(&super::SparkTableFormat {
+                provider: "csv".into(),
+                placeholder: Some(super::LazySimplePlaceholder::Text),
+            }),
+        );
         assert_eq!(inherited.format.resolve("csv"), "csv");
     }
 
@@ -3093,5 +3139,75 @@ mod tests {
             panic!("expected table status");
         };
         assert_eq!(location.as_deref(), Some("file:///tmp/space%20here"));
+    }
+
+    #[test]
+    fn build_view_input_uses_hive_view_fields_without_view_definition() {
+        let input = GlueCatalogProvider::build_view_input(
+            "my_view",
+            vec![view_column()],
+            "SELECT 1 AS id",
+            Some("view comment"),
+            vec![("owner".to_string(), "alice".to_string())],
+        )
+        .unwrap();
+
+        assert_eq!(input.name(), "my_view");
+        assert_eq!(input.table_type(), Some("VIRTUAL_VIEW"));
+        assert_eq!(input.view_original_text(), Some("SELECT 1 AS id"));
+        assert_eq!(input.view_expanded_text(), Some("SELECT 1 AS id"));
+        assert!(input.view_definition().is_none());
+        let sd = input.storage_descriptor().unwrap();
+        assert_eq!(
+            sd.serde_info().and_then(|s| s.serialization_library()),
+            Some("org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe")
+        );
+        assert_eq!(input.description(), Some("view comment"));
+        assert_eq!(
+            input.parameters().and_then(|p| p.get("owner")),
+            Some(&"alice".to_string())
+        );
+    }
+
+    #[test]
+    fn registered_sequence_file_placeholder_partition_inherits_or_rejects() {
+        for output in [
+            super::SEQUENCE_FILE_OUTPUT_FORMAT,
+            super::HIVE_SEQUENCE_FILE_OUTPUT_FORMAT,
+        ] {
+            let partition = aws_sdk_glue::types::Partition::builder()
+                .values("1")
+                .storage_descriptor(
+                    StorageDescriptor::builder()
+                        .location("file:///tmp/t/p=1")
+                        .input_format("org.apache.hadoop.mapred.SequenceFileInputFormat")
+                        .output_format(output)
+                        .serde_info(
+                            SerDeInfo::builder()
+                                .serialization_library(
+                                    "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                                )
+                                .build(),
+                        )
+                        .build(),
+                )
+                .build();
+
+            assert_eq!(
+                super::hive_storage_format(partition.storage_descriptor()),
+                "sequencefile"
+            );
+            let inherited = super::registered_file_partition(
+                partition.clone(),
+                Some(&super::SparkTableFormat {
+                    provider: "json".into(),
+                    placeholder: Some(super::LazySimplePlaceholder::SequenceFile),
+                }),
+            );
+            assert_eq!(inherited.format.resolve("json"), "json");
+
+            let rejected = super::registered_file_partition(partition, None);
+            assert_eq!(rejected.format.resolve("json"), "sequencefile");
+        }
     }
 }
