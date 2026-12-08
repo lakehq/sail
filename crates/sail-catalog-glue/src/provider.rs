@@ -8,7 +8,7 @@ use aws_sdk_glue::Client;
 use aws_sdk_glue::config::Region;
 use aws_sdk_glue::error::DisplayErrorContext;
 use aws_sdk_glue::types::{
-    Partition, PartitionInput, PartitionValueList, StorageDescriptor, Table, TableInput,
+    Partition, PartitionInput, PartitionValueList, SerDeInfo, StorageDescriptor, Table, TableInput,
 };
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::{HiveCatalogFormat, HiveDetectedFormat, HiveStorageFormat};
@@ -521,8 +521,13 @@ impl GlueCatalogProvider {
             Some(properties.into_iter().collect())
         };
 
+        let serde_info = SerDeInfo::builder()
+            .serialization_library(HiveStorageFormat::textfile().serde_library)
+            .build();
+
         let storage_descriptor = StorageDescriptor::builder()
             .set_columns(Some(columns))
+            .serde_info(serde_info)
             .build();
 
         let mut builder = TableInput::builder()
@@ -3150,7 +3155,11 @@ mod tests {
         assert_eq!(input.view_original_text(), Some("SELECT 1 AS id"));
         assert_eq!(input.view_expanded_text(), Some("SELECT 1 AS id"));
         assert!(input.view_definition().is_none());
-        assert!(input.storage_descriptor().is_some());
+        let sd = input.storage_descriptor().unwrap();
+        assert_eq!(
+            sd.serde_info().and_then(|s| s.serialization_library()),
+            Some("org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe")
+        );
         assert_eq!(input.description(), Some("view comment"));
         assert_eq!(
             input.parameters().and_then(|p| p.get("owner")),

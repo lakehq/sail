@@ -34,17 +34,35 @@ pub(crate) fn apply_alter_table_input(
         } else {
             sail_catalog::hive_format::hadoop_storage_location(location.clone())
         };
+        let is_spark_datasource = !crate::iceberg::is_iceberg_parameters(input.parameters.as_ref())
+            && input.parameters.as_ref().is_some_and(|params| {
+                params
+                    .get(crate::hive::SPARK_DATASOURCE_PROVIDER_KEY)
+                    .is_some_and(|value| !value.is_empty())
+            });
         storage.location = Some(location.clone());
-        if let Some(serde) = storage.serde_info.as_mut()
-            && let Some(parameters) = serde.parameters.as_mut()
-        {
-            let path_keys: Vec<String> = parameters
-                .keys()
-                .filter(|k| k.eq_ignore_ascii_case("path"))
-                .cloned()
-                .collect();
-            for key in path_keys {
-                parameters.insert(key, location.clone());
+        if let Some(serde) = storage.serde_info.as_mut() {
+            if let Some(parameters) = serde.parameters.as_mut() {
+                let path_keys: Vec<String> = parameters
+                    .keys()
+                    .filter(|k| k.eq_ignore_ascii_case(crate::hive::SPARK_DATASOURCE_PATH_KEY))
+                    .cloned()
+                    .collect();
+                if path_keys.is_empty() && is_spark_datasource {
+                    parameters.insert(
+                        crate::hive::SPARK_DATASOURCE_PATH_KEY.to_string(),
+                        location.clone(),
+                    );
+                } else {
+                    for key in path_keys {
+                        parameters.insert(key, location.clone());
+                    }
+                }
+            } else if is_spark_datasource {
+                serde.parameters = Some(HashMap::from([(
+                    crate::hive::SPARK_DATASOURCE_PATH_KEY.to_string(),
+                    location.clone(),
+                )]));
             }
         }
         return Ok(());
@@ -467,6 +485,46 @@ mod tests {
         assert_eq!(
             iceberg_input.storage_descriptor().unwrap().location(),
             Some("file:///tmp/space%20here")
+        );
+
+        let mut delta_input = aws_sdk_glue::types::TableInput::builder()
+            .name("delta_t")
+            .storage_descriptor(
+                aws_sdk_glue::types::StorageDescriptor::builder()
+                    .location("s3://bucket/old")
+                    .serde_info(
+                        aws_sdk_glue::types::SerDeInfo::builder()
+                            .serialization_library(
+                                "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+                            )
+                            .build(),
+                    )
+                    .build(),
+            )
+            .set_parameters(Some(HashMap::from([(
+                crate::hive::SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
+                "delta".to_string(),
+            )])))
+            .build()
+            .unwrap();
+        super::apply_alter_table_input(
+            "default",
+            "delta_t",
+            &mut delta_input,
+            AlterTableOptions::SetLocation {
+                location: "s3://bucket/new".to_string(),
+            },
+        )
+        .unwrap();
+        let delta_sd = delta_input.storage_descriptor().unwrap();
+        assert_eq!(delta_sd.location(), Some("s3://bucket/new"));
+        assert_eq!(
+            delta_sd
+                .serde_info()
+                .and_then(|s| s.parameters())
+                .and_then(|p| p.get(crate::hive::SPARK_DATASOURCE_PATH_KEY))
+                .map(String::as_str),
+            Some("s3://bucket/new")
         );
     }
 }
