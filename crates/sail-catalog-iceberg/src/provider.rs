@@ -720,28 +720,40 @@ impl IcebergRestCatalogProvider {
         };
         let normalize = |raw: &str| -> String {
             let trimmed = raw.trim_end_matches('/');
-            if let Ok(url) = url::Url::parse(trimmed)
-                && url.scheme().eq_ignore_ascii_case("https")
-                && let Some(host) = url.host_str()
-                && let Some((account, suffix)) = host
-                    .strip_suffix(".dfs.fabric.microsoft.com")
-                    .map(|a| (a, "dfs.fabric.microsoft.com"))
-                    .or_else(|| {
-                        host.strip_suffix(".blob.fabric.microsoft.com")
-                            .map(|a| (a, "dfs.fabric.microsoft.com"))
-                    })
-                    .or_else(|| {
-                        host.strip_suffix(".dfs.core.windows.net")
-                            .map(|a| (a, "dfs.core.windows.net"))
-                    })
-                    .or_else(|| {
-                        host.strip_suffix(".blob.core.windows.net")
-                            .map(|a| (a, "dfs.core.windows.net"))
-                    })
-                && let Some(path) = url.path().strip_prefix('/')
-                && let Some((container, rest)) = path.split_once('/')
-            {
-                return format!("abfss://{container}@{account}.{suffix}/{rest}");
+            if let Ok(url) = url::Url::parse(trimmed) {
+                let scheme = url.scheme().to_ascii_lowercase();
+                if scheme == "https"
+                    && let Some(host) = url.host_str()
+                    && let Some((account, suffix)) = host
+                        .strip_suffix(".dfs.fabric.microsoft.com")
+                        .map(|a| (a, "dfs.fabric.microsoft.com"))
+                        .or_else(|| {
+                            host.strip_suffix(".blob.fabric.microsoft.com")
+                                .map(|a| (a, "dfs.fabric.microsoft.com"))
+                        })
+                        .or_else(|| {
+                            host.strip_suffix(".dfs.core.windows.net")
+                                .map(|a| (a, "dfs.core.windows.net"))
+                        })
+                        .or_else(|| {
+                            host.strip_suffix(".blob.core.windows.net")
+                                .map(|a| (a, "dfs.core.windows.net"))
+                        })
+                    && let Some(path) = url.path().strip_prefix('/')
+                    && let Some((container, rest)) = path.split_once('/')
+                {
+                    return format!("abfss://{container}@{account}.{suffix}/{rest}");
+                }
+                if matches!(scheme.as_str(), "s3a" | "s3n")
+                    && let Some(rest) = trimmed.get(url.scheme().len()..)
+                {
+                    return format!("s3{rest}");
+                }
+                if scheme == "abfs"
+                    && let Some(rest) = trimmed.get(url.scheme().len()..)
+                {
+                    return format!("abfss{rest}");
+                }
             }
             trimmed.to_string()
         };
@@ -4961,6 +4973,17 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, CatalogError::UnsupportedCapability(_)));
         assert!(err.to_string().contains("changed the table location"));
+
+        // Equivalent S3 scheme aliases (s3a:// vs s3://) must be accepted.
+        let mut alias_options = simple_create_table_options();
+        alias_options.is_write_precondition = true;
+        alias_options.location = Some("s3a://bucket/table/".to_string());
+        let status = ctx
+            .catalog
+            .create_table(&namespace, "table1", alias_options)
+            .await
+            .unwrap();
+        assert_eq!(status.name, "table1");
     }
 
     #[tokio::test]

@@ -1367,7 +1367,10 @@ pub(crate) async fn plan_iceberg_write(
     if preserve_input_partitions {
         builder = builder.preserve_input_partitions();
     }
-    if matches!(mode, PhysicalSinkMode::Overwrite) {
+    if is_deferred_create_replacement {
+        // Ensure commit fails if another writer published a snapshot after CreateTable.
+        builder = builder.with_expected_snapshot_id(Some(None));
+    } else if matches!(mode, PhysicalSinkMode::Overwrite) {
         // Keep the planned snapshot fixed so commit retries cannot overwrite concurrent writes.
         builder = builder.with_expected_snapshot_id(expected_snapshot_id);
     } else if matches!(mode, PhysicalSinkMode::OverwriteIf { .. }) {
@@ -2414,6 +2417,7 @@ mod tests {
             commit_exec.commit_target(),
             &crate::wap::SnapshotCommitTarget::default()
         );
+        assert_eq!(commit_exec.expected_snapshot_id(), Some(None));
 
         // Explicit branch target must be rejected just like ReplaceTable.
         let branch_node = IcebergWriteNode::new(
