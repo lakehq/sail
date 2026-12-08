@@ -860,12 +860,13 @@ struct SparkTableFormat {
 
 fn spark_table_format(table: &Table) -> Option<SparkTableFormat> {
     let provider = canonical_file_format(&table_provider_format(table.parameters())?);
-    if table_classification_format(table.parameters()).is_some_and(|c| c != provider) {
-        return None;
-    }
+    let placeholder = match table_classification_format(table.parameters()) {
+        Some(classification) if classification != provider => None,
+        _ => lazy_simple_placeholder(table.storage_descriptor()),
+    };
     Some(SparkTableFormat {
         provider,
-        placeholder: lazy_simple_placeholder(table.storage_descriptor()),
+        placeholder,
     })
 }
 

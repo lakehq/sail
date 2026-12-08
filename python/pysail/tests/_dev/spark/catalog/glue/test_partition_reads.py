@@ -1004,7 +1004,10 @@ def test_read_csv_rejects_unsupported_skip_header_line_count(spark, moto_endpoin
         spark.sql(f"DROP TABLE IF EXISTS test_db.{part_table_name}")
 
 
-def test_spark_parquet_partition_classification_with_sequencefile_descriptor(spark, moto_endpoint, tmp_path):
+@pytest.mark.parametrize("table_parameters", [{}, {"classification": "json"}], ids=["unclassified", "stale_table_hint"])
+def test_spark_parquet_partition_classification_with_sequencefile_descriptor(
+    spark, moto_endpoint, tmp_path, table_parameters
+):
     glue = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
     name = "classified_parquet_partition"
     part_dir = tmp_path / "p=1"
@@ -1015,7 +1018,7 @@ def test_spark_parquet_partition_classification_with_sequencefile_descriptor(spa
         TableInput={
             "Name": name,
             "TableType": "EXTERNAL_TABLE",
-            "Parameters": {"spark.sql.sources.provider": "parquet"},
+            "Parameters": {"spark.sql.sources.provider": "parquet", **table_parameters},
             "PartitionKeys": [{"Name": "p", "Type": "int"}],
             "StorageDescriptor": {
                 "Columns": [{"Name": "id", "Type": "bigint"}],
@@ -1033,7 +1036,7 @@ def test_spark_parquet_partition_classification_with_sequencefile_descriptor(spa
                 "Values": ["1"],
                 "Parameters": {"classification": "parquet"},
                 "StorageDescriptor": {
-                    "Location": part_dir.as_uri(),
+                    "Location": str(part_dir),
                     "InputFormat": "org.apache.hadoop.mapred.SequenceFileInputFormat",
                     "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat",
                     "SerdeInfo": {"SerializationLibrary": "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"},
