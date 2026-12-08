@@ -7,6 +7,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::object_store::ObjectStoreRegistry;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::prelude::{SessionConfig, SessionContext};
+use sail_cache::file_listing_cache::MokaFileListingCache;
 use sail_common::config::AppConfig;
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
@@ -15,7 +16,7 @@ use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
 use sail_delta_lake::session_extension::DeltaTableCache;
 use sail_object_store::{DynamicObjectStoreRegistry, VendedObjectStores, VendedRegistryTarget};
 
-use crate::runtime::RuntimeEnvFactory;
+use crate::runtime::{RegisteredSessionRuntime, RuntimeEnvFactory};
 use crate::session_factory::SessionFactory;
 
 pub struct WorkerSessionFactory {
@@ -40,6 +41,7 @@ impl WorkerSessionFactory {
         config: &AppConfig,
         runtime: &RuntimeHandle,
         base_runtime: &Arc<RuntimeEnv>,
+        file_listing_cache: Option<Arc<MokaFileListingCache>>,
     ) -> Result<SessionContext> {
         let registry = Arc::new(DynamicObjectStoreRegistry::new(runtime.clone()));
         let multipart = {
@@ -56,6 +58,7 @@ impl WorkerSessionFactory {
             runtime,
             runtime_env,
             Some(multipart),
+            file_listing_cache,
             VendedRegistryTarget::Dynamic(registry),
         ))
     }
@@ -65,6 +68,7 @@ impl WorkerSessionFactory {
         runtime: &RuntimeHandle,
         runtime_env: Arc<RuntimeEnv>,
         multipart: Option<Arc<MultipartStoreProvider>>,
+        file_listing_cache: Option<Arc<MokaFileListingCache>>,
         registry_target: VendedRegistryTarget,
     ) -> SessionContext {
         // We still add default features for the worker session
@@ -86,6 +90,9 @@ impl WorkerSessionFactory {
         if let Some(multipart) = multipart {
             config.set_extension(multipart);
         }
+        if let Some(cache) = file_listing_cache {
+            config.set_extension(cache);
+        }
         // Tasks run with the options of the driver session, so only the options that stay
         // worker-local are set here (see `create_job_context_with_storage` in `sail-execution`).
         config.options_mut().execution.spill_compression =
@@ -106,13 +113,18 @@ impl WorkerSessionFactory {
 
 impl SessionFactory<()> for WorkerSessionFactory {
     fn create(&mut self, _info: ()) -> Result<SessionContext> {
-        let (runtime_env, multipart, registry_target) =
-            self.runtime_env.create_with_registry(Ok)?;
+        let RegisteredSessionRuntime {
+            runtime_env,
+            multipart,
+            file_listing_cache,
+            registry_target,
+        } = self.runtime_env.create_with_registry(Ok)?;
         Ok(Self::build_session(
             &self.config,
             self.runtime_env.runtime(),
             runtime_env,
             multipart,
+            file_listing_cache,
             registry_target,
         ))
     }

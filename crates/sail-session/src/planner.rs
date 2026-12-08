@@ -1902,8 +1902,12 @@ mod tests {
 
         let config = AppConfig::load().map_err(|e| internal_datafusion_err!("{e}"))?;
         let mut factory = RuntimeEnvFactory::new(Arc::new(config), RuntimeHandle::current());
-        let (runtime_env, multipart) = factory.create(Ok)?;
-        let config = SessionConfig::new().with_extension(multipart);
+        let session_runtime = factory.create(Ok)?;
+        let runtime_env = session_runtime.runtime_env;
+        let mut config = SessionConfig::new().with_extension(session_runtime.multipart);
+        if let Some(cache) = session_runtime.file_listing_cache {
+            config = config.with_extension(cache);
+        }
         let (display, context) = write_range_in_session(
             config,
             Arc::clone(&runtime_env),

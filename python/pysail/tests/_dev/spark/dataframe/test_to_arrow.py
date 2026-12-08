@@ -2,13 +2,11 @@
 
 """Arrow conversion parity for `DataFrame.toArrow()`.
 
-These assertions cannot live in a `.feature` file: `Then query schema` compares Spark's
-`treeString`, which says nothing about the Arrow type a column is materialised as. The
-Spark type and the Arrow type are two separate mappings, and they can drift apart
-independently — a column can have the right `treeString` and the wrong Arrow type.
-
-Every expected value here was measured against Spark JVM 4.2.0 with
-`spark.sql.session.timeZone = UTC` and `spark.sql.timeType.enabled = true`.
+General SQL datatype coverage for `DataFrame.toArrow()` lives in
+`features/to_arrow.feature`. This module keeps focused Python-API assertions
+(such as `describe()` / `summary()`) and targeted parity/xfail checks measured
+against Spark JVM 4.2.0 with `spark.sql.session.timeZone = UTC` and
+`spark.sql.timeType.enabled = true`.
 """
 
 import contextlib
@@ -109,3 +107,25 @@ def test_to_arrow_rejects_year_month_interval(arrow_spark):
 def test_to_arrow_struct_field_nullability(arrow_spark):
     table = arrow_spark.sql("SELECT named_struct('a',1,'b',CAST(NULL AS INT)) AS c").toArrow()
     assert str(table.schema.field(0).type) == "struct<a: int32 not null, b: int32>"
+
+
+def test_to_arrow_describe_and_summary_decimal_38_2(arrow_spark):
+    """`describe()` and `summary()` on `DECIMAL(38, 2)` convert cleanly via `toArrow()`."""
+    df = arrow_spark.sql("SELECT CAST(v AS DECIMAL(38, 2)) AS v FROM VALUES (1.00), (2.00), (3.00) AS t(v)")
+    describe_table = df.describe("v").toArrow()
+    describe_map = dict(
+        zip(describe_table.column("summary").to_pylist(), describe_table.column("v").to_pylist(), strict=True)
+    )
+    assert describe_map["count"] == "3"
+    assert describe_map["mean"] == "2.000000"
+
+    summary_table = df.summary("count", "mean", "min", "max").toArrow()
+    summary_map = dict(
+        zip(summary_table.column("summary").to_pylist(), summary_table.column("v").to_pylist(), strict=True)
+    )
+    assert summary_map == {
+        "count": "3",
+        "mean": "2.000000",
+        "min": "1.00",
+        "max": "3.00",
+    }

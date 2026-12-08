@@ -38,6 +38,7 @@ use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::listing::commit::FileWriteCommitExec;
 use sail_data_source::listing::delete::FileDeleteExec;
+use sail_data_source::listing::staged_commit::StagedFileWriteCommitExec;
 use sail_delta_lake::physical_plan::DeltaCommitExec;
 use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergProcedureExec};
 use sail_physical_plan::barrier::BarrierExec;
@@ -318,8 +319,10 @@ fn ensure_worker_input_for_driver_commit(
                 plan.downcast_ref::<sail_delta_lake::physical_plan::DeltaMaintenanceExec>()
             {
                 procedure.input()
+            } else if let Some(commit) = plan.downcast_ref::<FileWriteCommitExec>() {
+                Some(commit.input())
             } else {
-                plan.downcast_ref::<FileWriteCommitExec>()
+                plan.downcast_ref::<StagedFileWriteCommitExec>()
                     .map(|commit| commit.input())
             };
             let Some(input) = input else {
@@ -1348,6 +1351,7 @@ fn is_driver_stage_node(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<IcebergCommitExec>()
         || plan.is::<RemoteCheckpointCommitExec>()
         || plan.is::<FileWriteCommitExec>()
+        || plan.is::<StagedFileWriteCommitExec>()
 }
 
 fn is_coordinator_lake_procedure(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -4355,5 +4359,50 @@ mod tests {
         );
         let others = &stages[..stages.len() - 1];
         assert_eq!(others.iter().flatten().collect::<Vec<_>>(), [&(true, true)]);
+    }
+
+    #[test]
+    fn test_barrier_keeps_staged_commit_in_same_driver_stage() {
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use object_store::path::Path;
+        use sail_catalog::command::CatalogCommand;
+        use sail_data_source::listing::commit::FileWriteOverwriteMode;
+        use sail_data_source::listing::staged_commit::{
+            StagedFileWriteCommitExec, StagedFileWriteExec,
+        };
+
+        let store_url = ObjectStoreUrl::parse("memory://test").unwrap();
+        let table_path = Path::from("tbl");
+        let write_id = uuid::Uuid::new_v4();
+        let precondition: Arc<dyn ExecutionPlan> = Arc::new(CatalogCommandExec::new(
+            CatalogCommand::CurrentCatalog,
+            Arc::new(Schema::empty()),
+        ));
+        let staged_writer: Arc<dyn ExecutionPlan> = Arc::new(StagedFileWriteExec::new(
+            empty_plan(),
+            store_url.clone(),
+            Path::from("tbl/._sail_staging_test"),
+        ));
+        let commit: Arc<dyn ExecutionPlan> = Arc::new(StagedFileWriteCommitExec::new(
+            staged_writer,
+            store_url,
+            table_path,
+            write_id,
+            FileWriteOverwriteMode::Full,
+            None,
+        ));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(BarrierExec::new(vec![precondition], commit));
+        let graph = JobGraph::try_new(plan, flight_shuffle_options()).unwrap();
+        let final_stage = graph.stages().last().unwrap();
+        assert_eq!(final_stage.placement, TaskPlacement::Driver);
+        #[expect(clippy::expect_used)]
+        let barrier = final_stage
+            .plan
+            .downcast_ref::<BarrierExec>()
+            .expect("final driver stage should contain BarrierExec");
+        assert!(
+            barrier.plan().is::<StagedFileWriteCommitExec>(),
+            "StagedFileWriteCommitExec must remain inside the BarrierExec driver stage"
+        );
     }
 }

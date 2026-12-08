@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import boto3
 import pytest
 
+from pysail.testing.spark.session import patch_spark_connect_session
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 
 if TYPE_CHECKING:
@@ -758,6 +759,7 @@ def test_dynamic_partition_overwrite_glue_catalog(
         parts = [f"p{i}" for i in range(writers)]
         for part in parts:
             session = ConnectSparkSession.builder.remote(remote).create()
+            patch_spark_connect_session(session)
             try:
                 df = session.range(20).withColumn("part", F.lit(part))
                 df.writeTo(table).overwritePartitions()

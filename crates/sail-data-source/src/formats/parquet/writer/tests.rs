@@ -7,12 +7,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray,
-    FixedSizeBinaryArray, FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array,
-    Int64Builder, IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray,
-    LargeListArray, LargeListViewArray, ListArray, ListViewArray, MapArray, MapBuilder, NullArray,
-    PrimitiveArray, RecordBatch, RecordBatchOptions, RunArray, StringArray, StringBuilder,
-    StringViewArray, StructArray, UInt32Array, UnionArray, make_array, new_null_array,
+    Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray, Decimal128Array,
+    DictionaryArray, DurationNanosecondArray, FixedSizeBinaryArray, FixedSizeListArray,
+    Float32Array, Float64Array, Int32Array, Int64Array, Int64Builder, IntervalDayTimeArray,
+    IntervalMonthDayNanoArray, IntervalYearMonthArray, LargeListArray, LargeListViewArray,
+    ListArray, ListViewArray, MapArray, MapBuilder, NullArray, PrimitiveArray, RecordBatch,
+    RecordBatchOptions, RunArray, StringArray, StringBuilder, StringViewArray, StructArray,
+    UInt32Array, UnionArray, make_array, new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{SortOptions, can_cast_types, cast, concat, concat_batches, take};
@@ -24,7 +25,6 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::config::ConfigOptions;
-use datafusion::datasource::listing::helpers::pruned_partition_list;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
@@ -88,6 +88,7 @@ use crate::formats::parquet::writer::task::{
 use crate::listing::commit::{
     FileWriteCommitExec, WRITER_OUTPUT_BATCH_ROWS, WriterOutputs, writer_output_schema,
 };
+use crate::listing::helpers::pruned_partition_list;
 use crate::listing::partition_write::is_string_partition_key;
 use crate::listing::staging::{Publisher, StagedFile, StagedUpload};
 use crate::listing::testing::{FaultStore, Mode};
@@ -106,6 +107,8 @@ fn test_task(store: Arc<dyn ObjectStore>, partition: usize) -> ParquetWriteTask 
         partitions: TASK_PARTITIONS.max(partition + 1),
         file_suffix: ".parquet".to_string(),
         partition_columns: vec![],
+        partition_time_zone: None,
+        partition_ansi_mode: true,
         options: TableParquetOptions::default(),
         ordering: None,
         write_sorting_columns: false,
@@ -1351,13 +1354,20 @@ fn check_rows_by_key(
     let mut expected: BTreeMap<Vec<Option<String>>, Vec<String>> = BTreeMap::new();
     for batch in batches {
         let schema = batch.schema();
-        // A date with milliseconds is in the directory of its day.
+        // A date with milliseconds is in the directory of its UTC calendar day.
         let keys = partition_columns
             .iter()
             .map(|name| {
                 let column = batch.column(schema.index_of(name)?);
                 match column.data_type() {
-                    DataType::Date64 => Ok(cast(column, &DataType::Date32)?),
+                    DataType::Date64 => {
+                        let ms = column.as_primitive::<datafusion::arrow::datatypes::Date64Type>();
+                        let days: Int32Array = ms
+                            .iter()
+                            .map(|v| v.map(|ms| ms.div_euclid(86_400_000) as i32))
+                            .collect();
+                        Ok(cast(&days, &DataType::Date32)?)
+                    }
                     _ => Ok(Arc::clone(column)),
                 }
             })
@@ -1379,7 +1389,9 @@ fn check_rows_by_key(
                         true => Ok(None),
                         false => {
                             let value = array_value_to_string(column, row)?;
-                            if is_string_partition_key(column.data_type()) && value.is_empty() {
+                            if (is_string_partition_key(column.data_type()) && value.is_empty())
+                                || value == "__HIVE_DEFAULT_PARTITION__"
+                            {
                                 Ok(None)
                             } else {
                                 Ok(Some(value))
@@ -1447,16 +1459,21 @@ async fn test_partition_directory_name_has_the_column_name() -> Result<()> {
     run_task(task, &schema, vec![batch]).await?;
     let actual = read_directories(store.as_ref()).await?;
     let directories: Vec<_> = actual.into_keys().collect();
-    assert_eq!(directories, vec!["table/k %C3%A9%23==a:b"]);
+    let expected = if cfg!(windows) {
+        "table/k%20\u{e9}%23%3D=a%3Ab"
+    } else {
+        "table/k \u{e9}%23%3D=a%3Ab"
+    };
+    assert_eq!(directories, vec![expected]);
     Ok(())
 }
 
-/// The directories have the names that the file sink of DataFusion gives them
-/// for the files of the other formats: the name of the column and the value
-/// are a part of a path of the object store, which escapes the characters
-/// that are not valid in a path and the characters outside ASCII.
+/// Partition directories follow Spark's `ExternalCatalogUtils.getPartitionPathString`:
+/// empty strings and missing values map to `__HIVE_DEFAULT_PARTITION__`, Spark's ASCII
+/// escape set is `%XX`-encoded on column names and values, and non-ASCII Unicode is kept verbatim.
 #[tokio::test]
 async fn test_partition_directory_names() -> Result<()> {
+    let space = if cfg!(windows) { "%20" } else { " " };
     let strings = StringArray::from(vec![
         Some("a"),
         Some(""),
@@ -1469,42 +1486,68 @@ async fn test_partition_directory_names() -> Result<()> {
         Some("\u{65e5}\u{672c}"),
         Some("it's: \"{a}[b]^c\\d\"#?*"),
         Some("<y>|`~}"),
-        Some("\u{0}\u{1}\t\n\u{1f}\u{7f}"),
+        Some("\u{1}\t\n\u{1f}\u{7f}"),
         Some("a"),
     ]);
-    // The row without a value or with an empty string is in the default partition.
-    let expected_strings = vec![
-        "table/p=%00%01%09%0A%1F%7F",
-        "table/p=%3Cy%3E%7C%60%7E%7D",
-        "table/p=%E6%97%A5%E6%9C%AC",
-        "table/p=50%25",
-        "table/p=__HIVE_DEFAULT_PARTITION__",
-        "table/p=a",
-        "table/p=a%2Fb",
-        "table/p=h%C3%A9llo",
-        "table/p=it's: %22%7Ba%7D%5Bb%5D%5Ec%5Cd%22%23%3F%2A",
-        "table/p=sp ace",
-        "table/p=x=y",
+    let mut expected = vec![
+        "table/p=%01%09%0A%1F%7F".to_string(),
+        "table/p=50%25".to_string(),
+        if cfg!(windows) {
+            "table/p=%3Cy%3E%7C`~}".to_string()
+        } else {
+            "table/p=<y>|`~}".to_string()
+        },
+        "table/p=__HIVE_DEFAULT_PARTITION__".to_string(),
+        "table/p=a".to_string(),
+        "table/p=a%2Fb".to_string(),
+        "table/p=h\u{e9}llo".to_string(),
+        format!("table/p=it%27s%3A{space}%22%7Ba}}%5Bb%5D%5Ec%5Cd%22%23%3F%2A"),
+        format!("table/p=sp{space}ace"),
+        "table/p=x%3Dy".to_string(),
+        "table/p=\u{65e5}\u{672c}".to_string(),
     ];
+    expected.sort();
     for data_type in [
         DataType::Utf8,
         DataType::LargeUtf8,
         DataType::Utf8View,
         DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
-    ] {
-        let directories = partition_directories(cast(&strings, &data_type)?).await?;
-        assert_eq!(directories, expected_strings, "{data_type}");
-    }
-    let mut expected_binary = vec!["table/p="];
-    expected_binary.extend(expected_strings);
-    for data_type in [
         DataType::Binary,
         DataType::LargeBinary,
         DataType::BinaryView,
     ] {
         let directories = partition_directories(cast(&strings, &data_type)?).await?;
-        assert_eq!(directories, expected_binary, "{data_type}");
+        assert_eq!(directories, expected, "{data_type}");
     }
+
+    let fixed_bin: ArrayRef = Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        [Some(b"a:b".as_slice()), None, Some(b"x=y".as_slice())].into_iter(),
+        3,
+    )?);
+    assert_eq!(
+        partition_directories(fixed_bin).await?,
+        vec![
+            "table/p=__HIVE_DEFAULT_PARTITION__",
+            "table/p=a%3Ab",
+            "table/p=x%3Dy",
+        ]
+    );
+
+    let mixed_sign = IntervalDayTimeArray::from(vec![
+        IntervalDayTime::new(1, -1),
+        IntervalDayTime::new(1, 1),
+    ]);
+    assert_eq!(
+        partition_directories(Arc::new(mixed_sign)).await?,
+        vec![
+            format!(
+                "table/p=INTERVAL{space}%270{space}23%3A59%3A59.999%27{space}DAY{space}TO{space}SECOND"
+            ),
+            format!(
+                "table/p=INTERVAL{space}%271{space}00%3A00%3A00.001%27{space}DAY{space}TO{space}SECOND"
+            ),
+        ]
+    );
 
     let booleans = BooleanArray::from(vec![Some(true), None, Some(false)]);
     assert_eq!(
@@ -1517,12 +1560,21 @@ async fn test_partition_directory_names() -> Result<()> {
     );
 
     let integers = Int64Array::from(vec![Some(1), None, Some(0), Some(-3), Some(100), Some(1)]);
-    let names = |names: [&str; 4]| -> Vec<String> {
+    let names = |names: &[&str]| -> Vec<String> {
         let mut names: Vec<_> = names.iter().map(|x| format!("table/p={x}")).collect();
         names.push("table/p=__HIVE_DEFAULT_PARTITION__".to_string());
+        names.sort();
         names
     };
-    let plain = names(["-3", "0", "1", "100"]);
+    let plain = names(&["-3", "0", "1", "100"]);
+    let ts_sec_0 = format!("1969-12-31{space}23%3A59%3A57");
+    let ts_sec_1 = format!("1970-01-01{space}00%3A00%3A00");
+    let ts_sec_2 = format!("1970-01-01{space}00%3A00%3A01");
+    let ts_sec_3 = format!("1970-01-01{space}00%3A01%3A40");
+    let ts_us_0 = format!("1969-12-31{space}23%3A59%3A59.999997");
+    let ts_us_1 = format!("1970-01-01{space}00%3A00%3A00");
+    let ts_us_2 = format!("1970-01-01{space}00%3A00%3A00.000001");
+    let ts_us_3 = format!("1970-01-01{space}00%3A00%3A00.0001");
     for (data_type, expected) in [
         (DataType::Int8, plain.clone()),
         (DataType::Int16, plain.clone()),
@@ -1534,40 +1586,28 @@ async fn test_partition_directory_names() -> Result<()> {
         ),
         (
             DataType::Decimal32(9, 2),
-            names(["-3.00", "0.00", "1.00", "100.00"]),
+            names(&["-3.00", "0.00", "1.00", "100.00"]),
         ),
         (
             DataType::Decimal64(18, 1),
-            names(["-3.0", "0.0", "1.0", "100.0"]),
+            names(&["-3.0", "0.0", "1.0", "100.0"]),
         ),
         (
             DataType::Decimal128(10, 2),
-            names(["-3.00", "0.00", "1.00", "100.00"]),
+            names(&["-3.00", "0.00", "1.00", "100.00"]),
         ),
         (DataType::Decimal256(40, 0), plain.clone()),
         (
             DataType::Timestamp(TimeUnit::Second, None),
-            names([
-                "1969-12-31T23:59:57",
-                "1970-01-01T00:00:00",
-                "1970-01-01T00:00:01",
-                "1970-01-01T00:01:40",
-            ]),
+            names(&[&ts_sec_0, &ts_sec_1, &ts_sec_2, &ts_sec_3]),
         ),
         (
             DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            names([
-                "1969-12-31T23:59:59.999997Z",
-                "1970-01-01T00:00:00.000001Z",
-                "1970-01-01T00:00:00.000100Z",
-                "1970-01-01T00:00:00Z",
-            ]),
+            names(&[&ts_us_0, &ts_us_1, &ts_us_2, &ts_us_3]),
         ),
-        // The values of a dictionary are written as their cast to a string,
-        // also the floating-point values.
         (
             DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64)),
-            names(["-3.0", "0.0", "1.0", "100.0"]),
+            names(&["-3.0", "0.0", "1.0", "100.0"]),
         ),
     ] {
         let directories = partition_directories(cast(&integers, &data_type)?).await?;
@@ -1608,14 +1648,14 @@ async fn test_partition_directory_names() -> Result<()> {
         assert_eq!(
             directories,
             vec![
-                "table/p=-0",
-                "table/p=-inf",
-                "table/p=0",
+                "table/p=-0.0",
+                "table/p=-Infinity",
+                "table/p=0.0",
                 "table/p=1.5",
-                "table/p=100",
+                "table/p=100.0",
+                "table/p=Infinity",
                 "table/p=NaN",
                 "table/p=__HIVE_DEFAULT_PARTITION__",
-                "table/p=inf",
             ],
             "{data_type}"
         );
@@ -1631,12 +1671,11 @@ async fn test_partition_directory_names() -> Result<()> {
             "table/p=__HIVE_DEFAULT_PARTITION__",
         ]
     );
-    // The time of day is dropped by a division that rounds towards zero,
-    // so the last value is in the directory of the first day.
     let milliseconds = Int64Array::from(vec![Some(0), None, Some(1641600000123), Some(-1)]);
     assert_eq!(
         partition_directories(cast(&milliseconds, &DataType::Date64)?).await?,
         vec![
+            "table/p=1969-12-31",
             "table/p=1970-01-01",
             "table/p=2022-01-08",
             "table/p=__HIVE_DEFAULT_PARTITION__"
@@ -1657,14 +1696,15 @@ async fn test_partition_values_with_the_same_directory_name() -> Result<()> {
         (
             Arc::new(StringArray::from(vec![
                 Some("__HIVE_DEFAULT_PARTITION__"),
+                Some(""),
                 Some("a"),
                 None,
             ])) as ArrayRef,
-            vec![(name("__HIVE_DEFAULT_PARTITION__"), 2), (name("a"), 1)],
+            vec![(name("__HIVE_DEFAULT_PARTITION__"), 3), (name("a"), 1)],
         ),
         (
             Arc::new(Float64Array::from(vec![f64::NAN, 1.0, -f64::NAN])) as ArrayRef,
-            vec![(name("1"), 1), (name("NaN"), 2)],
+            vec![(name("1.0"), 1), (name("NaN"), 2)],
         ),
         (
             cast(
@@ -1968,7 +2008,7 @@ async fn test_partition_rows_are_in_the_directory_of_their_value() -> Result<()>
                 "{message}"
             );
             // A row with the default value of the type is written to the directory
-            // of that value, which is not the default partition.
+            // of that value, or the default partition for empty strings and bytes.
             check_rows_by_key(&write_partitioned(&schema, &filled).await?, &filled, &["p"])?;
             let default_rows = expected
                 .get("table/p=__HIVE_DEFAULT_PARTITION__")
@@ -2055,10 +2095,18 @@ async fn test_partition_column_type_not_supported() -> Result<()> {
     for data_type in [
         DataType::Struct(vec![Field::new("a", DataType::Int64, true)].into()),
         DataType::Map(Arc::new(entries), false),
-        DataType::FixedSizeBinary(2),
+        DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true))),
+        DataType::FixedSizeList(Arc::new(Field::new_list_field(DataType::Int64, true)), 2),
+        DataType::ListView(Arc::new(Field::new_list_field(DataType::Int64, true))),
+        DataType::Union(
+            UnionFields::from_iter([(0, Arc::new(Field::new("a", DataType::Int64, true)))]),
+            UnionMode::Sparse,
+        ),
         DataType::Dictionary(
             Box::new(DataType::Int32),
-            Box::new(DataType::FixedSizeBinary(2)),
+            Box::new(DataType::Struct(
+                vec![Field::new("a", DataType::Int64, true)].into(),
+            )),
         ),
     ] {
         let schema = Arc::new(Schema::new(vec![
@@ -2198,7 +2246,51 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
             &Int32Array::from(vec![Some(0), None, Some(19000), Some(-1)]),
             &DataType::Date32,
         )?,
-        Arc::new(Float64Array::from(vec![Some(0.0), None, Some(1.5)])),
+        Arc::new(Float64Array::from(vec![
+            Some(0.0),
+            None,
+            Some(1.5),
+            Some(1.0e20),
+            Some(f64::INFINITY),
+        ])),
+        cast(
+            &Int64Array::from(vec![Some(-1_500_000), None, Some(0), Some(1_500_000)]),
+            &DataType::Timestamp(TimeUnit::Microsecond, None),
+        )?,
+        cast(
+            &Int64Array::from(vec![Some(-1_500), None, Some(0), Some(1_500)]),
+            &DataType::Timestamp(TimeUnit::Millisecond, Some("+08:00".into())),
+        )?,
+        cast(
+            &Int64Array::from(vec![Some(0), None, Some(36_775_038_194)]),
+            &DataType::Time64(TimeUnit::Microsecond),
+        )?,
+        cast(
+            &Int64Array::from(vec![Some(-305), None, Some(0), Some(150)]),
+            &DataType::Decimal128(10, 2),
+        )?,
+        Arc::new(
+            Decimal128Array::from(vec![Some(-305), None, Some(0), Some(150)])
+                .with_precision_and_scale(38, -2)?,
+        ),
+        Arc::new(DurationNanosecondArray::from(vec![
+            Some(-1_500),
+            Some(-500),
+            None,
+            Some(0),
+            Some(500),
+            Some(123_456_789),
+        ])),
+        Arc::new(BinaryArray::from(vec![
+            Some(b"a:b".as_slice()),
+            None,
+            Some(b"".as_slice()),
+            Some("h\u{e9}llo".as_bytes()),
+        ])),
+        Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some(b"a:b".as_slice()), None, Some(b"x=y".as_slice())].into_iter(),
+            3,
+        )?),
     ];
     for data_type in [
         DataType::Utf8,
@@ -2218,22 +2310,32 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
     }
     for values in cases {
         let data_type = values.data_type().clone();
-        // The values of a dictionary are read as strings.
+        // The values of a dictionary are read as their value type.
         let (read_type, values_read) = match &data_type {
             DataType::Dictionary(_, value_type) => {
                 (value_type.as_ref().clone(), cast(&values, value_type)?)
             }
+            // Spark reads a BINARY partition directly from the directory text.
+            DataType::Binary => (
+                DataType::Binary,
+                Arc::new(BinaryArray::from(vec![
+                    Some(b"a%3Ab".as_slice()),
+                    None,
+                    None,
+                    Some("héllo".as_bytes()),
+                ])) as ArrayRef,
+            ),
             _ => (data_type.clone(), Arc::clone(&values)),
         };
         let nulls = values.logical_nulls();
         let schema = Arc::new(Schema::new(vec![
-            Field::new("p", data_type.clone(), true),
+            Field::new("p=1:2", data_type.clone(), true),
             Field::new("v", DataType::Int64, true),
         ]));
         let v: ArrayRef = Arc::new(Int64Array::from_iter_values(0..values.len() as i64));
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values, v])?;
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let task = partition_task(Arc::clone(&store), 0, &["p"]);
+        let task = partition_task(Arc::clone(&store), 0, &["p=1:2"]);
         run_task(task, &schema, vec![batch.clone()]).await?;
 
         let state = SessionContext::new().state();
@@ -2242,8 +2344,7 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
             store.as_ref(),
             &ListingTableUrl::parse("memory:///table/")?,
             &[],
-            "",
-            &[("p".to_string(), read_type.clone())],
+            &[("p=1:2".to_string(), read_type.clone())],
         )
         .await?
         .try_collect()
@@ -2265,16 +2366,21 @@ async fn test_partition_values_are_read_back_from_directories() -> Result<()> {
                 let value = match nulls.as_ref().is_some_and(|x| x.is_null(i)) {
                     true => ScalarValue::try_new_null(&read_type)?,
                     false => {
-                        let value = ScalarValue::try_from_array(&values_read, i)?;
-                        match &value {
-                            ScalarValue::Utf8(Some(s))
-                            | ScalarValue::LargeUtf8(Some(s))
-                            | ScalarValue::Utf8View(Some(s))
-                                if s.is_empty() =>
-                            {
-                                ScalarValue::try_new_null(&read_type)?
-                            }
-                            _ => value,
+                        let scalar = ScalarValue::try_from_array(&values_read, i)?;
+                        let is_empty_str_or_bin =
+                            scalar.try_as_str().flatten().is_some_and(str::is_empty)
+                                || matches!(
+                                    &scalar,
+                                    ScalarValue::Binary(Some(b))
+                                        | ScalarValue::LargeBinary(Some(b))
+                                        | ScalarValue::BinaryView(Some(b))
+                                        | ScalarValue::FixedSizeBinary(_, Some(b))
+                                        if b.is_empty()
+                                );
+                        if is_empty_str_or_bin {
+                            ScalarValue::try_new_null(&read_type)?
+                        } else {
+                            scalar
                         }
                     }
                 };
@@ -2326,7 +2432,7 @@ async fn test_partition_null_is_in_default_partition() -> Result<()> {
         values.sort();
         rows.push((file, values));
     }
-    // The rows without a value or with an empty string are in the default partition.
+    // Both missing values and empty strings map to `__HIVE_DEFAULT_PARTITION__`.
     let default = "__HIVE_DEFAULT_PARTITION__";
     let name = format!("part-00000-{WRITE_ID}.c000.parquet");
     assert_eq!(
@@ -8301,7 +8407,7 @@ async fn test_partition_colliding_directory_values_keep_input_ordering() -> Resu
                 Some(-f32::NAN),
             ])),
             vec![
-                (file_name("1", 0), vec![0]),
+                (file_name("1.0", 0), vec![0]),
                 (file_name("NaN", 0), vec![1, 2, 3, 4]),
             ],
         ),
@@ -8314,7 +8420,7 @@ async fn test_partition_colliding_directory_values_keep_input_ordering() -> Resu
                 Some(-f64::NAN),
             ])),
             vec![
-                (file_name("1", 0), vec![0]),
+                (file_name("1.0", 0), vec![0]),
                 (file_name("NaN", 0), vec![1, 2, 3, 4]),
             ],
         ),

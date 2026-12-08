@@ -12,7 +12,7 @@ use datafusion_expr::{
     Projection, ScalarUDF, col, lit, when,
 };
 use sail_catalog::command::CatalogCommand;
-use sail_catalog::error::CatalogError;
+use sail_catalog::error::{CatalogError, CatalogObject};
 use sail_catalog::lakehouse::{LakehouseCapability, LakehouseCreateRequest};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
@@ -20,6 +20,7 @@ use sail_catalog::provider::{
     PartitionTransform,
 };
 use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableSort, LakehouseExecutionContext, LakehouseOperation,
     TableAccessCleanupGuard, TableColumnStatus, TableKind,
@@ -28,7 +29,8 @@ use sail_common_datafusion::column_features::{
     ColumnFeatures, ColumnFeaturesBuilder, SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY,
 };
 use sail_common_datafusion::datasource::{
-    BucketBy, DataSourceRegistry, OptionLayer, SinkInfo, SinkMode, SourceInfo, find_path_in_options,
+    BucketBy, CatalogFileCommit, DataSourceRegistry, OptionLayer, SinkInfo, SinkMode, SourceInfo,
+    find_path_in_options,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::logical_expr::ExprWithSource;
@@ -36,7 +38,8 @@ use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::session::job::AccessCleanupNode;
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_data_source::parse_absolute_directory_url;
+use sail_data_source::listing::format_partition_scalar_value;
+use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_logical_plan::barrier::BarrierNode;
@@ -333,12 +336,14 @@ impl PlanResolver<'_> {
             return Err(PlanError::todo("CLUSTER BY for write"));
         }
         let input_schema = input.schema().inner().clone();
-        let use_session_overwrite_mode = self.config.dynamic_partition_overwrite
-            && (matches!(mode, WriteMode::Truncate)
-                || matches!(
-                    (&target, &mode),
-                    (WriteTarget::DataSource, WriteMode::Replace { .. })
-                ));
+        let is_data_source_target = matches!(target, WriteTarget::DataSource);
+        let is_overwrite_candidate = matches!(mode, WriteMode::Truncate)
+            || matches!(
+                (&target, &mode),
+                (WriteTarget::DataSource, WriteMode::Replace { .. })
+            );
+        let use_session_overwrite_mode =
+            self.config.dynamic_partition_overwrite && is_overwrite_candidate;
         let mut write_format = format.unwrap_or_default();
         let mut sink_info = SinkInfo {
             input: input.clone(),
@@ -357,11 +362,18 @@ impl PlanResolver<'_> {
                 .collect(),
             lakehouse_table: None,
             snapshot_pins: None,
+            overwrite_static_partition: vec![],
+            catalog_commit: None,
         };
         let mut preconditions = vec![];
         let mut skip_preconditions_on_empty_exec = false;
         let mut table_replacement = None;
         let mut access_cleanups = TableAccessCleanupGuard::default();
+        let mut target_catalog_table: Option<Vec<String>> = None;
+        let mut is_existing_catalog_table = false;
+        let mut listing_static_values = vec![];
+        let mut static_overwrite = false;
+        let mut deferred_replace_table_json: Option<String> = None;
         match target {
             WriteTarget::DataSource => {
                 if !table_properties.is_empty() {
@@ -372,6 +384,11 @@ impl PlanResolver<'_> {
                 if write_format.is_empty() {
                     write_format = self.config.default_table_file_format.clone();
                 }
+                sink_info.partition_by = Self::resolve_partition_columns_against_schema(
+                    sink_info.partition_by,
+                    input_schema.as_ref(),
+                    self.config.case_sensitive,
+                )?;
                 let should_rewrite_existing_delta_table_features =
                     !(matches!(&mode, WriteMode::ErrorIfExists | WriteMode::IgnoreIfExists)
                         || matches!(&mode, WriteMode::Replace { .. })
@@ -493,6 +510,18 @@ impl PlanResolver<'_> {
                     ));
                 }
                 if let Some(info) = info.as_ref().filter(|_| use_existing) {
+                    is_existing_catalog_table = true;
+                    target_catalog_table = Some(info.catalog_table.clone().unwrap_or_else(|| {
+                        table
+                            .parts()
+                            .iter()
+                            .map(|part| part.as_ref().to_string())
+                            .collect()
+                    }));
+                    let registry = self.ctx.extension::<DataSourceRegistry>()?;
+                    let is_listing_table = registry
+                        .get_data_source_if_registered(&info.format)?
+                        .is_some_and(|source| source.supports_registered_partitions());
                     let static_values = self
                         .resolve_insert_partition(insert_partition, info, state)
                         .await?;
@@ -503,7 +532,28 @@ impl PlanResolver<'_> {
                             info,
                             &static_values,
                         )?;
-                        if matches!(mode, WriteMode::Truncate) && !use_session_overwrite_mode {
+                        if is_listing_table {
+                            static_overwrite = matches!(mode, WriteMode::Truncate);
+                            for field in &info.partition_by {
+                                if let Some(value) = static_values.get(&field.column) {
+                                    let column = info
+                                        .columns
+                                        .iter()
+                                        .find(|col| col.name == field.column)
+                                        .ok_or_else(|| {
+                                            PlanError::internal(format!(
+                                                "partition column missing from table schema: {}",
+                                                field.column
+                                            ))
+                                        })?;
+                                    listing_static_values
+                                        .push(Some((column.field(), value.clone())));
+                                } else {
+                                    listing_static_values.push(None);
+                                }
+                            }
+                        } else if matches!(mode, WriteMode::Truncate) && !use_session_overwrite_mode
+                        {
                             partition_predicate = Self::static_partition_predicate(static_values);
                         }
                     }
@@ -557,6 +607,7 @@ impl PlanResolver<'_> {
                                 .map(|part| part.as_ref().to_string())
                                 .collect()
                         });
+                    target_catalog_table = Some(catalog_table.clone());
                     if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
                         if write_format.eq_ignore_ascii_case("iceberg")
                             && matches!(mode, WriteMode::Replace { .. })
@@ -613,7 +664,7 @@ impl PlanResolver<'_> {
                         _ => CreateTableMode::Create,
                     };
                     let is_iceberg = write_format.eq_ignore_ascii_case("iceberg");
-                    let columns = input
+                    let columns: Vec<CreateTableColumnOptions> = input
                         .schema()
                         .inner()
                         .fields()
@@ -640,6 +691,12 @@ impl PlanResolver<'_> {
                             identity: None,
                         })
                         .collect();
+                    let partition_by = Self::resolve_partition_columns_against_schema(
+                        partition_by,
+                        input.schema().inner().as_ref(),
+                        self.config.case_sensitive,
+                    )?;
+                    sink_info.partition_by = partition_by.clone();
                     // TODO: Revisit passing write options as table properties.
                     let properties: Vec<(String, String)> = sink_info
                         .options
@@ -651,6 +708,8 @@ impl PlanResolver<'_> {
                                 .filter_map(|(k, v)| {
                                     if !k.eq_ignore_ascii_case("path")
                                         && !k.eq_ignore_ascii_case("location")
+                                        && !k.eq_ignore_ascii_case("partitionOverwriteMode")
+                                        && !k.eq_ignore_ascii_case("partition_overwrite_mode")
                                         && !(is_iceberg
                                             && k.to_ascii_lowercase()
                                                 .starts_with("snapshot-property."))
@@ -845,6 +904,9 @@ impl PlanResolver<'_> {
                                             state,
                                         )
                                         .await?;
+                                    is_existing_catalog_table = true;
+                                    target_catalog_table =
+                                        existing.catalog_table.clone().or(target_catalog_table);
                                     existing_append = true;
                                 }
                                 None
@@ -872,16 +934,51 @@ impl PlanResolver<'_> {
                         }
                     }
                     if !existing_append && table_replacement.is_none() {
-                        // A retried Delta overwrite may be a no-op. In that case
-                        // preserve the existing catalog entry as well as the data.
-                        skip_preconditions_on_empty_exec = info.is_some()
-                            && write_format.eq_ignore_ascii_case("delta")
-                            && matches!(mode, WriteMode::Replace { .. });
-                        let command = CatalogCommand::CreateTable {
-                            table: catalog_table,
-                            options: create_options,
-                        };
-                        preconditions.push(Arc::new(self.resolve_catalog_command(command)?));
+                        let registry = self.ctx.extension::<DataSourceRegistry>()?;
+                        let defer_file_table_replace = create_mode.is_replace()
+                            && manager.tracks_file_partitions(&catalog_table)?
+                            && registry
+                                .get_data_source_if_registered(&write_format)?
+                                .is_some_and(|source| source.supports_registered_partitions());
+                        if defer_file_table_replace {
+                            if let Some(existing) = info.as_ref() {
+                                let existing_supports_registered_partitions = registry
+                                    .get_data_source_if_registered(&existing.format)?
+                                    .is_some_and(|source| source.supports_registered_partitions());
+                                if !existing_supports_registered_partitions {
+                                    return Err(PlanError::unsupported(format!(
+                                        "replacing existing '{}' table with '{}' format",
+                                        existing.format, write_format
+                                    )));
+                                }
+                            }
+                            if info.is_none() && manager.get_view(&catalog_table).await.is_ok() {
+                                let name = catalog_table
+                                    .last()
+                                    .cloned()
+                                    .unwrap_or_else(|| catalog_table.join("."));
+                                return Err(
+                                    CatalogError::AlreadyExists(CatalogObject::View, name).into()
+                                );
+                            }
+                            deferred_replace_table_json =
+                                Some(serde_json::to_string(&create_options).map_err(|e| {
+                                    PlanError::internal(format!(
+                                        "failed to serialize table replacement options: {e}"
+                                    ))
+                                })?);
+                        } else {
+                            // A retried Delta overwrite may be a no-op. In that case
+                            // preserve the existing catalog entry as well as the data.
+                            skip_preconditions_on_empty_exec = info.is_some()
+                                && write_format.eq_ignore_ascii_case("delta")
+                                && matches!(mode, WriteMode::Replace { .. });
+                            let command = CatalogCommand::CreateTable {
+                                table: catalog_table,
+                                options: create_options,
+                            };
+                            preconditions.push(Arc::new(self.resolve_catalog_command(command)?));
+                        }
                     }
                 }
 
@@ -907,7 +1004,48 @@ impl PlanResolver<'_> {
         input = self
             .rewrite_delta_check_constraints_from_options(input, &write_format, &sink_info, state)
             .await?;
-        if use_session_overwrite_mode && matches!(sink_info.mode, SinkMode::Overwrite) {
+        let registry = self.ctx.extension::<DataSourceRegistry>()?;
+        // Spark resolves the static SQL spec in the session time zone. The writer can
+        // independently choose a different zone for the files it emits.
+        let mut static_partition_filter = Vec::with_capacity(listing_static_values.len());
+        for part in listing_static_values {
+            let formatted = if let Some((field, value)) = part {
+                let value = format_partition_scalar_value(
+                    &field,
+                    &value,
+                    Some(&self.config.session_timezone),
+                    self.config.ansi_mode,
+                )?;
+                if static_overwrite {
+                    sink_info
+                        .overwrite_static_partition
+                        .push((field.name().clone(), value.clone()));
+                }
+                Some(value)
+            } else {
+                None
+            };
+            static_partition_filter.push(formatted);
+        }
+        let data_source = registry.get_data_source(&write_format)?;
+        if data_source.supports_registered_partitions() {
+            let explicit_overwrite_mode = Self::take_listing_partition_overwrite_mode(
+                &mut sink_info.options,
+                is_data_source_target,
+                is_data_source_target || is_overwrite_candidate,
+            )?;
+            let dynamic_overwrite =
+                explicit_overwrite_mode.unwrap_or(self.config.dynamic_partition_overwrite);
+            if is_overwrite_candidate
+                && matches!(sink_info.mode, SinkMode::Overwrite)
+                && !sink_info.partition_by.is_empty()
+                && dynamic_overwrite
+                && sink_info.overwrite_static_partition.len() < sink_info.partition_by.len()
+            {
+                sink_info.mode = SinkMode::OverwritePartitions;
+                sink_info.overwrite_static_partition.clear();
+            }
+        } else if use_session_overwrite_mode && matches!(sink_info.mode, SinkMode::Overwrite) {
             let option = if write_format.eq_ignore_ascii_case("delta") {
                 Some("partitionOverwriteMode")
             } else if write_format.eq_ignore_ascii_case("iceberg") {
@@ -926,9 +1064,41 @@ impl PlanResolver<'_> {
         }
         sink_info.input = input;
         sink_info.snapshot_pins = state.existing_lake_snapshot_pins();
-        let registry = self.ctx.extension::<DataSourceRegistry>()?;
-        let plan = registry
-            .get_data_source(&write_format)?
+        if let Some(catalog_table) = target_catalog_table
+            && data_source.supports_registered_partitions()
+            && (!sink_info.partition_by.is_empty()
+                || deferred_replace_table_json.is_some()
+                || is_existing_catalog_table)
+            && self
+                .ctx
+                .extension::<CatalogManager>()?
+                .tracks_file_partitions(&catalog_table)?
+        {
+            let partition_columns: Vec<String> = sink_info
+                .partition_by
+                .iter()
+                .map(|field| field.column.clone())
+                .collect();
+            if static_partition_filter.len() != partition_columns.len() {
+                static_partition_filter = vec![None; partition_columns.len()];
+            }
+            let path = find_path_in_options(&sink_info.options)
+                .ok_or_else(|| PlanError::internal("missing path for catalog-tracked table"))?;
+            let table_url = resolve_catalog_writer_url(path)?.to_string();
+            sink_info.catalog_commit = Some(CatalogFileCommit {
+                catalog_table,
+                table_url,
+                write_format: data_source.name().to_string(),
+                write_options: vec![],
+                table_options: vec![],
+                is_existing_table: is_existing_catalog_table,
+                partition_columns,
+                static_partition: static_partition_filter,
+                replace_table_json: deferred_replace_table_json,
+                path_glob_filter: None,
+            });
+        }
+        let plan = data_source
             .create_writer(&self.ctx.state(), sink_info)
             .await?;
         let plan = LogicalPlan::Extension(Extension {
@@ -960,7 +1130,13 @@ impl PlanResolver<'_> {
                 "cannot specify table properties when writing to an existing table",
             ));
         }
-        existing.validate_write_info(write_format, sink_info)?;
+        let registry = self.ctx.extension::<DataSourceRegistry>()?;
+        existing.validate_write_info(
+            write_format,
+            sink_info,
+            &registry,
+            self.config.case_sensitive,
+        )?;
         let lake_source_merge_schema = (existing.format.eq_ignore_ascii_case("delta")
             || existing.format.eq_ignore_ascii_case("iceberg"))
             && Self::has_truthy_option(&sink_info.options, &["mergeSchema", "merge_schema"]);
@@ -2307,6 +2483,102 @@ impl PlanResolver<'_> {
             _ => false,
         })
     }
+
+    fn resolve_partition_columns_against_schema(
+        partition_by: Vec<CatalogPartitionField>,
+        schema: &Schema,
+        case_sensitive: bool,
+    ) -> PlanResult<Vec<CatalogPartitionField>> {
+        let names_match = |left: &str, right: &str| {
+            if case_sensitive {
+                left == right
+            } else {
+                spark_case_insensitive_name_eq(left, right)
+            }
+        };
+        let mut resolved_fields = Vec::with_capacity(partition_by.len());
+        let mut seen: Vec<(String, Option<PartitionTransform>)> =
+            Vec::with_capacity(partition_by.len());
+        for mut field in partition_by {
+            if case_sensitive {
+                if let Some(col) = schema.fields().iter().find(|f| f.name() == &field.column) {
+                    field.column = col.name().clone();
+                }
+            } else {
+                let mut matches = schema
+                    .fields()
+                    .iter()
+                    .filter(|f| spark_case_insensitive_name_eq(f.name(), &field.column));
+                if let Some(first) = matches.next() {
+                    if matches.next().is_some() {
+                        return Err(PlanError::analysis(format!(
+                            "ambiguous partition column '{}'",
+                            field.column
+                        )));
+                    }
+                    field.column = first.name().clone();
+                }
+            }
+            if seen.iter().any(|(existing, transform)| {
+                names_match(existing, &field.column) && transform == &field.transform
+            }) {
+                return Err(PlanError::analysis(format!(
+                    "duplicate partition column '{}'",
+                    field.column
+                )));
+            }
+            seen.push((field.column.clone(), field.transform));
+            resolved_fields.push(field);
+        }
+        Ok(resolved_fields)
+    }
+
+    fn take_listing_partition_overwrite_mode(
+        options: &mut [OptionLayer],
+        is_data_source_target: bool,
+        validate: bool,
+    ) -> PlanResult<Option<bool>> {
+        let mut last_value = None;
+        for layer in options.iter_mut() {
+            match layer {
+                OptionLayer::OptionList { items } => {
+                    items.retain(|(key, value)| {
+                        if key.eq_ignore_ascii_case("partitionOverwriteMode")
+                            || key.eq_ignore_ascii_case("partition_overwrite_mode")
+                        {
+                            if is_data_source_target {
+                                last_value = Some(value.clone());
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                OptionLayer::TablePropertyList { items } if !is_data_source_target => {
+                    for (key, value) in items.iter() {
+                        if key.eq_ignore_ascii_case("option.partitionOverwriteMode")
+                            || key.eq_ignore_ascii_case("option.partition_overwrite_mode")
+                        {
+                            last_value = Some(value.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !validate {
+            return Ok(None);
+        }
+        match last_value.as_deref().map(str::trim) {
+            None => Ok(None),
+            Some(value) if value.eq_ignore_ascii_case("dynamic") => Ok(Some(true)),
+            Some(value) if value.eq_ignore_ascii_case("static") => Ok(Some(false)),
+            Some(other) => Err(PlanError::invalid(format!(
+                "Invalid partitionOverwriteMode: {other}"
+            ))),
+        }
+    }
 }
 
 fn resolve_partition_transform_function(
@@ -2473,9 +2745,15 @@ impl TableInfo {
         Schema::new(fields)
     }
 
-    fn validate_write_info(&self, format: &str, info: &SinkInfo) -> PlanResult<()> {
+    fn validate_write_info(
+        &self,
+        format: &str,
+        info: &SinkInfo,
+        registry: &DataSourceRegistry,
+        case_sensitive: bool,
+    ) -> PlanResult<()> {
         if !self.format.eq_ignore_ascii_case("iceberg")
-            && !self.is_empty_or_equivalent_partitioning(&info.partition_by)
+            && !self.is_empty_or_equivalent_partitioning(&info.partition_by, case_sensitive)
         {
             return Err(PlanError::invalid(
                 "cannot specify a different partitioning when writing to an existing table",
@@ -2487,24 +2765,40 @@ impl TableInfo {
             ));
         }
         if !format.is_empty() && !format.eq_ignore_ascii_case(&self.format) {
-            return Err(PlanError::invalid(format!(
-                "the format '{}' does not match the table data source format '{}'",
-                format, self.format
-            )));
+            let resolved_write = registry
+                .get_data_source_if_registered(format)?
+                .map(|source| source.name().to_string());
+            let resolved_table = registry
+                .get_data_source_if_registered(&self.format)?
+                .map(|source| source.name().to_string());
+            if resolved_write.is_none() || resolved_write != resolved_table {
+                return Err(PlanError::invalid(format!(
+                    "the format '{}' does not match the table data source format '{}'",
+                    format, self.format
+                )));
+            }
         }
         Ok(())
     }
 
-    fn is_empty_or_equivalent_partitioning(&self, partition_by: &[CatalogPartitionField]) -> bool {
+    fn is_empty_or_equivalent_partitioning(
+        &self,
+        partition_by: &[CatalogPartitionField],
+        case_sensitive: bool,
+    ) -> bool {
         partition_by.is_empty()
             || (partition_by.len() == self.partition_by.len()
                 && partition_by
                     .iter()
                     .zip(self.partition_by.iter())
-                    .all(|(a, b)| Self::partition_fields_match(a, b)))
+                    .all(|(a, b)| Self::partition_fields_match(a, b, case_sensitive)))
     }
 
-    fn partition_fields_match(a: &CatalogPartitionField, b: &CatalogPartitionField) -> bool {
+    fn partition_fields_match(
+        a: &CatalogPartitionField,
+        b: &CatalogPartitionField,
+        case_sensitive: bool,
+    ) -> bool {
         fn normalize_transform(
             transform: Option<PartitionTransform>,
         ) -> Option<PartitionTransform> {
@@ -2514,8 +2808,12 @@ impl TableInfo {
             }
         }
 
-        a.column.eq_ignore_ascii_case(&b.column)
-            && normalize_transform(a.transform) == normalize_transform(b.transform)
+        let name_matches = if case_sensitive {
+            a.column == b.column
+        } else {
+            spark_case_insensitive_name_eq(&a.column, &b.column)
+        };
+        name_matches && normalize_transform(a.transform) == normalize_transform(b.transform)
     }
 
     fn is_empty_or_equivalent_bucketing(
@@ -2813,5 +3111,35 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn take_listing_partition_overwrite_mode_reads_table_properties_for_table_targets()
+    -> PlanResult<()> {
+        let mut options = vec![
+            OptionLayer::TablePropertyList {
+                items: vec![(
+                    "option.partitionOverwriteMode".to_string(),
+                    "dynamic".to_string(),
+                )],
+            },
+            OptionLayer::OptionList {
+                items: vec![("partitionOverwriteMode".to_string(), "static".to_string())],
+            },
+        ];
+        let mode = PlanResolver::take_listing_partition_overwrite_mode(&mut options, false, true)?;
+        assert_eq!(mode, Some(true));
+        assert!(matches!(
+            &options[1],
+            OptionLayer::OptionList { items } if items.is_empty()
+        ));
+
+        let mut ds_options = vec![OptionLayer::OptionList {
+            items: vec![("partitionOverwriteMode".to_string(), "dynamic".to_string())],
+        }];
+        let ds_mode =
+            PlanResolver::take_listing_partition_overwrite_mode(&mut ds_options, true, true)?;
+        assert_eq!(ds_mode, Some(true));
+        Ok(())
     }
 }

@@ -20,6 +20,7 @@ use datafusion_common::{
 use datafusion_expr::expr::Sort;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, TableSource};
+use serde::{Deserialize, Serialize};
 
 use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
 use crate::extension::SessionExtension;
@@ -309,6 +310,30 @@ impl SourceInfo {
     }
 }
 
+/// Configuration for synchronizing external catalog table and partition metadata
+/// during a listing file write commit.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct CatalogFileCommit {
+    pub catalog_table: Vec<String>,
+    pub table_url: String,
+    /// Canonical data source format being written (e.g., `"parquet"`, `"csv"`, `"json"`, `"text"`).
+    pub write_format: String,
+    /// Effective format write options used to validate compatibility with existing partition SerDes.
+    pub write_options: Vec<(String, String)>,
+    /// Effective table-level format read options inherited by partitions without explicit SerDe overrides.
+    pub table_options: Vec<(String, String)>,
+    /// Whether this write targets an existing catalog table rather than creating or replacing one.
+    pub is_existing_table: bool,
+    /// Partition column names in table partition key order.
+    pub partition_columns: Vec<String>,
+    /// Static partition values in table partition key order (`None` for dynamic columns).
+    pub static_partition: Vec<Option<String>>,
+    /// JSON-serialized `CreateTableOptions` when replacing a Hive-style table on commit.
+    pub replace_table_json: Option<String>,
+    /// Optional table-level `pathGlobFilter` applied when inspecting existing partition files.
+    pub path_glob_filter: Option<String>,
+}
+
 /// Information required to create a data writer.
 #[derive(Debug, Clone)]
 pub struct SinkInfo {
@@ -330,6 +355,10 @@ pub struct SinkInfo {
     /// The table snapshots that the reads of the statement read, so that a write that reads
     /// its own table writes on the snapshot that it read.
     pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
+    /// Static partition `(column, formatted_value)` prefix for listing static partition overwrite.
+    pub overwrite_static_partition: Vec<(String, String)>,
+    /// External catalog table and partition commit metadata for listing file writes.
+    pub catalog_commit: Option<CatalogFileCommit>,
 }
 
 impl SinkInfo {
@@ -631,6 +660,24 @@ impl DataSourceRegistry {
             | "org.apache.spark.sql.execution.datasources.json"
             | "org.apache.spark.sql.execution.datasources.json.defaultsource"
             | "org.apache.spark.sql.execution.datasources.json.jsonfileformat" => "json",
+            "org.apache.spark.sql.parquet"
+            | "org.apache.spark.sql.parquet.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.parquet"
+            | "org.apache.spark.sql.execution.datasources.parquet.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.parquet.parquetfileformat" => "parquet",
+            "org.apache.spark.sql.csv"
+            | "org.apache.spark.sql.csv.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.csv"
+            | "org.apache.spark.sql.execution.datasources.csv.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.csv.csvfileformat" => "csv",
+            "org.apache.spark.sql.text"
+            | "org.apache.spark.sql.text.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.text"
+            | "org.apache.spark.sql.execution.datasources.text.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.text.textfileformat" => "text",
+            "org.apache.spark.sql.avro"
+            | "org.apache.spark.sql.avro.defaultsource"
+            | "org.apache.spark.sql.avro.avrofileformat" => "avro",
             _ => &normalized,
         };
         Ok(sources.get(canonical).cloned())

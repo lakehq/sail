@@ -33,6 +33,7 @@ url = { workspace = true }
 log = { workspace = true }
 base64 = { workspace = true }
 
+sail-cache = { path = "../sail-cache" }
 sail-common-datafusion = { path = "../sail-common-datafusion" }
 sail-common = { path = "../sail-common" }
 sail-object-store = { path = "../sail-object-store" }

@@ -8,14 +8,15 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use sail_common_datafusion::catalog::StorageAccess;
 
-use super::{counting_fetch, now_ms, owner, read_bytes, s3_credentials};
+use super::{counting_fetch, now_ms, owner, provider_stores, read_bytes, s3_credentials};
 use crate::vended::credentials::{
     CredentialCacheState, PolicyChangeCallback, VendedCredentialProvider,
 };
 use crate::vended::routing::{
-    NotIssuedState, PrefixRoutingObjectStore, ReadRouteSpec, RouteCachePolicy, RouteCacheScope,
-    RouteReadToken, WriteRouteSpec,
+    DescendantReadChild, NotIssuedState, PrefixRoutingObjectStore, ReadRouteSpec, RouteCachePolicy,
+    RouteCacheScope, RouteReadToken, WriteRouteSpec,
 };
+use crate::vended::types::{ScopedRouteInstall, StorageRouteTarget};
 
 fn live_vended_read(store: Arc<dyn ObjectStore>) -> ReadRouteSpec {
     ReadRouteSpec::Vended {
@@ -497,4 +498,168 @@ async fn default_store_shadow_route_cache_policy_and_cross_route_isolation() {
             Err(object_store::Error::NotSupported { .. })
         ));
     }
+}
+
+#[tokio::test]
+async fn descendant_read_child_prefixes_dedupes_and_checks_own_reader() {
+    let default = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    let parent_vended = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    let child_a1_b2 = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    let child_a1_b3 = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    let child_a2 = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    let shadowed_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    let routing = PrefixRoutingObjectStore::new(Arc::clone(&default));
+
+    // Under ambient `tbl`, `NotIssued` and `DefaultStore` descendants share `&self.default`
+    // and must not appear as distinct child readers.
+    routing.set_route(
+        Path::from("tbl/not_issued"),
+        owner("ni"),
+        ReadRouteSpec::NotIssued(Arc::new(NotIssuedState::new("no creds", None, None))),
+        WriteRouteSpec::DefaultStore,
+    );
+    routing.set_route(
+        Path::from("tbl/default_shadow"),
+        owner("ds"),
+        ReadRouteSpec::DefaultStore,
+        WriteRouteSpec::DefaultStore,
+    );
+    assert!(
+        routing
+            .descendant_read_child_prefixes(&Path::from("tbl"))
+            .is_empty()
+    );
+
+    // Install vended parent on `tbl`, a same-store descendant (skipped by `Arc::ptr_eq`),
+    // a shadowed older vended route behind a newer vended route sharing `parent_vended`
+    // (`seen_prefixes` must prevent the shadowed store from leaking), two multi-segment
+    // descendants sharing immediate child `tbl/a=1` (`has_own_reader == false`), and a direct
+    // child `tbl/a=2` (`has_own_reader == true`).
+    routing.set_route(
+        Path::from("tbl"),
+        owner("parent"),
+        live_vended_read(Arc::clone(&parent_vended)),
+        vended_write(Arc::clone(&parent_vended)),
+    );
+    routing.set_route(
+        Path::from("tbl/same_reader"),
+        owner("same"),
+        live_vended_read(Arc::clone(&parent_vended)),
+        vended_write(Arc::clone(&parent_vended)),
+    );
+    routing.set_route(
+        Path::from("tbl/shadowed"),
+        owner("older_shadow"),
+        live_vended_read(Arc::clone(&shadowed_store)),
+        vended_write(Arc::clone(&shadowed_store)),
+    );
+    routing.set_route(
+        Path::from("tbl/shadowed"),
+        owner("newer_winner"),
+        live_vended_read(Arc::clone(&parent_vended)),
+        vended_write(Arc::clone(&parent_vended)),
+    );
+    routing.set_route(
+        Path::from("tbl/a=1/b=2"),
+        owner("b2"),
+        live_vended_read(Arc::clone(&child_a1_b2)),
+        vended_write(Arc::clone(&child_a1_b2)),
+    );
+    routing.set_route(
+        Path::from("tbl/a=1/b=3"),
+        owner("b3"),
+        live_vended_read(Arc::clone(&child_a1_b3)),
+        vended_write(Arc::clone(&child_a1_b3)),
+    );
+    routing.set_route(
+        Path::from("tbl/a=2"),
+        owner("a2"),
+        live_vended_read(Arc::clone(&child_a2)),
+        vended_write(Arc::clone(&child_a2)),
+    );
+
+    // Notice `tbl/not_issued` and `tbl/default_shadow` use `&self.default`, which IS distinct
+    // from `parent_vended`, while `tbl/same_reader` and `tbl/shadowed` resolve to `parent_vended`.
+    let mut children = routing.descendant_read_child_prefixes(&Path::from("tbl"));
+    children.sort_by(|l, r| l.path.as_ref().cmp(r.path.as_ref()));
+    assert_eq!(
+        children,
+        vec![
+            DescendantReadChild {
+                path: Path::from("tbl/a=1"),
+                has_own_reader: false,
+            },
+            DescendantReadChild {
+                path: Path::from("tbl/a=2"),
+                has_own_reader: true,
+            },
+            DescendantReadChild {
+                path: Path::from("tbl/default_shadow"),
+                has_own_reader: true,
+            },
+            DescendantReadChild {
+                path: Path::from("tbl/not_issued"),
+                has_own_reader: true,
+            },
+        ]
+    );
+
+    // Drilling into `tbl/a=1` yields `b=2` and `b=3` directly with `has_own_reader == true`.
+    let mut level2 = routing.descendant_read_child_prefixes(&Path::from("tbl/a=1"));
+    level2.sort_by(|l, r| l.path.as_ref().cmp(r.path.as_ref()));
+    assert_eq!(
+        level2,
+        vec![
+            DescendantReadChild {
+                path: Path::from("tbl/a=1/b=2"),
+                has_own_reader: true,
+            },
+            DescendantReadChild {
+                path: Path::from("tbl/a=1/b=3"),
+                has_own_reader: true,
+            },
+        ]
+    );
+
+    // Also verify `VendedObjectStores::descendant_read_child_prefixes` fast-path (`routes_version == 0`)
+    // and routed delegation.
+    let (vended, _reg) = provider_stores();
+    let bucket_url = url::Url::parse("s3://bucket").unwrap();
+    assert!(
+        vended
+            .descendant_read_child_prefixes(&bucket_url, &Path::from("tbl"))
+            .is_empty()
+    );
+    let sub_url = url::Url::parse("s3://bucket/tbl/p=1/q=2").unwrap();
+    let (fetch, _) = counting_fetch(None);
+    vended
+        .install_all(
+            &owner("sub"),
+            vec![ScopedRouteInstall::new(
+                StorageRouteTarget::from_url(&sub_url).unwrap(),
+                s3_credentials("k1", None),
+                fetch,
+            )],
+        )
+        .unwrap();
+    assert_eq!(
+        vended.descendant_read_child_prefixes(&bucket_url, &Path::from("tbl")),
+        vec![DescendantReadChild {
+            path: Path::from("tbl/p=1"),
+            has_own_reader: false,
+        }]
+    );
+    assert_eq!(
+        vended.descendant_read_child_prefixes(&bucket_url, &Path::from("tbl/p=1")),
+        vec![DescendantReadChild {
+            path: Path::from("tbl/p=1/q=2"),
+            has_own_reader: true,
+        }]
+    );
+    let other_bucket = url::Url::parse("s3://other-bucket").unwrap();
+    assert!(
+        vended
+            .descendant_read_child_prefixes(&other_bucket, &Path::from("tbl"))
+            .is_empty()
+    );
 }
