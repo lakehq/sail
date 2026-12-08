@@ -175,12 +175,18 @@ pub fn same_catalog_write_location(left: &str, right: &str) -> Result<bool> {
     };
     let left = directory(left)?;
     let right = directory(right)?;
-    Ok(
-        same_physical_store(&left.object_store(), &right.object_store())
-            && left.prefix() == right.prefix()
-            && left.get_url().query() == right.get_url().query()
-            && left.get_url().fragment() == right.get_url().fragment(),
-    )
+    if !same_physical_store(&left.object_store(), &right.object_store())
+        || left.get_url().query() != right.get_url().query()
+        || left.get_url().fragment() != right.get_url().fragment()
+    {
+        return Ok(false);
+    }
+    if left.prefix() == right.prefix() {
+        return Ok(true);
+    }
+    Ok(left.scheme() == "file"
+        && crate::canonical_local_path(left.get_url())?
+            == crate::canonical_local_path(right.get_url())?)
 }
 
 /// Returns the effective `(store, store_url)` to use when publishing/probing `dest_store_url`,
@@ -2545,6 +2551,20 @@ mod tests {
         let link_dir = temp_dir.path().join("p2_link");
         std::fs::create_dir_all(&target_dir).unwrap();
         std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+
+        let target = target_dir.join("table");
+        let link = link_dir.join("table");
+        assert!(
+            super::same_catalog_write_location(target.to_str().unwrap(), link.to_str().unwrap())
+                .unwrap()
+        );
+        assert!(
+            !super::same_catalog_write_location(
+                target.to_str().unwrap(),
+                link_dir.to_str().unwrap()
+            )
+            .unwrap()
+        );
 
         let store_url = ObjectStoreUrl::parse("file:///").unwrap();
         let target_path = Path::from_filesystem_path(&target_dir).unwrap();

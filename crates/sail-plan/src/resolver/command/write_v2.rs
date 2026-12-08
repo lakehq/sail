@@ -3,7 +3,7 @@
 use datafusion_expr::LogicalPlan;
 use sail_common::spec;
 
-use crate::error::PlanResult;
+use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::command::write::{WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget};
 use crate::resolver::state::PlanResolverState;
@@ -42,17 +42,31 @@ impl PlanResolver<'_> {
             let has_location_property = table_properties.iter().any(|(key, value)| {
                 key.eq_ignore_ascii_case("location") && !value.trim().is_empty()
             });
-            table_properties.retain(|(key, value)| {
-                let location = key.eq_ignore_ascii_case("location");
-                let path_alias = key.eq_ignore_ascii_case("path")
-                    && !has_write_location
-                    && !has_location_property
-                    && !value.trim().is_empty();
-                if (location || path_alias) && !has_write_location && !value.trim().is_empty() {
-                    options.insert(0, ("path".to_string(), value.clone()));
-                }
-                !location && !path_alias
+            let destinations = table_properties.extract_if(.., |(key, value)| {
+                key.eq_ignore_ascii_case("location")
+                    || (key.eq_ignore_ascii_case("path")
+                        && !has_write_location
+                        && !has_location_property
+                        && !value.trim().is_empty())
             });
+            let mut destination = None;
+            for (_, value) in destinations {
+                if has_write_location || value.trim().is_empty() {
+                    continue;
+                }
+                if destination
+                    .as_ref()
+                    .is_some_and(|previous| previous != &value)
+                {
+                    return Err(PlanError::invalid(
+                        "conflicting table destination properties",
+                    ));
+                }
+                destination = Some(value);
+            }
+            if let Some(path) = destination {
+                options.insert(0, ("path".to_string(), path));
+            }
         }
 
         let mut builder = WritePlanBuilder::new()
