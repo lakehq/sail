@@ -956,6 +956,10 @@ pub(crate) async fn plan_delta_write(
                         "staged Delta table creation requires a staging table id".to_string(),
                     )
                 })?;
+            let staging_context = table
+                .delta_create
+                .as_ref()
+                .and_then(|delta| delta.staging_context.clone());
             let comment = metadata
                 .description()
                 .map(str::to_string)
@@ -964,6 +968,7 @@ pub(crate) async fn plan_delta_write(
                 catalog_table,
                 location: table.path.clone(),
                 staging_table_id,
+                staging_context,
                 comment,
                 ignore_if_exists: staged_ignore_if_exists,
             };
@@ -1429,6 +1434,7 @@ impl DeltaLakeSource {
         } = info;
         let DeltaCreateOptions {
             staging_table_id,
+            staging_context: _,
             required_properties,
             required_protocol,
             existing_catalog_schema,

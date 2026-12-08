@@ -3541,3 +3541,323 @@ def test_v1_missing_delta_log_write_and_replace_paths(
         assert _rows(spark, f"SELECT id FROM {ext_tbl}") == [(7,)]
     finally:
         unity_fault_proxy.reset()
+
+
+@pytest.mark.parametrize("mode", ["local", "local-cluster"])
+def test_unlatched_staged_ctas_preserves_staging_api_mode_across_v1_latch(
+    mode: str,
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    unity_catalog_initialized: None,
+) -> None:
+    """Staged managed Delta CTAS preserves its chosen staging API mode through registration
+    (including across driver/worker protobuf round-trips in `local-cluster` mode) even if
+    `/delta/v1` latches mid-statement or `/delta/v1/config` stops returning 404."""
+    del unity_catalog_initialized
+    _require_v1(unity_uses_delta_api)
+    db = f"uc_stg_mode_{mode.replace('-', '_')}_{uuid.uuid4().hex[:6]}"
+    proxy = UnityFaultProxy(unity_rest_url)
+
+    def _is_config(path: str) -> bool:
+        return path.startswith("/delta/v1/config")
+
+    def _is_legacy_staging(path: str) -> bool:
+        return urlsplit(path).path == "/staging-tables"
+
+    def _is_legacy_create(path: str) -> bool:
+        return urlsplit(path).path == "/tables"
+
+    def _is_v1_staging(path: str) -> bool:
+        return "/delta/v1/" in path and urlsplit(path).path.endswith("/staging-tables")
+
+    def _is_v1_create(path: str) -> bool:
+        return "/delta/v1/" in path and urlsplit(path).path.endswith("/tables")
+
+    def _json_name(body: bytes) -> str | None:
+        if not body:
+            return None
+        return json.loads(body.decode("utf-8")).get("name")
+
+    try:
+        create_uc_schema(unity_rest_url, DEFAULT_CATALOG, db)
+        seed_delta_v1_table_with_rows(
+            unity_rest_url,
+            DEFAULT_CATALOG,
+            db,
+            "seed_tbl",
+            {"id": [1, 2], "val": ["a", "b"]},
+        )
+        catalogs = [
+            f'{{name="race_cat", type="unity", uri="{proxy.url_for("race_cat")}", '
+            f'default_catalog="{DEFAULT_CATALOG}"}}',
+            f'{{name="oneshot_cat", type="unity", uri="{proxy.url_for("oneshot_cat")}", '
+            f'default_catalog="{DEFAULT_CATALOG}"}}',
+            f'{{name="ine_cat", type="unity", uri="{proxy.url_for("ine_cat")}", default_catalog="{DEFAULT_CATALOG}"}}',
+        ]
+        with (
+            isolated_spark_connect_server(
+                mode=mode,
+                envs={
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "race_cat",
+                    "SAIL_CATALOG__LIST": "[" + ", ".join(catalogs) + "]",
+                    "UNITY_ALLOW_HTTP_URL": "true",
+                },
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            spark_a = sessions.create()
+
+            # 1. Permanent unstructured 404 on /delta/v1/config: concurrent same-session SELECT on
+            #    seed_tbl latches spark_a's OnceCell to V1 during legacy staging before CTAS
+            #    registration. CTAS (with rowTracking enabled) must still register via legacy
+            #    POST /tables with full protocol features, the immediately following CTAS on
+            #    spark_a must use latched V1 with 0 /delta/v1/config calls, and subsequent
+            #    INSERT/UPDATE on the rowTracking table must succeed on latched /delta/v1.
+            proxy.add_rule(
+                FaultRule(
+                    route_tag="race_cat",
+                    method="GET",
+                    path_predicate=_is_config,
+                    action="respond",
+                    status=404,
+                    headers={"Content-Type": "text/plain"},
+                    body=b"no config endpoint",
+                    remaining=None,
+                )
+            )
+            race_select_rows: list[tuple[Any, ...]] = []
+            proxy.add_rule(
+                FaultRule(
+                    route_tag="race_cat",
+                    method="POST",
+                    path_predicate=_is_legacy_staging,
+                    action="before_forward",
+                    callback=lambda: race_select_rows.extend(
+                        _rows(spark_a, f"SELECT COUNT(*) FROM race_cat.{db}.seed_tbl")
+                    ),
+                    remaining=1,
+                )
+            )
+            spark_a.sql(
+                f"CREATE TABLE race_cat.{db}.raced_ctas USING delta "
+                "TBLPROPERTIES ('delta.enableRowTracking' = 'true') "
+                "AS SELECT 1 AS id, 'x' AS val"
+            ).collect()
+            race_records = proxy.records("race_cat")
+            assert race_select_rows == [(2,)]
+            seed_v1_indices = [
+                i
+                for i, r in enumerate(race_records)
+                if r.method == "GET"
+                and "/delta/v1/" in r.rel_path
+                and urlsplit(r.rel_path).path.endswith("/tables/seed_tbl")
+                and r.status == 200
+            ]
+            legacy_create_indices = [
+                i
+                for i, r in enumerate(race_records)
+                if r.method == "POST"
+                and _is_legacy_create(r.rel_path)
+                and r.status == 200
+                and _json_name(r.body) == "raced_ctas"
+            ]
+            assert len(seed_v1_indices) == 1, race_records
+            assert len(legacy_create_indices) == 1, race_records
+            assert seed_v1_indices[0] < legacy_create_indices[0], race_records
+            assert not [
+                r
+                for r in race_records
+                if r.method == "POST" and _is_v1_create(r.rel_path) and _json_name(r.body) == "raced_ctas"
+            ], race_records
+
+            # Immediately run the next CTAS on the same spark_a session (before any SELECT on
+            # raced_ctas) to prove spark_a's OnceCell was already latched to V1 during raced_ctas.
+            proxy.clear_records()
+            spark_a.sql(
+                f"CREATE TABLE race_cat.{db}.after_latch_ctas USING delta AS SELECT 2 AS id, 'y' AS val"
+            ).collect()
+            after_records = proxy.records("race_cat")
+            assert not [r for r in after_records if r.method == "GET" and _is_config(r.rel_path)], after_records
+            assert (
+                sum(1 for r in after_records if r.method == "POST" and _is_v1_staging(r.rel_path) and r.status == 200)
+                == 1
+            ), after_records
+            assert (
+                sum(
+                    1
+                    for r in after_records
+                    if r.method == "POST"
+                    and _is_v1_create(r.rel_path)
+                    and r.status == 200
+                    and _json_name(r.body) == "after_latch_ctas"
+                )
+                == 1
+            ), after_records
+            assert not [
+                r
+                for r in after_records
+                if r.method == "POST" and (_is_legacy_staging(r.rel_path) or _is_legacy_create(r.rel_path))
+            ], after_records
+
+            # Subsequent INSERT and UPDATE on the legacy-registered rowTracking table must succeed
+            # cleanly on latched /delta/v1 (proving protocol features were preserved in POST /tables).
+            spark_a.sql(f"INSERT INTO race_cat.{db}.raced_ctas VALUES (3, 'z')").collect()
+            spark_a.sql(f"UPDATE race_cat.{db}.raced_ctas SET val = 'x_updated' WHERE id = 1").collect()
+            assert _rows(spark_a, f"SELECT id, val FROM race_cat.{db}.raced_ctas ORDER BY id") == [
+                (1, "x_updated"),
+                (3, "z"),
+            ]
+            assert _rows(spark_a, f"SELECT id, val FROM race_cat.{db}.after_latch_ctas") == [(2, "y")]
+
+            # 2. One-shot unstructured 404 on /delta/v1/config during CTAS planning -> 200 afterward:
+            #    registration completes via legacy POST /tables with zero extra /delta/v1/config calls,
+            #    and the subsequent CTAS probes /delta/v1/config -> 200 and uses V1.
+            proxy.clear_records()
+            proxy.add_rule(
+                FaultRule(
+                    route_tag="oneshot_cat",
+                    method="GET",
+                    path_predicate=_is_config,
+                    action="respond",
+                    status=404,
+                    headers={"Content-Type": "text/plain"},
+                    body=b"no config endpoint",
+                    remaining=1,
+                )
+            )
+            spark_a.sql(
+                f"CREATE TABLE oneshot_cat.{db}.oneshot_ctas USING delta AS SELECT 10 AS id, 'z' AS val"
+            ).collect()
+            oneshot_records = proxy.records("oneshot_cat")
+            assert sum(1 for r in oneshot_records if r.method == "GET" and _is_config(r.rel_path)) == 1, oneshot_records
+            assert (
+                sum(
+                    1
+                    for r in oneshot_records
+                    if r.method == "POST" and _is_legacy_staging(r.rel_path) and r.status == 200
+                )
+                == 1
+            ), oneshot_records
+            assert (
+                sum(
+                    1
+                    for r in oneshot_records
+                    if r.method == "POST"
+                    and _is_legacy_create(r.rel_path)
+                    and r.status == 200
+                    and _json_name(r.body) == "oneshot_ctas"
+                )
+                == 1
+            ), oneshot_records
+            assert not [r for r in oneshot_records if r.method == "POST" and "/delta/v1/" in r.rel_path], (
+                oneshot_records
+            )
+
+            proxy.clear_records()
+            spark_a.sql(
+                f"CREATE TABLE oneshot_cat.{db}.oneshot_v1_ctas USING delta AS SELECT 20 AS id, 'w' AS val"
+            ).collect()
+            oneshot_v1_records = proxy.records("oneshot_cat")
+            assert (
+                sum(1 for r in oneshot_v1_records if r.method == "GET" and _is_config(r.rel_path) and r.status == 200)
+                == 1
+            ), oneshot_v1_records
+            assert (
+                sum(
+                    1
+                    for r in oneshot_v1_records
+                    if r.method == "POST" and _is_v1_staging(r.rel_path) and r.status == 200
+                )
+                == 1
+            ), oneshot_v1_records
+            assert (
+                sum(
+                    1
+                    for r in oneshot_v1_records
+                    if r.method == "POST"
+                    and _is_v1_create(r.rel_path)
+                    and r.status == 200
+                    and _json_name(r.body) == "oneshot_v1_ctas"
+                )
+                == 1
+            ), oneshot_v1_records
+            assert _rows(spark_a, f"SELECT id, val FROM oneshot_cat.{db}.oneshot_ctas") == [(10, "z")]
+            assert _rows(spark_a, f"SELECT id, val FROM oneshot_cat.{db}.oneshot_v1_ctas") == [(20, "w")]
+
+            # 3. CREATE TABLE IF NOT EXISTS ... AS SELECT concurrent creation + same-session V1
+            #    latch race: V1 latches on spark_a during legacy staging and a concurrent V1 CTAS
+            #    creates the table before legacy registration; IF NOT EXISTS recovers cleanly
+            #    preserving winner rows.
+            proxy.clear_records()
+            proxy.add_rule(
+                FaultRule(
+                    route_tag="ine_cat",
+                    method="GET",
+                    path_predicate=_is_config,
+                    action="respond",
+                    status=404,
+                    headers={"Content-Type": "text/plain"},
+                    body=b"no config endpoint",
+                    remaining=None,
+                )
+            )
+            ine_select_rows: list[tuple[Any, ...]] = []
+            proxy.add_rule(
+                FaultRule(
+                    route_tag="ine_cat",
+                    method="POST",
+                    path_predicate=_is_legacy_staging,
+                    action="before_forward",
+                    callback=lambda: ine_select_rows.extend(
+                        _rows(spark_a, f"SELECT COUNT(*) FROM ine_cat.{db}.seed_tbl")
+                    ),
+                    remaining=1,
+                )
+            )
+            proxy.add_rule(
+                FaultRule(
+                    route_tag="ine_cat",
+                    method="POST",
+                    path_predicate=_is_legacy_create,
+                    action="before_forward",
+                    callback=lambda: spark_a.sql(
+                        f"CREATE TABLE ine_cat.{db}.ine_raced_ctas USING delta AS SELECT 99 AS id, 'winner' AS val"
+                    ).collect(),
+                    remaining=1,
+                )
+            )
+            spark_a.sql(
+                f"CREATE TABLE IF NOT EXISTS ine_cat.{db}.ine_raced_ctas USING delta AS SELECT 1 AS id, 'loser' AS val"
+            ).collect()
+            ine_records = proxy.records("ine_cat")
+            assert ine_select_rows == [(2,)]
+            ine_seed_v1_indices = [
+                i
+                for i, r in enumerate(ine_records)
+                if r.method == "GET"
+                and "/delta/v1/" in r.rel_path
+                and urlsplit(r.rel_path).path.endswith("/tables/seed_tbl")
+                and r.status == 200
+            ]
+            ine_legacy_posts = [
+                (i, r)
+                for i, r in enumerate(ine_records)
+                if r.method == "POST" and _is_legacy_create(r.rel_path) and _json_name(r.body) == "ine_raced_ctas"
+            ]
+            ine_v1_posts = [
+                r
+                for r in ine_records
+                if r.method == "POST" and _is_v1_create(r.rel_path) and _json_name(r.body) == "ine_raced_ctas"
+            ]
+            assert len(ine_seed_v1_indices) == 1, ine_records
+            assert len(ine_legacy_posts) == 1, ine_records
+            assert ine_legacy_posts[0][1].status in (400, 409), ine_records
+            assert ine_seed_v1_indices[0] < ine_legacy_posts[0][0], ine_records
+            assert len(ine_v1_posts) == 1 and ine_v1_posts[0].status == 200, ine_records
+            assert _rows(spark_a, f"SELECT id, val FROM ine_cat.{db}.ine_raced_ctas") == [(99, "winner")]
+    finally:
+        proxy.close()
+        requests.delete(
+            f"{unity_rest_url}/schemas/{quote(f'{DEFAULT_CATALOG}.{db}', safe='')}?force=true",
+            timeout=10,
+        )

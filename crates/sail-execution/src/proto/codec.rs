@@ -1266,11 +1266,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         staging_table_id,
                         comment,
                         ignore_if_exists,
+                        staging_context,
                     } = *staged;
                     DeltaStagedCreate {
                         catalog_table,
                         location,
                         staging_table_id,
+                        staging_context,
                         comment,
                         ignore_if_exists,
                     }
@@ -3249,6 +3251,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     staging_table_id: staged.staging_table_id.clone(),
                     comment: staged.comment.clone(),
                     ignore_if_exists: staged.ignore_if_exists,
+                    staging_context: staged.staging_context.clone(),
                 })
             });
             NodeKind::DeltaCommit(r#gen::DeltaCommitExecNode {
@@ -8609,37 +8612,40 @@ mod tests {
         let url = Url::parse("file:///tmp/delta-staged-create-codec/")
             .map_err(|e| plan_datafusion_err!("{e}"))?;
         let codec = RemoteExecutionCodec;
-        let staged = DeltaStagedCreate {
-            catalog_table: vec!["catalog".into(), "schema".into(), "table".into()],
-            location: "s3://bucket/warehouse/staged".into(),
-            staging_table_id: "12345678-1234-1234-1234-123456789abc".into(),
-            comment: Some("staged table".into()),
-            ignore_if_exists: true,
-        };
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(
-            DeltaCommitExec::new(
-                input.clone(),
-                url,
-                vec![],
-                false,
-                input.schema(),
-                PhysicalSinkMode::IgnoreIfExists,
-                None,
-                DeltaCommitContext::default(),
-                None,
-            )
-            .with_staged_create(Some(staged.clone())),
-        );
-        let rebuilt = plan.replace_children(
-            vec![input],
-            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-        )?;
-        let bytes = try_encode_physical_plan(&codec, rebuilt)?;
-        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
-        let commit = decoded
-            .downcast_ref::<DeltaCommitExec>()
-            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a DeltaCommitExec"))?;
-        assert_eq!(commit.staged_create(), Some(&staged));
+        for staging_context in [Some("v1".into()), Some("preview".into()), None] {
+            let staged = DeltaStagedCreate {
+                catalog_table: vec!["catalog".into(), "schema".into(), "table".into()],
+                location: "s3://bucket/warehouse/staged".into(),
+                staging_table_id: "12345678-1234-1234-1234-123456789abc".into(),
+                staging_context,
+                comment: Some("staged table".into()),
+                ignore_if_exists: true,
+            };
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(
+                DeltaCommitExec::new(
+                    input.clone(),
+                    url.clone(),
+                    vec![],
+                    false,
+                    input.schema(),
+                    PhysicalSinkMode::IgnoreIfExists,
+                    None,
+                    DeltaCommitContext::default(),
+                    None,
+                )
+                .with_staged_create(Some(staged.clone())),
+            );
+            let rebuilt = plan.replace_children(
+                vec![input.clone()],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+            let bytes = try_encode_physical_plan(&codec, rebuilt)?;
+            let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+            let commit = decoded
+                .downcast_ref::<DeltaCommitExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not a DeltaCommitExec"))?;
+            assert_eq!(commit.staged_create(), Some(&staged));
+        }
         Ok(())
     }
 

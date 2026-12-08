@@ -51,6 +51,25 @@ pub(super) enum DeltaCommitApi {
     Preview,
 }
 
+impl DeltaCommitApi {
+    pub(super) const fn staging_context(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::Preview => "preview",
+        }
+    }
+
+    pub(super) fn from_staging_context(value: &str) -> CatalogResult<Self> {
+        match value {
+            "v1" => Ok(Self::V1),
+            "preview" => Ok(Self::Preview),
+            other => Err(CatalogError::Internal(format!(
+                "unknown Unity Catalog Delta staging context: {other}"
+            ))),
+        }
+    }
+}
+
 /// Result of a fallback `GET /delta/v1/.../tables/{table}` probe performed while
 /// discovering whether a catalog supports the Delta REST API.
 pub(super) enum ProbedTable {

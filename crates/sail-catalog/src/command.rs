@@ -549,6 +549,10 @@ impl CatalogCommand {
                                     .to_string(),
                             )
                         })?;
+                    let staging_context = create_plan
+                        .staged
+                        .as_ref()
+                        .and_then(|staged| staged.staging_context.clone());
                     let location = options
                         .location
                         .clone()
@@ -566,6 +570,7 @@ impl CatalogCommand {
                                 catalog_table: table.clone(),
                                 location,
                                 staging_table_id,
+                                staging_context,
                                 create_commit,
                                 comment: options.comment,
                                 if_not_exists: options.mode.ignore_if_exists(),
@@ -1436,6 +1441,7 @@ async fn prepare_create_table_storage_metadata(
         options.properties = staged.properties.clone();
         DeltaCreateOptions {
             staging_table_id: staged.staging_table_id.clone(),
+            staging_context: staged.staging_context.clone(),
             required_properties: staged.required_properties.clone(),
             required_protocol: staged.required_protocol.clone(),
             existing_catalog_schema: None,
@@ -1589,6 +1595,7 @@ pub fn staged_lake_source_create_table_info(
         Some(lakehouse_table),
         Some(DeltaCreateOptions {
             staging_table_id: staged.staging_table_id.clone(),
+            staging_context: staged.staging_context.clone(),
             required_properties: staged.required_properties.clone(),
             required_protocol: staged.required_protocol.clone(),
             existing_catalog_schema: None,

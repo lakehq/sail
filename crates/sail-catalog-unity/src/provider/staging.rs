@@ -29,8 +29,8 @@ use sail_common_datafusion::catalog::{
 use super::commit::is_delta_derived_property;
 use super::credentials::select_storage_credentials;
 use super::delta_api::{
-    ResolvedDeltaCommitApi, delta_not_found_error, delta_protocol, delta_schema_wire_json,
-    is_delta_already_exists_error,
+    DeltaCommitApi, ResolvedDeltaCommitApi, delta_not_found_error, delta_protocol,
+    delta_schema_wire_json, is_delta_already_exists_error,
 };
 use super::{
     UnityCatalogProvider, ensure_table_access, is_already_exists_error, legacy_error_code,
@@ -160,6 +160,7 @@ impl UnityCatalogProvider {
                 plan.table.initial_credentials = initial_credentials;
                 plan.staged = Some(Box::new(StagedTableCreate {
                     staging_table_id: Some(table_id),
+                    staging_context: Some(DeltaCommitApi::V1.staging_context().to_string()),
                     properties,
                     required_properties,
                     required_protocol,
@@ -192,6 +193,7 @@ impl UnityCatalogProvider {
                 plan.table.execution.table_identity.table_uri = Some(location);
                 plan.staged = Some(Box::new(StagedTableCreate {
                     staging_table_id: Some(table_id),
+                    staging_context: Some(DeltaCommitApi::Preview.staging_context().to_string()),
                     properties,
                     required_properties: BTreeMap::new(),
                     required_protocol: None,
@@ -575,8 +577,14 @@ impl UnityCatalogProvider {
         request: RegisterStagedDeltaTableRequest,
     ) -> CatalogResult<TableStatus> {
         let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
-        match self.resolve_delta_commit_api(&catalog_name, None).await? {
-            ResolvedDeltaCommitApi::V1 { .. } => {
+        let Some(staging_context) = request.staging_context.as_deref() else {
+            return Err(CatalogError::Internal(
+                "staged Delta table registration is missing Unity Catalog staging context"
+                    .to_string(),
+            ));
+        };
+        match DeltaCommitApi::from_staging_context(staging_context)? {
+            DeltaCommitApi::V1 => {
                 self.register_staged_delta_table_v1(
                     database,
                     &catalog_name,
@@ -586,7 +594,7 @@ impl UnityCatalogProvider {
                 )
                 .await
             }
-            ResolvedDeltaCommitApi::Preview => {
+            DeltaCommitApi::Preview => {
                 self.register_staged_delta_table_preview(
                     database,
                     &catalog_name,
@@ -611,6 +619,7 @@ impl UnityCatalogProvider {
             catalog_table: _,
             location,
             staging_table_id,
+            staging_context: _,
             create_commit,
             comment,
             if_not_exists,
@@ -718,6 +727,7 @@ impl UnityCatalogProvider {
             catalog_table: _,
             location,
             staging_table_id,
+            staging_context: _,
             create_commit,
             comment,
             if_not_exists,
@@ -730,10 +740,41 @@ impl UnityCatalogProvider {
             .filter(|(key, _)| !is_delta_derived_property(key))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        if is_catalog_managed_protocol(&create_commit.protocol) {
+        // Legacy `POST /tables` has no dedicated `protocol` or `domain-metadata` wire
+        // fields, so project the v0 protocol versions, table features, and domain metadata
+        // into table properties so subsequent `/delta/v1` commits see the table's full
+        // protocol if `/delta/v1` latches later.
+        props.insert(
+            "delta.minReaderVersion".to_string(),
+            create_commit.protocol.min_reader_version.to_string(),
+        );
+        props.insert(
+            "delta.minWriterVersion".to_string(),
+            create_commit.protocol.min_writer_version.to_string(),
+        );
+        for feature in create_commit
+            .protocol
+            .reader_features
+            .iter()
+            .flatten()
+            .chain(create_commit.protocol.writer_features.iter().flatten())
+        {
+            props.insert(format!("delta.feature.{feature}"), "supported".to_string());
+        }
+        if let Some(row_id_high_water_mark) = create_commit.row_id_high_water_mark {
             props.insert(
-                "delta.feature.catalogManaged".to_string(),
-                "supported".to_string(),
+                "delta.rowTracking.rowIdHighWaterMark".to_string(),
+                row_id_high_water_mark.to_string(),
+            );
+        }
+        if let Some(clustering_columns) = &create_commit.clustering_columns {
+            props.insert(
+                "clusteringColumns".to_string(),
+                serde_json::to_string(clustering_columns).map_err(|e| {
+                    CatalogError::Internal(format!(
+                        "Failed to serialize Delta clustering columns: {e}"
+                    ))
+                })?,
             );
         }
         let comment = create_commit.metadata.description.clone().or(comment);
@@ -907,16 +948,6 @@ impl UnityCatalogProvider {
             catalog_metadata,
         })
     }
-}
-
-fn is_catalog_managed_protocol(protocol: &DeltaProtocolInfo) -> bool {
-    let has_feature = |features: &Option<Vec<String>>| {
-        features
-            .iter()
-            .flatten()
-            .any(|feature| feature.eq_ignore_ascii_case("catalogManaged"))
-    };
-    has_feature(&protocol.reader_features) || has_feature(&protocol.writer_features)
 }
 
 /// Builds the create table request of the Delta REST API for a staged managed Delta table

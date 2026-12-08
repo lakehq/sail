@@ -1010,6 +1010,7 @@ message DeltaStagedCreate {
   string staging_table_id = 3;
   optional string comment = 4;
   bool ignore_if_exists = 5;
+  optional string staging_context = 6;
 }
 
 message DeltaCommitExecNode {

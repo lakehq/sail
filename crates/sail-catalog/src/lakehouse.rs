@@ -323,6 +323,8 @@ pub struct RegisterStagedDeltaTableRequest {
     pub catalog_table: Vec<String>,
     pub location: String,
     pub staging_table_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_context: Option<String>,
     pub create_commit: DeltaCreatedVersion,
     pub comment: Option<String>,
     pub if_not_exists: bool,

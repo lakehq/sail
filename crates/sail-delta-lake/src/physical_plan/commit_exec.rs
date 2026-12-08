@@ -107,6 +107,7 @@ pub struct DeltaStagedCreate {
     pub catalog_table: Vec<String>,
     pub location: String,
     pub staging_table_id: String,
+    pub staging_context: Option<String>,
     pub comment: Option<String>,
     pub ignore_if_exists: bool,
 }
@@ -313,6 +314,7 @@ impl DeltaCommitExec {
             catalog_table: staged_create.catalog_table.clone(),
             location: staged_create.location.clone(),
             staging_table_id: staged_create.staging_table_id.clone(),
+            staging_context: staged_create.staging_context.clone(),
             create_commit,
             comment,
             if_not_exists: staged_create.ignore_if_exists,

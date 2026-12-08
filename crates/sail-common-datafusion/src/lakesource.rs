@@ -86,6 +86,9 @@ pub struct DeltaCreateOptions {
     /// The ID of the staging table allocated by the catalog, when creating a staged table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging_table_id: Option<String>,
+    /// Opaque catalog-specific context identifying how the table was staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_context: Option<String>,
     /// The Delta table properties that the catalog requires for the storage metadata of a
     /// table it staged.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

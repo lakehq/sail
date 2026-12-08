@@ -53,6 +53,9 @@ pub struct StagedTableCreate {
     /// The ID of the staging table allocated by the catalog, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging_table_id: Option<String>,
+    /// Opaque catalog-specific context identifying how the table was staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_context: Option<String>,
     /// The table properties for the storage metadata and the table in the catalog.
     #[serde(default)]
     pub properties: Vec<(String, String)>,
