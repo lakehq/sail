@@ -1072,6 +1072,9 @@ pub fn parse_absolute_url(raw: &str) -> Option<Url> {
     Some(normalize_azure_https_url(&url).unwrap_or(url))
 }
 
+// FIXME: Rewriting Azure/OneLake HTTPS URLs to `abfss://` in low-level URL parsing utilities
+// is intrusive and can surprise callers expecting the original URL form. Look for a cleaner
+// solution at the object-store/listing boundary.
 fn normalize_azure_https_url(url: &Url) -> Option<Url> {
     if url.scheme() != "https"
         || !url.username().is_empty()

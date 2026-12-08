@@ -74,6 +74,8 @@ fn collapse_consecutive_slashes(path: &str) -> Cow<'_, str> {
     Cow::Owned(collapsed)
 }
 
+// FIXME: Rewriting Azure/OneLake HTTPS URLs to `abfss://` here is a temporary workaround for
+// `ObjectStoreUrl` stripping the container/workspace path segment. Look for a cleaner solution.
 fn normalize_azure_https_url(url: &Url) -> Option<Url> {
     if url.scheme() != "https"
         || !url.username().is_empty()
