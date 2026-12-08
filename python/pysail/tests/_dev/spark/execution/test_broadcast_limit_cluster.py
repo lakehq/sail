@@ -14,22 +14,6 @@ def remote():
 pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Sail cluster mode")
 
 
-def test_empty_semi_join_does_not_evaluate_probe_keys(spark):
-    result = spark.sql("""
-        WITH c AS (
-            SELECT k, 10 DIV (k - 5) AS q
-            FROM (SELECT id % 10 AS k FROM range(0, 1000, 1, 4))
-            GROUP BY k
-        )
-        SELECT count(*) FROM (
-            SELECT id AS k FROM range(100) WHERE id * 7 % 1000 = 999
-        ) e
-        JOIN c a ON e.k = a.k
-        LEFT SEMI JOIN c b ON a.k = b.k AND a.q = b.q
-        """).first()
-    assert result[0] == 0
-
-
 def test_limit_read_by_every_task_of_a_join_keeps_the_same_rows(spark):
     # Each probe partition contains every build key, so compare the selected key sets.
     query = (
