@@ -434,6 +434,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
                 .into_staged_commit_future_with_catalog_latest_version(
                     latest_version,
                     staging_commits,
+                    Some(initial_reference.version()),
                 );
             let (mut staged, latest_backfilled_version) = stage_and_publish_ratified_commits(
                 self.context,

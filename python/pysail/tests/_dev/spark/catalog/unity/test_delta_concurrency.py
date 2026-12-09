@@ -171,7 +171,7 @@ def test_unity_managed_delta_isolation_level_property_and_writes(
 
         errors: list[tuple[str, Exception]] = []
 
-        def run_op(label: str, sql: str) -> None:
+        def run_op(sql: str) -> None:
             spark.sql(sql)
 
         # Disjoint operations (DELETE on p=1 vs INSERT into p=3) must succeed under all isolation levels.
@@ -180,7 +180,7 @@ def test_unity_managed_delta_isolation_level_property_and_writes(
             ("insert_p3", f"INSERT INTO {table_fqn} VALUES (3, 3)"),
         ]
         with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = {pool.submit(run_op, label, sql): label for label, sql in ops}
+            futures = {pool.submit(run_op, sql): label for label, sql in ops}
             for future, label in futures.items():
                 try:
                     future.result()

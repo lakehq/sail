@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: S608
 
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-
-from pyspark.errors import PySparkException
 
 
 def test_delta_concurrent_initial_consistent_metadata(spark, tmp_path):
@@ -144,9 +143,7 @@ def test_delta_concurrent_disjoint_partition_deletes_succeed(spark, tmp_path):
         """
     )
     try:
-        spark.sql(
-            f"INSERT INTO {table_name} VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 3)"
-        )
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 3)")
 
         errors = []
 
@@ -194,4 +191,3 @@ def test_delta_commit_info_records_isolation_level_and_read_version(spark, tmp_p
         assert commit_info["isolationLevel"] == "WriteSerializable"
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
-

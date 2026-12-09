@@ -927,6 +927,7 @@ async fn finalize_attempt(
     log_store: &LogStoreRef,
     actions: &[CommitAction],
     read_snapshot: Option<&Arc<DeltaSnapshot>>,
+    read_version: Option<i64>,
     catalog_managed_commits: Option<&CatalogManagedCommitSet>,
     version: i64,
     operation: &DeltaOperation,
@@ -955,6 +956,7 @@ async fn finalize_attempt(
         actions,
         operation,
         read_snapshot,
+        read_version,
         version,
         previous_commit_timestamp,
         Utc::now().timestamp_millis(),
@@ -1004,6 +1006,7 @@ fn finalize_attempt_actions(
     base_actions: &[CommitAction],
     operation: &DeltaOperation,
     read_snapshot: Option<&Arc<DeltaSnapshot>>,
+    read_version: Option<i64>,
     version: i64,
     previous_commit_timestamp: Option<i64>,
     now_ms: i64,
@@ -1037,7 +1040,7 @@ fn finalize_attempt_actions(
     {
         let commit_info = finalized_commit_info(&mut finalized_actions)?;
         commit_info.timestamp = Some(now_ms);
-        commit_info.read_version = read_snapshot.map(|snapshot| snapshot.version());
+        commit_info.read_version = read_version;
         commit_info.isolation_level = Some(commit_isolation_level);
         commit_info.info.remove("inCommitTimestamp");
         if new_in_commit_timestamps_enabled {
@@ -1658,6 +1661,7 @@ impl PreCommit {
         self,
         latest_catalog_version: i64,
         catalog_managed_commits: Option<CatalogManagedCommitSet>,
+        read_version: Option<i64>,
     ) -> BoxFuture<'static, DeltaResult<CatalogManagedStagedCommit>> {
         Box::pin(async move {
             self.into_prepared_commit_future()
@@ -1665,6 +1669,7 @@ impl PreCommit {
                 .into_staged_commit_future_with_catalog_latest_version(
                     latest_catalog_version,
                     catalog_managed_commits,
+                    read_version,
                 )
                 .await
         })
@@ -1868,10 +1873,14 @@ impl std::future::IntoFuture for PreparedCommit {
                         "version {version} of a catalog-managed Delta table must be committed to the catalog"
                     )));
                 }
+                let original_read_version = initial_read_snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.version());
                 let finalized_actions = finalize_attempt(
                     &this.log_store,
                     &local_actions,
                     read_snapshot.as_ref(),
+                    original_read_version,
                     None,
                     version,
                     &this.data.operation,
@@ -1948,14 +1957,20 @@ impl PreparedCommit {
         self,
         latest_catalog_version: i64,
         catalog_managed_commits: Option<CatalogManagedCommitSet>,
+        read_version: Option<i64>,
     ) -> BoxFuture<'static, DeltaResult<CatalogManagedStagedCommit>> {
-        self.into_staged_commit_future_inner(latest_catalog_version, catalog_managed_commits)
+        self.into_staged_commit_future_inner(
+            latest_catalog_version,
+            catalog_managed_commits,
+            read_version,
+        )
     }
 
     fn into_staged_commit_future_inner(
         self,
         latest_catalog_version: i64,
         catalog_managed_commits: Option<CatalogManagedCommitSet>,
+        read_version: Option<i64>,
     ) -> BoxFuture<'static, DeltaResult<CatalogManagedStagedCommit>> {
         let this = self;
 
@@ -1990,6 +2005,7 @@ impl PreparedCommit {
                 &this.log_store,
                 &local_actions,
                 Some(&read_snapshot),
+                read_version.or(Some(read_snapshot.version())),
                 catalog_managed_commits.as_ref(),
                 version,
                 &this.data.operation,
@@ -4362,6 +4378,7 @@ mod tests {
             &base_actions,
             &upgrade_operation,
             created.snapshot.as_ref(),
+            created.snapshot.as_ref().map(|s| s.version()),
             1,
             Some(previous_timestamp),
             previous_timestamp.saturating_sub(10),

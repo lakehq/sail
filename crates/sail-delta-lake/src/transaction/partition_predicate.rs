@@ -327,6 +327,15 @@ fn split_top_level_and(sql: &str) -> Vec<&str> {
                 let word = &sql[word_start..i];
                 if word.eq_ignore_ascii_case("BETWEEN") {
                     in_between = true;
+                } else if word.eq_ignore_ascii_case("OR") {
+                    // Preserve SQL operator precedence: if a top-level OR exists, do not split
+                    // on AND (e.g. `p = 1 OR p = 2 AND p = 3` is `p = 1 OR (p = 2 AND p = 3)`).
+                    let trimmed = sql.trim();
+                    return if trimmed.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![trimmed]
+                    };
                 } else if word.eq_ignore_ascii_case("AND") {
                     if in_between {
                         in_between = false;
@@ -364,6 +373,7 @@ enum SqlToken {
     Gt,
     GtEq,
     Ident(String),
+    QualifiedIdent(Vec<String>),
     StringLit(String),
     NumberLit(String),
 }
@@ -453,8 +463,8 @@ fn tokenize_sql_expr(input: &str) -> Option<Vec<SqlToken>> {
                 )?));
             }
             b'`' | b'"' => {
-                let mut ident = read_quoted(input, bytes, &mut i, b)?;
-                // Handle qualified identifiers like `` `t` . `p` `` or `` `t`.`p` `` by taking the last segment.
+                let first = read_quoted(input, bytes, &mut i, b)?;
+                let mut segments = vec![first];
                 loop {
                     let save = i;
                     while i < len && bytes[i].is_ascii_whitespace() {
@@ -473,18 +483,22 @@ fn tokenize_sql_expr(input: &str) -> Option<Vec<SqlToken>> {
                     }
                     if bytes[i] == b'`' || bytes[i] == b'"' {
                         let quote = bytes[i];
-                        ident = read_quoted(input, bytes, &mut i, quote)?;
+                        segments.push(read_quoted(input, bytes, &mut i, quote)?);
                     } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
                         let seg_start = i;
                         while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                             i += 1;
                         }
-                        ident = input[seg_start..i].to_string();
+                        segments.push(input[seg_start..i].to_string());
                     } else {
                         return None;
                     }
                 }
-                tokens.push(SqlToken::Ident(ident));
+                if segments.len() == 1 {
+                    tokens.push(SqlToken::Ident(segments.pop().unwrap_or_default()));
+                } else {
+                    tokens.push(SqlToken::QualifiedIdent(segments));
+                }
             }
             b'-' | b'+' if i + 1 < len && bytes[i + 1].is_ascii_digit() => {
                 let start = i;
@@ -506,8 +520,7 @@ fn tokenize_sql_expr(input: &str) -> Option<Vec<SqlToken>> {
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                // Handle qualified identifiers like `t.p` or `t . p` by taking the last segment.
-                let mut ident = input[start..i].to_string();
+                let mut segments = vec![input[start..i].to_string()];
                 loop {
                     let save = i;
                     while i < len && bytes[i].is_ascii_whitespace() {
@@ -526,18 +539,22 @@ fn tokenize_sql_expr(input: &str) -> Option<Vec<SqlToken>> {
                     }
                     if bytes[i] == b'`' || bytes[i] == b'"' {
                         let quote = bytes[i];
-                        ident = read_quoted(input, bytes, &mut i, quote)?;
+                        segments.push(read_quoted(input, bytes, &mut i, quote)?);
                     } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
                         let seg_start = i;
                         while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                             i += 1;
                         }
-                        ident = input[seg_start..i].to_string();
+                        segments.push(input[seg_start..i].to_string());
                     } else {
                         return None;
                     }
                 }
-                tokens.push(SqlToken::Ident(ident));
+                if segments.len() == 1 {
+                    tokens.push(SqlToken::Ident(segments.pop().unwrap_or_default()));
+                } else {
+                    tokens.push(SqlToken::QualifiedIdent(segments));
+                }
             }
             _ => return None,
         }
@@ -674,7 +691,33 @@ impl<'a> PartitionExprParser<'a> {
         let rhs = if let Expr::Column(_) = &lhs {
             self.parse_typed_literal_for(&lhs)?
         } else {
-            self.parse_atom()?
+            let rhs = self.parse_atom()?;
+            // Conservatively reject reversed `numeric_literal <op> string_partition_col`
+            // (e.g. `1 = region`), since Spark/Sail numeric/string coercion matches `'01'`.
+            if let (Expr::Literal(scalar, _), Expr::Column(Column { name, .. })) = (&lhs, &rhs)
+                && !matches!(
+                    scalar,
+                    ScalarValue::Utf8(_)
+                        | ScalarValue::LargeUtf8(_)
+                        | ScalarValue::Utf8View(_)
+                        | ScalarValue::Null
+                )
+                && self
+                    .logical_schema
+                    .field_with_name(name)
+                    .ok()
+                    .is_some_and(|f| {
+                        matches!(
+                            f.data_type(),
+                            ArrowDataType::Utf8
+                                | ArrowDataType::LargeUtf8
+                                | ArrowDataType::Utf8View
+                        )
+                    })
+            {
+                return None;
+            }
+            rhs
         };
 
         Some(Expr::BinaryExpr(BinaryExpr::new(
@@ -700,9 +743,31 @@ impl<'a> PartitionExprParser<'a> {
         }
     }
 
+    fn resolve_qualified_ident(&self, segments: &[String]) -> Option<Expr> {
+        let first = segments.first()?;
+        // If the leading segment matches any top-level column in the table schema (e.g. a
+        // struct column `payload.p`), this is a nested field access, NOT a table-qualified
+        // partition column reference. Conservatively reject it.
+        if self
+            .logical_schema
+            .fields()
+            .iter()
+            .any(|f| f.name().eq_ignore_ascii_case(first))
+        {
+            return None;
+        }
+        let last = segments.last()?;
+        let canonical = self
+            .partition_columns
+            .iter()
+            .find(|p| p.eq_ignore_ascii_case(last))?;
+        Some(col(canonical.as_str()))
+    }
+
     fn parse_atom(&mut self) -> Option<Expr> {
         match self.next()?.clone() {
             SqlToken::Ident(name) => self.resolve_ident(&name),
+            SqlToken::QualifiedIdent(segments) => self.resolve_qualified_ident(&segments),
             SqlToken::StringLit(s) => Some(lit(s)),
             SqlToken::NumberLit(n) => {
                 if let Ok(i) = n.parse::<i64>() {
@@ -727,15 +792,31 @@ impl<'a> PartitionExprParser<'a> {
             _ => None,
         };
         match self.next()?.clone() {
-            SqlToken::StringLit(s) => {
-                if let Some(dt) = data_type
-                    && let Ok(scalar) = parse_optional_partition_value(Some(s.as_str()), &dt)
-                {
-                    return Some(lit(scalar));
+            SqlToken::StringLit(s) => match data_type {
+                // Preserve empty-string SQL literals directly; do NOT pass through Delta's
+                // partition-value decoder which maps "" to NULL.
+                Some(ArrowDataType::Utf8) => Some(lit(ScalarValue::Utf8(Some(s)))),
+                Some(ArrowDataType::LargeUtf8) => Some(lit(ScalarValue::LargeUtf8(Some(s)))),
+                Some(ArrowDataType::Utf8View) => Some(lit(ScalarValue::Utf8View(Some(s)))),
+                Some(dt) => {
+                    if s.is_empty() {
+                        return None;
+                    }
+                    parse_optional_partition_value(Some(s.as_str()), &dt)
+                        .ok()
+                        .map(lit)
                 }
-                Some(lit(s))
-            }
+                None => Some(lit(s)),
+            },
             SqlToken::NumberLit(n) => {
+                // Conservatively reject numeric literals compared with string partition columns
+                // (e.g. `region = 1`), since Spark/Sail numeric/string coercion matches `'01'`.
+                if matches!(
+                    data_type,
+                    Some(ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View)
+                ) {
+                    return None;
+                }
                 if let Some(dt) = data_type
                     && let Ok(scalar) = parse_optional_partition_value(Some(n.as_str()), &dt)
                 {
@@ -750,6 +831,7 @@ impl<'a> PartitionExprParser<'a> {
                 }
             }
             SqlToken::Ident(name) => self.resolve_ident(&name),
+            SqlToken::QualifiedIdent(segments) => self.resolve_qualified_ident(&segments),
             _ => None,
         }
     }
@@ -785,6 +867,11 @@ mod tests {
             Field::new("id", ArrowDataType::Int64, false),
             Field::new("p", ArrowDataType::Int32, true),
             Field::new("region", ArrowDataType::Utf8, true),
+            Field::new(
+                "payload",
+                ArrowDataType::Struct(vec![Field::new("p", ArrowDataType::Int32, true)].into()),
+                true,
+            ),
         ])
     }
 
@@ -800,6 +887,11 @@ mod tests {
                 "(region = 'us' OR region = 'eu')",
             ]
         );
+        // Top-level OR must prevent splitting on AND to preserve SQL precedence.
+        assert_eq!(
+            split_top_level_and("p = 1 OR p = 2 AND p = 3"),
+            vec!["p = 1 OR p = 2 AND p = 3"]
+        );
     }
 
     #[test]
@@ -814,6 +906,21 @@ mod tests {
         assert!(parse_simple_sql_expr("p BETWEEN 1 AND 5", &parts, &schema).is_some());
         assert!(parse_simple_sql_expr("region IS NULL", &parts, &schema).is_some());
         assert!(parse_simple_sql_expr("region IS NOT NULL", &parts, &schema).is_some());
+        // Struct field access with same leaf name as a partition column must be rejected.
+        assert!(parse_simple_sql_expr("payload.p = 1", &parts, &schema).is_none());
+        assert!(parse_simple_sql_expr("payload . p = 1", &parts, &schema).is_none());
+        // Empty string literal must be preserved as "" rather than NULL.
+        assert_eq!(
+            parse_simple_sql_expr("region <> ''", &parts, &schema),
+            Some(Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(col("region")),
+                Operator::NotEq,
+                Box::new(lit(ScalarValue::Utf8(Some(String::new())))),
+            )))
+        );
+        // Numeric literal compared to a string partition column must be rejected conservatively.
+        assert!(parse_simple_sql_expr("region = 1", &parts, &schema).is_none());
+        assert!(parse_simple_sql_expr("1 = region", &parts, &schema).is_none());
         // Non-partition column returns None so caller conservatively falls back.
         assert!(parse_simple_sql_expr("id = 1", &parts, &schema).is_none());
         assert!(parse_simple_sql_expr("p = 1 OR id = 2", &parts, &schema).is_none());
