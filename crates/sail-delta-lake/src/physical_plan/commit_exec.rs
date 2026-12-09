@@ -947,7 +947,13 @@ impl ExecutionPlan for DeltaCommitExec {
                         .into_iter()
                         .map(CommitAction::Remove),
                 );
-                if !partitions.is_empty() && !commit_context.reads_target_table {
+                let has_metadata_action = final_actions
+                    .iter()
+                    .any(|action| matches!(action, CommitAction::Metadata(_)));
+                if !partitions.is_empty()
+                    && !commit_context.reads_target_table
+                    && !has_metadata_action
+                {
                     explicit_read_scope = Some(CommitReadScope::PartitionKeys(partitions));
                 }
             }

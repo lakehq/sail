@@ -78,13 +78,77 @@ fn snapshot_partition_fields(snapshot: &DeltaSnapshot) -> Option<Vec<(String, Ar
 ///
 /// Returns `None` when the table is unpartitioned, the predicate cannot be parsed, or no
 /// partition-only conjunct exists — callers must conservatively treat `None` as matching all files.
+/// Returns `true` if `sql` contains constructs that cannot be safely pruned into a
+/// partition-only conflict predicate without full SQL analysis:
+/// - backslash escapes (`\`),
+/// - double quotes (`"`, ambiguous between string literals and identifiers depending on mode),
+/// - `CASE` expressions (whose internal `AND` is not a top-level conjunction), or
+/// - `SELECT` subqueries (which may read other partitions of the target table).
+fn has_unprunable_sql_constructs(sql: &str) -> bool {
+    if sql.contains('\\') || sql.contains('"') {
+        return true;
+    }
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_backtick = false;
+    while i < len {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < len && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < len && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'`' => {
+                in_backtick = true;
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &sql[start..i];
+                if word.eq_ignore_ascii_case("CASE") || word.eq_ignore_ascii_case("SELECT") {
+                    return true;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn extract_partition_predicate(
     snapshot: &DeltaSnapshot,
     predicate_sql: &str,
 ) -> Option<Expr> {
-    // Conservatively reject predicates containing backslash escapes (e.g. `\u0041` or `\'`)
-    // so string literal escaping differences can never bypass conflict detection.
-    if predicate_sql.contains('\\') {
+    if has_unprunable_sql_constructs(predicate_sql) {
         return None;
     }
     let partition_columns = snapshot.metadata().partition_columns();
@@ -468,7 +532,7 @@ fn tokenize_sql_expr(input: &str) -> Option<Vec<SqlToken>> {
                     input, bytes, &mut i, b'\'',
                 )?));
             }
-            b'`' | b'"' => {
+            b'`' => {
                 let first = read_quoted(input, bytes, &mut i, b)?;
                 let mut segments = vec![first];
                 loop {
@@ -487,7 +551,7 @@ fn tokenize_sql_expr(input: &str) -> Option<Vec<SqlToken>> {
                     if i >= len {
                         return None;
                     }
-                    if bytes[i] == b'`' || bytes[i] == b'"' {
+                    if bytes[i] == b'`' {
                         let quote = bytes[i];
                         segments.push(read_quoted(input, bytes, &mut i, quote)?);
                     } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
@@ -543,7 +607,7 @@ fn tokenize_sql_expr(input: &str) -> Option<Vec<SqlToken>> {
                     if i >= len {
                         return None;
                     }
-                    if bytes[i] == b'`' || bytes[i] == b'"' {
+                    if bytes[i] == b'`' {
                         let quote = bytes[i];
                         segments.push(read_quoted(input, bytes, &mut i, quote)?);
                     } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
@@ -718,11 +782,24 @@ impl<'a> PartitionExprParser<'a> {
                             | ArrowDataType::Utf8View
                             | ArrowDataType::Float16
                             | ArrowDataType::Float32
+                            | ArrowDataType::Decimal32(_, _)
+                            | ArrowDataType::Decimal64(_, _)
+                            | ArrowDataType::Decimal128(_, _)
+                            | ArrowDataType::Decimal256(_, _)
                     )
                 {
                     return None;
                 }
-                if is_string_lit && matches!(dt, ArrowDataType::Timestamp(_, Some(_))) {
+                if is_string_lit
+                    && matches!(
+                        dt,
+                        ArrowDataType::Timestamp(_, Some(_))
+                            | ArrowDataType::Decimal32(_, _)
+                            | ArrowDataType::Decimal64(_, _)
+                            | ArrowDataType::Decimal128(_, _)
+                            | ArrowDataType::Decimal256(_, _)
+                    )
+                {
                     return None;
                 }
             }
@@ -816,9 +893,15 @@ impl<'a> PartitionExprParser<'a> {
                 Some(ArrowDataType::Utf8) => Some(lit(ScalarValue::Utf8(Some(s)))),
                 Some(ArrowDataType::LargeUtf8) => Some(lit(ScalarValue::LargeUtf8(Some(s)))),
                 Some(ArrowDataType::Utf8View) => Some(lit(ScalarValue::Utf8View(Some(s)))),
-                // Timezone-aware timestamp string literals depend on the query's session timezone;
-                // conservatively reject them instead of assuming UTC.
-                Some(ArrowDataType::Timestamp(_, Some(_))) => None,
+                // Timezone-aware timestamp and decimal string literals depend on session timezone
+                // or rescaling coercion; conservatively reject them.
+                Some(
+                    ArrowDataType::Timestamp(_, Some(_))
+                    | ArrowDataType::Decimal32(_, _)
+                    | ArrowDataType::Decimal64(_, _)
+                    | ArrowDataType::Decimal128(_, _)
+                    | ArrowDataType::Decimal256(_, _),
+                ) => None,
                 Some(dt) => {
                     if s.is_empty() {
                         return None;
@@ -840,6 +923,10 @@ impl<'a> PartitionExprParser<'a> {
                             | ArrowDataType::Utf8View
                             | ArrowDataType::Float16
                             | ArrowDataType::Float32
+                            | ArrowDataType::Decimal32(_, _)
+                            | ArrowDataType::Decimal64(_, _)
+                            | ArrowDataType::Decimal128(_, _)
+                            | ArrowDataType::Decimal256(_, _)
                     )
                 ) {
                     return None;
@@ -870,7 +957,7 @@ fn parse_simple_sql_expr(
     partition_columns: &[String],
     logical_schema: &ArrowSchema,
 ) -> Option<Expr> {
-    if sql.contains('\\') {
+    if has_unprunable_sql_constructs(sql) {
         return None;
     }
     let tokens = tokenize_sql_expr(sql)?;
@@ -900,6 +987,7 @@ mod tests {
             Field::new("p", ArrowDataType::Int32, true),
             Field::new("region", ArrowDataType::Utf8, true),
             Field::new("f32_col", ArrowDataType::Float32, true),
+            Field::new("dec_col", ArrowDataType::Decimal128(5, 2), true),
             Field::new(
                 "ts_utc",
                 ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
@@ -940,6 +1028,7 @@ mod tests {
             "p".to_string(),
             "region".to_string(),
             "f32_col".to_string(),
+            "dec_col".to_string(),
             "ts_utc".to_string(),
             "NULL".to_string(),
         ];
@@ -968,6 +1057,17 @@ mod tests {
         assert!(parse_simple_sql_expr("1 = region", &parts, &schema).is_none());
         assert!(parse_simple_sql_expr("f32_col < 16777217", &parts, &schema).is_none());
         assert!(parse_simple_sql_expr("16777217 > f32_col", &parts, &schema).is_none());
+        // Decimal literal coercion must be rejected conservatively.
+        assert!(parse_simple_sql_expr("dec_col < 1.234", &parts, &schema).is_none());
+        assert!(parse_simple_sql_expr("dec_col < '1.234'", &parts, &schema).is_none());
+        // Double quotes, CASE expressions, and subqueries must be rejected conservatively.
+        assert!(parse_simple_sql_expr(r#"region <> "region""#, &parts, &schema).is_none());
+        assert!(has_unprunable_sql_constructs(
+            "CASE WHEN id = 1 AND p = 1 THEN TRUE ELSE id > 0 END"
+        ));
+        assert!(has_unprunable_sql_constructs(
+            "p = 1 AND id IN (SELECT id FROM t)"
+        ));
         // Timezone-aware timestamp string literals depend on session timezone; reject conservatively.
         assert!(parse_simple_sql_expr("ts_utc = '2026-01-01 02:00:00'", &parts, &schema).is_none());
         assert!(parse_simple_sql_expr("'2026-01-01 02:00:00' = ts_utc", &parts, &schema).is_none());
