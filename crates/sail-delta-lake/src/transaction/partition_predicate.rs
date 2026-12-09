@@ -82,10 +82,18 @@ fn snapshot_partition_fields(snapshot: &DeltaSnapshot) -> Option<Vec<(String, Ar
 /// partition-only conflict predicate without full SQL analysis:
 /// - backslash escapes (`\`),
 /// - double quotes (`"`, ambiguous between string literals and identifiers depending on mode),
+/// - SQL comments (`--`, `/*`),
+/// - dollar-quoted strings (`$`),
+/// - doubled single quotes (`''`, which Sail's default parser concatenates as adjacent strings),
 /// - `CASE` expressions (whose internal `AND` is not a top-level conjunction), or
 /// - `SELECT` subqueries (which may read other partitions of the target table).
 fn has_unprunable_sql_constructs(sql: &str) -> bool {
-    if sql.contains('\\') || sql.contains('"') {
+    if sql.contains('\\')
+        || sql.contains('"')
+        || sql.contains("--")
+        || sql.contains("/*")
+        || sql.contains('$')
+    {
         return true;
     }
     let bytes = sql.as_bytes();
@@ -98,8 +106,7 @@ fn has_unprunable_sql_constructs(sql: &str) -> bool {
         if in_single {
             if b == b'\'' {
                 if i + 1 < len && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
+                    return true;
                 }
                 in_single = false;
             }
@@ -126,7 +133,7 @@ fn has_unprunable_sql_constructs(sql: &str) -> bool {
                 in_backtick = true;
                 i += 1;
             }
-            c if c.is_ascii_alphabetic() || c == b'_' => {
+            c if c.is_ascii_alphanumeric() || c == b'_' => {
                 let start = i;
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
@@ -388,7 +395,7 @@ fn split_top_level_and(sql: &str) -> Vec<&str> {
                 depth = depth.saturating_sub(1);
                 i += 1;
             }
-            c if depth == 0 && (c.is_ascii_alphabetic() || c == b'_') => {
+            c if depth == 0 && (c.is_ascii_alphanumeric() || c == b'_') => {
                 let word_start = i;
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
@@ -455,6 +462,9 @@ fn read_quoted(input: &str, bytes: &[u8], i: &mut usize, quote: u8) -> Option<St
     while *i < len {
         if bytes[*i] == quote {
             if *i + 1 < len && bytes[*i + 1] == quote {
+                if quote == b'\'' {
+                    return None;
+                }
                 s.push(quote as char);
                 *i += 2;
             } else {
@@ -576,12 +586,18 @@ fn tokenize_sql_expr(input: &str) -> Option<Vec<SqlToken>> {
                 while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                     i += 1;
                 }
+                if i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                    return None;
+                }
                 tokens.push(SqlToken::NumberLit(input[start..i].to_string()));
             }
             b'0'..=b'9' => {
                 let start = i;
                 while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                     i += 1;
+                }
+                if i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                    return None;
                 }
                 tokens.push(SqlToken::NumberLit(input[start..i].to_string()));
             }
@@ -1019,6 +1035,8 @@ mod tests {
             split_top_level_and("p = 1 OR p = 2 AND p = 3"),
             vec!["p = 1 OR p = 2 AND p = 3"]
         );
+        // Digit-prefixed identifier like `1AND` must not be split as an `AND` keyword.
+        assert_eq!(split_top_level_and("p = 1AND"), vec!["p = 1AND"]);
     }
 
     #[test]
@@ -1060,8 +1078,14 @@ mod tests {
         // Decimal literal coercion must be rejected conservatively.
         assert!(parse_simple_sql_expr("dec_col < 1.234", &parts, &schema).is_none());
         assert!(parse_simple_sql_expr("dec_col < '1.234'", &parts, &schema).is_none());
-        // Double quotes, CASE expressions, and subqueries must be rejected conservatively.
+        // Double quotes, comments, dollar-quotes, doubled single quotes, CASE, subqueries, and
+        // digit-prefixed identifiers must be rejected conservatively.
         assert!(parse_simple_sql_expr(r#"region <> "region""#, &parts, &schema).is_none());
+        assert!(parse_simple_sql_expr("region = 'a''b'", &parts, &schema).is_none());
+        assert!(parse_simple_sql_expr("p = 1AND", &parts, &schema).is_none());
+        assert!(has_unprunable_sql_constructs("p = 1 /* AND p = 2 */"));
+        assert!(has_unprunable_sql_constructs("p = 1 -- AND p = 2"));
+        assert!(has_unprunable_sql_constructs("region = $$a AND b$$"));
         assert!(has_unprunable_sql_constructs(
             "CASE WHEN id = 1 AND p = 1 THEN TRUE ELSE id > 0 END"
         ));
