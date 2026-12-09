@@ -1106,18 +1106,18 @@ data:
                             HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_2@0, CAST(date_dim.#34 AS Float64)@0)], projection=[_10@1, _17@2, _28@3, _33@4]
                               CoalescePartitionsExec
                                 HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(_17@3, _17@1)], filter=R2.C3@0 != R3.C0@1, projection=[_2@0, _10@1, _17@3, _28@4, _33@5]
-                                  CoalescePartitionsExec
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(call_center.#75 AS Float64)@0, _11@2)], projection=[_2@1, _10@2, _14@4, _17@5, _28@6, _33@7]
-                                      CoalescePartitionsExec
-                                        ProjectionExec: expr=[CAST(#75@0 AS Float64) as CAST(call_center.#75 AS Float64)]
-                                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                            ProjectionExec: expr=[_0@0 as #75]
-                                              FilterExec: _25@1 IN (SET) ([Williamson County, Williamson County, Williamson County, Williamson County, Williamson County]), projection=[_0@0]
-                                                DataSourceExec: partitions=1, partition_sizes=[1]
-                                      HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(_16@0, _17@4)]
-                                        DataSourceExec: partitions=1, partition_sizes=[1]
+                                  HashJoinExec: mode=CollectLeft, join_type=LeftAnti, on=[(_17@3, _16@0)]
+                                    CoalescePartitionsExec
+                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(call_center.#75 AS Float64)@0, _11@2)], projection=[_2@1, _10@2, _14@4, _17@5, _28@6, _33@7]
+                                        CoalescePartitionsExec
+                                          ProjectionExec: expr=[CAST(#75@0 AS Float64) as CAST(call_center.#75 AS Float64)]
+                                            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                                              ProjectionExec: expr=[_0@0 as #75]
+                                                FilterExec: _25@1 IN (SET) ([Williamson County, Williamson County, Williamson County, Williamson County, Williamson County]), projection=[_0@0]
+                                                  DataSourceExec: partitions=1, partition_sizes=[1]
                                         RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                           DataSourceExec: partitions=1, partition_sizes=[1]
+                                    DataSourceExec: partitions=1, partition_sizes=[1]
                                   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                                     DataSourceExec: partitions=1, partition_sizes=[1]
                               ProjectionExec: expr=[CAST(_0@0 AS Float64) as CAST(date_dim.#34 AS Float64)]
@@ -5632,7 +5632,7 @@ data:
                           CoalescePartitionsExec
                             HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(_11@1, CAST(customer_address.#62 AS Float64)@0)], projection=[_2@0, _17@2, _28@3, _33@4]
                               HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(_17@3, _17@1)], filter=R2.C3@0 != R3.C0@1, projection=[_2@0, _11@1, _17@3, _28@4, _33@5]
-                                CoalescePartitionsExec
+                                HashJoinExec: mode=CollectLeft, join_type=LeftAnti, on=[(_17@3, _13@0)]
                                   HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(web_site.#75 AS Float64)@0, _13@2)], projection=[_2@1, _11@2, _15@4, _17@5, _28@6, _33@7]
                                     CoalescePartitionsExec
                                       ProjectionExec: expr=[CAST(#75@0 AS Float64) as CAST(web_site.#75 AS Float64)]
@@ -5640,10 +5640,8 @@ data:
                                           ProjectionExec: expr=[_0@0 as #75]
                                             FilterExec: _14@1 = pri, projection=[_0@0]
                                               DataSourceExec: partitions=1, partition_sizes=[1]
-                                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                                      HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(_13@0, _17@4)]
-                                        DataSourceExec: partitions=1, partition_sizes=[1]
-                                        DataSourceExec: partitions=1, partition_sizes=[1]
+                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                                  DataSourceExec: partitions=1, partition_sizes=[1]
                                 DataSourceExec: partitions=1, partition_sizes=[1]
                               ProjectionExec: expr=[CAST(#62@0 AS Float64) as CAST(customer_address.#62 AS Float64)]
                                 RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1

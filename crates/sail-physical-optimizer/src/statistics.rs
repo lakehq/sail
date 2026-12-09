@@ -30,6 +30,14 @@ use datafusion::physical_plan::{ExecutionPlan, WindowExpr};
 /// non-equi filter predicate, which DataFusion's built-in join statistics ignore.
 const JOIN_FILTER_SELECTIVITY: f64 = 0.25;
 
+/// Conservative minimum survival ratio for `LeftAnti` / `RightAnti` hash joins.
+/// DataFusion's built-in anti-join estimator computes `outer_rows.saturating_sub(semi)`,
+/// where `semi` uses `[min, max]` key ranges (an NDV upper bound). When the filtering
+/// side spans a comparable key range (e.g. returns vs sales, or sales vs customer),
+/// `semi` reaches `outer_rows` and collapses the anti-join estimate to `0` rows / `0` bytes,
+/// tricking `JoinSelection` into broadcasting huge downstream tables via `CollectLeft`.
+const ANTI_JOIN_MIN_SELECTIVITY: f64 = 0.5;
+
 /// Default per-column width estimate (in bytes) for variable-length types when
 /// byte statistics are absent.
 const DEFAULT_VARIABLE_WIDTH_BYTES: usize = 32;
@@ -370,6 +378,31 @@ impl StatisticsProvider for HashJoinStatisticsProvider {
         let mut adjusted_rows = rows;
         let mut modified = false;
 
+        if matches!(join.join_type(), JoinType::LeftAnti | JoinType::RightAnti)
+            && matches!(base.num_rows, Precision::Inexact(_))
+        {
+            let (outer_base, inner_base) = if *join.join_type() == JoinType::LeftAnti {
+                (&input_bases[0], &input_bases[1])
+            } else {
+                (&input_bases[1], &input_bases[0])
+            };
+            if let (Some(&outer_rows), Some(&inner_rows)) = (
+                outer_base.num_rows.get_value(),
+                inner_base.num_rows.get_value(),
+            ) && outer_rows > 0
+                && inner_rows > 0
+            {
+                let min_rows = ((outer_rows as f64) * ANTI_JOIN_MIN_SELECTIVITY)
+                    .ceil()
+                    .min(outer_rows as f64) as usize;
+                if adjusted_rows < min_rows {
+                    adjusted_rows = min_rows;
+                    base.num_rows = Precision::Inexact(adjusted_rows);
+                    modified = true;
+                }
+            }
+        }
+
         if join.filter().is_some()
             && rows > 0
             && matches!(
@@ -386,6 +419,7 @@ impl StatisticsProvider for HashJoinStatisticsProvider {
             let schema = join.schema();
             let estimated_bytes = if let Some(&builtin_bytes) = base.total_byte_size.get_value()
                 && rows > 0
+                && builtin_bytes > 0
             {
                 let ratio = (adjusted_rows as f64) / (rows as f64);
                 ((builtin_bytes as f64) * ratio).ceil() as usize
@@ -1271,6 +1305,62 @@ mod tests {
         let var_window = WindowAggExec::try_new(vec![var_window_expr], input, false)?;
         let var_stats = ctx.compute(&var_window, &StatisticsArgs::new())?;
         assert_eq!(var_stats.total_byte_size, Precision::Absent);
+        Ok(())
+    }
+
+    #[test]
+    fn test_anti_join_statistics_does_not_collapse_to_zero() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let overlapping_key_stats = vec![
+            ColumnStatistics {
+                null_count: Precision::Exact(0),
+                max_value: Precision::Exact(ScalarValue::Int64(Some(1_000_000))),
+                min_value: Precision::Exact(ScalarValue::Int64(Some(1))),
+                sum_value: Precision::Absent,
+                distinct_count: Precision::Absent,
+                byte_size: Precision::Absent,
+            },
+            ColumnStatistics::new_unknown(),
+        ];
+        let outer = stats_exec_with_bytes(
+            Arc::clone(&schema),
+            10_000_000,
+            10_000_000 * 16,
+            overlapping_key_stats.clone(),
+        );
+        let inner = stats_exec_with_bytes(
+            Arc::clone(&schema),
+            2_000_000,
+            2_000_000 * 16,
+            overlapping_key_stats,
+        );
+
+        let right_anti = HashJoinExec::try_new(
+            Arc::clone(&inner),
+            Arc::clone(&outer),
+            vec![(
+                Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>,
+                Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>,
+            )],
+            None,
+            &JoinType::RightAnti,
+            None,
+            datafusion::physical_plan::joins::PartitionMode::Partitioned,
+            datafusion::common::NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        let ctx = StatisticsContext::new_with_registry(sail_statistics_registry());
+        let stats = ctx.compute(&right_anti, &StatisticsArgs::new())?;
+        assert_eq!(stats.num_rows, Precision::Inexact(5_000_000));
+        assert!(
+            stats
+                .total_byte_size
+                .get_value()
+                .is_some_and(|&b| b >= 5_000_000 * 16)
+        );
         Ok(())
     }
 }

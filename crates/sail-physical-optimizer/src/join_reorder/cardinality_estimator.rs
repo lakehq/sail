@@ -799,7 +799,11 @@ impl CardinalityEstimator {
                 if left_card <= 0.0 {
                     0.0
                 } else {
-                    let match_ratio = (inner / left_card).clamp(0.0, 0.9);
+                    // `inner / left_card` includes join multiplicity and can easily exceed 1.0
+                    // for fact-table anti-joins (e.g. customer NOT IN web_sales). Cap the
+                    // estimated elimination ratio conservatively so anti-joins are not pulled
+                    // ahead of selective dimension filters.
+                    let match_ratio = (inner / left_card).clamp(0.0, 0.5);
                     left_card * (1.0 - match_ratio)
                 }
             }
@@ -807,7 +811,7 @@ impl CardinalityEstimator {
                 if right_card <= 0.0 {
                     0.0
                 } else {
-                    let match_ratio = (inner / right_card).clamp(0.0, 0.9);
+                    let match_ratio = (inner / right_card).clamp(0.0, 0.5);
                     right_card * (1.0 - match_ratio)
                 }
             }
