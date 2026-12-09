@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::fmt;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use object_store::azure::{AzureCredential, AzureCredentialProvider, MicrosoftAzure};
+use object_store::multipart::{MultipartStore, PartId};
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartId, MultipartUpload,
+    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    Result,
+};
+use reqwest::StatusCode;
+use reqwest::header::CONTENT_LENGTH;
+use url::Url;
+
+const AZURE_STORAGE_VERSION: &str = "2023-08-03";
+const SINGLE_BLOB_DELETE_CONCURRENCY: usize = 16;
+
+/// Wrapper around [`MicrosoftAzure`] for Unity Catalog / vended Azure SAS credentials.
+///
+/// Upstream `object_store::azure::MicrosoftAzure::delete_stream` always issues a container-level
+/// Blob Batch request (`POST /<container>?restype=container&comp=batch`). On ADLS Gen2 with
+/// hierarchical namespace and directory-scoped User Delegation SAS tokens (`sr=d&sdd=N`), Azure
+/// rejects container-level batch requests with `403 Signed Directory Depth Invalid`.
+///
+/// This wrapper delegates all other operations directly to [`MicrosoftAzure`] while executing
+/// `delete_stream` via individual blob `DELETE` requests authorized with the vended SAS token.
+pub(super) struct VendedAzureSasStore {
+    inner: MicrosoftAzure,
+    blob_container_url: Option<Url>,
+    provider: AzureCredentialProvider,
+    http_client: reqwest::Client,
+}
+
+impl fmt::Debug for VendedAzureSasStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VendedAzureSasStore")
+            .field("inner", &self.inner)
+            .field("has_blob_container_url", &self.blob_container_url.is_some())
+            .finish()
+    }
+}
+
+impl fmt::Display for VendedAzureSasStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.inner)
+    }
+}
+
+impl VendedAzureSasStore {
+    pub(super) fn new(
+        inner: MicrosoftAzure,
+        location: &Url,
+        endpoint: Option<&str>,
+        account_override: Option<&str>,
+        provider: AzureCredentialProvider,
+    ) -> Self {
+        let blob_container_url = azure_blob_container_url(location, endpoint, account_override);
+        Self {
+            inner,
+            blob_container_url,
+            provider,
+            http_client: reqwest::Client::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl ObjectStore for VendedAzureSasStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        let Some(blob_container_url) = self.blob_container_url.clone() else {
+            return self.inner.delete_stream(locations);
+        };
+        let provider = Arc::clone(&self.provider);
+        let http_client = self.http_client.clone();
+        locations
+            .map(move |location_result| {
+                let blob_container_url = blob_container_url.clone();
+                let provider = Arc::clone(&provider);
+                let http_client = http_client.clone();
+                async move {
+                    let location = location_result?;
+                    delete_single_blob(&http_client, &blob_container_url, &provider, location).await
+                }
+            })
+            .buffered(SINGLE_BLOB_DELETE_CONCURRENCY)
+            .boxed()
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
+#[async_trait]
+impl MultipartStore for VendedAzureSasStore {
+    async fn create_multipart(&self, path: &Path) -> Result<MultipartId> {
+        self.inner.create_multipart(path).await
+    }
+
+    async fn put_part(
+        &self,
+        path: &Path,
+        id: &MultipartId,
+        part_idx: usize,
+        data: PutPayload,
+    ) -> Result<PartId> {
+        self.inner.put_part(path, id, part_idx, data).await
+    }
+
+    async fn complete_multipart(
+        &self,
+        path: &Path,
+        id: &MultipartId,
+        parts: Vec<PartId>,
+    ) -> Result<PutResult> {
+        self.inner.complete_multipart(path, id, parts).await
+    }
+
+    async fn abort_multipart(&self, path: &Path, id: &MultipartId) -> Result<()> {
+        self.inner.abort_multipart(path, id).await
+    }
+}
+
+async fn delete_single_blob(
+    client: &reqwest::Client,
+    blob_container_url: &Url,
+    provider: &AzureCredentialProvider,
+    location: Path,
+) -> Result<Path> {
+    let credential = provider.get_credential().await?;
+    let AzureCredential::SASToken(pairs) = credential.as_ref() else {
+        return Err(Error::Generic {
+            store: "Azure",
+            source: "vended Azure SAS delete expected an Azure SAS token credential".into(),
+        });
+    };
+
+    let mut url = blob_container_url.clone();
+    {
+        let mut segments = url.path_segments_mut().map_err(|_| Error::Generic {
+            store: "Azure",
+            source: format!("invalid Azure blob container URL for `{location}`").into(),
+        })?;
+        for part in location.parts() {
+            segments.push(part.as_ref());
+        }
+    }
+    url.query_pairs_mut()
+        .extend_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+
+    let response = client
+        .delete(url)
+        .header("x-ms-version", AZURE_STORAGE_VERSION)
+        .header(CONTENT_LENGTH, 0)
+        .send()
+        .await
+        .map_err(|err| Error::Generic {
+            store: "Azure",
+            source: format!(
+                "failed to delete Azure blob `{location}`: {}",
+                err.without_url()
+            )
+            .into(),
+        })?;
+
+    let status = response.status();
+    if status.is_success() {
+        return Ok(location);
+    }
+    if status == StatusCode::NOT_FOUND {
+        return Err(Error::NotFound {
+            path: location.to_string(),
+            source: format!("Azure blob `{location}` not found (404)").into(),
+        });
+    }
+    let body = response.text().await.unwrap_or_default();
+    let snippet: String = body.chars().take(512).collect();
+    Err(Error::Generic {
+        store: "Azure",
+        source: format!(
+            "failed to delete Azure blob `{location}`: HTTP {status}: {snippet}"
+        )
+        .into(),
+    })
+}
+
+/// Resolves the Azure Blob container base URL (`https://<account>.blob.<suffix>/<container>`)
+/// from a table/store URL and optional `AZURE_ENDPOINT` / `AZURE_ACCOUNT_NAME` overrides.
+pub(super) fn azure_blob_container_url(
+    location: &Url,
+    endpoint: Option<&str>,
+    account_override: Option<&str>,
+) -> Option<Url> {
+    let (container, blob_host) = match location.scheme() {
+        "abfss" | "abfs" | "az" | "adl" => {
+            let user = location.username();
+            let host = location.host_str()?;
+            if !user.is_empty() {
+                let blob_host = if let Some((account, suffix)) = host.split_once(".dfs.") {
+                    format!("{account}.blob.{suffix}")
+                } else if host.contains(".blob.") {
+                    host.to_string()
+                } else {
+                    let account = account_override.unwrap_or(host);
+                    format!("{account}.blob.core.windows.net")
+                };
+                (user.to_string(), blob_host)
+            } else {
+                let account = account_override?;
+                (host.to_string(), format!("{account}.blob.core.windows.net"))
+            }
+        }
+        "https" | "http" => {
+            let host = location.host_str()?;
+            let blob_host = if let Some((account, suffix)) = host.split_once(".dfs.") {
+                format!("{account}.blob.{suffix}")
+            } else {
+                host.to_string()
+            };
+            let container = location
+                .path_segments()?
+                .find(|segment| !segment.is_empty())?
+                .to_string();
+            (container, blob_host)
+        }
+        _ => return None,
+    };
+
+    if let Some(endpoint) = endpoint.filter(|e| !e.trim().is_empty()) {
+        let mut base = Url::parse(endpoint).ok()?;
+        let already_has_container = base
+            .path_segments()
+            .and_then(|mut segments| segments.rfind(|s| !s.is_empty()))
+            .is_some_and(|last| last == container);
+        if !already_has_container {
+            base.path_segments_mut().ok()?.pop_if_empty().push(&container);
+        }
+        return Some(base);
+    }
+
+    let scheme = if location.scheme() == "http" {
+        "http"
+    } else {
+        "https"
+    };
+    let mut base = Url::parse(&format!("{scheme}://{blob_host}")).ok()?;
+    base.path_segments_mut().ok()?.push(&container);
+    Some(base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_azure_blob_container_url() {
+        let abfss = Url::parse(
+            "abfss://unity-catalog-storage@dbstorage.dfs.core.windows.net/7405616578390300",
+        )
+        .unwrap();
+        assert_eq!(
+            azure_blob_container_url(&abfss, None, None)
+                .unwrap()
+                .as_str(),
+            "https://dbstorage.blob.core.windows.net/unity-catalog-storage"
+        );
+
+        let gov = Url::parse("abfss://data@acct.dfs.core.usgovcloudapi.net/dir").unwrap();
+        assert_eq!(
+            azure_blob_container_url(&gov, None, None).unwrap().as_str(),
+            "https://acct.blob.core.usgovcloudapi.net/data"
+        );
+
+        let https_dfs =
+            Url::parse("https://dbstorage.dfs.core.windows.net/mycontainer/table").unwrap();
+        assert_eq!(
+            azure_blob_container_url(&https_dfs, None, None)
+                .unwrap()
+                .as_str(),
+            "https://dbstorage.blob.core.windows.net/mycontainer"
+        );
+
+        let https_blob =
+            Url::parse("https://dbstorage.blob.core.windows.net/mycontainer/table").unwrap();
+        assert_eq!(
+            azure_blob_container_url(&https_blob, None, None)
+                .unwrap()
+                .as_str(),
+            "https://dbstorage.blob.core.windows.net/mycontainer"
+        );
+
+        let emulator = azure_blob_container_url(
+            &abfss,
+            Some("http://127.0.0.1:10000/devstoreaccount1"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            emulator.as_str(),
+            "http://127.0.0.1:10000/devstoreaccount1/unity-catalog-storage"
+        );
+    }
+}
