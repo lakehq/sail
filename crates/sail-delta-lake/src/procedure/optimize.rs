@@ -404,16 +404,22 @@ pub(crate) async fn plan(
             )?,
         );
         let mut sort_exprs = vec![PhysicalSortExpr::new(hilbert_expr, SortOptions::default())];
-        // Append top-level clustering columns as tie-breakers so identical Hilbert keys
-        // (e.g. strings differing beyond the 64-bit coordinate width) remain fully ordered.
+        // Append full-value clustering column expressions (both top-level and nested struct
+        // paths) as tie-breakers so identical Hilbert keys remain fully ordered.
+        let df_schema = datafusion_common::DFSchema::try_from(schema.clone())?;
         for path in &logical_clustering_cols {
-            if path.len() == 1
-                && let Ok(idx) = schema.index_of(&path[0])
-            {
-                let col_expr = Arc::new(datafusion_physical_expr::expressions::Column::new(
-                    &path[0], idx,
-                ));
-                sort_exprs.push(PhysicalSortExpr::new(col_expr, SortOptions::default()));
+            if let Some((first, rest)) = path.split_first() {
+                let mut logical_expr = datafusion::logical_expr::Expr::Column(
+                    datafusion_common::Column::from_name(first),
+                );
+                for segment in rest {
+                    logical_expr = datafusion::functions::core::get_field().call(vec![
+                        logical_expr,
+                        datafusion::logical_expr::lit(segment.clone()),
+                    ]);
+                }
+                let tie_breaker = session.create_physical_expr(logical_expr, &df_schema)?;
+                sort_exprs.push(PhysicalSortExpr::new(tie_breaker, SortOptions::default()));
             }
         }
         let ordering = LexOrdering::new(sort_exprs)
