@@ -9,6 +9,7 @@ pub(crate) mod part_file;
 mod partition;
 pub mod partition_write;
 pub mod planner;
+mod pruned_partition_list;
 mod registered;
 pub mod source;
 pub mod staged_commit;

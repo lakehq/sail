@@ -361,7 +361,8 @@ impl ExecutionPlan for ParquetWriteExec {
             } else {
                 Box::pin(EmptyRecordBatchStream::new(Arc::clone(&self.schema)))
             };
-        let publisher = Publisher::try_new(&context, &self.object_store_url)?;
+        let publisher =
+            Publisher::try_new_for_path(&context, &self.object_store_url, &self.table_path)?;
         let max_file_size = file_size_limit(publisher.limits_parts());
         let task = ParquetWriteTask {
             publisher,

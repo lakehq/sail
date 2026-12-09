@@ -5,7 +5,9 @@ use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::TaskContext;
 use sail_cache::scope::{ListingCacheInvalidation, ListingCacheScope};
 use sail_common_datafusion::array::serde::ArrowSerializer;
-use sail_common_datafusion::catalog::{FunctionStatus, LakehouseOperation, TableKind};
+use sail_common_datafusion::catalog::{
+    FunctionStatus, LakehouseOperation, TableAccessCleanupGuard, TableKind,
+};
 use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
@@ -25,6 +27,13 @@ use crate::provider::{
     AlterTableOptions, CreateDatabaseOptions, CreateTableOptions, CreateTemporaryViewOptions,
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropTemporaryViewOptions,
     DropViewOptions,
+};
+use crate::storage_credentials::{
+    begin_table_access_and_install_credentials, install_execution_storage_credentials,
+    install_replacement_storage_credentials, install_table_storage_credentials,
+    prepare_database_storage_credentials_eviction,
+    prepare_resolved_table_storage_credentials_eviction,
+    prepare_table_storage_credentials_eviction,
 };
 use crate::utils::{quote_names_if_needed, quote_namespace_if_needed};
 
@@ -382,44 +391,57 @@ impl CatalogCommand {
             CatalogCommand::DropDatabase { database, options } => {
                 // Gate pre-drop lookups on both `cascade` and an active listing cache so default
                 // (`file_listing_cache = none`) sessions and non-cascade drops make zero extra
-                // catalog RPCs. Run the drop and guard inside a completion-preserving task so
-                // caller cancellation cannot drop the guard before a detached remote deletion
-                // finishes. Also require `!database.is_empty()` because `list_tables` treats an
-                // empty database slice as the default database while `drop_database` rejects it.
-                if options.cascade
-                    && !database.is_empty()
-                    && let Some(cache_scope) = ListingCacheScope::resolve(ctx)
-                {
-                    let (provider, ns) = manager.resolve_database(&database)?;
+                // catalog RPCs. Run the drop, listing-cache guard, and vended-credential eviction
+                // together in a completion-preserving task whenever either is active so caller
+                // cancellation cannot drop the guard or skip eviction before a detached remote
+                // deletion finishes.
+                let (provider, ns) = manager.resolve_database(&database)?;
+                let cache_scope = options
+                    .cascade
+                    .then(|| ListingCacheScope::resolve(ctx))
+                    .flatten();
+                let cred_eviction =
+                    prepare_database_storage_credentials_eviction(ctx, manager, &database);
+                if cache_scope.is_some() || cred_eviction.is_some() {
                     tokio::spawn(async move {
-                        let (db_result, tables_result) =
-                            tokio::join!(provider.get_database(&ns), provider.list_tables(&ns));
-                        let mut locations = Vec::new();
-                        if let Ok(db) = db_result
-                            && let Some(loc) = db.location
-                        {
-                            locations.push(loc);
-                        }
-                        if let Ok(tables) = tables_result {
-                            for status in tables {
-                                if let TableKind::Table {
-                                    location: Some(loc),
-                                    ..
-                                } = status.kind
-                                {
-                                    locations.push(loc);
+                        let _cache_guard = if let Some(cache_scope) = &cache_scope {
+                            let (db_result, tables_result) =
+                                tokio::join!(provider.get_database(&ns), provider.list_tables(&ns));
+                            let mut locations = Vec::new();
+                            if let Ok(db) = db_result
+                                && let Some(loc) = db.location
+                            {
+                                locations.push(loc);
+                            }
+                            if let Ok(tables) = tables_result {
+                                for status in tables {
+                                    if let TableKind::Table {
+                                        location: Some(loc),
+                                        ..
+                                    } = status.kind
+                                    {
+                                        locations.push(loc);
+                                    }
                                 }
                             }
+                            Some(cache_scope.guard_locations(&locations))
+                        } else {
+                            None
+                        };
+                        let result = provider.drop_database(&ns, options).await;
+                        if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
+                            && let Some(evict) = cred_eviction
+                        {
+                            evict.evict();
                         }
-                        let _cache_guard = cache_scope.guard_locations(&locations);
-                        provider.drop_database(&ns, options).await
+                        result
                     })
                     .await
                     .map_err(|e| {
                         CatalogError::External(format!("DROP DATABASE task failed: {e}"))
                     })??;
                 } else {
-                    manager.drop_database(&database, options).await?;
+                    provider.drop_database(&ns, options).await?;
                 }
                 display.bools().to_record_batch(vec![true])?
             }
@@ -474,13 +496,14 @@ impl CatalogCommand {
                             stage_options.location = Some(existing_location.clone());
                         }
                     }
-                    let replacement = manager
+                    if let Some(mut staged) = manager
                         .stage_table_replacement(&table, stage_options)
-                        .await?;
-                    if !matches!(
-                        replacement.authority,
-                        sail_common_datafusion::catalog::ReplacementAuthority::Path { .. }
-                    ) {
+                        .await?
+                        && !matches!(
+                            staged.replacement.authority,
+                            sail_common_datafusion::catalog::ReplacementAuthority::Path { .. }
+                        )
+                    {
                         let registry = ctx.extension::<DataSourceRegistry>().map_err(|e| {
                             CatalogError::External(format!(
                                 "missing DataSourceRegistry for empty Iceberg table replacement: {e}"
@@ -489,7 +512,15 @@ impl CatalogCommand {
                         let lake_source = registry.get_lake_source("iceberg").map_err(|e| {
                             CatalogError::External(format!("unknown lake source 'iceberg': {e}"))
                         })?;
-                        lake_source.replace_empty_table(ctx, replacement).await?;
+                        let cleanup =
+                            install_replacement_storage_credentials(ctx, &table, &mut staged)
+                                .await?;
+                        let mut cleanup_guard = TableAccessCleanupGuard::new(cleanup);
+                        let replace_result = lake_source
+                            .replace_empty_table(ctx, staged.replacement)
+                            .await;
+                        cleanup_guard.run_now();
+                        replace_result?;
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
                 }
@@ -507,7 +538,23 @@ impl CatalogCommand {
                 else {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 };
-                let status = manager.create_table(&table, options).await?;
+                let (status, initial_credentials) = manager
+                    .create_table_with_credentials(&table, options)
+                    .await?;
+                let location = match &status.kind {
+                    TableKind::Table { location, .. } => location.as_deref(),
+                    _ => None,
+                }
+                .or(create_plan.table.status.location.as_deref());
+                install_execution_storage_credentials(
+                    ctx,
+                    &table,
+                    location,
+                    &create_plan.table.execution,
+                    None,
+                    initial_credentials,
+                )
+                .await?;
                 if !existed_before {
                     prepare_created_table_storage_metadata(
                         ctx,
@@ -626,30 +673,44 @@ impl CatalogCommand {
                 // Gate the pre-drop lookup on an active listing cache so default
                 // (`file_listing_cache = none`) sessions make zero extra catalog RPCs.
                 // Use `get_table` (not `get_table_or_view`) so a temporary view of the same name
-                // does not shadow the catalog table that `drop_table` actually drops. Run the drop
-                // and guard in a completion-preserving task so caller cancellation cannot release
-                // the guard before a detached remote deletion finishes.
-                if let Some(cache_scope) = ListingCacheScope::resolve(ctx) {
-                    let (provider, ns, name) = manager.resolve_object(&table)?;
+                // does not shadow the catalog table that `drop_table` actually drops. Run the
+                // drop, listing-cache guard, and vended-credential eviction in a
+                // completion-preserving task whenever either is active so caller cancellation
+                // cannot release the guard prematurely or skip credential eviction.
+                let (provider, ns, name) = manager.resolve_object(&table)?;
+                let cache_scope = ListingCacheScope::resolve(ctx);
+                let cred_eviction =
+                    prepare_table_storage_credentials_eviction(ctx, manager, &table);
+                if cache_scope.is_some() || cred_eviction.is_some() {
                     tokio::spawn(async move {
-                        let _cache_guard = match provider.get_table(&ns, &name).await {
-                            Ok(status) => match status.kind {
-                                TableKind::Table {
-                                    location: Some(loc),
-                                    ..
-                                } => cache_scope.guard_location(&loc),
-                                _ => None,
-                            },
-                            Err(_) => None,
+                        let _cache_guard = if let Some(cache_scope) = &cache_scope {
+                            match provider.get_table(&ns, &name).await {
+                                Ok(status) => match status.kind {
+                                    TableKind::Table {
+                                        location: Some(loc),
+                                        ..
+                                    } => cache_scope.guard_location(&loc),
+                                    _ => None,
+                                },
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
                         };
-                        provider.drop_table(&ns, &name, options).await
+                        let result = provider.drop_table(&ns, &name, options).await;
+                        if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
+                            && let Some(evict) = cred_eviction
+                        {
+                            evict.evict();
+                        }
+                        result
                     })
                     .await
                     .map_err(|e| {
                         CatalogError::External(format!("DROP TABLE task failed: {e}"))
                     })??;
                 } else {
-                    manager.drop_table(&table, options).await?;
+                    provider.drop_table(&ns, &name, options).await?;
                 }
                 display.bools().to_record_batch(vec![true])?
             }
@@ -662,51 +723,79 @@ impl CatalogCommand {
                 // (`file_listing_cache = none`) sessions make zero extra catalog RPCs.
                 // Some catalogs (e.g. HMS for managed tables) physically move the table directory
                 // on rename and run remote renames in a detached task; run the rename, destination
-                // readback, and invalidation together in a completion-preserving task so
-                // cancellation or uncertain errors (like `CommitStateUnknown`) cannot leave old or
-                // destination listings stale.
-                if let Some(cache_scope) = ListingCacheScope::resolve(ctx) {
-                    let resolved = manager.resolve_rename_target(&table, &destination)?;
+                // readback, listing-cache invalidation, and vended-credential eviction together in
+                // a completion-preserving task so cancellation or uncertain errors (like
+                // `CommitStateUnknown`) cannot leave old/destination listings or vended routes
+                // stale.
+                let (provider, source, target) =
+                    manager.resolve_rename_target(&table, &destination)?;
+                let cache_scope = ListingCacheScope::resolve(ctx);
+                let source_evict = prepare_resolved_table_storage_credentials_eviction(
+                    ctx,
+                    source.catalog(),
+                    source.database(),
+                    source.table(),
+                    provider.as_ref(),
+                );
+                let target_evict = prepare_resolved_table_storage_credentials_eviction(
+                    ctx,
+                    target.catalog(),
+                    target.database(),
+                    target.table(),
+                    provider.as_ref(),
+                );
+                if cache_scope.is_some() || source_evict.is_some() || target_evict.is_some() {
                     tokio::spawn(async move {
-                        let old_location = match resolved
-                            .provider
-                            .get_table(&resolved.database, &resolved.name)
-                            .await
-                        {
-                            Ok(status) => match status.kind {
-                                TableKind::Table {
-                                    location: Some(loc),
-                                    ..
-                                } => Some(loc),
-                                _ => None,
-                            },
-                            Err(_) => None,
+                        let old_location = if cache_scope.is_some() {
+                            match provider.get_table(source.database(), source.table()).await {
+                                Ok(status) => match status.kind {
+                                    TableKind::Table {
+                                        location: Some(loc),
+                                        ..
+                                    } => Some(loc),
+                                    _ => None,
+                                },
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
                         };
-                        let _old_cache_guard = old_location
-                            .as_deref()
-                            .and_then(|loc| cache_scope.guard_location(loc));
-                        let result = resolved
-                            .provider
+                        let _old_cache_guard = match (&cache_scope, old_location.as_deref()) {
+                            (Some(cs), Some(loc)) => cs.guard_location(loc),
+                            _ => None,
+                        };
+                        let result = provider
                             .rename_table(
-                                &resolved.database,
-                                &resolved.name,
-                                &resolved.target_database,
-                                &resolved.target_name,
+                                source.database(),
+                                source.table(),
+                                target.database(),
+                                target.table(),
                             )
                             .await;
                         let is_missing_if_exists = if_exists
                             && matches!(
-                                result,
+                                &result,
                                 Err(CatalogError::NotFound(CatalogObject::Table, _))
                             );
-                        // Attempt destination readback and invalidation even when `rename_table`
-                        // returns an error (e.g. `CommitStateUnknown` after the server already
-                        // moved the directory).
-                        if !is_missing_if_exists
-                            && let Ok(status) = resolved
-                                .provider
-                                .get_table(&resolved.target_database, &resolved.target_name)
-                                .await
+                        if (matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
+                            || is_missing_if_exists)
+                            && let Some(evict) = source_evict
+                        {
+                            evict.evict();
+                        }
+                        if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
+                            && let Some(evict) = target_evict
+                        {
+                            evict.evict();
+                        }
+                        // Attempt destination readback and invalidation whenever the source was
+                        // not definitively missing, covering both `Ok(())` and indeterminate
+                        // errors (e.g. `CommitStateUnknown` after the server already moved the
+                        // directory).
+                        if let Some(cache_scope) = &cache_scope
+                            && !is_missing_if_exists
+                            && let Ok(status) =
+                                provider.get_table(target.database(), target.table()).await
                             && let TableKind::Table {
                                 location: Some(new_loc),
                                 ..
@@ -722,10 +811,19 @@ impl CatalogCommand {
                         CatalogError::External(format!("RENAME TABLE task failed: {e}"))
                     })??;
                 } else {
-                    match manager.rename_table(&table, &destination).await {
+                    match provider
+                        .rename_table(
+                            source.database(),
+                            source.table(),
+                            target.database(),
+                            target.table(),
+                        )
+                        .await
+                    {
+                        Ok(()) => {}
                         Err(CatalogError::NotFound(CatalogObject::Table, _)) if if_exists => {}
-                        result => result?,
-                    };
+                        Err(e) => return Err(e),
+                    }
                 }
                 display.bools().to_record_batch(vec![true])?
             }
@@ -747,14 +845,45 @@ impl CatalogCommand {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 }
 
-                // Fetch the table status before altering so we can propagate
-                // property changes to the underlying storage (e.g. Delta log).
-                let table_status = match manager.get_table_or_view(&table).await {
-                    Ok(status) => status,
-                    Err(CatalogError::NotFound(_, _)) if if_exists => {
-                        return Ok(display.bools().to_record_batch(vec![true])?);
+                // Only snapshot-reference alterations require lakehouse access/credentials
+                // from the catalog; other ALTER TABLE operations on catalog-managed formats
+                // delegate directly to `manager.alter_table` without triggering a vending fetch.
+                let is_snapshot_ref =
+                    matches!(options, AlterTableOptions::AlterSnapshotReference { .. });
+                let (table_status, resolved_table) = if is_snapshot_ref {
+                    match manager.find_temporary_view(&table).await {
+                        Ok(Some(view)) => (view, None),
+                        Ok(None) => match manager
+                            .get_catalog_lakehouse_table_or_view(
+                                &table,
+                                crate::lakehouse::ResolveLakehouseTableRequest {
+                                    catalog_table: table.clone(),
+                                    operation: LakehouseOperation::Alter,
+                                    requested_format: None,
+                                    options: vec![],
+                                },
+                            )
+                            .await
+                        {
+                            Ok(result) => result,
+                            Err(CatalogError::NotFound(_, _)) if if_exists => {
+                                return Ok(display.bools().to_record_batch(vec![true])?);
+                            }
+                            Err(e) => return Err(e),
+                        },
+                        Err(CatalogError::NotFound(_, _)) if if_exists => {
+                            return Ok(display.bools().to_record_batch(vec![true])?);
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
+                } else {
+                    match manager.get_table_or_view(&table).await {
+                        Ok(status) => (status, None),
+                        Err(CatalogError::NotFound(_, _)) if if_exists => {
+                            return Ok(display.bools().to_record_batch(vec![true])?);
+                        }
+                        Err(e) => return Err(e),
+                    }
                 };
 
                 if matches!(
@@ -861,22 +990,48 @@ impl CatalogCommand {
                         ))
                     })?;
                     let storage_operation = (&options).into();
-                    let lakehouse_table = manager
-                        .resolve_lakehouse_table_status(
-                            &table,
-                            &table_status,
-                            LakehouseOperation::Alter,
+                    let resolved = match resolved_table {
+                        Some(resolved) => resolved,
+                        None => {
+                            manager
+                                .resolve_lakehouse_table_status(
+                                    &table,
+                                    &table_status,
+                                    LakehouseOperation::Alter,
+                                )
+                                .await?
+                        }
+                    };
+                    if !is_snapshot_ref
+                        && matches!(
+                            resolved.execution.commit,
+                            sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
+                                | sail_common_datafusion::catalog::CommitAuthority::VersionedCatalogCommit
                         )
-                        .await?
-                        .execution;
-                    if !matches!(options, AlterTableOptions::AlterSnapshotReference { .. })
-                        && matches!(lakehouse_table.commit,
-                        sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
-                        | sail_common_datafusion::catalog::CommitAuthority::VersionedCatalogCommit)
                     {
                         manager.alter_table(&table, options).await?;
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
+                    let lakehouse_table = if is_snapshot_ref {
+                        begin_table_access_and_install_credentials(
+                            ctx,
+                            &table,
+                            None,
+                            resolved.execution,
+                            crate::lakehouse::TableAccessPurpose::Commit,
+                            resolved.initial_credentials,
+                        )
+                        .await?
+                    } else {
+                        install_table_storage_credentials(
+                            ctx,
+                            &table,
+                            &resolved,
+                            resolved.initial_credentials.clone(),
+                        )
+                        .await?;
+                        resolved.execution
+                    };
                     let result = lake_source
                         .alter_table(ctx, &location, storage_operation, Some(lakehouse_table))
                         .await
@@ -1722,7 +1877,7 @@ mod tests {
     use datafusion_common::not_impl_err;
     use datafusion_expr::{LogicalPlan, TableSource};
     use sail_cache::file_listing_cache::MokaFileListingCache;
-    use sail_cache::scope::listing_table_ref;
+    use sail_cache::scope::try_listing_table_ref_for_prefix;
     use sail_common_datafusion::catalog::display::{CatalogObjectDisplay, DefaultCatalogDisplay};
     use sail_common_datafusion::catalog::{
         DatabaseStatus, FunctionStatus, TableColumnStatus, TableKind, TableStatus,
@@ -2044,6 +2199,7 @@ mod tests {
                 properties: vec![],
                 is_external: true,
             },
+            catalog_metadata: vec![],
         };
         let manager = CatalogManager::try_new(crate::manager::CatalogManagerOptions {
             catalogs: std::iter::once((
@@ -2250,6 +2406,7 @@ mod tests {
                 properties: vec![],
                 is_external: false,
             },
+            catalog_metadata: vec![],
         };
         let manager = CatalogManager::try_new(crate::manager::CatalogManagerOptions {
             catalogs: std::iter::once((
@@ -2270,8 +2427,13 @@ mod tests {
         let file_url = url::Url::from_file_path(&delta_dir)
             .map_err(|()| format!("invalid local path: {}", delta_dir.display()))?;
         let listing_url = ListingTableUrl::try_new(file_url, None)?;
+        let task_ctx = ctx.task_ctx();
         let cached_key = TableScopedPath {
-            table: Some(listing_table_ref(&listing_url, &ctx.session_id())),
+            table: try_listing_table_ref_for_prefix(
+                &listing_url.object_store(),
+                listing_url.prefix(),
+                task_ctx.as_ref(),
+            ),
             path: listing_url.prefix().clone(),
         };
         cache.put(&cached_key, CachedFileList::new(vec![]));
@@ -2554,6 +2716,7 @@ mod tests {
                 properties: vec![],
                 is_external: false,
             },
+            catalog_metadata: vec![],
         };
         let mut initial_tables = std::collections::HashMap::new();
         initial_tables.insert(
@@ -2578,8 +2741,13 @@ mod tests {
 
         let put = |url_str: &str| -> Result<TableScopedPath, Box<dyn std::error::Error>> {
             let listing_url = ListingTableUrl::parse(url_str)?;
+            let task_ctx = ctx.task_ctx();
             let key = TableScopedPath {
-                table: Some(listing_table_ref(&listing_url, &ctx.session_id())),
+                table: try_listing_table_ref_for_prefix(
+                    &listing_url.object_store(),
+                    listing_url.prefix(),
+                    task_ctx.as_ref(),
+                ),
                 path: listing_url.prefix().clone(),
             };
             cache.put(&key, CachedFileList::new(vec![]));
@@ -2679,6 +2847,508 @@ mod tests {
         .execute(ctx.task_ctx().as_ref(), &manager)
         .await?;
         assert!(cache.contains_key(&sibling_key));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ddl_credential_eviction_is_cancel_safe_zero_rpc_and_honors_unknown_and_if_exists()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use sail_common_datafusion::catalog::{
+            StorageAccess, StorageCredential, TableStorageCredentials,
+        };
+        use sail_object_store::{
+            ScopedRouteInstall, StorageCredentialFetch, StorageRouteTarget, TableOwnerKey,
+            VendedObjectStores, VendedRegistryTarget, VendedStoreFactory,
+        };
+        use tokio::sync::Notify;
+
+        struct DdlGate {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+            finished: Arc<Notify>,
+        }
+
+        struct VendedDdlProvider {
+            lookup_rpcs: AtomicUsize,
+            next_error: Mutex<Option<CatalogError>>,
+            gate: Mutex<Option<DdlGate>>,
+        }
+
+        impl VendedDdlProvider {
+            async fn run_ddl(&self) -> CatalogResult<()> {
+                let gate = self
+                    .gate
+                    .lock()
+                    .map_err(|e| CatalogError::External(e.to_string()))?
+                    .take();
+                if let Some(DdlGate {
+                    started,
+                    release,
+                    finished,
+                }) = gate
+                {
+                    started.notify_one();
+                    release.notified().await;
+                    let res = self.take_outcome();
+                    finished.notify_one();
+                    return res;
+                }
+                self.take_outcome()
+            }
+
+            fn take_outcome(&self) -> CatalogResult<()> {
+                match self
+                    .next_error
+                    .lock()
+                    .map_err(|e| CatalogError::External(e.to_string()))?
+                    .take()
+                {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
+            }
+        }
+
+        #[async_trait]
+        impl CatalogProvider for VendedDdlProvider {
+            fn get_name(&self) -> &str {
+                "vended_cat"
+            }
+
+            fn vended_credentials_enabled(&self) -> bool {
+                true
+            }
+
+            async fn create_database(
+                &self,
+                _database: &crate::provider::Namespace,
+                _options: CreateDatabaseOptions,
+            ) -> CatalogResult<DatabaseStatus> {
+                unreachable!()
+            }
+
+            async fn get_database(
+                &self,
+                database: &crate::provider::Namespace,
+            ) -> CatalogResult<DatabaseStatus> {
+                self.lookup_rpcs.fetch_add(1, Ordering::SeqCst);
+                Ok(DatabaseStatus {
+                    catalog: "vended_cat".to_string(),
+                    database: database.clone().into(),
+                    comment: None,
+                    location: Some("memory:///w/db1".to_string()),
+                    properties: vec![],
+                })
+            }
+
+            async fn list_databases(
+                &self,
+                _prefix: Option<&crate::provider::Namespace>,
+            ) -> CatalogResult<Vec<DatabaseStatus>> {
+                unreachable!()
+            }
+
+            async fn drop_database(
+                &self,
+                _database: &crate::provider::Namespace,
+                _options: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                self.run_ddl().await
+            }
+
+            async fn create_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn get_table(
+                &self,
+                database: &crate::provider::Namespace,
+                table: &str,
+            ) -> CatalogResult<TableStatus> {
+                self.lookup_rpcs.fetch_add(1, Ordering::SeqCst);
+                Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    format!("{:?}.{table}", database),
+                ))
+            }
+
+            async fn list_tables(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<Vec<TableStatus>> {
+                self.lookup_rpcs.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![])
+            }
+
+            async fn drop_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: DropTableOptions,
+            ) -> CatalogResult<()> {
+                self.run_ddl().await
+            }
+
+            async fn rename_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _destination_database: &crate::provider::Namespace,
+                _destination_table: &str,
+            ) -> CatalogResult<()> {
+                self.run_ddl().await
+            }
+
+            async fn alter_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn create_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+                _options: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn get_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                view: &str,
+            ) -> CatalogResult<TableStatus> {
+                Err(CatalogError::NotFound(
+                    CatalogObject::View,
+                    view.to_string(),
+                ))
+            }
+
+            async fn list_views(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<Vec<TableStatus>> {
+                unreachable!()
+            }
+
+            async fn drop_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+                _options: DropViewOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+        }
+
+        let provider = Arc::new(VendedDdlProvider {
+            lookup_rpcs: AtomicUsize::new(0),
+            next_error: Mutex::new(None),
+            gate: Mutex::new(None),
+        });
+        let manager = Arc::new(CatalogManager::try_new(
+            crate::manager::CatalogManagerOptions {
+                catalogs: std::iter::once((
+                    "vended_cat".to_string(),
+                    Arc::clone(&provider) as Arc<dyn CatalogProvider>,
+                ))
+                .collect(),
+                default_catalog: "vended_cat".to_string(),
+                default_database: vec!["db1".to_string()],
+                global_temporary_database: vec!["global_temp".to_string()],
+            },
+        )?);
+        // Default Sail sessions (`file_listing_cache.type = none`) configure the list files cache
+        // limit to 0 so `get_list_files_cache()` returns `None`.
+        let runtime = RuntimeEnvBuilder::new()
+            .with_cache_manager(CacheManagerConfig::default().with_list_files_cache_limit(0))
+            .build_arc()?;
+        assert!(runtime.cache_manager.get_list_files_cache().is_none());
+        runtime.register_object_store(&url::Url::parse("memory:///w")?, Arc::new(InMemory::new()));
+        let factory: VendedStoreFactory =
+            Arc::new(|_| Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>));
+        let vended = Arc::new(VendedObjectStores::with_factory(
+            VendedRegistryTarget::Generic(Arc::clone(&runtime.object_store_registry)),
+            factory,
+        ));
+        let plan_service = Arc::new(PlanService::new(
+            Box::new(DefaultCatalogDisplay::<TestCatalogObjectDisplay>::default()),
+            Box::new(TestPlanFormatter),
+        ));
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new()
+                .with_extension(Arc::new(DataSourceRegistry::new()))
+                .with_extension(plan_service)
+                .with_extension(Arc::clone(&manager))
+                .with_extension(Arc::clone(&vended)),
+            runtime,
+        );
+
+        let install = |db: &str,
+                       tbl: &str|
+         -> Result<
+            (TableOwnerKey, StorageRouteTarget),
+            Box<dyn std::error::Error>,
+        > {
+            let loc = format!("memory:///w/{db}/{tbl}");
+            let owner = TableOwnerKey::new("vended_cat", &[db.to_string()], tbl, false);
+            let target = StorageRouteTarget::from_url(&url::Url::parse(&loc)?)?;
+            let creds = TableStorageCredentials {
+                credential: StorageCredential::GcsOauth {
+                    token: "tok".to_string(),
+                },
+                expires_at_ms: None,
+                access: StorageAccess::Read,
+            };
+            let fetch: StorageCredentialFetch =
+                Arc::new(|_| Box::pin(async { Err("unused".to_string()) }));
+            vended.install_all(
+                &owner,
+                vec![ScopedRouteInstall::new(target.clone(), creds, fetch)],
+            )?;
+            Ok((owner, target))
+        };
+        let has_cred = |owner: &TableOwnerKey, target: &StorageRouteTarget| -> bool {
+            vended.contains_access(owner, target, StorageAccess::Read)
+        };
+
+        // 1. DropTable: Forbidden preserves, CommitStateUnknown evicts, cancelled caller evicts on completion, zero RPCs.
+        let (t1_owner, t1_target) = install("db1", "t1")?;
+        *provider.next_error.lock().map_err(|e| e.to_string())? =
+            Some(CatalogError::Forbidden("denied".to_string()));
+        let res = CatalogCommand::DropTable {
+            table: vec!["db1".to_string(), "t1".to_string()],
+            options: DropTableOptions {
+                if_exists: false,
+                purge: false,
+            },
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(res, Err(CatalogError::Forbidden(_))));
+        assert!(has_cred(&t1_owner, &t1_target));
+
+        *provider.next_error.lock().map_err(|e| e.to_string())? = Some(
+            CatalogError::CommitStateUnknown("lost ack".to_string().into()),
+        );
+        let res = CatalogCommand::DropTable {
+            table: vec!["db1".to_string(), "t1".to_string()],
+            options: DropTableOptions {
+                if_exists: false,
+                purge: false,
+            },
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(res, Err(CatalogError::CommitStateUnknown(_))));
+        assert!(!has_cred(&t1_owner, &t1_target));
+
+        let (t1_owner, t1_target) = install("db1", "t1")?;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let finished = Arc::new(Notify::new());
+        *provider.gate.lock().map_err(|e| e.to_string())? = Some(DdlGate {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            finished: Arc::clone(&finished),
+        });
+        {
+            let task_ctx = ctx.task_ctx();
+            let fut = CatalogCommand::DropTable {
+                table: vec!["db1".to_string(), "t1".to_string()],
+                options: DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+            }
+            .execute(task_ctx.as_ref(), &manager);
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => return Err("drop_table should wait on gate".into()),
+                () = started.notified() => {}
+            }
+        }
+        assert!(has_cred(&t1_owner, &t1_target));
+        release.notify_one();
+        finished.notified().await;
+        for _ in 0..50 {
+            if !has_cred(&t1_owner, &t1_target) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!has_cred(&t1_owner, &t1_target));
+
+        // 2. RenameTable: Forbidden preserves both; if_exists NotFound evicts source only;
+        //    CommitStateUnknown and cancelled-then-completed evict both; zero lookup RPCs.
+        let (src_owner, src_target) = install("db1", "src")?;
+        let (dst_owner, dst_target) = install("db1", "dst")?;
+        *provider.next_error.lock().map_err(|e| e.to_string())? =
+            Some(CatalogError::Forbidden("denied".to_string()));
+        let res = CatalogCommand::RenameTable {
+            table: vec!["db1".to_string(), "src".to_string()],
+            destination: vec!["dst".to_string()],
+            if_exists: false,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(res, Err(CatalogError::Forbidden(_))));
+        assert!(has_cred(&src_owner, &src_target));
+        assert!(has_cred(&dst_owner, &dst_target));
+
+        *provider.next_error.lock().map_err(|e| e.to_string())? = Some(CatalogError::NotFound(
+            CatalogObject::Table,
+            "src".to_string(),
+        ));
+        CatalogCommand::RenameTable {
+            table: vec!["db1".to_string(), "src".to_string()],
+            destination: vec!["dst".to_string()],
+            if_exists: true,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await?;
+        assert!(!has_cred(&src_owner, &src_target));
+        assert!(has_cred(&dst_owner, &dst_target));
+
+        let (src_owner, src_target) = install("db1", "src")?;
+        *provider.next_error.lock().map_err(|e| e.to_string())? = Some(
+            CatalogError::CommitStateUnknown("lost ack".to_string().into()),
+        );
+        let res = CatalogCommand::RenameTable {
+            table: vec!["db1".to_string(), "src".to_string()],
+            destination: vec!["dst".to_string()],
+            if_exists: false,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(res, Err(CatalogError::CommitStateUnknown(_))));
+        assert!(!has_cred(&src_owner, &src_target));
+        assert!(!has_cred(&dst_owner, &dst_target));
+
+        let (src_owner, src_target) = install("db1", "src")?;
+        let (dst_owner, dst_target) = install("db1", "dst")?;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let finished = Arc::new(Notify::new());
+        *provider.gate.lock().map_err(|e| e.to_string())? = Some(DdlGate {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            finished: Arc::clone(&finished),
+        });
+        {
+            let task_ctx = ctx.task_ctx();
+            let fut = CatalogCommand::RenameTable {
+                table: vec!["db1".to_string(), "src".to_string()],
+                destination: vec!["dst".to_string()],
+                if_exists: false,
+            }
+            .execute(task_ctx.as_ref(), &manager);
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => return Err("rename_table should wait on gate".into()),
+                () = started.notified() => {}
+            }
+        }
+        release.notify_one();
+        finished.notified().await;
+        for _ in 0..50 {
+            if !has_cred(&src_owner, &src_target) && !has_cred(&dst_owner, &dst_target) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!has_cred(&src_owner, &src_target));
+        assert!(!has_cred(&dst_owner, &dst_target));
+
+        // 3. DropDatabase: Forbidden preserves; CommitStateUnknown & cancelled-then-completed
+        //    evict target namespace while keeping sibling database intact; zero lookup RPCs.
+        let (db1_owner, db1_target) = install("db1", "a")?;
+        let (db2_owner, db2_target) = install("db2", "b")?;
+        *provider.next_error.lock().map_err(|e| e.to_string())? =
+            Some(CatalogError::Forbidden("denied".to_string()));
+        let res = CatalogCommand::DropDatabase {
+            database: vec!["db1".to_string()],
+            options: DropDatabaseOptions {
+                if_exists: false,
+                cascade: true,
+            },
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(res, Err(CatalogError::Forbidden(_))));
+        assert!(has_cred(&db1_owner, &db1_target));
+        assert!(has_cred(&db2_owner, &db2_target));
+
+        *provider.next_error.lock().map_err(|e| e.to_string())? = Some(
+            CatalogError::CommitStateUnknown("lost ack".to_string().into()),
+        );
+        let res = CatalogCommand::DropDatabase {
+            database: vec!["db1".to_string()],
+            options: DropDatabaseOptions {
+                if_exists: false,
+                cascade: true,
+            },
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(res, Err(CatalogError::CommitStateUnknown(_))));
+        assert!(!has_cred(&db1_owner, &db1_target));
+        assert!(has_cred(&db2_owner, &db2_target));
+
+        let (db1_owner, db1_target) = install("db1", "a")?;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let finished = Arc::new(Notify::new());
+        *provider.gate.lock().map_err(|e| e.to_string())? = Some(DdlGate {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            finished: Arc::clone(&finished),
+        });
+        {
+            let task_ctx = ctx.task_ctx();
+            let fut = CatalogCommand::DropDatabase {
+                database: vec!["db1".to_string()],
+                options: DropDatabaseOptions {
+                    if_exists: false,
+                    cascade: true,
+                },
+            }
+            .execute(task_ctx.as_ref(), &manager);
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => return Err("drop_database should wait on gate".into()),
+                () = started.notified() => {}
+            }
+        }
+        release.notify_one();
+        finished.notified().await;
+        for _ in 0..50 {
+            if !has_cred(&db1_owner, &db1_target) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!has_cred(&db1_owner, &db1_target));
+        assert!(has_cred(&db2_owner, &db2_target));
+        assert_eq!(
+            provider.lookup_rpcs.load(Ordering::SeqCst),
+            0,
+            "zero pre/post catalog lookup RPCs must occur when file_listing_cache is disabled"
+        );
         Ok(())
     }
 }

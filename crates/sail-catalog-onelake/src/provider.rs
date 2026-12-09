@@ -9,7 +9,8 @@ use sail_catalog::lakehouse::{
     BeginTableAccessRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, TableAccessSession,
+    LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, StagedTableReplacement,
+    TableAccessSession, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
@@ -21,7 +22,9 @@ use sail_catalog_iceberg::{
     REST_CATALOG_PROP_WAREHOUSE,
 };
 use sail_catalog_unity::{UnityCatalogOptions, UnityCatalogProvider};
-use sail_common_datafusion::catalog::{DatabaseStatus, TableKind, TableStatus};
+use sail_common_datafusion::catalog::{
+    DatabaseStatus, TableKind, TableStatus, TableStorageCredentials,
+};
 use tokio::sync::OnceCell;
 use url::Url;
 
@@ -64,6 +67,7 @@ impl OneLakeCatalogProvider {
         item_type: Option<String>,
         api: OneLakeApiKind,
         bearer_token: Option<String>,
+        vended_credentials: bool,
     ) -> CatalogResult<Self> {
         let credentials = match bearer_token {
             Some(bearer_token) => OneLakeCredentials::Static { bearer_token },
@@ -89,6 +93,7 @@ impl OneLakeCatalogProvider {
                         default_catalog: catalog_name,
                         uri,
                         credentials,
+                        vended_credentials,
                     },
                 )?)
             }
@@ -103,6 +108,7 @@ impl OneLakeCatalogProvider {
                         credentials,
                         properties,
                         sigv4: None,
+                        vended_credentials,
                     },
                 )?)
             }
@@ -236,6 +242,18 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner.default_namespace()
     }
 
+    fn canonical_namespace(&self, database: &Namespace) -> Namespace {
+        self.inner.canonical_namespace(database)
+    }
+
+    fn case_insensitive_identifiers(&self) -> bool {
+        self.inner.case_insensitive_identifiers()
+    }
+
+    fn vended_credentials_enabled(&self) -> bool {
+        self.inner.vended_credentials_enabled()
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,
@@ -276,6 +294,19 @@ impl CatalogProvider for OneLakeCatalogProvider {
         Ok(self.normalize_table_status(status))
     }
 
+    async fn create_table_with_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+        let (status, credentials) = self
+            .inner
+            .create_table_with_credentials(database, table, options)
+            .await?;
+        Ok((self.normalize_table_status(status), credentials))
+    }
+
     async fn register_iceberg_table(
         &self,
         database: &Namespace,
@@ -292,7 +323,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         self.inner
             .stage_table_replacement(database, table, options)
             .await
@@ -351,6 +382,17 @@ impl CatalogProvider for OneLakeCatalogProvider {
     ) -> CatalogResult<TableAccessSession> {
         self.inner
             .begin_table_access(database, table, request)
+            .await
+    }
+
+    async fn get_table_storage_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: TableStorageCredentialsRequest,
+    ) -> CatalogResult<Option<TableStorageCredentials>> {
+        self.inner
+            .get_table_storage_credentials(database, table, request)
             .await
     }
 
@@ -579,7 +621,7 @@ mod tests {
             database: &Namespace,
             table: &str,
             _options: StageTableOptions,
-        ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+        ) -> CatalogResult<Option<StagedTableReplacement>> {
             self.calls.lock().unwrap().push((
                 database.clone(),
                 table.into(),
@@ -587,25 +629,28 @@ mod tests {
                 "stage".into(),
             ));
             self.result.lock().unwrap().take().unwrap()?;
-            Ok(sail_common_datafusion::catalog::TableReplacement {
-                migration_backup: None,
-                catalog_table: vec!["onelake".into(), database.head.to_string(), table.into()],
-                authority: sail_common_datafusion::catalog::ReplacementAuthority::Path {
-                    catalog_generation: 1,
-                    database_generation: 1,
-                    table_generation: 1,
+            Ok(Some(StagedTableReplacement::without_credentials(
+                sail_common_datafusion::catalog::TableReplacement {
+                    migration_backup: None,
+                    catalog_table: vec!["onelake".into(), database.head.to_string(), table.into()],
+                    authority: sail_common_datafusion::catalog::ReplacementAuthority::Path {
+                        catalog_generation: 1,
+                        database_generation: 1,
+                        table_generation: 1,
+                    },
+                    require_existing: false,
+                    existing: false,
+                    columns: vec![],
+                    location: "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/t"
+                        .into(),
+                    format: "iceberg".into(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    properties: vec![],
+                    property_updates: vec![],
+                    is_external: false,
                 },
-                require_existing: false,
-                existing: false,
-                columns: vec![],
-                location: "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/t".into(),
-                format: "iceberg".into(),
-                partition_by: vec![],
-                sort_by: vec![],
-                properties: vec![],
-                property_updates: vec![],
-                is_external: false,
-            })
+            )))
         }
 
         async fn publish_table_replacement(
@@ -726,13 +771,14 @@ mod tests {
             is_external: false,
             is_write_precondition: true,
         });
-        let replacement = provider
+        let staged = provider
             .stage_table_replacement(&database, "orders", options)
             .await
+            .unwrap()
             .unwrap();
         *inner.result.lock().unwrap() = Some(Ok(()));
         provider
-            .publish_table_replacement(replacement, Box::pin(async { Ok(()) }))
+            .publish_table_replacement(staged.replacement, Box::pin(async { Ok(()) }))
             .await
             .unwrap();
         assert_eq!(
@@ -783,5 +829,24 @@ mod tests {
         // Degenerate inputs -> no conversion.
         assert_eq!(normalize_onelake_location("single-segment"), None);
         assert_eq!(normalize_onelake_location("ws/"), None);
+    }
+
+    #[test]
+    fn vended_credentials_enabled_forwards_from_inner() {
+        for api in [OneLakeApiKind::Delta, OneLakeApiKind::Iceberg] {
+            for enabled in [false, true] {
+                let provider = OneLakeCatalogProvider::new(
+                    "onelake".into(),
+                    "workspace".into(),
+                    "item".into(),
+                    Some("Lakehouse".into()),
+                    api,
+                    Some("token".into()),
+                    enabled,
+                )
+                .unwrap();
+                assert_eq!(provider.vended_credentials_enabled(), enabled);
+            }
+        }
     }
 }

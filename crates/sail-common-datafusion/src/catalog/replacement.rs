@@ -13,8 +13,8 @@ pub struct MigrationBackup {
     pub retain: bool,
 }
 
-/// A staged catalog definition, not a data-overwrite option. It contains no live reservation
-/// or credentials and may cross the physical-plan codec boundary.
+/// A staged catalog definition, not a data-overwrite option. It is pure
+/// serializable IR and may cross the physical-plan codec boundary.
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct TableReplacement {
     #[serde(default, skip_serializing_if = "Option::is_none")]

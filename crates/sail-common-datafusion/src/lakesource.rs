@@ -12,7 +12,7 @@ use datafusion_common::{Result, not_impl_err};
 
 use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
 use crate::datasource::{
-    DataSource, DeleteInfo, MergeInfo, RowLevelTarget, SourceInfo, UpdateInfo,
+    DataSource, DeleteInfo, MergeInfo, OptionLayer, RowLevelTarget, SourceInfo, UpdateInfo,
 };
 use crate::lakeprocedure::LakeProcedureProvider;
 use crate::lakerelation::LakeRelationProvider;
@@ -197,6 +197,12 @@ pub trait LakeSource: DataSource {
     /// Whether a read with the given options pins a table snapshot for the statement.
     fn pins_snapshot(&self, options: &[(String, String)]) -> bool {
         !self.selects_table_version(options)
+    }
+
+    /// Returns whether CTAS writes can be pre-staged in the catalog before physical planning
+    /// for the given session and write options.
+    fn supports_staged_ctas(&self, _ctx: &dyn Session, _options: &[OptionLayer]) -> Result<bool> {
+        Ok(false)
     }
 
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {

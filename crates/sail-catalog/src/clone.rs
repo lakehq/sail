@@ -134,7 +134,7 @@ pub(crate) async fn clone_table(
                 Err(error) => return Err(error),
             };
             let inferred_location = location.is_none();
-            let replacement = manager
+            let Some(staged) = manager
                 .stage_table_replacement(
                     &name,
                     StageTableOptions::ShallowClone {
@@ -148,7 +148,13 @@ pub(crate) async fn clone_table(
                         is_external,
                     },
                 )
-                .await?;
+                .await?
+            else {
+                return Err(CatalogError::UnsupportedCapability(
+                    "atomic table replacement".to_string(),
+                ));
+            };
+            let replacement = staged.replacement;
             // An inferred directory may still belong to a renamed managed table.
             let storage_mode = if !replacement.existing && inferred_location {
                 CreateTableMode::Create

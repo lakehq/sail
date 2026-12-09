@@ -3,14 +3,15 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use sail_common_datafusion::catalog::TableStatus;
+use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
     BeginTableAccessRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest,
     LakehouseResolvedTable, LakehouseScanPlanningRequest, LakehouseScanPlanningResponse,
-    ResolveLakehouseTableRequest, TableAccessSession, resolve_lakehouse_table_status,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate, resolve_lakehouse_table_status,
 };
 use crate::manager::CatalogManager;
 use crate::provider::{
@@ -37,14 +38,14 @@ impl ResolvedCatalogTableReference {
     pub fn catalog(&self) -> &str {
         &self.catalog
     }
-}
 
-pub(crate) struct ResolvedRenameTarget {
-    pub(crate) provider: Arc<dyn CatalogProvider>,
-    pub(crate) database: crate::provider::Namespace,
-    pub(crate) name: Arc<str>,
-    pub(crate) target_database: crate::provider::Namespace,
-    pub(crate) target_name: Arc<str>,
+    pub(crate) fn database(&self) -> &Namespace {
+        &self.database
+    }
+
+    pub(crate) fn table(&self) -> &str {
+        &self.table
+    }
 }
 
 impl CatalogManager {
@@ -105,22 +106,42 @@ impl CatalogManager {
         &self,
         table: &[String],
         destination: &[String],
-    ) -> CatalogResult<ResolvedRenameTarget> {
-        let (provider, database, name) = self.resolve_object(table)?;
-        let (target_provider, target_database, target_name) = match destination {
+    ) -> CatalogResult<(
+        Arc<dyn CatalogProvider>,
+        ResolvedCatalogTableReference,
+        ResolvedCatalogTableReference,
+    )> {
+        let state = self.state()?;
+        let (catalog, database, name) = state.resolve_object_reference(table)?;
+        let provider = state.get_catalog(&catalog)?;
+        let (target_catalog, target_provider, target_database, target_name) = match destination {
             [] => {
                 return Err(CatalogError::InvalidArgument(
                     "Empty rename destination".into(),
                 ));
             }
-            [name] => (provider.clone(), database.clone(), name.as_str().into()),
-            [first, ..] if self.state()?.catalogs.contains_key(first.as_str()) => {
-                self.resolve_object(destination)?
+            [target_name] => (
+                catalog.clone(),
+                provider.clone(),
+                database.clone(),
+                Arc::from(target_name.as_str()),
+            ),
+            [first, ..] if state.catalogs.contains_key(first.as_str()) => {
+                let (target_catalog, target_database, target_name) =
+                    state.resolve_object_reference(destination)?;
+                let target_provider = state.get_catalog(&target_catalog)?;
+                (
+                    target_catalog,
+                    target_provider,
+                    target_database,
+                    target_name,
+                )
             }
-            [namespace @ .., name] => (
+            [namespace @ .., target_name] => (
+                catalog.clone(),
                 provider.clone(),
                 crate::provider::Namespace::try_from(namespace)?,
-                name.as_str().into(),
+                Arc::from(target_name.as_str()),
             ),
         };
         if provider.get_name() != target_provider.get_name() {
@@ -128,13 +149,17 @@ impl CatalogManager {
                 "Cannot rename a table across catalogs".into(),
             ));
         }
-        Ok(ResolvedRenameTarget {
-            provider,
+        let source = ResolvedCatalogTableReference {
+            catalog,
             database,
-            name,
-            target_database,
-            target_name,
-        })
+            table: name,
+        };
+        let target = ResolvedCatalogTableReference {
+            catalog: target_catalog,
+            database: target_database,
+            table: target_name,
+        };
+        Ok((provider, source, target))
     }
 
     pub async fn rename_table(
@@ -142,14 +167,13 @@ impl CatalogManager {
         table: &[String],
         destination: &[String],
     ) -> CatalogResult<()> {
-        let resolved = self.resolve_rename_target(table, destination)?;
-        resolved
-            .provider
+        let (provider, source, target) = self.resolve_rename_target(table, destination)?;
+        provider
             .rename_table(
-                &resolved.database,
-                &resolved.name,
-                &resolved.target_database,
-                &resolved.target_name,
+                &source.database,
+                &source.table,
+                &target.database,
+                &target.table,
             )
             .await
     }
@@ -161,6 +185,17 @@ impl CatalogManager {
     ) -> CatalogResult<TableStatus> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider.create_table(&database, &table, options).await
+    }
+
+    pub async fn create_table_with_credentials<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .create_table_with_credentials(&database, &table, options)
+            .await
     }
 
     pub async fn register_iceberg_table(
@@ -178,7 +213,7 @@ impl CatalogManager {
         &self,
         table: &[T],
         options: impl Into<StageTableOptions>,
-    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .stage_table_replacement(&database, &table, options.into())
@@ -327,6 +362,20 @@ impl CatalogManager {
     ) -> CatalogResult<TableAccessSession> {
         let (provider, database, name) = self.resolve_object(table)?;
         provider.begin_table_access(&database, &name, request).await
+    }
+
+    pub async fn get_table_storage_credentials<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        request: TableStorageCredentialsRequest,
+    ) -> CatalogResult<Option<TableStorageCredentials>> {
+        let (provider, database, name) = self.resolve_object(table)?;
+        if !provider.vended_credentials_enabled() {
+            return Ok(None);
+        }
+        provider
+            .get_table_storage_credentials(&database, &name, request)
+            .await
     }
 
     pub async fn plan_lakehouse_scan<T: AsRef<str>>(

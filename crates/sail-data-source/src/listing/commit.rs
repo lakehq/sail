@@ -44,10 +44,10 @@ use uuid::Uuid;
 use crate::listing::catalog_commit::{
     PreparedCatalogCommit, PublishMoveOutcome, catalog_commit_cache_invalidation,
     combine_rollback_errors, delete_objects_by_store, execute_catalog_table_replace,
-    finalize_catalog_partitions, has_io_error_kind, is_commit_state_unknown, is_staged_object,
-    prepare_catalog_commit, probe_uncertain_destinations, publish_object_to_store,
-    resolve_effective_store, restore_moved_aside_by_store, same_physical_store,
-    stage_aside_blockers_by_store,
+    finalize_catalog_partitions, has_distinct_vended_routing_store, has_io_error_kind,
+    is_commit_state_unknown, is_staged_object, prepare_catalog_commit,
+    probe_uncertain_destinations, publish_object_to_store, resolve_effective_store,
+    restore_moved_aside_by_store, same_physical_store, stage_aside_blockers_by_store,
 };
 use crate::listing::staged_commit::{AbortedStagedWriteCleanup, StagedFileWriteCommitExec};
 use crate::listing::staging::{
@@ -1220,7 +1220,8 @@ impl WriteCommit {
         dest_store_url: ObjectStoreUrl,
         dest_path: Path,
     ) -> CatalogPublishOutcome {
-        let is_same_store = same_physical_store(&dest_store_url, table_store_url);
+        let is_same_store = same_physical_store(&dest_store_url, table_store_url)
+            && !has_distinct_vended_routing_store(context, table_store_url, &dest_store_url);
         if is_same_store && dest_path == file.location {
             return match self
                 .publisher
@@ -1801,7 +1802,8 @@ impl AbortedWriteCleanup {
         let mut gates = HashMap::new();
         let runtime = context.runtime_handle();
         for (write, persisted_input) in writes {
-            let publisher = Publisher::try_new(context, &write.object_store_url)?;
+            let publisher =
+                Publisher::try_new_for_path(context, &write.object_store_url, &write.table_path)?;
             let gate = gates
                 .entry(write.write_id)
                 .or_insert_with(|| Arc::new(WriteCommitGate::new(write.write_id, persisted_input)))
@@ -1816,7 +1818,8 @@ impl AbortedWriteCleanup {
             });
         }
         for (write, persisted_input) in staged_writes {
-            let publisher = Publisher::try_new(context, write.object_store_url())?;
+            let publisher =
+                Publisher::try_new_for_path(context, write.object_store_url(), write.table_path())?;
             let staged_cleanup = AbortedStagedWriteCleanup::from_exec(write, context)?;
             let write_id = *write.write_id();
             let gate = gates
@@ -2221,7 +2224,8 @@ impl FileWriteCommitExec {
     }
 
     fn write_commit(&self, context: &TaskContext) -> Result<WriteCommit> {
-        let publisher = Publisher::try_new(context, &self.object_store_url)?;
+        let publisher =
+            Publisher::try_new_for_path(context, &self.object_store_url, &self.table_path)?;
         let cache_invalidation = ListingCacheInvalidation::new(
             context,
             self.object_store_url.clone(),
@@ -2458,14 +2462,14 @@ mod tests {
     use futures::stream::BoxStream;
     use object_store::multipart::MultipartStore;
     use sail_cache::file_listing_cache::MokaFileListingCache;
-    use sail_cache::scope::listing_table_ref;
+    use sail_cache::scope::try_listing_table_ref_for_prefix;
     use sail_common_datafusion::error::{
         CommonErrorCause, PythonErrorCause, PythonErrorCauseExtractor,
     };
     use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 
     use super::*;
-    use crate::listing::staging::Publish;
+    use crate::listing::staging::{MultipartTarget, Publish};
     use crate::listing::testing::{FaultStore, Mode};
 
     const WRITE_ID: Uuid = Uuid::from_u128(1);
@@ -2515,7 +2519,7 @@ mod tests {
             let location = Path::from(path);
             // The file has two parts.
             let mut upload =
-                publisher.upload(&Path::from("table"), write_id, location.clone(), 2, 4);
+                publisher.upload(&Path::from("table"), write_id, location.clone(), 2, 4)?;
             upload.put(Bytes::from_static(data.as_bytes())).await?;
             let publish = upload.finish().await?;
             Ok(StagedFile {
@@ -3291,9 +3295,10 @@ mod tests {
                 // after `complete_multipart` has materialized `table/a.parquet`.
                 if mode == Mode::Multipart {
                     let mut write = TestWrite::new(Mode::Multipart);
+                    let multipart = Arc::new(OkAbortMultipart(Arc::clone(&write.store)));
                     write.publisher = Publisher::Multipart {
                         store: Arc::clone(&write.store) as Arc<dyn ObjectStore>,
-                        multipart: Arc::new(OkAbortMultipart(Arc::clone(&write.store))),
+                        multipart: MultipartTarget::Fixed(multipart),
                         runtime: RuntimeHandle::try_current().ok(),
                     };
                     let old = ["table/_SUCCESS", "table/old.parquet"];
@@ -3414,7 +3419,7 @@ mod tests {
                     async move {
                         let location = resolve_location(&table, rel)?;
                         let mut upload =
-                            publisher.upload(&table, &WRITE_ID, location.clone(), 4, 2);
+                            publisher.upload(&table, &WRITE_ID, location.clone(), 4, 2)?;
                         upload.put(Bytes::from_static(data.as_bytes())).await?;
                         let publish = upload.finish().await?;
                         Ok::<_, DataFusionError>(StagedFile {
@@ -3521,7 +3526,7 @@ mod tests {
             let table = table.clone();
             async move {
                 let location = resolve_location(&table, rel)?;
-                let mut upload = publisher.upload(&table, &WRITE_ID, location.clone(), 4, 2);
+                let mut upload = publisher.upload(&table, &WRITE_ID, location.clone(), 4, 2)?;
                 upload.put(Bytes::from_static(data.as_bytes())).await?;
                 let publish = upload.finish().await?;
                 Ok::<_, DataFusionError>(StagedFile {
@@ -3890,7 +3895,7 @@ mod tests {
                 Path::from("table/a.parquet"),
                 2,
                 4,
-            );
+            )?;
             zombie.put(Bytes::from_static(b"zom")).await?;
             write.commit(vec![a]).await?;
             let committed = vec!["table/_SUCCESS", "table/a.parquet"];
@@ -4886,7 +4891,7 @@ mod tests {
 
         let publisher = Publisher::Multipart {
             store: Arc::clone(&store) as Arc<dyn ObjectStore>,
-            multipart,
+            multipart: MultipartTarget::Fixed(multipart),
             runtime: RuntimeHandle::try_current().ok(),
         };
         let commit = WriteCommit {
@@ -5068,11 +5073,16 @@ mod tests {
 
     fn put_listing_cache_entry(
         cache: &MokaFileListingCache,
+        ctx: &TaskContext,
         listing_url: &ListingTableUrl,
         path: &str,
     ) -> TableScopedPath {
         let key = TableScopedPath {
-            table: Some(listing_table_ref(listing_url, "sess-1")),
+            table: try_listing_table_ref_for_prefix(
+                &listing_url.object_store(),
+                listing_url.prefix(),
+                ctx,
+            ),
             path: Path::from(path),
         };
         cache.put(&key, CachedFileList::new(vec![]));
@@ -5093,8 +5103,8 @@ mod tests {
             Arc::clone(&write.store) as Arc<dyn ObjectStore>,
             Arc::clone(&cache),
         )?;
-        let hit_key = put_listing_cache_entry(&cache, &memory_listing, "table");
-        let sibling_key = put_listing_cache_entry(&cache, &memory_listing, "table_other");
+        let hit_key = put_listing_cache_entry(&cache, &ctx, &memory_listing, "table");
+        let sibling_key = put_listing_cache_entry(&cache, &ctx, &memory_listing, "table_other");
 
         let staged = write.stage("table/a.parquet").await?;
         write.store.fail("RENAME", 0);
@@ -5113,13 +5123,14 @@ mod tests {
             .panic_on_next_list
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let panic_cache = Arc::new(MokaFileListingCache::new(None, None));
-        let panic_hit = put_listing_cache_entry(&panic_cache, &memory_listing, "table");
-        let panic_sibling = put_listing_cache_entry(&panic_cache, &memory_listing, "table_other");
         let panic_ctx = task_context_with_listing_cache(
             &memory_url,
             Arc::clone(&sweep_store) as Arc<dyn ObjectStore>,
             Arc::clone(&panic_cache),
         )?;
+        let panic_hit = put_listing_cache_entry(&panic_cache, &panic_ctx, &memory_listing, "table");
+        let panic_sibling =
+            put_listing_cache_entry(&panic_cache, &panic_ctx, &memory_listing, "table_other");
         let commit = WriteCommit {
             publisher: Publisher::Rename {
                 store: Arc::clone(&sweep_store) as Arc<dyn ObjectStore>,

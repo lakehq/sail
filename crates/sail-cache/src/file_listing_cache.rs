@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 use std::time::Duration;
 
 use datafusion::common::{HashMap, Result, TableReference};
-use datafusion::execution::cache::cache_manager::{CachedFileList, ListFilesCache};
+use datafusion::execution::cache::cache_manager::CachedFileList;
 use datafusion::execution::cache::{
     Cache as DataFusionCache, CacheEntryInfo, CacheValue, TableScopedPath,
 };
@@ -89,18 +89,6 @@ impl MokaFileListingCache {
         true
     }
 
-    /// Returns a [`ListFilesCache`] view pinned to the current invalidation generation.
-    ///
-    /// Cache hits read through to `self`, while cache fills (`put`) are forwarded to
-    /// [`Self::put_if_generation`] so an in-flight listing started before a concurrent
-    /// invalidation cannot repopulate stale entries.
-    pub fn fenced_view(self: &Arc<Self>) -> Arc<ListFilesCache> {
-        Arc::new(FencedFileListingCache {
-            inner: Arc::clone(self),
-            generation: self.generation(),
-        })
-    }
-
     /// Evicts cached file listings on each `(object_store_url, prefix)` in `targets` (within
     /// `session_id` for `memory` stores, or shared across sessions otherwise), as well as
     /// unscoped entries (`table: None`), whose path is an ancestor of, equal to, or a descendant
@@ -109,11 +97,13 @@ impl MokaFileListingCache {
         match targets {
             [] => {}
             [(url, prefix)] => {
-                let scope = crate::scope::listing_cache_scope(url, session_id);
+                let base = crate::scope::base_cache_scope_for_session(url, session_id);
+                let target_scope = crate::scope::invalidation_scope_key(base.as_ref());
                 let mut generation = self.invalidation.write().unwrap_or_else(|e| e.into_inner());
                 *generation = generation.wrapping_add(1);
                 for (key, _) in self.objects.iter() {
-                    if crate::scope::key_matches_prefix(key.as_ref(), &scope, prefix) {
+                    if crate::scope::key_matches_prefix(key.as_ref(), target_scope.as_ref(), prefix)
+                    {
                         self.objects.invalidate(key.as_ref());
                     }
                 }
@@ -231,75 +221,14 @@ impl DataFusionCache<TableScopedPath, CachedFileList> for MokaFileListingCache {
     }
 }
 
-struct FencedFileListingCache {
-    inner: Arc<MokaFileListingCache>,
-    generation: u64,
-}
-
-impl DataFusionCache<TableScopedPath, CachedFileList> for FencedFileListingCache {
-    fn get(&self, k: &TableScopedPath) -> Option<CachedFileList> {
-        self.inner.get(k)
-    }
-
-    fn put(&self, key: &TableScopedPath, value: CachedFileList) -> Option<CachedFileList> {
-        self.inner.put_if_generation(self.generation, key, value);
-        None
-    }
-
-    fn remove(&self, k: &TableScopedPath) -> Option<CachedFileList> {
-        self.inner.remove(k)
-    }
-
-    fn contains_key(&self, k: &TableScopedPath) -> bool {
-        self.inner.contains_key(k)
-    }
-
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    fn clear(&self) {
-        self.inner.clear()
-    }
-
-    fn name(&self) -> String {
-        self.inner.name()
-    }
-
-    fn cache_limit(&self) -> usize {
-        self.inner.cache_limit()
-    }
-
-    fn cache_ttl(&self) -> Option<Duration> {
-        self.inner.cache_ttl()
-    }
-
-    fn update_cache_limit(&self, limit: usize) {
-        self.inner.update_cache_limit(limit)
-    }
-
-    fn update_cache_ttl(&self, ttl: Option<Duration>) {
-        self.inner.update_cache_ttl(ttl)
-    }
-
-    fn list_entries(&self) -> HashMap<TableScopedPath, CacheEntryInfo<CachedFileList>> {
-        self.inner.list_entries()
-    }
-
-    fn drop_table_entries(&self, table_ref: &TableReference) -> Result<()> {
-        self.inner.drop_table_entries(table_ref)
-    }
-}
-
 #[expect(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
     use chrono::DateTime;
-    use datafusion::datasource::listing::ListingTableUrl;
     use object_store::ObjectMeta;
 
     use super::*;
-    use crate::scope::listing_table_ref;
+    use crate::scope::base_cache_scope_for_session;
 
     #[test]
     fn test_file_listing_cache() {
@@ -375,9 +304,9 @@ mod tests {
         let put = |url: Option<&str>, session: &str, path: &str| -> Result<TableScopedPath> {
             let table = url
                 .map(|u| {
-                    Ok::<_, datafusion::error::DataFusionError>(listing_table_ref(
-                        &ListingTableUrl::parse(format!("{u}/"))?,
-                        session,
+                    let parsed = ObjectStoreUrl::parse(u)?;
+                    Ok::<_, datafusion::error::DataFusionError>(TableReference::bare(
+                        base_cache_scope_for_session(&parsed, session).as_ref(),
                     ))
                 })
                 .transpose()?;
@@ -442,8 +371,12 @@ mod tests {
     #[test]
     fn test_clear_and_drop_table_entries() -> Result<()> {
         let cache = MokaFileListingCache::new(None, None);
-        let scope_a = listing_table_ref(&ListingTableUrl::parse("s3://bucket-a/")?, "s1");
-        let scope_b = listing_table_ref(&ListingTableUrl::parse("s3://bucket-b/")?, "s1");
+        let scope_a = TableReference::bare(
+            base_cache_scope_for_session(&ObjectStoreUrl::parse("s3://bucket-a")?, "s1").as_ref(),
+        );
+        let scope_b = TableReference::bare(
+            base_cache_scope_for_session(&ObjectStoreUrl::parse("s3://bucket-b")?, "s1").as_ref(),
+        );
         let key_a = TableScopedPath {
             table: Some(scope_a.clone()),
             path: Path::from("warehouse/t1"),
@@ -470,7 +403,7 @@ mod tests {
     fn test_put_if_generation_rejects_stale_fills_after_invalidation() -> Result<()> {
         let cache = MokaFileListingCache::new(None, None);
         let s3 = ObjectStoreUrl::parse("s3://bucket-a")?;
-        let scope = listing_table_ref(&ListingTableUrl::parse("s3://bucket-a/")?, "s1");
+        let scope = TableReference::bare(base_cache_scope_for_session(&s3, "s1").as_ref());
         let key = TableScopedPath {
             table: Some(scope.clone()),
             path: Path::from("warehouse/t"),
@@ -500,6 +433,147 @@ mod tests {
         // Zero-capacity cache always rejects fills.
         let zero = MokaFileListingCache::new(None, Some(0));
         assert!(!zero.put_if_generation(zero.generation(), &key, CachedFileList::new(vec![])));
+        Ok(())
+    }
+
+    #[test]
+    fn test_invalidate_prefixes_evicts_vended_aliases_and_mixed_case() -> Result<()> {
+        let cache = MokaFileListingCache::new(None, None);
+        let put_raw = |raw_table: Option<&str>, path: &str| {
+            let key = TableScopedPath {
+                table: raw_table.map(TableReference::bare),
+                path: Path::from(path),
+            };
+            cache.put(&key, CachedFileList::new(vec![]));
+            key
+        };
+
+        // Verbatim fill keys (preserving authority case) across ambient, Route, NotIssued, Subtree.
+        let ambient_upper = put_raw(Some("s3://MY-BUCKET/"), "warehouse/tbl");
+        let vended_route = put_raw(Some("s3://MY-BUCKET/ vended 1:2:7.1"), "warehouse/tbl/p=1");
+        let vended_not_issued = put_raw(Some("s3://my-bucket/ vended 1:2:8.0"), "warehouse/tbl");
+        let vended_subtree = put_raw(
+            Some("s3://MY-BUCKET/ vended 1:2:sub:1.1:7.1,8.0"),
+            "warehouse",
+        );
+        let vended_sibling = put_raw(Some("s3://MY-BUCKET/ vended 1:2:7.1"), "warehouse/other");
+        let non_bare = TableScopedPath {
+            table: Some(TableReference::partial("s3://my-bucket/", "vended")),
+            path: Path::from("warehouse/tbl"),
+        };
+        cache.put(&non_bare, CachedFileList::new(vec![]));
+
+        // Single-target invalidation via lowercase alias `s3n://my-bucket` evicts all matching
+        // ambient and vended entries regardless of authority case, while keeping siblings intact.
+        let gen_before = cache.generation();
+        cache.invalidate_prefixes(
+            &[(
+                ObjectStoreUrl::parse("s3n://my-bucket")?,
+                Path::from("warehouse/tbl"),
+            )],
+            "s1",
+        );
+        assert!(cache.generation() > gen_before);
+        assert!(!cache.contains_key(&ambient_upper));
+        assert!(!cache.contains_key(&vended_route));
+        assert!(!cache.contains_key(&vended_not_issued));
+        assert!(!cache.contains_key(&vended_subtree));
+        assert!(cache.contains_key(&vended_sibling));
+        assert!(cache.contains_key(&non_bare));
+
+        // Single-target cross-scheme + DFS-vs-Blob Azure invalidation evicts `abfs`, `wasb`, and
+        // `az` entries on the same account/container while keeping Fabric private links distinct.
+        let abfs_dfs_single = put_raw(
+            Some("abfs://Cont@Acct.DFS.core.windows.net/ vended 1:1:1.1"),
+            "lake/single",
+        );
+        let wasb_blob_single = put_raw(
+            Some("wasb://Cont@Acct.blob.core.windows.net/ vended 1:1:2.0"),
+            "lake/single",
+        );
+        let fabric_plink_blob = put_raw(
+            Some("https://workspace.z28.blob.fabric.microsoft.com/"),
+            "cont/lake/single",
+        );
+        cache.invalidate_prefixes(
+            &[(
+                ObjectStoreUrl::parse("az://cont@acct.blob.core.windows.net")?,
+                Path::from("lake/single"),
+            )],
+            "s1",
+        );
+        assert!(!cache.contains_key(&abfs_dfs_single));
+        assert!(!cache.contains_key(&wasb_blob_single));
+        cache.invalidate_prefixes(
+            &[(
+                ObjectStoreUrl::parse("https://workspace.z28.dfs.fabric.microsoft.com")?,
+                Path::from("cont/lake/single"),
+            )],
+            "s1",
+        );
+        assert!(cache.contains_key(&fabric_plink_blob));
+
+        // Multi-target invalidation across uppercase alias target vs lowercase fill key, cross-
+        // scheme Azure aliases (qualified + container-only + HTTPS Fabric), and case-sensitive
+        // per-session `memory://` authorities.
+        let s3_lower_fill = put_raw(Some("s3://my-bucket/ vended 2:3:1.1"), "warehouse/other");
+        let abfs_fill = put_raw(
+            Some("abfs://Cont@Acct.DFS.core.windows.net/ vended 1:1:1.1"),
+            "lake/t",
+        );
+        let wasb_fill = put_raw(
+            Some("wasb://Cont@Acct.blob.core.windows.net/ vended 1:1:2.0"),
+            "lake/t",
+        );
+        let azure_cont_fill = put_raw(Some("azure://Cont/"), "lake/c");
+        let adl_cont_fill = put_raw(Some("adl://Cont/"), "lake/c");
+        let https_fabric_blob = put_raw(
+            Some("https://acct.blob.fabric.microsoft.com/"),
+            "cont/lake/f",
+        );
+        let gs_fill = put_raw(Some("gs://Mixed-GCS/ vended 1:1:sub::3.1"), "lake");
+        let mem_upper = put_raw(Some("memory://StoreA/ session s1 vended 1:1:1.1"), "lake/t");
+        let mem_lower = put_raw(Some("memory://storea/ session s1 vended 1:1:1.1"), "lake/t");
+        let mem_other_sess = put_raw(Some("memory://StoreA/ session s2"), "lake/t");
+
+        cache.invalidate_prefixes(
+            &[
+                (
+                    ObjectStoreUrl::parse("s3a://MY-BUCKET")?,
+                    Path::from("warehouse/other"),
+                ),
+                (
+                    ObjectStoreUrl::parse("wasbs://cont@acct.blob.core.windows.net")?,
+                    Path::from("lake/t"),
+                ),
+                (ObjectStoreUrl::parse("abfss://cont")?, Path::from("lake/c")),
+                (
+                    ObjectStoreUrl::parse("https://acct.dfs.fabric.microsoft.com")?,
+                    Path::from("cont/lake/f"),
+                ),
+                (
+                    ObjectStoreUrl::parse("gcs://mixed-gcs")?,
+                    Path::from("lake/t"),
+                ),
+                (
+                    ObjectStoreUrl::parse("memory://StoreA")?,
+                    Path::from("lake/t"),
+                ),
+            ],
+            "s1",
+        );
+        assert!(!cache.contains_key(&vended_sibling));
+        assert!(!cache.contains_key(&s3_lower_fill));
+        assert!(!cache.contains_key(&abfs_fill));
+        assert!(!cache.contains_key(&wasb_fill));
+        assert!(!cache.contains_key(&azure_cont_fill));
+        assert!(!cache.contains_key(&adl_cont_fill));
+        assert!(!cache.contains_key(&https_fabric_blob));
+        assert!(cache.contains_key(&fabric_plink_blob));
+        assert!(!cache.contains_key(&gs_fill));
+        assert!(!cache.contains_key(&mem_upper));
+        assert!(cache.contains_key(&mem_lower));
+        assert!(cache.contains_key(&mem_other_sess));
         Ok(())
     }
 }

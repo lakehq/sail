@@ -387,7 +387,7 @@ impl FileFactory {
             location.clone(),
             self.part_size,
             MAX_UPLOAD_CONCURRENCY,
-        );
+        )?;
         ParquetFileWriter::try_new(
             upload,
             location,

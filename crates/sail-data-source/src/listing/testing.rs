@@ -22,7 +22,7 @@ use object_store::{
 };
 use tokio::sync::Semaphore;
 
-use crate::listing::staging::Publisher;
+use crate::listing::staging::{MultipartTarget, Publisher};
 
 /// The way in which the files of a write are published in a test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,7 +202,7 @@ impl FaultStore {
             },
             Mode::Multipart => Publisher::Multipart {
                 store: self.clone(),
-                multipart: self.clone(),
+                multipart: MultipartTarget::Fixed(self.clone()),
                 runtime: sail_common::runtime::RuntimeHandle::try_current().ok(),
             },
         }

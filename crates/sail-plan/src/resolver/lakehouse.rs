@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{
-    BeginTableAccessRequest, LakehouseResolvedTable, ResolveLakehouseTableRequest,
-    TableAccessPurpose,
+    LakehouseResolvedTable, ResolveLakehouseTableRequest, TableAccessPurpose,
+    TableStorageCredentialsUpdate,
 };
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::provider::{CatalogProvider, Namespace};
+use sail_catalog::provider::CatalogProvider;
+use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
 use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
 };
@@ -42,6 +42,7 @@ impl PlanResolver<'_> {
             None,
             resolved.execution,
             table_access_purpose(operation),
+            resolved.initial_credentials,
         )
         .await
     }
@@ -57,6 +58,7 @@ impl PlanResolver<'_> {
             None,
             resolved.execution.for_operation(operation),
             table_access_purpose(operation),
+            resolved.initial_credentials.clone(),
         )
         .await
     }
@@ -70,42 +72,18 @@ impl PlanResolver<'_> {
         session_catalog: Option<&Arc<dyn CatalogProvider>>,
         execution: LakehouseExecutionContext,
         access_purpose: TableAccessPurpose,
+        initial_credentials: TableStorageCredentialsUpdate,
     ) -> PlanResult<LakehouseExecutionContext> {
-        let request = BeginTableAccessRequest {
-            context: execution.clone(),
-            purpose: access_purpose,
-        };
-        let session = match session_catalog {
-            Some(provider) => {
-                let (database, name) = split_fqn_database_and_table(table)?;
-                provider.begin_table_access(&database, name, request).await
-            }
-            None => {
-                let manager = self.ctx.extension::<CatalogManager>()?;
-                manager.begin_table_access(table, request).await
-            }
-        };
-        match session {
-            Ok(session) => Ok(session.context),
-            Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-                Ok(execution)
-            }
-            Err(error) => Err(error.into()),
-        }
+        Ok(begin_table_access_and_install_credentials(
+            self.ctx,
+            table,
+            session_catalog,
+            execution,
+            access_purpose,
+            initial_credentials,
+        )
+        .await?)
     }
-}
-
-pub(super) fn split_fqn_database_and_table(
-    table: &[String],
-) -> Result<(Namespace, &str), CatalogError> {
-    if table.len() < 3 {
-        return Err(CatalogError::Internal(format!(
-            "expected fully qualified table name [catalog, database..., table], got: {table:?}"
-        )));
-    }
-    let database = Namespace::try_from(table[1..table.len() - 1].to_vec())?;
-    let name = table[table.len() - 1].as_str();
-    Ok((database, name))
 }
 
 fn table_access_purpose(operation: LakehouseOperation) -> TableAccessPurpose {
