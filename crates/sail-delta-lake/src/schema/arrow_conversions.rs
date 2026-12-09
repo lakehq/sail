@@ -569,8 +569,8 @@ mod tests {
         let delta_field = StructField::try_from(&empty_meta_field)?;
         assert!(delta_field.metadata().is_empty());
 
-        let rich_meta_field = ArrowField::new("v", ArrowDataType::Utf8, true).with_metadata(
-            HashMap::from([
+        let rich_meta_field =
+            ArrowField::new("v", ArrowDataType::Utf8, true).with_metadata(HashMap::from([
                 (
                     SPARK_METADATA_JSON_KEY.to_string(),
                     r#"{"comment":"note","num":7,"flag":true}"#.to_string(),
@@ -586,8 +586,7 @@ mod tests {
                         .to_string(),
                     "col-1".to_string(),
                 ),
-            ]),
-        );
+            ]));
         let delta_field = StructField::try_from(&rich_meta_field)?;
         assert!(!delta_field.metadata().contains_key(SPARK_METADATA_JSON_KEY));
         assert!(

@@ -133,14 +133,7 @@ impl PlanResolver<'_> {
         let manager = self.ctx.extension::<CatalogManager>()?;
         if let Some(path) = manager.delta_table_path(table.parts()).await? {
             return self
-                .resolve_insert_into_delta_path(
-                    input,
-                    path,
-                    mode,
-                    partition,
-                    column_match,
-                    state,
-                )
+                .resolve_insert_into_delta_path(input, path, mode, partition, column_match, state)
                 .await;
         }
 
@@ -557,12 +550,7 @@ impl PlanResolver<'_> {
                 .resolve_insert_partition(partition, &info, state)
                 .await?;
             let (input, column_match) = if !static_values.is_empty() {
-                Self::add_static_partition_columns(
-                    input,
-                    column_match,
-                    &info,
-                    &static_values,
-                )?
+                Self::add_static_partition_columns(input, column_match, &info, &static_values)?
             } else {
                 (input, column_match)
             };

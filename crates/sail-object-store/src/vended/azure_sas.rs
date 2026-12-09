@@ -227,10 +227,8 @@ async fn delete_single_blob(
     let snippet: String = body.chars().take(512).collect();
     Err(Error::Generic {
         store: "Azure",
-        source: format!(
-            "failed to delete Azure blob `{location}`: HTTP {status}: {snippet}"
-        )
-        .into(),
+        source: format!("failed to delete Azure blob `{location}`: HTTP {status}: {snippet}")
+            .into(),
     })
 }
 
@@ -283,7 +281,10 @@ pub(super) fn azure_blob_container_url(
             .and_then(|mut segments| segments.rfind(|s| !s.is_empty()))
             .is_some_and(|last| last == container);
         if !already_has_container {
-            base.path_segments_mut().ok()?.pop_if_empty().push(&container);
+            base.path_segments_mut()
+                .ok()?
+                .pop_if_empty()
+                .push(&container);
         }
         return Some(base);
     }
@@ -303,51 +304,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_azure_blob_container_url() {
+    fn test_azure_blob_container_url() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let abfss = Url::parse(
             "abfss://unity-catalog-storage@dbstorage.dfs.core.windows.net/7405616578390300",
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             azure_blob_container_url(&abfss, None, None)
-                .unwrap()
-                .as_str(),
-            "https://dbstorage.blob.core.windows.net/unity-catalog-storage"
+                .as_ref()
+                .map(Url::as_str),
+            Some("https://dbstorage.blob.core.windows.net/unity-catalog-storage")
         );
 
-        let gov = Url::parse("abfss://data@acct.dfs.core.usgovcloudapi.net/dir").unwrap();
+        let gov = Url::parse("abfss://data@acct.dfs.core.usgovcloudapi.net/dir")?;
         assert_eq!(
-            azure_blob_container_url(&gov, None, None).unwrap().as_str(),
-            "https://acct.blob.core.usgovcloudapi.net/data"
+            azure_blob_container_url(&gov, None, None)
+                .as_ref()
+                .map(Url::as_str),
+            Some("https://acct.blob.core.usgovcloudapi.net/data")
         );
 
-        let https_dfs =
-            Url::parse("https://dbstorage.dfs.core.windows.net/mycontainer/table").unwrap();
+        let https_dfs = Url::parse("https://dbstorage.dfs.core.windows.net/mycontainer/table")?;
         assert_eq!(
             azure_blob_container_url(&https_dfs, None, None)
-                .unwrap()
-                .as_str(),
-            "https://dbstorage.blob.core.windows.net/mycontainer"
+                .as_ref()
+                .map(Url::as_str),
+            Some("https://dbstorage.blob.core.windows.net/mycontainer")
         );
 
-        let https_blob =
-            Url::parse("https://dbstorage.blob.core.windows.net/mycontainer/table").unwrap();
+        let https_blob = Url::parse("https://dbstorage.blob.core.windows.net/mycontainer/table")?;
         assert_eq!(
             azure_blob_container_url(&https_blob, None, None)
-                .unwrap()
-                .as_str(),
-            "https://dbstorage.blob.core.windows.net/mycontainer"
+                .as_ref()
+                .map(Url::as_str),
+            Some("https://dbstorage.blob.core.windows.net/mycontainer")
         );
 
         let emulator = azure_blob_container_url(
             &abfss,
             Some("http://127.0.0.1:10000/devstoreaccount1"),
             None,
-        )
-        .unwrap();
-        assert_eq!(
-            emulator.as_str(),
-            "http://127.0.0.1:10000/devstoreaccount1/unity-catalog-storage"
         );
+        assert_eq!(
+            emulator.as_ref().map(Url::as_str),
+            Some("http://127.0.0.1:10000/devstoreaccount1/unity-catalog-storage")
+        );
+        Ok(())
     }
 }
