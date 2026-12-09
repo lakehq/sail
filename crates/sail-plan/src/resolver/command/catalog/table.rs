@@ -175,7 +175,54 @@ impl PlanResolver<'_> {
             };
             let partition_by =
                 self.resolve_catalog_table_partition_by(partition_by, &mut columns, state)?;
+            for partition in &partition_by {
+                if columns.iter().any(|column| {
+                    column.identity.is_some() && column.name.eq_ignore_ascii_case(&partition.column)
+                }) {
+                    return Err(PlanError::invalid(format!(
+                        "PARTITIONED BY IDENTITY column `{}` is not supported",
+                        partition.column
+                    )));
+                }
+            }
             if columns.is_empty() {
+                if matches!(
+                    mode,
+                    spec::CreateTableMode::Create | spec::CreateTableMode::CreateIfNotExists
+                ) {
+                    let registry = self
+                        .ctx
+                        .extension::<sail_common_datafusion::datasource::DataSourceRegistry>(
+                    )?;
+                    let lake_source = registry.get_lake_source("delta")?;
+                    let exists = lake_source
+                        .infer_metadata(
+                            &self.ctx.state(),
+                            sail_common_datafusion::datasource::SourceInfo {
+                                paths: vec![path.to_string()],
+                                lakehouse_table: None,
+                                schema: None,
+                                constraints: Default::default(),
+                                partition_by: vec![],
+                                bucket_by: None,
+                                sort_order: vec![],
+                                options: vec![],
+                                read_case_sensitive: self.config.case_sensitive,
+                                snapshot_pins: state.existing_lake_snapshot_pins(),
+                            },
+                        )
+                        .await
+                        .is_ok();
+                    if exists {
+                        return if matches!(mode, spec::CreateTableMode::CreateIfNotExists) {
+                            Ok(datafusion_expr::LogicalPlanBuilder::empty(false).build()?)
+                        } else {
+                            Err(PlanError::analysis(format!(
+                                "Delta table already exists at path `{path}`"
+                            )))
+                        };
+                    }
+                }
                 return Err(PlanError::invalid(
                     "CREATE TABLE for a Delta path requires column definitions or AS SELECT",
                 ));

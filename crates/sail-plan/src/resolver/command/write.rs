@@ -1896,6 +1896,16 @@ impl PlanResolver<'_> {
                                     .any(|field| field.name().eq_ignore_ascii_case(&column.name))
                             });
                             Self::merge_format_columns(&mut columns, metadata.schema.as_ref());
+                            let mut by_name: HashMap<String, TableColumnStatus> = columns
+                                .drain(..)
+                                .map(|col| (col.name.to_lowercase(), col))
+                                .collect();
+                            columns = metadata
+                                .schema
+                                .fields()
+                                .iter()
+                                .filter_map(|field| by_name.remove(&field.name().to_lowercase()))
+                                .collect();
                             for field in metadata.schema.fields() {
                                 if let Some(value) =
                                     ColumnFeatures::from_field(field).current_default_value()?

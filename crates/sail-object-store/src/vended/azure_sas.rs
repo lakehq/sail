@@ -21,6 +21,9 @@ use url::Url;
 
 const AZURE_STORAGE_VERSION: &str = "2023-08-03";
 const SINGLE_BLOB_DELETE_CONCURRENCY: usize = 16;
+const MAX_DELETE_RETRIES: u32 = 3;
+const INITIAL_DELETE_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_DELETE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Wrapper around [`MicrosoftAzure`] for Unity Catalog / vended Azure SAS credentials.
 ///
@@ -313,38 +316,78 @@ async fn delete_single_blob(
     url.query_pairs_mut()
         .extend_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
 
-    let response = client
-        .delete(url)
-        .header("x-ms-version", AZURE_STORAGE_VERSION)
-        .header(CONTENT_LENGTH, 0)
-        .send()
-        .await
-        .map_err(|err| Error::Generic {
-            store: "Azure",
-            source: format!(
-                "failed to delete Azure blob `{location}`: {}",
-                err.without_url()
-            )
-            .into(),
-        })?;
+    for attempt in 0..=MAX_DELETE_RETRIES {
+        let response = match client
+            .delete(url.clone())
+            .header("x-ms-version", AZURE_STORAGE_VERSION)
+            .header(CONTENT_LENGTH, 0)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                if attempt < MAX_DELETE_RETRIES
+                    && (err.is_timeout() || err.is_connect() || err.is_request())
+                {
+                    tokio::time::sleep(delete_retry_delay(attempt, None)).await;
+                    continue;
+                }
+                return Err(Error::Generic {
+                    store: "Azure",
+                    source: format!(
+                        "failed to delete Azure blob `{location}`: {}",
+                        err.without_url()
+                    )
+                    .into(),
+                });
+            }
+        };
 
-    let status = response.status();
-    if status.is_success() {
-        return Ok(location);
-    }
-    if status == StatusCode::NOT_FOUND {
-        return Err(Error::NotFound {
-            path: location.to_string(),
-            source: format!("Azure blob `{location}` not found (404)").into(),
+        let status = response.status();
+        if status.is_success() {
+            return Ok(location);
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Err(Error::NotFound {
+                path: location.to_string(),
+                source: format!("Azure blob `{location}` not found (404)").into(),
+            });
+        }
+        let retryable = status == StatusCode::TOO_MANY_REQUESTS
+            || status == StatusCode::REQUEST_TIMEOUT
+            || status.is_server_error();
+        if retryable && attempt < MAX_DELETE_RETRIES {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
+            tokio::time::sleep(delete_retry_delay(attempt, retry_after)).await;
+            continue;
+        }
+        let body = response.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(512).collect();
+        return Err(Error::Generic {
+            store: "Azure",
+            source: format!("failed to delete Azure blob `{location}`: HTTP {status}: {snippet}")
+                .into(),
         });
     }
-    let body = response.text().await.unwrap_or_default();
-    let snippet: String = body.chars().take(512).collect();
     Err(Error::Generic {
         store: "Azure",
-        source: format!("failed to delete Azure blob `{location}`: HTTP {status}: {snippet}")
-            .into(),
+        source: format!("failed to delete Azure blob `{location}` after retries").into(),
     })
+}
+
+fn delete_retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
+    if let Some(delay) = retry_after {
+        return delay.min(MAX_DELETE_RETRY_BACKOFF);
+    }
+    let multiplier = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
+    INITIAL_DELETE_RETRY_BACKOFF
+        .saturating_mul(multiplier)
+        .min(MAX_DELETE_RETRY_BACKOFF)
 }
 
 /// Resolves the Azure Blob container base URL (`https://<account>.blob.<suffix>/<container>`)
@@ -355,7 +398,7 @@ pub(super) fn azure_blob_container_url(
     account_override: Option<&str>,
 ) -> Option<Url> {
     let (container, blob_host) = match location.scheme() {
-        "abfss" | "abfs" | "az" | "adl" => {
+        "abfss" | "abfs" | "wasbs" | "wasb" | "az" | "adl" => {
             let user = location.username();
             let host = location.host_str()?;
             if !user.is_empty() {
@@ -391,16 +434,10 @@ pub(super) fn azure_blob_container_url(
 
     if let Some(endpoint) = endpoint.filter(|e| !e.trim().is_empty()) {
         let mut base = Url::parse(endpoint).ok()?;
-        let already_has_container = base
-            .path_segments()
-            .and_then(|mut segments| segments.rfind(|s| !s.is_empty()))
-            .is_some_and(|last| last == container);
-        if !already_has_container {
-            base.path_segments_mut()
-                .ok()?
-                .pop_if_empty()
-                .push(&container);
-        }
+        base.path_segments_mut()
+            .ok()?
+            .pop_if_empty()
+            .push(&container);
         return Some(base);
     }
 
@@ -462,6 +499,27 @@ mod tests {
         assert_eq!(
             emulator.as_ref().map(Url::as_str),
             Some("http://127.0.0.1:10000/devstoreaccount1/unity-catalog-storage")
+        );
+
+        let same_name_container =
+            Url::parse("abfss://devstoreaccount1@devstoreaccount1.dfs.core.windows.net/table")?;
+        assert_eq!(
+            azure_blob_container_url(
+                &same_name_container,
+                Some("http://127.0.0.1:10000/devstoreaccount1"),
+                None,
+            )
+            .as_ref()
+            .map(Url::as_str),
+            Some("http://127.0.0.1:10000/devstoreaccount1/devstoreaccount1")
+        );
+
+        let wasbs = Url::parse("wasbs://mycontainer@dbstorage.blob.core.windows.net/table")?;
+        assert_eq!(
+            azure_blob_container_url(&wasbs, None, None)
+                .as_ref()
+                .map(Url::as_str),
+            Some("https://dbstorage.blob.core.windows.net/mycontainer")
         );
         Ok(())
     }
