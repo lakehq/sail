@@ -857,19 +857,18 @@ impl<'a> PartitionExprParser<'a> {
     }
 
     fn resolve_qualified_ident(&self, segments: &[String]) -> Option<Expr> {
-        let first = segments.first()?;
-        // If the leading segment matches any top-level column in the table schema (e.g. a
-        // struct column `payload.p`), this is a nested field access, NOT a table-qualified
-        // partition column reference. Conservatively reject it.
-        if self
-            .logical_schema
-            .fields()
-            .iter()
-            .any(|f| f.name().eq_ignore_ascii_case(first))
-        {
+        let (last, prefix) = segments.split_last()?;
+        // If any qualifier prefix segment matches a top-level column in the table schema (e.g.
+        // `payload.p` or `t.payload.p` where `payload` is a struct column), this is a nested
+        // field access, NOT a table-qualified partition column reference. Conservatively reject it.
+        if prefix.iter().any(|seg| {
+            self.logical_schema
+                .fields()
+                .iter()
+                .any(|f| f.name().eq_ignore_ascii_case(seg))
+        }) {
             return None;
         }
-        let last = segments.last()?;
         let canonical = self
             .partition_columns
             .iter()
@@ -1045,6 +1044,7 @@ mod tests {
         // Struct field access with same leaf name as a partition column must be rejected.
         assert!(parse_simple_sql_expr("payload.p = 1", &parts, &schema).is_none());
         assert!(parse_simple_sql_expr("payload . p = 1", &parts, &schema).is_none());
+        assert!(parse_simple_sql_expr("t.payload.p = 1", &parts, &schema).is_none());
         // Empty string literal must be preserved as "" rather than NULL.
         assert_eq!(
             parse_simple_sql_expr("region <> ''", &parts, &schema),
