@@ -707,7 +707,7 @@ fn reject_nested_required_fields(ty: &datafusion::arrow::datatypes::DataType) ->
     Ok(())
 }
 
-fn validate_unmapped_names(fields: &datafusion::arrow::datatypes::Fields) -> Result<()> {
+pub(crate) fn validate_unmapped_names(fields: &datafusion::arrow::datatypes::Fields) -> Result<()> {
     use datafusion::arrow::datatypes::DataType;
     fn nested(ty: &DataType) -> Result<()> {
         match ty {

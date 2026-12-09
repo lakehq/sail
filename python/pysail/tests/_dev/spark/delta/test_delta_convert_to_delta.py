@@ -356,7 +356,7 @@ def test_convert_rejects_unsupported_catalog_table_features(spark, tmp_path):
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {cm_table}")
 
-    # 4. Catalog schema case mismatch vs physical Parquet field name
+    # 4. Catalog schema case mismatch vs physical Parquet field name (ASCII and Unicode)
     case_table = f"convert_case_{uuid.uuid4().hex}"
     case_path = tmp_path / case_table
     case_path.mkdir()
@@ -370,6 +370,34 @@ def test_convert_rejects_unsupported_catalog_table_features(spark, tmp_path):
             spark.sql(f"CONVERT TO DELTA {case_table}").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {case_table}")
+
+    unicode_table = f"convert_unicode_{uuid.uuid4().hex}"
+    unicode_path = tmp_path / unicode_table
+    unicode_path.mkdir()
+    pq.write_table(pa.table({"é": pa.array([1], type=pa.int64())}), unicode_path / "part-0.parquet")
+    try:
+        spark.sql(
+            f"CREATE TABLE {unicode_table} (`É` BIGINT) USING PARQUET "
+            f"LOCATION '{escape_sql_string_literal(str(unicode_path))}'"
+        )
+        with pytest.raises(PySparkException, match="differs in case"):
+            spark.sql(f"CONVERT TO DELTA {unicode_table}").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {unicode_table}")
+
+    # 5. Catalog schema type mismatch vs physical Parquet field type
+    type_table = f"convert_type_{uuid.uuid4().hex}"
+    type_path = tmp_path / type_table
+    type_path.mkdir()
+    pq.write_table(pa.table({"c": pa.array([2, 10], type=pa.int64())}), type_path / "part-0.parquet")
+    try:
+        spark.sql(
+            f"CREATE TABLE {type_table} (c STRING) USING PARQUET LOCATION '{escape_sql_string_literal(str(type_path))}'"
+        )
+        with pytest.raises(PySparkException, match="incompatible with catalog type"):
+            spark.sql(f"CONVERT TO DELTA {type_table}").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {type_table}")
 
 
 def test_convert_schema_edge_cases(spark, tmp_path):
@@ -443,3 +471,32 @@ def test_convert_schema_edge_cases(spark, tmp_path):
     )
     with pytest.raises(PySparkException, match="unsigned integer"):
         spark.sql(f"CONVERT TO DELTA {_parquet_identifier(uint_path)}").collect()
+
+    # 5. Nanosecond-annotated Parquet timestamps are rejected (unlike legacy INT96)
+    nanos_path = tmp_path / "nanos_timestamps"
+    nanos_path.mkdir()
+    pq.write_table(
+        pa.table({"ts": pa.array([1_700_000_000_123_456_789], type=pa.timestamp("ns", tz="UTC"))}),
+        nanos_path / "part-0.parquet",
+    )
+    with pytest.raises(PySparkException, match="nanosecond timestamp"):
+        spark.sql(f"CONVERT TO DELTA {_parquet_identifier(nanos_path)}").collect()
+
+    # 6. Duplicate case-insensitive column names and invalid unmapped column names are rejected
+    dup_path = tmp_path / "dup_case_cols"
+    dup_path.mkdir()
+    pq.write_table(
+        pa.table({"id": pa.array([1], type=pa.int64()), "ID": pa.array([2], type=pa.int64())}),
+        dup_path / "part-0.parquet",
+    )
+    with pytest.raises(PySparkException, match="already exists"):
+        spark.sql(f"CONVERT TO DELTA {_parquet_identifier(dup_path)}").collect()
+
+    invalid_name_path = tmp_path / "invalid_col_name"
+    invalid_name_path.mkdir()
+    pq.write_table(
+        pa.table({"a b": pa.array([1], type=pa.int64())}),
+        invalid_name_path / "part-0.parquet",
+    )
+    with pytest.raises(PySparkException, match="Invalid Delta column name"):
+        spark.sql(f"CONVERT TO DELTA {_parquet_identifier(invalid_name_path)}").collect()

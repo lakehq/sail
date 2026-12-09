@@ -296,7 +296,7 @@ fn reconcile_file_schema(arrow_metadata: &ArrowReaderMetadata) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
-fn reject_unsigned_data_type(name: &str, data_type: &DataType) -> Result<()> {
+fn reject_unsupported_data_type(name: &str, data_type: &DataType) -> Result<()> {
     match data_type {
         DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
             plan_err!(
@@ -305,9 +305,19 @@ fn reject_unsigned_data_type(name: &str, data_type: &DataType) -> Result<()> {
                 name
             )
         }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            plan_err!(
+                "CONVERT TO DELTA does not support nanosecond timestamp type {:?} in column '{}'",
+                data_type,
+                name
+            )
+        }
         DataType::Struct(fields) => {
             for field in fields {
-                reject_unsigned_data_type(&format!("{name}.{}", field.name()), field.data_type())?;
+                reject_unsupported_data_type(
+                    &format!("{name}.{}", field.name()),
+                    field.data_type(),
+                )?;
             }
             Ok(())
         }
@@ -316,60 +326,86 @@ fn reject_unsigned_data_type(name: &str, data_type: &DataType) -> Result<()> {
         | DataType::LargeList(item)
         | DataType::LargeListView(item)
         | DataType::FixedSizeList(item, _)
-        | DataType::Map(item, _) => reject_unsigned_data_type(name, item.data_type()),
-        DataType::Dictionary(_, value) => reject_unsigned_data_type(name, value),
-        DataType::RunEndEncoded(_, value) => reject_unsigned_data_type(name, value.data_type()),
+        | DataType::Map(item, _) => reject_unsupported_data_type(name, item.data_type()),
+        DataType::Dictionary(_, value) => reject_unsupported_data_type(name, value),
+        DataType::RunEndEncoded(_, value) => reject_unsupported_data_type(name, value.data_type()),
         _ => Ok(()),
     }
 }
 
-fn reject_unsigned_schema(schema: &Schema) -> Result<()> {
+fn reject_unsupported_schema(schema: &Schema) -> Result<()> {
     for field in schema.fields() {
-        reject_unsigned_data_type(field.name(), field.data_type())?;
+        reject_unsupported_data_type(field.name(), field.data_type())?;
     }
     Ok(())
 }
 
-fn validate_catalog_type_field_names(
+fn validate_catalog_type_compatibility(
+    field_name: &str,
     catalog_type: &DataType,
     file_type: &DataType,
     file_path: &str,
 ) -> Result<()> {
     match (catalog_type, file_type) {
         (DataType::Struct(cat_fields), DataType::Struct(file_fields)) => {
-            validate_catalog_field_names(cat_fields, file_fields, file_path)
+            validate_catalog_field_compatibility(cat_fields, file_fields, file_path)
         }
         (
             DataType::List(c) | DataType::LargeList(c) | DataType::FixedSizeList(c, _),
             DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _),
-        ) => validate_catalog_type_field_names(c.data_type(), f.data_type(), file_path),
+        ) => {
+            validate_catalog_type_compatibility(field_name, c.data_type(), f.data_type(), file_path)
+        }
         (DataType::Map(c, _), DataType::Map(f, _)) => {
             if let (DataType::Struct(cat_kv), DataType::Struct(file_kv)) =
                 (c.data_type(), f.data_type())
+                && cat_kv.len() == 2
+                && file_kv.len() == 2
             {
-                for (cat_part, file_part) in cat_kv.iter().zip(file_kv.iter()) {
-                    validate_catalog_type_field_names(
-                        cat_part.data_type(),
-                        file_part.data_type(),
-                        file_path,
-                    )?;
-                }
+                validate_catalog_type_compatibility(
+                    &format!("{field_name}.key"),
+                    cat_kv[0].data_type(),
+                    file_kv[0].data_type(),
+                    file_path,
+                )?;
+                validate_catalog_type_compatibility(
+                    &format!("{field_name}.value"),
+                    cat_kv[1].data_type(),
+                    file_kv[1].data_type(),
+                    file_path,
+                )?;
+                Ok(())
+            } else {
+                plan_err!(
+                    "CONVERT TO DELTA cannot convert Parquet file '{file_path}' because physical field '{field_name}' has type {:?} which is incompatible with catalog type {:?}",
+                    file_type,
+                    catalog_type
+                )
             }
-            Ok(())
         }
-        _ => Ok(()),
+        (
+            DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
+            DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
+        ) => Ok(()),
+        (a, b) if a == b => Ok(()),
+        _ => plan_err!(
+            "CONVERT TO DELTA cannot convert Parquet file '{file_path}' because physical field '{field_name}' has type {:?} which is incompatible with catalog type {:?}",
+            file_type,
+            catalog_type
+        ),
     }
 }
 
-fn validate_catalog_field_names(
+fn validate_catalog_field_compatibility(
     catalog_fields: &Fields,
     file_fields: &Fields,
     file_path: &str,
 ) -> Result<()> {
     for file_field in file_fields {
+        let file_lower = file_field.name().to_lowercase();
         if let Some(cat_field) = catalog_fields
             .iter()
-            .find(|c| c.name().eq_ignore_ascii_case(file_field.name()))
+            .find(|c| c.name().to_lowercase() == file_lower)
         {
             if cat_field.name() != file_field.name() {
                 return plan_err!(
@@ -378,7 +414,8 @@ fn validate_catalog_field_names(
                     cat_field.name()
                 );
             }
-            validate_catalog_type_field_names(
+            validate_catalog_type_compatibility(
+                cat_field.name(),
                 cat_field.data_type(),
                 file_field.data_type(),
                 file_path,
@@ -629,7 +666,7 @@ pub(crate) async fn prepare(
                             ))
                         })?;
                 let arrow_schema = reconcile_file_schema(&arrow_metadata);
-                reject_unsigned_schema(&arrow_schema)?;
+                reject_unsupported_schema(&arrow_schema)?;
                 Ok::<_, DataFusionError>(LoadedParquetFile {
                     relative_path: file.relative_path,
                     meta: file.meta,
@@ -652,18 +689,22 @@ pub(crate) async fn prepare(
         &info.partition_columns,
         file_schemas,
     )?;
-    reject_unsigned_schema(&arrow_schema)?;
+    reject_unsupported_schema(&arrow_schema)?;
+
+    let normalized_schema = normalize_delta_schema(&arrow_schema);
     if info.table_columns.is_some() {
         for file in &loaded {
-            validate_catalog_field_names(
-                arrow_schema.fields(),
-                file.arrow_schema.fields(),
+            let normalized_file = normalize_delta_schema(&file.arrow_schema);
+            validate_catalog_field_compatibility(
+                normalized_schema.fields(),
+                normalized_file.fields(),
                 &file.relative_path,
             )?;
         }
     }
-
-    let normalized_schema = normalize_delta_schema(&arrow_schema);
+    // Delta requires case-insensitively unique names and valid unmapped column names.
+    sail_common_datafusion::column_change::validate_field_names(normalized_schema.fields(), false)?;
+    crate::ddl::validate_unmapped_names(normalized_schema.fields())?;
     let kernel_schema = StructType::try_from(normalized_schema.as_ref()).map_err(external)?;
     let partition_column_names: Vec<String> = info
         .partition_columns
