@@ -6,6 +6,7 @@ use std::time::Duration;
 use futures::future::try_join_all;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::HiveCatalogFormat;
+use sail_catalog::lakehouse::StagedTableReplacement;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogFilePartition, CatalogProvider, CreateDatabaseOptions,
     CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
@@ -1170,7 +1171,7 @@ impl CatalogProvider for HmsCatalogProvider {
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         let StageTableOptions::Definition(options) = options else {
             return Err(CatalogError::UnsupportedCapability(
                 "file-table migration or shallow clone in the HMS catalog".into(),
@@ -1299,48 +1300,50 @@ impl CatalogProvider for HmsCatalogProvider {
             property_updates.push(("comment".to_string(), comment));
         }
 
-        Ok(TableReplacement {
-            migration_backup: None,
-            catalog_table,
-            authority: ReplacementAuthority::IcebergMetadataLocationCas {
-                metadata_location,
-                execution,
+        Ok(Some(StagedTableReplacement::without_credentials(
+            TableReplacement {
+                migration_backup: None,
+                catalog_table,
+                authority: ReplacementAuthority::IcebergMetadataLocationCas {
+                    metadata_location,
+                    execution,
+                },
+                require_existing: options.mode.replace_requires_existing(),
+                existing,
+                columns: options
+                    .columns
+                    .into_iter()
+                    .map(|mut column| {
+                        if let Some(comment) = column.comment {
+                            column.metadata.entry("comment".into()).or_insert(comment);
+                        }
+                        if let Some(default) = column.default {
+                            column
+                                .metadata
+                                .entry(
+                                    sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
+                                        .as_str()
+                                        .into(),
+                                )
+                                .or_insert(default);
+                        }
+                        (
+                            column.name,
+                            column.data_type,
+                            column.nullable,
+                            column.metadata,
+                        )
+                    })
+                    .collect(),
+                location,
+                format: options.format,
+                partition_by: options.partition_by,
+                sort_by: options.sort_by,
+                properties,
+                property_updates,
+                is_external: options.is_external,
             },
-            require_existing: options.mode.replace_requires_existing(),
-            existing,
-            columns: options
-                .columns
-                .into_iter()
-                .map(|mut column| {
-                    if let Some(comment) = column.comment {
-                        column.metadata.entry("comment".into()).or_insert(comment);
-                    }
-                    if let Some(default) = column.default {
-                        column
-                            .metadata
-                            .entry(
-                                sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
-                                    .as_str()
-                                    .into(),
-                            )
-                            .or_insert(default);
-                    }
-                    (
-                        column.name,
-                        column.data_type,
-                        column.nullable,
-                        column.metadata,
-                    )
-                })
-                .collect(),
-            location,
-            format: options.format,
-            partition_by: options.partition_by,
-            sort_by: options.sort_by,
-            properties,
-            property_updates,
-            is_external: options.is_external,
-        })
+        )))
     }
 
     async fn publish_table_replacement(
@@ -1505,6 +1508,7 @@ impl CatalogProvider for HmsCatalogProvider {
         if partition_values.is_empty() {
             let metadata = self.fetch_hms_table(database, table).await?;
             return Ok(Some(vec![CatalogFilePartition {
+                time_zone: None,
                 values: vec![],
                 read_options: vec![],
                 location: crate::convert::table_location(&metadata)
@@ -1568,6 +1572,13 @@ impl CatalogProvider for HmsCatalogProvider {
                 .await?;
             partitions.extend(batch.into_iter().map(|partition| {
                 CatalogFilePartition {
+                    time_zone: sail_catalog::hive_format::partition_time_zone(
+                        partition
+                            .sd
+                            .as_ref()
+                            .and_then(|sd| sd.serde_info.as_ref())
+                            .and_then(|serde| serde.parameters.as_ref()),
+                    ),
                     read_options: vec![],
                     values: partition.values.unwrap_or_default(),
                     format: PartitionFileFormat::Explicit(
@@ -1583,6 +1594,8 @@ impl CatalogProvider for HmsCatalogProvider {
         Ok(Some(partitions))
     }
 
+    // TODO: Use registered HMS file partitions for reads so scans honor custom locations
+    // and per-partition SerDe time zones.
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
         let table_value = self.fetch_hms_table(database, table).await?;
         if is_view_table(&table_value) {

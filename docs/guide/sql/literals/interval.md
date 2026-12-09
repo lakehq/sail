@@ -8,7 +8,7 @@ rank: 7
 Interval literals denote fixed spans of time and can be written in the **ANSI** or **multi-unit** syntax.
 
 Interval literals are only supported for the year-month and day-time interval types.
-For calendar intervals of the `LITERAL` SQL type (which corresponds to Spark **CalendarIntervalType** or the Arrow Interval(MonthDayNano) type), you can use the `make_interval` function to construct its values.
+For calendar intervals of the SQL `INTERVAL` type (which corresponds to Spark **CalendarIntervalType** or the Arrow Interval(MonthDayNano) type), use the `make_interval` function.
 
 ## ANSI Interval Syntax
 
@@ -20,22 +20,23 @@ The ANSI SQL standard defines interval literals in the following form:
   />
 </SyntaxBlock>
 
-<code><SyntaxText raw="<interval-qualifier>" /></code> can be a single field
-or in the field-to-field form:
+<code><SyntaxText raw="<interval-qualifier>" /></code> can use either a single
+field or a field-to-field form.
 
 <SyntaxBlock>
   <SyntaxText raw="<field>" />
   <SyntaxText raw="<field>' TO '<field>" />
 </SyntaxBlock>
 
-<code><SyntaxText raw="<field>" /></code> is case-insensitive, and can be one
+<code><SyntaxText raw="<field>" /></code> is case-insensitive and can be one
 of `YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, and `SECOND`. Note that in the
 field-to-field form, the first field must be of a coarser granularity than the
 second field. The valid field pairs are listed in the interval format tables
 later in this section.
 
 <code><SyntaxText raw="<interval-string>" /></code> is an interval literal
-string that corresponds to either the year-month or day-time interval type:
+string that corresponds to either the year-month interval type or the day-time
+interval type.
 
 <SyntaxBlock>
   <SyntaxText
@@ -253,7 +254,7 @@ interval unit:
   <SyntaxText raw="'MICROSECOND'['S']" />
 </SyntaxBlock>
 
-Mix of the <code><SyntaxText raw="'YEAR'['S']" /></code> or <code><SyntaxText raw="'MONTH'['S']" /></code> interval units with other units is not allowed.
+You cannot mix the <code><SyntaxText raw="'YEAR'['S']" /></code> or <code><SyntaxText raw="'MONTH'['S']" /></code> interval units with other units.
 
 ::: info
 Although Sail supports the <code><SyntaxText raw="'YEAR'['S']" /></code> and <code><SyntaxText raw="'MONTH'['S']" /></code> interval units in the multi-unit syntax, the Spark client is unable to convert these from Arrow when invoking `.collect()` or `.toPandas()`.

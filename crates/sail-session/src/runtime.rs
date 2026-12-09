@@ -10,6 +10,7 @@ use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{
     FairSpillPool, GreedyMemoryPool, MemoryPool, UnboundedMemoryPool,
 };
+use datafusion::execution::object_store::ObjectStoreRegistry;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion_common::Result;
 use log::debug;
@@ -21,12 +22,19 @@ use sail_common::config::{
 };
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
-use sail_object_store::DynamicObjectStoreRegistry;
+use sail_object_store::{DynamicObjectStoreRegistry, VendedRegistryTarget};
 
 pub struct SessionRuntime {
     pub runtime_env: Arc<RuntimeEnv>,
     pub multipart: Arc<MultipartStoreProvider>,
     pub file_listing_cache: Option<Arc<MokaFileListingCache>>,
+}
+
+pub(crate) struct RegisteredSessionRuntime {
+    pub runtime_env: Arc<RuntimeEnv>,
+    pub multipart: Option<Arc<MultipartStoreProvider>>,
+    pub file_listing_cache: Option<Arc<MokaFileListingCache>>,
+    pub registry_target: VendedRegistryTarget,
 }
 
 pub struct RuntimeEnvFactory {
@@ -61,13 +69,35 @@ impl RuntimeEnvFactory {
     where
         M: FnOnce(RuntimeEnvBuilder) -> Result<RuntimeEnvBuilder>,
     {
+        let RegisteredSessionRuntime {
+            runtime_env,
+            multipart,
+            file_listing_cache,
+            registry_target: _,
+        } = self.create_with_registry(mutator)?;
+        let multipart =
+            multipart.unwrap_or_else(|| Arc::new(MultipartStoreProvider::new(|_| Ok(None))));
+        Ok(SessionRuntime {
+            runtime_env,
+            multipart,
+            file_listing_cache,
+        })
+    }
+
+    /// Creates the runtime environment, optional multipart store provider,
+    /// optional file listing cache, and [`VendedRegistryTarget`] of a session
+    /// so session extensions such as `VendedObjectStores` can register routing
+    /// stores without losing multipart upload support. If `mutator` replaces
+    /// the object store registry, the dynamic-registry multipart provider is
+    /// omitted and `VendedRegistryTarget::Generic` is bound to the final
+    /// registry instead.
+    pub(crate) fn create_with_registry<M>(&mut self, mutator: M) -> Result<RegisteredSessionRuntime>
+    where
+        M: FnOnce(RuntimeEnvBuilder) -> Result<RuntimeEnvBuilder>,
+    {
         let registry = Arc::new(DynamicObjectStoreRegistry::new(self.runtime.clone()));
-        let multipart = {
-            let registry = Arc::clone(&registry);
-            Arc::new(MultipartStoreProvider::new(move |url| {
-                registry.multipart_store(url)
-            }))
-        };
+        let dynamic_registry: Arc<dyn ObjectStoreRegistry> =
+            Arc::clone(&registry) as Arc<dyn ObjectStoreRegistry>;
         let file_listing_cache = self.create_file_listing_cache();
         let cache_config = CacheManagerConfig::default()
             .with_file_statistics_cache(self.create_file_statistics_cache())
@@ -90,15 +120,30 @@ impl RuntimeEnvFactory {
             CacheType::Global | CacheType::Session => cache_config,
         };
         let builder = RuntimeEnvBuilder::default()
-            .with_object_store_registry(registry)
+            .with_object_store_registry(Arc::clone(&dynamic_registry))
             .with_cache_manager(cache_config)
             .with_memory_pool(self.create_memory_pool())
             .with_disk_manager_builder(self.create_disk_manager_builder());
-        let builder = mutator(builder)?;
-        Ok(SessionRuntime {
-            runtime_env: Arc::new(builder.build()?),
+        let runtime_env = Arc::new(mutator(builder)?.build()?);
+        let (multipart, registry_target) =
+            if Arc::ptr_eq(&runtime_env.object_store_registry, &dynamic_registry) {
+                let multipart = {
+                    let registry = Arc::clone(&registry);
+                    Arc::new(MultipartStoreProvider::new_for_path(move |url, path| {
+                        registry.multipart_store_for_path(url, path)
+                    }))
+                };
+                (Some(multipart), VendedRegistryTarget::Dynamic(registry))
+            } else {
+                let target =
+                    VendedRegistryTarget::Generic(Arc::clone(&runtime_env.object_store_registry));
+                (None, target)
+            };
+        Ok(RegisteredSessionRuntime {
+            runtime_env,
             multipart,
             file_listing_cache,
+            registry_target,
         })
     }
 

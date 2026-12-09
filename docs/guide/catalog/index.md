@@ -5,7 +5,7 @@ rank: 7
 
 # Catalog
 
-Sail supports various catalog providers to manage your datasets as external tables. Catalogs help organize and maintain metadata about your data, so that you can refer to them by table names in your SQL queries.
+Sail supports various catalog providers to manage your datasets as external tables. Catalogs organize and maintain metadata so you can refer to datasets by table name in SQL queries.
 
 By default, Sail uses a memory catalog provider that stores table metadata in memory for the duration of your session.
 You can configure remote catalog providers to persist your table metadata across sessions. This is done using the Sail configuration options.
@@ -41,7 +41,7 @@ The next few pages describe the different catalog providers supported by Sail an
 
 ## Common Options
 
-All remote catalog providers (excluding the [Memory catalog](./memory)) support the following common options for caching database and table listings. This is particularly useful for reducing the number of requests to external services.
+All remote catalog providers (excluding the [Memory catalog](./memory)) support the following common options for caching catalog listings and enabling vended storage credentials.
 
 - `database_cache_type` (optional): The scope of the database listing cache. Valid values are `none`, `global`, which shares the cache across sessions, and `session`, which keeps the cache private to one session. The default is `none`.
 - `database_cache_size` (optional): The maximum number of entries in the database listing cache. Set this option to `0` for an unbounded cache.
@@ -52,8 +52,9 @@ All remote catalog providers (excluding the [Memory catalog](./memory)) support 
 - `view_cache_type` (optional): The scope of the view listing cache. Valid values are `none`, `global`, and `session`. The default is `none`.
 - `view_cache_size` (optional): The maximum number of entries in the view listing cache. Set this option to `0` for an unbounded cache.
 - `view_cache_ttl_secs` (optional): The time-to-live for cached view listings. Set this option in seconds. Set it to `0` to disable expiration.
+- `vended_credentials` (optional): Whether to request and use temporary storage credentials vended by the catalog server for table reads and writes (for catalog providers that support credential vending). When set to `false`, Sail ignores vended storage credentials and accesses storage using Sail's configured or ambient storage credentials. Catalog providers that do not vend storage credentials ignore this option. The default is `false`.
 
-The cache is automatically invalidated when a write operation (like `CREATE TABLE` or `DROP DATABASE`) is performed through Sail.
+The listing cache is automatically invalidated when a write operation (like `CREATE TABLE` or `DROP DATABASE`) is performed through Sail.
 
 ## Support Matrix
 
@@ -70,7 +71,7 @@ The following catalog providers are available in Sail. Table DDL capabilities ar
 
 ## Lakehouse DDL
 
-The following matrices show Sail's Delta Lake and Iceberg DDL support by catalog provider.
+The following matrices show which Delta Lake and Iceberg DDL operations Sail supports for each catalog provider.
 For SQL syntax, see [Delta Lake table DDL](https://docs.delta.io/delta-batch/)
 and [Iceberg Spark DDL](https://iceberg.apache.org/docs/latest/spark-ddl/).
 
@@ -125,7 +126,7 @@ HMS refers to [Hive Metastore](./hms).
 Shallow clone also supports path targets. Source and destination must share a storage authority. See the [Delta Lake feature matrix](../sources/delta/features#dml-operations) for protocol limits.
 
 Delta type widening requires `delta.enableTypeWidening=true` and a supported type
-promotion. Nested type changes are available through Memory and Unity; HMS and Glue
+promotion. Memory and Unity support nested type changes. HMS and Glue
 support top-level type changes. Column defaults target top-level columns. Identity
 columns must be non-partition `BIGINT` columns with a nonzero step.
 
@@ -181,7 +182,7 @@ changes, but do not support `ADD CONSTRAINT`.
 
 Iceberg type promotions permit `INT` to `BIGINT`, `FLOAT` to `DOUBLE`, and decimal
 precision increases at the same scale. Memory and Iceberg REST support nested type
-changes; HMS and Glue restrict type and default changes to top-level columns.
+changes. HMS and Glue restrict type and default changes to top-level columns.
 Column defaults require format version 3 and typed literals.
 
 For [OneLake](./onelake) with `api="iceberg"`, use the Iceberg REST column. OneLake forwards catalog operations to its REST endpoint. Atomic replacement requires the endpoint to accept the staged create or replacement commit.
@@ -196,7 +197,7 @@ retention options. See [Writing to an Audit Branch](../sources/iceberg/examples#
 
 Register an existing table using `CREATE TABLE ... USING delta|iceberg LOCATION '...'`
 without a column list. The location must be accessible to Sail. Unity location
-registration applies to external Delta tables; native Iceberg DDL uses an Iceberg
+registration applies to external Delta tables. Native Iceberg DDL uses an Iceberg
 REST catalog connection instead of the Unity table API.
 
 Memory and HMS drop table registrations without deleting the data, including when

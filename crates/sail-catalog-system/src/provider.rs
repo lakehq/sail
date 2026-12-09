@@ -80,6 +80,7 @@ impl SystemCatalogProvider {
                 properties: vec![],
                 source: None,
             },
+            catalog_metadata: vec![],
         };
         Ok(status)
     }

@@ -92,8 +92,37 @@ def configure_spark_session(session: SparkSession) -> None:
     session.conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
 
 
+def _patch_reattach_shutdown() -> None:
+    """Work around a PySpark 4.0.x race in `ExecutePlanResponseReattachableIterator.shutdown()`.
+
+    In PySpark 4.0.x, `shutdown()` invokes `thread_pool.shutdown()` before clearing
+    `_release_thread_pool_instance = None` (fixed upstream in apache/spark@d2cc1075).
+    If `shutdown()` is triggered from one of the pool's own worker threads (for example via
+    `SparkSession.__del__` during GC), `thread_pool.shutdown()` sets `_shutdown = True` and
+    raises `RuntimeError: cannot join current thread`, leaving `_release_thread_pool_instance`
+    permanently pointing to a shut-down executor.
+    """
+    from pyspark.sql.connect.client.reattach import ExecutePlanResponseReattachableIterator  # noqa: PLC0415
+
+    if not hasattr(ExecutePlanResponseReattachableIterator, "_release_thread_pool_instance"):
+        return
+    if getattr(ExecutePlanResponseReattachableIterator, "_pysail_shutdown_patched", False):
+        return
+
+    def shutdown(cls) -> None:
+        with cls._lock:
+            thread_pool = cls._release_thread_pool_instance
+            if thread_pool is not None:
+                cls._release_thread_pool_instance = None
+                thread_pool.shutdown()
+
+    ExecutePlanResponseReattachableIterator.shutdown = classmethod(shutdown)  # type: ignore[method-assign]
+    ExecutePlanResponseReattachableIterator._pysail_shutdown_patched = True  # type: ignore[attr-defined]  # noqa: SLF001
+
+
 def patch_spark_connect_session(session: SparkSession) -> None:
     """Patch the Spark Connect session to avoid deadlock when closing the session."""
+    _patch_reattach_shutdown()
     f = session._client.close  # noqa: SLF001
 
     def close():

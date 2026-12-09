@@ -42,14 +42,14 @@ However, since Sail is powered by Arrow, you may consider this page more of a di
 ## Datetime Types
 
 - **DateType** represents calendar dates without a time zone.
-- **TimeType(_precision_)** represents time-of-day values without a time zone. The **_precision_** parameter specifies the number of fractional digits retained for the seconds field. Supported values are 0 (seconds), 3 (milliseconds), 6 (microseconds, the default), and 9 (nanoseconds). This type was introduced in Spark 4.1.
-- **TimestampType** represents timestamps with local time zone. The time zone is controlled by the `spark.sql.session.timeZone` configuration option. The timestamp has microsecond precision.
-- **TimestampNTZType** represents timestamps without time zone. The timestamp has microsecond precision.
+- **TimeType(_precision_)** represents time-of-day values without a time zone. PySpark introduced this type in 4.1. Use precision 6 (microseconds) to collect values as Python rows through Spark Connect. See the [compatibility notes](./compatibility#notes) for other precisions.
+- **TimestampType** represents timestamps with a local time zone. The time zone is controlled by the `spark.sql.session.timeZone` configuration option. The timestamp has microsecond precision.
+- **TimestampNTZType** represents timestamps without a time zone. The timestamp has microsecond precision.
 
 In Spark SQL, timestamp types follow a slightly different convention.
 
-- `TIMESTAMP_LTZ` correspond to **TimestampType**.
-- `TIMESTAMP_NTZ` correspond to **TimestampNTZType**.
+- `TIMESTAMP_LTZ` corresponds to **TimestampType**.
+- `TIMESTAMP_NTZ` corresponds to **TimestampNTZType**.
 - `TIMESTAMP` is an alias for either `TIMESTAMP_LTZ` (the default) or `TIMESTAMP_NTZ`, depending on the `spark.sql.timestampType` configuration option.
 
 ## Interval Types
@@ -75,7 +75,7 @@ In Spark SQL, timestamp types follow a slightly different convention.
   - **HOUR**, hours within days `[0..23]`,
   - **DAY**, days in the range `[0..106751991]`.
 
-  Valid values are 0 (**DAY**), 1 (**HOUR**), 2 (**MINUTE**), 3 (**SECOND**).
+  Valid values are 0 (**DAY**), 1 (**HOUR**), 2 (**MINUTE**), and 3 (**SECOND**).
   Here are the supported day-time interval types:
 
   | Day-Time Interval Type                                                       | SQL Type                    |

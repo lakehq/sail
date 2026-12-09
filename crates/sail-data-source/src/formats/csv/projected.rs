@@ -27,6 +27,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::error::ArrowError;
 use datafusion_datasource::decoder::Decoder;
+use regex::Regex;
 
 const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 
@@ -44,6 +45,7 @@ pub struct ProjectedCsvOptions {
     pub has_header: bool,
     pub truncated_rows: bool,
     pub ignore_extra_fields: bool,
+    pub null_regex: Option<Regex>,
     pub batch_size: usize,
 }
 
@@ -58,6 +60,7 @@ pub struct ProjectedCsvDecoder {
     num_columns: usize,
     truncated_rows: bool,
     ignore_extra_fields: bool,
+    null_regex: Option<Regex>,
     batch_size: usize,
     // `(file column, output column)` sorted by file column
     wanted: Vec<(usize, usize)>,
@@ -95,6 +98,7 @@ impl ProjectedCsvDecoder {
             has_header,
             truncated_rows,
             ignore_extra_fields,
+            null_regex,
             batch_size,
         } = options;
         let projected = Arc::new(schema.project(&projection)?);
@@ -129,6 +133,7 @@ impl ProjectedCsvDecoder {
             num_columns: schema.fields().len(),
             truncated_rows,
             ignore_extra_fields,
+            null_regex,
             batch_size,
             builders: projection
                 .iter()
@@ -267,16 +272,19 @@ impl ProjectedCsvDecoder {
             return Ok(());
         }
         for (w, &(column, output)) in self.wanted.iter().enumerate() {
-            // arrow `parse` (reader/mod.rs:823-830): an empty field is null
-            let value = if column < num_fields {
-                field(w, column)
+            if column < num_fields {
+                let value = field(w, column);
+                let is_null = match &self.null_regex {
+                    Some(regex) => std::str::from_utf8(value).is_ok_and(|s| regex.is_match(s)),
+                    None => value.is_empty(),
+                };
+                if is_null {
+                    self.builders[output].append_null();
+                } else {
+                    self.builders[output].append_value(value);
+                }
             } else {
-                &[]
-            };
-            if value.is_empty() {
                 self.builders[output].append_null();
-            } else {
-                self.builders[output].append_value(value);
             }
         }
         self.rows += 1;
@@ -489,6 +497,7 @@ mod tests {
             has_header: true,
             truncated_rows: false,
             ignore_extra_fields: false,
+            null_regex: None,
             batch_size: 8192,
         }
     }
@@ -509,6 +518,9 @@ mod tests {
         }
         if let Some(c) = o.comment {
             builder = builder.with_comment(c);
+        }
+        if let Some(regex) = &o.null_regex {
+            builder = builder.with_null_regex(regex.clone());
         }
         builder.build_decoder()
     }
@@ -600,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn test_projected_decoder_matches_arrow() {
+    fn test_projected_decoder_matches_arrow() -> Result<(), regex::Error> {
         let p = [2, 0, 1];
         for input in [
             &b"a,b,c\n1,2,3\n4,5,6\n"[..],
@@ -628,6 +640,13 @@ mod tests {
             assert_matches_arrow(input, options(3, &p));
         }
         assert_matches_arrow(b"a,b,c\n1,2,3\n", options(3, &[1]));
+        assert_matches_arrow(
+            b"a,b,c\nNA,BANANA,\"NA\"\n,ok,NA\n",
+            ProjectedCsvOptions {
+                null_regex: Some(Regex::new("^NA$")?),
+                ..options(3, &p)
+            },
+        );
         assert_matches_arrow(b"a,b,c\n1,2,3\n", options(3, &[]));
         assert_matches_arrow(b"a,b,c\n1,2,3\n", options(3, &[0, 1, 2]));
         assert_matches_arrow(b"a\n1\n\n2\n", options(1, &[0]));
@@ -788,6 +807,7 @@ mod tests {
         input.extend_from_slice(&long);
         input.extend_from_slice(b",\n");
         assert_matches_arrow(&input, options(3, &p));
+        Ok(())
     }
 
     #[test]

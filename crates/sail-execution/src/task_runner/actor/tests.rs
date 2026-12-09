@@ -419,7 +419,10 @@ async fn job_contexts_are_isolated_across_concurrent_jobs_and_not_created_on_inv
             attempt: 0,
         }],
         test_definition(vec![0xff]),
-        TaskBatchContext::Worker(Arc::clone(&session1)),
+        TaskBatchContext::Worker {
+            session: Arc::clone(&session1),
+            storage_routes: None,
+        },
         vec![],
     );
     assert!(matches!(
@@ -429,14 +432,34 @@ async fn job_contexts_are_isolated_across_concurrent_jobs_and_not_created_on_inv
     assert!(runner.job_contexts.is_empty());
 
     // Interleaved batches for JobId(1) and JobId(2) create one isolated context per job.
-    let first_1 =
-        TaskRunnerActor::resolve_job_context(&mut runner.job_contexts, job1, &worker, &session1)?;
-    let first_2 =
-        TaskRunnerActor::resolve_job_context(&mut runner.job_contexts, job2, &worker, &session2)?;
-    let second_1 =
-        TaskRunnerActor::resolve_job_context(&mut runner.job_contexts, job1, &worker, &session1)?;
-    let second_2 =
-        TaskRunnerActor::resolve_job_context(&mut runner.job_contexts, job2, &worker, &session2)?;
+    let first_1 = TaskRunnerActor::resolve_job_context(
+        &mut runner.job_contexts,
+        job1,
+        &worker,
+        &session1,
+        None,
+    )?;
+    let first_2 = TaskRunnerActor::resolve_job_context(
+        &mut runner.job_contexts,
+        job2,
+        &worker,
+        &session2,
+        None,
+    )?;
+    let second_1 = TaskRunnerActor::resolve_job_context(
+        &mut runner.job_contexts,
+        job1,
+        &worker,
+        &session1,
+        None,
+    )?;
+    let second_2 = TaskRunnerActor::resolve_job_context(
+        &mut runner.job_contexts,
+        job2,
+        &worker,
+        &session2,
+        None,
+    )?;
     assert!(Arc::ptr_eq(&first_1, &second_1));
     assert!(Arc::ptr_eq(&first_2, &second_2));
     assert!(!Arc::ptr_eq(&first_1, &first_2));
@@ -465,7 +488,10 @@ async fn job_contexts_are_isolated_across_concurrent_jobs_and_not_created_on_inv
             attempt: 0,
         }],
         test_definition(Vec::new()),
-        TaskBatchContext::Worker(session1),
+        TaskBatchContext::Worker {
+            session: session1,
+            storage_routes: None,
+        },
         vec![],
     );
     assert!(late_output.is_err());
@@ -563,7 +589,10 @@ impl DirectWorkerHarness {
                 attempt: key.attempt,
             }],
             definition,
-            TaskBatchContext::Worker(Arc::clone(&self.session)),
+            TaskBatchContext::Worker {
+                session: Arc::clone(&self.session),
+                storage_routes: None,
+            },
             vec![],
         )
     }
@@ -999,7 +1028,10 @@ async fn rejected_or_replayed_task_batches_do_not_mutate_pending_or_deferred_sta
         0,
         vec![],
         pipelined_definition(Arc::clone(&plan), 1),
-        TaskBatchContext::Worker(Arc::clone(&direct.session)),
+        TaskBatchContext::Worker {
+            session: Arc::clone(&direct.session),
+            storage_routes: None,
+        },
         vec![],
     )?;
     assert!(direct.runner.deferred_running.is_empty());
@@ -1373,7 +1405,9 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
 
     use crate::driver::r#gen::driver_service_server::{DriverService, DriverServiceServer};
     use crate::driver::r#gen::{
-        RegisterWorkerRequest, RegisterWorkerResponse, ReportMetricsRequest, ReportMetricsResponse,
+        GetStorageCredentialsRequest, GetStorageCredentialsResponse, RegisterWorkerRequest,
+        RegisterWorkerResponse, ReportFailedStorageRoutesRequest,
+        ReportFailedStorageRoutesResponse, ReportMetricsRequest, ReportMetricsResponse,
         ReportTaskStatusRequest, ReportTaskStatusResponse, ReportWorkerHeartbeatRequest,
         ReportWorkerHeartbeatResponse, ReportWorkerKnownPeersRequest,
         ReportWorkerKnownPeersResponse,
@@ -1421,6 +1455,20 @@ async fn handle_report_task_status_bounds_huge_message_and_cause_sent_to_driver(
             _request: Request<ReportMetricsRequest>,
         ) -> Result<Response<ReportMetricsResponse>, Status> {
             Ok(Response::new(ReportMetricsResponse {}))
+        }
+
+        async fn get_storage_credentials(
+            &self,
+            _request: Request<GetStorageCredentialsRequest>,
+        ) -> Result<Response<GetStorageCredentialsResponse>, Status> {
+            Err(Status::unimplemented("storage credentials not configured"))
+        }
+
+        async fn report_failed_storage_routes(
+            &self,
+            _request: Request<ReportFailedStorageRoutesRequest>,
+        ) -> Result<Response<ReportFailedStorageRoutesResponse>, Status> {
+            Ok(Response::new(ReportFailedStorageRoutesResponse {}))
         }
     }
 

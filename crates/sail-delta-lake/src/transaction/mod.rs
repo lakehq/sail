@@ -5,6 +5,7 @@
 // SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use datafusion::prelude::SessionConfig;
 use futures::future::BoxFuture;
 use log::*;
 use object_store::{Error as ObjectStoreError, ObjectStoreExt, PutMode, PutOptions};
+use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use uuid::Uuid;
@@ -23,23 +25,25 @@ use crate::checkpoint::{
     create_checkpoint_for, create_log_compaction_for, should_create_compaction,
 };
 use crate::delta_log::cleanup::cleanup_expired_delta_log_files;
-use crate::delta_log::{
-    CommitOrBytes, LogStoreRef, ObjectStoreRef, resolve_effective_protocol_and_metadata,
-    resolve_version_timestamp,
-};
+use crate::delta_log::{CommitOrBytes, LogStoreRef, ObjectStoreRef, resolve_version_timestamp};
 use crate::options::session_user_metadata;
-use crate::snapshot::DeltaSnapshotConfig;
+use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig};
 use crate::spec::{
-    Action, CommitAction, DeltaError, DeltaOperation, DeltaResult, Metadata, SaveMode,
-    TableFeature, Transaction, VersionChecksum, checksum_path, logical_file_key,
-    staged_commit_path, temp_commit_path,
+    Action, CLUSTERING_DOMAIN_NAME, CommitAction, DeltaError, DeltaOperation, DeltaResult,
+    ExistingClusteringContext, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
+    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PREFIX, MATERIALIZED_ROW_ID_COLUMN_NAME_KEY,
+    MATERIALIZED_ROW_ID_COLUMN_NAME_PREFIX, Metadata, Protocol, SaveMode, TableFeature,
+    Transaction, VersionChecksum, checksum_path, clustering_columns, commit_path, logical_file_key,
+    row_tracking_enabled, row_tracking_suspended, staged_commit_path, temp_commit_path,
 };
 pub use crate::spec::{CommitConflictError, TransactionError};
 use crate::table::DeltaSnapshot;
 use crate::transaction::conflict_checker::{TransactionInfo, WinningCommitSummary};
 
+pub(crate) mod clustering;
 mod conflict_checker;
 mod protocol;
+pub(crate) mod row_tracking;
 
 use conflict_checker::ConflictChecker;
 pub use protocol::INSTANCE as PROTOCOL;
@@ -568,14 +572,14 @@ impl From<HashMap<String, Value>> for OperationMetrics {
     }
 }
 
+/// Writes the actions of a commit with a line terminator after every action, as Delta Spark
+/// does, so that a writer that copies the lines of a commit writes the same bytes.
 fn actions_to_log_bytes(actions: &[CommitAction]) -> Result<Bytes, TransactionError> {
     let mut buf: Vec<u8> = Vec::new();
-    for (index, action) in actions.iter().enumerate() {
-        if index > 0 {
-            buf.push(b'\n');
-        }
+    for action in actions {
         serde_json::to_writer(&mut buf, action)
             .map_err(|e| TransactionError::SerializeLogJson { json_err: e })?;
+        buf.push(b'\n');
     }
     Ok(Bytes::from(buf))
 }
@@ -594,8 +598,9 @@ impl CommitData {
         operation_metrics: OperationMetrics,
         app_transactions: Vec<Transaction>,
         user_metadata: Option<String>,
+        reads_target_table: bool,
     ) -> Self {
-        let is_blind_append = Self::is_blind_append(&actions, &operation);
+        let is_blind_append = Self::is_blind_append(&actions, &operation, reads_target_table);
         let mut commit_info = actions
             .iter()
             .find_map(|action| match action {
@@ -613,6 +618,19 @@ impl CommitData {
                 .and_then(|value| value.as_i64());
         } else {
             commit_info.info.remove("inCommitTimestamp");
+        }
+        for raw_tags in [commit_info.info.remove("tags"), app_metadata.remove("tags")]
+            .into_iter()
+            .flatten()
+        {
+            if let Value::Object(map) = raw_tags {
+                let tags = commit_info.tags.get_or_insert_with(HashMap::new);
+                for (key, value) in map {
+                    if let Value::String(value) = value {
+                        tags.insert(key, value);
+                    }
+                }
+            }
         }
         commit_info.is_blind_append = Some(is_blind_append);
         app_metadata
@@ -676,7 +694,14 @@ impl CommitData {
         self.commit_info().and_then(|info| info.in_commit_timestamp)
     }
 
-    pub(crate) fn is_blind_append(actions: &[CommitAction], operation: &DeltaOperation) -> bool {
+    pub(crate) fn is_blind_append(
+        actions: &[CommitAction],
+        operation: &DeltaOperation,
+        reads_target_table: bool,
+    ) -> bool {
+        if reads_target_table {
+            return false;
+        }
         match operation {
             DeltaOperation::Write {
                 mode: SaveMode::Append,
@@ -697,8 +722,7 @@ impl CommitData {
             let CommitAction::Protocol(protocol) = action else {
                 return false;
             };
-            protocol.has_reader_feature(&TableFeature::CatalogManaged)
-                && protocol.has_writer_feature(&TableFeature::CatalogManaged)
+            protocol.is_catalog_managed()
         })
     }
 }
@@ -726,26 +750,241 @@ async fn prepare_commit_or_bytes(
 async fn previous_effective_commit_timestamp(
     log_store: &LogStoreRef,
     snapshot: Option<&Arc<DeltaSnapshot>>,
+    catalog_managed_commits: Option<&CatalogManagedCommitSet>,
 ) -> DeltaResult<Option<i64>> {
     let Some(snapshot) = snapshot else {
         return Ok(None);
     };
+    let catalog_managed_commits =
+        catalog_managed_commits.or(snapshot.load_config().catalog_managed_commits.as_ref());
     resolve_version_timestamp(
         log_store.as_ref(),
         snapshot.version(),
         snapshot.version_timestamp(snapshot.version()),
         snapshot.protocol(),
         snapshot.metadata(),
+        catalog_managed_commits,
     )
     .await
     .map(Some)
 }
 
-fn finalized_commit_info(actions: &mut [CommitAction]) -> &mut crate::spec::CommitInfo {
-    match actions.first_mut() {
-        Some(CommitAction::CommitInfo(info)) => info,
-        _ => unreachable!("commit actions must be normalized with commitInfo at index 0"),
+fn find_last_protocol_and_metadata(
+    actions: &[CommitAction],
+) -> (Option<&Protocol>, Option<&Metadata>) {
+    let mut protocol = None;
+    let mut metadata = None;
+    for action in actions.iter().rev() {
+        match action {
+            CommitAction::Protocol(p) if protocol.is_none() => protocol = Some(p),
+            CommitAction::Metadata(m) if metadata.is_none() => metadata = Some(m),
+            _ => {}
+        }
+        if protocol.is_some() && metadata.is_some() {
+            break;
+        }
     }
+    (protocol, metadata)
+}
+
+/// Resolves the effective protocol and metadata from a slice of commit actions
+/// and an optional read snapshot in a single reverse scan without cloning actions.
+pub(super) fn effective_protocol_and_metadata_for_commit<'a>(
+    actions: &'a [CommitAction],
+    read_snapshot: Option<&'a DeltaSnapshot>,
+) -> Option<(&'a Protocol, &'a Metadata)> {
+    let (protocol, metadata) = find_last_protocol_and_metadata(actions);
+    let protocol = protocol.or_else(|| read_snapshot.map(|snapshot| snapshot.protocol()))?;
+    let metadata = metadata.or_else(|| read_snapshot.map(|snapshot| snapshot.metadata()))?;
+    Some((protocol, metadata))
+}
+
+fn effective_protocol_and_metadata_cow<'a>(
+    actions: &[CommitAction],
+    read_snapshot: Option<&'a DeltaSnapshot>,
+) -> Option<(Cow<'a, Protocol>, Cow<'a, Metadata>)> {
+    let (protocol, metadata) = find_last_protocol_and_metadata(actions);
+    let protocol = protocol
+        .map(|p| Cow::Owned(p.clone()))
+        .or_else(|| read_snapshot.map(|snapshot| Cow::Borrowed(snapshot.protocol())))?;
+    let metadata = metadata
+        .map(|m| Cow::Owned(m.clone()))
+        .or_else(|| read_snapshot.map(|snapshot| Cow::Borrowed(snapshot.metadata())))?;
+    Some((protocol, metadata))
+}
+
+fn is_generated_materialized_column_value(key: &str, value: &str) -> bool {
+    match key {
+        MATERIALIZED_ROW_ID_COLUMN_NAME_KEY => {
+            value.starts_with(MATERIALIZED_ROW_ID_COLUMN_NAME_PREFIX)
+        }
+        MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY => {
+            value.starts_with(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PREFIX)
+        }
+        _ => false,
+    }
+}
+
+/// Whether two table configurations are the same, except for differing generated names
+/// (`_row-id-col-*` / `_row-commit-version-col-*`) of the materialized row tracking columns.
+fn same_configuration_for_create(
+    left: &HashMap<String, String>,
+    right: &HashMap<String, String>,
+) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter().all(|(key, left_value)| {
+        let Some(right_value) = right.get(key) else {
+            return false;
+        };
+        left_value == right_value
+            || (is_generated_materialized_column_value(key, left_value)
+                && is_generated_materialized_column_value(key, right_value))
+    })
+}
+
+/// Returns `true` if `existing` and `new_metadata` represent the same table definition for a
+/// concurrent or idempotent table creation, ignoring only differing generated materialized
+/// row-tracking column names.
+pub(crate) fn create_metadata_matches(
+    create_metadata: &Metadata,
+    existing_metadata: &Metadata,
+    catalog_managed: bool,
+) -> DeltaResult<bool> {
+    let create_schema = create_metadata.parse_schema()?;
+    let existing_schema = existing_metadata.parse_schema()?;
+    let schema_matches = if catalog_managed {
+        // The JSON form is compared, as the order of the fields is part of it.
+        let fields = |schema| {
+            serde_json::to_value(crate::schema::column_mapping_metadata_only(schema))
+                .map_err(|e| DeltaError::generic(e.to_string()))
+        };
+        fields(&create_schema)? == fields(&existing_schema)?
+            && crate::schema::column_mapping_mode(create_metadata.configuration())
+                == crate::schema::column_mapping_mode(existing_metadata.configuration())
+    } else {
+        create_schema == existing_schema
+    };
+    Ok(schema_matches
+        && create_metadata.partition_columns() == existing_metadata.partition_columns()
+        && (catalog_managed
+            || same_configuration_for_create(
+                create_metadata.configuration(),
+                existing_metadata.configuration(),
+            )))
+}
+
+/// Checks whether an existing table snapshot has domain metadata that conflicts with a pending
+/// creation commit: rejects colliding active `domainMetadata` domains and non-empty or malformed
+/// `delta.clustering` columns while allowing adoption of empty `delta.clustering` (`[]`).
+pub(crate) fn check_creation_domain_metadata_conflicts(
+    snapshot: &DeltaSnapshot,
+    actions: &[CommitAction],
+) -> Result<(), CommitConflictError> {
+    for action in actions {
+        if let CommitAction::DomainMetadata(domain) = action
+            && snapshot
+                .domain_metadata()
+                .get(&domain.domain)
+                .is_some_and(|existing| !existing.removed)
+        {
+            return Err(CommitConflictError::ConcurrentDomainMetadata(
+                domain.domain.clone(),
+            ));
+        }
+    }
+
+    let has_non_empty_clustering =
+        match clustering_columns(snapshot.protocol(), snapshot.domain_metadata()) {
+            Ok(columns) => !columns.is_empty(),
+            Err(_) => true,
+        };
+    if has_non_empty_clustering {
+        return Err(CommitConflictError::ConcurrentDomainMetadata(
+            CLUSTERING_DOMAIN_NAME.to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Returns the actions of an attempt to commit the actions at the version, on top of the
+/// read snapshot, which is the latest snapshot of the table.
+async fn finalize_attempt(
+    log_store: &LogStoreRef,
+    actions: &[CommitAction],
+    read_snapshot: Option<&Arc<DeltaSnapshot>>,
+    catalog_managed_commits: Option<&CatalogManagedCommitSet>,
+    version: i64,
+    operation: &DeltaOperation,
+) -> DeltaResult<Vec<CommitAction>> {
+    // Phase 1: pre-mutation protocol, metadata, row-tracking, and clustering validation.
+    let (pre_protocol, pre_metadata) =
+        effective_protocol_and_metadata_for_commit(actions, read_snapshot.map(Arc::as_ref))
+            .ok_or_else(|| {
+                DeltaError::generic(
+                    "Cannot validate commit without effective protocol and metadata",
+                )
+            })?;
+    let clustering_plan = validate_pre_mutation(
+        read_snapshot,
+        actions,
+        pre_protocol,
+        pre_metadata,
+        operation,
+    )?;
+
+    // Phase 2: action synthesis (timestamps, ICT enablement, row tracking, clustering domain).
+    let previous_commit_timestamp =
+        previous_effective_commit_timestamp(log_store, read_snapshot, catalog_managed_commits)
+            .await?;
+    let mut finalized_actions = finalize_attempt_actions(
+        actions,
+        read_snapshot,
+        version,
+        previous_commit_timestamp,
+        Utc::now().timestamp_millis(),
+    )?;
+    let (protocol, metadata) =
+        effective_protocol_and_metadata_cow(&finalized_actions, read_snapshot.map(Arc::as_ref))
+            .ok_or_else(|| {
+                DeltaError::generic(
+                    "Cannot validate commit without effective protocol and metadata",
+                )
+            })?;
+    row_tracking::assign_row_tracking(
+        &mut finalized_actions,
+        read_snapshot,
+        protocol.as_ref(),
+        metadata.as_ref(),
+        version,
+        operation,
+    )?;
+    clustering::finalize_clustering(&mut finalized_actions, clustering_plan)?;
+
+    // Phase 3: final action-set invariants (including duplicate domain metadata, CDC, and DVs).
+    validate_final_actions(
+        read_snapshot,
+        &finalized_actions,
+        protocol.as_ref(),
+        metadata.as_ref(),
+    )?;
+    Ok(finalized_actions)
+}
+
+fn finalized_commit_info(
+    actions: &mut [CommitAction],
+) -> DeltaResult<&mut crate::spec::CommitInfo> {
+    actions
+        .iter_mut()
+        .find_map(|action| match action {
+            CommitAction::CommitInfo(info) => Some(info),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            DeltaError::generic("commit actions must contain a commitInfo action".to_string())
+        })
 }
 
 fn finalize_attempt_actions(
@@ -759,28 +998,19 @@ fn finalize_attempt_actions(
     let old_in_commit_timestamps_enabled = read_snapshot
         .map(|snapshot| snapshot.in_commit_timestamps_enabled())
         .unwrap_or(false);
-    let finalized_actions_as_actions = finalized_actions
-        .iter()
-        .cloned()
-        .map(Action::from)
-        .collect::<Vec<_>>();
-    let effective_protocol_and_metadata = resolve_effective_protocol_and_metadata(
-        read_snapshot.map(|snapshot| snapshot.protocol()),
-        read_snapshot.map(|snapshot| snapshot.metadata()),
-        &finalized_actions_as_actions,
-    );
-    let new_in_commit_timestamps_enabled = effective_protocol_and_metadata
-        .as_ref()
-        .map(|(protocol, metadata)| {
-            let table_properties =
-                crate::spec::TableProperties::from(metadata.configuration().iter());
-            protocol.is_in_commit_timestamps_enabled(&table_properties)
-        })
-        .unwrap_or(false);
+    let new_in_commit_timestamps_enabled = effective_protocol_and_metadata_for_commit(
+        &finalized_actions,
+        read_snapshot.map(Arc::as_ref),
+    )
+    .map(|(protocol, metadata)| {
+        let table_properties = crate::spec::TableProperties::from(metadata.configuration().iter());
+        protocol.is_in_commit_timestamps_enabled(&table_properties)
+    })
+    .unwrap_or(false);
     let mut in_commit_timestamp = None;
 
     {
-        let commit_info = finalized_commit_info(&mut finalized_actions);
+        let commit_info = finalized_commit_info(&mut finalized_actions)?;
         commit_info.timestamp = Some(now_ms);
         commit_info.info.remove("inCommitTimestamp");
         if new_in_commit_timestamps_enabled {
@@ -794,35 +1024,66 @@ fn finalize_attempt_actions(
         }
     }
 
-    if read_snapshot.is_some()
-        && !old_in_commit_timestamps_enabled
+    if let Some(snapshot) = read_snapshot
         && new_in_commit_timestamps_enabled
-        && let Some(in_commit_timestamp) = in_commit_timestamp
         && let Some(metadata) = finalized_actions
             .iter_mut()
+            .rev()
             .find_map(|action| match action {
                 CommitAction::Metadata(metadata) => Some(metadata),
                 _ => None,
             })
     {
-        *metadata = metadata
-            .clone()
-            .add_config_key(
-                "delta.inCommitTimestampEnablementVersion".to_string(),
-                version.to_string(),
-            )
-            .add_config_key(
-                "delta.inCommitTimestampEnablementTimestamp".to_string(),
-                in_commit_timestamp.to_string(),
-            );
+        if !old_in_commit_timestamps_enabled {
+            if let Some(in_commit_timestamp) = in_commit_timestamp {
+                *metadata = metadata
+                    .clone()
+                    .add_config_key(
+                        "delta.inCommitTimestampEnablementVersion".to_string(),
+                        version.to_string(),
+                    )
+                    .add_config_key(
+                        "delta.inCommitTimestampEnablementTimestamp".to_string(),
+                        in_commit_timestamp.to_string(),
+                    );
+            }
+        } else {
+            let config = metadata.configuration();
+            let new_ver = config.get("delta.inCommitTimestampEnablementVersion");
+            let new_ts = config.get("delta.inCommitTimestampEnablementTimestamp");
+            match (snapshot.in_commit_timestamp_enablement(), new_ver, new_ts) {
+                (Some((existing_ver, existing_ts)), None, None) => {
+                    *metadata = metadata
+                        .clone()
+                        .add_config_key(
+                            "delta.inCommitTimestampEnablementVersion".to_string(),
+                            existing_ver.to_string(),
+                        )
+                        .add_config_key(
+                            "delta.inCommitTimestampEnablementTimestamp".to_string(),
+                            existing_ts.to_string(),
+                        );
+                }
+                (Some((existing_ver, existing_ts)), Some(v), Some(t))
+                    if v.parse::<i64>().ok() == Some(existing_ver)
+                        && t.parse::<i64>().ok() == Some(existing_ts) => {}
+                (None, None, None) => {}
+                _ => {
+                    return Err(DeltaError::generic(
+                        "Cannot modify or partially unset delta.inCommitTimestampEnablementVersion \
+                         or delta.inCommitTimestampEnablementTimestamp while in-commit timestamps \
+                         remain enabled",
+                    ));
+                }
+            }
+        }
     }
 
     Ok(finalized_actions)
 }
 
-fn table_property_enabled(metadata: &Metadata, key: &str) -> bool {
-    metadata
-        .configuration()
+fn table_property_enabled(configuration: &HashMap<String, String>, key: &str) -> bool {
+    configuration
         .get(key)
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
@@ -831,30 +1092,16 @@ fn protocol_supports_legacy_change_data_feed(protocol: &crate::spec::Protocol) -
     matches!(protocol.min_writer_version(), 4..=6)
 }
 
-fn protocol_has_writer_feature(protocol: &crate::spec::Protocol, feature: &TableFeature) -> bool {
-    protocol.min_writer_version() >= 7 && protocol.has_writer_feature(feature)
-}
-
-fn protocol_has_reader_writer_feature(
-    protocol: &crate::spec::Protocol,
-    feature: &TableFeature,
-) -> bool {
-    protocol.min_reader_version() >= 3
-        && protocol.min_writer_version() >= 7
-        && protocol.has_reader_feature(feature)
-        && protocol.has_writer_feature(feature)
-}
-
-fn validate_deletion_vector_add_stats(actions: &[Action]) -> DeltaResult<()> {
+fn validate_deletion_vector_add_stats(actions: &[CommitAction]) -> DeltaResult<()> {
     for (add, deletion_vector) in actions.iter().filter_map(|action| match action {
-        Action::Add(add) => add
+        CommitAction::Add(add) => add
             .deletion_vector
             .as_ref()
             .map(|deletion_vector| (add, deletion_vector)),
         _ => None,
     }) {
-        let stats = add
-            .get_stats()
+        let num_records = add
+            .num_records()
             .map_err(|error| {
                 DeltaError::generic(format!(
                     "Add action `{}` with a deletion vector has invalid stats.numRecords: {error}",
@@ -867,10 +1114,10 @@ fn validate_deletion_vector_add_stats(actions: &[Action]) -> DeltaResult<()> {
                     add.path
                 ))
             })?;
-        if stats.num_records < 0 {
+        if num_records < 0 {
             return Err(DeltaError::generic(format!(
                 "Add action `{}` with a deletion vector has negative stats.numRecords: {}",
-                add.path, stats.num_records
+                add.path, num_records
             )));
         }
         if deletion_vector.cardinality < 0 {
@@ -879,72 +1126,129 @@ fn validate_deletion_vector_add_stats(actions: &[Action]) -> DeltaResult<()> {
                 add.path, deletion_vector.cardinality
             )));
         }
-        if deletion_vector.cardinality > stats.num_records {
+        if deletion_vector.cardinality > num_records {
             return Err(DeltaError::generic(format!(
                 "Add action `{}` has deletion vector cardinality {} greater than stats.numRecords {}",
-                add.path, deletion_vector.cardinality, stats.num_records
+                add.path, deletion_vector.cardinality, num_records
             )));
         }
     }
     Ok(())
 }
 
-fn validate_effective_commit_target(
+fn validate_pre_mutation(
     read_snapshot: Option<&Arc<DeltaSnapshot>>,
     actions: &[CommitAction],
-) -> DeltaResult<()> {
-    let actions_as_actions = actions
-        .iter()
-        .cloned()
-        .map(Action::from)
-        .collect::<Vec<_>>();
-    let (protocol, metadata) = resolve_effective_protocol_and_metadata(
-        read_snapshot.map(|snapshot| snapshot.protocol()),
-        read_snapshot.map(|snapshot| snapshot.metadata()),
-        &actions_as_actions,
-    )
-    .ok_or_else(|| {
-        DeltaError::generic("Cannot validate commit without effective protocol and metadata")
-    })?;
-
-    PROTOCOL.can_write_to_protocol(&protocol)?;
+    protocol: &Protocol,
+    metadata: &Metadata,
+    operation: &DeltaOperation,
+) -> DeltaResult<clustering::ClusteringCommitPlan> {
+    PROTOCOL.can_write_to_protocol(protocol)?;
+    if read_snapshot.is_some_and(|snapshot| !snapshot.protocol().is_catalog_managed())
+        && protocol.is_catalog_managed()
+    {
+        return Err(DeltaError::Unsupported(
+            "Upgrading an existing Delta table to catalogManaged is not supported".to_string(),
+        ));
+    }
     let schema = metadata.parse_schema()?;
-    PROTOCOL.check_can_write_timestamp_ntz_to_protocol(&protocol, &schema)?;
-    PROTOCOL.check_can_write_variant_to_protocol(&protocol, &schema)?;
+    PROTOCOL.check_can_write_timestamp_ntz_to_protocol(protocol, &schema)?;
+    PROTOCOL.check_can_write_variant_to_protocol(protocol, &schema)?;
     PROTOCOL.check_can_write_variant_shredding_to_protocol(
-        &protocol,
-        table_property_enabled(&metadata, "delta.enableVariantShredding"),
+        protocol,
+        table_property_enabled(metadata.configuration(), "delta.enableVariantShredding"),
     )?;
 
-    if actions_as_actions
+    if actions
         .iter()
-        .any(|action| matches!(action, Action::DomainMetadata(_)))
-        && !protocol_has_writer_feature(&protocol, &TableFeature::DomainMetadata)
+        .any(|action| matches!(action, CommitAction::DomainMetadata(_)))
+        && !protocol.supports_domain_metadata()
     {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into());
     }
 
-    if actions_as_actions
-        .iter()
-        .any(|action| matches!(action, Action::Cdc(_)))
-        && !protocol_supports_legacy_change_data_feed(&protocol)
-        && !protocol_has_writer_feature(&protocol, &TableFeature::ChangeDataFeed)
+    row_tracking::validate_row_tracking(read_snapshot, protocol, metadata, &schema, operation)?;
+    row_tracking::validate_untracked_files_removed(read_snapshot, actions, protocol, metadata)?;
+    row_tracking::validate_no_manual_row_tracking_domain(actions)?;
+
+    let existing_schema = read_snapshot
+        .map(|snapshot| snapshot.metadata().parse_schema())
+        .transpose()?;
+    let existing_ctx = read_snapshot.map(|snapshot| ExistingClusteringContext {
+        protocol: snapshot.protocol(),
+        domain_metadata: snapshot.domain_metadata(),
+        schema: existing_schema
+            .as_ref()
+            .map(|schema| (schema, snapshot.effective_column_mapping_mode())),
+    });
+    clustering::plan_clustering_commit(
+        existing_ctx.as_ref(),
+        actions,
+        protocol,
+        metadata,
+        &schema,
+        operation,
+    )
+}
+
+fn validate_final_actions(
+    read_snapshot: Option<&Arc<DeltaSnapshot>>,
+    actions: &[CommitAction],
+    protocol: &Protocol,
+    metadata: &Metadata,
+) -> DeltaResult<()> {
+    let mut seen_domains = HashSet::new();
+    let mut has_cdc = false;
+    let mut has_cdc_data_change = false;
+    let mut has_deletion_vector = false;
+    let mut has_add_deletion_vector = false;
+    for action in actions {
+        match action {
+            CommitAction::DomainMetadata(domain) => {
+                if !protocol.supports_domain_metadata() {
+                    return Err(TransactionError::TableFeaturesRequired(
+                        TableFeature::DomainMetadata,
+                    )
+                    .into());
+                }
+                if !seen_domains.insert(domain.domain.as_str()) {
+                    return Err(DeltaError::generic(format!(
+                        "Commit contains duplicate domainMetadata actions for domain `{}`",
+                        domain.domain
+                    )));
+                }
+            }
+            CommitAction::Cdc(cdc) => {
+                has_cdc = true;
+                if cdc.data_change {
+                    has_cdc_data_change = true;
+                }
+            }
+            CommitAction::Add(add) if add.deletion_vector.is_some() => {
+                has_deletion_vector = true;
+                has_add_deletion_vector = true;
+            }
+            CommitAction::Remove(remove) if remove.deletion_vector.is_some() => {
+                has_deletion_vector = true;
+            }
+            _ => {}
+        }
+    }
+
+    if has_cdc
+        && !protocol_supports_legacy_change_data_feed(protocol)
+        && !protocol.supports_writer_feature(&TableFeature::ChangeDataFeed)
     {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::ChangeDataFeed).into());
     }
 
-    if actions_as_actions.iter().any(|action| match action {
-        Action::Add(add) => add.deletion_vector.is_some(),
-        Action::Remove(remove) => remove.deletion_vector.is_some(),
-        _ => false,
-    }) && !protocol_has_reader_writer_feature(&protocol, &TableFeature::DeletionVectors)
+    if has_deletion_vector
+        && !protocol.supports_reader_writer_feature(&TableFeature::DeletionVectors)
     {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::DeletionVectors).into());
     }
-    if !table_property_enabled(&metadata, "delta.enableDeletionVectors")
-        && actions_as_actions
-            .iter()
-            .any(|action| matches!(action, Action::Add(add) if add.deletion_vector.is_some()))
+    if !table_property_enabled(metadata.configuration(), "delta.enableDeletionVectors")
+        && has_add_deletion_vector
     {
         let existing_deletion_vectors: HashSet<_> = read_snapshot
             .into_iter()
@@ -952,8 +1256,8 @@ fn validate_effective_commit_target(
             .filter(|add| add.deletion_vector.is_some())
             .map(|add| logical_file_key(&add.path, add.deletion_vector.as_ref()))
             .collect();
-        let creates_deletion_vector = actions_as_actions.iter().any(|action| match action {
-            Action::Add(add) if add.deletion_vector.is_some() => !existing_deletion_vectors
+        let creates_deletion_vector = actions.iter().any(|action| match action {
+            CommitAction::Add(add) if add.deletion_vector.is_some() => !existing_deletion_vectors
                 .contains(&logical_file_key(&add.path, add.deletion_vector.as_ref())),
             _ => false,
         });
@@ -963,11 +1267,11 @@ fn validate_effective_commit_target(
             ));
         }
     }
-    validate_deletion_vector_add_stats(&actions_as_actions)?;
+    validate_deletion_vector_add_stats(actions)?;
 
-    if table_property_enabled(&metadata, "delta.enableChangeDataFeed") {
-        if !protocol_supports_legacy_change_data_feed(&protocol)
-            && !protocol_has_writer_feature(&protocol, &TableFeature::ChangeDataFeed)
+    if table_property_enabled(metadata.configuration(), "delta.enableChangeDataFeed") {
+        if !protocol_supports_legacy_change_data_feed(protocol)
+            && !protocol.supports_writer_feature(&TableFeature::ChangeDataFeed)
         {
             return Err(
                 TransactionError::TableFeaturesRequired(TableFeature::ChangeDataFeed).into(),
@@ -976,34 +1280,16 @@ fn validate_effective_commit_target(
         crate::change_data_feed::validate_schema(&metadata.parse_schema_arrow()?)
             .map_err(|error| DeltaError::generic(error.to_string()))?;
     }
-    if actions_as_actions
-        .iter()
-        .any(|action| matches!(action, Action::Cdc(cdc) if cdc.data_change))
-    {
+    if has_cdc_data_change {
         return Err(DeltaError::generic(
             "CDC actions must have dataChange=false",
         ));
     }
 
-    if table_property_enabled(&metadata, "delta.enableDeletionVectors")
-        && !protocol_has_reader_writer_feature(&protocol, &TableFeature::DeletionVectors)
+    if table_property_enabled(metadata.configuration(), "delta.enableDeletionVectors")
+        && !protocol.supports_reader_writer_feature(&TableFeature::DeletionVectors)
     {
         return Err(TransactionError::TableFeaturesRequired(TableFeature::DeletionVectors).into());
-    }
-
-    // TODO(row-tracking-writes): We still rely on commit-time protocol rejection for tables that
-    // advertise rowTracking/domainMetadata. When row-tracking writes are implemented, this needs
-    // to grow into explicit validation of baseRowId/defaultRowCommitVersion assignment.
-    let row_tracking_requested = table_property_enabled(&metadata, "delta.enableRowTracking")
-        || table_property_enabled(&metadata, "delta.rowTrackingSuspended");
-    if row_tracking_requested && !protocol_has_writer_feature(&protocol, &TableFeature::RowTracking)
-    {
-        return Err(TransactionError::TableFeaturesRequired(TableFeature::RowTracking).into());
-    }
-    if row_tracking_requested
-        && !protocol_has_writer_feature(&protocol, &TableFeature::DomainMetadata)
-    {
-        return Err(TransactionError::TableFeaturesRequired(TableFeature::DomainMetadata).into());
     }
 
     Ok(())
@@ -1042,6 +1328,7 @@ pub struct CommitProperties {
     pub(crate) operation_metrics: OperationMetrics,
     pub(crate) app_transaction: Vec<Transaction>,
     pub(crate) user_metadata: Option<String>,
+    pub(crate) reads_target_table: bool,
     max_retries: usize,
     create_checkpoint: bool,
     cleanup_expired_logs: Option<bool>,
@@ -1054,6 +1341,7 @@ impl Default for CommitProperties {
             operation_metrics: Default::default(),
             app_transaction: Vec::new(),
             user_metadata: None,
+            reads_target_table: false,
             max_retries: DEFAULT_RETRIES,
             create_checkpoint: true,
             cleanup_expired_logs: None,
@@ -1081,6 +1369,20 @@ impl CommitProperties {
     pub(crate) fn with_user_metadata(mut self, user_metadata: Option<String>) -> Self {
         self.user_metadata = user_metadata;
         self
+    }
+
+    /// Record whether the committing statement read its own target table at the current snapshot.
+    pub(crate) fn with_reads_target_table(mut self, reads_target_table: bool) -> Self {
+        self.reads_target_table = reads_target_table;
+        self
+    }
+
+    pub(crate) fn max_retries(&self) -> usize {
+        self.max_retries
+    }
+
+    pub(crate) fn create_checkpoint(&self) -> bool {
+        self.create_checkpoint
     }
 }
 
@@ -1137,6 +1439,7 @@ impl From<CommitProperties> for CommitBuilder {
             }),
             app_transaction: value.app_transaction,
             user_metadata: value.user_metadata,
+            reads_target_table: value.reads_target_table,
             ..Default::default()
         }
     }
@@ -1149,6 +1452,7 @@ pub struct CommitBuilder {
     operation_metrics: OperationMetrics,
     app_transaction: Vec<Transaction>,
     user_metadata: Option<String>,
+    reads_target_table: bool,
     max_retries: usize,
     post_commit_hook: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
@@ -1163,6 +1467,7 @@ impl Default for CommitBuilder {
             operation_metrics: OperationMetrics::default(),
             app_transaction: Vec::new(),
             user_metadata: None,
+            reads_target_table: false,
             max_retries: DEFAULT_RETRIES,
             post_commit_hook: None,
             post_commit_hook_handler: None,
@@ -1228,6 +1533,7 @@ impl CommitBuilder {
             self.operation_metrics,
             self.app_transaction,
             self.user_metadata,
+            self.reads_target_table,
         );
         PreCommit {
             log_store,
@@ -1301,11 +1607,15 @@ impl PreCommit {
     pub fn into_staged_commit_future_with_catalog_latest_version(
         self,
         latest_catalog_version: i64,
+        catalog_managed_commits: Option<CatalogManagedCommitSet>,
     ) -> BoxFuture<'static, DeltaResult<CatalogManagedStagedCommit>> {
         Box::pin(async move {
             self.into_prepared_commit_future()
                 .await?
-                .into_staged_commit_future_with_catalog_latest_version(latest_catalog_version)
+                .into_staged_commit_future_with_catalog_latest_version(
+                    latest_catalog_version,
+                    catalog_managed_commits,
+                )
                 .await
         })
     }
@@ -1418,14 +1728,8 @@ impl std::future::IntoFuture for PreparedCommit {
 
                             let metadata_compatible =
                                 creation_metadata.as_ref().is_none_or(|txn| {
-                                    txn.parse_schema()
-                                        .ok()
-                                        .zip(snapshot.metadata().parse_schema().ok())
-                                        .is_some_and(|(left, right)| left == right)
-                                        && txn.partition_columns()
-                                            == snapshot.metadata().partition_columns()
-                                        && txn.configuration()
-                                            == snapshot.metadata().configuration()
+                                    create_metadata_matches(txn, snapshot.metadata(), false)
+                                        .unwrap_or(false)
                                 });
                             if !metadata_compatible {
                                 return Err(TransactionError::CommitConflict(
@@ -1433,6 +1737,9 @@ impl std::future::IntoFuture for PreparedCommit {
                                 )
                                 .into());
                             }
+
+                            check_creation_domain_metadata_conflicts(snapshot, &local_actions)
+                                .map_err(TransactionError::CommitConflict)?;
 
                             if !creation_actions_stripped
                                 && local_actions.iter().any(|action| {
@@ -1473,6 +1780,11 @@ impl std::future::IntoFuture for PreparedCommit {
                                 this.log_store.name()
                             );
                             // Need to check for conflicts with each version between the read_snapshot and the latest
+                            let transaction_info = TransactionInfo::try_new(
+                                snapshot,
+                                &local_actions,
+                                this.data.operation.read_whole_table(),
+                            )?;
                             for v in (snapshot.version() + 1)..=latest_version {
                                 let summary = WinningCommitSummary::try_new(
                                     this.log_store.as_ref(),
@@ -1480,23 +1792,13 @@ impl std::future::IntoFuture for PreparedCommit {
                                     v,
                                 )
                                 .await?;
-                                let transaction_info = TransactionInfo::try_new(
+                                check_winning_commit_conflicts(
                                     snapshot,
+                                    &transaction_info,
                                     &local_actions,
-                                    this.data.operation.read_whole_table(),
-                                )?;
-                                let conflict_checker = ConflictChecker::new(
-                                    transaction_info,
+                                    &this.data.operation,
                                     summary,
-                                    Some(&this.data.operation),
-                                );
-
-                                match conflict_checker.check_conflicts() {
-                                    Ok(_) => {}
-                                    Err(err) => {
-                                        return Err(TransactionError::CommitConflict(err).into());
-                                    }
-                                }
+                                )?;
                             }
                             // Update snapshot to latest version after successful conflict check
                             if let Some(snapshot) = &mut read_snapshot {
@@ -1508,17 +1810,29 @@ impl std::future::IntoFuture for PreparedCommit {
                     }
                 }
                 let version: i64 = latest_version.map(|v| v + 1).unwrap_or(0);
-                let previous_commit_timestamp =
-                    previous_effective_commit_timestamp(&this.log_store, read_snapshot.as_ref())
-                        .await?;
-                let finalized_actions = finalize_attempt_actions(
+                // The commits of a table with the catalog-managed protocol are ratified by the
+                // catalog, and only version 0 of such a table is written to the file system.
+                // A later version written to the file system cannot add the protocol either,
+                // since only the catalog can manage the table.
+                if version > 0
+                    && (read_snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.protocol().is_catalog_managed())
+                        || CommitData::actions_enable_catalog_managed(&local_actions))
+                {
+                    return Err(DeltaError::generic(format!(
+                        "version {version} of a catalog-managed Delta table must be committed to the catalog"
+                    )));
+                }
+                let finalized_actions = finalize_attempt(
+                    &this.log_store,
                     &local_actions,
                     read_snapshot.as_ref(),
+                    None,
                     version,
-                    previous_commit_timestamp,
-                    Utc::now().timestamp_millis(),
-                )?;
-                validate_effective_commit_target(read_snapshot.as_ref(), &finalized_actions)?;
+                    &this.data.operation,
+                )
+                .await?;
                 let commit_or_bytes =
                     prepare_commit_or_bytes(&this.log_store, this.operation_id, &finalized_actions)
                         .await?;
@@ -1584,53 +1898,58 @@ impl PreparedCommit {
     pub fn into_staged_commit_future_with_catalog_latest_version(
         self,
         latest_catalog_version: i64,
+        catalog_managed_commits: Option<CatalogManagedCommitSet>,
     ) -> BoxFuture<'static, DeltaResult<CatalogManagedStagedCommit>> {
-        self.into_staged_commit_future_inner(latest_catalog_version)
+        self.into_staged_commit_future_inner(latest_catalog_version, catalog_managed_commits)
     }
 
     fn into_staged_commit_future_inner(
         self,
         latest_catalog_version: i64,
+        catalog_managed_commits: Option<CatalogManagedCommitSet>,
     ) -> BoxFuture<'static, DeltaResult<CatalogManagedStagedCommit>> {
         let this = self;
 
         Box::pin(async move {
             let local_actions: Vec<_> = this.data.actions.to_vec();
 
-            let read_snapshot: Option<Arc<DeltaSnapshot>> = this.table_data.clone();
-            let latest_version = if latest_catalog_version >= 0 {
-                let Some(snapshot) = &read_snapshot else {
+            let read_snapshot: Arc<DeltaSnapshot> = this.table_data.ok_or_else(|| {
+                DeltaError::generic("catalog-managed Delta commit requires a base snapshot")
+            })?;
+            let base_version = if latest_catalog_version >= 0 {
+                if read_snapshot.version() != latest_catalog_version {
                     return Err(DeltaError::generic(format!(
-                        "catalog-managed Delta commit requires a snapshot at the catalog latest version {latest_catalog_version}"
-                    )));
-                };
-                if snapshot.version() != latest_catalog_version {
-                    return Err(DeltaError::generic(format!(
-                        "catalog-managed Delta commit was prepared from snapshot version {}, but the catalog latest ratified version is {latest_catalog_version}",
-                        snapshot.version()
+                        "catalog-managed Delta commit was prepared from snapshot version {}, \
+                         but the catalog latest ratified version is {latest_catalog_version}",
+                        read_snapshot.version()
                     )));
                 }
-                Some(latest_catalog_version)
+                latest_catalog_version
             } else {
-                read_snapshot.as_ref().map(|snapshot| snapshot.version())
+                read_snapshot.version()
             };
 
-            let version = latest_version.map(|v| v + 1).unwrap_or(0);
-            let previous_commit_timestamp =
-                previous_effective_commit_timestamp(&this.log_store, read_snapshot.as_ref())
-                    .await?;
-            let mut finalized_actions = finalize_attempt_actions(
+            let version = base_version.checked_add(1).ok_or_else(|| {
+                DeltaError::generic(format!("Delta table version overflow: {base_version}"))
+            })?;
+            if version <= 0 {
+                return Err(DeltaError::generic(format!(
+                    "catalog-managed staged Delta commit requires version >= 1, got {version}"
+                )));
+            }
+            let mut finalized_actions = finalize_attempt(
+                &this.log_store,
                 &local_actions,
-                read_snapshot.as_ref(),
+                Some(&read_snapshot),
+                catalog_managed_commits.as_ref(),
                 version,
-                previous_commit_timestamp,
-                Utc::now().timestamp_millis(),
-            )?;
-            validate_effective_commit_target(read_snapshot.as_ref(), &finalized_actions)?;
+                &this.data.operation,
+            )
+            .await?;
 
             let txn_id = Uuid::new_v4().to_string();
             let in_commit_timestamp = {
-                let commit_info = finalized_commit_info(&mut finalized_actions);
+                let commit_info = finalized_commit_info(&mut finalized_actions)?;
                 commit_info
                     .info
                     .entry("txnId".to_string())
@@ -1651,11 +1970,22 @@ impl PreparedCommit {
                 .unwrap_or(staged_path.as_ref())
                 .to_string();
             let log_bytes = actions_to_log_bytes(&finalized_actions)?;
+            let mut metadata = None;
+            let mut protocol = None;
+            let mut domain_metadata = Vec::new();
+            for action in finalized_actions {
+                match action {
+                    CommitAction::Metadata(action) => metadata = Some(action),
+                    CommitAction::Protocol(action) => protocol = Some(action),
+                    CommitAction::DomainMetadata(domain) => domain_metadata.push(domain),
+                    _ => {}
+                }
+            }
             let object_store = this.log_store.object_store(Some(this.operation_id));
             object_store
                 .put_opts(
                     &staged_path,
-                    log_bytes.into(),
+                    log_bytes.clone().into(),
                     PutOptions {
                         mode: PutMode::Create,
                         ..Default::default()
@@ -1671,10 +2001,109 @@ impl PreparedCommit {
                 file_modification_timestamp: meta.last_modified.timestamp_millis(),
                 in_commit_timestamp,
                 staged_path,
-                metrics: CommitMetrics { num_retries: 0 },
+                log_bytes,
+                metadata,
+                protocol,
+                domain_metadata,
+                metrics: Metrics::default(),
             })
         })
     }
+}
+
+/// Fails if a winning commit added files while this commit transitions row tracking from
+/// inactive (unsupported, suspended, or disabled) to enabled, or introduces the `rowTracking`
+/// writer feature without suspending it. Such a commit removes the files of the table that it
+/// read and assigns row IDs to the files it adds, so a concurrently added file could stay in the
+/// table without row IDs.
+fn check_row_tracking_concurrent_append(
+    read_snapshot: &DeltaSnapshot,
+    actions: &[CommitAction],
+    winning_commit: &WinningCommitSummary,
+) -> Result<(), CommitConflictError> {
+    let is_active = |protocol: &Protocol, metadata: &Metadata| {
+        let configuration = metadata.configuration();
+        protocol.supports_writer_feature(&TableFeature::RowTracking)
+            && row_tracking_enabled(configuration)
+            && !row_tracking_suspended(configuration)
+    };
+    if is_active(read_snapshot.protocol(), read_snapshot.metadata()) {
+        return Ok(());
+    }
+    let Some((protocol, metadata)) =
+        effective_protocol_and_metadata_for_commit(actions, Some(read_snapshot))
+    else {
+        return Ok(());
+    };
+    let enabling_row_tracking = is_active(protocol, metadata)
+        || (!read_snapshot
+            .protocol()
+            .supports_writer_feature(&TableFeature::RowTracking)
+            && protocol.supports_writer_feature(&TableFeature::RowTracking)
+            && !row_tracking_suspended(metadata.configuration()));
+    if enabling_row_tracking && !winning_commit.added_files().is_empty() {
+        return Err(CommitConflictError::ConcurrentAppend);
+    }
+    Ok(())
+}
+
+/// Checks the transaction for conflicts against a winning commit summary.
+fn check_winning_commit_conflicts(
+    read_snapshot: &DeltaSnapshot,
+    transaction_info: &TransactionInfo<'_>,
+    actions: &[CommitAction],
+    operation: &DeltaOperation,
+    summary: WinningCommitSummary,
+) -> Result<(), TransactionError> {
+    check_row_tracking_concurrent_append(read_snapshot, actions, &summary)
+        .map_err(TransactionError::CommitConflict)?;
+    ConflictChecker::new(transaction_info, summary, Some(operation))
+        .check_conflicts()
+        .map_err(TransactionError::CommitConflict)
+}
+
+/// Checks the transaction against the commits that the catalog ratified after the read
+/// snapshot of the transaction, up to `latest_version`. A commit that is not published yet
+/// is read from its staged commit file in `commits`.
+pub(crate) async fn check_catalog_managed_commit_conflicts(
+    log_store: &LogStoreRef,
+    read_snapshot: &DeltaSnapshot,
+    commits: Option<&CatalogManagedCommitSet>,
+    latest_version: i64,
+    actions: &[CommitAction],
+    operation: &DeltaOperation,
+) -> DeltaResult<()> {
+    let store = log_store.object_store(None);
+    let transaction_info =
+        TransactionInfo::try_new(read_snapshot, actions, operation.read_whole_table())?;
+    let Some(start_version) = read_snapshot.version().checked_add(1) else {
+        return Ok(());
+    };
+    for version in start_version..=latest_version {
+        let published_path = commit_path(version);
+        let staged_path = commits
+            .and_then(|commits| commits.commit_path(version))
+            .filter(|path| *path != published_path);
+        let bytes = match staged_path {
+            Some(path) => match store.get(&path).await {
+                Ok(result) => result.bytes().await?,
+                Err(ObjectStoreError::NotFound { .. }) => {
+                    store.get(&published_path).await?.bytes().await?
+                }
+                Err(err) => return Err(err.into()),
+            },
+            None => store.get(&published_path).await?.bytes().await?,
+        };
+        let summary = WinningCommitSummary::try_from_bytes(version, &bytes)?;
+        check_winning_commit_conflicts(
+            read_snapshot,
+            &transaction_info,
+            actions,
+            operation,
+            summary,
+        )?;
+    }
+    Ok(())
 }
 
 /// Represents items for the post commit hook
@@ -1691,6 +2120,19 @@ pub struct PostCommit {
     metrics: CommitMetrics,
 }
 
+fn apply_domain_metadata_actions(
+    domain_map: &mut HashMap<String, crate::spec::DomainMetadata>,
+    commit_domains: Vec<crate::spec::DomainMetadata>,
+) {
+    for dm in commit_domains {
+        if dm.removed {
+            domain_map.remove(&dm.domain);
+        } else {
+            domain_map.insert(dm.domain.clone(), dm);
+        }
+    }
+}
+
 impl PostCommit {
     /// Build a version checksum incrementally from the previous version's CRC and the
     /// current commit's actions, without requiring a full file list.
@@ -1699,62 +2141,25 @@ impl PostCommit {
     /// vectors in the commit). Falls back to [`Self::build_full_checksum_fallback`] when
     /// the previous CRC is missing, corrupt, or when a [`CommitAction::Remove`] action
     /// has no `size` field (which would otherwise produce an inaccurate `table_size_bytes`).
-    async fn build_incremental_checksum(&self) -> Option<VersionChecksum> {
+    async fn build_incremental_checksum(
+        &self,
+        post_commit_snapshot: Option<&DeltaSnapshot>,
+    ) -> Option<VersionChecksum> {
         let actions = &self.data.actions;
 
         // Resolve effective protocol and metadata from the commit actions directly.
-        let base_protocol = self.table_data.as_ref().map(|s| s.protocol());
-        let base_metadata = self.table_data.as_ref().map(|s| s.metadata());
-        let protocol = actions
-            .iter()
-            .rev()
-            .find_map(|a| match a {
-                CommitAction::Protocol(p) => Some(p.clone()),
-                _ => None,
-            })
-            .or_else(|| base_protocol.cloned());
-        let metadata = actions
-            .iter()
-            .rev()
-            .find_map(|a| match a {
-                CommitAction::Metadata(m) => Some(m.clone()),
-                _ => None,
-            })
-            .or_else(|| base_metadata.cloned());
-        let (protocol, metadata) = match (protocol, metadata) {
-            (Some(p), Some(m)) => (p, m),
-            _ => {
-                debug!(
-                    "Skipping incremental CRC for version {}: protocol or metadata not available",
-                    self.version
-                );
-                return None;
-            }
-        };
-
-        // Skip CRC if protocol has unsupported features.
-        if protocol
-            .reader_features()
-            .into_iter()
-            .flatten()
-            .chain(protocol.writer_features().into_iter().flatten())
-            .any(|feature| matches!(feature, TableFeature::Unknown))
-        {
+        let Some((protocol, metadata)) =
+            effective_protocol_and_metadata_for_commit(actions, self.table_data.as_deref())
+        else {
             debug!(
-                "Skipping incremental CRC for version {}: unknown table features",
+                "Skipping incremental CRC for version {}: protocol or metadata not available",
                 self.version
             );
             return None;
-        }
-        let reader_unsupported = PROTOCOL
-            .unsupported_reader_features(&protocol)
-            .map(|f| !f.is_empty())
-            .unwrap_or(true);
-        let writer_unsupported = PROTOCOL
-            .unsupported_writer_features(&protocol)
-            .map(|f| !f.is_empty())
-            .unwrap_or(true);
-        if reader_unsupported || writer_unsupported {
+        };
+
+        // Skip CRC if protocol has unsupported features.
+        if PROTOCOL.has_unsupported_features(protocol) {
             debug!(
                 "Skipping incremental CRC for version {}: unsupported protocol features",
                 self.version
@@ -1776,20 +2181,39 @@ impl PostCommit {
             return None;
         }
 
+        if self.version < 0 {
+            return None;
+        }
+
         // Compute delta from commit actions.
         let mut delta_num_files: i64 = 0;
         let mut delta_size_bytes: i64 = 0;
         for action in actions {
             match action {
                 CommitAction::Add(add) => {
+                    if add.size < 0 {
+                        debug!(
+                            "Skipping incremental CRC for version {}: negative Add.size ({})",
+                            self.version, add.size
+                        );
+                        return None;
+                    }
                     delta_num_files = delta_num_files.checked_add(1)?;
                     delta_size_bytes = delta_size_bytes.checked_add(add.size)?;
                 }
                 CommitAction::Remove(remove) => {
                     delta_num_files = delta_num_files.checked_sub(1)?;
                     match remove.size {
-                        Some(size) => {
+                        Some(size) if size >= 0 => {
                             delta_size_bytes = delta_size_bytes.checked_sub(size)?;
+                        }
+                        Some(size) => {
+                            debug!(
+                                "Incremental CRC: Remove action has negative size ({size}) at version {}; \
+                                 falling back to full-snapshot CRC computation",
+                                self.version
+                            );
+                            return self.build_full_checksum_fallback().await;
                         }
                         None => {
                             // Remove.size is optional per the Delta protocol; without it we
@@ -1825,12 +2249,25 @@ impl PostCommit {
 
         // For version 0 (table creation), we don't need a previous CRC.
         if self.version == 0 {
+            if delta_num_files < 0
+                || delta_size_bytes < 0
+                || (delta_num_files == 0 && delta_size_bytes != 0)
+            {
+                debug!(
+                    "Incremental CRC: invalid v0 totals (num_files={delta_num_files}, \
+                     table_size_bytes={delta_size_bytes}); falling back to full-snapshot CRC computation"
+                );
+                return self.build_full_checksum_fallback().await;
+            }
             let mut set_transactions = commit_txns;
             set_transactions
                 .sort_by(|a, b| a.app_id.cmp(&b.app_id).then(a.version.cmp(&b.version)));
-            let mut domain_metadata: Vec<_> =
-                commit_domains.into_iter().filter(|d| !d.removed).collect();
-            domain_metadata.sort_by(|a, b| a.domain.cmp(&b.domain));
+            let mut domain_map = HashMap::new();
+            apply_domain_metadata_actions(&mut domain_map, commit_domains);
+            let domain_metadata = crate::spec::checksum::format_checksum_domain_metadata(
+                protocol,
+                domain_map.values(),
+            );
 
             return Some(VersionChecksum {
                 txn_id: self.data.version_checksum_txn_id(),
@@ -1840,7 +2277,7 @@ impl PostCommit {
                 num_protocol: 1,
                 in_commit_timestamp_opt: self.data.version_checksum_in_commit_timestamp(),
                 set_transactions: (!set_transactions.is_empty()).then_some(set_transactions),
-                domain_metadata: (!domain_metadata.is_empty()).then_some(domain_metadata),
+                domain_metadata,
                 metadata: metadata.clone(),
                 protocol: protocol.clone(),
                 file_size_histogram: None,
@@ -1849,7 +2286,7 @@ impl PostCommit {
         }
 
         // Read the previous version's CRC.
-        let prev_version = self.version - 1;
+        let prev_version = self.version.checked_sub(1)?;
         let store = self.log_store.object_store(None);
         let prev_crc_path = checksum_path(prev_version);
         let prev_crc_bytes = match store.get(&prev_crc_path).await {
@@ -1882,14 +2319,60 @@ impl PostCommit {
             }
         };
 
-        // Bail if previous CRC had deletion vectors (signalled by being skipped).
-        // This is defensive — if the prev CRC exists, it was valid at that version.
+        // Validate prev_checksum baseline invariants before applying incremental deltas.
+        let prev_has_invalid_totals = prev_checksum.num_files < 0
+            || prev_checksum.table_size_bytes < 0
+            || (prev_checksum.num_files == 0 && prev_checksum.table_size_bytes != 0);
+        let prev_has_invalid_counts =
+            prev_checksum.num_metadata != 1 || prev_checksum.num_protocol != 1;
+        let prev_has_unsupported_features =
+            PROTOCOL.has_unsupported_features(&prev_checksum.protocol);
+        let prev_has_dvs = prev_checksum
+            .all_files
+            .as_ref()
+            .is_some_and(|files| files.iter().any(|add| add.deletion_vector.is_some()));
+        let prev_mismatches_snapshot = self
+            .table_data
+            .as_deref()
+            .filter(|s| s.version() == prev_version)
+            .is_some_and(|prev_snapshot| {
+                prev_checksum.protocol != *prev_snapshot.protocol()
+                    || prev_checksum.metadata != *prev_snapshot.metadata()
+            });
+        if prev_has_invalid_totals
+            || prev_has_invalid_counts
+            || prev_has_unsupported_features
+            || prev_has_dvs
+            || prev_mismatches_snapshot
+        {
+            debug!(
+                "Incremental CRC: prev CRC at version {prev_version} failed baseline validation; \
+                 falling back to full-snapshot CRC computation"
+            );
+            return self.build_full_checksum_fallback().await;
+        }
 
-        // Compute new totals.
-        let num_files = prev_checksum.num_files.checked_add(delta_num_files)?;
-        let table_size_bytes = prev_checksum
-            .table_size_bytes
-            .checked_add(delta_size_bytes)?;
+        // Compute and validate post-delta totals.
+        let (Some(num_files), Some(table_size_bytes)) = (
+            prev_checksum.num_files.checked_add(delta_num_files),
+            prev_checksum.table_size_bytes.checked_add(delta_size_bytes),
+        ) else {
+            debug!(
+                "Incremental CRC: totals overflow at version {}; \
+                 falling back to full-snapshot CRC computation",
+                self.version
+            );
+            return self.build_full_checksum_fallback().await;
+        };
+        if num_files < 0 || table_size_bytes < 0 || (num_files == 0 && table_size_bytes != 0) {
+            debug!(
+                "Incremental CRC: invalid post-delta totals at version {} \
+                 (num_files={num_files}, table_size_bytes={table_size_bytes}); \
+                 falling back to full-snapshot CRC computation",
+                self.version
+            );
+            return self.build_full_checksum_fallback().await;
+        }
 
         // Merge set_transactions: previous + commit updates (commit wins by app_id).
         let mut txn_map: HashMap<String, Transaction> = prev_checksum
@@ -1904,22 +2387,51 @@ impl PostCommit {
         let mut set_transactions: Vec<Transaction> = txn_map.into_values().collect();
         set_transactions.sort_by(|a, b| a.app_id.cmp(&b.app_id).then(a.version.cmp(&b.version)));
 
-        // Merge domain metadata: previous + commit updates (commit wins, removed=true removes).
-        let mut domain_map: HashMap<String, crate::spec::DomainMetadata> = prev_checksum
+        // Merge domain metadata only when the previous baseline is known. Per PROTOCOL.md,
+        // `domainMetadata: None` in a CRC means it was omitted (not empty), so never synthesize
+        // an empty baseline on a domainMetadata-enabled protocol.
+        let domain_metadata = match prev_checksum
             .domain_metadata
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| (d.domain.clone(), d))
-            .collect();
-        for dm in commit_domains {
-            if dm.removed {
-                domain_map.remove(&dm.domain);
-            } else {
-                domain_map.insert(dm.domain.clone(), dm);
+            .map(crate::spec::checksum::parse_checksum_domain_metadata)
+        {
+            Some(Some(mut domain_map)) => {
+                apply_domain_metadata_actions(&mut domain_map, commit_domains);
+                crate::spec::checksum::format_checksum_domain_metadata(
+                    protocol,
+                    domain_map.values(),
+                )
             }
-        }
-        let mut domain_metadata: Vec<_> = domain_map.into_values().collect();
-        domain_metadata.sort_by(|a, b| a.domain.cmp(&b.domain));
+            None if !prev_checksum.protocol.may_have_domain_metadata() => {
+                let mut domain_map = HashMap::new();
+                apply_domain_metadata_actions(&mut domain_map, commit_domains);
+                crate::spec::checksum::format_checksum_domain_metadata(
+                    protocol,
+                    domain_map.values(),
+                )
+            }
+            Some(None) | None => {
+                if let Some(snapshot) = post_commit_snapshot.filter(|s| s.version() == self.version)
+                {
+                    crate::spec::checksum::format_checksum_domain_metadata(
+                        protocol,
+                        snapshot.domain_metadata().values(),
+                    )
+                } else if let Some(prev_snapshot) = self
+                    .table_data
+                    .as_deref()
+                    .filter(|s| s.version() == prev_version)
+                {
+                    let mut domain_map = prev_snapshot.domain_metadata().clone();
+                    apply_domain_metadata_actions(&mut domain_map, commit_domains);
+                    crate::spec::checksum::format_checksum_domain_metadata(
+                        protocol,
+                        domain_map.values(),
+                    )
+                } else {
+                    None
+                }
+            }
+        };
 
         Some(VersionChecksum {
             txn_id: self.data.version_checksum_txn_id(),
@@ -1929,7 +2441,7 @@ impl PostCommit {
             num_protocol: 1,
             in_commit_timestamp_opt: self.data.version_checksum_in_commit_timestamp(),
             set_transactions: (!set_transactions.is_empty()).then_some(set_transactions),
-            domain_metadata: (!domain_metadata.is_empty()).then_some(domain_metadata),
+            domain_metadata,
             metadata: metadata.clone(),
             protocol: protocol.clone(),
             file_size_histogram: None,
@@ -2025,23 +2537,19 @@ impl PostCommit {
         }
     }
 
-    async fn write_version_checksum_incremental(&self, operation_id: Uuid) {
-        // Check table property via snapshot or commit actions.
-        let write_checksum_enabled = if let Some(s) = self.table_data.as_ref() {
-            s.table_properties().write_checksum_file_enabled()
-        } else {
-            // New table creation: check the metadata action in the commit for the property.
-            self.data
-                .actions
-                .iter()
-                .find_map(|a| match a {
-                    CommitAction::Metadata(m) => {
-                        let props = crate::spec::TableProperties::from(m.configuration().iter());
-                        Some(props.write_checksum_file_enabled())
-                    }
-                    _ => None,
-                })
-                .unwrap_or(true) // Default: enabled for new tables.
+    async fn write_version_checksum_incremental(
+        &self,
+        operation_id: Uuid,
+        post_commit_snapshot: Option<&DeltaSnapshot>,
+    ) {
+        let write_checksum_enabled = match CommitAction::last_metadata(&self.data.actions) {
+            Some(metadata) => crate::spec::TableProperties::from(metadata.configuration().iter())
+                .write_checksum_file_enabled(),
+            None => self
+                .table_data
+                .as_deref()
+                .map(|snapshot| snapshot.table_properties().write_checksum_file_enabled())
+                .unwrap_or(true),
         };
         if !write_checksum_enabled {
             debug!(
@@ -2051,7 +2559,7 @@ impl PostCommit {
             return;
         }
 
-        let checksum = match self.build_incremental_checksum().await {
+        let checksum = match self.build_incremental_checksum(post_commit_snapshot).await {
             Some(c) => c,
             None => {
                 debug!(
@@ -2110,7 +2618,7 @@ impl PostCommit {
     }
 }
 
-fn should_create_checkpoint(version: i64, checkpoint_interval: i64) -> bool {
+pub(crate) fn should_create_checkpoint(version: i64, checkpoint_interval: i64) -> bool {
     version != 0 && version % checkpoint_interval == 0
 }
 
@@ -2122,6 +2630,11 @@ pub struct FinalizedCommit {
     /// error after the commit entry was durably written). The commit itself
     /// succeeded regardless.
     pub snapshot: Option<Arc<DeltaSnapshot>>,
+
+    /// The finalized version-0 table state when this commit created version 0 with
+    /// protocol, metadata, and an in-commit timestamp, built directly from the
+    /// committed actions without re-reading version 0 from storage.
+    pub created_commit: Option<DeltaCreatedVersion>,
 
     /// Metrics associated with the commit operation
     pub metrics: Metrics,
@@ -2136,7 +2649,54 @@ pub struct CatalogManagedStagedCommit {
     pub file_modification_timestamp: i64,
     pub in_commit_timestamp: i64,
     pub staged_path: object_store::path::Path,
-    pub metrics: CommitMetrics,
+    /// The exact serialized Delta log bytes written to `staged_path`, retained so
+    /// post-ratification publishing does not need to re-read them from storage.
+    pub log_bytes: Bytes,
+    /// The finalized metadata action of the commit, if any.
+    pub metadata: Option<Metadata>,
+    /// The finalized protocol action of the commit, if any.
+    pub protocol: Option<Protocol>,
+    /// The domain metadata actions of the commit, which the catalog tracks as well.
+    pub domain_metadata: Vec<crate::spec::DomainMetadata>,
+    pub metrics: Metrics,
+}
+
+fn created_commit_from_actions(
+    version: i64,
+    actions: &[CommitAction],
+) -> DeltaResult<Option<DeltaCreatedVersion>> {
+    if version != 0 {
+        return Ok(None);
+    }
+    let (protocol, metadata) = find_last_protocol_and_metadata(actions);
+    let in_commit_timestamp = actions.iter().find_map(|action| match action {
+        CommitAction::CommitInfo(info) => info.in_commit_timestamp,
+        _ => None,
+    });
+    let (Some(protocol), Some(metadata), Some(in_commit_timestamp)) =
+        (protocol, metadata, in_commit_timestamp)
+    else {
+        return Ok(None);
+    };
+    let row_id_high_water_mark = match actions.iter().rev().find_map(|action| match action {
+        CommitAction::DomainMetadata(domain)
+            if domain.domain == crate::spec::ROW_TRACKING_DOMAIN_NAME =>
+        {
+            Some(domain)
+        }
+        _ => None,
+    }) {
+        Some(domain) if !domain.removed => Some(crate::spec::parse_row_id_high_water_mark(domain)?),
+        _ => None,
+    };
+    let clustering_columns = clustering::clustering_columns_from_actions(actions)?;
+    Ok(Some(DeltaCreatedVersion {
+        protocol: crate::lake_source::delta_protocol_info(protocol),
+        metadata: crate::lake_source::delta_metadata_info(metadata),
+        in_commit_timestamp,
+        row_id_high_water_mark,
+        clustering_columns,
+    }))
 }
 impl std::future::IntoFuture for PostCommit {
     type Output = DeltaResult<FinalizedCommit>;
@@ -2188,7 +2748,7 @@ impl std::future::IntoFuture for PostCommit {
                 .and_then(|s| s.table_properties().log_compaction_interval())
                 .filter(|&interval| should_create_compaction(this.version, interval));
 
-            this.write_version_checksum_incremental(post_commit_operation_id)
+            this.write_version_checksum_incremental(post_commit_operation_id, state.as_deref())
                 .await;
 
             // --- Post-commit heavy work (checkpoint, cleanup, compaction) ---
@@ -2311,8 +2871,10 @@ impl std::future::IntoFuture for PostCommit {
                 );
             }
 
+            let created_commit = created_commit_from_actions(this.version, &this.data.actions)?;
             Ok(FinalizedCommit {
                 snapshot: state,
+                created_commit,
                 metrics: Metrics {
                     num_retries: this.metrics.num_retries,
                     new_checkpoint_created: checkpoint_created,
@@ -2350,7 +2912,8 @@ mod tests {
     use crate::spec::{
         Action, Add, CommitAction, CommitInfo, DataType, DeletionVectorDescriptor, DeltaError,
         DomainMetadata, LastCheckpointHint, Metadata, Protocol, Remove, SaveMode, StorageType,
-        StructField, StructType, TableFeature, VersionChecksum, checksum_path, commit_path,
+        StructField, StructType, TableFeature, VersionChecksum, WriteOverwriteScope, checksum_path,
+        commit_path, update_materialized_row_tracking_column_names,
     };
 
     fn test_log_store(store: Arc<dyn ObjectStore>) -> LogStoreRef {
@@ -2845,6 +3408,7 @@ mod tests {
                     mode: SaveMode::Append,
                     partition_by: None,
                     predicate: None,
+                    overwrite_scope: None,
                 },
             ),
             CommitCase::Overwrite => (
@@ -2853,6 +3417,7 @@ mod tests {
                     mode: SaveMode::Overwrite,
                     partition_by: None,
                     predicate: None,
+                    overwrite_scope: Some(WriteOverwriteScope::FullTable),
                 },
             ),
             CommitCase::Remove => (vec![remove], DeltaOperation::Delete { predicate: None }),
@@ -3084,11 +3649,13 @@ mod tests {
                     mode: SaveMode::Append,
                     partition_by: None,
                     predicate: None,
+                    overwrite_scope: None,
                 },
                 HashMap::new(),
                 OperationMetrics::default(),
                 vec![],
                 Some("competing writer".to_string()),
+                false,
             );
             let winner_bytes = actions_to_log_bytes(&winner.actions).unwrap();
             store.arm(CommitPutFault::Collision(winner_bytes.clone()), None);
@@ -3348,6 +3915,7 @@ mod tests {
                         mode: SaveMode::Overwrite,
                         partition_by: None,
                         predicate: Some("id = 1".to_string()),
+                        overwrite_scope: Some(WriteOverwriteScope::Partial),
                     },
                 ),
                 _ => (
@@ -3356,6 +3924,7 @@ mod tests {
                         mode: SaveMode::Append,
                         partition_by: None,
                         predicate: None,
+                        overwrite_scope: None,
                     },
                 ),
             };
@@ -3537,7 +4106,23 @@ mod tests {
         actions: &[CommitAction],
         expected_error: Option<&str>,
     ) {
-        let result = validate_effective_commit_target(read_snapshot, actions);
+        let result =
+            effective_protocol_and_metadata_for_commit(actions, read_snapshot.map(Arc::as_ref))
+                .ok_or_else(|| {
+                    DeltaError::generic(
+                        "Cannot validate commit without effective protocol and metadata",
+                    )
+                })
+                .and_then(|(protocol, metadata)| {
+                    validate_pre_mutation(
+                        read_snapshot,
+                        actions,
+                        protocol,
+                        metadata,
+                        &append_operation(),
+                    )?;
+                    validate_final_actions(read_snapshot, actions, protocol, metadata)
+                });
         if let Some(expected) = expected_error {
             assert!(
                 result.is_err(),
@@ -3638,6 +4223,7 @@ mod tests {
                     mode: SaveMode::Append,
                     partition_by: None,
                     predicate: None,
+                    overwrite_scope: None,
                 },
             )
             .await?;
@@ -3726,11 +4312,13 @@ mod tests {
                 mode: SaveMode::Append,
                 partition_by: None,
                 predicate: None,
+                overwrite_scope: None,
             },
             HashMap::new(),
             OperationMetrics::default(),
             vec![],
             None,
+            false,
         )
         .actions;
 
@@ -3779,8 +4367,8 @@ mod tests {
             ),
             (
                 "unknown reader feature",
-                TableFeature::Unknown,
-                Some(TableFeature::Unknown),
+                TableFeature::Unknown("mystery".to_string()),
+                Some(TableFeature::Unknown("mystery".to_string())),
             ),
         ];
 
@@ -3882,6 +4470,7 @@ mod tests {
                     mode: SaveMode::Append,
                     partition_by: None,
                     predicate: None,
+                    overwrite_scope: None,
                 },
             )
             .await;
@@ -3948,6 +4537,7 @@ mod tests {
                     mode: SaveMode::Append,
                     partition_by: None,
                     predicate: None,
+                    overwrite_scope: None,
                 },
             )
             .await;
@@ -4126,6 +4716,574 @@ mod tests {
             assert_effective_commit_validation(case, read_snapshot, &actions, expected_error);
         }
 
+        Ok(())
+    }
+
+    fn row_tracking_add(path: &str, num_records: i64) -> Add {
+        Add {
+            stats: Some(format!(r#"{{"numRecords":{num_records}}}"#)),
+            ..commit_test_add(path)
+        }
+    }
+
+    fn row_tracking_adds(actions: &[Action]) -> Vec<(&str, Option<i64>, Option<i64>)> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Add(add) => Some((
+                    add.path.as_str(),
+                    add.base_row_id,
+                    add.default_row_commit_version,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn row_tracking_high_water_mark(actions: &[Action]) -> Option<String> {
+        actions.iter().find_map(|action| match action {
+            Action::DomainMetadata(domain) if domain.domain == "delta.rowTracking" => {
+                assert!(!domain.removed);
+                Some(domain.configuration.clone())
+            }
+            _ => None,
+        })
+    }
+
+    async fn create_row_tracking_table(
+        log_store: &LogStoreRef,
+        configuration: &[(&str, &str)],
+        adds: Vec<Add>,
+    ) -> DeltaResult<FinalizedCommit> {
+        let mut config = configuration
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect::<HashMap<_, _>>();
+        let metadata = crate::schema::metadata_for_create_with_struct_type(
+            StructType::try_new([StructField::not_null("id", DataType::LONG)])?,
+            vec![],
+            0,
+            config.clone(),
+        )?;
+        let protocol = crate::schema::protocol_for_metadata(&metadata)?;
+        update_materialized_row_tracking_column_names(&protocol, None, &mut config);
+        let metadata = metadata.with_configuration(config);
+        let mut actions = vec![
+            CommitAction::Protocol(protocol.clone()),
+            CommitAction::Metadata(metadata.clone()),
+        ];
+        actions.extend(adds.into_iter().map(CommitAction::Add));
+        CommitBuilder::default()
+            .with_actions(actions)
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: "memory:///".to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await
+    }
+
+    fn append_operation() -> DeltaOperation {
+        DeltaOperation::Write {
+            mode: SaveMode::Append,
+            partition_by: None,
+            predicate: None,
+            overwrite_scope: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn row_tracking_requires_the_number_of_records() -> DeltaResult<()> {
+        let log_store = test_log_store(Arc::new(InMemory::new()));
+        let add = Add {
+            stats: None,
+            ..row_tracking_add("a", 1)
+        };
+        let result = create_row_tracking_table(
+            &log_store,
+            &[("delta.enableRowTracking", "true")],
+            vec![add],
+        )
+        .await;
+        let Err(error) = result else {
+            return Err(DeltaError::generic("expected an error"));
+        };
+        assert!(error.to_string().contains("stats.numRecords"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn row_tracking_is_enabled_by_an_overwrite_of_the_whole_table() -> DeltaResult<()> {
+        // An overwrite that replaces the table definition removes every file of the table,
+        // so no file is left without row IDs.
+        let log_store = test_log_store(Arc::new(InMemory::new()));
+        let created =
+            create_row_tracking_table(&log_store, &[], vec![row_tracking_add("a", 3)]).await?;
+        let metadata_only_snapshot = created.snapshot.as_ref().unwrap();
+        let snapshot = Arc::new(
+            DeltaSnapshot::try_new(log_store.as_ref(), Default::default(), None, None).await?,
+        );
+        let metadata = test_metadata(vec![
+            ("delta.enableRowTracking", "true"),
+            (
+                "delta.rowTracking.materializedRowIdColumnName",
+                "_row-id-col-x",
+            ),
+            (
+                "delta.rowTracking.materializedRowCommitVersionColumnName",
+                "_row-commit-version-col-x",
+            ),
+        ]);
+        let protocol = snapshot
+            .protocol()
+            .merge_upgrade_requirements(&crate::schema::protocol_for_metadata(&metadata)?);
+        let overwrite = DeltaOperation::Write {
+            mode: SaveMode::Overwrite,
+            partition_by: None,
+            predicate: None,
+            overwrite_scope: Some(WriteOverwriteScope::FullTable),
+        };
+        // A metadata-only snapshot (require_files = false) cannot prove active untracked files
+        // were removed and must be rejected.
+        let missing_files_err = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+                CommitAction::Remove(row_tracking_add("a", 3).into_remove(0)),
+                CommitAction::Add(row_tracking_add("b", 2)),
+            ])
+            .build(
+                Some(metadata_only_snapshot.clone()),
+                log_store.clone(),
+                overwrite.clone(),
+            )
+            .await
+            .err()
+            .ok_or_else(|| DeltaError::generic("expected require_files rejection"))?;
+        assert!(
+            missing_files_err
+                .to_string()
+                .contains("requires loaded active files"),
+            "{missing_files_err}"
+        );
+        // Omitting the Remove for an active untracked file must also be rejected even for an
+        // unconditional overwrite operation.
+        let unremoved_err = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+                CommitAction::Add(row_tracking_add("b", 2)),
+            ])
+            .build(Some(snapshot.clone()), log_store.clone(), overwrite.clone())
+            .await
+            .err()
+            .ok_or_else(|| DeltaError::generic("expected remaining untracked file rejection"))?;
+        assert!(
+            unremoved_err
+                .to_string()
+                .contains("active files without row tracking remain"),
+            "{unremoved_err}"
+        );
+
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol),
+                CommitAction::Metadata(metadata),
+                CommitAction::Remove(row_tracking_add("a", 3).into_remove(0)),
+                CommitAction::Add(row_tracking_add("b", 2)),
+            ])
+            .build(Some(snapshot), log_store.clone(), overwrite)
+            .await?;
+        let actions = read_commit_actions(&log_store, 1).await;
+        assert_eq!(row_tracking_adds(&actions), vec![("b", Some(0), Some(1))]);
+        assert_eq!(
+            row_tracking_high_water_mark(&actions).as_deref(),
+            Some(r#"{"rowIdHighWaterMark":1}"#)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn row_tracking_replace_with_data_assigns_row_ids_in_same_commit() -> DeltaResult<()> {
+        // A single-commit `Create { Overwrite }` enabling row tracking with data removes the old
+        // untracked files without baseRowId and assigns new row IDs starting from 0.
+        let log_store = test_log_store(Arc::new(InMemory::new()));
+        create_row_tracking_table(&log_store, &[], vec![row_tracking_add("a", 3)]).await?;
+        let snapshot = Arc::new(
+            DeltaSnapshot::try_new(log_store.as_ref(), Default::default(), None, None).await?,
+        );
+        let metadata = test_metadata(vec![
+            ("delta.enableRowTracking", "true"),
+            (
+                "delta.rowTracking.materializedRowIdColumnName",
+                "_row-id-col-x",
+            ),
+            (
+                "delta.rowTracking.materializedRowCommitVersionColumnName",
+                "_row-commit-version-col-x",
+            ),
+        ]);
+        let protocol = snapshot
+            .protocol()
+            .merge_upgrade_requirements(&crate::schema::protocol_for_metadata(&metadata)?);
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+                CommitAction::Remove(row_tracking_add("a", 3).into_remove(0)),
+                CommitAction::Add(row_tracking_add("b", 2)),
+            ])
+            .build(
+                Some(snapshot),
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::Overwrite,
+                    location: "memory:///".to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await?;
+        let actions = read_commit_actions(&log_store, 1).await;
+        assert_eq!(row_tracking_adds(&actions), vec![("b", Some(0), Some(1))]);
+        let removes: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Remove(remove) => Some((remove.path.as_str(), remove.base_row_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(removes, vec![("a", None)]);
+        assert_eq!(
+            row_tracking_high_water_mark(&actions).as_deref(),
+            Some(r#"{"rowIdHighWaterMark":1}"#)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn row_tracking_enabled_by_an_overwrite_conflicts_with_concurrently_added_files()
+    -> DeltaResult<()> {
+        // The overwrite removes the files that it read, so a file that a concurrent commit
+        // appended would stay in a table with row tracking enabled, without row IDs.
+        let log_store = test_log_store(Arc::new(InMemory::new()));
+        create_row_tracking_table(&log_store, &[], vec![row_tracking_add("a", 3)]).await?;
+        let read_snapshot = Some(Arc::new(
+            DeltaSnapshot::try_new(log_store.as_ref(), Default::default(), None, None).await?,
+        ));
+        CommitBuilder::default()
+            .with_actions(vec![CommitAction::Add(row_tracking_add("b", 1))])
+            .build(read_snapshot.clone(), log_store.clone(), append_operation())
+            .await?;
+
+        let metadata = test_metadata(vec![
+            ("delta.enableRowTracking", "true"),
+            (
+                "delta.rowTracking.materializedRowIdColumnName",
+                "_row-id-col-x",
+            ),
+            (
+                "delta.rowTracking.materializedRowCommitVersionColumnName",
+                "_row-commit-version-col-x",
+            ),
+        ]);
+        let snapshot = read_snapshot.as_ref().unwrap();
+        let protocol = snapshot
+            .protocol()
+            .merge_upgrade_requirements(&crate::schema::protocol_for_metadata(&metadata)?);
+        let overwrite = DeltaOperation::Write {
+            mode: SaveMode::Overwrite,
+            partition_by: None,
+            predicate: None,
+            overwrite_scope: Some(WriteOverwriteScope::FullTable),
+        };
+        let overwrite_actions = |metadata: Option<Metadata>| {
+            metadata
+                .into_iter()
+                .flat_map(|metadata| {
+                    [
+                        CommitAction::Protocol(protocol.clone()),
+                        CommitAction::Metadata(metadata),
+                    ]
+                })
+                .chain([
+                    CommitAction::Remove(row_tracking_add("a", 3).into_remove(0)),
+                    CommitAction::Add(row_tracking_add("c", 2)),
+                ])
+                .collect::<Vec<_>>()
+        };
+        let is_concurrent_append = |result: &DeltaResult<()>| {
+            matches!(
+                result,
+                Err(DeltaError::Transaction(TransactionError::CommitConflict(
+                    CommitConflictError::ConcurrentAppend
+                )))
+            )
+        };
+
+        // The catalog rebase checks the commits that the catalog ratified after the read
+        // snapshot.
+        let result = check_catalog_managed_commit_conflicts(
+            &log_store,
+            snapshot,
+            None,
+            1,
+            &overwrite_actions(Some(metadata.clone())),
+            &overwrite,
+        )
+        .await;
+        assert!(is_concurrent_append(&result), "{result:?}");
+
+        // An overwrite that does not enable row tracking keeps its isolation.
+        check_catalog_managed_commit_conflicts(
+            &log_store,
+            snapshot,
+            None,
+            1,
+            &overwrite_actions(None),
+            &overwrite,
+        )
+        .await?;
+
+        // A commit to the file system that is not a blind append is not retried after
+        // another commit wins, so it cannot keep the concurrently added file either.
+        let result = CommitBuilder::default()
+            .with_actions(overwrite_actions(Some(metadata)))
+            .build(read_snapshot, log_store.clone(), overwrite)
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(
+                result,
+                Err(DeltaError::Transaction(
+                    TransactionError::MaxCommitAttempts(0)
+                ))
+            ),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_domain_metadata_actions_in_one_commit_are_rejected() -> DeltaResult<()> {
+        let log_store = test_log_store(Arc::new(InMemory::new()));
+        let protocol = Protocol::new(1, 7, None, Some(vec![TableFeature::DomainMetadata]));
+        let metadata = test_metadata([]);
+        let created = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: log_store.root_uri(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await?;
+        let snapshot = created.snapshot.as_ref().unwrap();
+        let duplicate = CommitAction::DomainMetadata(crate::spec::DomainMetadata {
+            domain: "custom.domain".to_string(),
+            configuration: r#"{"k":"v"}"#.to_string(),
+            removed: false,
+        });
+        let Err(error) = CommitBuilder::default()
+            .with_actions(vec![duplicate.clone(), duplicate])
+            .build(
+                Some(snapshot.clone()),
+                log_store.clone(),
+                append_operation(),
+            )
+            .await
+        else {
+            return Err(DeltaError::generic(
+                "expected duplicate domainMetadata error",
+            ));
+        };
+        assert!(
+            error.to_string().contains("duplicate domainMetadata"),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn suspended_to_enabled_replace_table_rejects_concurrent_append() -> DeltaResult<()> {
+        let log_store = test_log_store(Arc::new(InMemory::new()));
+        let rt_protocol = Protocol::new(
+            1,
+            7,
+            None,
+            Some(vec![
+                TableFeature::RowTracking,
+                TableFeature::DomainMetadata,
+            ]),
+        );
+        let suspended_metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::nullable("id", DataType::LONG)])?,
+            vec![],
+            0,
+            HashMap::from([("delta.rowTrackingSuspended".to_string(), "true".to_string())]),
+        )?;
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(rt_protocol.clone()),
+                CommitAction::Metadata(suspended_metadata.clone()),
+            ])
+            .build(
+                None,
+                log_store.clone(),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: log_store.root_uri(),
+                    protocol: Box::new(rt_protocol.clone()),
+                    metadata: Box::new(suspended_metadata.clone()),
+                },
+            )
+            .await?;
+        let v0_snapshot = Arc::new(
+            DeltaSnapshot::try_new(log_store.as_ref(), Default::default(), None, None).await?,
+        );
+
+        // Concurrent append at v1 while row tracking is suspended writes a file without baseRowId.
+        let v1_bytes = actions_to_log_bytes(&[CommitAction::Add(row_tracking_add(
+            "suspended_concurrent.parquet",
+            3,
+        ))])?;
+        log_store
+            .write_commit_entry(1, CommitOrBytes::LogBytes(v1_bytes), Uuid::new_v4())
+            .await?;
+
+        // REPLACE TABLE from v0 enabling row tracking emits only Metadata (no Protocol because
+        // rowTracking is already in v0's protocol) and must fail with ConcurrentAppend on
+        // catalog-managed conflict checking and must not retry past the concurrent append.
+        let mut enabled_config =
+            HashMap::from([("delta.enableRowTracking".to_string(), "true".to_string())]);
+        update_materialized_row_tracking_column_names(&rt_protocol, None, &mut enabled_config);
+        let enabled_metadata = suspended_metadata.with_configuration(enabled_config);
+        let replace_actions = vec![CommitAction::Metadata(enabled_metadata.clone())];
+        let replace_op = DeltaOperation::Create {
+            mode: SaveMode::Overwrite,
+            location: "memory:///".to_string(),
+            protocol: Box::new(rt_protocol),
+            metadata: Box::new(enabled_metadata),
+        };
+        let err = check_catalog_managed_commit_conflicts(
+            &log_store,
+            &v0_snapshot,
+            None,
+            1,
+            &replace_actions,
+            &replace_op,
+        )
+        .await
+        .err()
+        .ok_or_else(|| DeltaError::generic("expected ConcurrentAppend error"))?;
+        assert!(
+            matches!(
+                err,
+                DeltaError::Transaction(TransactionError::CommitConflict(
+                    CommitConflictError::ConcurrentAppend
+                ))
+            ),
+            "{err:?}"
+        );
+
+        // On filesystem commits, non-blind-append REPLACE TABLE is not retried after v1 wins,
+        // so it cannot keep the concurrently added file without row IDs.
+        let fs_err = CommitBuilder::default()
+            .with_actions(replace_actions)
+            .build(Some(v0_snapshot), log_store, replace_op)
+            .await
+            .err()
+            .ok_or_else(|| DeltaError::generic("expected MaxCommitAttempts(0) error"))?;
+        assert!(
+            matches!(
+                fs_err,
+                DeltaError::Transaction(TransactionError::MaxCommitAttempts(0))
+            ),
+            "{fs_err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incremental_checksum_omits_domain_metadata_when_prev_crc_omits_it_and_no_snapshot_available()
+    -> DeltaResult<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log_store = test_log_store(store.clone());
+        let protocol = Protocol::new(
+            1,
+            7,
+            None,
+            Some(vec![
+                TableFeature::RowTracking,
+                TableFeature::Clustering,
+                TableFeature::DomainMetadata,
+            ]),
+        );
+        let metadata = test_metadata([("delta.enableRowTracking", "true")]);
+
+        // Write v0.crc omitting optional `domainMetadata`.
+        let v0_crc = VersionChecksum {
+            txn_id: None,
+            table_size_bytes: 0,
+            num_files: 0,
+            num_metadata: 1,
+            num_protocol: 1,
+            in_commit_timestamp_opt: None,
+            set_transactions: None,
+            domain_metadata: None,
+            metadata: metadata.clone(),
+            protocol: protocol.clone(),
+            file_size_histogram: None,
+            all_files: None,
+        };
+        store
+            .put(&checksum_path(0), serde_json::to_vec(&v0_crc)?.into())
+            .await?;
+
+        let post_commit = PostCommit {
+            version: 1,
+            data: CommitData {
+                actions: vec![
+                    CommitAction::Protocol(protocol),
+                    CommitAction::Metadata(metadata),
+                    CommitAction::DomainMetadata(DomainMetadata {
+                        domain: "delta.rowTracking".to_string(),
+                        configuration: r#"{"rowIdHighWaterMark":4}"#.to_string(),
+                        removed: false,
+                    }),
+                ],
+                operation: append_operation(),
+            },
+            create_checkpoint: false,
+            cleanup_expired_logs: Some(false),
+            log_store,
+            table_data: None,
+            custom_execute_handler: None,
+            metrics: CommitMetrics { num_retries: 0 },
+        };
+
+        let checksum = post_commit
+            .build_incremental_checksum(None)
+            .await
+            .ok_or_else(|| DeltaError::generic("expected incremental checksum"))?;
+        assert_eq!(
+            checksum.domain_metadata, None,
+            "must omit domainMetadata rather than synthesizing a partial list when baseline is unknown"
+        );
         Ok(())
     }
 }

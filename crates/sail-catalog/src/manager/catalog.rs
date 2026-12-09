@@ -14,6 +14,13 @@ impl CatalogManager {
         Ok(self.state()?.get_catalog(catalog)?.lakehouse_capabilities())
     }
 
+    pub fn catalog_vended_credentials_enabled(&self, catalog: &str) -> CatalogResult<bool> {
+        Ok(self
+            .state()?
+            .get_catalog(catalog)?
+            .vended_credentials_enabled())
+    }
+
     pub fn default_catalog(&self) -> CatalogResult<Arc<str>> {
         Ok(self.state()?.default_catalog.clone())
     }

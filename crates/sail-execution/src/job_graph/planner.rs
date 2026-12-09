@@ -10,7 +10,7 @@ use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::ScalarSubqueryResults;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
@@ -38,6 +38,7 @@ use sail_common_datafusion::lakeprocedure::LakeProcedureRootPlacement;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_data_source::listing::commit::FileWriteCommitExec;
 use sail_data_source::listing::delete::FileDeleteExec;
+use sail_data_source::listing::staged_commit::StagedFileWriteCommitExec;
 use sail_delta_lake::physical_plan::DeltaCommitExec;
 use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergProcedureExec};
 use sail_physical_plan::barrier::BarrierExec;
@@ -318,8 +319,10 @@ fn ensure_worker_input_for_driver_commit(
                 plan.downcast_ref::<sail_delta_lake::physical_plan::DeltaMaintenanceExec>()
             {
                 procedure.input()
+            } else if let Some(commit) = plan.downcast_ref::<FileWriteCommitExec>() {
+                Some(commit.input())
             } else {
-                plan.downcast_ref::<FileWriteCommitExec>()
+                plan.downcast_ref::<StagedFileWriteCommitExec>()
                     .map(|commit| commit.input())
             };
             let Some(input) = input else {
@@ -400,6 +403,26 @@ fn ensure_single_input_partition_for_global_limit(
     Ok(result.data()?)
 }
 
+fn coalesce_below_probe_projection(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
+        return Ok(None);
+    };
+    let input = match coalesce_below_probe_projection(projection.input())? {
+        Some(input) => input,
+        None if projection
+            .expr()
+            .iter()
+            .any(|item| !item.expr.is::<Column>() && !item.expr.is::<Literal>()) =>
+        {
+            Arc::new(CoalescePartitionsExec::new(Arc::clone(projection.input())))
+        }
+        None => return Ok(None),
+    };
+    replace_children_if_necessary(Arc::clone(plan), vec![input]).map(Some)
+}
+
 fn ensure_partitioned_hash_join_if_build_side_emits_unmatched_rows(
     plan: Arc<dyn ExecutionPlan>,
 ) -> ExecutionResult<Arc<dyn ExecutionPlan>> {
@@ -467,6 +490,20 @@ fn ensure_partitioned_hash_join_if_build_side_emits_unmatched_rows(
             // row matching is not shared across partitions.
             // So we need to turn the join into a partitioned hash join for now.
             return Ok(Transformed::no(plan));
+        }
+
+        // Hash repartitioning would evaluate computed probe keys even when an
+        // empty build means the join never reads them. A single probe task can
+        // keep the build-side match bitmap and evaluate the projections on demand.
+        if join.join_type.empty_build_side_produces_empty_result()
+            && join.left.output_partitioning().partition_count() == 1
+            && !join.right.boundedness().is_unbounded()
+            && let Some(probe) = coalesce_below_probe_projection(&join.right)?
+        {
+            let children = vec![Arc::clone(&join.left), probe];
+            return Ok(Transformed::yes(replace_children_if_necessary(
+                plan, children,
+            )?));
         }
 
         // Convert the join to a partitioned hash join with explicit repartitioning on both sides,
@@ -1348,6 +1385,7 @@ fn is_driver_stage_node(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<IcebergCommitExec>()
         || plan.is::<RemoteCheckpointCommitExec>()
         || plan.is::<FileWriteCommitExec>()
+        || plan.is::<StagedFileWriteCommitExec>()
 }
 
 fn is_coordinator_lake_procedure(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -4355,5 +4393,50 @@ mod tests {
         );
         let others = &stages[..stages.len() - 1];
         assert_eq!(others.iter().flatten().collect::<Vec<_>>(), [&(true, true)]);
+    }
+
+    #[test]
+    fn test_barrier_keeps_staged_commit_in_same_driver_stage() {
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use object_store::path::Path;
+        use sail_catalog::command::CatalogCommand;
+        use sail_data_source::listing::commit::FileWriteOverwriteMode;
+        use sail_data_source::listing::staged_commit::{
+            StagedFileWriteCommitExec, StagedFileWriteExec,
+        };
+
+        let store_url = ObjectStoreUrl::parse("memory://test").unwrap();
+        let table_path = Path::from("tbl");
+        let write_id = uuid::Uuid::new_v4();
+        let precondition: Arc<dyn ExecutionPlan> = Arc::new(CatalogCommandExec::new(
+            CatalogCommand::CurrentCatalog,
+            Arc::new(Schema::empty()),
+        ));
+        let staged_writer: Arc<dyn ExecutionPlan> = Arc::new(StagedFileWriteExec::new(
+            empty_plan(),
+            store_url.clone(),
+            Path::from("tbl/._sail_staging_test"),
+        ));
+        let commit: Arc<dyn ExecutionPlan> = Arc::new(StagedFileWriteCommitExec::new(
+            staged_writer,
+            store_url,
+            table_path,
+            write_id,
+            FileWriteOverwriteMode::Full,
+            None,
+        ));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(BarrierExec::new(vec![precondition], commit));
+        let graph = JobGraph::try_new(plan, flight_shuffle_options()).unwrap();
+        let final_stage = graph.stages().last().unwrap();
+        assert_eq!(final_stage.placement, TaskPlacement::Driver);
+        #[expect(clippy::expect_used)]
+        let barrier = final_stage
+            .plan
+            .downcast_ref::<BarrierExec>()
+            .expect("final driver stage should contain BarrierExec");
+        assert!(
+            barrier.plan().is::<StagedFileWriteCommitExec>(),
+            "StagedFileWriteCommitExec must remain inside the BarrierExec driver stage"
+        );
     }
 }
