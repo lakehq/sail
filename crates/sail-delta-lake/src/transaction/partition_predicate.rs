@@ -656,6 +656,14 @@ struct PartitionExprParser<'a> {
 }
 
 impl<'a> PartitionExprParser<'a> {
+    fn field_type(&self, name: &str) -> Option<&ArrowDataType> {
+        self.logical_schema
+            .fields()
+            .iter()
+            .find(|f| f.name().eq_ignore_ascii_case(name))
+            .map(|f| f.data_type())
+    }
+
     fn peek(&self) -> Option<&SqlToken> {
         self.tokens.get(self.pos)
     }
@@ -730,6 +738,9 @@ impl<'a> PartitionExprParser<'a> {
 
         let negated = self.eat_keyword("NOT");
         if self.eat_keyword("IN") {
+            if !matches!(lhs, Expr::Column(_)) {
+                return None;
+            }
             if !matches!(self.next(), Some(SqlToken::LParen)) {
                 return None;
             }
@@ -746,6 +757,9 @@ impl<'a> PartitionExprParser<'a> {
         }
 
         if self.eat_keyword("BETWEEN") {
+            if !matches!(lhs, Expr::Column(_)) {
+                return None;
+            }
             let low = self.parse_typed_literal_for(&lhs)?;
             if !self.eat_keyword("AND") {
                 return None;
@@ -774,52 +788,41 @@ impl<'a> PartitionExprParser<'a> {
         };
         self.next();
 
-        let rhs = if let Expr::Column(_) = &lhs {
-            self.parse_typed_literal_for(&lhs)?
+        let (lhs, rhs) = if let Expr::Column(_) = &lhs {
+            let rhs = self.parse_typed_literal_for(&lhs)?;
+            (lhs, rhs)
         } else {
             let rhs = self.parse_atom()?;
-            // Conservatively reject reversed comparisons whose coercion or timezone semantics
-            // may differ from execution (`numeric <op> string`, `numeric <op> float`,
-            // `string <op> tz-timestamp`).
-            if let (Expr::Literal(scalar, _), Expr::Column(Column { name, .. })) = (&lhs, &rhs)
-                && let Ok(field) = self.logical_schema.field_with_name(name)
-            {
-                let dt = field.data_type();
-                let is_string_lit = matches!(
-                    scalar,
-                    ScalarValue::Utf8(_) | ScalarValue::LargeUtf8(_) | ScalarValue::Utf8View(_)
-                );
-                let is_null_lit = matches!(scalar, ScalarValue::Null);
-                if (!is_string_lit && !is_null_lit)
-                    && matches!(
-                        dt,
-                        ArrowDataType::Utf8
-                            | ArrowDataType::LargeUtf8
-                            | ArrowDataType::Utf8View
-                            | ArrowDataType::Float16
-                            | ArrowDataType::Float32
-                            | ArrowDataType::Decimal32(_, _)
-                            | ArrowDataType::Decimal64(_, _)
-                            | ArrowDataType::Decimal128(_, _)
-                            | ArrowDataType::Decimal256(_, _)
-                    )
-                {
-                    return None;
+            // Only allow exact, coercion-free reversed comparisons (`literal <op> partition_col`).
+            let lhs = match (&lhs, &rhs) {
+                (Expr::Literal(scalar, _), Expr::Column(Column { name, .. })) => {
+                    let dt = self.field_type(name)?;
+                    match scalar {
+                        ScalarValue::Utf8(Some(s))
+                        | ScalarValue::LargeUtf8(Some(s))
+                        | ScalarValue::Utf8View(Some(s)) => match dt {
+                            ArrowDataType::Utf8 => lit(ScalarValue::Utf8(Some(s.clone()))),
+                            ArrowDataType::LargeUtf8 => {
+                                lit(ScalarValue::LargeUtf8(Some(s.clone())))
+                            }
+                            ArrowDataType::Utf8View => lit(ScalarValue::Utf8View(Some(s.clone()))),
+                            _ => return None,
+                        },
+                        ScalarValue::Int64(Some(v)) if dt.is_integer() => {
+                            let typed =
+                                parse_optional_partition_value(Some(&v.to_string()), dt).ok()?;
+                            lit(typed)
+                        }
+                        ScalarValue::Boolean(Some(b)) if matches!(dt, ArrowDataType::Boolean) => {
+                            lit(*b)
+                        }
+                        ScalarValue::Null => lhs,
+                        _ => return None,
+                    }
                 }
-                if is_string_lit
-                    && matches!(
-                        dt,
-                        ArrowDataType::Timestamp(_, Some(_))
-                            | ArrowDataType::Decimal32(_, _)
-                            | ArrowDataType::Decimal64(_, _)
-                            | ArrowDataType::Decimal128(_, _)
-                            | ArrowDataType::Decimal256(_, _)
-                    )
-                {
-                    return None;
-                }
-            }
-            rhs
+                _ => return None,
+            };
+            (lhs, rhs)
         };
 
         Some(Expr::BinaryExpr(BinaryExpr::new(
@@ -881,88 +884,63 @@ impl<'a> PartitionExprParser<'a> {
             SqlToken::QualifiedIdent(segments) => self.resolve_qualified_ident(&segments),
             SqlToken::StringLit(s) => Some(lit(s)),
             SqlToken::NumberLit(n) => {
-                if let Ok(i) = n.parse::<i64>() {
-                    Some(lit(i))
-                } else if let Ok(f) = n.parse::<f64>() {
-                    Some(lit(f))
-                } else {
-                    None
+                // Only accept exact i64 integer literals; reject floating/decimal literals
+                // whose f64 rounding could exclude matching partitions.
+                if n.contains('.') {
+                    return None;
                 }
+                n.parse::<i64>().ok().map(lit)
             }
             _ => None,
         }
     }
 
     fn parse_typed_literal_for(&mut self, lhs: &Expr) -> Option<Expr> {
-        let data_type = match lhs {
-            Expr::Column(Column { name, .. }) => self
-                .logical_schema
-                .field_with_name(name)
-                .ok()
-                .map(|f| f.data_type().clone()),
-            _ => None,
+        let lhs_dt = match lhs {
+            Expr::Column(Column { name, .. }) => self.field_type(name)?.clone(),
+            _ => return None,
         };
-        match self.next()?.clone() {
-            SqlToken::StringLit(s) => match data_type {
-                // Preserve empty-string SQL literals directly; do NOT pass through Delta's
-                // partition-value decoder which maps "" to NULL.
-                Some(ArrowDataType::Utf8) => Some(lit(ScalarValue::Utf8(Some(s)))),
-                Some(ArrowDataType::LargeUtf8) => Some(lit(ScalarValue::LargeUtf8(Some(s)))),
-                Some(ArrowDataType::Utf8View) => Some(lit(ScalarValue::Utf8View(Some(s)))),
-                // Timezone-aware timestamp and decimal string literals depend on session timezone
-                // or rescaling coercion; conservatively reject them.
-                Some(
-                    ArrowDataType::Timestamp(_, Some(_))
-                    | ArrowDataType::Decimal32(_, _)
-                    | ArrowDataType::Decimal64(_, _)
-                    | ArrowDataType::Decimal128(_, _)
-                    | ArrowDataType::Decimal256(_, _),
-                ) => None,
-                Some(dt) => {
-                    if s.is_empty() {
-                        return None;
-                    }
-                    parse_optional_partition_value(Some(s.as_str()), &dt)
-                        .ok()
-                        .map(lit)
+        let token = self.next()?.clone();
+        let validate_operand = |expr: Expr| -> Option<Expr> {
+            match &expr {
+                // Reject mixed-type column-to-column comparisons (e.g. Float32 vs Int64)
+                // where DataFusion coercion may differ from Sail's SQL coercion.
+                Expr::Column(Column { name, .. }) => {
+                    let rhs_dt = self.field_type(name)?;
+                    (rhs_dt == &lhs_dt).then_some(expr)
                 }
-                None => Some(lit(s)),
+                Expr::Literal(ScalarValue::Boolean(_), _) => {
+                    matches!(lhs_dt, ArrowDataType::Boolean).then_some(expr)
+                }
+                Expr::Literal(ScalarValue::Null, _) => Some(expr),
+                _ => None,
+            }
+        };
+        match token {
+            SqlToken::StringLit(s) => match lhs_dt {
+                // Only allow string literals against string partition columns; preserve empty
+                // strings directly without Delta's empty-string-to-NULL decoding, and reject
+                // timestamp/date/decimal/numeric string coercions conservatively.
+                ArrowDataType::Utf8 => Some(lit(ScalarValue::Utf8(Some(s)))),
+                ArrowDataType::LargeUtf8 => Some(lit(ScalarValue::LargeUtf8(Some(s)))),
+                ArrowDataType::Utf8View => Some(lit(ScalarValue::Utf8View(Some(s)))),
+                _ => None,
             },
             SqlToken::NumberLit(n) => {
-                // Conservatively reject numeric literals compared with string or narrow-float
-                // partition columns (where execution widens to DOUBLE / coerces strings).
-                if matches!(
-                    data_type,
-                    Some(
-                        ArrowDataType::Utf8
-                            | ArrowDataType::LargeUtf8
-                            | ArrowDataType::Utf8View
-                            | ArrowDataType::Float16
-                            | ArrowDataType::Float32
-                            | ArrowDataType::Decimal32(_, _)
-                            | ArrowDataType::Decimal64(_, _)
-                            | ArrowDataType::Decimal128(_, _)
-                            | ArrowDataType::Decimal256(_, _)
-                    )
-                ) {
+                // Only allow exact integer literals against integer partition columns; reject
+                // decimal/float literals and non-integer columns conservatively.
+                if n.contains('.') || !lhs_dt.is_integer() {
                     return None;
                 }
-                if let Some(dt) = data_type {
-                    return parse_optional_partition_value(Some(n.as_str()), &dt)
-                        .ok()
-                        .map(lit);
-                }
-                if let Ok(i) = n.parse::<i64>() {
-                    Some(lit(i))
-                } else if let Ok(f) = n.parse::<f64>() {
-                    Some(lit(f))
-                } else {
-                    None
-                }
+                parse_optional_partition_value(Some(n.as_str()), &lhs_dt)
+                    .ok()
+                    .map(lit)
             }
-            SqlToken::Ident(name) => self.resolve_ident(&name),
-            SqlToken::QuotedIdent(name) => self.resolve_quoted_ident(&name),
-            SqlToken::QualifiedIdent(segments) => self.resolve_qualified_ident(&segments),
+            SqlToken::Ident(name) => validate_operand(self.resolve_ident(&name)?),
+            SqlToken::QuotedIdent(name) => validate_operand(self.resolve_quoted_ident(&name)?),
+            SqlToken::QualifiedIdent(segments) => {
+                validate_operand(self.resolve_qualified_ident(&segments)?)
+            }
             _ => None,
         }
     }
@@ -1009,6 +987,11 @@ mod tests {
                 ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
                 true,
             ),
+            Field::new(
+                "ts_ntz",
+                ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
+                true,
+            ),
             Field::new("NULL", ArrowDataType::Int32, true),
             Field::new(
                 "payload",
@@ -1048,6 +1031,7 @@ mod tests {
             "f32_col".to_string(),
             "dec_col".to_string(),
             "ts_utc".to_string(),
+            "ts_ntz".to_string(),
             "NULL".to_string(),
         ];
 
@@ -1092,9 +1076,14 @@ mod tests {
         assert!(has_unprunable_sql_constructs(
             "p = 1 AND id IN (SELECT id FROM t)"
         ));
-        // Timezone-aware timestamp string literals depend on session timezone; reject conservatively.
+        // Timestamp/string comparisons (both TZ-aware and NTZ) must be rejected conservatively.
         assert!(parse_simple_sql_expr("ts_utc = '2026-01-01 02:00:00'", &parts, &schema).is_none());
         assert!(parse_simple_sql_expr("'2026-01-01 02:00:00' = ts_utc", &parts, &schema).is_none());
+        assert!(parse_simple_sql_expr("ts_ntz NOT IN ('2026-01-01')", &parts, &schema).is_none());
+        // Mixed-type column comparisons and exact decimal literals must be rejected conservatively.
+        assert!(parse_simple_sql_expr("f32_col < p", &parts, &schema).is_none());
+        assert!(parse_simple_sql_expr("p IN (f32_col)", &parts, &schema).is_none());
+        assert!(parse_simple_sql_expr("1.000000000000000001 > p", &parts, &schema).is_none());
         // Backslash escapes must be rejected conservatively.
         assert!(parse_simple_sql_expr(r"region = '\u0041'", &parts, &schema).is_none());
         // Quoted keyword identifier must resolve as column, NOT as SQL NULL literal.

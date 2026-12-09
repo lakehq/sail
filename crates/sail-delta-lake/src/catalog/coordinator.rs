@@ -534,10 +534,11 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> DeltaCatalogCommitCoordinator<'a,
             other => NonRetryableError::wrap(DataFusionError::External(Box::new(other))),
         })?;
         let replay_hint = snapshot.replay_hint();
+        let require_files = snapshot.load_config().require_files;
         let snapshot = DeltaSnapshot::try_new(
             log_store.as_ref(),
             DeltaSnapshotConfig {
-                require_files: false,
+                require_files,
                 catalog_managed_commits,
                 ..Default::default()
             },
