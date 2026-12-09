@@ -1,5 +1,5 @@
 format_version: 1
-generator: sail-tpcds-sparse-gen (tpcgen-rs v4.0.0)
+generator: tpcgen-cli tpcds parquet (tpcgen-rs v4.0.0)
 tpcgen_commit: 7490bbd310cff0627a14762013582128d6b629e8
 compat_mode: c
 scale_factor: 3000.0

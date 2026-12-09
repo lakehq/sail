@@ -1,5 +1,5 @@
 format_version: 1
-generator: tpcgen-cli tpch parquet (tpcgen-rs)
+generator: tpcgen-cli tpch parquet (tpcgen-rs v4.0.0-rc.1)
 tpcgen_commit: d23e81f
 scale_factor: 100.0
 row_group_bytes: 134217728
