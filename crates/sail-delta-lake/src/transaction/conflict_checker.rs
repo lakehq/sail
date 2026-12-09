@@ -9,11 +9,13 @@
 
 use std::collections::HashSet;
 
+use super::clustering::{self, ClusteringCommitPlan};
+use super::effective_protocol_and_metadata_for_commit;
 use crate::delta_log::{LogStore, get_actions};
 use crate::spec::{
-    Action, Add, CommitAction, CommitConflictError, CommitInfo, DeltaError, DeltaOperation,
-    DeltaResult, IsolationLevel, LogicalFileKey, Metadata, Protocol, Remove, Transaction,
-    logical_file_key,
+    Action, Add, CLUSTERING_DOMAIN_NAME, CommitAction, CommitConflictError, CommitInfo, DeltaError,
+    DeltaOperation, DeltaResult, ExistingClusteringContext, IsolationLevel, LogicalFileKey,
+    Metadata, Protocol, Remove, TableFeature, Transaction, logical_file_key,
 };
 use crate::table::DeltaSnapshot;
 
@@ -265,13 +267,15 @@ pub(crate) struct ConflictChecker<'a> {
     winning_commit_summary: WinningCommitSummary,
     /// Isolation level for the current transaction
     isolation_level: IsolationLevel,
+    /// Operation of the current transaction, when available
+    operation: Option<&'a DeltaOperation>,
 }
 
 impl<'a> ConflictChecker<'a> {
     pub fn new(
         transaction_info: TransactionInfo<'a>,
         winning_commit_summary: WinningCommitSummary,
-        operation: Option<&DeltaOperation>,
+        operation: Option<&'a DeltaOperation>,
     ) -> ConflictChecker<'a> {
         let isolation_level = operation
             .and_then(|op| {
@@ -299,6 +303,7 @@ impl<'a> ConflictChecker<'a> {
             txn_info: transaction_info,
             winning_commit_summary,
             isolation_level,
+            operation,
         }
     }
 
@@ -368,19 +373,112 @@ impl<'a> ConflictChecker<'a> {
     }
 
     fn check_no_domain_metadata_conflicts(&self) -> Result<(), CommitConflictError> {
-        let txn_domains = self.txn_info.domain_metadata_domains();
-        if txn_domains.is_empty() {
+        let winning_domains = self.winning_commit_summary.domain_metadata_domains();
+        if winning_domains.is_empty() {
             return Ok(());
         }
 
-        let winning_domains = self.winning_commit_summary.domain_metadata_domains();
+        let txn_domains = self.txn_info.domain_metadata_domains();
         if let Some(domain) = txn_domains.intersection(&winning_domains).next() {
-            Err(CommitConflictError::ConcurrentDomainMetadata(
+            return Err(CommitConflictError::ConcurrentDomainMetadata(
                 (*domain).clone(),
-            ))
-        } else {
-            Ok(())
+            ));
         }
+
+        if winning_domains.contains(CLUSTERING_DOMAIN_NAME) {
+            self.check_clustering_domain_metadata_conflict()?;
+        }
+
+        Ok(())
+    }
+
+    fn check_clustering_domain_metadata_conflict(&self) -> Result<(), CommitConflictError> {
+        let read_snapshot = self.txn_info.read_snapshot;
+        let Some((protocol, metadata)) =
+            effective_protocol_and_metadata_for_commit(self.txn_info.actions, Some(read_snapshot))
+        else {
+            return Ok(());
+        };
+        let is_clustered = read_snapshot
+            .protocol()
+            .supports_writer_feature(&TableFeature::Clustering)
+            || protocol.supports_writer_feature(&TableFeature::Clustering);
+        let local_adds_files_to_clustered_table = is_clustered
+            && self
+                .txn_info
+                .actions
+                .iter()
+                .any(|action| matches!(action, CommitAction::Add(_)));
+        if local_adds_files_to_clustered_table {
+            return Err(CommitConflictError::ConcurrentDomainMetadata(
+                CLUSTERING_DOMAIN_NAME.to_string(),
+            ));
+        }
+
+        let Some(operation) = self.operation else {
+            return Ok(());
+        };
+        if is_clustered && matches!(operation, DeltaOperation::Create { .. }) {
+            return Err(CommitConflictError::ConcurrentDomainMetadata(
+                CLUSTERING_DOMAIN_NAME.to_string(),
+            ));
+        }
+        let Ok(schema) = metadata.parse_schema() else {
+            return Err(CommitConflictError::ConcurrentDomainMetadata(
+                CLUSTERING_DOMAIN_NAME.to_string(),
+            ));
+        };
+        let existing_schema = read_snapshot.metadata().parse_schema().ok();
+        let existing_mode = read_snapshot.effective_column_mapping_mode();
+        let check_plan = |ctx: &ExistingClusteringContext<'_>| {
+            if matches!(
+                clustering::plan_clustering_commit(
+                    Some(ctx),
+                    self.txn_info.actions,
+                    protocol,
+                    metadata,
+                    &schema,
+                    operation,
+                ),
+                Ok(ClusteringCommitPlan::KeepExisting)
+            ) {
+                Ok(())
+            } else {
+                Err(CommitConflictError::ConcurrentDomainMetadata(
+                    CLUSTERING_DOMAIN_NAME.to_string(),
+                ))
+            }
+        };
+
+        let read_ctx = ExistingClusteringContext {
+            protocol: read_snapshot.protocol(),
+            domain_metadata: read_snapshot.domain_metadata(),
+            schema: existing_schema.as_ref().map(|s| (s, existing_mode)),
+        };
+        check_plan(&read_ctx)?;
+
+        let mut post_winning_domains = read_snapshot.domain_metadata().clone();
+        for action in &self.winning_commit_summary.actions {
+            if let Action::DomainMetadata(domain) = action
+                && domain.domain == CLUSTERING_DOMAIN_NAME
+            {
+                if domain.removed {
+                    post_winning_domains.remove(&domain.domain);
+                } else {
+                    post_winning_domains.insert(domain.domain.clone(), domain.clone());
+                }
+            }
+        }
+        let winning_protocols = self.winning_commit_summary.protocol();
+        let winning_protocol = winning_protocols
+            .last()
+            .unwrap_or_else(|| read_snapshot.protocol());
+        let winning_ctx = ExistingClusteringContext {
+            protocol: winning_protocol,
+            domain_metadata: &post_winning_domains,
+            schema: existing_schema.as_ref().map(|s| (s, existing_mode)),
+        };
+        check_plan(&winning_ctx)
     }
 
     /// Check if the new files added by the already committed transactions

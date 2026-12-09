@@ -48,7 +48,7 @@ pub struct LakeSourceClone {
 
 /// A column definition used when catalog DDL asks a lake source to create
 /// storage metadata before registering the catalog object.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub struct LakeSourceCreateTableColumn {
     pub metadata: std::collections::BTreeMap<String, String>,
     pub name: String,

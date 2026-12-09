@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
 use crate::extension::SessionExtension;
-use crate::lakesource::LakeSource;
+use crate::lakesource::{LakeSource, LakeSourceCreateTableColumn};
 use crate::logical_expr::ExprWithSource;
 
 /// File path metadata column for row-level modifications (MERGE, UPDATE, DELETE).
@@ -190,9 +190,19 @@ pub trait MergeCapableSource: Send + Sync {
     fn with_row_index_column(&self, name: &str) -> Result<Arc<dyn TableSource>>;
 }
 
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct TableDefinitionReplace {
+    pub columns: Vec<LakeSourceCreateTableColumn>,
+    pub comment: Option<String>,
+    pub properties: Vec<(String, String)>,
+    pub partition_by: Vec<CatalogPartitionField>,
+    pub replace_metadata: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
 pub enum SinkMode {
     ReplaceTable(Box<crate::catalog::TableReplacement>),
+    ReplaceTableDefinition(Box<TableDefinitionReplace>),
     ErrorIfExists,
     IgnoreIfExists,
     Append,

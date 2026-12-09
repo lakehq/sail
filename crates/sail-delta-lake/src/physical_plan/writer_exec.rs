@@ -37,6 +37,7 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr
 use futures::stream::{StreamExt, once};
 use object_store::ObjectStoreExt;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::array::record_batch::cast_array_recursively;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::datasource::{
@@ -50,10 +51,11 @@ use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::physical_plan::{
     DeltaWriteContext, ExecCommitMeta, delta_action_schema, encode_actions,
 };
-use crate::schema::adapt_array_to_physical_field;
+use crate::schema::{adapt_array_to_physical_field, effective_column_mapping_mode};
 use crate::spec::{
-    Action, ColumnMappingMode, DataSkippingNumIndexedCols, DeltaOperation, Metadata, Protocol,
-    TableFeature, TableProperties, physical_data_skipping_columns,
+    Action, ColumnMappingMode, DeltaOperation, ExistingClusteringContext, Protocol, StructType,
+    TableFeature, TableProperties, effective_clustering_columns_for_write,
+    selected_stats_physical_paths,
 };
 use crate::transaction::OperationMetrics;
 use crate::writer::variant_shredding::{VariantShreddingConfig, variant_top_level_columns};
@@ -319,56 +321,6 @@ fn matching_nested_types(source: &DataType, target: &DataType) -> bool {
     )
 }
 
-fn validate_cast_safety_recursively(
-    source: &DataType,
-    target: &DataType,
-    path: &str,
-) -> Result<()> {
-    if source == target {
-        return Ok(());
-    }
-
-    match (source, target) {
-        (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
-            for target_field in target_fields {
-                if let Some(source_field) = source_fields
-                    .iter()
-                    .find(|field| field.name() == target_field.name())
-                {
-                    validate_cast_safety_recursively(
-                        source_field.data_type(),
-                        target_field.data_type(),
-                        &format!("{path}.{}", target_field.name()),
-                    )?;
-                }
-            }
-            Ok(())
-        }
-        (DataType::List(source), DataType::List(target))
-        | (DataType::LargeList(source), DataType::LargeList(target)) => {
-            validate_cast_safety_recursively(
-                source.data_type(),
-                target.data_type(),
-                &format!("{path}[]"),
-            )
-        }
-        (
-            DataType::FixedSizeList(source, source_len),
-            DataType::FixedSizeList(target, target_len),
-        ) if source_len == target_len => validate_cast_safety_recursively(
-            source.data_type(),
-            target.data_type(),
-            &format!("{path}[]"),
-        ),
-        (DataType::Map(source, _), DataType::Map(target, _)) => validate_cast_safety_recursively(
-            source.data_type(),
-            target.data_type(),
-            &format!("{path}{{}}"),
-        ),
-        _ => DeltaTypeConverter::validate_cast_safety(source, target, path),
-    }
-}
-
 impl DeltaWriterExec {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
@@ -459,46 +411,6 @@ impl DeltaWriterExec {
         self.lakehouse_table.as_ref()
     }
 
-    fn effective_protocol_and_metadata(
-        write_context: &DeltaWriteContext,
-    ) -> (Option<&Protocol>, Option<&Metadata>) {
-        let protocol = write_context
-            .schema_actions
-            .iter()
-            .rev()
-            .chain(write_context.initial_actions.iter().rev())
-            .find_map(|action| match action {
-                Action::Protocol(protocol) => Some(protocol),
-                _ => None,
-            })
-            .or_else(|| {
-                write_context
-                    .commit_context
-                    .base_snapshot
-                    .as_ref()
-                    .map(|snapshot| &snapshot.protocol)
-            });
-
-        let metadata = write_context
-            .schema_actions
-            .iter()
-            .rev()
-            .chain(write_context.initial_actions.iter().rev())
-            .find_map(|action| match action {
-                Action::Metadata(metadata) => Some(metadata),
-                _ => None,
-            })
-            .or_else(|| {
-                write_context
-                    .commit_context
-                    .base_snapshot
-                    .as_ref()
-                    .map(|snapshot| &snapshot.metadata)
-            });
-
-        (protocol, metadata)
-    }
-
     fn protocol_supports_variant_shredding(protocol: &Protocol) -> bool {
         protocol.min_reader_version() >= 3
             && protocol.min_writer_version() >= 7
@@ -522,7 +434,7 @@ impl DeltaWriterExec {
             return Ok(VariantShreddingConfig::default());
         }
 
-        let (protocol, metadata) = Self::effective_protocol_and_metadata(write_context);
+        let (protocol, metadata) = write_context.effective_protocol_and_metadata();
         let Some(metadata) = metadata else {
             return Ok(VariantShreddingConfig::default());
         };
@@ -761,37 +673,74 @@ impl DeltaWriterExec {
                 Self::variant_shredding_config(&write_context, !stats_excluded_columns.is_empty())?;
             let physical_partition_columns = write_context.physical_partition_columns.clone();
             let logical_kernel_for_mapping = write_context.logical_kernel_for_mapping.clone();
-            let (_, effective_metadata) = Self::effective_protocol_and_metadata(&write_context);
+            let (effective_protocol, effective_metadata) =
+                write_context.effective_protocol_and_metadata();
             let table_properties = effective_metadata
                 .map(|metadata| TableProperties::from(metadata.configuration().iter()))
                 .unwrap_or_default();
             let logical_stats_schema = logical_kernel_for_mapping
                 .as_ref()
                 .unwrap_or(&write_context.final_schema);
-            let stats_columns =
-                table_properties
-                    .data_skipping_stats_columns
+            // The files of a clustered table have statistics for the effective clustering columns
+            // (clearing stale clustering columns on `REPLACE TABLE` or `overwriteSchema=true`).
+            let existing_schema = write_context
+                .commit_context
+                .base_snapshot
+                .as_ref()
+                .and_then(|snapshot| {
+                    let schema = snapshot.metadata.parse_schema().ok()?;
+                    let mode = effective_column_mapping_mode(
+                        &schema,
+                        TableProperties::from(snapshot.metadata.configuration().iter())
+                            .column_mapping_mode,
+                    );
+                    Some((schema, mode))
+                });
+            let existing_clustering =
+                write_context
+                    .commit_context
+                    .base_snapshot
                     .as_ref()
-                    .map(|columns| {
-                        physical_data_skipping_columns(logical_stats_schema, columns, kernel_mode)
+                    .map(|snapshot| ExistingClusteringContext {
+                        protocol: &snapshot.protocol,
+                        domain_metadata: &snapshot.domain_metadata,
+                        schema: existing_schema
+                            .as_ref()
+                            .map(|(schema, mode)| (schema, *mode)),
                     });
-            let num_indexed_cols = if stats_columns.is_some() {
-                0
-            } else {
-                match table_properties
-                    .data_skipping_num_indexed_cols
-                    .unwrap_or(DataSkippingNumIndexedCols::NumColumns(32))
-                {
-                    DataSkippingNumIndexedCols::AllColumns => -1,
-                    DataSkippingNumIndexedCols::NumColumns(count) => {
-                        i32::try_from(count).map_err(|_| {
-                            DataFusionError::Plan(format!(
-                                "delta.dataSkippingNumIndexedCols exceeds i32: {count}"
-                            ))
-                        })?
-                    }
-                }
+            let schema_updated = schema_actions
+                .iter()
+                .any(|action| matches!(action, Action::Metadata(_)));
+            let required_stats_columns = match (effective_protocol, operation.as_ref()) {
+                (Some(protocol), Some(op)) => effective_clustering_columns_for_write(
+                    existing_clustering.as_ref(),
+                    protocol,
+                    logical_stats_schema,
+                    kernel_mode,
+                    op,
+                    schema_updated,
+                )
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .into_columns(),
+                _ => Vec::new(),
             };
+            let non_partition_fields = logical_stats_schema
+                .fields()
+                .filter(|field| {
+                    !partition_columns
+                        .iter()
+                        .any(|part| spark_case_insensitive_name_eq(field.name(), part))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let non_partition_kernel_schema = StructType::try_new(non_partition_fields)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let selected_stats_columns = selected_stats_physical_paths(
+                &non_partition_kernel_schema,
+                &table_properties,
+                kernel_mode,
+                &required_stats_columns,
+            );
 
             let writer_config = WriterConfig::new(
                 writer_schema.clone(),
@@ -800,11 +749,12 @@ impl DeltaWriterExec {
                 None,
                 *target_file_size,
                 write_batch_size.get(),
-                num_indexed_cols,
-                stats_columns,
+                table_properties.data_skipping_num_indexed_cols(),
+                None,
                 stats_excluded_columns,
                 variant_shredding,
-            );
+            )
+            .with_selected_stats_columns(selected_stats_columns);
 
             let writer_path = object_store::path::Path::from_url_path(table_url.path())?;
             let writer_path = if options.change_data {
@@ -1355,7 +1305,7 @@ impl DeltaWriterExec {
                 Some((batch_index, _)) => {
                     let batch_column = batch.column(batch_index);
                     let validation_field = logical_field.unwrap_or(final_field);
-                    validate_cast_safety_recursively(
+                    DeltaTypeConverter::validate_cast_safety(
                         batch_column.data_type(),
                         validation_field.data_type(),
                         validation_field.name(),
@@ -1701,7 +1651,7 @@ mod tests {
                 .collect(),
         );
 
-        let error = validate_cast_safety_recursively(&source, &target, "details")
+        let error = DeltaTypeConverter::validate_cast_safety(&source, &target, "details")
             .expect_err("narrowing nested cast must fail");
 
         assert!(error.to_string().contains("details.value"));
