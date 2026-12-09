@@ -39,7 +39,7 @@ use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::utils::encode_path;
 use crate::spec::{
     Add, ColumnMappingMode, CommitAction, DataSkippingNumIndexedCols, DeltaOperation, StructType,
-    TableProperties,
+    TableProperties, canonicalize_and_validate_table_properties,
 };
 use crate::table::{
     create_logstore_with_object_store, open_table_with_object_store_and_table_config,
@@ -606,7 +606,8 @@ pub(crate) async fn prepare(
         })
         .or_else(|| session_time_zone(ctx.session_config().options()))
         .map(str::to_owned);
-    let configuration: HashMap<String, String> = info.properties.into_iter().collect();
+    let configuration =
+        canonicalize_and_validate_table_properties(info.properties).map_err(external)?;
     validate_configuration(&configuration)?;
 
     let allow_missing_dir = info.table_columns.is_some();
@@ -677,24 +678,22 @@ pub(crate) async fn prepare(
         if is_ignored_relative_path(&relative_path) {
             continue;
         }
-        // Unpartitioned catalog Parquet tables only scan direct files in the table root;
-        // still pass Hive-partitioned paths (`key=value/...`) to `parse_hive_partitions`
-        // so untracked Hive partitions are rejected instead of silently dropped.
-        if info.table_columns.is_some()
-            && info.partition_columns.is_empty()
-            && relative_path.contains('/')
-            && !relative_path
-                .rsplit_once('/')
-                .is_some_and(|(dir, _)| dir.split('/').any(|seg| seg.contains('=')))
-        {
-            continue;
-        }
         let partition_values = parse_hive_partitions(
             &relative_path,
             &info.partition_columns,
             effective_time_zone.as_deref(),
             allow_missing_dir,
         )?;
+        // Reject unpartitioned catalog Parquet tables with files in subdirectories rather than
+        // silently including files excluded by `mergeSchema=false` or skipping readable nested files.
+        if info.table_columns.is_some()
+            && info.partition_columns.is_empty()
+            && relative_path.contains('/')
+        {
+            return plan_err!(
+                "CONVERT TO DELTA does not support unpartitioned catalog tables with files in subdirectories: '{relative_path}'"
+            );
+        }
         discovered.push(DiscoveredParquetFile {
             relative_path,
             meta,
@@ -704,6 +703,17 @@ pub(crate) async fn prepare(
 
     // Sort deterministically by relative path so schema merging and log ordering are stable.
     discovered.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+
+    let discovered_snapshot: Vec<(String, u64, i64)> = discovered
+        .iter()
+        .map(|f| {
+            (
+                f.relative_path.clone(),
+                f.meta.size,
+                f.meta.last_modified.timestamp_millis(),
+            )
+        })
+        .collect();
 
     if discovered.is_empty() && info.table_columns.is_none() {
         return plan_err!(
@@ -830,7 +840,7 @@ pub(crate) async fn prepare(
     .into_iter()
     .collect();
 
-    let log_store = create_logstore_with_object_store(store, url, Default::default())?;
+    let log_store = create_logstore_with_object_store(Arc::clone(&store), url, Default::default())?;
     let commit = CommitBuilder::from(
         CommitProperties::from_session_config(ctx.session_config())?
             .with_operation_metrics(history_metrics),
@@ -840,10 +850,39 @@ pub(crate) async fn prepare(
 
     let prepared = commit.into_prepared_commit_future().await?;
     let (sender, receiver) = tokio::sync::oneshot::channel();
+    let verify_path = info.path;
     Ok(LakeSourceConvertToDelta {
         already_delta: false,
         metadata: result_metadata,
         publish: Box::pin(async move {
+            // Re-verify the directory listing under the catalog's exclusive publication lock
+            // so concurrent writes that landed after discovery cannot be silently omitted from v0.
+            let mut current_snapshot = Vec::new();
+            let mut listing = store.list(Some(&root));
+            while let Some(item) = listing.next().await {
+                let meta = match item {
+                    Ok(meta) => meta,
+                    Err(object_store::Error::NotFound { .. }) if allow_missing_dir => break,
+                    Err(err) => return Err(err.into()),
+                };
+                let Some(relative_path) = relative_path_from_root(&root, &meta.location) else {
+                    continue;
+                };
+                if meta.size == 0 || is_ignored_relative_path(&relative_path) {
+                    continue;
+                }
+                current_snapshot.push((
+                    relative_path,
+                    meta.size,
+                    meta.last_modified.timestamp_millis(),
+                ));
+            }
+            current_snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+            if current_snapshot != discovered_snapshot {
+                return plan_err!(
+                    "Concurrent modification detected under '{verify_path}' during CONVERT TO DELTA; please retry"
+                );
+            }
             let post_commit = prepared.await?;
             let _ = sender.send(post_commit);
             Ok(())
