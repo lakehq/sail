@@ -2991,12 +2991,14 @@ const REPLACE_QOL_PROPERTIES: [&str; 3] = [
     "delta.enableRowTracking",
 ];
 
-/// Checkpoint stats table properties conditionally retained across catalog-managed `REPLACE`
-/// when present on the existing table and not explicitly overridden. Unity Catalog `v0.7.0`
-/// requires these properties on managed Delta tables whenever a commit updates the protocol.
-const CATALOG_MANAGED_REPLACE_CHECKPOINT_STATS_PROPERTIES: [&str; 2] = [
+/// Catalog-managed table properties conditionally retained across `REPLACE` when present on the
+/// existing table and not explicitly overridden.
+const CATALOG_MANAGED_REPLACE_RETAINED_PROPERTIES: [&str; 5] = [
     "delta.checkpoint.writeStatsAsStruct",
     "delta.checkpoint.writeStatsAsJson",
+    "delta.parquet.compression.codec",
+    "delta.parquet.format.version",
+    "clusterByAuto",
 ];
 
 fn is_catalog_managed_feature_property(key: &str) -> bool {
@@ -3099,11 +3101,12 @@ fn delta_replace_configuration(
 
     // Conditionally retain QoL properties (`enableDeletionVectors`, `checkpointPolicy`,
     // `enableRowTracking`) on all REPLACE statements (`OptimisticTransaction.scala:1007-1037`),
-    // plus checkpoint stats properties (`writeStatsAsStruct`, `writeStatsAsJson`) on
-    // catalog-managed REPLACE when present and not explicitly overridden.
+    // plus catalog-managed reserved properties (`writeStatsAsStruct`, `writeStatsAsJson`,
+    // `delta.parquet.compression.codec`, `delta.parquet.format.version`) when present and not
+    // explicitly overridden.
     let conditional_retained_keys = REPLACE_QOL_PROPERTIES.iter().chain(
         if is_catalog_managed {
-            CATALOG_MANAGED_REPLACE_CHECKPOINT_STATS_PROPERTIES.as_slice()
+            CATALOG_MANAGED_REPLACE_RETAINED_PROPERTIES.as_slice()
         } else {
             &[]
         }
