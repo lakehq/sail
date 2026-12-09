@@ -24,7 +24,7 @@ An HMS catalog can be configured using the following options.
 - `min_sasl_qop` (optional): The minimum Kerberos SASL quality of protection. Set this option when `auth = "kerberos"`. Valid values are `auth`, `auth_int`, and `auth_conf`. The default is `auth`.
 - `connect_timeout_secs` (optional): The connection timeout for each endpoint. Set this option in seconds. The default is `5`.
 
-See [Common Options](./index.md#common-options) for caching and other common options.
+See [Common Options](./index.md#common-options) for options that configure caching.
 
 ## Endpoint Failover Behavior
 
