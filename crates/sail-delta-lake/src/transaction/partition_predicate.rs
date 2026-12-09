@@ -139,7 +139,13 @@ fn has_unprunable_sql_constructs(sql: &str) -> bool {
                     i += 1;
                 }
                 let word = &sql[start..i];
-                if word.eq_ignore_ascii_case("CASE") || word.eq_ignore_ascii_case("SELECT") {
+                if word.eq_ignore_ascii_case("CASE")
+                    || word.eq_ignore_ascii_case("SELECT")
+                    || word.eq_ignore_ascii_case("TABLE")
+                    || word.eq_ignore_ascii_case("VALUES")
+                    || word.eq_ignore_ascii_case("WITH")
+                    || word.eq_ignore_ascii_case("FROM")
+                {
                     return true;
                 }
             }
@@ -1075,6 +1081,12 @@ mod tests {
         ));
         assert!(has_unprunable_sql_constructs(
             "p = 1 AND id IN (SELECT id FROM t)"
+        ));
+        assert!(has_unprunable_sql_constructs(
+            "p = 1 AND (TABLE t ORDER BY p DESC LIMIT 1) = 2"
+        ));
+        assert!(has_unprunable_sql_constructs(
+            "p = 1 AND id IN (WITH cte AS (TABLE t) SELECT id FROM cte)"
         ));
         // Timestamp/string comparisons (both TZ-aware and NTZ) must be rejected conservatively.
         assert!(parse_simple_sql_expr("ts_utc = '2026-01-01 02:00:00'", &parts, &schema).is_none());
