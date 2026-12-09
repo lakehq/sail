@@ -20,10 +20,11 @@ use datafusion_common::{
 use datafusion_expr::expr::Sort;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, TableSource};
+use serde::{Deserialize, Serialize};
 
-use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
+use crate::catalog::{CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext};
 use crate::extension::SessionExtension;
-use crate::lakesource::LakeSource;
+use crate::lakesource::{LakeSource, LakeSourceCreateTableColumn};
 use crate::logical_expr::ExprWithSource;
 
 /// File path metadata column for row-level modifications (MERGE, UPDATE, DELETE).
@@ -189,14 +190,36 @@ pub trait MergeCapableSource: Send + Sync {
     fn with_row_index_column(&self, name: &str) -> Result<Arc<dyn TableSource>>;
 }
 
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct TableDefinitionReplace {
+    pub columns: Vec<LakeSourceCreateTableColumn>,
+    pub comment: Option<String>,
+    pub properties: Vec<(String, String)>,
+    pub partition_by: Vec<CatalogPartitionField>,
+    pub replace_metadata: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_catalog_schema: Option<ExistingCatalogSchema>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
 pub enum SinkMode {
     ReplaceTable(Box<crate::catalog::TableReplacement>),
+    /// Creates a catalog-staged table with the first commit of the write and registers
+    /// it in the catalog after the commit succeeds.
+    CreateStagedTable {
+        info: Box<crate::lakesource::LakeSourceCreateTableInfo>,
+        /// When true (e.g. `SaveMode::Ignore`), concurrent table creation before
+        /// registration is ignored rather than failing with `AlreadyExists`.
+        ignore_if_exists: bool,
+    },
+    ReplaceTableDefinition(Box<TableDefinitionReplace>),
     ErrorIfExists,
     IgnoreIfExists,
     Append,
     Overwrite,
-    OverwriteIf { condition: Box<ExprWithSource> },
+    OverwriteIf {
+        condition: Box<ExprWithSource>,
+    },
     OverwritePartitions,
 }
 
@@ -309,6 +332,30 @@ impl SourceInfo {
     }
 }
 
+/// Configuration for synchronizing external catalog table and partition metadata
+/// during a listing file write commit.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct CatalogFileCommit {
+    pub catalog_table: Vec<String>,
+    pub table_url: String,
+    /// Canonical data source format being written (e.g., `"parquet"`, `"csv"`, `"json"`, `"text"`).
+    pub write_format: String,
+    /// Effective format write options used to validate compatibility with existing partition SerDes.
+    pub write_options: Vec<(String, String)>,
+    /// Effective table-level format read options inherited by partitions without explicit SerDe overrides.
+    pub table_options: Vec<(String, String)>,
+    /// Whether this write targets an existing catalog table rather than creating or replacing one.
+    pub is_existing_table: bool,
+    /// Partition column names in table partition key order.
+    pub partition_columns: Vec<String>,
+    /// Static partition values in table partition key order (`None` for dynamic columns).
+    pub static_partition: Vec<Option<String>>,
+    /// JSON-serialized `CreateTableOptions` when replacing a Hive-style table on commit.
+    pub replace_table_json: Option<String>,
+    /// Optional table-level `pathGlobFilter` applied when inspecting existing partition files.
+    pub path_glob_filter: Option<String>,
+}
+
 /// Information required to create a data writer.
 #[derive(Debug, Clone)]
 pub struct SinkInfo {
@@ -333,6 +380,10 @@ pub struct SinkInfo {
     /// The table snapshots that the reads of the statement read, so that a write that reads
     /// its own table writes on the snapshot that it read.
     pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
+    /// Static partition `(column, formatted_value)` prefix for listing static partition overwrite.
+    pub overwrite_static_partition: Vec<(String, String)>,
+    /// External catalog table and partition commit metadata for listing file writes.
+    pub catalog_commit: Option<CatalogFileCommit>,
 }
 
 impl SinkInfo {
@@ -498,32 +549,27 @@ pub enum DeltaConstraintViolation {
     ReplaceWhere,
 }
 
-/// Returns the path from options, or `None` if not set.
-/// Checks the `"path"` key first, then `"location"`.
-/// Key comparison is case-insensitive.
+/// Returns a case-insensitive write option from the highest-precedence matching layer.
+pub fn find_write_option<'a>(options: &'a [OptionLayer], key: &str) -> Option<&'a str> {
+    options.iter().rev().find_map(|layer| {
+        let OptionLayer::OptionList { items } = layer else {
+            return None;
+        };
+        items
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
+    })
+}
+
+/// Returns the destination accepted by a data source sink.
 pub fn find_path_in_options(options: &[OptionLayer]) -> Option<String> {
-    let find = |key: &str| -> Option<String> {
-        for layer in options.iter().rev() {
-            let items = match layer {
-                OptionLayer::OptionList { items } => items,
-                OptionLayer::TablePropertyList { items } => items,
-                _ => continue,
-            };
-            if let Some(v) = items.iter().find_map(|(k, v)| {
-                if k.eq_ignore_ascii_case(key) {
-                    Some(v.clone())
-                } else {
-                    None
-                }
-            }) {
-                return Some(v);
-            }
-        }
-        None
-    };
-    find("path")
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| find("location").filter(|v| !v.trim().is_empty()))
+    ["path", "location"].into_iter().find_map(|key| {
+        find_write_option(options, key)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// The kind of row-level DML command being executed.
@@ -579,6 +625,16 @@ pub trait DataSource: Send + Sync {
         Ok(self.create_source(ctx, info).await?.schema())
     }
 
+    /// Validates write options before catalog table creation or replacement staging.
+    fn validate_write_options(
+        &self,
+        _ctx: &dyn Session,
+        _options: &[OptionLayer],
+        _is_replace: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Creates a logical plan for write.
     async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan>;
 }
@@ -624,6 +680,24 @@ impl DataSourceRegistry {
             | "org.apache.spark.sql.execution.datasources.json"
             | "org.apache.spark.sql.execution.datasources.json.defaultsource"
             | "org.apache.spark.sql.execution.datasources.json.jsonfileformat" => "json",
+            "org.apache.spark.sql.parquet"
+            | "org.apache.spark.sql.parquet.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.parquet"
+            | "org.apache.spark.sql.execution.datasources.parquet.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.parquet.parquetfileformat" => "parquet",
+            "org.apache.spark.sql.csv"
+            | "org.apache.spark.sql.csv.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.csv"
+            | "org.apache.spark.sql.execution.datasources.csv.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.csv.csvfileformat" => "csv",
+            "org.apache.spark.sql.text"
+            | "org.apache.spark.sql.text.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.text"
+            | "org.apache.spark.sql.execution.datasources.text.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.text.textfileformat" => "text",
+            "org.apache.spark.sql.avro"
+            | "org.apache.spark.sql.avro.defaultsource"
+            | "org.apache.spark.sql.avro.avrofileformat" => "avro",
             _ => &normalized,
         };
         Ok(sources.get(canonical).cloned())
@@ -964,5 +1038,39 @@ mod tests {
             "Error during planning: No lake source found for: unknown"
         );
         Ok(())
+    }
+
+    #[test]
+    fn find_write_option_prefers_last_entry_within_and_across_layers() {
+        let options = vec![
+            OptionLayer::OptionList {
+                items: vec![
+                    ("path".to_string(), "/layer0-first".to_string()),
+                    ("PATH".to_string(), "/layer0-last".to_string()),
+                ],
+            },
+            OptionLayer::TablePropertyList {
+                items: vec![("path".to_string(), "/table-prop".to_string())],
+            },
+        ];
+        assert_eq!(find_write_option(&options, "path"), Some("/layer0-last"));
+        assert_eq!(
+            find_path_in_options(&options).as_deref(),
+            Some("/layer0-last")
+        );
+
+        let layered = vec![
+            OptionLayer::OptionList {
+                items: vec![("path".to_string(), "/first".to_string())],
+            },
+            OptionLayer::OptionList {
+                items: vec![
+                    ("PATH".to_string(), "/second".to_string()),
+                    ("path".to_string(), "/third".to_string()),
+                ],
+            },
+        ];
+        assert_eq!(find_write_option(&layered, "path"), Some("/third"));
+        assert_eq!(find_path_in_options(&layered).as_deref(), Some("/third"));
     }
 }

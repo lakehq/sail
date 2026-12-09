@@ -468,10 +468,10 @@
   description: |
     If `true`, allows overwriting the schema of the table when using `overwrite` mode.
   default:
-    value: "false"
-    parser: crate::options::parsers::parse_bool
+    value: ""
+    parser: crate::options::parsers::parse_optional_bool
   supported: true
-  rust_type: bool
+  rust_type: "Option<bool>"
   scopes:
     - write
   origins:
@@ -479,7 +479,7 @@
       keys:
         - overwrite_schema
         - overwriteSchema
-      parser: crate::options::parsers::parse_bool
+      parser: crate::options::parsers::parse_explicit_bool
 
 - key: data_change
   description: |

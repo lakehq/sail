@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlanProperties;
+use sail_common_datafusion::catalog::TableAccessCleanup;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_data_source::listing::commit::AbortedWriteCleanup;
 
@@ -36,6 +37,7 @@ pub struct JobDescriptor {
     pub range_shuffles: Vec<RangeShuffleState>,
     pub state: JobState,
     pub abort_cleanups: Vec<JobAbortCleanup>,
+    pub access_cleanups: Vec<TableAccessCleanup>,
     pub aborted: bool,
 }
 
@@ -114,8 +116,15 @@ impl JobDescriptor {
             range_shuffles,
             state,
             abort_cleanups: vec![],
+            access_cleanups: vec![],
             aborted: false,
         })
+    }
+
+    pub fn run_access_cleanups(&mut self) {
+        for cleanup in self.access_cleanups.drain(..) {
+            cleanup.run_now();
+        }
     }
 
     /// Gives the range shuffle its number of partitions, and the stages that read it

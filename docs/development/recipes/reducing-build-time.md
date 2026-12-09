@@ -29,7 +29,7 @@ across environments. Please consider the following items.
    export PYO3_PYTHON="$(hatch env find)/bin/python"
    ```
 
-Note that the `maturin` command and the `cargo` command enables different features for PyO3 (e.g. `extension-module`).
+The `maturin` and `cargo` commands enable different PyO3 features, such as `extension-module`.
 So if you alternate between the two build tools, the PyO3 library will still be rebuilt.
 
 If you run `hatch build`, it uses Maturin as the build system, and the build happens in an isolated Python environment.

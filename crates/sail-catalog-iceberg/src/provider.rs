@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use percent_encoding::percent_decode_str;
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{
     BeginTableAccessRequest, LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest,
-    TableAccessSession,
+    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
+    TableStorageCredentialsUpdate,
 };
+use sail_catalog::openapi::{REDACTED, sanitize_url};
 use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CatalogProvider, CreateDatabaseOptions,
     CreateTableColumnOptions, CreateTableOptions, CreateViewColumnOptions, CreateViewOptions,
@@ -23,8 +27,8 @@ use sail_common::utils::http::SAIL_USER_AGENT;
 use sail_common_datafusion::catalog::managed::METADATA_LOCATION_KEY;
 use sail_common_datafusion::catalog::{
     CapabilityFingerprint, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
-    DatabaseStatus, IcebergRestTableSessionRef, ScanAuthority, TableAccessSessionRef,
-    TableColumnStatus, TableKind, TableStatus,
+    DatabaseStatus, IcebergRestTableSessionRef, S3Endpoint, ScanAuthority, StorageCredential,
+    TableAccessSessionRef, TableColumnStatus, TableKind, TableStatus, TableStorageCredentials,
 };
 use sail_iceberg::utils::partition_transform::catalog_partition_field_from_iceberg;
 use sail_iceberg::{
@@ -33,6 +37,12 @@ use sail_iceberg::{
 };
 use tokio::sync::OnceCell;
 
+use crate::credentials::{
+    RefreshedStorageCredential, extract_table_s3_defaults,
+    extract_table_storage_credentials_with_locations, is_secret_config_key, is_url_config_key,
+    parent_directory_location, remote_signing_enabled as credentials_remote_signing_enabled,
+    select_refreshed_storage_credential,
+};
 use crate::r#gen::{ApiClient, ApiError, PageToken};
 use crate::sigv4_state::{SigV4Options, SigV4State};
 
@@ -49,17 +59,209 @@ pub const REST_CATALOG_PROP_ACCESS_DELEGATION: &str = "access-delegation";
 pub const REST_CATALOG_PROP_PAGE_SIZE: &str = "rest-page-size";
 
 const REST_CATALOG_DEFAULT_NAMESPACE_SEPARATOR: &str = "\x1F";
-// const REST_ACCESS_DELEGATION_VENDED_CREDENTIALS: &str = "vended-credentials";
+const REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION: &str = "header.X-Iceberg-Access-Delegation";
 const REST_ACCESS_DELEGATION_NONE: &str = "none";
+const REST_ACCESS_DELEGATION_VENDED_CREDENTIALS: &str = "vended-credentials";
 const REST_TABLE_SCAN_PLANNING_MODE_KEY: &str = "scan-planning-mode";
-const REST_REMOTE_SIGNING_ENABLED_KEY: &str = "s3.remote-signing-enabled";
+const LOAD_CREDENTIALS_ENDPOINT: &str =
+    "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials";
+const LOAD_CREDENTIALS_ENDPOINT_NO_PREFIX: &str =
+    "GET /v1/namespaces/{namespace}/tables/{table}/credentials";
+const MAX_CACHED_TABLE_S3_DEFAULTS: usize = 1024;
+
+#[derive(Debug, Clone)]
+enum CachedTableS3Defaults {
+    KnownNone,
+    Known(S3Endpoint),
+}
+
+type TableS3DefaultsKey = (Vec<String>, String);
+
+#[derive(Default)]
+struct TableS3DefaultsCacheInner {
+    entries: HashMap<TableS3DefaultsKey, CachedTableS3Defaults>,
+    order: VecDeque<TableS3DefaultsKey>,
+}
+
+/// Bounded per-table cache of non-secret `LoadTableResult.config` S3 transport defaults,
+/// distinguishing `KnownNone` (table was seen with no S3 endpoint override, e.g. AWS S3)
+/// from `Unseen` (cache miss) so `/credentials` refreshes avoid redundant `GET /tables/{table}`
+/// calls while preserving table-level `s3.endpoint` / `client.region` / `s3.path-style-access`.
+#[derive(Default)]
+struct TableS3DefaultsCache {
+    inner: Mutex<TableS3DefaultsCacheInner>,
+}
+
+impl TableS3DefaultsCache {
+    fn key(database: &Namespace, table: &str) -> TableS3DefaultsKey {
+        (Vec::<String>::from(database.clone()), table.to_string())
+    }
+
+    fn get(&self, database: &Namespace, table: &str) -> Option<CachedTableS3Defaults> {
+        let key = Self::key(database, table);
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entries.get(&key).cloned()
+    }
+
+    fn record(
+        &self,
+        database: &Namespace,
+        table: &str,
+        table_config: Option<&HashMap<String, String>>,
+    ) {
+        let key = Self::key(database, table);
+        let value = match extract_table_s3_defaults(table_config) {
+            Some(endpoint) => CachedTableS3Defaults::Known(endpoint),
+            None => CachedTableS3Defaults::KnownNone,
+        };
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.entries.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        while guard.entries.len() >= MAX_CACHED_TABLE_S3_DEFAULTS {
+            let Some(evicted) = guard.order.pop_front() else {
+                break;
+            };
+            guard.entries.remove(&evicted);
+        }
+        guard.order.push_back(key.clone());
+        guard.entries.insert(key, value);
+    }
+
+    fn remove_table(&self, database: &Namespace, table: &str) {
+        let key = Self::key(database, table);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.entries.remove(&key).is_some() {
+            guard.order.retain(|existing| existing != &key);
+        }
+    }
+
+    fn remove_namespace(&self, database: &Namespace) {
+        let ns = Vec::<String>::from(database.clone());
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entries.retain(|(entry_ns, _), _| entry_ns != &ns);
+        guard.order.retain(|(entry_ns, _)| entry_ns != &ns);
+    }
+}
+
+struct RedactedProperties<'a>(&'a HashMap<String, String>);
+
+impl fmt::Debug for RedactedProperties<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut entries: Vec<(&String, &String)> = self.0.iter().collect();
+        entries.sort_unstable_by_key(|(key, _)| *key);
+        let mut map = f.debug_map();
+        for (key, value) in entries {
+            if is_secret_config_key(key) {
+                map.entry(key, &REDACTED);
+            } else if is_url_config_key(key) {
+                map.entry(key, &sanitize_url(value));
+            } else {
+                map.entry(key, value);
+            }
+        }
+        map.finish()
+    }
+}
+
+fn normalize_catalog_endpoint(raw: &str) -> Option<String> {
+    let mut parts = raw.split_whitespace();
+    let method = parts.next()?;
+    let path = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(format!("{} {}", method.to_ascii_uppercase(), path))
+}
+
+/// Merges one Iceberg REST config layer into `target`, folding both `access-delegation`
+/// and case-insensitive `header.X-Iceberg-Access-Delegation` into canonical
+/// `access-delegation` within the layer so strict `defaults -> client -> overrides`
+/// precedence (`ConfigResponse.java`) applies uniformly across both keys.
+/// When `skip_access_delegation` is `true`, both access-delegation keys are ignored.
+fn merge_config_layer(
+    target: &mut HashMap<String, String>,
+    layer: HashMap<String, String>,
+    skip_uri: bool,
+    skip_access_delegation: bool,
+) {
+    let mut layer_direct_delegation: Option<String> = None;
+    let mut layer_header_delegation: Option<(String, String)> = None;
+
+    for (key, value) in layer {
+        if skip_uri && key == REST_CATALOG_PROP_URI {
+            continue;
+        }
+        if key == REST_CATALOG_PROP_ACCESS_DELEGATION {
+            if !skip_access_delegation {
+                layer_direct_delegation = Some(value);
+            }
+            continue;
+        }
+        if key.eq_ignore_ascii_case(REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION) {
+            if !skip_access_delegation {
+                let prefer = match &layer_header_delegation {
+                    None => true,
+                    Some((existing_key, _)) => {
+                        key == REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION
+                            || (existing_key != REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION
+                                && key < *existing_key)
+                    }
+                };
+                if prefer {
+                    layer_header_delegation = Some((key, value));
+                }
+            }
+            continue;
+        }
+        target.insert(key, value);
+    }
+
+    if let Some(value) =
+        layer_direct_delegation.or_else(|| layer_header_delegation.map(|(_, value)| value))
+    {
+        target.insert(REST_CATALOG_PROP_ACCESS_DELEGATION.to_string(), value);
+    }
+}
 
 // TODO: Further properties and configurations may be needed from:
 //  - https://iceberg.apache.org/docs/nightly/configuration/#catalog-properties
 //  - https://iceberg.apache.org/docs/nightly/spark-configuration/
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CatalogConfig<'a> {
     properties: Cow<'a, HashMap<String, String>>,
+    endpoints: Option<HashSet<String>>,
+}
+
+impl fmt::Debug for CatalogConfig<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CatalogConfig")
+            .field("properties", &RedactedProperties(self.properties.as_ref()))
+            .field("endpoints", &self.endpoints)
+            .finish()
+    }
+}
+
+impl<'a> CatalogConfig<'a> {
+    fn from_single_layer(properties: Cow<'a, HashMap<String, String>>) -> Self {
+        Self {
+            properties,
+            endpoints: None,
+        }
+    }
 }
 
 impl CatalogConfig<'_> {
@@ -103,22 +305,40 @@ impl CatalogConfig<'_> {
         }
     }
 
-    /// The value of the `X-Iceberg-Access-Delegation` header sent when loading a table.
-    /// `None` means the header is not sent.
+    /// The value of the `X-Iceberg-Access-Delegation` header sent when loading, creating,
+    /// or staging a table. `None` means the header is not sent.
     fn access_delegation(&self) -> Option<&str> {
-        match self
+        let raw = self
             .properties
             .get(REST_CATALOG_PROP_ACCESS_DELEGATION)
-            .map(|value| value.trim())
-        {
-            // FIXME: The `vended-credentials` default is commented out because Sail does not
-            // use vended credentials yet.
-            // None => Some(REST_ACCESS_DELEGATION_VENDED_CREDENTIALS),
-            None => None,
-            Some("") => None,
-            Some(value) if value.eq_ignore_ascii_case(REST_ACCESS_DELEGATION_NONE) => None,
-            Some(value) => Some(value),
+            .or_else(|| {
+                self.properties
+                    .get(REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION)
+            })
+            .or_else(|| {
+                self.properties
+                    .iter()
+                    .filter(|(key, _)| {
+                        key.eq_ignore_ascii_case(REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION)
+                    })
+                    .min_by(|(a, _), (b, _)| a.cmp(b))
+                    .map(|(_, value)| value)
+            })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(REST_ACCESS_DELEGATION_NONE) {
+            None
+        } else {
+            Some(trimmed)
         }
+    }
+
+    /// Returns whether the catalog advertised `loadCredentials` in `/v1/config` `endpoints`.
+    /// `None` means the server did not advertise an explicit endpoint list.
+    fn supports_load_credentials(&self) -> Option<bool> {
+        self.endpoints.as_ref().map(|endpoints| {
+            endpoints.contains(LOAD_CREDENTIALS_ENDPOINT)
+                || endpoints.contains(LOAD_CREDENTIALS_ENDPOINT_NO_PREFIX)
+        })
     }
 
     /// Converts a `Namespace` into a string representation for the REST API URL.
@@ -157,11 +377,23 @@ impl CatalogConfig<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IcebergRestCatalogOptions {
     pub credentials: Arc<dyn CatalogCredentials>,
     pub properties: HashMap<String, String>,
     pub sigv4: Option<SigV4Options>,
+    pub vended_credentials: bool,
+}
+
+impl fmt::Debug for IcebergRestCatalogOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IcebergRestCatalogOptions")
+            .field("credentials", &REDACTED)
+            .field("properties", &RedactedProperties(&self.properties))
+            .field("sigv4", &self.sigv4)
+            .field("vended_credentials", &self.vended_credentials)
+            .finish()
+    }
 }
 
 /// Provider for Apache Iceberg REST Catalog.
@@ -171,24 +403,26 @@ pub struct IcebergRestCatalogProvider {
     http_client: reqwest::Client,
     resolved_catalog_config: OnceCell<CatalogConfig<'static>>,
     sigv4_state: OnceCell<SigV4State>,
+    load_credentials_unsupported: AtomicBool,
+    stage_create_unsupported: AtomicBool,
+    table_s3_defaults: TableS3DefaultsCache,
 }
 
 impl IcebergRestCatalogProvider {
     pub fn new(name: String, options: IcebergRestCatalogOptions) -> CatalogResult<Self> {
-        let http_client = if options.sigv4.is_some() {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| CatalogError::External(format!("failed to build HTTP client: {e}")))?
-        } else {
-            reqwest::Client::new()
-        };
+        let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| CatalogError::External(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
             name,
             options,
             http_client,
             resolved_catalog_config: OnceCell::new(),
             sigv4_state: OnceCell::new(),
+            load_credentials_unsupported: AtomicBool::new(false),
+            stage_create_unsupported: AtomicBool::new(false),
+            table_s3_defaults: TableS3DefaultsCache::default(),
         })
     }
 
@@ -210,10 +444,13 @@ impl IcebergRestCatalogProvider {
         );
         if let Some(credential) = credentials.retrieve().await? {
             let scheme = credentials.scheme();
-            let header = reqwest::header::HeaderValue::from_str(&format!("{scheme} {credential}"))
-                .map_err(|e| {
-                    CatalogError::External(format!("Failed to create header value from token: {e}"))
-                })?;
+            let mut header = reqwest::header::HeaderValue::from_str(&format!(
+                "{scheme} {credential}"
+            ))
+            .map_err(|e| {
+                CatalogError::External(format!("Failed to create header value from token: {e}"))
+            })?;
+            header.set_sensitive(true);
             headers.insert(reqwest::header::AUTHORIZATION, header);
         }
         let client = ApiClient::new(base_path, http_client, headers);
@@ -238,9 +475,8 @@ impl IcebergRestCatalogProvider {
     }
 
     async fn bootstrap_client(&self) -> CatalogResult<ApiClient> {
-        let catalog_config = CatalogConfig {
-            properties: Cow::Borrowed(&self.options.properties),
-        };
+        let catalog_config =
+            CatalogConfig::from_single_layer(Cow::Borrowed(&self.options.properties));
         Self::configuration(
             &catalog_config,
             &self.options.credentials,
@@ -460,9 +696,8 @@ impl IcebergRestCatalogProvider {
     async fn resolved_catalog_config(&self) -> CatalogResult<&CatalogConfig<'static>> {
         self.resolved_catalog_config
             .get_or_try_init(|| async {
-                let catalog_config = CatalogConfig {
-                    properties: Cow::Borrowed(&self.options.properties),
-                };
+                let catalog_config =
+                    CatalogConfig::from_single_layer(Cow::Borrowed(&self.options.properties));
                 let warehouse = catalog_config.warehouse();
                 let config = self
                     .with_bootstrap_auth_retry(|client| {
@@ -471,18 +706,54 @@ impl IcebergRestCatalogProvider {
                     })
                     .await?
                     .map(|response| response.inner)
-                    .map_err(|e| CatalogError::External(format!("Failed to load config: {e}")))?;
+                    .map_err(|e| {
+                        Self::map_http_status_error(
+                            e.status(),
+                            format!("Failed to load config: {e}"),
+                        )
+                    })?;
 
-                let mut properties = config
-                    .defaults
-                    .into_iter()
-                    .filter(|(key, _)| key != REST_CATALOG_PROP_URI)
-                    .collect::<HashMap<_, _>>();
-                properties.extend(self.options.properties.clone());
-                properties.extend(config.overrides);
+                let mut properties = HashMap::new();
+                if self.options.vended_credentials {
+                    properties.insert(
+                        REST_CATALOG_PROP_ACCESS_DELEGATION.to_string(),
+                        REST_ACCESS_DELEGATION_VENDED_CREDENTIALS.to_string(),
+                    );
+                }
+                let skip_server_access_delegation = !self.options.vended_credentials;
+                merge_config_layer(
+                    &mut properties,
+                    config.defaults,
+                    true,
+                    skip_server_access_delegation,
+                );
+                merge_config_layer(
+                    &mut properties,
+                    self.options.properties.clone(),
+                    false,
+                    false,
+                );
+                merge_config_layer(
+                    &mut properties,
+                    config.overrides,
+                    false,
+                    skip_server_access_delegation,
+                );
+
+                let endpoints = config
+                    .endpoints
+                    .filter(|endpoints| !endpoints.is_empty())
+                    .map(|endpoints| {
+                        endpoints
+                            .into_iter()
+                            .filter_map(|endpoint| normalize_catalog_endpoint(&endpoint))
+                            .collect::<HashSet<_>>()
+                    })
+                    .filter(|endpoints| !endpoints.is_empty());
 
                 Ok::<_, CatalogError>(CatalogConfig {
                     properties: Cow::Owned(properties),
+                    endpoints,
                 })
             })
             .await
@@ -499,49 +770,178 @@ impl IcebergRestCatalogProvider {
         let namespace = catalog_config.namespace_string(database)?;
         let table_name = table.to_string();
         let access_delegation = access_delegation.map(ToOwned::to_owned);
-        self.with_auth_retry(|client| {
-            let prefix = prefix.clone();
-            let namespace = namespace.clone();
-            let table_name = table_name.clone();
-            let access_delegation = access_delegation.clone();
-            async move {
-                client
-                    .load_table(prefix, namespace, table_name, access_delegation, None, None)
-                    .await
-            }
-        })
-        .await?
-        .map(|response| response.inner)
-        .map_err(|error| {
-            if let ApiError::Response(response) = &error
-                && let crate::r#gen::LoadTableError::NotFound(body) = &response.inner
-            {
-                match body.error.r#type.as_str() {
-                    "NoSuchTableException" => {
-                        return CatalogError::NotFound(
-                            CatalogObject::Table,
-                            format!(
-                                "{}.{}",
-                                quote_namespace_if_needed(database),
-                                quote_name_if_needed(table)
-                            ),
-                        );
-                    }
-                    "NoSuchNamespaceException" => {
-                        return CatalogError::NotFound(
-                            CatalogObject::Namespace,
-                            quote_namespace_if_needed(database),
-                        );
-                    }
-                    _ => {}
+        let result = self
+            .with_auth_retry(|client| {
+                let prefix = prefix.clone();
+                let namespace = namespace.clone();
+                let table_name = table_name.clone();
+                let access_delegation = access_delegation.clone();
+                async move {
+                    client
+                        .load_table(prefix, namespace, table_name, access_delegation, None, None)
+                        .await
                 }
-            }
-            CatalogError::External(format!(
-                "Failed to load table {}.{}: {error}",
+            })
+            .await?
+            .map(|response| response.inner)
+            .map_err(|error| {
+                if error.status() == Some(reqwest::StatusCode::NOT_FOUND)
+                    && let Some(error_type) = error.error_type()
+                    && let Some(not_found) = Self::map_not_found_error(database, table, error_type)
+                {
+                    return not_found;
+                }
+                let message = format!(
+                    "Failed to load table {}.{}: {}",
+                    quote_namespace_if_needed(database),
+                    quote_name_if_needed(table),
+                    self.sanitized_api_error(&error)
+                );
+                Self::map_http_status_error(error.status(), message)
+            })?;
+        if self.options.vended_credentials && access_delegation.is_some() {
+            self.table_s3_defaults
+                .record(database, table, result.config.as_ref());
+        }
+        Ok(result)
+    }
+
+    fn map_not_found_error(
+        database: &Namespace,
+        table: &str,
+        error_type: &str,
+    ) -> Option<CatalogError> {
+        match error_type.trim() {
+            "NoSuchTableException" => Some(CatalogError::NotFound(
+                CatalogObject::Table,
+                format!(
+                    "{}.{}",
+                    quote_namespace_if_needed(database),
+                    quote_name_if_needed(table)
+                ),
+            )),
+            "NoSuchNamespaceException" => Some(CatalogError::NotFound(
+                CatalogObject::Namespace,
                 quote_namespace_if_needed(database),
-                quote_name_if_needed(table)
-            ))
-        })
+            )),
+            _ => None,
+        }
+    }
+
+    fn map_http_status_error(status: Option<reqwest::StatusCode>, message: String) -> CatalogError {
+        match status {
+            Some(reqwest::StatusCode::UNAUTHORIZED) => CatalogError::Unauthorized(message),
+            Some(reqwest::StatusCode::FORBIDDEN) => CatalogError::Forbidden(message),
+            Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => CatalogError::RateLimited(message),
+            _ => CatalogError::External(message),
+        }
+    }
+
+    fn is_stage_create_unsupported<E>(error: &ApiError<E>) -> bool {
+        matches!(
+            error.status(),
+            Some(reqwest::StatusCode::NOT_IMPLEMENTED | reqwest::StatusCode::NOT_ACCEPTABLE)
+        )
+    }
+
+    fn is_table_already_exists_error_type(error_type: &str) -> bool {
+        let error_type = error_type.trim();
+        error_type.eq_ignore_ascii_case("AlreadyExistsException")
+            || error_type.eq_ignore_ascii_case("TableAlreadyExistsException")
+            || error_type.eq_ignore_ascii_case("TableAlreadyExists")
+            || error_type.eq_ignore_ascii_case("TabularAlreadyExists")
+    }
+
+    async fn table_exists(
+        &self,
+        catalog_config: &CatalogConfig<'_>,
+        database: &Namespace,
+        table: &str,
+    ) -> bool {
+        let Ok(namespace) = catalog_config.namespace_string(database) else {
+            return false;
+        };
+        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let table_name = table.to_string();
+        matches!(
+            self.with_auth_retry(|client| {
+                let prefix = prefix.clone();
+                let namespace = namespace.clone();
+                let table_name = table_name.clone();
+                async move { client.table_exists(prefix, namespace, table_name).await }
+            })
+            .await,
+            Ok(Ok(_))
+        )
+    }
+
+    async fn is_table_already_exists_conflict<E>(
+        &self,
+        catalog_config: &CatalogConfig<'_>,
+        database: &Namespace,
+        table: &str,
+        error: &ApiError<E>,
+    ) -> bool {
+        if error.status() != Some(reqwest::StatusCode::CONFLICT) {
+            return false;
+        }
+        if let Some(error_type) = error.error_type().map(str::trim).filter(|t| !t.is_empty()) {
+            if Self::is_table_already_exists_error_type(error_type) {
+                return true;
+            }
+            if !error_type.eq_ignore_ascii_case("Conflict")
+                && !error_type.eq_ignore_ascii_case("ConflictException")
+            {
+                return false;
+            }
+        }
+        self.table_exists(catalog_config, database, table).await
+    }
+
+    fn format_http_error(
+        status: reqwest::StatusCode,
+        sigv4_enabled: bool,
+        error_type: Option<&str>,
+        message: Option<&str>,
+    ) -> String {
+        if status.is_success() {
+            return format!("HTTP {status}: invalid response body");
+        }
+        if sigv4_enabled {
+            return format!("HTTP {status}");
+        }
+        let error_type = error_type.map(str::trim).unwrap_or("");
+        let message = message.map(str::trim).unwrap_or("");
+        match (error_type.is_empty(), message.is_empty()) {
+            (true, true) => format!("HTTP {status}"),
+            (false, true) => format!("HTTP {status}: {error_type}"),
+            (true, false) => format!("HTTP {status}: {message}"),
+            (false, false) => format!("HTTP {status}: {error_type}: {message}"),
+        }
+    }
+
+    /// Formats an API error from a credential-returning endpoint without leaking raw response
+    /// bodies or `serde_json` parse values that may contain vended secrets.
+    ///
+    /// Uses the scrubbed structured `error_type` and `message` extracted by `sail_catalog::openapi`
+    /// across all Iceberg operations while keeping SigV4 responses strictly redacted to status code.
+    fn sanitized_api_error<E>(&self, error: &ApiError<E>) -> String {
+        match error {
+            ApiError::Sign(error) => format!("request signing error: {error}"),
+            ApiError::Request(error) => format!("request error: {error}"),
+            ApiError::Response(response) => Self::format_http_error(
+                response.status,
+                self.options.sigv4.is_some(),
+                response.error_type.as_deref(),
+                response.message.as_deref(),
+            ),
+            ApiError::Unknown(response) => Self::format_http_error(
+                response.status,
+                self.options.sigv4.is_some(),
+                response.error_type.as_deref(),
+                response.message.as_deref(),
+            ),
+        }
     }
 
     fn normalize_scan_planning_mode(value: &str) -> CatalogResult<String> {
@@ -582,18 +982,10 @@ impl IcebergRestCatalogProvider {
         table_config: Option<&HashMap<String, String>>,
         catalog_config: &CatalogConfig<'_>,
     ) -> bool {
-        table_config
-            .and_then(|config| config.get(REST_REMOTE_SIGNING_ENABLED_KEY))
-            .or_else(|| {
-                catalog_config
-                    .properties
-                    .get(REST_REMOTE_SIGNING_ENABLED_KEY)
-            })
-            .map(|value| value.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
+        credentials_remote_signing_enabled(None, table_config, catalog_config.properties.as_ref())
     }
 
-    fn hash_string_map<'a>(
+    fn hash_non_secret_string_map<'a>(
         entries: impl IntoIterator<Item = (&'a String, &'a String)>,
         hasher: &mut impl Hasher,
     ) {
@@ -601,7 +993,9 @@ impl IcebergRestCatalogProvider {
         entries.sort_by_key(|(key, _)| *key);
         for (key, value) in entries {
             key.hash(hasher);
-            value.hash(hasher);
+            if !is_secret_config_key(key) {
+                value.hash(hasher);
+            }
         }
     }
 
@@ -623,7 +1017,7 @@ impl IcebergRestCatalogProvider {
         scan_planning_mode.hash(&mut hasher);
         remote_signing_enabled.hash(&mut hasher);
         if let Some(config) = result.config.as_ref() {
-            Self::hash_string_map(config.iter(), &mut hasher);
+            Self::hash_non_secret_string_map(config.iter(), &mut hasher);
         }
         if let Some(credentials) = result.storage_credentials.as_ref() {
             let mut summaries = credentials
@@ -631,7 +1025,10 @@ impl IcebergRestCatalogProvider {
                 .map(|credential| {
                     let mut credential_hasher = DefaultHasher::new();
                     credential.prefix.hash(&mut credential_hasher);
-                    Self::hash_string_map(credential.config.iter(), &mut credential_hasher);
+                    Self::hash_non_secret_string_map(
+                        credential.config.iter(),
+                        &mut credential_hasher,
+                    );
                     (credential.prefix.as_str(), credential_hasher.finish())
                 })
                 .collect::<Vec<_>>();
@@ -672,6 +1069,59 @@ impl IcebergRestCatalogProvider {
         }
     }
 
+    fn collect_additional_table_locations(result: &crate::r#gen::LoadTableResult) -> Vec<String> {
+        let mut locations = Vec::new();
+        if let Some(properties) = result.metadata.properties.as_ref() {
+            for key in [
+                "write.data.path",
+                "write.folder-storage.path",
+                "write.metadata.path",
+            ] {
+                if let Some(value) = properties
+                    .get(key)
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+                {
+                    locations.push(value.to_string());
+                }
+            }
+        }
+        if let Some(metadata_location) = result
+            .metadata_location
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            && let Some(parent) = parent_directory_location(metadata_location)
+        {
+            locations.push(parent);
+        }
+        locations
+    }
+
+    fn extract_initial_credentials(
+        &self,
+        catalog_config: &CatalogConfig<'_>,
+        result: &crate::r#gen::LoadTableResult,
+    ) -> CatalogResult<TableStorageCredentialsUpdate> {
+        if !self.options.vended_credentials {
+            return Ok(TableStorageCredentialsUpdate::NotLoaded);
+        }
+        let Some(table_location) = result.metadata.location.as_deref() else {
+            return Ok(TableStorageCredentialsUpdate::NoneIssued);
+        };
+        let additional_locations = Self::collect_additional_table_locations(result);
+        let credentials = extract_table_storage_credentials_with_locations(
+            table_location,
+            &additional_locations,
+            catalog_config.properties.as_ref(),
+            result.config.as_ref(),
+            result.storage_credentials.as_deref(),
+        )?;
+        Ok(TableStorageCredentialsUpdate::from_authoritative(
+            (!credentials.is_empty()).then_some(credentials),
+        ))
+    }
+
     fn validate_create_table_access_session_requirements(
         catalog: &str,
         database: &Namespace,
@@ -687,24 +1137,12 @@ impl IcebergRestCatalogProvider {
             ));
         }
 
-        let mut configured_storage_fallbacks = Vec::new();
         if Self::remote_signing_enabled(result.config.as_ref(), catalog_config) {
-            configured_storage_fallbacks.push("remote signing");
-        }
-        if result
-            .storage_credentials
-            .as_ref()
-            .is_some_and(|credentials| !credentials.is_empty())
-        {
-            configured_storage_fallbacks.push("vended credentials");
-        }
-        if !configured_storage_fallbacks.is_empty() {
             log::warn!(
-                "Iceberg REST catalog {} create_table for {}.{} returned {}; using configured object-store credentials for create+write",
+                "Iceberg REST catalog {} create_table for {}.{} returned remote signing; using configured object-store credentials for create+write",
                 catalog,
                 quote_namespace_if_needed(database),
                 quote_name_if_needed(table),
-                configured_storage_fallbacks.join(", "),
             );
         }
 
@@ -755,25 +1193,52 @@ impl IcebergRestCatalogProvider {
             metadata_location: metadata_file.to_owned(),
             overwrite: Some(false),
         };
-        self.with_auth_retry(|client| {
-            let prefix = prefix.clone();
-            let namespace = namespace.clone();
-            let request = request.clone();
-            async move { client.register_table(prefix, namespace, request).await }
-        })
-        .await?
-        .map(|response| response.inner)
-        .map_err(|error| {
-            if error.status() == Some(reqwest::StatusCode::CONFLICT) {
-                CatalogError::AlreadyExists(CatalogObject::Table, table.to_owned())
-            } else if Self::commit_state_is_unknown(&error) {
-                CatalogError::CommitStateUnknown(
-                    format!("Failed to confirm Iceberg table registration: {error}").into(),
-                )
-            } else {
-                CatalogError::External(format!("Failed to register Iceberg table: {error}"))
+        let response = self
+            .with_auth_retry(|client| {
+                let prefix = prefix.clone();
+                let namespace = namespace.clone();
+                let request = request.clone();
+                async move { client.register_table(prefix, namespace, request).await }
+            })
+            .await?;
+        match response {
+            Ok(response) => {
+                let result = response.inner;
+                if self.options.vended_credentials {
+                    // `register_table` does not send `X-Iceberg-Access-Delegation`; clear any
+                    // stale cached S3 defaults so the next delegated load repopulates them.
+                    self.table_s3_defaults.remove_table(database, table);
+                }
+                Ok(result)
             }
-        })
+            Err(error) => {
+                if self
+                    .is_table_already_exists_conflict(config, database, table, &error)
+                    .await
+                {
+                    Err(CatalogError::AlreadyExists(
+                        CatalogObject::Table,
+                        table.to_owned(),
+                    ))
+                } else if Self::commit_state_is_unknown(&error) {
+                    Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Failed to confirm Iceberg table registration: {}",
+                            self.sanitized_api_error(&error)
+                        )
+                        .into(),
+                    ))
+                } else {
+                    Err(Self::map_http_status_error(
+                        error.status(),
+                        format!(
+                            "Failed to register Iceberg table: {}",
+                            self.sanitized_api_error(&error)
+                        ),
+                    ))
+                }
+            }
+        }
     }
 
     /// Converts an Iceberg REST API table load result into a catalog `TableStatus`.
@@ -1034,6 +1499,7 @@ impl IcebergRestCatalogProvider {
                 properties,
                 is_external: true,
             },
+            catalog_metadata: vec![],
         })
     }
 
@@ -1252,6 +1718,7 @@ impl IcebergRestCatalogProvider {
                 comment,
                 properties,
             },
+            catalog_metadata: vec![],
         })
     }
 }
@@ -1262,11 +1729,20 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         &self.name
     }
 
+    fn vended_credentials_enabled(&self) -> bool {
+        self.options.vended_credentials
+    }
+
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-        vec![
+        let mut capabilities = vec![
             LakehouseCapability::TableAccessSessions,
+            LakehouseCapability::CredentialVending,
             LakehouseCapability::IcebergRestCommit,
-        ]
+        ];
+        if !self.stage_create_unsupported.load(Ordering::Relaxed) {
+            capabilities.push(LakehouseCapability::CatalogManagedCreate);
+        }
+        capabilities
     }
 
     async fn get_lakehouse_table(
@@ -1277,14 +1753,15 @@ impl CatalogProvider for IcebergRestCatalogProvider {
     ) -> CatalogResult<(TableStatus, sail_catalog::lakehouse::LakehouseResolvedTable)> {
         let config = self.resolved_catalog_config().await?;
         let access_delegation = config.access_delegation();
-        let (result, session) = match self
+        let (result, session, initial_credentials) = match self
             .load_table_result(database, table, access_delegation)
             .await
         {
             Ok(result) => {
                 let session =
                     Self::rest_table_session_ref(&self.name, database, table, config, &result);
-                (result, Some(session))
+                let initial_credentials = self.extract_initial_credentials(config, &result)?;
+                (result, Some(session), initial_credentials)
             }
             Err(error @ CatalogError::NotFound(_, _)) => return Err(error),
             // A server may reject the access delegation header before it looks up the table,
@@ -1293,7 +1770,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             // that table access loads the table again with the header.
             Err(error) if access_delegation.is_some() => {
                 match self.load_table_result(database, table, None).await {
-                    Ok(result) => (result, None),
+                    Ok(result) => (result, None, TableStorageCredentialsUpdate::NotLoaded),
                     Err(not_found @ CatalogError::NotFound(_, _)) => return Err(not_found),
                     Err(_) => return Err(error),
                 }
@@ -1309,6 +1786,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             &self.lakehouse_capabilities(),
         );
         resolved.execution.rest_session = session;
+        resolved.initial_credentials = initial_credentials;
         Ok((status, resolved))
     }
 
@@ -1396,11 +1874,18 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 })
             }
             Err(e) if e.status() == Some(reqwest::StatusCode::CONFLICT) && if_not_exists => {
-                self.get_database(database).await
+                match self.get_database(database).await {
+                    Ok(status) => Ok(status),
+                    Err(CatalogError::NotFound(CatalogObject::Namespace, _)) => Err(
+                        CatalogError::External(format!("Failed to create namespace: {e}")),
+                    ),
+                    Err(err) => Err(err),
+                }
             }
-            Err(e) => Err(CatalogError::External(format!(
-                "Failed to create namespace: {e}"
-            ))),
+            Err(e) => Err(Self::map_http_status_error(
+                e.status(),
+                format!("Failed to create namespace: {e}"),
+            )),
         }
     }
 
@@ -1422,10 +1907,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     CatalogObject::Namespace,
                     quote_namespace_if_needed(database),
                 ),
-                _ => CatalogError::External(format!(
-                    "Failed to load namespace {}: {e}",
-                    quote_namespace_if_needed(database)
-                )),
+                e => Self::map_http_status_error(
+                    e.status(),
+                    format!(
+                        "Failed to load namespace {}: {e}",
+                        quote_namespace_if_needed(database)
+                    ),
+                ),
             })?;
 
         let comment = result
@@ -1459,7 +1947,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let namespaces = self
             .list_all_namespaces(catalog_config, parent)
             .await?
-            .map_err(|e| CatalogError::External(format!("Failed to list namespaces: {e}")))?;
+            .map_err(|e| {
+                Self::map_http_status_error(e.status(), format!("Failed to list namespaces: {e}"))
+            })?;
 
         Ok(namespaces
             .into_iter()
@@ -1492,11 +1982,31 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 })
                 .await?
             {
-                Ok(_) => Ok(()),
-                Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
-                Err(e) => Err(CatalogError::External(format!(
-                    "Failed to drop namespace: {e}"
-                ))),
+                Ok(_) => {
+                    self.table_s3_defaults.remove_namespace(database);
+                    Ok(())
+                }
+                Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => {
+                    self.table_s3_defaults.remove_namespace(database);
+                    Ok(())
+                }
+                Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                    Err(CatalogError::NotFound(
+                        CatalogObject::Namespace,
+                        quote_namespace_if_needed(database),
+                    ))
+                }
+                Err(e) if e.status() == Some(reqwest::StatusCode::CONFLICT) => {
+                    Err(CatalogError::Conflict(format!(
+                        "Namespace {} is not empty: {}",
+                        quote_namespace_if_needed(database),
+                        self.sanitized_api_error(&e)
+                    )))
+                }
+                Err(e) => Err(Self::map_http_status_error(
+                    e.status(),
+                    format!("Failed to drop namespace: {e}"),
+                )),
             }
         };
 
@@ -1521,15 +2031,24 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                             })
                             .await?
                         {
-                            Ok(_) => {}
+                            Ok(_) => {
+                                self.table_s3_defaults
+                                    .remove_table(database, &identifier.name);
+                            }
                             // The table was already removed (a concurrent drop), which is
                             // an acceptable outcome for a cascade, so keep going.
-                            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {}
+                            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                                self.table_s3_defaults
+                                    .remove_table(database, &identifier.name);
+                            }
                             Err(e) => {
-                                return Err(CatalogError::External(format!(
-                                    "Failed to drop table '{}' while cascading namespace drop: {e}",
-                                    identifier.name
-                                )));
+                                return Err(Self::map_http_status_error(
+                                    e.status(),
+                                    format!(
+                                        "Failed to drop table '{}' while cascading namespace drop: {e}",
+                                        identifier.name
+                                    ),
+                                ));
                             }
                         }
                     }
@@ -1540,9 +2059,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     return drop_namespace().await;
                 }
                 Err(e) => {
-                    return Err(CatalogError::External(format!(
-                        "Failed to list tables while cascading namespace drop: {e}"
-                    )));
+                    return Err(Self::map_http_status_error(
+                        e.status(),
+                        format!("Failed to list tables while cascading namespace drop: {e}"),
+                    ));
                 }
             }
             match self
@@ -1565,10 +2085,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                             // an acceptable outcome for a cascade, so keep going.
                             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {}
                             Err(e) => {
-                                return Err(CatalogError::External(format!(
-                                    "Failed to drop view '{}' while cascading namespace drop: {e}",
-                                    identifier.name
-                                )));
+                                return Err(Self::map_http_status_error(
+                                    e.status(),
+                                    format!(
+                                        "Failed to drop view '{}' while cascading namespace drop: {e}",
+                                        identifier.name
+                                    ),
+                                ));
                             }
                         }
                     }
@@ -1588,9 +2111,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                             | Some(reqwest::StatusCode::NOT_IMPLEMENTED)
                     ) => {}
                 Err(e) => {
-                    return Err(CatalogError::External(format!(
-                        "Failed to list views while cascading namespace drop: {e}"
-                    )));
+                    return Err(Self::map_http_status_error(
+                        e.status(),
+                        format!("Failed to list views while cascading namespace drop: {e}"),
+                    ));
                 }
             }
         }
@@ -1638,6 +2162,17 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
+        self.create_table_with_credentials(database, table, options)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    async fn create_table_with_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         let CreateTableOptions {
             columns,
             comment,
@@ -1663,7 +2198,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         if mode.ignore_if_exists()
             && let Ok(existing) = self.get_table(database, table).await
         {
-            return Ok(existing);
+            return Ok((existing, TableStorageCredentialsUpdate::Unchanged));
         }
 
         if mode.is_replace() {
@@ -1679,10 +2214,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     .map(|(key, value)| (key.as_str(), value.as_str())),
             )
         {
+            let catalog_config = self.resolved_catalog_config().await?;
             let result = self
                 .register_metadata_file(database, table, metadata_location)
                 .await?;
-            return Self::load_table_result_to_status(&self.name, database, table, result);
+            let initial_credentials = self.extract_initial_credentials(catalog_config, &result)?;
+            let status = Self::load_table_result_to_status(&self.name, database, table, result)?;
+            return Ok((status, initial_credentials));
         }
 
         let catalog_config = self.resolved_catalog_config().await?;
@@ -1736,16 +2274,52 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
         let prefix = catalog_config.prefix().map(ToOwned::to_owned);
         let namespace = catalog_config.namespace_string(database)?;
-        let result = self
+        let access_delegation = if self.options.vended_credentials {
+            catalog_config.access_delegation().map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        let response = self
             .with_auth_retry(|client| {
                 let prefix = prefix.clone();
                 let namespace = namespace.clone();
+                let access_delegation = access_delegation.clone();
                 let request = request.clone();
-                async move { client.create_table(prefix, namespace, None, request).await }
+                async move {
+                    client
+                        .create_table(prefix, namespace, access_delegation, request)
+                        .await
+                }
             })
-            .await?
-            .map(|response| response.inner)
-            .map_err(|e| CatalogError::External(format!("Failed to create table: {e}")))?;
+            .await?;
+        let result = match response {
+            Ok(response) => {
+                let result = response.inner;
+                if self.options.vended_credentials && access_delegation.is_some() {
+                    self.table_s3_defaults
+                        .record(database, table, result.config.as_ref());
+                }
+                result
+            }
+            Err(error) => {
+                if self
+                    .is_table_already_exists_conflict(catalog_config, database, table, &error)
+                    .await
+                {
+                    return Err(CatalogError::AlreadyExists(
+                        CatalogObject::Table,
+                        table.to_string(),
+                    ));
+                }
+                return Err(Self::map_http_status_error(
+                    error.status(),
+                    format!(
+                        "Failed to create table: {}",
+                        self.sanitized_api_error(&error)
+                    ),
+                ));
+            }
+        };
 
         if is_write_precondition {
             Self::validate_create_table_write_schema(&request.schema, &result)?;
@@ -1757,7 +2331,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 &result,
             )?;
         }
-        Self::load_table_result_to_status(&self.name, database, table, result)
+        let initial_credentials = self.extract_initial_credentials(catalog_config, &result)?;
+        let status = Self::load_table_result_to_status(&self.name, database, table, result)?;
+        Ok((status, initial_credentials))
     }
 
     async fn stage_table_replacement(
@@ -1765,7 +2341,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         use sail_common_datafusion::catalog::{
             LakehouseOperation, ReplacementAuthority, TableReplacement,
         };
@@ -1807,6 +2383,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             Err(CatalogError::NotFound(CatalogObject::Table, _))
                 if !options.mode.replace_requires_existing() =>
             {
+                if self.stage_create_unsupported.load(Ordering::Relaxed) {
+                    return Err(CatalogError::UnsupportedCapability(
+                        "Staged Iceberg table creation is not supported by the catalog".to_string(),
+                    ));
+                }
                 let version = requested_iceberg_format_version(&property_updates)?;
                 let schema_version = if options
                     .columns
@@ -1849,18 +2430,60 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 };
                 let prefix = config.prefix().map(ToOwned::to_owned);
                 let namespace = config.namespace_string(database)?;
+                let access_delegation = if self.options.vended_credentials {
+                    config.access_delegation().map(ToOwned::to_owned)
+                } else {
+                    None
+                };
                 let response = self
                     .with_auth_retry(|client| {
                         let prefix = prefix.clone();
                         let namespace = namespace.clone();
+                        let access_delegation = access_delegation.clone();
                         let request = request.clone();
-                        async move { client.create_table(prefix, namespace, None, request).await }
+                        async move {
+                            client
+                                .create_table(prefix, namespace, access_delegation, request)
+                                .await
+                        }
                     })
-                    .await?
-                    .map_err(|error| {
-                        CatalogError::External(format!("Failed to stage Iceberg table: {error}"))
-                    })?;
-                (response.inner, false)
+                    .await?;
+                let staged_result = match response {
+                    Ok(response) => {
+                        let result = response.inner;
+                        if self.options.vended_credentials && access_delegation.is_some() {
+                            self.table_s3_defaults
+                                .record(database, table, result.config.as_ref());
+                        }
+                        result
+                    }
+                    Err(error) => {
+                        if self
+                            .is_table_already_exists_conflict(config, database, table, &error)
+                            .await
+                        {
+                            return Err(CatalogError::AlreadyExists(
+                                CatalogObject::Table,
+                                table.to_string(),
+                            ));
+                        }
+                        if Self::is_stage_create_unsupported(&error) {
+                            self.stage_create_unsupported.store(true, Ordering::Relaxed);
+                            return Err(CatalogError::UnsupportedCapability(format!(
+                                "Staged Iceberg table creation is not supported by the catalog: {}",
+                                self.sanitized_api_error(&error)
+                            )));
+                        }
+                        return Err(Self::map_http_status_error(
+                            error.status(),
+                            format!(
+                                "Failed to stage Iceberg table: {}",
+                                self.sanitized_api_error(&error)
+                            ),
+                        ));
+                    }
+                };
+                (staged_result, false)
             }
             Err(error) => return Err(error),
         };
@@ -1896,6 +2519,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         catalog_table.extend(Vec::<String>::from(database.clone()));
         catalog_table.push(table.to_string());
         let metadata_location = result.metadata_location.clone();
+        let initial_credentials = self.extract_initial_credentials(config, &result)?;
         let status = Self::load_table_result_to_status(&self.name, database, table, result)?;
         let execution = sail_catalog::lakehouse::resolve_lakehouse_table_status(
             self.name.clone(),
@@ -1921,45 +2545,48 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 execution,
             }
         };
-        Ok(TableReplacement {
-            migration_backup: None,
-            catalog_table,
-            authority,
-            require_existing: options.mode.replace_requires_existing(),
-            existing,
-            columns: options
-                .columns
-                .into_iter()
-                .map(|mut column| {
-                    if let Some(comment) = column.comment {
-                        column.metadata.entry("comment".into()).or_insert(comment);
-                    }
-                    if let Some(default) = column.default {
-                        column
-                            .metadata
-                            .entry(
-                                sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
-                                    .as_str()
-                                    .into(),
-                            )
-                            .or_insert(default);
-                    }
-                    (
-                        column.name,
-                        column.data_type,
-                        column.nullable,
-                        column.metadata,
-                    )
-                })
-                .collect(),
-            location: metadata.location,
-            format: options.format,
-            partition_by: options.partition_by,
-            sort_by: options.sort_by,
-            properties: metadata.properties.into_iter().collect(),
-            property_updates,
-            is_external: options.is_external,
-        })
+        Ok(Some(StagedTableReplacement::new(
+            TableReplacement {
+                migration_backup: None,
+                catalog_table,
+                authority,
+                require_existing: options.mode.replace_requires_existing(),
+                existing,
+                columns: options
+                    .columns
+                    .into_iter()
+                    .map(|mut column| {
+                        if let Some(comment) = column.comment {
+                            column.metadata.entry("comment".into()).or_insert(comment);
+                        }
+                        if let Some(default) = column.default {
+                            column
+                                .metadata
+                                .entry(
+                                    sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
+                                        .as_str()
+                                        .into(),
+                                )
+                                .or_insert(default);
+                        }
+                        (
+                            column.name,
+                            column.data_type,
+                            column.nullable,
+                            column.metadata,
+                        )
+                    })
+                    .collect(),
+                location: metadata.location,
+                format: options.format,
+                partition_by: options.partition_by,
+                sort_by: options.sort_by,
+                properties: metadata.properties.into_iter().collect(),
+                property_updates,
+                is_external: options.is_external,
+            },
+            initial_credentials,
+        )))
     }
 
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
@@ -1974,7 +2601,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let identifiers = self
             .list_all_table_identifiers(catalog_config, namespace)
             .await?
-            .map_err(|e| CatalogError::External(format!("Failed to list tables: {e}")))?;
+            .map_err(|e| {
+                Self::map_http_status_error(e.status(), format!("Failed to list tables: {e}"))
+            })?;
 
         Ok(identifiers
             .into_iter()
@@ -1994,6 +2623,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     properties: Vec::new(),
                     is_external: true,
                 },
+                catalog_metadata: vec![],
             })
             .collect())
     }
@@ -2022,9 +2652,18 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             })
             .await?
         {
-            Ok(_) => Ok(()),
-            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
-            Err(e) => Err(CatalogError::External(format!("Failed to drop table: {e}"))),
+            Ok(_) => {
+                self.table_s3_defaults.remove_table(database, table);
+                Ok(())
+            }
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => {
+                self.table_s3_defaults.remove_table(database, table);
+                Ok(())
+            }
+            Err(e) => Err(Self::map_http_status_error(
+                e.status(),
+                format!("Failed to drop table: {e}"),
+            )),
         }
     }
 
@@ -2053,8 +2692,14 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             async move { client.rename_table(prefix, body).await }
         })
         .await?
-        .map(|_| ())
-        .map_err(|e| CatalogError::External(format!("Failed to rename Iceberg table: {e}")))
+        .map(|_| {
+            self.table_s3_defaults.remove_table(database, table);
+            self.table_s3_defaults
+                .remove_table(destination_database, destination_table);
+        })
+        .map_err(|e| {
+            Self::map_http_status_error(e.status(), format!("Failed to rename Iceberg table: {e}"))
+        })
     }
 
     async fn alter_table(
@@ -2275,19 +2920,26 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             purpose: _,
         } = request;
         // A context from `get_lakehouse_table` usually has the session from that table load.
-        let rest_session = match context.rest_session.take() {
-            Some(rest_session) => rest_session,
+        let (rest_session, initial_credentials) = match context.rest_session.take() {
+            Some(rest_session) => (rest_session, TableStorageCredentialsUpdate::Unchanged),
             None => {
                 let catalog_config = self.resolved_catalog_config().await?;
                 let access_delegation = catalog_config.access_delegation().map(ToOwned::to_owned);
                 let result = self
                     .load_table_result(database, table, access_delegation.as_deref())
                     .await?;
-                Self::rest_table_session_ref(&self.name, database, table, catalog_config, &result)
+                let rest_session = Self::rest_table_session_ref(
+                    &self.name,
+                    database,
+                    table,
+                    catalog_config,
+                    &result,
+                );
+                let initial_credentials =
+                    self.extract_initial_credentials(catalog_config, &result)?;
+                (rest_session, initial_credentials)
             }
         };
-        // TODO: Convert preserved REST table-session credentials into operation-scoped
-        // FileIO/object-store access instead of only fingerprinting the session.
         let server_side = match &rest_session.scan_planning_mode {
             Some(mode) => Self::normalize_scan_planning_mode(mode)? == "server",
             None => false,
@@ -2319,7 +2971,126 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             expires_at_ms: None,
             credential_scope,
             capability_fingerprint: context.capability_fingerprint,
+            initial_credentials,
         })
+    }
+
+    async fn get_table_storage_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: TableStorageCredentialsRequest,
+    ) -> CatalogResult<Option<TableStorageCredentials>> {
+        if !self.options.vended_credentials {
+            return Ok(None);
+        }
+        let catalog_config = self.resolved_catalog_config().await?;
+        let use_load_credentials = !self.load_credentials_unsupported.load(Ordering::Relaxed)
+            && catalog_config.supports_load_credentials().unwrap_or(true);
+
+        let cached_table_s3 = self.table_s3_defaults.get(database, table);
+        let (table_config_known, cached_s3_defaults) = match &cached_table_s3 {
+            Some(CachedTableS3Defaults::Known(endpoint)) => (true, Some(endpoint)),
+            Some(CachedTableS3Defaults::KnownNone) => (true, None),
+            None => (false, None),
+        };
+
+        let mut load_credentials_entries = Vec::new();
+
+        if use_load_credentials {
+            let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+            let namespace = catalog_config.namespace_string(database)?;
+            let table_name = table.to_string();
+            let response = self
+                .with_auth_retry(|client| {
+                    let prefix = prefix.clone();
+                    let namespace = namespace.clone();
+                    let table_name = table_name.clone();
+                    async move { client.load_credentials(prefix, namespace, table_name).await }
+                })
+                .await?;
+            match response {
+                Ok(response) => {
+                    match select_refreshed_storage_credential(
+                        &request.location,
+                        catalog_config.properties.as_ref(),
+                        cached_s3_defaults,
+                        &response.inner.storage_credentials,
+                        None,
+                    )? {
+                        RefreshedStorageCredential::RemoteSigning => return Ok(None),
+                        RefreshedStorageCredential::Vended(credentials) => {
+                            let unseen_s3_without_endpoint = !table_config_known
+                                && matches!(
+                                    &credentials.credential,
+                                    StorageCredential::S3 { endpoint, .. }
+                                        if endpoint.as_ref().is_none_or(|ep| ep.url.is_none())
+                                );
+                            if !unseen_s3_without_endpoint {
+                                return Ok(Some(credentials));
+                            }
+                        }
+                        RefreshedStorageCredential::NotFound => {}
+                    }
+                    // Either `/credentials` returned no usable entry (e.g. empty
+                    // `storage-credentials` on a legacy `LoadTableResult.config` server)
+                    // or this table has never been loaded on this provider and the entry
+                    // omitted `s3.endpoint`. Fall back to `load_table_result` once to load
+                    // and cache `LoadTableResult.config`.
+                    load_credentials_entries = response.inner.storage_credentials;
+                }
+                Err(error) => {
+                    if error.status() == Some(reqwest::StatusCode::NOT_FOUND)
+                        && let Some(error_type) = error.error_type()
+                        && let Some(not_found) =
+                            Self::map_not_found_error(database, table, error_type)
+                    {
+                        return Err(not_found);
+                    }
+                    let unsupported = matches!(
+                        error.status(),
+                        Some(
+                            reqwest::StatusCode::NOT_FOUND
+                                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                                | reqwest::StatusCode::NOT_ACCEPTABLE
+                                | reqwest::StatusCode::NOT_IMPLEMENTED
+                        )
+                    );
+                    if !unsupported {
+                        let message = format!(
+                            "Failed to load storage credentials for table {}.{}: {}",
+                            quote_namespace_if_needed(database),
+                            quote_name_if_needed(table),
+                            self.sanitized_api_error(&error)
+                        );
+                        return Err(Self::map_http_status_error(error.status(), message));
+                    }
+                    self.load_credentials_unsupported
+                        .store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let result = self
+            .load_table_result(database, table, catalog_config.access_delegation())
+            .await?;
+        let entries = result
+            .storage_credentials
+            .as_deref()
+            .filter(|entries| !entries.is_empty())
+            .unwrap_or(&load_credentials_entries);
+        match select_refreshed_storage_credential(
+            &request.location,
+            catalog_config.properties.as_ref(),
+            None,
+            entries,
+            result.config.as_ref(),
+        )? {
+            RefreshedStorageCredential::Vended(credentials) => Ok(Some(credentials)),
+            RefreshedStorageCredential::RemoteSigning | RefreshedStorageCredential::NotFound => {
+                Ok(None)
+            }
+        }
     }
 
     async fn create_view(
@@ -2455,7 +3226,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             })
             .await?
             .map(|response| response.inner)
-            .map_err(|e| CatalogError::External(format!("Failed to create view: {e}")))?;
+            .map_err(|e| {
+                Self::map_http_status_error(e.status(), format!("Failed to create view: {e}"))
+            })?;
 
         Self::load_view_result_to_status(&self.name, database, view, result)
     }
@@ -2487,7 +3260,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 {
                     CatalogError::NotSupported("list views".to_string())
                 }
-                _ => CatalogError::External(format!("Failed to list views: {e}")),
+                e => Self::map_http_status_error(e.status(), format!("Failed to list views: {e}")),
             })?;
         let catalog = &self.name;
         Ok(identifiers
@@ -2502,6 +3275,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     comment: None,
                     properties: Vec::new(),
                 },
+                catalog_metadata: vec![],
             })
             .collect())
     }
@@ -2528,7 +3302,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         {
             Ok(_) => Ok(()),
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
-            Err(e) => Err(CatalogError::External(format!("Failed to drop view: {e}"))),
+            Err(e) => Err(Self::map_http_status_error(
+                e.status(),
+                format!("Failed to drop view: {e}"),
+            )),
         }
     }
 }
@@ -3181,6 +3958,14 @@ mod tests {
             name: Option<&str>,
             properties: HashMap<String, String>,
         ) -> Self {
+            Self::new_with_vended_credentials(name, properties, false).await
+        }
+
+        async fn new_with_vended_credentials(
+            name: Option<&str>,
+            properties: HashMap<String, String>,
+            vended_credentials: bool,
+        ) -> Self {
             let server = MockServer::start().await;
 
             Mock::given(method("GET"))
@@ -3197,8 +3982,11 @@ mod tests {
             let name_str = name.unwrap_or("");
             let mut props = properties;
             props.insert(REST_CATALOG_PROP_URI.to_string(), server.uri());
-            let catalog =
-                IcebergRestCatalogProvider::new(name_str.to_string(), test_options(props)).unwrap();
+            let catalog = IcebergRestCatalogProvider::new(
+                name_str.to_string(),
+                test_options_with_vended_credentials(props, vended_credentials),
+            )
+            .unwrap();
 
             Self {
                 name: name_str.to_string(),
@@ -3337,10 +4125,18 @@ mod tests {
     }
 
     fn test_options(properties: HashMap<String, String>) -> IcebergRestCatalogOptions {
+        test_options_with_vended_credentials(properties, false)
+    }
+
+    fn test_options_with_vended_credentials(
+        properties: HashMap<String, String>,
+        vended_credentials: bool,
+    ) -> IcebergRestCatalogOptions {
         IcebergRestCatalogOptions {
             credentials: Arc::new(EmptyCatalogCredentials),
             properties,
             sigv4: None,
+            vended_credentials,
         }
     }
 
@@ -3424,7 +4220,8 @@ mod tests {
                     )
                     .await;
                 if stages && !replace_only {
-                    let replacement = result.unwrap();
+                    let staged = result.unwrap().unwrap();
+                    let replacement = staged.replacement;
                     assert!(!replacement.existing);
                     assert_eq!(replacement.location, "s3://bucket/table");
                     let serialized = serde_json::to_string(&replacement).unwrap();
@@ -5900,7 +6697,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, CatalogError::External(message) if message.contains("403 Forbidden")),
+            matches!(&err, CatalogError::Forbidden(message) if message.contains("403 Forbidden")),
             "{err:?}"
         );
     }
@@ -5911,7 +6708,7 @@ mod tests {
             rejected_access_delegation_context(1, iceberg_error_response(500, "ServerError")).await;
         let err = get_read_lakehouse_table(&ctx).await.unwrap_err();
         assert!(
-            matches!(&err, CatalogError::External(message) if message.contains("403 Forbidden")),
+            matches!(&err, CatalogError::Forbidden(message) if message.contains("403 Forbidden")),
             "{err:?}"
         );
     }
@@ -6554,10 +7351,13 @@ mod tests {
     }
 
     fn error_with_status(status: reqwest::StatusCode) -> ApiError<()> {
-        ApiError::Unknown(Box::new(crate::r#gen::Response {
+        ApiError::Unknown(Box::new(crate::r#gen::ErrorResponse {
             inner: (),
             status,
             headers: reqwest::header::HeaderMap::new(),
+            body: String::new(),
+            error_type: None,
+            message: None,
         }))
     }
 
@@ -6603,6 +7403,7 @@ mod tests {
                 credentials: Arc::new(FileCatalogCredentials::new(&token_path)),
                 properties,
                 sigv4: None,
+                vended_credentials: false,
             },
         )
         .unwrap();
@@ -6643,6 +7444,7 @@ mod tests {
                 credentials: Arc::new(BasicCatalogCredentials::new("user", "pass")),
                 properties,
                 sigv4: None,
+                vended_credentials: false,
             },
         )
         .unwrap();
@@ -6683,6 +7485,7 @@ mod tests {
                 credentials: Arc::new(EmptyCatalogCredentials),
                 properties,
                 sigv4: Some(sigv4.clone()),
+                vended_credentials: false,
             },
         )
         .unwrap();
@@ -6727,6 +7530,7 @@ mod tests {
                 credentials: Arc::new(BasicCatalogCredentials::new("user", "pass")),
                 properties,
                 sigv4: Some(sigv4.clone()),
+                vended_credentials: false,
             },
         )
         .unwrap();
@@ -6767,6 +7571,7 @@ mod tests {
                 credentials: Arc::new(EmptyCatalogCredentials),
                 properties,
                 sigv4: Some(sigv4.clone()),
+                vended_credentials: false,
             },
         )
         .unwrap();
@@ -6923,6 +7728,7 @@ mod tests {
             credentials: Arc::new(FileCatalogCredentials::new(&token_path)),
             properties: props,
             sigv4: None,
+            vended_credentials: false,
         };
         let catalog = IcebergRestCatalogProvider::new(String::new(), options).unwrap();
 
@@ -7102,6 +7908,7 @@ mod tests {
             credentials: Arc::new(FileCatalogCredentials::new(&token_path)),
             properties: props,
             sigv4: None,
+            vended_credentials: false,
         };
         let catalog = IcebergRestCatalogProvider::new("rest".to_string(), options).unwrap();
 
@@ -7109,5 +7916,313 @@ mod tests {
         let tables = catalog.list_tables(&namespace).await.unwrap();
         let names: Vec<String> = tables.into_iter().map(|t| t.name).collect();
         assert_eq!(names, vec!["t1", "t2"]);
+    }
+
+    #[tokio::test]
+    async fn vended_credentials_never_leak_in_debug_or_serde() {
+        let ctx = TestContext::new_with_vended_credentials(
+            Some("rest"),
+            HashMap::from([(
+                REST_CATALOG_PROP_ACCESS_DELEGATION.to_string(),
+                "vended-credentials".to_string(),
+            )]),
+            true,
+        )
+        .await;
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let location = "s3://bucket/warehouse/db1/secrettbl";
+        let secret_key = "SUPER-SECRET-KEY-999";
+        let secret_token = "SUPER-SECRET-TOKEN-888";
+        let access_key = "ASIA-ACCESS-KEY-777";
+        let response_body = serde_json::json!({
+            "metadata-location": format!("{location}/metadata/v1.metadata.json"),
+            "metadata": {
+                "format-version": 2,
+                "table-uuid": "12345678-1234-1234-1234-123456789012",
+                "location": location,
+                "last-sequence-number": 0,
+                "last-updated-ms": 1,
+                "last-column-id": 1,
+                "current-schema-id": 0,
+                "default-spec-id": 0,
+                "last-partition-id": 999,
+                "partition-specs": [{ "spec-id": 0, "fields": [] }],
+                "default-sort-order-id": 0,
+                "sort-orders": [{ "order-id": 0, "fields": [] }],
+                "schemas": [{
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [{ "id": 1, "name": "id", "required": true, "type": "long" }]
+                }]
+            },
+            "config": {
+                "s3.endpoint": "http://127.0.0.1:8333",
+                "client.region": "us-east-1",
+                "s3.path-style-access": "true"
+            },
+            "storage-credentials": [{
+                "prefix": location,
+                "config": {
+                    "s3.access-key-id": access_key,
+                    "s3.secret-access-key": secret_key,
+                    "s3.session-token": secret_token,
+                    "s3.session-token-expires-at-ms": "1900000000000"
+                }
+            }]
+        });
+
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/db1/tables/secrettbl")))
+            .and(header("X-Iceberg-Access-Delegation", "vended-credentials"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response_body))
+            .expect(3)
+            .mount(&ctx.server)
+            .await;
+
+        let (_, resolved) = ctx
+            .catalog
+            .get_lakehouse_table(
+                &namespace,
+                "secrettbl",
+                sail_catalog::lakehouse::ResolveLakehouseTableRequest {
+                    catalog_table: vec!["rest".into(), "db1".into(), "secrettbl".into()],
+                    operation: LakehouseOperation::Read,
+                    requested_format: Some(LakehouseFormat::Iceberg),
+                    options: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(resolved.initial_credentials.has_credentials());
+
+        let create_plan = sail_catalog::lakehouse::LakehouseCreatePlan {
+            table: resolved.clone(),
+            materialization: sail_catalog::lakehouse::LakehouseCreateMaterialization::None,
+            staged: None,
+        };
+
+        let mut reload_request = table_read_access_request();
+        reload_request.context.rest_session = None;
+        let session = ctx
+            .catalog
+            .begin_table_access(&namespace, "secrettbl", reload_request)
+            .await
+            .unwrap();
+        assert!(session.initial_credentials.has_credentials());
+
+        let mut replace_options = simple_create_table_options();
+        replace_options.mode = sail_catalog::provider::CreateTableMode::Replace;
+        let staged = ctx
+            .catalog
+            .stage_table_replacement(
+                &namespace,
+                "secrettbl",
+                StageTableOptions::Definition(replace_options),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(staged.initial_credentials.has_credentials());
+
+        let sensitive_props = HashMap::from([
+            (
+                REST_CATALOG_PROP_URI.to_string(),
+                format!(
+                    "https://user:{secret_key}@catalog.example.com/api?token={secret_token}#frag"
+                ),
+            ),
+            (
+                "header.Authorization".to_string(),
+                format!("Bearer {secret_token}"),
+            ),
+            ("oauth2.credential".to_string(), secret_key.to_string()),
+            ("x.api-key".to_string(), access_key.to_string()),
+        ]);
+        let debug_options = IcebergRestCatalogOptions {
+            credentials: Arc::new(BasicCatalogCredentials::new("user", secret_key)),
+            properties: sensitive_props.clone(),
+            sigv4: None,
+            vended_credentials: true,
+        };
+        let debug_config = CatalogConfig::from_single_layer(Cow::Borrowed(&sensitive_props));
+
+        let outputs = [
+            format!("{resolved:?}"),
+            format!("{create_plan:?}"),
+            format!("{session:?}"),
+            format!("{staged:?}"),
+            serde_json::to_string(&staged.replacement).unwrap(),
+            format!("{:?}", session.context),
+            serde_json::to_string(&session.context).unwrap(),
+            format!("{debug_options:?}"),
+            format!("{debug_config:?}"),
+        ];
+        for output in outputs {
+            assert!(!output.contains(access_key), "leaked access key: {output}");
+            assert!(!output.contains(secret_key), "leaked secret key: {output}");
+            assert!(
+                !output.contains(secret_token),
+                "leaked session token: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn rest_table_session_fingerprint_is_invariant_to_secret_rotation() {
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let make_result = |s3_ak: &str,
+                           s3_sk: &str,
+                           s3_tok: &str,
+                           s3_exp: &str,
+                           sas: &str,
+                           sas_exp: &str,
+                           gcs: &str,
+                           gcs_exp: &str,
+                           bearer: &str,
+                           endpoint: &str|
+         -> crate::r#gen::LoadTableResult {
+            serde_json::from_value(serde_json::json!({
+                "metadata-location": "s3://bucket/warehouse/db1/t1/metadata/v1.metadata.json",
+                "metadata": {
+                    "format-version": 2,
+                    "table-uuid": "11111111-2222-3333-4444-555555555555",
+                    "location": "s3://bucket/warehouse/db1/t1",
+                    "last-sequence-number": 0,
+                    "last-updated-ms": 1_700_000_000_000_i64,
+                    "last-column-id": 1,
+                    "current-schema-id": 0,
+                    "schemas": [{
+                        "type": "struct",
+                        "schema-id": 0,
+                        "fields": [{"id": 1, "name": "id", "required": true, "type": "int"}]
+                    }],
+                    "default-spec-id": 0,
+                    "partition-specs": [{"spec-id": 0, "fields": []}],
+                    "last-partition-id": 999,
+                    "default-sort-order-id": 0,
+                    "sort-orders": [{"order-id": 0, "fields": []}],
+                    "properties": {}
+                },
+                "config": {
+                    "s3.endpoint": endpoint,
+                    "client.region": "us-east-1",
+                    "token": bearer,
+                    "s3.access-key-id": s3_ak,
+                    "s3.secret-access-key": s3_sk,
+                    "s3.session-token": s3_tok,
+                    "s3.session-token-expires-at-ms": s3_exp
+                },
+                "storage-credentials": [
+                    {
+                        "prefix": "s3://bucket/warehouse/db1/t1",
+                        "config": {
+                            "s3.endpoint": endpoint,
+                            "s3.access-key-id": s3_ak,
+                            "s3.secret-access-key": s3_sk,
+                            "s3.session-token": s3_tok,
+                            "s3.session-token-expires-at-ms": s3_exp,
+                            "adls.sas-token.acct.dfs.core.windows.net": sas,
+                            "adls.sas-token-expires-at-ms.acct.dfs.core.windows.net": sas_exp,
+                            "gcs.oauth2.token": gcs,
+                            "gcs.oauth2.token-expires-at": gcs_exp
+                        }
+                    }
+                ]
+            }))
+            .unwrap()
+        };
+
+        let first = make_result(
+            "ASIA-1",
+            "secret-1",
+            "tok-1",
+            "1800000000000",
+            "sv=1",
+            "1800000000001",
+            "ya29.1",
+            "1800000000002",
+            "bearer-1",
+            "http://minio:9000",
+        );
+        let rotated = make_result(
+            "ASIA-2",
+            "secret-2",
+            "tok-2",
+            "1900000000000",
+            "sv=2",
+            "1900000000001",
+            "ya29.2",
+            "1900000000002",
+            "bearer-2",
+            "http://minio:9000",
+        );
+        let different_endpoint = make_result(
+            "ASIA-2",
+            "secret-2",
+            "tok-2",
+            "1900000000000",
+            "sv=2",
+            "1900000000001",
+            "ya29.2",
+            "1900000000002",
+            "bearer-2",
+            "http://other-minio:9000",
+        );
+
+        let fp_first = IcebergRestCatalogProvider::rest_table_session_fingerprint(
+            "rest", &namespace, "t1", None, false, &first,
+        );
+        let fp_rotated = IcebergRestCatalogProvider::rest_table_session_fingerprint(
+            "rest", &namespace, "t1", None, false, &rotated,
+        );
+        let fp_different_endpoint = IcebergRestCatalogProvider::rest_table_session_fingerprint(
+            "rest",
+            &namespace,
+            "t1",
+            None,
+            false,
+            &different_endpoint,
+        );
+
+        assert_eq!(fp_first, fp_rotated);
+        assert_ne!(fp_first, fp_different_endpoint);
+
+        // Verify `remote_signing_enabled` trims whitespace.
+        let empty_props = HashMap::new();
+        let catalog_config = CatalogConfig::from_single_layer(Cow::Borrowed(&empty_props));
+        let padded_table_cfg = HashMap::from([(
+            crate::credentials::S3_REMOTE_SIGNING_ENABLED_KEY.to_string(),
+            "  TRUE \n".to_string(),
+        )]);
+        assert!(IcebergRestCatalogProvider::remote_signing_enabled(
+            Some(&padded_table_cfg),
+            &catalog_config
+        ));
+    }
+
+    #[tokio::test]
+    async fn authorization_header_is_marked_sensitive() {
+        let props = HashMap::from([(
+            REST_CATALOG_PROP_URI.to_string(),
+            "https://catalog.example.com".to_string(),
+        )]);
+        let config = CatalogConfig::from_single_layer(Cow::Borrowed(&props));
+        let credentials: Arc<dyn CatalogCredentials> =
+            Arc::new(BasicCatalogCredentials::new("user", "super-secret-pass"));
+        let client = IcebergRestCatalogProvider::configuration(
+            &config,
+            &credentials,
+            reqwest::Client::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let auth = client.headers.get(reqwest::header::AUTHORIZATION).unwrap();
+        assert!(auth.is_sensitive());
+        let debug_headers = format!("{:?}", client.headers);
+        assert!(
+            !debug_headers.contains("Basic ") && !debug_headers.contains("super-secret-pass"),
+            "Authorization header leaked in Debug: {debug_headers}"
+        );
     }
 }

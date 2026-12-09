@@ -5,7 +5,7 @@ rank: 80
 
 # Running Spark Tests in GitHub Actions
 
-The Spark tests are triggered in GitHub Actions for pull requests in any of the following events:
+GitHub Actions runs the Spark tests when any of the following pull request events occur:
 
 - The pull request is opened.
 - A commit is pushed with a commit message containing `[spark tests]` (case-insensitive).

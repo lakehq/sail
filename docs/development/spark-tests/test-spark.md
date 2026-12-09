@@ -13,7 +13,7 @@ We have developed custom scripts to run the tests using [pytest](https://docs.py
 
 ## Preparing the Test Environment
 
-Before running Spark tests, you need to install the [patched PySpark package](./spark-setup) to the `test-spark` matrix environments that supports testing against multiple Spark versions.
+Before running Spark tests, install the [patched PySpark package](./spark-setup) in the appropriate `test-spark` matrix environment for each Spark version you want to test.
 
 ```bash
 hatch run test-spark.spark-4.3.0:install-pyspark

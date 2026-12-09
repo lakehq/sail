@@ -6,17 +6,19 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import pytest
-from pyspark.sql import SparkSession
 from pyspark.sql import functions as F  # noqa: N812
 
+from pysail.testing.spark.session import spark_session_factory
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from pyspark.sql import SparkSession
 
-def _new_session(remote: str, *, dynamic_overwrite: bool = False) -> SparkSession:
-    session = SparkSession.builder.remote(remote).create()
+
+def _new_session(sessions, *, dynamic_overwrite: bool = False) -> SparkSession:
+    session = sessions.create()
     if dynamic_overwrite:
         session.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
     return session
@@ -27,38 +29,33 @@ def test_concurrent_dynamic_partition_overwrite_disjoint_path_table(remote: str,
     writers = 8
     location = str(tmp_path / "concurrent_dynamic_path")
 
-    setup = _new_session(remote, dynamic_overwrite=True)
-    try:
+    with spark_session_factory(remote) as sessions:
+        setup = _new_session(sessions, dynamic_overwrite=True)
         setup.range(0).withColumn("part", F.lit("")).write.format("iceberg").partitionBy("part").save(location)
-    finally:
-        setup.stop()
 
-    def write(part: str) -> str | None:
-        session = _new_session(remote, dynamic_overwrite=True)
-        try:
-            df = session.range(100).withColumn("part", F.lit(part))
-            df.write.format("iceberg").mode("overwrite").save(location)
-        except Exception as error:  # noqa: BLE001
-            return f"{part}: {error}"
-        else:
-            return None
-        finally:
-            session.stop()
+        parts = [f"p{i}" for i in range(writers)]
+        writer_sessions = [_new_session(sessions, dynamic_overwrite=True) for _ in parts]
 
-    parts = [f"p{i}" for i in range(writers)]
-    with ThreadPoolExecutor(max_workers=writers) as pool:
-        errors = [err for err in pool.map(write, parts) if err is not None]
+        def write(args: tuple[SparkSession, str]) -> str | None:
+            session, part = args
+            try:
+                df = session.range(100).withColumn("part", F.lit(part))
+                df.write.format("iceberg").mode("overwrite").save(location)
+            except Exception as error:  # noqa: BLE001
+                return f"{part}: {error}"
+            else:
+                return None
 
-    assert not errors, f"Concurrent disjoint dynamic overwrites failed: {errors}"
+        with ThreadPoolExecutor(max_workers=writers) as pool:
+            errors = [err for err in pool.map(write, zip(writer_sessions, parts, strict=True)) if err is not None]
 
-    check = _new_session(remote)
-    try:
+        assert not errors, f"Concurrent disjoint dynamic overwrites failed: {errors}"
+
+        check = _new_session(sessions)
         result = check.read.format("iceberg").load(location)
         assert result.count() == writers * 100
         observed_parts = sorted(row["part"] for row in result.select("part").distinct().collect())
         assert observed_parts == parts
-    finally:
-        check.stop()
 
 
 def test_concurrent_dynamic_partition_overwrite_same_partition_conflicts(remote: str, tmp_path: Path) -> None:
@@ -72,16 +69,14 @@ def test_concurrent_dynamic_partition_overwrite_same_partition_conflicts(remote:
     gate_arrived = str(tmp_path / "gate_arrived")
     gate_release = str(tmp_path / "gate_release")
 
-    setup = _new_session(remote, dynamic_overwrite=True)
-    try:
+    with spark_session_factory(remote) as sessions:
+        setup = _new_session(sessions, dynamic_overwrite=True)
         setup.range(10).withColumn("part", F.lit("shared")).write.format("iceberg").partitionBy("part").save(location)
-    finally:
-        setup.stop()
 
-    def gated_slow_write() -> None:
-        session = _new_session(remote, dynamic_overwrite=True)
-        try:
+        slow_session = _new_session(sessions, dynamic_overwrite=True)
+        fast = _new_session(sessions, dynamic_overwrite=True)
 
+        def gated_slow_write() -> None:
             @F.udf(LongType())
             def gate_udf(val: int) -> int:
                 arrived_path = StdPath(gate_arrived)
@@ -97,43 +92,34 @@ def test_concurrent_dynamic_partition_overwrite_same_partition_conflicts(remote:
 
             # The UDF executes after Iceberg write planning has captured the base snapshot,
             # guaranteeing that this writer overlaps with the fast commit below.
-            df = session.range(1).select(gate_udf(F.col("id")).alias("id"), F.lit("shared").alias("part"))
+            df = slow_session.range(1).select(gate_udf(F.col("id")).alias("id"), F.lit("shared").alias("part"))
             df.write.format("iceberg").mode("overwrite").save(location)
-        finally:
-            session.stop()
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        slow_future = pool.submit(gated_slow_write)
-        try:
-            arrived_path = StdPath(gate_arrived)
-            deadline = time.monotonic() + 30.0
-            while not arrived_path.exists():
-                if slow_future.done():
-                    slow_future.result()
-                    pytest.fail("slow writer finished before reaching the execution gate")
-                if time.monotonic() > deadline:
-                    pytest.fail("timed out waiting for slow writer to reach the execution gate")
-                time.sleep(0.02)
-
-            # Fast writer commits a new snapshot touching the same partition while slow writer is paused.
-            fast = _new_session(remote, dynamic_overwrite=True)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            slow_future = pool.submit(gated_slow_write)
             try:
+                arrived_path = StdPath(gate_arrived)
+                deadline = time.monotonic() + 30.0
+                while not arrived_path.exists():
+                    if slow_future.done():
+                        slow_future.result()
+                        pytest.fail("slow writer finished before reaching the execution gate")
+                    if time.monotonic() > deadline:
+                        pytest.fail("timed out waiting for slow writer to reach the execution gate")
+                    time.sleep(0.02)
+
+                # Fast writer commits a new snapshot touching the same partition while slow writer is paused.
                 fast.range(200).withColumn("part", F.lit("shared")).write.format("iceberg").mode("overwrite").save(
                     location
                 )
             finally:
-                fast.stop()
-        finally:
-            StdPath(gate_release).write_text("release", encoding="utf-8")
+                StdPath(gate_release).write_text("release", encoding="utf-8")
 
-        with pytest.raises(Exception, match=r"(?i)conflict"):
-            slow_future.result(timeout=30)
+            with pytest.raises(Exception, match=r"(?i)conflict"):
+                slow_future.result(timeout=30)
 
-    check = _new_session(remote)
-    try:
+        check = _new_session(sessions)
         assert check.read.format("iceberg").load(location).count() == 200
-    finally:
-        check.stop()
 
 
 def test_concurrent_dynamic_partition_overwrite_catalog_table(

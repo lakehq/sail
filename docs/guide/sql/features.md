@@ -9,18 +9,18 @@ This page presents a high-level overview of supported Spark SQL features.
 
 ## Literals
 
-Sail supports all the Spark SQL literal syntax. Please refer to the [Literals](./literals/) guide for more details.
+Sail supports all Spark SQL literal syntax. Please refer to the [Literals](./literals/) guide for more details.
 
 ## Data Types
 
-Sail supports all Spark SQL data types.
+See the [Data Types](./data-types/) guide for supported types and the [compatibility table](./data-types/compatibility) for Spark Connect restrictions.
 
 ## Expressions
 
-Sail supports most Spark SQL expression syntax, including unary and binary operators, predicates, `CASE` clause etc.
+Sail supports most Spark SQL expression syntax, including unary and binary operators, predicates, and `CASE` expressions.
 
 Sail supports most Spark SQL functions. The effort to reach full function parity with Spark is tracked in
-the [GitHub issue](https://github.com/lakehq/sail/issues/398).
+[this GitHub issue](https://github.com/lakehq/sail/issues/398).
 
 ## Statements
 
@@ -28,35 +28,37 @@ the [GitHub issue](https://github.com/lakehq/sail/issues/398).
 
 The following table lists the supported clauses in the `SELECT` statement.
 
-| Clause                            | Supported          |
-| --------------------------------- | ------------------ |
-| `FROM <relation>`                 | :white_check_mark: |
-| `FROM <format>.<path>` (files)    | :white_check_mark: |
-| `WHERE`                           | :white_check_mark: |
-| `GROUP BY`                        | :white_check_mark: |
-| `HAVING`                          | :white_check_mark: |
-| `ORDER BY`                        | :white_check_mark: |
-| `OFFSET`                          | :white_check_mark: |
-| `LIMIT`                           | :white_check_mark: |
-| `JOIN`                            | :white_check_mark: |
-| `UNION`                           | :white_check_mark: |
-| `INTERSECT`                       | :white_check_mark: |
-| `EXCEPT` / `MINUS`                | :white_check_mark: |
-| `WITH` (common table expressions) | :white_check_mark: |
-| `VALUES` (inline tables)          | :white_check_mark: |
-| `OVER <window>`                   | :white_check_mark: |
-| `/*+ ... */` (hints)              | :construction:     |
-| `CLUSTER BY`                      | :construction:     |
-| `DISTRIBUTE BY`                   | :construction:     |
-| `SORT BY`                         | :construction:     |
-| `PIVOT`                           | :construction:     |
-| `UNPIVOT`                         | :construction:     |
-| `LATERAL VIEW`                    | :white_check_mark: |
-| `LATERAL <subquery>`              | :construction:     |
-| `TABLESAMPLE`                     | :white_check_mark: |
-| `TRANSFORM`                       | :construction:     |
+| Clause                            | Supported                    |
+| --------------------------------- | ---------------------------- |
+| `FROM <relation>`                 | :white_check_mark:           |
+| `FROM <format>.<path>` (files)    | :white_check_mark:           |
+| `WHERE`                           | :white_check_mark:           |
+| `GROUP BY`                        | :white_check_mark:           |
+| `HAVING`                          | :white_check_mark:           |
+| `ORDER BY`                        | :white_check_mark:           |
+| `OFFSET`                          | :white_check_mark:           |
+| `LIMIT`                           | :white_check_mark:           |
+| `JOIN`                            | :white_check_mark:           |
+| `UNION`                           | :white_check_mark:           |
+| `INTERSECT`                       | :white_check_mark:           |
+| `EXCEPT` / `MINUS`                | :white_check_mark:           |
+| `WITH` (common table expressions) | :white_check_mark:           |
+| `VALUES` (inline tables)          | :white_check_mark:           |
+| `OVER <window>`                   | :white_check_mark:           |
+| `/*+ ... */` (hints)              | :white_check_mark: (partial) |
+| `CLUSTER BY`                      | :construction:               |
+| `DISTRIBUTE BY`                   | :construction:               |
+| `SORT BY`                         | :white_check_mark:           |
+| `PIVOT`                           | :white_check_mark:           |
+| `UNPIVOT`                         | :white_check_mark:           |
+| `LATERAL VIEW`                    | :white_check_mark:           |
+| `LATERAL <subquery>`              | :white_check_mark: (partial) |
+| `TABLESAMPLE`                     | :white_check_mark:           |
+| `TRANSFORM`                       | :construction:               |
 
-The `EXPLAIN` statement is also supported, but the output shows the Sail logical and physical plan.
+Supported hints include `COALESCE`, `REPARTITION`, and `REPARTITION_BY_RANGE`.
+
+The `EXPLAIN` statement shows the Sail logical and physical plans.
 
 The `DESCRIBE QUERY` statement is not supported yet.
 
@@ -92,11 +94,11 @@ See [Delta Lake DML operations](../sources/delta/features#dml-operations) and [I
 | `CREATE TABLE`          | :white_check_mark:           |
 | `CREATE TEMPORARY VIEW` | :white_check_mark:           |
 | `CREATE VIEW`           | :white_check_mark:           |
-| `DESCRIBE DATABASE`     | :construction:               |
-| `DESCRIBE FUNCTION`     | :construction:               |
+| `DESCRIBE DATABASE`     | :white_check_mark:           |
+| `DESCRIBE FUNCTION`     | :white_check_mark:           |
 | `DESCRIBE TABLE`        | :white_check_mark:           |
 | `DROP DATABASE`         | :white_check_mark:           |
-| `DROP FUNCTION`         | :construction:               |
+| `DROP FUNCTION`         | :white_check_mark: (partial) |
 | `DROP TABLE`            | :white_check_mark:           |
 | `DROP VIEW`             | :white_check_mark:           |
 | `REFRESH <path>`        | :construction:               |
@@ -106,25 +108,32 @@ See [Delta Lake DML operations](../sources/delta/features#dml-operations) and [I
 | `SHOW COLUMNS`          | :white_check_mark:           |
 | `SHOW CREATE TABLE`     | :construction:               |
 | `SHOW DATABASES`        | :white_check_mark:           |
-| `SHOW FUNCTIONS`        | :construction:               |
+| `SHOW FUNCTIONS`        | :white_check_mark:           |
 | `SHOW PARTITIONS`       | :construction:               |
 | `SHOW TABLE`            | :white_check_mark:           |
 | `SHOW TABLES`           | :white_check_mark:           |
-| `SHOW TBLPROPERTIES`    | :construction:               |
+| `SHOW TBLPROPERTIES`    | :white_check_mark:           |
 | `SHOW VIEWS`            | :white_check_mark:           |
-| `TRUNCATE TABLE`        | :construction:               |
-| `USE DATABASE`          | :white_check_mark:           |
+| `TRUNCATE TABLE`        | :white_check_mark: (partial) |
+| `USE [DATABASE]`        | :white_check_mark:           |
 
-For Delta Lake, supported `ALTER TABLE` operations include setting/unsetting table properties, supported column type widening, setting/dropping column defaults, and adding `CHECK` constraints.
-For Iceberg, filesystem-backed tables support setting/unsetting table properties, including format-version upgrades.
+For Delta Lake, supported `ALTER TABLE` operations include setting and unsetting table properties, widening supported column types, setting and dropping column defaults, and adding `CHECK` constraints.
+For Iceberg, Sail supports setting and unsetting table properties, including format-version upgrades. The available operations vary by [catalog provider](../catalog/#iceberg).
 See the [Delta Lake](../sources/delta/features#core-table-operations) and [Iceberg](../sources/iceberg/features#core-table-operations) feature checklists for details.
+
+Use `DROP TEMPORARY FUNCTION` to remove a function registered in the current session.
+`TRUNCATE TABLE` supports managed file tables and supported [Delta Lake](../sources/delta/features#dml-operations) and [Iceberg](../sources/iceberg/features#dml-operations) tables.
 
 ### Configuration Management
 
-| Statement                   | Supported      |
-| --------------------------- | -------------- |
-| `RESET` (reset options)     | :construction: |
-| `SET` (list or set options) | :construction: |
+| Statement                                    | Supported          |
+| -------------------------------------------- | ------------------ |
+| `SET key=value`                              | :white_check_mark: |
+| `SET TIME ZONE`                              | :white_check_mark: |
+| `RESET [key]`                                | :white_check_mark: |
+| `SET`, `SET -v`, `SET key` (inspect options) | :construction:     |
+
+In a Spark session, `RESET key` resets one setting and `RESET` resets all session overrides. For native settings, `RESET` restores the startup value. Inspect Spark settings with `spark.conf.get(key)`.
 
 ### Artifact Management
 

@@ -3,13 +3,10 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
-use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use sail_common_datafusion::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY;
 
+use crate::schema::mapping::is_column_mapping_metadata_key;
 use crate::spec::ColumnMetadataKey;
-
-const COLUMN_MAPPING_METADATA_PREFIX: &str = "delta.columnMapping.";
-const PARQUET_FIELD_NESTED_IDS_METADATA_KEY: &str = "parquet.field.nested.ids";
 
 /// Normalize Arrow schemas for Delta Lake compatibility by rewriting timestamp
 /// fields to UTC microseconds.
@@ -83,12 +80,7 @@ fn strip_column_mapping_field(field: &Field) -> Field {
     };
     let mut metadata = stripped_field.metadata().clone();
     let previous_len = metadata.len();
-    metadata.retain(|key, _| {
-        !key.starts_with(COLUMN_MAPPING_METADATA_PREFIX)
-            && key != PARQUET_FIELD_ID_META_KEY
-            && key != ColumnMetadataKey::ParquetFieldId.as_ref()
-            && key != PARQUET_FIELD_NESTED_IDS_METADATA_KEY
-    });
+    metadata.retain(|key, _| !is_column_mapping_metadata_key(key));
     if metadata.len() != previous_len {
         stripped_field = stripped_field.with_metadata(metadata);
     }
