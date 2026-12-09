@@ -1,6 +1,6 @@
 format_version: 1
-generator: tpcgen-cli tpch parquet (tpcgen-rs v4.0.0-rc.1)
-tpcgen_commit: d23e81f
+generator: tpcgen-cli tpch parquet (tpcgen-rs v4.0.0)
+tpcgen_commit: 2a9b8868aa1006aded4176abff45318a9e808ba4
 scale_factor: 10000.0
 row_group_bytes: 134217728
 compression: ZSTD
