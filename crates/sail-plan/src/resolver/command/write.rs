@@ -1803,7 +1803,21 @@ impl PlanResolver<'_> {
                     };
                     match lake_source.infer_metadata(&self.ctx.state(), info).await {
                         Ok(metadata) => {
+                            columns.retain(|column| {
+                                metadata
+                                    .schema
+                                    .fields()
+                                    .iter()
+                                    .any(|field| field.name().eq_ignore_ascii_case(&column.name))
+                            });
                             Self::merge_format_columns(&mut columns, metadata.schema.as_ref());
+                            for field in metadata.schema.fields() {
+                                if let Some(value) =
+                                    ColumnFeatures::from_field(field).current_default_value()?
+                                {
+                                    default_values.insert(field.name().clone(), value);
+                                }
+                            }
                             if let Some(fields) = metadata.partition_by {
                                 partition_by = fields;
                             }
