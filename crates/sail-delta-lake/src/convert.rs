@@ -651,11 +651,10 @@ pub(crate) async fn prepare(
     if let Some(table_columns) = info.table_columns.as_deref() {
         validate_columns(table_columns)?;
     }
-    let configuration: HashMap<String, String> = info.properties.into_iter().collect();
-    validate_configuration(&configuration)?;
-
-    let effective_time_zone = configuration
+    let effective_time_zone = info
+        .properties
         .iter()
+        .rev()
         .find_map(|(k, v)| {
             k.eq_ignore_ascii_case("option.timeZone")
                 .then_some(v.as_str())
@@ -663,6 +662,8 @@ pub(crate) async fn prepare(
         })
         .or_else(|| session_time_zone(ctx.session_config().options()))
         .map(str::to_owned);
+    let configuration: HashMap<String, String> = info.properties.into_iter().collect();
+    validate_configuration(&configuration)?;
 
     let allow_missing_dir = info.table_columns.is_some();
     let url = table_url(&info.path, allow_missing_dir)?;
@@ -727,6 +728,13 @@ pub(crate) async fn prepare(
             continue;
         };
         if is_ignored_relative_path(&relative_path) {
+            continue;
+        }
+        // Unpartitioned catalog Parquet tables only scan direct files in the table root.
+        if info.table_columns.is_some()
+            && info.partition_columns.is_empty()
+            && relative_path.contains('/')
+        {
             continue;
         }
         let partition_values = parse_hive_partitions(
