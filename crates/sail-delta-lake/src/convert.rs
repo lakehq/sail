@@ -23,6 +23,7 @@ use sail_common_datafusion::lakesource::{
 use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::session::time_zone::session_time_zone;
+use sail_common_datafusion::variant::variant_top_level_columns;
 use sail_data_source::formats::parquet::infer_parquet_file_schema;
 use sail_data_source::listing::parse_hive_partition_value;
 use sail_data_source::listing::utils::{
@@ -526,18 +527,21 @@ fn build_final_arrow_schema(
     Ok(Arc::new(Schema::new(fields)))
 }
 
-fn build_add_action(file: &LoadedParquetFile, collect_stats: bool) -> Result<Add> {
+fn build_add_action(
+    file: &LoadedParquetFile,
+    collect_stats: bool,
+    stats_excluded_columns: &HashSet<String>,
+) -> Result<Add> {
     let modification_time = file.meta.last_modified.timestamp_millis();
     let size = file.meta.size as i64;
     if collect_stats {
-        let excluded = HashSet::new();
         let selection = StatsSelection {
             num_indexed_cols: DataSkippingNumIndexedCols::NumColumns(
                 DataSkippingNumIndexedCols::DEFAULT_NUM_COLUMNS,
             ),
             stats_columns: &None,
             selected_stats_columns: None,
-            stats_excluded_columns: &excluded,
+            stats_excluded_columns,
         };
         let mut add = create_add(
             &file.partition_values,
@@ -801,6 +805,7 @@ pub(crate) async fn prepare(
         partition_by: Some(identity_partition_fields(metadata.partition_columns())),
     };
 
+    let stats_excluded_columns = variant_top_level_columns(&result_metadata.schema);
     let num_files = loaded.len() as i64;
     let mut actions = Vec::with_capacity(2 + loaded.len());
     actions.push(CommitAction::Protocol(protocol));
@@ -809,6 +814,7 @@ pub(crate) async fn prepare(
         actions.push(CommitAction::Add(build_add_action(
             file,
             info.collect_stats,
+            &stats_excluded_columns,
         )?));
     }
 
