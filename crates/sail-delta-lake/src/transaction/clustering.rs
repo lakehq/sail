@@ -121,16 +121,42 @@ pub(super) fn plan_clustering_commit(
     )? {
         return Ok(ClusteringCommitPlan::KeepExisting);
     }
+    let target_mode = effective_column_mapping_mode(
+        schema,
+        explicit_column_mapping_mode(metadata.configuration()),
+    );
     if has_explicit_clustering_domain {
+        if let Some(explicit_columns) = clustering_columns_from_actions(actions)? {
+            if explicit_columns.len() > crate::clustering::MAX_CLUSTERING_COLUMNS {
+                return Err(DeltaError::generic(format!(
+                    "Liquid Clustering supports at most {} clustering columns, got {}",
+                    crate::clustering::MAX_CLUSTERING_COLUMNS,
+                    explicit_columns.len()
+                )));
+            }
+            for (idx, col) in explicit_columns.iter().enumerate() {
+                if !crate::spec::has_skipping_eligible_physical_column(schema, target_mode, col) {
+                    return Err(DeltaError::generic(format!(
+                        "Clustering column '{}' does not exist in effective schema or is not eligible for data skipping",
+                        col.join(".")
+                    )));
+                }
+                if explicit_columns[..idx]
+                    .iter()
+                    .any(|prev| crate::spec::physical_path_eq(prev, col))
+                {
+                    return Err(DeltaError::generic(format!(
+                        "Duplicate clustering column '{}'",
+                        col.join(".")
+                    )));
+                }
+            }
+        }
         return Ok(ClusteringCommitPlan::KeepExisting);
     }
     let schema_updated = actions
         .iter()
         .any(|action| matches!(action, CommitAction::Metadata(_)));
-    let target_mode = effective_column_mapping_mode(
-        schema,
-        explicit_column_mapping_mode(metadata.configuration()),
-    );
     let effective = effective_clustering_columns_for_write(
         existing,
         protocol,
@@ -435,6 +461,61 @@ mod tests {
         assert!(
             matches!(err, CommitConflictError::ConcurrentAppend),
             "{err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_clustering_domain_rejects_missing_or_ineligible_columns() -> DeltaResult<()> {
+        let protocol = clustered_protocol();
+        let schema = StructType::try_new(vec![
+            StructField::nullable("id", DataType::INTEGER),
+            StructField::nullable("flag", DataType::BOOLEAN),
+        ])?;
+        let metadata = Metadata::try_new(None, None, schema.clone(), vec![], 0, HashMap::new())?;
+        let op = DeltaOperation::ClusterBy {
+            old_clustering_columns: vec![],
+            new_clustering_columns: vec!["missing".to_string()],
+        };
+
+        // Missing column
+        let missing_actions = vec![CommitAction::DomainMetadata(DomainMetadata {
+            domain: CLUSTERING_DOMAIN_NAME.to_string(),
+            configuration: r#"{"clusteringColumns":[["missing"]]}"#.to_string(),
+            removed: false,
+        })];
+        assert!(
+            plan_clustering_commit(None, &missing_actions, &protocol, &metadata, &schema, &op)
+                .is_err()
+        );
+
+        // Ineligible type (BOOLEAN)
+        let ineligible_actions = vec![CommitAction::DomainMetadata(DomainMetadata {
+            domain: CLUSTERING_DOMAIN_NAME.to_string(),
+            configuration: r#"{"clusteringColumns":[["flag"]]}"#.to_string(),
+            removed: false,
+        })];
+        assert!(
+            plan_clustering_commit(
+                None,
+                &ineligible_actions,
+                &protocol,
+                &metadata,
+                &schema,
+                &op
+            )
+            .is_err()
+        );
+
+        // Valid column succeeds
+        let valid_actions = vec![CommitAction::DomainMetadata(DomainMetadata {
+            domain: CLUSTERING_DOMAIN_NAME.to_string(),
+            configuration: r#"{"clusteringColumns":[["id"]]}"#.to_string(),
+            removed: false,
+        })];
+        assert_eq!(
+            plan_clustering_commit(None, &valid_actions, &protocol, &metadata, &schema, &op)?,
+            ClusteringCommitPlan::KeepExisting
         );
         Ok(())
     }
