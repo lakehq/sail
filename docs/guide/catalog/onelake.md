@@ -9,7 +9,7 @@ The OneLake catalog provider in Sail allows you to connect to [Microsoft Fabric 
 
 ## Options
 
-OneLake catalog can be configured using the following options.
+You can configure a OneLake catalog using the following options.
 
 - `type` (required): The catalog provider. Set this option to `onelake`.
 - `name` (required): The catalog name.
@@ -64,7 +64,7 @@ The following environment variables are supported:
 
 - `AZURE_USE_AZURE_CLI`
 
-  Whether to use Azure CLI for acquiring an access token.
+  Whether to use the Azure CLI to acquire an access token.
 
 Tokens are refreshed automatically before expiry.
 

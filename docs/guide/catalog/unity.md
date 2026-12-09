@@ -32,7 +32,7 @@ Sail automatically loads Unity Catalog configuration from environment variables 
 - `UNITY_*`: Unity Catalog configuration.
 - `UC_*`: Short-form Unity Catalog configuration.
 
-The following table lists the supported configuration keys and their corresponding environment variable names:
+The following list shows the supported environment variables and what they configure.
 
 - `DATABRICKS_HOST`, `DATABRICKS_WORKSPACE_URL`, `UNITY_HOST`, `UNITY_WORKSPACE_URL`, `UC_HOST`, `UC_WORKSPACE_URL`
 
@@ -76,11 +76,11 @@ The following table lists the supported configuration keys and their correspondi
 
 - `DATABRICKS_USE_AZURE_CLI`, `UNITY_USE_AZURE_CLI`, `UC_USE_AZURE_CLI`
 
-  Whether to use Azure CLI to fetch token.
+  Whether to use the Azure CLI to fetch a token.
 
 - `DATABRICKS_ALLOW_HTTP_URL`, `UNITY_ALLOW_HTTP_URL`, `UC_ALLOW_HTTP_URL`
 
-  Whether to allow HTTP URL.
+  Whether to allow HTTP URLs.
 
 ## Example
 

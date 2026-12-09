@@ -102,6 +102,6 @@ export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://cata
 
 See the [Iceberg DDL support matrix](./index.md#iceberg) for supported operations.
 
-- Registering an existing table requires the server's register-table endpoint and access to the table's metadata file.
+- Registering an existing table requires access to the register-table endpoint and the metadata file for that table.
 - Format upgrades require server support for the target version. Column defaults require Iceberg format version 3 and typed literals.
-- `DROP TABLE ... PURGE` requests deletion of the table's data. Support and deletion behavior depend on the catalog server.
+- `DROP TABLE ... PURGE` requests deletion of the data for the table. Support and deletion behavior depend on the catalog server.

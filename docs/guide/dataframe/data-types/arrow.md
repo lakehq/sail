@@ -33,7 +33,7 @@ spark.read.parquet("data.parquet").selectExpr("typeof(c)").show()
 ```
 
 :::info
-We may change this Parquet reading behavior in the future,
+We may change this Parquet reading behavior in the future
 if it turns out to be important to match the JVM Spark behavior for compatibility reasons.
 :::
 
@@ -41,9 +41,9 @@ if it turns out to be important to match the JVM Spark behavior for compatibilit
 
 Sail uses Arrow internally, so all Arrow data types work naturally in the entire query execution process.
 For PySpark applications, however, the Spark Connect client library controls how to interpret Arrow data received from the server.
-So you need to be aware of the complications when the data is moved across the boundary between Sail and the PySpark client. Such data move happens when "previewing" query results in Python.
+Consider these limitations when data moves from Sail to the PySpark client, such as when you preview query results in Python.
 
-For example, the following operations do not fully work even if query execution is successful within Sail. The query results are either cast to a different type implicitly, or an error is raised due to unsupported Arrow types in Spark.
+For example, even if a query succeeds in Sail, the following operations may implicitly cast the results to a different type or raise an error because Spark does not support the Arrow type.
 
 ```python
 spark.sql("SELECT 0::UINT16").collect()

@@ -7,14 +7,14 @@
 
 Sail is a **drop-in Apache Spark replacement** written in Rust, unifying batch processing, stream processing, and compute-intensive AI workloads on a distributed, multimodal compute engine.
 
-- **Compatible** with the Spark Connect protocol, supporting the Spark SQL and DataFrame API with no code rewrites required.
+- **Compatible** with the Spark Connect protocol, supporting Spark SQL and the Spark DataFrame API with no code rewrites required.
 - **100% Rust-native** with no JVM overhead, delivering memory safety, instant startup, and predictable performance.
-- **~10× faster** than Spark and **98% cheaper** on infrastructure costs. See **[derived TPC-H benchmarks](#benchmark-results)**.
+- **~10× faster** than Spark with **98% lower infrastructure costs**. See **[derived TPC-H benchmarks](#benchmark-results)**.
 - **Proven on [ClickBench](https://go.lakesail.com/clickbench)**, outperforming Spark, popular Spark accelerators, Databricks, and Snowflake.
 
 ## Documentation
 
-The documentation of the latest Sail version can be found [here](https://docs.lakesail.com/sail/latest/).
+See the [documentation for the latest Sail release](https://docs.lakesail.com/sail/latest/).
 
 ## Installation
 
@@ -29,7 +29,7 @@ pip install "pyspark-client"
 
 ### Advanced Use Cases
 
-You can install Sail from source to optimize performance for your specific hardware architecture. The detailed [Installation Guide](https://docs.lakesail.com/sail/latest/introduction/installation/) walks you through this process step-by-step.
+You can install Sail from source to optimize performance for your specific hardware architecture. The detailed [Installation Guide](https://docs.lakesail.com/sail/latest/introduction/installation/) walks you through this process step by step.
 
 If you need to deploy Sail in production environments, the [Deployment Guide](https://docs.lakesail.com/sail/latest/guide/deployment/) provides comprehensive instructions for deploying Sail on Kubernetes clusters and other infrastructure configurations.
 
@@ -129,14 +129,14 @@ Sail offers a drop-in replacement for Spark SQL and the Spark DataFrame API. Exi
 - **DataFrame API Support.** Spark DataFrame operations run on Sail with identical semantics.
 - **Python UDF, UDAF, UDWF, and UDTF Support.** Python, Pandas, and Arrow UDFs all follow the same conventions as Spark.
 
-### Sail’s Advantages over Spark
+### Advantages of Sail over Spark
 
-- **Rust-Native Engine.** No garbage collection pauses, no JVM memory tuning, and low memory footprint.
-- **Columnar Format and Vectorized Execution.** Built on top of [Apache Arrow](https://github.com/apache/arrow) and [Apache DataFusion](https://github.com/apache/datafusion), the columnar in-memory format and SIMD instructions unlock blazing-fast query execution.
+- **Rust-Native Engine.** No garbage collection pauses, no JVM memory tuning, and a low memory footprint.
+- **Columnar Format and Vectorized Execution.** Sail builds on [Apache Arrow](https://github.com/apache/arrow) and [Apache DataFusion](https://github.com/apache/datafusion) to speed up query execution with a columnar in-memory format and SIMD instructions.
 - **Lightning-Fast Python UDFs.** Python code runs inside Sail with zero serialization overhead as Arrow array pointers enable zero-copy data sharing.
 - **Performant Data Shuffling.** Workers exchange Arrow columnar data directly, minimizing shuffle costs for joins and aggregations.
 - **Lightweight, Stateless Workers.** Workers start in seconds, consume only a few megabytes of memory at idle, and scale elastically to cut cloud costs and simplify operations.
-- **Concurrency and Memory Safety You Can Trust.** Rust’s ownership model prevents null pointers, race conditions, and unsafe memory access for unmatched reliability.
+- **Concurrency and Memory Safety You Can Trust.** The Rust ownership model helps prevent null pointer dereferences, data races, and unsafe memory access.
 
 Ready to bring your existing workloads over? Our [Migration Guide](https://docs.lakesail.com/sail/latest/introduction/migrating-from-spark/) shows you how.
 
@@ -162,7 +162,7 @@ See the full analysis and graphs on our [Benchmark Results](https://docs.lakesai
 
 ## Further Reading
 
-- [Architecture](https://docs.lakesail.com/sail/latest/concepts/architecture/) – Overview of Sail’s design for both local and cluster modes, and how it transitions seamlessly between them.
+- [Architecture](https://docs.lakesail.com/sail/latest/concepts/architecture/) – Overview of how Sail runs in local and cluster modes and how it transitions between them.
 - [Query Planning](https://docs.lakesail.com/sail/latest/concepts/query-planning/) – Detailed explanation of how Sail parses SQL and Spark relations, builds logical and physical plans, and handles execution for local and cluster modes.
 - [SQL](https://docs.lakesail.com/sail/latest/guide/sql/) and [DataFrame](https://docs.lakesail.com/sail/latest/guide/dataframe/) Features – Complete reference for Spark SQL and DataFrame API compatibility.
 - [LakeSail Blog](https://lakesail.com/blog/) – Updates on Sail releases, benchmarks, and technical insights.

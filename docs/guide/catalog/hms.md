@@ -88,7 +88,7 @@ When Sail drops an HMS table, it removes only the metadata. It does not ask HMS 
 
 HMS catalogs support `CREATE TABLE`, `CREATE TABLE AS SELECT`, `CREATE TABLE IF NOT EXISTS`, and `DROP TABLE` for Delta Lake and Iceberg. To register an existing table, use `CREATE TABLE ... USING delta|iceberg LOCATION '...'` without a column list. Sail restores its schema and partitioning from the existing format metadata.
 
-`ALTER TABLE` supports setting and unsetting table properties, changing top-level column types, and setting or dropping top-level column defaults. Delta type changes require `delta.enableTypeWidening=true` and must follow the format's type-widening rules. Iceberg allows `INT` to `BIGINT`, `FLOAT` to `DOUBLE`, and decimal precision increases without changing scale. Iceberg defaults must be typed literals and require format version 3.
+`ALTER TABLE` supports setting and unsetting table properties, changing top-level column types, and setting or dropping top-level column defaults. Delta type changes require `delta.enableTypeWidening=true` and must follow the Delta Lake type-widening rules. Iceberg allows promotion from `INT` to `BIGINT` and from `FLOAT` to `DOUBLE`, as well as increases in decimal precision without changing the scale. Iceberg defaults must be typed literals and require format version 3.
 
 Iceberg partition transforms, such as `bucket(16, id)` and `days(event_time)`, are supported and are not registered as Hive partitions. Internal properties such as `metadata_location` cannot be changed through `ALTER TABLE`.
 
