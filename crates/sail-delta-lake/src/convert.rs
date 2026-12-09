@@ -359,7 +359,11 @@ pub(crate) async fn prepare(
                 post_commit: Box::pin(async {}),
             });
         }
-        Err(DeltaTableError::InvalidTableLocation(_) | DeltaTableError::FileNotFound(_)) => {}
+        Err(
+            DeltaTableError::MissingDeltaLog
+            | DeltaTableError::InvalidTableLocation(_)
+            | DeltaTableError::FileNotFound(_),
+        ) => {}
         Err(error) => return Err(error.into()),
     }
 
