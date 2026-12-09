@@ -798,3 +798,76 @@ fn test_databricks_table_types_and_data_source_formats() {
         );
     }
 }
+
+#[test]
+#[expect(clippy::panic)]
+fn test_table_info_incomplete_complex_column_fallback() {
+    let provider = UnityCatalogProvider::new("test".to_string(), empty_options("catalog")).unwrap();
+
+    // Mixed scalar + complex Delta table missing type_json/type_text clears columns for _delta_log inference.
+    let incomplete_delta: r#gen::TableInfo = serde_json::from_value(serde_json::json!({
+        "catalog_name": "catalog",
+        "schema_name": "schema",
+        "name": "delta_complex_incomplete",
+        "data_source_format": "DELTA",
+        "storage_location": "abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/t",
+        "columns": [
+            {"name": "id", "type_name": "integer", "nullable": true},
+            {"name": "tags", "type_name": "array", "nullable": true}
+        ]
+    }))
+    .unwrap();
+    let status = provider
+        .table_info_to_table_status(incomplete_delta, "catalog", "schema", true)
+        .unwrap();
+    let TableKind::Table { columns, .. } = status.kind else {
+        panic!("expected table status");
+    };
+    assert!(columns.is_empty());
+
+    // Complete complex Delta table retains all parsed columns.
+    let complete_delta: r#gen::TableInfo = serde_json::from_value(serde_json::json!({
+        "catalog_name": "catalog",
+        "schema_name": "schema",
+        "name": "delta_complex_complete",
+        "data_source_format": "DELTA",
+        "columns": [
+            {"name": "id", "type_name": "INT", "type_text": "int", "nullable": false},
+            {
+                "name": "tags",
+                "type_name": "ARRAY",
+                "type_text": "array<string>",
+                "type_json": "{\"type\":\"array\",\"elementType\":\"string\",\"containsNull\":true}",
+                "nullable": true
+            }
+        ]
+    }))
+    .unwrap();
+    let status = provider
+        .table_info_to_table_status(complete_delta, "catalog", "schema", true)
+        .unwrap();
+    let TableKind::Table { columns, .. } = status.kind else {
+        panic!("expected table status");
+    };
+    assert_eq!(columns.len(), 2);
+    assert_eq!(columns[0].name, "id");
+    assert_eq!(columns[1].name, "tags");
+
+    // Non-Delta table with incomplete complex column still returns an error.
+    let incomplete_parquet: r#gen::TableInfo = serde_json::from_value(serde_json::json!({
+        "catalog_name": "catalog",
+        "schema_name": "schema",
+        "name": "parquet_complex_incomplete",
+        "data_source_format": "PARQUET",
+        "columns": [
+            {"name": "id", "type_name": "INT", "nullable": true},
+            {"name": "tags", "type_name": "ARRAY", "nullable": true}
+        ]
+    }))
+    .unwrap();
+    assert!(
+        provider
+            .table_info_to_table_status(incomplete_parquet, "catalog", "schema", true)
+            .is_err()
+    );
+}

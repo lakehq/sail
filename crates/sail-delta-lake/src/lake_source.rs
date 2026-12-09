@@ -389,6 +389,54 @@ impl LakeSource for DeltaLakeSource {
         .await
     }
 
+    async fn infer_table_metadata(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+        path: &str,
+        lakehouse_table: Option<LakehouseExecutionContext>,
+    ) -> Result<Option<LakeSourceMetadata>> {
+        let table_url = resolve_table_url(path.to_string())?;
+        let object_store = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&table_url)?;
+        let log_store =
+            create_logstore_with_object_store(object_store, table_url.clone(), Default::default())?;
+        let catalog_managed_commits =
+            match crate::table::catalog_managed_commit_context(lakehouse_table.as_ref()) {
+                Some(lakehouse_table) => Some(
+                    crate::table::load_catalog_managed_commits(ctx, lakehouse_table, None, None)
+                        .await?,
+                ),
+                None => None,
+            };
+        let mut table = crate::table::DeltaTable::new(
+            log_store,
+            DeltaSnapshotConfig {
+                require_files: false,
+                catalog_managed_commits,
+                ..Default::default()
+            },
+        );
+        table.load().await?;
+        let snapshot = table.snapshot()?;
+        let schema =
+            crate::datasource::df_logical_schema(snapshot, &None, &None, &None, &None, None)?;
+        let properties = snapshot
+            .metadata()
+            .configuration()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Ok(Some(LakeSourceMetadata {
+            schema,
+            properties,
+            partition_by: Some(sail_common_datafusion::catalog::identity_partition_fields(
+                snapshot.metadata().partition_columns(),
+            )),
+        }))
+    }
+
     async fn create_table_metadata(
         &self,
         ctx: &datafusion::execution::TaskContext,

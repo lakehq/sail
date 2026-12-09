@@ -745,19 +745,25 @@ fn unity_type_to_parsed_type(
             r#gen::ColumnTypeName::Binary => Ok(ParsedType::plain(DataType::Binary)),
             r#gen::ColumnTypeName::Variant => parse_simple_type_from_string("variant"),
             r#gen::ColumnTypeName::Null => Ok(ParsedType::plain(DataType::Null)),
+            r#gen::ColumnTypeName::DecimalWithParams(precision, scale) => {
+                let (precision, scale) =
+                    parse_decimal_precision_scale(i64::from(precision), i64::from(scale))?;
+                Ok(ParsedType::plain(DataType::Decimal128(precision, scale)))
+            }
             r#gen::ColumnTypeName::Decimal => {
-                if let (Some(precision), Some(scale)) = (type_precision, type_scale) {
+                if let (Some(precision), Some(scale)) = (type_precision, type_scale)
+                    && precision > 0
+                {
                     let (precision, scale) =
                         parse_decimal_precision_scale(i64::from(precision), i64::from(scale))?;
                     Ok(ParsedType::plain(DataType::Decimal128(precision, scale)))
-                } else if let Some(type_json) = type_json {
-                    parse_unity_type_json(&type_json)
-                } else if let Some(type_text) = type_text {
-                    parse_simple_type_from_string(&type_text)
+                } else if type_text.as_deref().is_some_and(|text| text.contains('(')) {
+                    parse_from_text_or_json(type_text, type_json)
+                } else if let Some(json) = type_json {
+                    parse_unity_type_json(&json)
+                        .or_else(|_| parse_from_text_or_json(type_text, None))
                 } else {
-                    Err(CatalogError::NotSupported(
-                        "Unable to parse precision and scale for Decimal type".to_string(),
-                    ))
+                    parse_from_text_or_json(type_text, None)
                 }
             }
             r#gen::ColumnTypeName::Interval => {
@@ -1370,6 +1376,95 @@ mod tests {
         );
         assert!(parse_simple_type_from_string("DECIMAL(39,0)").is_err());
         assert!(parse_simple_type_from_string("DECIMAL(5,6)").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deserialize_onelake_column_type_names() -> Result<(), Box<dyn std::error::Error>> {
+        let int_type: r#gen::ColumnTypeName = serde_json::from_str(r#""integer""#)?;
+        assert_eq!(int_type, r#gen::ColumnTypeName::Int);
+        assert_eq!(
+            unity_type_to_data_type_with_metadata(
+                Some(int_type),
+                None,
+                None,
+                Some(0),
+                Some(0),
+                None,
+            )?
+            .data_type,
+            DataType::Int32
+        );
+
+        let dec_type: r#gen::ColumnTypeName = serde_json::from_str(r#""decimal(10,2)""#)?;
+        assert_eq!(dec_type, r#gen::ColumnTypeName::DecimalWithParams(10, 2));
+        assert_eq!(
+            unity_type_to_data_type_with_metadata(
+                Some(dec_type),
+                None,
+                None,
+                Some(0),
+                Some(0),
+                None,
+            )?
+            .data_type,
+            DataType::Decimal128(10, 2)
+        );
+
+        let fallback_dec: r#gen::ColumnTypeName = serde_json::from_str(r#""decimal""#)?;
+        assert_eq!(
+            unity_type_to_data_type_with_metadata(
+                Some(fallback_dec.clone()),
+                None,
+                Some("decimal(12, 3)".to_string()),
+                Some(0),
+                Some(0),
+                None,
+            )?
+            .data_type,
+            DataType::Decimal128(12, 3)
+        );
+        assert_eq!(
+            unity_type_to_data_type_with_metadata(
+                Some(fallback_dec.clone()),
+                Some(r#"{"name":"price","type":"decimal(12,3)"}"#.to_string()),
+                Some("decimal(12,3)".to_string()),
+                Some(0),
+                Some(0),
+                None,
+            )?
+            .data_type,
+            DataType::Decimal128(12, 3)
+        );
+        assert_eq!(
+            unity_type_to_data_type_with_metadata(
+                Some(fallback_dec.clone()),
+                Some(r#"{"name":"price","type":"decimal(18,4)"}"#.to_string()),
+                Some("decimal".to_string()),
+                Some(0),
+                Some(0),
+                None,
+            )?
+            .data_type,
+            DataType::Decimal128(18, 4)
+        );
+        assert_eq!(
+            unity_type_to_data_type_with_metadata(
+                Some(fallback_dec),
+                Some(r#"{"type":{"type":"decimal","precision":18,"scale":4}}"#.to_string()),
+                Some("decimal".to_string()),
+                Some(0),
+                Some(0),
+                None,
+            )?
+            .data_type,
+            DataType::Decimal128(18, 4)
+        );
+
+        assert_eq!(
+            serde_json::to_string(&r#gen::ColumnTypeName::DecimalWithParams(10, 2))?,
+            r#""DECIMAL""#
+        );
         Ok(())
     }
 }
