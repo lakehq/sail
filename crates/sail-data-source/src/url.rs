@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::mem;
 use std::path::PathBuf;
 
@@ -809,11 +810,26 @@ pub async fn resolve_listing_urls(
         .collect())
 }
 
+/// Single-file `ObjectMeta` entries already fetched during URL resolution, keyed by
+/// `(object_store_url, object_path)`, reused within the same `create_source` / scan planning
+/// pass so default sessions (`file_listing_cache.type = none`) do not repeat `HEAD` calls.
+pub(crate) type ResolvedFileMetas =
+    HashMap<(String, object_store::path::Path), object_store::ObjectMeta>;
+
 pub(crate) async fn resolve_read_urls(
     ctx: &dyn Session,
     paths: Vec<String>,
     expand_input_globs: bool,
 ) -> Result<Vec<Vec<ListingTableUrl>>> {
+    let (urls, _) = resolve_read_urls_with_metas(ctx, paths, expand_input_globs).await?;
+    Ok(urls)
+}
+
+pub(crate) async fn resolve_read_urls_with_metas(
+    ctx: &dyn Session,
+    paths: Vec<String>,
+    expand_input_globs: bool,
+) -> Result<(Vec<Vec<ListingTableUrl>>, ResolvedFileMetas)> {
     let syntax = if expand_input_globs {
         ReadPathSyntax::HadoopGlob
     } else {
@@ -822,11 +838,11 @@ pub(crate) async fn resolve_read_urls(
     resolve_read_urls_with_syntax(ctx, paths, expand_input_globs, syntax).await
 }
 
-pub(crate) async fn resolve_catalog_read_urls(
+pub(crate) async fn resolve_catalog_read_urls_with_metas(
     ctx: &dyn Session,
     paths: Vec<String>,
     expand_input_globs: bool,
-) -> Result<Vec<Vec<ListingTableUrl>>> {
+) -> Result<(Vec<Vec<ListingTableUrl>>, ResolvedFileMetas)> {
     resolve_read_urls_with_syntax(ctx, paths, expand_input_globs, ReadPathSyntax::UrlLiteral).await
 }
 
@@ -835,15 +851,21 @@ async fn resolve_read_urls_with_syntax(
     paths: Vec<String>,
     expand_input_globs: bool,
     syntax: ReadPathSyntax,
-) -> Result<Vec<Vec<ListingTableUrl>>> {
+) -> Result<(Vec<Vec<ListingTableUrl>>, ResolvedFileMetas)> {
     let meta_fetch_concurrency: usize =
         ctx.config_options().execution.meta_fetch_concurrency.into();
-    let resolved: Vec<(bool, Vec<ListingTableUrl>)> = stream::iter(paths)
+    type ResolvedPathEntry = (
+        bool,
+        Vec<ListingTableUrl>,
+        Vec<((String, object_store::path::Path), object_store::ObjectMeta)>,
+    );
+    let resolved: Vec<ResolvedPathEntry> = stream::iter(paths)
         .map(|path| async move {
             let mut matches = vec![];
+            let mut metas = vec![];
             let input = GlobUrl::parse_with_syntax(&path, syntax)?;
             for url in input.urls {
-                let url = rewrite_directory_url(url, ctx).await?;
+                let (url, meta) = rewrite_directory_url_with_meta(url, ctx).await?;
                 if expand_input_globs && let Some(pattern) = url.glob {
                     matches.extend(expand_listing_roots(ctx, url.base, &pattern).await?);
                 } else {
@@ -859,6 +881,14 @@ async fn resolve_read_urls_with_syntax(
                         && !directory_exists(ctx, &url).await?
                     {
                         continue;
+                    }
+                    if let Some(meta) = meta
+                        && !url.is_collection()
+                    {
+                        metas.push((
+                            (url.object_store().as_str().to_string(), url.prefix().clone()),
+                            meta,
+                        ));
                     }
                     matches.push(url);
                 }
@@ -881,7 +911,7 @@ async fn resolve_read_urls_with_syntax(
                 });
                 matches.dedup_by(|a, b| a.as_str() == b.as_str());
             }
-            Ok((input.is_glob, matches))
+            Ok((input.is_glob, matches, metas))
         })
         .buffered(meta_fetch_concurrency)
         .try_collect()
@@ -889,7 +919,9 @@ async fn resolve_read_urls_with_syntax(
 
     let mut urls = vec![];
     let mut literal_inputs = vec![];
-    for (is_glob, matches) in resolved {
+    let mut resolved_metas = ResolvedFileMetas::new();
+    for (is_glob, matches, metas) in resolved {
+        resolved_metas.extend(metas);
         if expand_input_globs {
             // Spark visits glob inputs first, keeping caller order within each group.
             if is_glob {
@@ -903,7 +935,7 @@ async fn resolve_read_urls_with_syntax(
         }
     }
     urls.extend(literal_inputs);
-    Ok(urls)
+    Ok((urls, resolved_metas))
 }
 
 /// Hadoop Path.compareTo compares the raw URI paths as Java UTF-16 strings.
@@ -1188,15 +1220,18 @@ fn attach_default_glob(mut url: GlobUrl) -> Result<GlobUrl> {
     Ok(url)
 }
 
-pub async fn rewrite_directory_url(mut url: GlobUrl, session: &dyn Session) -> Result<GlobUrl> {
+async fn rewrite_directory_url_with_meta(
+    mut url: GlobUrl,
+    session: &dyn Session,
+) -> Result<(GlobUrl, Option<object_store::ObjectMeta>)> {
     if url.glob.is_some() || url.base.path().ends_with(object_store::path::DELIMITER) {
-        return Ok(url);
+        return Ok((url, None));
     }
     // Opening a local directory for HEAD can fail with AccessDenied on Windows.
     // Detect existing directories before probing the object store.
     if url.base.scheme() == "file" && url.base.to_file_path().is_ok_and(|path| path.is_dir()) {
         url.base.set_path(&format!("{}/", url.base.path()));
-        return Ok(url);
+        return Ok((url, None));
     }
     debug!("rewrite_directory_url: Checking if URL is a directory: {url:?}");
     let store = session.runtime_env().object_store(&url)?;
@@ -1213,9 +1248,9 @@ pub async fn rewrite_directory_url(mut url: GlobUrl, session: &dyn Session) -> R
             })
     });
     if let (Some(cache), Some(key)) = (&cache, &cache_key)
-        && cache.get(key).is_some()
+        && let Some(cached) = cache.get(key)
     {
-        return Ok(url);
+        return Ok((url, cached.files.first().cloned()));
     }
     let moka_fill = cache.as_ref().and_then(|cache| {
         session
@@ -1232,21 +1267,21 @@ pub async fn rewrite_directory_url(mut url: GlobUrl, session: &dyn Session) -> R
     match store.head(&path).await {
         Ok(meta) => {
             if let (Some(cache), Some(key)) = (cache, cache_key) {
-                let cached = CachedFileList::new(vec![meta]);
+                let cached = CachedFileList::new(vec![meta.clone()]);
                 if let Some((moka, generation)) = moka_fill {
                     moka.put_if_generation(generation, &key, cached);
                 } else {
                     cache.put(&key, cached);
                 }
             }
-            Ok(url)
+            Ok((url, Some(meta)))
         }
         Err(object_store::Error::NotFound { .. }) => {
             let mut url = url;
             // The object at the path does not exist, so we treat it as a directory.
             let path = format!("{}{}", url.base.path(), object_store::path::DELIMITER);
             url.base.set_path(&path);
-            Ok(url)
+            Ok((url, None))
         }
         Err(e) => Err(DataFusionError::External(Box::new(e)))?,
     }

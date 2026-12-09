@@ -15,7 +15,7 @@ use datafusion_datasource::{ListingTableUrl, TableSchema};
 use crate::listing::partition::BasePathPartitions;
 use crate::listing::source::ReadFormat;
 use crate::listing::utils::{SchemaSampling, can_be_evaluated_for_partition_pruning};
-use crate::url::PathGlobFilter;
+use crate::url::{PathGlobFilter, ResolvedFileMetas};
 
 #[derive(Clone, Debug)]
 pub struct ListingTableSourceConfig {
@@ -61,6 +61,7 @@ pub struct ListingTableSource {
     config: ListingTableSourceConfig,
     output_schema: SchemaRef,
     pub(super) registered_read: Option<RegisteredReadOptions>,
+    resolved_file_metas: Arc<ResolvedFileMetas>,
 }
 
 impl ListingTableSource {
@@ -74,12 +75,22 @@ impl ListingTableSource {
             config,
             output_schema,
             registered_read: None,
+            resolved_file_metas: Arc::default(),
         })
     }
 
     pub(super) fn with_registered_read(mut self, options: RegisteredReadOptions) -> Self {
         self.registered_read = Some(options);
         self
+    }
+
+    pub(super) fn with_resolved_file_metas(mut self, metas: ResolvedFileMetas) -> Self {
+        self.resolved_file_metas = Arc::new(metas);
+        self
+    }
+
+    pub(super) fn resolved_file_metas(&self) -> &ResolvedFileMetas {
+        &self.resolved_file_metas
     }
 
     pub(super) fn scan_projection(&self, projection: Option<&[usize]>) -> Option<Vec<usize>> {

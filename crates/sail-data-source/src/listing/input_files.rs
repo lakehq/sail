@@ -90,7 +90,7 @@ pub async fn input_files(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<
     Ok(files)
 }
 
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity)]
 async fn list_input_tasks(
     tasks: Vec<(
         datafusion_datasource::ListingTableUrl,

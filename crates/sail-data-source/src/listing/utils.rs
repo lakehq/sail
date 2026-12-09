@@ -355,6 +355,7 @@ pub enum SchemaSampling {
 
 /// Collect the files needed for schema and compression inference. Bounded samples are per
 /// original input, and partition discovery examines every leaf directory below basePath.
+#[expect(clippy::too_many_arguments)]
 pub(super) async fn sample_listing_files<'a>(
     ctx: &dyn Session,
     inputs: &'a [Vec<ListingTableUrl>],
@@ -364,6 +365,7 @@ pub(super) async fn sample_listing_files<'a>(
     recursive: bool,
     registered: bool,
     sampling: SchemaSampling,
+    resolved_metas: &crate::url::ResolvedFileMetas,
 ) -> Result<(Vec<ListingFileSample<'a>>, PartitionDiscovery)> {
     const SAMPLE_SIZE: usize = 10;
     let merge = matches!(sampling, SchemaSampling::MergeParquet { .. });
@@ -389,13 +391,30 @@ pub(super) async fn sample_listing_files<'a>(
             let mut per_url = Vec::with_capacity(roots.len());
             let mut counted = 0usize;
             'roots: for url in roots {
+                let mut collected = Vec::new();
+                if !registered
+                    && !url.is_collection()
+                    && let Some(meta) =
+                        resolved_metas.get(&(url.object_store().as_str().to_string(), url.prefix().clone()))
+                {
+                    let ignore_subdirectory =
+                        ctx.config_options().execution.listing_table_ignore_subdirectory;
+                    if url.contains(&meta.location, ignore_subdirectory)
+                        && (!partition_directories_only
+                            || in_partition_directories(url, &meta.location))
+                        && !has_hidden_path_component(url, &meta.location)
+                    {
+                        collected.push(meta.clone());
+                    }
+                    per_url.push((url, collected));
+                    continue;
+                }
                 let mut files = if registered {
                     list_partition_files(url, store.as_ref(), None).await?
                 } else {
                     list_all_files(url, ctx, store.as_ref(), None, partition_directories_only)
                         .await?
                 };
-                let mut collected = Vec::new();
                 while let Some(file) = files.try_next().await? {
                     let selected = matches_path_glob_filter(path_glob_filter, &file.location);
                     let name = file.location.filename().unwrap_or_default();
@@ -1558,6 +1577,7 @@ mod tests {
             false,
             false,
             SchemaSampling::Sample,
+            &crate::url::ResolvedFileMetas::new(),
         )
         .await?;
         assert_eq!(samples[0].objects.len(), 10);

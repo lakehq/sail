@@ -41,8 +41,8 @@ use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, Regist
 use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
 use crate::url::{
-    PathGlobFilter, resolve_catalog_read_urls, resolve_catalog_writer_url,
-    resolve_listing_writer_url, resolve_read_urls,
+    PathGlobFilter, resolve_catalog_read_urls_with_metas, resolve_catalog_writer_url,
+    resolve_listing_writer_url, resolve_read_urls_with_metas,
 };
 
 /// A trait for creating format instances when reading and writing listing files.
@@ -257,10 +257,10 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 sampling,
                 SchemaSampling::SingleParquet | SchemaSampling::MergeParquet { .. }
             );
-        let urls = if lakehouse_table.is_some() {
-            resolve_catalog_read_urls(ctx, paths, hadoop_paths).await?
+        let (urls, resolved_metas) = if lakehouse_table.is_some() {
+            resolve_catalog_read_urls_with_metas(ctx, paths, hadoop_paths).await?
         } else {
-            resolve_read_urls(ctx, paths, hadoop_paths).await?
+            resolve_read_urls_with_metas(ctx, paths, hadoop_paths).await?
         };
         let base_path = (hadoop_paths && !recursive)
             .then(|| resolve_base_path(ctx, read_case_sensitive, &options, &urls, path))
@@ -278,6 +278,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             recursive,
             false,
             sampling,
+            &resolved_metas,
         )
         .await?;
         let explicit_schema = schema.filter(|s| !s.fields().is_empty());
@@ -444,7 +445,8 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             partition_directories_only,
             partition_time_zone,
             compression,
-        })?;
+        })?
+        .with_resolved_file_metas(resolved_metas);
         Ok(Arc::new(source))
     }
 
