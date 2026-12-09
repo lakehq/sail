@@ -100,6 +100,7 @@ pub(crate) fn test_task_runner(
             worker_manager: Box::new(LocalWorkerManager::new(runtime, SessionContext::new())),
             event_reporter: reporter,
         },
+        std::sync::Arc::new(std::sync::OnceLock::new()),
     ));
     Ok(system.spawn::<TaskRunnerActor>(TaskRunnerComponents {
         session_id: name.to_string(),

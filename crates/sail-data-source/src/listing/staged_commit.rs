@@ -1193,7 +1193,7 @@ async fn publish_staged_commit(
     // Publish all replacement files before updating catalog metadata or deleting old files
     // so any publish failure can roll back cleanly and preserve existing table data.
     let use_atomic_rename = matches!(
-        Publisher::try_new(context, table_store_url),
+        Publisher::try_new_for_path(context, table_store_url, table_path),
         Ok(Publisher::Rename { .. })
     );
 

@@ -4,29 +4,20 @@
 // The listing table planner is adapted from the DataFusion `ListingTable` implementation,
 // specifically the `TableProvider::scan_with_args` trait method.
 
-use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Metadata};
-use datafusion::catalog::{CatalogProviderList, Session};
-use datafusion::config::TableOptions;
+use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
-use datafusion::execution::TaskContext;
-use datafusion::execution::cache::cache_manager::{CacheManagerConfig, CachedFileMetadata};
+use datafusion::execution::cache::cache_manager::CachedFileMetadata;
 use datafusion::execution::cache::{SchemaFingerprint, TableScopedPath};
-use datafusion::execution::context::ExecutionProps;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::expr_rewriter::unnormalize_cols;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::registry::ExtensionTypeRegistryRef;
-use datafusion::logical_expr::{
-    AggregateUDF, Expr, HigherOrderUDF, LogicalPlan, ScalarUDF, TableScan, UserDefinedLogicalNode,
-    WindowUDF,
-};
+use datafusion::logical_expr::{Expr, LogicalPlan, ScalarUDF, TableScan, UserDefinedLogicalNode};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     Partitioning, PhysicalExpr, ScalarFunctionExpr, create_lex_ordering,
@@ -36,7 +27,6 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
-use datafusion::prelude::SessionConfig;
 use datafusion_common::stats::Precision;
 use datafusion_common::{DFSchema, Statistics, internal_err, plan_err};
 use datafusion_datasource::file_groups::FileGroup;
@@ -47,8 +37,9 @@ use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use object_store::ObjectStore;
-use sail_cache::file_listing_cache::MokaFileListingCache;
-use sail_cache::scope::{scoped_listing_url, scoped_path};
+use sail_cache::scope::{
+    can_cache_after_policy_check, read_route_cache_policy_with_version, try_scoped_path_with_policy,
+};
 use sail_common_datafusion::datasource::create_sort_order;
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
@@ -506,123 +497,6 @@ fn derive_common_ordering_from_files(file_groups: &[FileGroup]) -> Option<LexOrd
     }
 }
 
-/// Wraps `ctx` with a [`RuntimeEnv`] whose file listing cache is pinned to the current
-/// invalidation generation, so DataFusion's `pruned_partition_list` cannot reinsert stale
-/// listings after a concurrent invalidation.
-pub(crate) struct FencedListingSession<'a> {
-    inner: &'a dyn Session,
-    runtime_env: Arc<RuntimeEnv>,
-}
-
-#[async_trait]
-impl Session for FencedListingSession<'_> {
-    fn session_id(&self) -> &str {
-        self.inner.session_id()
-    }
-
-    fn config(&self) -> &SessionConfig {
-        self.inner.config()
-    }
-
-    fn catalog_list(&self) -> Arc<dyn CatalogProviderList> {
-        self.inner.catalog_list()
-    }
-
-    async fn create_physical_plan(
-        &self,
-        logical_plan: &LogicalPlan,
-    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        self.inner.create_physical_plan(logical_plan).await
-    }
-
-    fn create_physical_expr(
-        &self,
-        expr: Expr,
-        df_schema: &DFSchema,
-    ) -> datafusion::common::Result<Arc<dyn PhysicalExpr>> {
-        self.inner.create_physical_expr(expr, df_schema)
-    }
-
-    fn scalar_functions(&self) -> &HashMap<String, Arc<ScalarUDF>> {
-        self.inner.scalar_functions()
-    }
-
-    fn higher_order_functions(&self) -> &HashMap<String, Arc<HigherOrderUDF>> {
-        self.inner.higher_order_functions()
-    }
-
-    fn aggregate_functions(&self) -> &HashMap<String, Arc<AggregateUDF>> {
-        self.inner.aggregate_functions()
-    }
-
-    fn window_functions(&self) -> &HashMap<String, Arc<WindowUDF>> {
-        self.inner.window_functions()
-    }
-
-    fn extension_type_registry(&self) -> &ExtensionTypeRegistryRef {
-        self.inner.extension_type_registry()
-    }
-
-    fn runtime_env(&self) -> &Arc<RuntimeEnv> {
-        &self.runtime_env
-    }
-
-    fn execution_props(&self) -> &ExecutionProps {
-        self.inner.execution_props()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self.inner.as_any()
-    }
-
-    fn table_options(&self) -> &TableOptions {
-        self.inner.table_options()
-    }
-
-    fn table_options_mut(&mut self) -> &mut TableOptions {
-        unreachable!("FencedListingSession is read-only")
-    }
-
-    fn task_ctx(&self) -> Arc<TaskContext> {
-        Arc::new(TaskContext::from(self as &dyn Session))
-    }
-}
-
-fn fenced_runtime_env(ctx: &dyn Session) -> datafusion::common::Result<Option<Arc<RuntimeEnv>>> {
-    let Some(runtime_cache) = ctx.runtime_env().cache_manager.get_list_files_cache() else {
-        return Ok(None);
-    };
-    let Some(moka) = ctx
-        .config()
-        .get_extension::<MokaFileListingCache>()
-        .filter(|moka| std::ptr::addr_eq(Arc::as_ptr(moka), Arc::as_ptr(&runtime_cache)))
-    else {
-        return Ok(None);
-    };
-    let current = ctx.runtime_env();
-    let cache_config = CacheManagerConfig::default()
-        .with_file_metadata_cache(Some(current.cache_manager.get_file_metadata_cache()))
-        .with_file_statistics_cache(current.cache_manager.get_file_statistic_cache())
-        .with_list_files_cache(Some(moka.fenced_view()));
-    let env = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&current.memory_pool))
-        .with_object_store_registry(Arc::clone(&current.object_store_registry))
-        .with_cache_manager(cache_config)
-        .build_arc()?;
-    Ok(Some(env))
-}
-
-pub(crate) fn fenced_listing_session<'a>(
-    ctx: &'a dyn Session,
-) -> datafusion::common::Result<Option<FencedListingSession<'a>>> {
-    Ok(
-        fenced_runtime_env(ctx)?.map(|runtime_env| FencedListingSession {
-            inner: ctx,
-            runtime_env,
-        }),
-    )
-}
-
 async fn list_files_for_scan<'a>(
     source: &'a ListingTableSource,
     ctx: &'a dyn Session,
@@ -641,12 +515,7 @@ async fn list_files_for_scan<'a>(
 
     let store_ref = store.as_ref();
     let path_glob_filter = source.config().path_glob_filter.as_ref();
-    let table_paths = source
-        .config()
-        .table_paths
-        .iter()
-        .map(|(url, values)| (scoped_listing_url(url, ctx.session_id()), values.as_ref()))
-        .collect::<Vec<_>>();
+    let table_paths = &source.config().table_paths;
     let partition_fields = source.config().schema.table_partition_cols();
     let base_path = source
         .config()
@@ -671,8 +540,6 @@ async fn list_files_for_scan<'a>(
         (filters, &partition_fields[..])
     };
     let partition_time_zone = source.config().partition_time_zone.as_deref();
-    let fenced_ctx = fenced_listing_session(ctx)?;
-    let listing_ctx: &dyn Session = fenced_ctx.as_ref().map_or(ctx, |f| f as &dyn Session);
     let meta_fetch_concurrency: usize =
         ctx.config_options().execution.meta_fetch_concurrency.into();
     let file_list = stream::iter(table_paths.iter())
@@ -704,7 +571,7 @@ async fn list_files_for_scan<'a>(
                     && matches_path_glob_filter(path_glob_filter, location)
             };
             let files = pruned_partition_list_with_fields(
-                listing_ctx,
+                ctx,
                 store_ref,
                 table_path,
                 listing_filters,
@@ -826,28 +693,37 @@ async fn do_collect_statistics_and_ordering(
     let file_schema = source.config().schema.file_schema();
     let schema_fingerprint = Arc::new(SchemaFingerprint::from_schema(file_schema.as_ref()));
     let file_statistic_cache = ctx.runtime_env().cache_manager.get_file_statistic_cache();
-    let cache_key = TableScopedPath {
-        table: Some(statistics_cache_table_ref(
+    let stats_table = file_statistic_cache.as_ref().map(|_| {
+        statistics_cache_table_ref(
             part_file.table_reference.as_ref(),
             file_schema.as_ref(),
             source.config().read_format.statistics_field_matching(),
-        )),
-        // Scope the path explicitly, since the store in the table reference above depends on
-        // `pruned_partition_list_with_fields` copying it from the scoped listing URL.
-        path: scoped_path(object_store_url, ctx.session_id(), &meta.location),
-    };
+        )
+    });
 
-    if let Some(cached) = file_statistic_cache
-        .as_ref()
-        .and_then(|x| x.get(&cache_key))
-    {
-        // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
-        if cached.is_valid_for(meta, &schema_fingerprint)
-            && cached.statistics.column_statistics.len() == file_schema.fields().len()
-        {
-            return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
-        }
-    }
+    let pre_cache_state =
+        if let (Some(cache), Some(table)) = (file_statistic_cache.as_ref(), stats_table.as_ref()) {
+            let (pre_version, pre_policy, pre_path) =
+                try_scoped_path_with_policy(object_store_url, ctx, &meta.location);
+            if let Some(path) = pre_path.as_ref() {
+                let pre_key = TableScopedPath {
+                    table: Some(table.clone()),
+                    // Scope the path by object store and active vended read route.
+                    path: path.clone(),
+                };
+                if let Some(cached) = cache.get(&pre_key) {
+                    // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
+                    if cached.is_valid_for(meta, &schema_fingerprint)
+                        && cached.statistics.column_statistics.len() == file_schema.fields().len()
+                    {
+                        return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
+                    }
+                }
+            }
+            Some((pre_version, pre_policy, pre_path))
+        } else {
+            None
+        };
 
     let file_meta = source
         .config()
@@ -863,17 +739,27 @@ async fn do_collect_statistics_and_ordering(
         .await?;
     let statistics = Arc::new(file_meta.statistics);
 
-    file_statistic_cache.as_ref().map(|x| {
-        x.put(
-            &cache_key,
-            CachedFileMetadata::new(
-                meta.clone(),
-                schema_fingerprint,
-                Arc::clone(&statistics),
-                file_meta.ordering.clone(),
-            ),
-        )
-    });
+    if let (Some(cache), Some(table), Some((pre_version, pre_policy, Some(pre_path)))) =
+        (file_statistic_cache.as_ref(), stats_table, pre_cache_state)
+    {
+        let (post_version, post_policy) =
+            read_route_cache_policy_with_version(object_store_url, ctx, &meta.location);
+        if can_cache_after_policy_check(pre_version, &pre_policy, post_version, &post_policy) {
+            let post_key = TableScopedPath {
+                table: Some(table),
+                path: pre_path,
+            };
+            cache.put(
+                &post_key,
+                CachedFileMetadata::new(
+                    meta.clone(),
+                    schema_fingerprint,
+                    Arc::clone(&statistics),
+                    file_meta.ordering.clone(),
+                ),
+            );
+        }
+    }
 
     Ok((statistics, file_meta.ordering))
 }

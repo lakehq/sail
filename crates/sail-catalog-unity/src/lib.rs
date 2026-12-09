@@ -3,6 +3,8 @@
 mod config;
 mod credential;
 mod data_type;
+mod delta_wire;
+mod legacy_commit;
 mod provider;
 mod token;
 
@@ -34,10 +36,13 @@ pub mod r#gen {
         Array,
         Struct,
         Map,
+        Variant,
         Char,
         Null,
         UserDefinedType,
         TableType,
+        /// A type name that is not known to the client (e.g. `GEOGRAPHY`), as it is on the wire.
+        Unknown(String),
     }
 
     impl serde::Serialize for ColumnTypeName {
@@ -74,6 +79,7 @@ pub mod r#gen {
                 "array" => Ok(Self::Array),
                 "struct" => Ok(Self::Struct),
                 "map" => Ok(Self::Map),
+                "variant" => Ok(Self::Variant),
                 "char" | "character" => Ok(Self::Char),
                 "null" | "void" => Ok(Self::Null),
                 "user_defined_type" => Ok(Self::UserDefinedType),
@@ -98,9 +104,7 @@ pub mod r#gen {
                     if normalized.starts_with("varchar(") && normalized.ends_with(')') {
                         return Ok(Self::String);
                     }
-                    Err(serde::de::Error::custom(format!(
-                        "unknown Unity Catalog column type name: {raw}"
-                    )))
+                    Ok(Self::Unknown(raw))
                 }
             }
         }
@@ -126,14 +130,24 @@ pub mod r#gen {
                 Self::Array => "ARRAY",
                 Self::Struct => "STRUCT",
                 Self::Map => "MAP",
+                Self::Variant => "VARIANT",
                 Self::Char => "CHAR",
                 Self::Null => "NULL",
                 Self::UserDefinedType => "USER_DEFINED_TYPE",
                 Self::TableType => "TABLE_TYPE",
+                Self::Unknown(name) => name,
             };
             f.write_str(value)
         }
     }
+}
+
+/// The client for the Unity Catalog Delta REST API (`delta/v1`).
+#[expect(unused_imports)]
+pub mod delta_gen {
+    include!(concat!(env!("OUT_DIR"), "/unity_catalog_delta_gen.rs"));
+
+    pub use crate::delta_wire::*;
 }
 
 pub use config::UnityCatalogConfig;

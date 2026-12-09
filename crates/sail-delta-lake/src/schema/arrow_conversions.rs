@@ -16,7 +16,8 @@ use parquet_variant_compute::VariantType;
 use sail_common_datafusion::variant::{is_marked_variant_storage_type, variant_metadata_field};
 
 use crate::spec::schema::{
-    ArrayType, DataType, MapType, MetadataValue, PrimitiveType, StructField, StructType,
+    ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, PrimitiveType, StructField,
+    StructType,
 };
 
 // ── Delta → Arrow ────────────────────────────────────────────────────────────
@@ -190,7 +191,14 @@ impl TryFrom<&ArrowField> for StructField {
                     !(is_variant
                         && (*k == EXTENSION_TYPE_NAME_KEY || *k == EXTENSION_TYPE_METADATA_KEY))
                 })
-                .map(|(k, v)| (k.clone(), parse_metadata_value(v))),
+                .map(|(k, v)| {
+                    let value = if k == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref() {
+                        MetadataValue::String(v.clone())
+                    } else {
+                        parse_metadata_value(v)
+                    };
+                    (k.clone(), value)
+                }),
         ))
     }
 }
@@ -249,13 +257,16 @@ impl TryFrom<&ArrowDataType> for DataType {
             | ArrowDataType::FixedSizeBinary(_)
             | ArrowDataType::LargeBinary
             | ArrowDataType::BinaryView => Ok(DataType::BINARY),
-            ArrowDataType::Decimal128(p, s) => {
-                if *s < 0 {
-                    return Err(ArrowError::SchemaError(
+            ArrowDataType::Decimal32(p, s)
+            | ArrowDataType::Decimal64(p, s)
+            | ArrowDataType::Decimal128(p, s)
+            | ArrowDataType::Decimal256(p, s) => {
+                let scale = u8::try_from(*s).map_err(|_| {
+                    ArrowError::SchemaError(
                         "Negative scales are not supported in Delta".to_string(),
-                    ));
-                }
-                DataType::decimal(*p, *s as u8)
+                    )
+                })?;
+                DataType::decimal(*p, scale)
                     .map_err(|e| ArrowError::from_external_error(Box::new(e)))
             }
             ArrowDataType::Date32 | ArrowDataType::Date64 => Ok(DataType::DATE),
@@ -279,15 +290,20 @@ impl TryFrom<&ArrowDataType> for DataType {
             )
             .into()),
             ArrowDataType::Map(field, _) => {
-                if let ArrowDataType::Struct(struct_fields) = field.data_type() {
-                    let key_type = StructField::try_from(struct_fields[0].as_ref())?.data_type;
-                    let value_type = StructField::try_from(struct_fields[1].as_ref())?.data_type;
-                    Ok(MapType::new(key_type, value_type, struct_fields[1].is_nullable()).into())
-                } else {
-                    Err(ArrowError::SchemaError(
+                let ArrowDataType::Struct(struct_fields) = field.data_type() else {
+                    return Err(ArrowError::SchemaError(
                         "DataType::Map should contain a struct field child".to_string(),
-                    ))
-                }
+                    ));
+                };
+                let [key_field, value_field] = struct_fields.as_ref() else {
+                    return Err(ArrowError::SchemaError(format!(
+                        "DataType::Map struct field child should contain exactly 2 fields, got {}",
+                        struct_fields.len()
+                    )));
+                };
+                let key_type = StructField::try_from(key_field.as_ref())?.data_type;
+                let value_type = StructField::try_from(value_field.as_ref())?.data_type;
+                Ok(MapType::new(key_type, value_type, value_field.is_nullable()).into())
             }
             ArrowDataType::Dictionary(_, value_type) => {
                 Ok(DataType::try_from(value_type.as_ref())?)
@@ -489,5 +505,20 @@ mod tests {
         };
         assert_eq!(value.extension_type_name(), Some(VariantType::NAME));
         Ok(())
+    }
+
+    #[test]
+    fn test_invalid_arrow_decimals_unreachable_in_pyarrow() {
+        // PyArrow refuses to construct precision-0 decimals and Decimal128 with precision > 38.
+        for arrow_type in [
+            ArrowDataType::Decimal32(0, 0),
+            ArrowDataType::Decimal128(0, 0),
+            ArrowDataType::Decimal128(39, 2),
+        ] {
+            assert!(
+                DataType::try_from(&arrow_type).is_err(),
+                "expected error for {arrow_type}"
+            );
+        }
     }
 }

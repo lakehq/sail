@@ -6,10 +6,13 @@ use std::sync::Arc;
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::CatalogResult;
 use sail_catalog::lakehouse::{
-    BeginTableAccessRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
+    BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
+    DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, TableAccessSession,
+    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
+    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
+    TableStorageCredentialsUpdate,
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
@@ -21,7 +24,9 @@ use sail_catalog_iceberg::{
     REST_CATALOG_PROP_WAREHOUSE,
 };
 use sail_catalog_unity::{UnityCatalogOptions, UnityCatalogProvider};
-use sail_common_datafusion::catalog::{DatabaseStatus, TableKind, TableStatus};
+use sail_common::utils::http::SAIL_USER_AGENT;
+use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 use tokio::sync::OnceCell;
 use url::Url;
 
@@ -64,6 +69,7 @@ impl OneLakeCatalogProvider {
         item_type: Option<String>,
         api: OneLakeApiKind,
         bearer_token: Option<String>,
+        vended_credentials: bool,
     ) -> CatalogResult<Self> {
         let credentials = match bearer_token {
             Some(bearer_token) => OneLakeCredentials::Static { bearer_token },
@@ -83,14 +89,27 @@ impl OneLakeCatalogProvider {
                     ONE_LAKE_DELTA_ENDPOINT, item_path
                 );
                 let catalog_name = onelake_catalog_name(&item_name, item_type.as_deref());
-                Arc::new(UnityCatalogProvider::new(
-                    name.clone(),
-                    UnityCatalogOptions {
-                        default_catalog: catalog_name,
-                        uri,
-                        credentials,
-                    },
-                )?)
+                Arc::new(
+                    UnityCatalogProvider::new(
+                        name.clone(),
+                        UnityCatalogOptions {
+                            default_catalog: catalog_name,
+                            uri,
+                            credentials,
+                            // The default of the Unity Catalog provider names products for
+                            // Databricks, which do not concern OneLake.
+                            user_agent: Some(SAIL_USER_AGENT.to_string()),
+                            vended_credentials,
+                        },
+                    )?
+                    // OneLake exposes the `/api/2.1/unity-catalog` table surface and does
+                    // not implement Unity Catalog's `/delta/v1` Delta REST API endpoints.
+                    .with_legacy_delta_api()
+                    // Normalize OneLake `https://onelake.dfs.fabric.microsoft.com/...` URLs
+                    // to `abfss://...` uniformly inside UnityCatalogProvider (including
+                    // internal comparisons such as in-place Delta REPLACE TABLE).
+                    .with_location_normalizer(normalize_onelake_https_location),
+                )
             }
             OneLakeApiKind::Iceberg => {
                 let uri = ONE_LAKE_ICEBERG_ENDPOINT.to_string();
@@ -103,6 +122,7 @@ impl OneLakeCatalogProvider {
                         credentials,
                         properties,
                         sigv4: None,
+                        vended_credentials,
                     },
                 )?)
             }
@@ -127,21 +147,21 @@ impl OneLakeCatalogProvider {
     fn normalize_database_status(&self, mut status: DatabaseStatus) -> DatabaseStatus {
         if matches!(self.config.api, OneLakeApiKind::Delta) {
             status.database = self.normalize_delta_database(status.database);
-        }
-        // OneLake's Iceberg REST API returns the namespace `location` as a workspace-relative
-        // path (e.g. `workspace/item.Type/Tables/schema`). `resolve_default_table_location` then
-        // seems to append the table name and hand the result to the Iceberg writer, which seems
-        // to reject any non-absolute location, so convert it to an absolute `abfss://` URL.
-        if let Some(location) = status.location.take() {
-            status.location = Some(normalize_onelake_location(&location).unwrap_or(location));
-        }
-        // Keep the mirrored `location` table property consistent with the field above
-        // (DESCRIBE DATABASE EXTENDED surfaces both).
-        for (key, value) in status.properties.iter_mut() {
-            if key.eq_ignore_ascii_case("location")
-                && let Some(abfss) = normalize_onelake_location(value)
-            {
-                *value = abfss;
+        } else {
+            // OneLake's Iceberg REST API returns the namespace `location` as a workspace-relative
+            // path (e.g. `workspace/item.Type/Tables/schema`). Convert it to an absolute `abfss://`
+            // URL so downstream Iceberg writers receive an absolute location.
+            if let Some(location) = status.location.take() {
+                status.location = Some(normalize_onelake_location(&location).unwrap_or(location));
+            }
+            // Keep the mirrored `location` property consistent with the field above
+            // (DESCRIBE DATABASE EXTENDED surfaces both).
+            for (key, value) in status.properties.iter_mut() {
+                if key.eq_ignore_ascii_case("location")
+                    && let Some(abfss) = normalize_onelake_location(value)
+                {
+                    *value = abfss;
+                }
             }
         }
         status
@@ -150,11 +170,6 @@ impl OneLakeCatalogProvider {
     fn normalize_table_status(&self, mut status: TableStatus) -> TableStatus {
         if matches!(self.config.api, OneLakeApiKind::Delta) {
             status.database = self.normalize_delta_database(status.database);
-            if let TableKind::Table { location, .. } = &mut status.kind
-                && let Some(url) = location.take()
-            {
-                *location = Some(normalize_onelake_location(&url).unwrap_or(url));
-            }
         }
         status
     }
@@ -184,6 +199,17 @@ impl OneLakeCatalogProvider {
     }
 }
 
+// Converts OneLake's absolute `https://` DFS location form into `abfss://`:
+//   From: https://onelake.dfs.fabric.microsoft.com/workspace/item.ItemType/Tables/schema/table
+//   To:   abfss://workspace@onelake.dfs.fabric.microsoft.com/item.ItemType/Tables/schema/table
+fn normalize_onelake_https_location(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    let rest = trimmed.strip_prefix("https://onelake.dfs.fabric.microsoft.com/")?;
+    let (workspace, rest) = rest.split_once('/')?;
+    (!workspace.is_empty() && !rest.is_empty())
+        .then(|| format!("abfss://{workspace}@onelake.dfs.fabric.microsoft.com/{rest}"))
+}
+
 // OneLake reports locations in different forms depending on the API:
 // - Delta (Unity) returns an absolute `https://` URL:
 //   From: https://onelake.dfs.fabric.microsoft.com/workspace/item.ItemType/Tables/schema/table
@@ -192,22 +218,18 @@ impl OneLakeCatalogProvider {
 //   From: workspace/item.ItemType/Tables/schema
 //   To:   abfss://workspace@onelake.dfs.fabric.microsoft.com/item.ItemType/Tables/schema
 fn normalize_onelake_location(location: &str) -> Option<String> {
+    if let Some(abfss) = normalize_onelake_https_location(location) {
+        return Some(abfss);
+    }
     let trimmed = location.trim();
-    let relative =
-        if let Some(rest) = trimmed.strip_prefix("https://onelake.dfs.fabric.microsoft.com/") {
-            // OneLake `https://` form.
-            rest
-        } else if Url::parse(trimmed)
-            .ok()
-            .is_some_and(|url| url.scheme().len() > 1)
-        {
-            // Already absolute with another scheme (e.g., `abfss://`, `file://`, ...).
-            return None;
-        } else {
-            // Workspace-relative form (Iceberg namespace location).
-            trimmed
-        };
-    let (workspace, rest) = relative.split_once('/')?;
+    if Url::parse(trimmed)
+        .ok()
+        .is_some_and(|url| url.scheme().len() > 1)
+    {
+        // Already absolute with another scheme (e.g., `abfss://`, `file://`, ...).
+        return None;
+    }
+    let (workspace, rest) = trimmed.split_once('/')?;
     (!workspace.is_empty() && !rest.is_empty())
         .then(|| format!("abfss://{workspace}@onelake.dfs.fabric.microsoft.com/{rest}"))
 }
@@ -236,6 +258,18 @@ impl CatalogProvider for OneLakeCatalogProvider {
 
     fn default_namespace(&self) -> Namespace {
         self.inner.default_namespace()
+    }
+
+    fn canonical_namespace(&self, database: &Namespace) -> Namespace {
+        self.inner.canonical_namespace(database)
+    }
+
+    fn case_insensitive_identifiers(&self) -> bool {
+        self.inner.case_insensitive_identifiers()
+    }
+
+    fn vended_credentials_enabled(&self) -> bool {
+        self.inner.vended_credentials_enabled()
     }
 
     async fn create_database(
@@ -278,6 +312,19 @@ impl CatalogProvider for OneLakeCatalogProvider {
         Ok(self.normalize_table_status(status))
     }
 
+    async fn create_table_with_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+        let (status, credentials) = self
+            .inner
+            .create_table_with_credentials(database, table, options)
+            .await?;
+        Ok((self.normalize_table_status(status), credentials))
+    }
+
     async fn register_iceberg_table(
         &self,
         database: &Namespace,
@@ -289,12 +336,36 @@ impl CatalogProvider for OneLakeCatalogProvider {
             .await
     }
 
+    async fn register_staged_delta_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: RegisterStagedDeltaTableRequest,
+    ) -> CatalogResult<TableStatus> {
+        let status = self
+            .inner
+            .register_staged_delta_table(database, table, request)
+            .await?;
+        Ok(self.normalize_table_status(status))
+    }
+
+    async fn prepare_delta_in_place_replace(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: DeltaInPlaceReplaceRequest,
+    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
+        self.inner
+            .prepare_delta_in_place_replace(database, table, request)
+            .await
+    }
+
     async fn stage_table_replacement(
         &self,
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         self.inner
             .stage_table_replacement(database, table, options)
             .await
@@ -334,6 +405,18 @@ impl CatalogProvider for OneLakeCatalogProvider {
         Ok((self.normalize_table_status(status), resolved))
     }
 
+    async fn resolve_lakehouse_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        status: &TableStatus,
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<LakehouseResolvedTable> {
+        self.inner
+            .resolve_lakehouse_table(database, table, status, request)
+            .await
+    }
+
     async fn plan_lakehouse_create(
         &self,
         database: &Namespace,
@@ -353,6 +436,17 @@ impl CatalogProvider for OneLakeCatalogProvider {
     ) -> CatalogResult<TableAccessSession> {
         self.inner
             .begin_table_access(database, table, request)
+            .await
+    }
+
+    async fn get_table_storage_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: TableStorageCredentialsRequest,
+    ) -> CatalogResult<Option<TableStorageCredentials>> {
+        self.inner
+            .get_table_storage_credentials(database, table, request)
             .await
     }
 
@@ -376,6 +470,15 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner
             .commit_lakehouse_table(database, table, request)
             .await
+    }
+
+    async fn commit_delta_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        commit: DeltaCatalogCommit,
+    ) -> CatalogResult<DeltaCommitOutcome> {
+        self.inner.commit_delta_table(database, table, commit).await
     }
 
     async fn get_delta_ratified_commits(
@@ -581,7 +684,7 @@ mod tests {
             database: &Namespace,
             table: &str,
             _options: StageTableOptions,
-        ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+        ) -> CatalogResult<Option<StagedTableReplacement>> {
             self.calls.lock().unwrap().push((
                 database.clone(),
                 table.into(),
@@ -589,25 +692,28 @@ mod tests {
                 "stage".into(),
             ));
             self.result.lock().unwrap().take().unwrap()?;
-            Ok(sail_common_datafusion::catalog::TableReplacement {
-                migration_backup: None,
-                catalog_table: vec!["onelake".into(), database.head.to_string(), table.into()],
-                authority: sail_common_datafusion::catalog::ReplacementAuthority::Path {
-                    catalog_generation: 1,
-                    database_generation: 1,
-                    table_generation: 1,
+            Ok(Some(StagedTableReplacement::without_credentials(
+                sail_common_datafusion::catalog::TableReplacement {
+                    migration_backup: None,
+                    catalog_table: vec!["onelake".into(), database.head.to_string(), table.into()],
+                    authority: sail_common_datafusion::catalog::ReplacementAuthority::Path {
+                        catalog_generation: 1,
+                        database_generation: 1,
+                        table_generation: 1,
+                    },
+                    require_existing: false,
+                    existing: false,
+                    columns: vec![],
+                    location: "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/t"
+                        .into(),
+                    format: "iceberg".into(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    properties: vec![],
+                    property_updates: vec![],
+                    is_external: false,
                 },
-                require_existing: false,
-                existing: false,
-                columns: vec![],
-                location: "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/t".into(),
-                format: "iceberg".into(),
-                partition_by: vec![],
-                sort_by: vec![],
-                properties: vec![],
-                property_updates: vec![],
-                is_external: false,
-            })
+            )))
         }
 
         async fn publish_table_replacement(
@@ -728,13 +834,14 @@ mod tests {
             is_external: false,
             is_write_precondition: true,
         });
-        let replacement = provider
+        let staged = provider
             .stage_table_replacement(&database, "orders", options)
             .await
+            .unwrap()
             .unwrap();
         *inner.result.lock().unwrap() = Some(Ok(()));
         provider
-            .publish_table_replacement(replacement, Box::pin(async { Ok(()) }))
+            .publish_table_replacement(staged.replacement, Box::pin(async { Ok(()) }))
             .await
             .unwrap();
         assert_eq!(
@@ -785,6 +892,25 @@ mod tests {
         // Degenerate inputs -> no conversion.
         assert_eq!(normalize_onelake_location("single-segment"), None);
         assert_eq!(normalize_onelake_location("ws/"), None);
+    }
+
+    #[test]
+    fn vended_credentials_enabled_forwards_from_inner() {
+        for api in [OneLakeApiKind::Delta, OneLakeApiKind::Iceberg] {
+            for enabled in [false, true] {
+                let provider = OneLakeCatalogProvider::new(
+                    "onelake".into(),
+                    "workspace".into(),
+                    "item".into(),
+                    Some("Lakehouse".into()),
+                    api,
+                    Some("token".into()),
+                    enabled,
+                )
+                .unwrap();
+                assert_eq!(provider.vended_credentials_enabled(), enabled);
+            }
+        }
     }
 
     #[test]

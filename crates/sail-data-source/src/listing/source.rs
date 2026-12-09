@@ -551,7 +551,10 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     return LogicalPlanBuilder::empty(false).build();
                 }
             }
-            SinkMode::Append | SinkMode::Overwrite | SinkMode::OverwritePartitions => {}
+            SinkMode::Append
+            | SinkMode::Overwrite
+            | SinkMode::OverwritePartitions
+            | SinkMode::ReplaceTableDefinition(_) => {}
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         }
         let catalog_table_layers = catalog_commit.as_ref().map(|commit| {
@@ -601,6 +604,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     FileWriteOverwriteMode::Dynamic
                 }
             }
+            SinkMode::ReplaceTableDefinition(_) => FileWriteOverwriteMode::Full,
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         };
         let mut catalog_commit = catalog_commit;

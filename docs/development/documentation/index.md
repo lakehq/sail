@@ -30,7 +30,7 @@ pnpm install
 ## Code Formatting
 
 Run the following commands to format and lint the documentation source code.
-Specifically, this formats the all Markdown and YAML files in the project,
+The formatter covers Markdown and YAML files in the project,
 so it is also helpful when modifying configuration files such as the GitHub Actions workflows.
 
 ```bash
@@ -57,8 +57,7 @@ All changes to the Python code are reflected in the environment immediately.
 :::
 
 Run the following command to generate the Python API reference using Sphinx.
-You need to run this command when you make changes to the Python code,
-or the reStructuredText (reST) files of the Sphinx documentation.
+Run this command when you change the Python code or the reStructuredText (reST) files for the Sphinx documentation.
 
 ```bash
 hatch run docs:build

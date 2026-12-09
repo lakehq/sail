@@ -18,6 +18,11 @@ use crate::GlueCatalogProvider;
 use crate::data_type::arrow_to_glue_type;
 
 pub(crate) const SPARK_DATASOURCE_PROVIDER_KEY: &str = "spark.sql.sources.provider";
+pub(crate) const SPARK_DATASOURCE_PATH_KEY: &str = "path";
+
+fn uses_spark_datasource_provider(logical_format: &str) -> bool {
+    logical_format.eq_ignore_ascii_case("delta") || logical_format.eq_ignore_ascii_case("text")
+}
 
 /// Validated options for Hive table creation.
 pub(crate) struct ValidatedHiveOptions {
@@ -61,6 +66,7 @@ pub(crate) async fn create_hive_table(
         regular_columns,
         &format_info.storage_format,
         storage_location.as_deref(),
+        uses_spark_datasource_provider(format_info.logical_format),
     );
 
     let table_input = build_table_input(
@@ -738,10 +744,14 @@ fn build_storage_descriptor(
     columns: Vec<aws_sdk_glue::types::Column>,
     format_info: &HiveStorageFormat,
     location: Option<&str>,
+    set_serde_path: bool,
 ) -> StorageDescriptor {
-    let serde_info = SerDeInfo::builder()
-        .serialization_library(format_info.serde_library)
-        .build();
+    let mut serde_builder = SerDeInfo::builder().serialization_library(format_info.serde_library);
+    if set_serde_path && let Some(loc) = location {
+        serde_builder = serde_builder.parameters(SPARK_DATASOURCE_PATH_KEY, loc);
+    }
+
+    let serde_info = serde_builder.build();
 
     let mut builder = StorageDescriptor::builder()
         .set_columns(Some(columns))
@@ -767,7 +777,7 @@ fn build_table_input(
     is_external: bool,
 ) -> CatalogResult<TableInput> {
     let mut parameters: HashMap<String, String> = properties.into_iter().collect();
-    if logical_format.eq_ignore_ascii_case("delta") || logical_format.eq_ignore_ascii_case("text") {
+    if uses_spark_datasource_provider(logical_format) {
         parameters.insert(
             SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
             logical_format.to_ascii_lowercase(),
@@ -888,5 +898,39 @@ mod tests {
         let managed =
             super::build_table_input("t", sd, vec![], None, vec![], "parquet", false).unwrap();
         assert_eq!(managed.table_type(), Some("MANAGED_TABLE"));
+    }
+
+    #[test]
+    fn build_storage_descriptor_sets_serde_path_for_spark_datasource_provider() {
+        let format = sail_catalog::hive_format::HiveStorageFormat::parquet();
+        let delta_sd = super::build_storage_descriptor(
+            vec![],
+            &format,
+            Some("s3://bucket/delta_tbl"),
+            super::uses_spark_datasource_provider("delta"),
+        );
+        assert_eq!(delta_sd.location(), Some("s3://bucket/delta_tbl"));
+        assert_eq!(
+            delta_sd
+                .serde_info()
+                .and_then(|s| s.parameters())
+                .and_then(|p| p.get(super::SPARK_DATASOURCE_PATH_KEY))
+                .map(String::as_str),
+            Some("s3://bucket/delta_tbl")
+        );
+
+        let parquet_sd = super::build_storage_descriptor(
+            vec![],
+            &format,
+            Some("s3://bucket/parquet_tbl"),
+            super::uses_spark_datasource_provider("parquet"),
+        );
+        assert_eq!(parquet_sd.location(), Some("s3://bucket/parquet_tbl"));
+        assert!(
+            parquet_sd
+                .serde_info()
+                .and_then(|s| s.parameters())
+                .is_none()
+        );
     }
 }
