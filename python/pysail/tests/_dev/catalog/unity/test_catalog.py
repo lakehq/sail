@@ -16,8 +16,8 @@ if TYPE_CHECKING:
 
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
 
-_DELTA_UNITY_TABLE_ID_KEY = "io.unitycatalog.tableId"
-_DELTA_UNITY_TABLE_ID_LEGACY_KEY = "table_id"
+_CATALOG_METADATA_REQUIRED_KEYS = {"updated_at", "created_at", "table_id", "table_type"}
+_CATALOG_METADATA_OPTIONAL_KEYS = {"created_by", "updated_by", "owner"}
 _COMPLEX_COLUMNS = [
     ("foo", "utf8", True, None),
     (
@@ -59,6 +59,10 @@ def _properties(status: object) -> dict[str, str]:
     return dict(status.properties)
 
 
+def _catalog_metadata(status: object) -> dict[str, str]:
+    return dict(status.catalog_metadata)
+
+
 def _columns(status: object) -> dict[str, object]:
     return {column.name: column for column in status.columns}
 
@@ -76,6 +80,16 @@ def _cleanup_database(catalog: _native._catalog._unity.UnityCatalogProvider, dat
         catalog.drop_database(database, if_exists=True)
 
 
+def _assert_catalog_metadata(table: object, *, expected_table_type: str = "EXTERNAL") -> None:
+    catalog_metadata = _catalog_metadata(table)
+    assert _CATALOG_METADATA_REQUIRED_KEYS.issubset(catalog_metadata)
+    assert set(catalog_metadata).issubset(_CATALOG_METADATA_REQUIRED_KEYS | _CATALOG_METADATA_OPTIONAL_KEYS)
+    assert catalog_metadata["updated_at"]
+    assert catalog_metadata["created_at"]
+    assert catalog_metadata["table_id"]
+    assert catalog_metadata["table_type"] == expected_table_type
+
+
 def _assert_simple_table(table: object, database: list[str]) -> None:
     properties = _properties(table)
     columns = _columns(table)
@@ -91,21 +105,13 @@ def _assert_simple_table(table: object, database: list[str]) -> None:
     assert table.partition_by == [("baz", None)]
     assert table.sort_by == []
     assert table.bucket_by is None
-    assert set(properties) == {
-        "updated_at",
-        "created_at",
-        _DELTA_UNITY_TABLE_ID_LEGACY_KEY,
-        _DELTA_UNITY_TABLE_ID_KEY,
-        "comment",
-        "table_type",
-        "option.key1",
-        "owner",
-        "team",
+    assert table.is_external is True
+    assert properties == {
+        "option.key1": "value1",
+        "owner": "mr. meow",
+        "team": "data-eng",
     }
-    assert properties["option.key1"] == "value1"
-    assert properties["owner"] == "mr. meow"
-    assert properties["team"] == "data-eng"
-    assert properties[_DELTA_UNITY_TABLE_ID_KEY] == properties[_DELTA_UNITY_TABLE_ID_LEGACY_KEY]
+    _assert_catalog_metadata(table)
     assert set(columns) == {"foo", "bar", "baz"}
     assert columns["foo"].data_type == "Utf8"
     assert columns["foo"].nullable is True
@@ -294,19 +300,9 @@ def test_create_table(
     assert table.partition_by == []
     assert table.sort_by == []
     assert table.bucket_by is None
-    assert set(properties) == {
-        "updated_at",
-        "created_at",
-        _DELTA_UNITY_TABLE_ID_LEGACY_KEY,
-        _DELTA_UNITY_TABLE_ID_KEY,
-        "comment",
-        "table_type",
-    }
-    assert properties["updated_at"]
-    assert properties["created_at"]
-    assert properties[_DELTA_UNITY_TABLE_ID_KEY] == properties[_DELTA_UNITY_TABLE_ID_LEGACY_KEY]
-    assert properties["comment"] == "peow"
-    assert properties["table_type"] == "EXTERNAL"
+    assert table.is_external is True
+    assert properties == {}
+    _assert_catalog_metadata(table)
     assert set(columns) == {"foo", "bar", "baz", "mew"}
     assert columns["foo"].data_type == "Utf8"
     assert columns["foo"].nullable is True

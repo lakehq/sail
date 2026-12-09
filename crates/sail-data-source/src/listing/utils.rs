@@ -4,8 +4,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
-use datafusion::execution::cache::TableScopedPath;
-use datafusion::execution::cache::cache_manager::CachedFileList;
 use datafusion::logical_expr::{Expr, Volatility};
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::tree_node::TreeNode;
@@ -15,15 +13,13 @@ use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_session::Session;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
-use sail_cache::file_listing_cache::MokaFileListingCache;
-use sail_cache::scope::listing_table_ref;
 use sail_common_datafusion::schema_evolution::{StructFieldIndex, StructFieldMatching};
 use sail_common_datafusion::session::config::SessionConfigService;
 
 use crate::listing::partition::{BasePathOptions, PartitionDiscovery};
+use crate::listing::pruned_partition_list::list_with_cache;
 use crate::listing::source::ListingFileSample;
 use crate::url::PathGlobFilter;
 
@@ -619,39 +615,10 @@ pub async fn list_all_files<'a>(
     let ignore_subdirectory = exec_options.listing_table_ignore_subdirectory;
     // If the prefix is a file, use a head request, otherwise use a list request.
     let list = match url.is_collection() {
-        true => match ctx.runtime_env().cache_manager.get_list_files_cache() {
-            None => store.list(Some(url.prefix())),
-            Some(cache) => {
-                // This key must match the one DataFusion uses when listing for a scan.
-                let key = TableScopedPath {
-                    table: Some(listing_table_ref(url, ctx.session_id())),
-                    path: url.prefix().clone(),
-                };
-                if let Some(res) = cache.get(&key) {
-                    debug!("Hit list all files cache");
-                    futures::stream::iter(res.files.as_ref().clone().into_iter().map(Ok)).boxed()
-                } else {
-                    let moka_fill = ctx
-                        .config()
-                        .get_extension::<MokaFileListingCache>()
-                        .filter(|moka| std::ptr::addr_eq(Arc::as_ptr(moka), Arc::as_ptr(&cache)))
-                        .map(|moka| {
-                            let generation = moka.generation();
-                            (moka, generation)
-                        });
-                    let list_res = store.list(Some(url.prefix()));
-                    let vec = list_res.try_collect::<Vec<ObjectMeta>>().await?;
-                    let cached = CachedFileList::new(vec.clone());
-                    if let Some((moka, generation)) = moka_fill {
-                        moka.put_if_generation(generation, &key, cached);
-                    } else {
-                        cache.put(&key, cached);
-                    }
-                    futures::stream::iter(vec.into_iter().map(Ok)).boxed()
-                }
-            }
-        },
-        false => futures::stream::once(store.head(url.prefix())).boxed(),
+        true => list_with_cache(ctx, store, &url.object_store(), url.prefix(), None).await?,
+        false => futures::stream::once(store.head(url.prefix()))
+            .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))
+            .boxed(),
     };
     Ok(list
         .try_filter(move |meta| {
@@ -662,7 +629,6 @@ pub async fn list_all_files<'a>(
                 && matches_path_glob_filter(path_glob_filter, path);
             futures::future::ready(included)
         })
-        .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))
         .boxed())
 }
 
@@ -763,15 +729,14 @@ pub fn can_be_evaluated_for_partition_pruning(
 mod tests {
     use std::collections::HashMap;
 
-    use datafusion::datasource::listing::helpers::pruned_partition_list;
     use datafusion::prelude::SessionContext;
     use datafusion_common::internal_datafusion_err;
     use object_store::PutPayload;
     use object_store::memory::InMemory;
-    use sail_cache::scope::scoped_listing_url;
     use sail_common_datafusion::schema_evolution::find_matching_struct_field;
 
     use super::*;
+    use crate::listing::helpers::pruned_partition_list;
 
     #[test]
     fn test_partition_pruning_function_volatility() {
@@ -1446,6 +1411,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_partition_discovery_stops_after_the_sample() -> Result<()> {
+        let ctx = SessionContext::new();
+        let root = ListingTableUrl::parse("memory://bucket/table/")?;
+        let store = Arc::new(InMemory::new());
+        for index in 0..10 {
+            let path = Path::from(format!("table/k=tenant={index}/s=region=us/row.json"));
+            store.put(&path, PutPayload::from_static(b"{}")).await?;
+        }
+        ctx.runtime_env()
+            .register_object_store(root.get_url(), store);
+        // The second alternative fails if discovery continues after filling the sample.
+        let inputs = [vec![
+            root,
+            ListingTableUrl::parse("memory://bucket/missing.json")?,
+        ]];
+        let (samples, discovery) = sample_listing_files(
+            &ctx.state(),
+            &inputs,
+            None,
+            false,
+            None,
+            false,
+            false,
+            SchemaSampling::Sample,
+        )
+        .await?;
+        assert_eq!(samples[0].objects.len(), 10);
+        let fields = discovery.fields(None, None)?;
+        assert_eq!(fields[0].name(), "k");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn file_listing_cache_keeps_object_stores_apart() -> Result<()> {
         let ctx = SessionContext::new();
         let cache = ctx
@@ -1470,19 +1468,12 @@ mod tests {
                 .try_collect::<Vec<_>>()
                 .await?;
             listed.push(files);
-            // The scan lists through DataFusion, which must reuse the same cache entry.
-            let scanned = pruned_partition_list(
-                &state,
-                &store,
-                &scoped_listing_url(&url, state.session_id()),
-                &[],
-                "",
-                &[],
-            )
-            .await?
-            .map_ok(|file| file.object_meta.location.to_string())
-            .try_collect::<Vec<_>>()
-            .await?;
+            // The scan lists through `pruned_partition_list`, which must reuse the same cache entry.
+            let scanned = pruned_partition_list(&state, &store, &url, &[], &[])
+                .await?
+                .map_ok(|file| file.object_meta.location.to_string())
+                .try_collect::<Vec<_>>()
+                .await?;
             listed.push(scanned);
         }
         assert_eq!(
@@ -1676,11 +1667,9 @@ mod tests {
             .await?;
         assert_eq!(fresh_files, vec!["data/new.parquet".to_string()]);
 
-        // Scan listings routed through `fenced_listing_session` + `pruned_partition_list`
-        // (including pruned partition prefixes) must also reject stale fills after invalidation.
+        // Scan listings routed through `pruned_partition_list` (including pruned partition
+        // prefixes) must also reject stale fills after invalidation.
         use datafusion::logical_expr::{col, lit};
-
-        use crate::listing::planner::fenced_listing_session;
 
         store
             .put(
@@ -1694,10 +1683,7 @@ mod tests {
                 PutPayload::from_static(b"2"),
             )
             .await?;
-        let part_url = scoped_listing_url(
-            &ListingTableUrl::parse("s3://bucket-a/part_tbl/")?,
-            state.session_id(),
-        );
+        let part_url = ListingTableUrl::parse("s3://bucket-a/part_tbl/")?;
         let partition_cols = vec![("p".to_string(), DataType::Int32)];
         let filter = vec![col("p").eq(lit(1))];
 
@@ -1708,16 +1694,11 @@ mod tests {
         let task_cols = partition_cols.clone();
         let task_filter = filter.clone();
         let scan_reader = tokio::spawn(async move {
-            let fenced = fenced_listing_session(&task_state)?;
-            let listing_ctx: &dyn Session = fenced
-                .as_ref()
-                .map_or(&task_state as &dyn Session, |f| f as &dyn Session);
             pruned_partition_list(
-                listing_ctx,
+                &task_state,
                 task_store.as_ref(),
                 &task_url,
                 &task_filter,
-                "",
                 &task_cols,
             )
             .await?
@@ -1750,22 +1731,12 @@ mod tests {
         assert_eq!(in_flight_scan, vec!["part_tbl/p=1/old.parquet".to_string()]);
 
         // Subsequent scan must see the new file rather than the stale pruned-prefix listing.
-        let fenced = fenced_listing_session(&state)?;
-        let listing_ctx: &dyn Session = fenced
-            .as_ref()
-            .map_or(&state as &dyn Session, |f| f as &dyn Session);
-        let fresh_scan = pruned_partition_list(
-            listing_ctx,
-            store.as_ref(),
-            &part_url,
-            &filter,
-            "",
-            &partition_cols,
-        )
-        .await?
-        .map_ok(|file| file.object_meta.location.to_string())
-        .try_collect::<Vec<_>>()
-        .await?;
+        let fresh_scan =
+            pruned_partition_list(&state, store.as_ref(), &part_url, &filter, &partition_cols)
+                .await?
+                .map_ok(|file| file.object_meta.location.to_string())
+                .try_collect::<Vec<_>>()
+                .await?;
         assert_eq!(fresh_scan, vec!["part_tbl/p=1/new.parquet".to_string()]);
         Ok(())
     }

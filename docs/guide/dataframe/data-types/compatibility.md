@@ -275,9 +275,9 @@ The table below shows how Spark data types are mapped to Python types and Arrow 
 
 ## Notes
 
-1. **DayTimeIntervalType** in Spark has microsecond precision, and it is mapped to the Duration(Microsecond) Arrow type. It is not mapped to the Interval(DayTime) Arrow type which only has millisecond precision.
+1. **DayTimeIntervalType** in Spark has microsecond precision and maps to the Duration(Microsecond) Arrow type. The Interval(DayTime) Arrow type has only millisecond precision.
 2. **YearMonthIntervalType** and **CalendarIntervalType** in Spark are not supported in Python, so calling the `.collect()` method will raise an error for a DataFrame that contains these types.
 3. **StringType**, **CharType(_n_)**, and **VarcharType(_n_)** in Spark are mapped to either the Utf8 or LargeUtf8 type in Arrow, depending on the `spark.sql.execution.arrow.useLargeVarTypes` configuration option.
 4. **BinaryType** in Spark is mapped to either the Binary or LargeBinary type in Arrow, depending on the `spark.sql.execution.arrow.useLargeVarTypes` configuration option.
 5. **CalendarIntervalType** in Spark has microsecond precision while the Interval(MonthDayNano) Arrow type has nanosecond precision. So the supported data range for calendar intervals is different between JVM Spark and Arrow.
-6. **TimeType** represents time of day values without a time zone. The `precision` parameter specifies the number of decimal digits following the decimal point in the seconds field. Spark 4.0 supports precision values `0`, `3`, and `6` (second, millisecond, and microsecond). The default precision is `6` (microsecond). Precision `0` and `3` map to Time32 in Arrow, while precision `6` maps to Time64(Microsecond) in Arrow. Precision `9` (nanosecond) is not supported by Spark 4.0.
+6. PySpark introduced **TimeType** in 4.1. Sail maps precisions `0` and `3` to Arrow Time32 and the default precision of `6` to Time64(Microsecond). With the PySpark 4.3 client, `toArrow()` can retrieve all three precisions. Use `TIME(6)` for `collect()`. Sail supports `TIME(9)` in expressions. Cast it to `TIME(6)` before returning it through Spark Connect.

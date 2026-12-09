@@ -15,7 +15,8 @@ use sail_execution::worker_manager::{
 use sail_telemetry::events::SystemEventReporter;
 
 use crate::error::{SessionError, SessionResult};
-use crate::session_factory::{SessionFactory, WorkerSessionFactory};
+use crate::runtime::{RuntimeEnvFactory, SessionRuntime};
+use crate::session_factory::WorkerSessionFactory;
 
 pub struct SessionJobRunner {
     runner: Box<dyn JobRunner>,
@@ -105,15 +106,27 @@ impl SessionJobRunnerFactory for ServerSessionJobRunnerFactory {
                 info.session_id,
             ))),
             ExecutionMode::LocalCluster => {
-                let worker_session =
-                    WorkerSessionFactory::new(self.config.clone(), self.runtime.clone())
-                        .create(())?;
+                let SessionRuntime {
+                    runtime_env: base_runtime,
+                    file_listing_cache,
+                    ..
+                } = RuntimeEnvFactory::new(self.config.clone(), self.runtime.clone()).create(Ok)?;
+                let config = self.config.clone();
+                let runtime = self.runtime.clone();
                 self.create_cluster_runner(
                     system,
                     info,
-                    Box::new(LocalWorkerManager::new(
+                    Box::new(LocalWorkerManager::with_session_factory(
                         self.runtime.clone(),
-                        worker_session,
+                        move || {
+                            WorkerSessionFactory::create_with_base_runtime(
+                                &config,
+                                &runtime,
+                                &base_runtime,
+                                file_listing_cache.clone(),
+                            )
+                            .map_err(Into::into)
+                        },
                     )),
                 )
             }

@@ -250,17 +250,19 @@ impl CatalogProvider for SnapshotCatalogProvider {
             },
         };
         let load = self.loads.fetch_add(1, Ordering::SeqCst);
+        let mut is_delta = false;
         if let TableKind::Table {
             properties, format, ..
         } = &mut status.kind
         {
             properties.push((SNAPSHOT.to_string(), load.to_string()));
-            // The ID of the table in the catalog that ratifies its commits.
-            if self.ratifies_delta_commits.load(Ordering::SeqCst)
-                && format.eq_ignore_ascii_case("delta")
-            {
-                properties.push((DELTA_UNITY_TABLE_ID_KEY.to_string(), table.to_string()));
-            }
+            is_delta = format.eq_ignore_ascii_case("delta");
+        }
+        // The ID of the table in the catalog that ratifies its commits.
+        if is_delta && self.ratifies_delta_commits.load(Ordering::SeqCst) {
+            status
+                .catalog_metadata
+                .push(("table_id".to_string(), table.to_string()));
         }
         Ok(status)
     }

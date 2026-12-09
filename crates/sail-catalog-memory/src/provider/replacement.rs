@@ -308,6 +308,7 @@ fn prepared_status(
             properties: replacement.properties.clone(),
             is_external: replacement.is_external,
         },
+        catalog_metadata: vec![],
     }
 }
 

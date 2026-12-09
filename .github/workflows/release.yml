@@ -149,10 +149,10 @@ jobs:
           - runner: ubuntu-24.04-x64-8-core
             target: aarch64
             os: linux
-          - runner: macos-26-intel
+          - runner: macos-26-large
             target: x86_64
             os: macos
-          - runner: macos-26
+          - runner: macos-26-xlarge
             target: aarch64
             os: macos
           - runner: windows-2025-x64-8-core

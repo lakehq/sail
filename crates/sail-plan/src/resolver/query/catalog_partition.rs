@@ -85,6 +85,10 @@ impl PlanResolver<'_> {
                     "catalog partition value count does not match its columns",
                 ));
             }
+            let zone = partition
+                .time_zone
+                .as_deref()
+                .unwrap_or(&self.config.session_timezone);
             let values = partition
                 .values
                 .into_iter()
@@ -94,16 +98,18 @@ impl PlanResolver<'_> {
                         value,
                         field.data_type(),
                         self.config.ansi_mode,
-                        &self.config.session_timezone,
+                        zone,
                     )
                 })
                 .collect::<datafusion_common::Result<Vec<_>>>()?;
+            let partition_format = partition.format.resolve(format);
+            let partition_read_options = if partition_format == "csv" {
+                partition.read_options
+            } else {
+                vec![]
+            };
             groups
-                .entry((
-                    partition.format.resolve(format),
-                    store,
-                    partition.read_options,
-                ))
+                .entry((partition_format, store, partition_read_options))
                 .or_insert_with(Vec::new)
                 .push(RegisteredPartition {
                     location: partition.location,
@@ -114,15 +120,17 @@ impl PlanResolver<'_> {
         for ((partition_format, _, read_options), partitions) in groups {
             let mut info = info.clone();
             // Partition storage overrides table properties. Explicit query options come last.
-            let index = info
-                .options
-                .partition_point(|layer| matches!(layer, OptionLayer::TablePropertyList { .. }));
-            info.options.insert(
-                index,
-                OptionLayer::OptionList {
-                    items: read_options,
-                },
-            );
+            if !read_options.is_empty() {
+                let index = info.options.partition_point(|layer| {
+                    matches!(layer, OptionLayer::TablePropertyList { .. })
+                });
+                info.options.insert(
+                    index,
+                    OptionLayer::OptionList {
+                        items: read_options,
+                    },
+                );
+            }
             if partition_format == format && !file_read_options.is_empty() {
                 info.options.insert(
                     0,

@@ -97,6 +97,9 @@ message ExtendedPhysicalPlanNode {
     FileWriteCommitExecNode file_write_commit = 80;
     ArrowSinkExecNode arrow_sink = 81;
     EmptyGroupingSetsExecNode empty_grouping_sets = 82;
+    StagedFileWriteCommitExecNode staged_file_write_commit = 83;
+    StagedFileWriteExecNode staged_file_write = 84;
+    AvroSinkExecNode avro_sink = 85;
   }
 }
 
@@ -866,6 +869,7 @@ message ParquetExecNode {
 message ArrowExecNode {
   bytes base_config = 1;
   StructFieldMatching struct_field_matching = 2;
+  bool stream = 3;
 }
 
 message TextExecNode {
@@ -968,6 +972,7 @@ message DeltaCommitContext {
   repeated string identity_columns_to_track = 2;
   optional uint64 identity_writer_partitions = 3;
   optional string transaction_json = 4;
+  bool reads_target_table = 5;
 }
 
 message DeltaWriteContext {
@@ -991,7 +996,6 @@ message DeltaWriterExecNode {
   PhysicalSinkMode sink_mode = 7;
   map<string, string> metadata_configuration = 8;
   DeltaWriteContext write_context = 9;
-  string lakehouse_table_json = 10;
 }
 
 enum CommandOutput {
@@ -1000,6 +1004,15 @@ enum CommandOutput {
   COMMAND_OUTPUT_COUNT = 2;
   COMMAND_OUTPUT_AFFECTED_ROWS = 3;
   COMMAND_OUTPUT_MERGE_ROWS = 4;
+}
+
+message DeltaStagedCreate {
+  repeated string catalog_table = 1;
+  string location = 2;
+  string staging_table_id = 3;
+  optional string comment = 4;
+  bool ignore_if_exists = 5;
+  optional string staging_context = 6;
 }
 
 message DeltaCommitExecNode {
@@ -1013,6 +1026,7 @@ message DeltaCommitExecNode {
   DeltaCommitContext commit_context = 8;
   string lakehouse_table_json = 9;
   CommandOutput output = 10;
+  optional DeltaStagedCreate staged_create = 11;
 }
 
 message DeltaScanByAddsExecNode {
@@ -1026,10 +1040,12 @@ message DeltaScanByAddsExecNode {
   optional bytes pushdown_filter = 8;
   int64 version = 9;
   optional bytes statistics = 10;
-  string lakehouse_table_json = 11;
-  string catalog_managed_commits_json = 12;
-  repeated PhysicalProjectionExpr input_file_projection = 13;
-  bool preserve_file_groups = 14;
+  // The catalog commits that the snapshot of the plan was loaded with, for a catalog-managed
+  // table. The scan loads the table with them.
+  string catalog_managed_commits_json = 11;
+  repeated PhysicalProjectionExpr input_file_projection = 12;
+  bool preserve_file_groups = 13;
+  string table_id = 14;
   // TODO: Consider snapshot hints (partition columns, kernel schema) to avoid worker log reads.
 }
 
@@ -1093,6 +1109,12 @@ message ArrowSinkExecNode {
   optional PhysicalSortExprNodeCollection sort_order = 5;
 }
 
+// The input is carried by the enclosing extension node.
+message AvroSinkExecNode {
+  bytes base_config = 1;
+  optional PhysicalSortExprNodeCollection sort_order = 2;
+}
+
 message FileDeleteExecNode {
   string object_store_url = 1;
   string path = 2;
@@ -1111,6 +1133,15 @@ message ParquetWriteExecNode {
   uint64 max_open_files_per_task = 10;
   bytes schema = 11;
   uint64 max_records_per_file = 12;
+  optional string partition_time_zone = 13;
+  optional bool partition_ansi_mode = 14;
+}
+
+enum FileWriteOverwriteMode {
+  FILE_WRITE_OVERWRITE_MODE_NONE = 0;
+  FILE_WRITE_OVERWRITE_MODE_FULL = 1;
+  FILE_WRITE_OVERWRITE_MODE_STATIC = 2;
+  FILE_WRITE_OVERWRITE_MODE_DYNAMIC = 3;
 }
 
 message FileWriteCommitExecNode {
@@ -1120,6 +1151,47 @@ message FileWriteCommitExecNode {
   string write_id = 4;
   bool overwrite = 5;
   bool write_success_file = 6;
+  FileWriteOverwriteMode overwrite_mode = 7;
+  string overwrite_static_prefix = 8;
+  optional CatalogFileCommit catalog_commit = 9;
+}
+
+message StagedFileWriteExecNode {
+  bytes input = 1;
+  string object_store_url = 2;
+  string staging_path = 3;
+}
+
+message StagedFileWriteCommitExecNode {
+  bytes input = 1;
+  string object_store_url = 2;
+  string table_path = 3;
+  string write_id = 4;
+  FileWriteOverwriteMode overwrite_mode = 5;
+  string overwrite_static_prefix = 6;
+  optional CatalogFileCommit catalog_commit = 7;
+}
+
+message OptionalPartitionValue {
+  optional string value = 1;
+}
+
+message CatalogWriteOption {
+  string key = 1;
+  string value = 2;
+}
+
+message CatalogFileCommit {
+  repeated string catalog_table = 1;
+  string table_url = 2;
+  string write_format = 3;
+  repeated string partition_columns = 4;
+  repeated OptionalPartitionValue static_partition = 5;
+  optional string replace_table_json = 6;
+  repeated CatalogWriteOption write_options = 7;
+  repeated CatalogWriteOption table_options = 8;
+  bool is_existing_table = 9;
+  optional string path_glob_filter = 10;
 }
 
 message StreamCollectorExecNode {
@@ -1416,6 +1488,10 @@ message DeltaLogReplayHashInputs {
 }
 
 message DeltaLogReplayExecNode {
+  message ColumnPath {
+    repeated string segments = 1;
+  }
+
   string table_url = 1;
   int64 version = 2;
   repeated string checkpoint_files = 3;
@@ -1425,6 +1501,7 @@ message DeltaLogReplayExecNode {
     DeltaLogReplayHashInputs hash_inputs = 6;
     bytes hash_commits_input = 7;
   }
+  repeated ColumnPath legacy_int96_stats_paths = 8;
 }
 
 enum DeletionVectorRowOperationMode {
@@ -1565,4 +1642,5 @@ message SparkSchemaOfXmlUdf {
 message IcebergImportedExecNode {
   bytes base_config = 1;
   string format = 2;
+  bool schema_evolution = 3;
 }

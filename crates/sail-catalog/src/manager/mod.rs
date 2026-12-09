@@ -18,6 +18,19 @@ pub mod table;
 pub mod tracker;
 pub mod view;
 
+pub(crate) struct ResolvedObjectWithProvider {
+    pub(crate) provider: Arc<dyn CatalogProvider>,
+    pub(crate) catalog: Arc<str>,
+    pub(crate) database: Namespace,
+    pub(crate) name: Arc<str>,
+}
+
+pub(crate) struct ResolvedDatabaseWithProvider {
+    pub(crate) provider: Arc<dyn CatalogProvider>,
+    pub(crate) catalog: Arc<str>,
+    pub(crate) database: Namespace,
+}
+
 /// A manager for all catalogs registered with the session.
 /// Each catalog has a name and a corresponding [`CatalogProvider`] instance.
 pub struct CatalogManager {
@@ -138,6 +151,35 @@ impl CatalogManager {
         parts.extend(Vec::<String>::from(database));
         parts.push(name.to_string());
         Ok(parts)
+    }
+
+    pub(crate) fn resolve_object_with_provider<T: AsRef<str>>(
+        &self,
+        object: &[T],
+    ) -> CatalogResult<ResolvedObjectWithProvider> {
+        let state = self.state()?;
+        let (catalog, database, name) = state.resolve_object_reference(object)?;
+        let provider = state.get_catalog(&catalog)?;
+        Ok(ResolvedObjectWithProvider {
+            provider,
+            catalog,
+            database,
+            name,
+        })
+    }
+
+    pub(crate) fn resolve_database_with_provider<T: AsRef<str>>(
+        &self,
+        database: &[T],
+    ) -> CatalogResult<ResolvedDatabaseWithProvider> {
+        let state = self.state()?;
+        let (catalog, database) = state.resolve_database_reference(database)?;
+        let provider = state.get_catalog(&catalog)?;
+        Ok(ResolvedDatabaseWithProvider {
+            provider,
+            catalog,
+            database,
+        })
     }
 
     pub fn track_function(&self, udf: ScalarUDF) -> CatalogResult<CatalogFunctionId> {

@@ -32,15 +32,14 @@ use crate::conversion::scalar::{NULL_PARTITION_VALUE_DATA_PATH, ScalarExt, parse
 use crate::schema::normalize::normalize_delta_schema;
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::utils::encode_path;
-use crate::spec::{Add, CommitAction, DeltaOperation, StructType};
+use crate::spec::{Add, CommitAction, DataSkippingNumIndexedCols, DeltaOperation, StructType};
 use crate::table::{
     create_logstore_with_object_store, open_table_with_object_store_and_table_config,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
-use crate::writer::stats::create_add;
+use crate::writer::stats::{StatsSelection, create_add};
 
 const FOOTER_READ_CONCURRENCY: usize = 16;
-const DEFAULT_DATA_SKIPPING_NUM_INDEXED_COLS: i32 = 32;
 
 fn external(error: impl std::error::Error + Send + Sync + 'static) -> DataFusionError {
     DataFusionError::External(Box::new(error))
@@ -262,14 +261,21 @@ fn build_add_action(file: &LoadedParquetFile, collect_stats: bool) -> Result<Add
     let modification_time = file.meta.last_modified.timestamp_millis();
     let size = file.meta.size as i64;
     if collect_stats {
+        let excluded = HashSet::new();
+        let selection = StatsSelection {
+            num_indexed_cols: DataSkippingNumIndexedCols::NumColumns(
+                DataSkippingNumIndexedCols::DEFAULT_NUM_COLUMNS,
+            ),
+            stats_columns: &None,
+            selected_stats_columns: None,
+            stats_excluded_columns: &excluded,
+        };
         let mut add = create_add(
             &file.partition_values,
             file.relative_path.clone(),
             size,
             file.parquet_metadata.as_ref(),
-            DEFAULT_DATA_SKIPPING_NUM_INDEXED_COLS,
-            &None,
-            &HashSet::new(),
+            &selection,
             &HashMap::new(),
         )
         .map_err(external)?;

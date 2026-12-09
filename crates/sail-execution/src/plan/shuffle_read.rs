@@ -16,7 +16,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use log::{debug, warn};
-use sail_common_datafusion::data_type::run_end_batch_size;
+use sail_common_datafusion::data_type::coalesce_batch_size;
 use sail_common_datafusion::extension::EagerShuffleRead;
 use tokio::runtime::Handle;
 
@@ -200,7 +200,7 @@ impl ExecutionPlan for ShuffleReadExec {
         // The reader has merged the producers for this partition. Share one
         // coalescer across them instead of buffering each producer separately.
         let Some(target_batch_size) =
-            run_end_batch_size(&self.schema(), context.session_config().batch_size())
+            coalesce_batch_size(&self.schema(), context.session_config().batch_size())
         else {
             return Ok(output);
         };

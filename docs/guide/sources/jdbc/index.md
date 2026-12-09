@@ -21,7 +21,7 @@ pip install pysail[jdbc]
 
 ## Quick Start
 
-Register the datasource once per Spark session.
+Register the data source once per Spark session.
 
 ```python
 from pysail.spark.datasource.jdbc import JdbcDataSource
@@ -65,15 +65,15 @@ the [PySpark JDBC documentation](https://spark.apache.org/docs/latest/sql-data-s
 | `user`              | No       |         | The database username.                                                                                           |
 | `password`          | No       |         | The database password.                                                                                           |
 | `partitionColumn`   | No       |         | The numeric column for range-stride partitioning. This requires `lowerBound`, `upperBound`, and `numPartitions`. |
-| `lowerBound`        | No       |         | The lower bound of partition stride (inclusive).                                                                 |
-| `upperBound`        | No       |         | The upper bound of partition stride (inclusive on last partition).                                               |
-| `numPartitions`     | No       | `1`     | The number of parallel read partitions.                                                                          |
+| `lowerBound`        | No       |         | The lower bound used to calculate the partition stride.                                                          |
+| `upperBound`        | No       |         | The upper bound used to calculate the partition stride.                                                          |
+| `numPartitions`     | No       | `1`     | The requested number of parallel read partitions.                                                                |
 | `fetchsize`         | No       | `0`     | An advisory rows-per-round-trip hint.                                                                            |
 | `pushDownPredicate` | No       | `true`  | Whether to push `WHERE` filters to the database.                                                                 |
 | `customSchema`      | No       |         | A Spark DDL string to override inferred column types.                                                            |
 
 ::: info
-Exactly one of the `dbtable` or `query` options is required.
+Specify exactly one of the two options, `dbtable` or `query`.
 :::
 
 ## Examples
@@ -110,8 +110,9 @@ df = (
 
 ### Parallel Reads with Range Partitioning
 
-Provide `partitionColumn`, `lowerBound`, `upperBound`, and `numPartitions` together to split the read into parallel
-range strides:
+Provide `partitionColumn`, `lowerBound`, `upperBound`, and `numPartitions` together to split the read into parallel ranges. The bounds determine the partition stride. The read includes rows outside the bounds.
+
+Sail uses a single partition when `numPartitions=1` or when the bounds are equal. With distinct bounds and multiple requested partitions, Sail caps the partition count at `upperBound - lowerBound`.
 
 ```python
 df = (
@@ -128,7 +129,7 @@ df = (
 )
 ```
 
-Or equivalently, you can use the `spark.read.jdbc()` method with the same options:
+You can also pass the same options to `spark.read.jdbc()`, as shown below.
 
 ```python
 df = spark.read.jdbc(

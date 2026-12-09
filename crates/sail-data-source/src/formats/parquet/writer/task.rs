@@ -55,6 +55,8 @@ pub(super) struct ParquetWriteTask {
     /// The columns whose values determine the directory of each row.
     /// These columns are not written to the files.
     pub(super) partition_columns: Vec<String>,
+    pub(super) partition_time_zone: Option<String>,
+    pub(super) partition_ansi_mode: bool,
     pub(super) options: TableParquetOptions,
     /// The ordering that the input is required to have.
     pub(super) ordering: Option<LexOrdering>,
@@ -385,7 +387,7 @@ impl FileFactory {
             location.clone(),
             self.part_size,
             MAX_UPLOAD_CONCURRENCY,
-        );
+        )?;
         ParquetFileWriter::try_new(
             upload,
             location,
@@ -814,7 +816,13 @@ async fn write_files(
         let output = DirectoryWriter::new(task.table_path.clone());
         (TaskOutput::Directory(output), Arc::clone(&input_schema))
     } else {
-        let router = PartitionRouter::try_new(&input_schema, &task.partition_columns)?;
+        let session_tz = task.partition_time_zone.as_deref().or_else(|| {
+            sail_common_datafusion::session::time_zone::spark_session_time_zone(
+                task.context.session_config().options(),
+            )
+        });
+        let router = PartitionRouter::try_new(&input_schema, &task.partition_columns)?
+            .with_partition_format(session_tz, task.partition_ansi_mode);
         let schema = Arc::clone(router.file_schema());
         let output = PartitionedWriter::new(
             router,

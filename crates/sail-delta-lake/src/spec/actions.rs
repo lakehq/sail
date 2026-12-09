@@ -192,15 +192,30 @@ impl Hash for Add {
     }
 }
 
+/// Parse only `numRecords` from a Delta `Add.stats` JSON payload without deserializing
+/// per-column `minValues`/`maxValues`/`nullCount` maps.
+pub(crate) fn stats_num_records(stats_json: &str) -> Result<Option<i64>, serde_json::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RowCount {
+        num_records: Option<i64>,
+    }
+    serde_json::from_str::<RowCount>(stats_json).map(|stats| stats.num_records)
+}
+
 impl Add {
+    /// Parse `stats.numRecords` without deserializing full per-column statistics maps.
+    pub(crate) fn num_records(&self) -> Result<Option<i64>, serde_json::Error> {
+        self.stats
+            .as_deref()
+            .map(stats_num_records)
+            .transpose()
+            .map(Option::flatten)
+    }
+
     /// Exact live row count, excluding rows removed by a deletion vector.
     pub(crate) fn num_logical_records(&self) -> Option<usize> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct RowCount {
-            num_records: i64,
-        }
-        let count: RowCount = serde_json::from_str(self.stats.as_deref()?).ok()?;
+        let num_records = self.num_records().ok()??;
         let deleted = self
             .deletion_vector
             .as_ref()
@@ -208,9 +223,7 @@ impl Add {
             .transpose()
             .ok()?
             .unwrap_or(0);
-        usize::try_from(count.num_records)
-            .ok()?
-            .checked_sub(deleted)
+        usize::try_from(num_records).ok()?.checked_sub(deleted)
     }
 
     /// Returns parsed statistics if present.
@@ -379,6 +392,8 @@ pub struct CommitInfo {
     pub engine_info: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_commit_timestamp: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<HashMap<String, String>>,
     #[serde(flatten, default)]
     pub info: HashMap<String, serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -429,6 +444,26 @@ pub enum CommitAction {
     Txn(Transaction),
     CommitInfo(CommitInfo),
     DomainMetadata(DomainMetadata),
+}
+
+impl CommitAction {
+    /// Returns the protocol action that takes effect in the actions of a commit, which is
+    /// the last one.
+    pub fn last_protocol(actions: &[Self]) -> Option<&Protocol> {
+        actions.iter().rev().find_map(|action| match action {
+            Self::Protocol(protocol) => Some(protocol),
+            _ => None,
+        })
+    }
+
+    /// Returns the metadata action that takes effect in the actions of a commit, which is
+    /// the last one.
+    pub fn last_metadata(actions: &[Self]) -> Option<&Metadata> {
+        actions.iter().rev().find_map(|action| match action {
+            Self::Metadata(metadata) => Some(metadata),
+            _ => None,
+        })
+    }
 }
 
 impl From<CommitAction> for Action {

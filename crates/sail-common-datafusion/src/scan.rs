@@ -10,11 +10,13 @@ use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::{FileGroup, ParquetSource};
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::object_store::path::Path as ObjectPath;
-use datafusion::object_store::{ObjectStore, ObjectStoreExt};
+use datafusion::object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
 use datafusion::parquet::arrow::async_reader::AsyncFileReader;
 use datafusion::parquet::errors::{ParquetError, Result as ParquetResult};
-use datafusion::parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataReader};
+use datafusion::parquet::file::metadata::{
+    FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
+};
 use datafusion_common::{DataFusionError, Result};
 use futures::future::BoxFuture;
 use futures::{FutureExt, TryFutureExt, TryStreamExt};
@@ -116,18 +118,51 @@ pub struct ParquetRowGroup {
     pub num_rows: u64,
 }
 
+/// Fetches Parquet footer metadata for scan planning, allowing cache-scoping
+/// implementations (such as `sail-cache`) to wrap metadata reads without
+/// introducing a crate dependency cycle.
+pub trait ParquetMetadataFetcher: Send + Sync {
+    fn fetch_metadata<'a>(
+        &'a self,
+        store: &'a Arc<dyn ObjectStore>,
+        object_meta: &'a ObjectMeta,
+        metadata_size_hint: Option<usize>,
+        page_index_policy: Option<PageIndexPolicy>,
+    ) -> BoxFuture<'a, Result<Arc<ParquetMetaData>>>;
+}
+
+impl ParquetMetadataFetcher for Arc<FileMetadataCache> {
+    fn fetch_metadata<'a>(
+        &'a self,
+        store: &'a Arc<dyn ObjectStore>,
+        object_meta: &'a ObjectMeta,
+        metadata_size_hint: Option<usize>,
+        page_index_policy: Option<PageIndexPolicy>,
+    ) -> BoxFuture<'a, Result<Arc<ParquetMetaData>>> {
+        async move {
+            DFParquetMetadata::new(store.as_ref(), object_meta)
+                .with_metadata_size_hint(metadata_size_hint)
+                .with_page_index_policy(page_index_policy)
+                .with_file_metadata_cache(Some(Arc::clone(self)))
+                .fetch_metadata()
+                .await
+        }
+        .boxed()
+    }
+}
+
 /// Retain the footer metadata needed for partition planning, using the same cache as scan readers.
 pub async fn load_parquet_scan_metadata(
     file_groups: Vec<FileGroup>,
     store: &Arc<dyn ObjectStore>,
-    metadata_cache: &Arc<FileMetadataCache>,
+    metadata_fetcher: &(impl ParquetMetadataFetcher + ?Sized),
     metadata_size_hint: Option<usize>,
     concurrency: usize,
 ) -> Result<Vec<FileGroup>> {
     load_parquet_scan_metadata_with_validation(
         file_groups,
         store,
-        metadata_cache,
+        metadata_fetcher,
         metadata_size_hint,
         concurrency,
         |_, _| Ok(()),
@@ -139,7 +174,7 @@ pub async fn load_parquet_scan_metadata(
 pub async fn load_parquet_scan_metadata_with_validation(
     file_groups: Vec<FileGroup>,
     store: &Arc<dyn ObjectStore>,
-    metadata_cache: &Arc<FileMetadataCache>,
+    metadata_fetcher: &(impl ParquetMetadataFetcher + ?Sized),
     metadata_size_hint: Option<usize>,
     concurrency: usize,
     validate: impl Fn(&mut PartitionedFile, &FileMetaData) -> Result<()> + Sync,
@@ -155,10 +190,13 @@ pub async fn load_parquet_scan_metadata_with_validation(
 
     futures::stream::iter(files.iter_mut().flatten().map(Ok))
         .try_for_each_concurrent(concurrency, |file: &mut PartitionedFile| async move {
-            let metadata = DFParquetMetadata::new(store.as_ref(), &file.object_meta)
-                .with_metadata_size_hint(file.metadata_size_hint.or(metadata_size_hint))
-                .with_file_metadata_cache(Some(Arc::clone(metadata_cache)))
-                .fetch_metadata()
+            let metadata = metadata_fetcher
+                .fetch_metadata(
+                    store,
+                    &file.object_meta,
+                    file.metadata_size_hint.or(metadata_size_hint),
+                    None,
+                )
                 .await?;
             validate(file, metadata.file_metadata())?;
             let row_groups = metadata

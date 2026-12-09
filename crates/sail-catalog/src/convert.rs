@@ -3,7 +3,9 @@
 use datafusion::execution::TaskContext;
 use sail_cache::scope::ListingCacheScope;
 use sail_common::spec::CreateTableMode;
-use sail_common_datafusion::catalog::{PartitionTransform, TableColumnStatus, TableKind};
+use sail_common_datafusion::catalog::{
+    PartitionTransform, TableAccessCleanupGuard, TableColumnStatus, TableKind,
+};
 use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -15,6 +17,7 @@ use crate::command::ConvertTarget;
 use crate::error::{CatalogError, CatalogResult};
 use crate::manager::CatalogManager;
 use crate::provider::{CreateTableColumnOptions, CreateTableOptions, StageTableOptions};
+use crate::storage_credentials::install_replacement_storage_credentials;
 
 fn create_column_to_lake_column(column: CreateTableColumnOptions) -> LakeSourceCreateTableColumn {
     LakeSourceCreateTableColumn {
@@ -177,7 +180,8 @@ pub(crate) async fn convert_to_delta(
                 is_external: *is_external,
                 is_write_precondition: false,
             };
-            let mut replacement = manager
+            let mut access_cleanups = TableAccessCleanupGuard::default();
+            let Some(mut staged) = manager
                 .stage_table_replacement(
                     &name,
                     StageTableOptions::DeltaConvert {
@@ -185,7 +189,15 @@ pub(crate) async fn convert_to_delta(
                         source: Box::new(status.kind.clone()),
                     },
                 )
-                .await?;
+                .await?
+            else {
+                return Err(CatalogError::UnsupportedCapability(
+                    "atomic table replacement".to_string(),
+                ));
+            };
+            let cleanup = install_replacement_storage_credentials(ctx, &name, &mut staged).await?;
+            access_cleanups.extend(cleanup);
+            let mut replacement = staged.replacement;
 
             let info = LakeSourceConvertToDeltaInfo {
                 path: location.clone(),
@@ -226,6 +238,7 @@ pub(crate) async fn convert_to_delta(
                 .publish_table_replacement(replacement, publish)
                 .await?;
             prepared.post_commit.await;
+            access_cleanups.run_now();
             Ok(())
         }
     }

@@ -4,30 +4,20 @@
 // The listing table planner is adapted from the DataFusion `ListingTable` implementation,
 // specifically the `TableProvider::scan_with_args` trait method.
 
-use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Metadata};
-use datafusion::catalog::{CatalogProviderList, Session};
-use datafusion::config::TableOptions;
-use datafusion::datasource::listing::helpers::{filter_partitioned_file, pruned_partition_list};
+use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
-use datafusion::execution::TaskContext;
-use datafusion::execution::cache::cache_manager::{CacheManagerConfig, CachedFileMetadata};
+use datafusion::execution::cache::cache_manager::CachedFileMetadata;
 use datafusion::execution::cache::{SchemaFingerprint, TableScopedPath};
-use datafusion::execution::context::ExecutionProps;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::expr_rewriter::unnormalize_cols;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::registry::ExtensionTypeRegistryRef;
-use datafusion::logical_expr::{
-    AggregateUDF, Expr, HigherOrderUDF, LogicalPlan, ScalarUDF, TableScan, UserDefinedLogicalNode,
-    WindowUDF,
-};
+use datafusion::logical_expr::{Expr, LogicalPlan, ScalarUDF, TableScan, UserDefinedLogicalNode};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     Partitioning, PhysicalExpr, ScalarFunctionExpr, create_lex_ordering,
@@ -37,7 +27,6 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
-use datafusion::prelude::SessionConfig;
 use datafusion_common::stats::Precision;
 use datafusion_common::{DFSchema, Statistics, internal_err, plan_err};
 use datafusion_datasource::file_groups::FileGroup;
@@ -48,8 +37,9 @@ use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use object_store::ObjectStore;
-use sail_cache::file_listing_cache::MokaFileListingCache;
-use sail_cache::scope::{scoped_listing_url, scoped_path};
+use sail_cache::scope::{
+    can_cache_after_policy_check, read_route_cache_policy_with_version, try_scoped_path_with_policy,
+};
 use sail_common_datafusion::datasource::create_sort_order;
 use sail_common_datafusion::rename::physical_plan::rename_physical_plan;
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
@@ -57,11 +47,18 @@ use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_physical_plan::barrier::BarrierExec;
 use uuid::Uuid;
 
+use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::delete::FileDeleteExec;
+use crate::listing::helpers::{
+    filter_partitioned_file, pruned_partition_list_with_fields, validate_partition_directory,
+};
 use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
 use crate::listing::registered::{RegisteredTableSource, prepare_registered_scan};
 use crate::listing::source::{ListingScanInput, ListingSinkInput};
+use crate::listing::staged_commit::{
+    StagedFileWriteCommitExec, StagedFileWriteExec, staging_directory_path,
+};
 use crate::listing::table::ListingTableSource;
 use crate::listing::utils::{
     has_hidden_path_component, in_partition_directories, is_direct_input, is_metadata_file,
@@ -259,20 +256,47 @@ async fn plan_file_write(
         format,
         url,
         overwrite,
+        catalog_commit,
         partition_by,
         sort_by,
+        partition_time_zone,
     } = node.options();
+    let ansi = session
+        .config()
+        .get_extension::<sail_common_datafusion::session::config::SessionConfigService>()
+        .map(|config| config.get_option("spark.sql.ansi.enabled"))
+        .transpose()?
+        .flatten();
+    let ansi =
+        crate::listing::partition::boolean_option("spark.sql.ansi.enabled", ansi.as_deref(), true)?;
     let table_path = ListingTableUrl::try_new(url.clone(), None)?;
     let object_store_url = table_path.object_store();
-    // We do not need to specify the exact data type for partition columns,
-    // since the type is inferred from the record batch during writing.
+    let input_schema = physical_input.schema();
+    // Partition column names are already resolved using the session case-sensitivity setting
+    // during logical planning. Keep exact names in the declared partition_by order.
     let table_partition_cols = partition_by
         .iter()
-        .map(|field| (field.column.clone(), DataType::Null))
-        .collect::<Vec<_>>();
+        .map(|field| {
+            if input_schema.index_of(&field.column).is_err() {
+                return datafusion_common::plan_err!(
+                    "partition column '{}' does not exist in schema {}",
+                    field.column,
+                    input_schema
+                );
+            }
+            Ok((field.column.clone(), DataType::Null))
+        })
+        .collect::<datafusion_common::Result<Vec<_>>>()?;
     // The file sink of DataFusion takes the values of the partition columns
     // as the strings that it writes in the names of the partition directories.
     let writes_table_directory = format.writes_table_directory();
+    let use_staged_commit = !writes_table_directory
+        && (!partition_by.is_empty()
+            || catalog_commit.is_some()
+            || matches!(
+                overwrite,
+                FileWriteOverwriteMode::Static { .. } | FileWriteOverwriteMode::Dynamic
+            ));
     // Partition columns reach the DataFusion file sink as strings, which keep no ordering, so only
     // an unpartitioned input hands its ordering on. Formats that write the table directory keep
     // the order themselves.
@@ -293,9 +317,22 @@ async fn plan_file_write(
                     .iter()
                     .any(|(name, _)| name == field.name())
                 {
+                    let mut args = vec![column];
+                    if let Some(zone) = partition_time_zone {
+                        args.push(Arc::new(
+                            datafusion::physical_expr::expressions::Literal::new(
+                                datafusion_common::ScalarValue::from(zone.as_str()),
+                            ),
+                        ));
+                    }
+                    args.push(Arc::new(
+                        datafusion::physical_expr::expressions::Literal::new(
+                            datafusion_common::ScalarValue::Boolean(Some(ansi)),
+                        ),
+                    ));
                     Arc::new(ScalarFunctionExpr::try_new(
                         Arc::new(ScalarUDF::from(HivePartitionValue::default())),
-                        vec![column],
+                        args,
                         &schema,
                         Arc::clone(session.config().options()),
                     )?)
@@ -307,11 +344,29 @@ async fn plan_file_write(
             .collect::<datafusion_common::Result<Vec<_>>>()?;
         Arc::new(ProjectionExec::try_new(exprs, physical_input)?)
     };
+    let write_id = Uuid::new_v4();
+    let staging_dir = staging_directory_path(table_path.prefix(), &write_id);
+    let (sink_url, sink_table_path) = if use_staged_commit {
+        let mut staged_url = url.clone();
+        let staging_name = staging_dir.filename().unwrap_or_default().to_string();
+        {
+            let mut segments = staged_url.path_segments_mut().map_err(|_| {
+                datafusion_common::plan_datafusion_err!("invalid output URL: {url}")
+            })?;
+            segments.pop_if_empty();
+            segments.push(&staging_name);
+            segments.push("");
+        }
+        let staged_listing = ListingTableUrl::try_new(staged_url.clone(), None)?;
+        (staged_url, staged_listing)
+    } else {
+        (url.clone(), table_path.clone())
+    };
     let conf = FileSinkConfig {
-        original_url: url.to_string(),
+        original_url: sink_url.to_string(),
         object_store_url: object_store_url.clone(),
         file_group: Default::default(),
-        table_paths: vec![table_path.clone()],
+        table_paths: vec![sink_table_path],
         output_schema: physical_input.schema(),
         table_partition_cols,
         insert_op: InsertOp::Append,
@@ -322,16 +377,18 @@ async fn plan_file_write(
     // Without a bucket sort, the DataFusion file sink keeps the order of its input in each file.
     let sort_order = create_sort_order(session, sort_by.clone(), logical_input.schema())?
         .or_else(|| input_ordering.map(Into::into));
-    let write_id = Uuid::new_v4();
     let plan = format
         .sink(
             session,
             ListingSinkInput {
                 input: physical_input,
                 sink: conf,
+                partition_time_zone: partition_time_zone.clone(),
+                partition_ansi_mode: ansi,
                 sort_order,
                 write_id,
-                overwrite: *overwrite,
+                overwrite: overwrite.clone(),
+                catalog_commit: catalog_commit.clone(),
             },
         )
         .await?;
@@ -340,7 +397,21 @@ async fn plan_file_write(
     } else {
         Arc::new(HivePartitionWriteExec::new(plan))
     };
-    if *overwrite && !writes_table_directory {
+    if use_staged_commit {
+        let staged_writer = Arc::new(StagedFileWriteExec::new(
+            plan,
+            object_store_url.clone(),
+            staging_dir,
+        ));
+        Ok(Arc::new(StagedFileWriteCommitExec::new(
+            staged_writer,
+            object_store_url,
+            table_path.prefix().clone(),
+            write_id,
+            overwrite.clone(),
+            catalog_commit.clone(),
+        )))
+    } else if matches!(overwrite, FileWriteOverwriteMode::Full) && !writes_table_directory {
         let delete = Arc::new(FileDeleteExec::new(
             object_store_url,
             table_path.prefix().clone(),
@@ -426,123 +497,6 @@ fn derive_common_ordering_from_files(file_groups: &[FileGroup]) -> Option<LexOrd
     }
 }
 
-/// Wraps `ctx` with a [`RuntimeEnv`] whose file listing cache is pinned to the current
-/// invalidation generation, so DataFusion's `pruned_partition_list` cannot reinsert stale
-/// listings after a concurrent invalidation.
-pub(crate) struct FencedListingSession<'a> {
-    inner: &'a dyn Session,
-    runtime_env: Arc<RuntimeEnv>,
-}
-
-#[async_trait]
-impl Session for FencedListingSession<'_> {
-    fn session_id(&self) -> &str {
-        self.inner.session_id()
-    }
-
-    fn config(&self) -> &SessionConfig {
-        self.inner.config()
-    }
-
-    fn catalog_list(&self) -> Arc<dyn CatalogProviderList> {
-        self.inner.catalog_list()
-    }
-
-    async fn create_physical_plan(
-        &self,
-        logical_plan: &LogicalPlan,
-    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        self.inner.create_physical_plan(logical_plan).await
-    }
-
-    fn create_physical_expr(
-        &self,
-        expr: Expr,
-        df_schema: &DFSchema,
-    ) -> datafusion::common::Result<Arc<dyn PhysicalExpr>> {
-        self.inner.create_physical_expr(expr, df_schema)
-    }
-
-    fn scalar_functions(&self) -> &HashMap<String, Arc<ScalarUDF>> {
-        self.inner.scalar_functions()
-    }
-
-    fn higher_order_functions(&self) -> &HashMap<String, Arc<HigherOrderUDF>> {
-        self.inner.higher_order_functions()
-    }
-
-    fn aggregate_functions(&self) -> &HashMap<String, Arc<AggregateUDF>> {
-        self.inner.aggregate_functions()
-    }
-
-    fn window_functions(&self) -> &HashMap<String, Arc<WindowUDF>> {
-        self.inner.window_functions()
-    }
-
-    fn extension_type_registry(&self) -> &ExtensionTypeRegistryRef {
-        self.inner.extension_type_registry()
-    }
-
-    fn runtime_env(&self) -> &Arc<RuntimeEnv> {
-        &self.runtime_env
-    }
-
-    fn execution_props(&self) -> &ExecutionProps {
-        self.inner.execution_props()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self.inner.as_any()
-    }
-
-    fn table_options(&self) -> &TableOptions {
-        self.inner.table_options()
-    }
-
-    fn table_options_mut(&mut self) -> &mut TableOptions {
-        unreachable!("FencedListingSession is read-only")
-    }
-
-    fn task_ctx(&self) -> Arc<TaskContext> {
-        Arc::new(TaskContext::from(self as &dyn Session))
-    }
-}
-
-fn fenced_runtime_env(ctx: &dyn Session) -> datafusion::common::Result<Option<Arc<RuntimeEnv>>> {
-    let Some(runtime_cache) = ctx.runtime_env().cache_manager.get_list_files_cache() else {
-        return Ok(None);
-    };
-    let Some(moka) = ctx
-        .config()
-        .get_extension::<MokaFileListingCache>()
-        .filter(|moka| std::ptr::addr_eq(Arc::as_ptr(moka), Arc::as_ptr(&runtime_cache)))
-    else {
-        return Ok(None);
-    };
-    let current = ctx.runtime_env();
-    let cache_config = CacheManagerConfig::default()
-        .with_file_metadata_cache(Some(current.cache_manager.get_file_metadata_cache()))
-        .with_file_statistics_cache(current.cache_manager.get_file_statistic_cache())
-        .with_list_files_cache(Some(moka.fenced_view()));
-    let env = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&current.memory_pool))
-        .with_object_store_registry(Arc::clone(&current.object_store_registry))
-        .with_cache_manager(cache_config)
-        .build_arc()?;
-    Ok(Some(env))
-}
-
-pub(crate) fn fenced_listing_session<'a>(
-    ctx: &'a dyn Session,
-) -> datafusion::common::Result<Option<FencedListingSession<'a>>> {
-    Ok(
-        fenced_runtime_env(ctx)?.map(|runtime_env| FencedListingSession {
-            inner: ctx,
-            runtime_env,
-        }),
-    )
-}
-
 async fn list_files_for_scan<'a>(
     source: &'a ListingTableSource,
     ctx: &'a dyn Session,
@@ -559,23 +513,9 @@ async fn list_files_for_scan<'a>(
         });
     };
 
-    let partition_cols: Vec<(String, DataType)> = source
-        .config()
-        .schema
-        .table_partition_cols()
-        .iter()
-        .map(|field| (field.name().clone(), field.data_type().clone()))
-        .collect();
-
     let store_ref = store.as_ref();
-    let partition_cols_ref = partition_cols.as_slice();
     let path_glob_filter = source.config().path_glob_filter.as_ref();
-    let table_paths = source
-        .config()
-        .table_paths
-        .iter()
-        .map(|(url, values)| (scoped_listing_url(url, ctx.session_id()), values.as_ref()))
-        .collect::<Vec<_>>();
+    let table_paths = &source.config().table_paths;
     let partition_fields = source.config().schema.table_partition_cols();
     let base_path = source
         .config()
@@ -593,14 +533,13 @@ async fn list_files_for_scan<'a>(
     let predicate = datafusion_expr::utils::conjunction(filters.iter().cloned()).map(Expr::is_true);
     let partition_schema = partition_schema.as_ref();
     let predicate = predicate.as_slice();
-    let (listing_filters, listing_cols) = if partition_schema.is_some() {
+    let (listing_filters, listing_fields) = if partition_schema.is_some() {
         // List only the selected input paths. Their partition values are relative to basePath.
         (&[][..], &[][..])
     } else {
-        (filters, partition_cols_ref)
+        (filters, &partition_fields[..])
     };
-    let fenced_ctx = fenced_listing_session(ctx)?;
-    let listing_ctx: &dyn Session = fenced_ctx.as_ref().map_or(ctx, |f| f as &dyn Session);
+    let partition_time_zone = source.config().partition_time_zone.as_deref();
     let meta_fetch_concurrency: usize =
         ctx.config_options().execution.meta_fetch_concurrency.into();
     let file_list = stream::iter(table_paths.iter())
@@ -622,27 +561,25 @@ async fn list_files_for_scan<'a>(
                     .boxed();
                 return Ok(files);
             }
-            let files = pruned_partition_list(
-                listing_ctx,
+            // Exclude sidecars and hidden files before interpreting their parent directories.
+            let include_file = move |location: &object_store::path::Path| {
+                (!direct_only || is_direct_input(table_path, location))
+                    && !location.filename().is_some_and(is_metadata_file)
+                    && (!partition_directories_only
+                        || in_partition_directories(table_path, location))
+                    && !has_hidden_path_component(table_path, location)
+                    && matches_path_glob_filter(path_glob_filter, location)
+            };
+            let files = pruned_partition_list_with_fields(
+                ctx,
                 store_ref,
                 table_path,
                 listing_filters,
-                "",
-                listing_cols,
+                include_file,
+                listing_fields,
+                partition_time_zone,
             )
             .await?;
-            // Apply listing-level file-name filters so scans agree with `inputFiles` and sampling.
-            let files = files.try_filter(move |file| {
-                let location = &file.object_meta.location;
-                futures::future::ready(
-                    (!direct_only || is_direct_input(table_path, location))
-                        && !location.filename().is_some_and(is_metadata_file)
-                        && (!partition_directories_only
-                            || in_partition_directories(table_path, location))
-                        && !has_hidden_path_component(table_path, location)
-                        && matches_path_glob_filter(path_glob_filter, location),
-                )
-            });
             let files = if let Some(schema) = partition_schema {
                 files
                     .try_filter_map(move |mut file| async move {
@@ -653,6 +590,13 @@ async fn list_files_for_scan<'a>(
                         };
                         file.partition_values.clone_from(values);
                         filter_partitioned_file(file, predicate, schema)
+                    })
+                    .boxed()
+            } else if listing_fields.is_empty() && !source.config().recursive_file_lookup {
+                files
+                    .and_then(move |file| async move {
+                        validate_partition_directory(table_path, &file.object_meta.location)?;
+                        Ok(file)
                     })
                     .boxed()
             } else {
@@ -706,7 +650,7 @@ async fn list_files_for_scan<'a>(
     let threshold = ctx.config_options().optimizer.preserve_file_partitions;
 
     let mut partitioning = None;
-    let file_groups = if threshold > 0 && !partition_cols.is_empty() {
+    let file_groups = if threshold > 0 && !partition_fields.is_empty() {
         let (grouped, split_points) = file_group
             .group_by_partition_values_with_split_points(source.config().target_partitions);
         if grouped.len() >= threshold {
@@ -749,28 +693,37 @@ async fn do_collect_statistics_and_ordering(
     let file_schema = source.config().schema.file_schema();
     let schema_fingerprint = Arc::new(SchemaFingerprint::from_schema(file_schema.as_ref()));
     let file_statistic_cache = ctx.runtime_env().cache_manager.get_file_statistic_cache();
-    let cache_key = TableScopedPath {
-        table: Some(statistics_cache_table_ref(
+    let stats_table = file_statistic_cache.as_ref().map(|_| {
+        statistics_cache_table_ref(
             part_file.table_reference.as_ref(),
             file_schema.as_ref(),
             source.config().read_format.statistics_field_matching(),
-        )),
-        // Scope the path explicitly, since the store in the table reference above depends on
-        // DataFusion's `pruned_partition_list` copying it from the scoped listing URL.
-        path: scoped_path(object_store_url, ctx.session_id(), &meta.location),
-    };
+        )
+    });
 
-    if let Some(cached) = file_statistic_cache
-        .as_ref()
-        .and_then(|x| x.get(&cache_key))
-    {
-        // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
-        if cached.is_valid_for(meta, &schema_fingerprint)
-            && cached.statistics.column_statistics.len() == file_schema.fields().len()
-        {
-            return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
-        }
-    }
+    let pre_cache_state =
+        if let (Some(cache), Some(table)) = (file_statistic_cache.as_ref(), stats_table.as_ref()) {
+            let (pre_version, pre_policy, pre_path) =
+                try_scoped_path_with_policy(object_store_url, ctx, &meta.location);
+            if let Some(path) = pre_path.as_ref() {
+                let pre_key = TableScopedPath {
+                    table: Some(table.clone()),
+                    // Scope the path by object store and active vended read route.
+                    path: path.clone(),
+                };
+                if let Some(cached) = cache.get(&pre_key) {
+                    // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
+                    if cached.is_valid_for(meta, &schema_fingerprint)
+                        && cached.statistics.column_statistics.len() == file_schema.fields().len()
+                    {
+                        return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
+                    }
+                }
+            }
+            Some((pre_version, pre_policy, pre_path))
+        } else {
+            None
+        };
 
     let file_meta = source
         .config()
@@ -786,17 +739,27 @@ async fn do_collect_statistics_and_ordering(
         .await?;
     let statistics = Arc::new(file_meta.statistics);
 
-    file_statistic_cache.as_ref().map(|x| {
-        x.put(
-            &cache_key,
-            CachedFileMetadata::new(
-                meta.clone(),
-                schema_fingerprint,
-                Arc::clone(&statistics),
-                file_meta.ordering.clone(),
-            ),
-        )
-    });
+    if let (Some(cache), Some(table), Some((pre_version, pre_policy, Some(pre_path)))) =
+        (file_statistic_cache.as_ref(), stats_table, pre_cache_state)
+    {
+        let (post_version, post_policy) =
+            read_route_cache_policy_with_version(object_store_url, ctx, &meta.location);
+        if can_cache_after_policy_check(pre_version, &pre_policy, post_version, &post_policy) {
+            let post_key = TableScopedPath {
+                table: Some(table),
+                path: pre_path,
+            };
+            cache.put(
+                &post_key,
+                CachedFileMetadata::new(
+                    meta.clone(),
+                    schema_fingerprint,
+                    Arc::clone(&statistics),
+                    file_meta.ordering.clone(),
+                ),
+            );
+        }
+    }
 
     Ok((statistics, file_meta.ordering))
 }

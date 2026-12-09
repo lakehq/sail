@@ -10,8 +10,7 @@ PySpark. The implementation is based on the Python `confluent-kafka` library, wh
 No JVM or Kafka client JAR is involved.
 
 Every read resolves to a bounded `[start, end)` offset range per partition. The schema and batch options
-follow Spark's Kafka conventions, while `kafka.*` client properties are for `librdkafka` rather than the
-JVM Kafka client.
+follow the Kafka conventions in Spark. The `kafka.*` properties configure `librdkafka`.
 
 <!--@include: ../../_common/spark-session.md-->
 
@@ -29,7 +28,7 @@ plus any referenced TLS/SASL files.
 
 ## Quick Start
 
-Register the datasource once per Spark session.
+Register the data source once per Spark session.
 
 ```python
 from pysail.spark.datasource.kafka import KafkaDataSource
@@ -52,7 +51,7 @@ df = (
 
 ## Schema
 
-Every read returns Spark's fixed Kafka schema (all columns nullable):
+Every read returns the fixed Kafka schema used by Spark. All columns are nullable.
 
 | Column          | Type                       | Description                                         |
 | --------------- | -------------------------- | --------------------------------------------------- |
@@ -94,7 +93,7 @@ Unknown options outside `kafka.*` are ignored, including streaming-only options 
 | `includeHeaders`                     | No         | `false`    | Whether to include the `headers` column.                                                     |
 | `minPartitions`                      | No         |            | Approximate target number of input partitions (positive 32-bit integer).                     |
 | `maxRecordsPerPartition`             | No         |            | Offset-span splitting hint per partition (positive 64-bit integer).                          |
-| `kafkaConsumer.pollTimeoutMs`        | No         | `120000`   | Per-poll timeout in ms (1–2,147,483,647). Alias: `pollTimeoutMs`; canonical name wins.       |
+| `kafkaConsumer.pollTimeoutMs`        | No         | `120000`   | Per-poll timeout in ms (1–2,147,483,647). Takes precedence over the alias `pollTimeoutMs`.   |
 | `maxBatchRows`                       | No         | `10000`    | Maximum rows per Arrow `RecordBatch`. Sail-specific.                                         |
 | `maxBatchBytes`                      | No         | `8388608`  | Estimated Arrow payload bytes per batch (positive 32-bit integer). Sail-specific.            |
 | `adminTimeoutMs`                     | No         | `10000`    | Per-call timeout in ms (1–3,600,000) for planning and task watermark lookups. Sail-specific. |
@@ -103,14 +102,16 @@ Unknown options outside `kafka.*` are ignored, including streaming-only options 
 ::: info
 Exactly one of `assign`, `subscribe`, and `subscribePattern` is required.
 
-When multiple range options are set for the same endpoint, Spark's precedence applies: global timestamp
-beats per-partition timestamps, which beat offsets, and lower-priority values are not parsed. Partition-map
-keys must fit signed 32-bit integers; global timestamp strings must fit signed 64-bit integers.
-JSON values follow Spark's numeric conversion: `null` becomes zero, fractions truncate toward zero,
-floating-point overflow clamps to the integer bounds, and integer overflow wraps to 32 bits for `assign`
-or 64 bits for offsets and timestamps. Strings and booleans are not accepted as JSON numbers.
-Present blank options are rejected; boolean options accept only case-insensitive `true`/`false`;
-timeouts must be positive whole numbers of milliseconds.
+When multiple range options are set for the same endpoint, Sail uses the same precedence as Spark.
+A global timestamp takes precedence over per-partition timestamps, which take precedence over offsets.
+Sail parses only the highest-priority value. Partition map keys must fit in signed 32-bit integers.
+Global timestamp strings must represent signed 64-bit integers.
+Sail follows the same rules as Spark when converting JSON values to numbers. It treats `null` as zero,
+truncates fractions toward zero, clamps floating-point overflow to the integer bounds, and wraps integer
+overflow to 32 bits for `assign` or 64 bits for offsets and timestamps. Strings and booleans are not
+accepted as JSON numbers.
+Sail rejects options set to blank values. Boolean options accept only `true` or `false`, regardless of case.
+Timeouts must be positive whole numbers of milliseconds.
 :::
 
 ::: warning
@@ -166,14 +167,15 @@ df = (
 ```
 
 ::: info
-Timestamp lookups search the topic's stored timestamps: producer clocks under `CreateTime` (the default),
-or broker ingest time under `LogAppendTime`.
+Timestamp lookups search the stored timestamps for the topic. With the default `CreateTime`, those
+timestamps come from producer clocks. With `LogAppendTime`, they reflect broker ingestion times.
 :::
 
 ### Passing librdkafka Options
 
-Options prefixed with `kafka.` are forwarded to `librdkafka` with the prefix stripped. JVM-only settings
-such as `kafka.sasl.jaas.config` are not translated; use `librdkafka` SASL/TLS properties instead.
+Options prefixed with `kafka.` are forwarded to `librdkafka` with the prefix stripped. Configure SASL
+and TLS with `librdkafka` properties. Sail forwards JVM-only settings such as `kafka.sasl.jaas.config`
+without translating them.
 
 Connection options (including credentials) are serialized to coordinators and workers — use trusted
 execution environments, protect the Spark Connect transport, and avoid sharing client debug logs.
@@ -194,12 +196,12 @@ df = (
 ### Selecting Topics
 
 - `subscribe` accepts a comma-separated topic list.
-- `subscribePattern` searches a Python regex anywhere inside each topic name (matching Spark). Anchor
-  explicitly (e.g. `^orders$`) for whole-name matching.
+- `subscribePattern` searches each topic name for a match to a Python regular expression, as in Spark.
+  Use anchors such as `^orders$` to match the entire name.
 - `assign` takes a JSON map of explicit partitions. Empty maps, empty lists, and nonexistent partition
-  IDs contribute no input partitions; a nonexistent topic raises an error.
+  IDs contribute no input partitions. A nonexistent topic raises an error.
 - Broker-flagged internal topics (such as `__consumer_offsets` and `__transaction_state`) are excluded from
-  all three strategies; user topics with leading underscores (e.g. `__audit`) are read normally.
+  all three strategies. Sail reads user topics with leading underscores, such as `__audit`, normally.
 
 ```python
 df = (
@@ -216,12 +218,13 @@ By default, each Kafka partition becomes one input partition. `minPartitions` re
 partition target, and `maxRecordsPerPartition` splits large offset spans (neither is a memory limit, and
 compacted/transactional logs may contain fewer visible records than offsets).
 
-Following Spark, splitting is decided on unresolved endpoint values (`earliest`/`latest` is `(-2, -1)`
-with size 1), so `maxRecordsPerPartition` alone does not split an `earliest`–`latest` read; use explicit
-offsets or `minPartitions` when splitting is needed. Outer endpoints remain late-bound, so log growth or
-retention can affect outer chunks — use explicit numeric endpoints for reproducible splits.
+As in Spark, Sail uses unresolved endpoint values to decide whether to split ranges. The
+`earliest`–`latest` range uses `(-2, -1)`, which has size 1, so `maxRecordsPerPartition` alone does
+not split it. Use explicit offsets or `minPartitions` when splitting is needed. Outer endpoints remain
+late-bound, so log growth or retention can affect outer chunks. Use explicit numeric endpoints for
+reproducible splits.
 As in Spark, split planning drops ranges whose resolved end is at or before their start. An inverted
-range still raises if specified explicitly or resolved by a task without splitting.
+range still raises an error if you specify it explicitly or if a task resolves it without splitting.
 
 ```python
 df = (
@@ -239,10 +242,10 @@ df = (
 
 `earliest` and `latest` (including JSON `-2`/`-1`) bind when each task starts reading, matching Spark.
 They reflect retention and log growth since planning. Explicit offsets and timestamp lookups fix the
-bounds during planning; split ranges retain the sentinel behavior at their outer endpoints.
+bounds during planning. Split ranges retain the sentinel behavior at their outer endpoints.
 
 ::: warning
-Because `latest` binds per task, a retried task can observe a longer log than its first attempt. Use
+Because `latest` binds per task, a retry can observe a longer log than the original attempt observed. Use
 explicit `endingOffsets` for a stable upper bound across retries.
 :::
 
@@ -250,13 +253,13 @@ explicit `endingOffsets` for a stable upper bound across retries.
 
 `failOnDataLoss` defaults to `true`, matching Spark:
 
-- **Unavailable start offset:** fails under `failOnDataLoss=true`; with `false`, resumes at the earliest
-  offset still inside the planned range (never below it), or returns nothing if there is no overlap.
-- **Mid-range gaps:** fails under `failOnDataLoss=true` when the log now starts above the requested offset.
+- **Unavailable start offset.** With `failOnDataLoss=true`, the read fails. With `false`, it resumes at
+  the earliest available offset in the planned range or returns nothing if there is no overlap.
+- **Mid-range gaps.** With `failOnDataLoss=true`, the read fails when the log now starts above the requested offset.
   Unreadable offsets within the available range (compacted records, control markers, aborted transactional
   records under `read_committed`) are skipped, matching Spark.
-- **Truncated end:** reaching end-of-log below the planned end fails under `failOnDataLoss=true`; with
-  `false`, returns the remaining records.
+- **Truncated end.** If a read reaches the end of the log before the planned end offset, it fails with
+  `failOnDataLoss=true` or returns the remaining records with `false`.
 
 With `failOnDataLoss=false`, out-of-range recovery or truncated EOF logs one partial-read warning per task.
 
@@ -265,7 +268,7 @@ With `failOnDataLoss=false`, out-of-range recovery or truncated EOF logs one par
 - **Batch flushing:** batches flush on the first of `maxBatchRows` or `maxBatchBytes`. Oversized messages
   are emitted intact as singleton batches, never truncated.
 - **Memory & prefetch:** `maxBatchBytes` estimates Arrow payload bytes, not total process RSS. Tune client
-  prefetch with `kafka.queued.max.messages.kbytes` and related `librdkafka` settings; higher partition counts
+  prefetch with `kafka.queued.max.messages.kbytes` and related `librdkafka` settings. Higher partition counts
   increase concurrent consumers and memory use.
 - **Cleanup & cancellation:** consumers close on normal completion, read errors, or explicit generator
   closure. Because early exits such as cancellation or `LIMIT` may not finalize the iterator immediately, a
@@ -274,17 +277,17 @@ With `failOnDataLoss=false`, out-of-range recovery or truncated EOF logs one par
 
 ### Compatibility & Transactional Topics
 
-- Semantics follow Spark 4.1's batch Kafka source on PySpark 4.0+ (filtering remains above the scan).
+- On PySpark 4.0 and later, reads follow the behavior of the batch Kafka source in Spark 4.1. Filtering remains above the scan.
 - `kafkaConsumer.pollTimeoutMs` defaults to a fixed `120000` ms and does not inherit `spark.network.timeout`.
-- `isolation.level` defaults to `read_uncommitted` (matching Spark rather than `librdkafka`'s
-  `read_committed` default). Pass `kafka.isolation.level=read_committed` to read committed records only;
-  planning-time timestamp and split lookups honor the same setting. As in Spark, planning accepts the value
+- `isolation.level` defaults to `read_uncommitted`, as in Spark. The default in `librdkafka` is
+  `read_committed`. Pass `kafka.isolation.level=read_committed` to read committed records only.
+  Timestamp and split lookups during planning honor the same setting. As in Spark, planning accepts the value
   in any letter case, but a task that creates a consumer fails unless it is spelled exactly `read_committed`
   or `read_uncommitted`. A task whose range is already bound and empty creates no consumer.
 
 ## Limitations
 
 - **No writes.** Producing messages via `df.write.format("kafka")` is not yet supported.
-- **Batch only.** There is no streaming or continuous mode; every read resolves to a bounded offset range.
-- **No filter pushdown.** Predicates are applied above the scan; restrict ranges with
-  `startingOffsets`/`endingOffsets` or timestamp options instead.
+- **Batch only.** Every read resolves to a bounded offset range.
+- **No filter pushdown.** Sail applies predicates above the scan. To restrict ranges, use
+  `startingOffsets`, `endingOffsets`, or the timestamp options.

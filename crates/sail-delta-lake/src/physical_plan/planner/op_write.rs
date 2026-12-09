@@ -24,7 +24,7 @@ use crate::physical_plan::{
     DeltaCommitExec, DeltaDiscoveryExec, DeltaRemoveActionsExec, DeltaScanByAddsExec,
     DeltaWriterExec, DeltaWriterExecOptions,
 };
-use crate::spec::{DeltaOperation, SaveMode};
+use crate::spec::{DeltaOperation, SaveMode, WriteOverwriteScope};
 use crate::table::DeltaSnapshot;
 
 pub async fn build_write_plan(
@@ -85,7 +85,6 @@ async fn build_full_overwrite_plan(
         ctx.table_exists(),
         writer_schema,
         write_context.clone(),
-        ctx.lakehouse_table().cloned(),
     )?);
 
     // For existing tables, build a remove plan from the active file set and union it with the
@@ -214,26 +213,22 @@ async fn build_overwrite_if_plan(
             Some(ctx.partition_columns().to_vec())
         },
         predicate: predicate_source.clone(),
+        overwrite_scope: Some(WriteOverwriteScope::Partial),
     });
     let mut writer_options = DeltaWriterExecOptions::from(ctx.options().clone())
         .with_generation_expressions(ctx.generation_expressions().clone())
         .with_identity_columns(ctx.identity_columns().clone());
     writer_options.change_data_row_tags = single_stream_cdf;
-    let mut write_context = crate::physical_plan::prepare_delta_write_context(
-        ctx.table_url(),
-        Some(snapshot_state.as_ref()),
-        &writer_options,
-        ctx.metadata_configuration(),
-        ctx.partition_columns(),
+    let write_context = ctx.prepare_write_context_for_snapshot(
+        Some(&snapshot_state),
+        &union_plan.schema(),
         &PhysicalSinkMode::OverwriteIf {
             condition: None,
             source: predicate_source.clone(),
         },
-        ctx.table_exists(),
-        &union_plan.schema(),
         operation_override,
+        single_stream_cdf,
     )?;
-    ctx.configure_write_commit(&mut write_context.commit_context);
     let change_data_writer = if crate::change_data_feed::enabled(snapshot_state.metadata())
         && !single_stream_cdf
     {
@@ -275,7 +270,6 @@ async fn build_overwrite_if_plan(
         ctx.table_exists(),
         union_plan.schema(),
         write_context.clone(),
-        ctx.lakehouse_table().cloned(),
     )?);
 
     let partition_only = !predicate_requires_stats(&condition_expr, &partition_columns);
@@ -375,6 +369,7 @@ async fn build_old_data_plan(
     let scan_exec = Arc::new(DeltaScanByAddsExec::new(
         Arc::clone(&find_files_exec),
         ctx.table_url().clone(),
+        snapshot_state.metadata().id().to_string(),
         version,
         table_schema.clone(),
         table_schema.clone(),
@@ -382,7 +377,6 @@ async fn build_old_data_plan(
         None,
         None,
         None,
-        ctx.lakehouse_table().cloned(),
         snapshot_state.load_config().catalog_managed_commits.clone(),
     ));
 
