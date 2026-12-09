@@ -14,7 +14,7 @@ mod write;
 
 pub use read::AvroReadFormat;
 pub use source::AvroSource;
-pub use write::AvroWriteFormat;
+pub use write::{AvroSink, AvroWriteFormat};
 
 pub type AvroDataSource = ListingDataSource<AvroFormatFactory>;
 

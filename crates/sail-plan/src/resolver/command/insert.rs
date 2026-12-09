@@ -13,6 +13,7 @@ use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     PartitionTransform, TableColumnStatus, TableKind, TemporaryViewSource,
 };
+use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_function::scalar::datetime::date::Date;
@@ -149,8 +150,20 @@ impl PlanResolver<'_> {
         if partition.is_empty() {
             return Ok(values);
         }
-        if !info.format.eq_ignore_ascii_case("delta") {
+        let is_delta = info.format.eq_ignore_ascii_case("delta");
+        let is_listing = !is_delta
+            && self
+                .ctx
+                .extension::<DataSourceRegistry>()?
+                .get_data_source_if_registered(&info.format)?
+                .is_some_and(|source| source.supports_registered_partitions());
+        if !is_delta && !is_listing {
             return Err(PlanError::todo("PARTITION for write"));
+        }
+        if is_listing && info.partition_by.is_empty() {
+            return Err(PlanError::analysis(
+                "PARTITION clause is not allowed for a non-partitioned table",
+            ));
         }
         let mut seen = HashSet::new();
         for (name, value) in partition {
@@ -185,9 +198,31 @@ impl PlanResolver<'_> {
                         ))
                     })?;
                 let value = self
-                    .resolve_static_partition_value(value, &field.field(), state)
+                    .resolve_static_partition_value(value, &field.field(), is_listing, state)
                     .await?;
                 values.insert(name.clone(), value);
+            }
+        }
+        if is_listing {
+            if seen.len() != info.partition_by.len() {
+                return Err(PlanError::analysis(format!(
+                    "PARTITION clause must specify all {} partition columns, got {}",
+                    info.partition_by.len(),
+                    seen.len()
+                )));
+            }
+            let mut saw_dynamic = false;
+            for field in &info.partition_by {
+                if values.contains_key(&field.column) {
+                    if saw_dynamic {
+                        return Err(PlanError::analysis(format!(
+                            "static partition column {} cannot follow a dynamic partition column",
+                            field.column
+                        )));
+                    }
+                } else {
+                    saw_dynamic = true;
+                }
             }
         }
         Ok(values)
@@ -197,6 +232,7 @@ impl PlanResolver<'_> {
         &self,
         value: spec::Expr,
         field: &arrow_schema::Field,
+        is_listing: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<ScalarValue> {
         let parse_timestamp = |value: &str, timezone: Option<&str>| {
@@ -257,6 +293,12 @@ impl PlanResolver<'_> {
         let expr = self.resolve_expression(value, &schema, state).await?;
         let evaluator = LiteralEvaluator::new();
         let value = evaluator.evaluate(&expr)?;
+        if is_listing && value.try_as_str() == Some(Some("")) {
+            return Err(PlanError::analysis(format!(
+                "static partition column {} cannot have an empty string value",
+                field.name()
+            )));
+        }
         let value = match (field.data_type(), value) {
             (DataType::Timestamp(_, zone), ScalarValue::Utf8(Some(text))) => {
                 let timezone = zone.as_ref().map(|_| self.config.session_timezone.as_ref());

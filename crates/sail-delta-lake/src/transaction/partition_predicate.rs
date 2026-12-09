@@ -196,12 +196,13 @@ pub(crate) fn any_add_matches_partition_keys(
     let Some(partition_fields) = snapshot_partition_fields(snapshot) else {
         return true;
     };
-    adds.iter()
-        .any(|add| match extract_add_partition_key(add, &partition_fields) {
+    adds.iter().any(
+        |add| match extract_add_partition_key(add, &partition_fields) {
             Ok(key) => keys.contains(&key),
             // Conservatively treat unparseable partition keys as matching.
             Err(_) => true,
-        })
+        },
+    )
 }
 
 pub(crate) fn read_files_matching_partition_keys(
@@ -218,10 +219,12 @@ pub(crate) fn read_files_matching_partition_keys(
     snapshot
         .adds()
         .iter()
-        .filter(|add| match extract_add_partition_key(add, &partition_fields) {
-            Ok(key) => keys.contains(&key),
-            Err(_) => true,
-        })
+        .filter(
+            |add| match extract_add_partition_key(add, &partition_fields) {
+                Ok(key) => keys.contains(&key),
+                Err(_) => true,
+            },
+        )
         .map(|f| logical_file_key(&f.path, f.deletion_vector.as_ref()))
         .collect()
 }
@@ -445,10 +448,43 @@ fn tokenize_sql_expr(input: &str) -> Option<Vec<SqlToken>> {
                 }
             }
             b'\'' => {
-                tokens.push(SqlToken::StringLit(read_quoted(input, bytes, &mut i, b'\'')?));
+                tokens.push(SqlToken::StringLit(read_quoted(
+                    input, bytes, &mut i, b'\'',
+                )?));
             }
             b'`' | b'"' => {
-                tokens.push(SqlToken::Ident(read_quoted(input, bytes, &mut i, b)?));
+                let mut ident = read_quoted(input, bytes, &mut i, b)?;
+                // Handle qualified identifiers like `` `t` . `p` `` or `` `t`.`p` `` by taking the last segment.
+                loop {
+                    let save = i;
+                    while i < len && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i >= len || bytes[i] != b'.' {
+                        i = save;
+                        break;
+                    }
+                    i += 1;
+                    while i < len && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i >= len {
+                        return None;
+                    }
+                    if bytes[i] == b'`' || bytes[i] == b'"' {
+                        let quote = bytes[i];
+                        ident = read_quoted(input, bytes, &mut i, quote)?;
+                    } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                        let seg_start = i;
+                        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                        ident = input[seg_start..i].to_string();
+                    } else {
+                        return None;
+                    }
+                }
+                tokens.push(SqlToken::Ident(ident));
             }
             b'-' | b'+' if i + 1 < len && bytes[i + 1].is_ascii_digit() => {
                 let start = i;
@@ -470,10 +506,21 @@ fn tokenize_sql_expr(input: &str) -> Option<Vec<SqlToken>> {
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                // Handle qualified identifiers like `t.p` by taking the last segment.
+                // Handle qualified identifiers like `t.p` or `t . p` by taking the last segment.
                 let mut ident = input[start..i].to_string();
-                while i < len && bytes[i] == b'.' {
+                loop {
+                    let save = i;
+                    while i < len && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i >= len || bytes[i] != b'.' {
+                        i = save;
+                        break;
+                    }
                     i += 1;
+                    while i < len && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
                     if i >= len {
                         return None;
                     }
@@ -744,7 +791,9 @@ mod tests {
     #[test]
     fn split_top_level_and_preserves_between_and_parentheses() {
         assert_eq!(
-            split_top_level_and("p BETWEEN 1 AND 5 AND id > 10 AND (region = 'us' OR region = 'eu')"),
+            split_top_level_and(
+                "p BETWEEN 1 AND 5 AND id > 10 AND (region = 'us' OR region = 'eu')"
+            ),
             vec![
                 "p BETWEEN 1 AND 5",
                 "id > 10",
@@ -759,6 +808,8 @@ mod tests {
         let parts = vec!["p".to_string(), "region".to_string()];
 
         assert!(parse_simple_sql_expr("t.p = 1", &parts, &schema).is_some());
+        assert!(parse_simple_sql_expr("t . p = 1", &parts, &schema).is_some());
+        assert!(parse_simple_sql_expr("`t` . `p` = 2", &parts, &schema).is_some());
         assert!(parse_simple_sql_expr("`p` IN (1, 2, 3)", &parts, &schema).is_some());
         assert!(parse_simple_sql_expr("p BETWEEN 1 AND 5", &parts, &schema).is_some());
         assert!(parse_simple_sql_expr("region IS NULL", &parts, &schema).is_some());

@@ -19,7 +19,7 @@ from pysail.tests._dev.spark.delta.utils import (
 
 _NATIVE_REJECTION = (
     r"(?i)(not implemented|not supported|unsupported|FULL mode only|parse error|parser error|syntax error"
-    r"|^invalid argument: found (?:RESTORE|REORG|GENERATE|FEATURE|SHALLOW|CONVERT|USING) "
+    r"|^invalid argument: found (?:RESTORE|REORG|GENERATE|FEATURE|CONVERT|USING) "
     r"at \d+:\d+ expected [^\n]+$)"
 )
 
@@ -296,6 +296,23 @@ def test_historical_clone_protects_both_tables(spark, semantic_table, tmp_path, 
         assert spark.read.format(destination_kind).load(str(dest)).orderBy("id").collect() == [Row(id=10), Row(id=11)]
 
 
+def test_clone_missing_source_does_not_create_state(spark, semantic_table, tmp_path):
+    name, _path = semantic_table
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # noqa: S608
+    missing = tmp_path / "missing"
+    dest = tmp_path / "destination"
+    before = _tree(tmp_path)
+    with pytest.raises(
+        Exception,
+        match=r"(?i)(invalid table location|no commit files|not.*delta|not found|does not exist)",
+    ):
+        spark.sql(f"CREATE TABLE delta.`{dest}` SHALLOW CLONE delta.`{missing}`").collect()
+    assert _tree(tmp_path) == before
+    assert not missing.exists()
+    assert not dest.exists()
+    assert spark.table(name).collect() == [Row(id=1, part="a")]
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -303,7 +320,6 @@ def test_historical_clone_protects_both_tables(spark, semantic_table, tmp_path, 
         pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
         pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
         pytest.param("ALTER TABLE {target} DROP FEATURE deletionVectors", id="drop-feature"),
-        pytest.param("CREATE TABLE {dest} SHALLOW CLONE {target}", id="clone"),
         pytest.param("CONVERT TO DELTA parquet.`{missing}`", id="convert"),
     ],
 )
@@ -311,13 +327,11 @@ def test_unsupported_native_missing_target_does_not_create_state(spark, semantic
     name, _path = semantic_table
     spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # noqa: S608
     missing = tmp_path / "missing"
-    dest = tmp_path / "destination"
     before = _tree(tmp_path)
     with pytest.raises(Exception, match=_NATIVE_REJECTION):
-        spark.sql(command.format(target=f"delta.`{missing}`", dest=f"delta.`{dest}`", missing=missing)).collect()
+        spark.sql(command.format(target=f"delta.`{missing}`", missing=missing)).collect()
     assert _tree(tmp_path) == before
     assert not missing.exists()
-    assert not dest.exists()
     assert spark.table(name).collect() == [Row(id=1, part="a")]
 
 

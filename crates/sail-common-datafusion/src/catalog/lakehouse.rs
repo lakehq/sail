@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::delta::DeltaCatalogState;
+
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CatalogProviderId(pub String);
 
@@ -224,7 +226,7 @@ pub enum LocationPolicyDecision {
     Unknown,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct LakehouseExecutionContext {
     pub catalog_provider_id: CatalogProviderId,
     pub catalog_table: Vec<String>,
@@ -241,6 +243,56 @@ pub struct LakehouseExecutionContext {
     pub cross_format: Option<CrossFormatMetadata>,
     pub governance: Option<GovernanceContext>,
     pub capability_fingerprint: CapabilityFingerprint,
+    /// What the catalog told about a Delta table whose commits it may ratify. It is not
+    /// part of the stable table binding, since it is the state of the table when the
+    /// table was resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<DeltaCatalogState>,
+}
+
+// The context is shown in query plans, where the state of a Delta table in its catalog is
+// shown only for a table that has one.
+impl std::fmt::Debug for LakehouseExecutionContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            catalog_provider_id,
+            catalog_table,
+            table_identity,
+            operation,
+            format,
+            authority,
+            pointer,
+            commit,
+            scan,
+            access_session,
+            rest_session,
+            versioned_catalog,
+            cross_format,
+            governance,
+            capability_fingerprint,
+            delta,
+        } = self;
+        let mut out = f.debug_struct("LakehouseExecutionContext");
+        out.field("catalog_provider_id", catalog_provider_id)
+            .field("catalog_table", catalog_table)
+            .field("table_identity", table_identity)
+            .field("operation", operation)
+            .field("format", format)
+            .field("authority", authority)
+            .field("pointer", pointer)
+            .field("commit", commit)
+            .field("scan", scan)
+            .field("access_session", access_session)
+            .field("rest_session", rest_session)
+            .field("versioned_catalog", versioned_catalog)
+            .field("cross_format", cross_format)
+            .field("governance", governance)
+            .field("capability_fingerprint", capability_fingerprint);
+        if let Some(delta) = delta {
+            out.field("delta", delta);
+        }
+        out.finish()
+    }
 }
 
 /// Stable catalog/table binding captured in a logical plan.
@@ -347,6 +399,7 @@ impl LakehouseExecutionContext {
             cross_format: None,
             governance: None,
             capability_fingerprint: CapabilityFingerprint(fingerprint),
+            delta: None,
         }
     }
 
@@ -432,5 +485,39 @@ mod tests {
         assert_eq!(session.scan_planning_mode, None);
         assert_eq!(session.storage_credential_count, 0);
         assert!(!session.remote_signing_enabled);
+    }
+
+    #[test]
+    fn execution_context_round_trips_serde_equality_and_hash() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let context = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("catalog".to_string()),
+            vec!["catalog".to_string(), "ns".to_string(), "tbl".to_string()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some("s3://bucket/ns/tbl".to_string()),
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::IcebergRest,
+                commit: CommitAuthority::IcebergRestCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+
+        let json = serde_json::to_string(&context).unwrap();
+        let decoded: LakehouseExecutionContext = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, context);
+
+        let hash_of = |value: &LakehouseExecutionContext| {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash_of(&decoded), hash_of(&context));
     }
 }

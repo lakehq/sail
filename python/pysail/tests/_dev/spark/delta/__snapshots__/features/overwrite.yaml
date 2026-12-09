@@ -5,6 +5,7 @@ data:
   clientVersion: sail-delta-lake.x.x.x
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
+  isolationLevel: Serializable
   operation: WRITE
   operationMetrics:
     executionTimeMs: <time_ms>
@@ -22,6 +23,7 @@ data:
   operationParameters:
     mode: Overwrite
     predicate: 'id >= CAST ( 0 AS BIGINT ) '
+  readVersion: 1
   timestamp: <timestamp>
 ---
 name: "test_conditional_overwrite_keeps_nonmatching_rows_replace_where"
@@ -29,6 +31,7 @@ data:
   clientVersion: sail-delta-lake.x.x.x
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
+  isolationLevel: Serializable
   operation: WRITE
   operationMetrics:
     executionTimeMs: <time_ms>
@@ -46,6 +49,7 @@ data:
   operationParameters:
     mode: Overwrite
     predicate: 'category = ''A'' '
+  readVersion: 1
   timestamp: <timestamp>
 ---
 name: "test_explain_plan_for_conditional_overwrite_replace_where_category__a"

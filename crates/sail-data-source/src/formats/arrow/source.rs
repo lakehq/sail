@@ -325,6 +325,10 @@ impl ArrowSource {
     pub fn field_matching(&self) -> StructFieldMatching {
         self.field_matching
     }
+
+    pub fn is_stream(&self) -> bool {
+        matches!(self.format, ArrowFormat::Stream)
+    }
 }
 
 impl FileSource for ArrowSource {

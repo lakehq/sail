@@ -14,7 +14,7 @@ to use this environment (`.venvs/default`) for Python development.
 
 ::: info
 
-1. Sail's Hatch environments use `uv` as the package installer for both local development and CI.
+1. The Hatch environments for Sail use `uv` as the package installer for both local development and CI.
    For custom package indexes or mirrors, configure `uv` using `UV_INDEX_URL` or its
    [configuration files](https://docs.astral.sh/uv/configuration/files/).
    `uv` does not read pip-specific settings such as `PIP_INDEX_URL` or `pip.conf`.

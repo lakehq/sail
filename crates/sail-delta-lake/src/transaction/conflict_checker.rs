@@ -13,11 +13,13 @@ use bytes::Bytes;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Expr;
 
+use super::clustering::{self, ClusteringCommitPlan};
+use super::effective_protocol_and_metadata_for_commit;
 use crate::delta_log::{LogStore, get_actions};
 use crate::spec::{
-    Action, Add, CommitAction, CommitConflictError, CommitInfo, DeltaError, DeltaOperation,
-    DeltaResult, IsolationLevel, LogicalFileKey, Protocol, Remove, SaveMode, Transaction,
-    logical_file_key,
+    Action, Add, CLUSTERING_DOMAIN_NAME, CommitAction, CommitConflictError, CommitInfo, DeltaError,
+    DeltaOperation, DeltaResult, ExistingClusteringContext, IsolationLevel, LogicalFileKey,
+    Protocol, Remove, SaveMode, TableFeature, Transaction, logical_file_key,
 };
 use crate::table::DeltaSnapshot;
 use crate::transaction::PROTOCOL;
@@ -47,8 +49,12 @@ pub enum CommitReadScope {
 
 impl CommitReadScope {
     /// Infer the default read scope from the transaction's actions and operation.
-    pub fn infer(actions: &[CommitAction], operation: &DeltaOperation) -> Self {
-        if crate::transaction::CommitData::is_blind_append(actions, operation) {
+    pub fn infer(
+        actions: &[CommitAction],
+        operation: &DeltaOperation,
+        reads_target_table: bool,
+    ) -> Self {
+        if crate::transaction::CommitData::is_blind_append(actions, operation, reads_target_table) {
             return Self::None;
         }
         match operation {
@@ -81,7 +87,13 @@ impl CommitReadScope {
                 mode: SaveMode::Append | SaveMode::Ignore | SaveMode::ErrorIfExists,
                 predicate: None,
                 ..
-            } => Self::None,
+            } => {
+                if reads_target_table {
+                    Self::WholeTable
+                } else {
+                    Self::None
+                }
+            }
             _ if operation.read_whole_table() => Self::WholeTable,
             _ => match operation.read_predicate() {
                 Some(predicate) => Self::Predicate(predicate),
@@ -109,12 +121,13 @@ impl WinningCommitSummary {
 
         let commit_log_bytes = log_store.read_commit_entry(winning_commit_version).await?;
         match commit_log_bytes {
-            Some(bytes) => Self::from_bytes(winning_commit_version, &bytes),
+            Some(bytes) => Self::try_from_bytes(winning_commit_version, &bytes),
             None => Err(DeltaError::MissingVersion),
         }
     }
 
-    pub fn from_bytes(winning_commit_version: i64, bytes: &Bytes) -> DeltaResult<Self> {
+    /// Creates the summary from the content of the commit file of the winning commit.
+    pub fn try_from_bytes(winning_commit_version: i64, bytes: &Bytes) -> DeltaResult<Self> {
         let actions = get_actions(winning_commit_version, bytes)?;
         let commit_info = actions.iter().find_map(|action| match action {
             Action::CommitInfo(info) => Some(info.clone()),
@@ -232,6 +245,8 @@ impl<'a> ResolvedReadScope<'a> {
 /// across multiple intervening commits avoids redundant SQL parsing, snapshot scans, and allocations.
 pub(crate) struct PreparedConflictChecker<'a> {
     read_snapshot: &'a DeltaSnapshot,
+    actions: &'a [CommitAction],
+    operation: Option<&'a DeltaOperation>,
     isolation_level: IsolationLevel,
     metadata_changed: bool,
     has_protocol_action: bool,
@@ -246,7 +261,7 @@ impl<'a> PreparedConflictChecker<'a> {
         read_snapshot: &'a DeltaSnapshot,
         actions: &'a [CommitAction],
         read_scope: &'a CommitReadScope,
-        operation: Option<&DeltaOperation>,
+        operation: Option<&'a DeltaOperation>,
     ) -> Self {
         let table_isolation_level = read_snapshot.table_properties().isolation_level();
         let isolation_level = operation
@@ -283,6 +298,8 @@ impl<'a> PreparedConflictChecker<'a> {
 
         Self {
             read_snapshot,
+            actions,
+            operation,
             isolation_level,
             metadata_changed,
             has_protocol_action,
@@ -319,14 +336,10 @@ impl<'a> PreparedConflictChecker<'a> {
             if let Err(err) = PROTOCOL.can_write_to_protocol(p) {
                 return Err(CommitConflictError::ProtocolChanged(err.to_string()));
             }
-            let (win_read, curr_read) = (
-                p.min_reader_version(),
-                read_protocol.min_reader_version(),
-            );
-            let (win_write, curr_write) = (
-                p.min_writer_version(),
-                read_protocol.min_writer_version(),
-            );
+            let (win_read, curr_read) =
+                (p.min_reader_version(), read_protocol.min_reader_version());
+            let (win_write, curr_write) =
+                (p.min_writer_version(), read_protocol.min_writer_version());
             if curr_read < win_read || curr_write < win_write {
                 return Err(CommitConflictError::ProtocolChanged(format!(
                     "required read/write {win_read}/{win_write}, current read/write {curr_read}/{curr_write}"
@@ -358,19 +371,114 @@ impl<'a> PreparedConflictChecker<'a> {
         &self,
         winning: &WinningCommitSummary,
     ) -> Result<(), CommitConflictError> {
-        if self.txn_domains.is_empty() {
+        let mut winning_has_clustering = false;
+        for domain in winning.domain_metadata_domains() {
+            if self.txn_domains.contains(domain) {
+                return Err(CommitConflictError::ConcurrentDomainMetadata(
+                    domain.to_owned(),
+                ));
+            }
+            if domain == CLUSTERING_DOMAIN_NAME {
+                winning_has_clustering = true;
+            }
+        }
+
+        if winning_has_clustering {
+            self.check_clustering_domain_metadata_conflict(winning)?;
+        }
+
+        Ok(())
+    }
+
+    fn check_clustering_domain_metadata_conflict(
+        &self,
+        winning: &WinningCommitSummary,
+    ) -> Result<(), CommitConflictError> {
+        let read_snapshot = self.read_snapshot;
+        let Some((protocol, metadata)) =
+            effective_protocol_and_metadata_for_commit(self.actions, Some(read_snapshot))
+        else {
             return Ok(());
+        };
+        let is_clustered = read_snapshot
+            .protocol()
+            .supports_writer_feature(&TableFeature::Clustering)
+            || protocol.supports_writer_feature(&TableFeature::Clustering);
+        let local_adds_files_to_clustered_table = is_clustered
+            && self
+                .actions
+                .iter()
+                .any(|action| matches!(action, CommitAction::Add(_)));
+        if local_adds_files_to_clustered_table {
+            return Err(CommitConflictError::ConcurrentDomainMetadata(
+                CLUSTERING_DOMAIN_NAME.to_string(),
+            ));
         }
-        if let Some(domain) = winning
-            .domain_metadata_domains()
-            .find(|domain| self.txn_domains.contains(domain))
-        {
-            Err(CommitConflictError::ConcurrentDomainMetadata(
-                domain.to_owned(),
-            ))
-        } else {
-            Ok(())
+
+        let Some(operation) = self.operation else {
+            return Ok(());
+        };
+        if is_clustered && matches!(operation, DeltaOperation::Create { .. }) {
+            return Err(CommitConflictError::ConcurrentDomainMetadata(
+                CLUSTERING_DOMAIN_NAME.to_string(),
+            ));
         }
+        let Ok(schema) = metadata.parse_schema() else {
+            return Err(CommitConflictError::ConcurrentDomainMetadata(
+                CLUSTERING_DOMAIN_NAME.to_string(),
+            ));
+        };
+        let existing_schema = read_snapshot.metadata().parse_schema().ok();
+        let existing_mode = read_snapshot.effective_column_mapping_mode();
+        let check_plan = |ctx: &ExistingClusteringContext<'_>| {
+            if matches!(
+                clustering::plan_clustering_commit(
+                    Some(ctx),
+                    self.actions,
+                    protocol,
+                    metadata,
+                    &schema,
+                    operation,
+                ),
+                Ok(ClusteringCommitPlan::KeepExisting)
+            ) {
+                Ok(())
+            } else {
+                Err(CommitConflictError::ConcurrentDomainMetadata(
+                    CLUSTERING_DOMAIN_NAME.to_string(),
+                ))
+            }
+        };
+
+        let read_ctx = ExistingClusteringContext {
+            protocol: read_snapshot.protocol(),
+            domain_metadata: read_snapshot.domain_metadata(),
+            schema: existing_schema.as_ref().map(|s| (s, existing_mode)),
+        };
+        check_plan(&read_ctx)?;
+
+        let mut post_winning_domains = read_snapshot.domain_metadata().clone();
+        for action in &winning.actions {
+            if let Action::DomainMetadata(domain) = action
+                && domain.domain == CLUSTERING_DOMAIN_NAME
+            {
+                if domain.removed {
+                    post_winning_domains.remove(&domain.domain);
+                } else {
+                    post_winning_domains.insert(domain.domain.clone(), domain.clone());
+                }
+            }
+        }
+        let winning_protocol = winning
+            .protocols()
+            .last()
+            .unwrap_or_else(|| read_snapshot.protocol());
+        let winning_ctx = ExistingClusteringContext {
+            protocol: winning_protocol,
+            domain_metadata: &post_winning_domains,
+            schema: existing_schema.as_ref().map(|s| (s, existing_mode)),
+        };
+        check_plan(&winning_ctx)
     }
 
     fn check_app_transaction_conflicts(
@@ -726,7 +834,10 @@ mod tests {
         let scope = CommitReadScope::None;
         let checker = PreparedConflictChecker::new(&snapshot, &current_actions, &scope, None);
 
-        let winning = winning_summary(vec![Action::Protocol(Protocol::new(1, 5, None, None))], false);
+        let winning = winning_summary(
+            vec![Action::Protocol(Protocol::new(1, 5, None, None))],
+            false,
+        );
         assert!(matches!(
             checker.check_winning_commit(&winning),
             Err(CommitConflictError::ProtocolChanged(_))
@@ -844,7 +955,11 @@ mod tests {
 
             // 4. Disjoint delete on p=2 -> always OK!
             let win_delete_p2 = winning_summary(
-                vec![Action::Remove(test_remove("p=2/f2.parquet", Some("2"), true))],
+                vec![Action::Remove(test_remove(
+                    "p=2/f2.parquet",
+                    Some("2"),
+                    true,
+                ))],
                 false,
             );
             assert!(
@@ -854,15 +969,17 @@ mod tests {
 
             // 5. Overlapping delete on p=1 (same file) -> always conflicts!
             let win_delete_p1 = winning_summary(
-                vec![Action::Remove(test_remove("p=1/f1.parquet", Some("1"), true))],
+                vec![Action::Remove(test_remove(
+                    "p=1/f1.parquet",
+                    Some("1"),
+                    true,
+                ))],
                 false,
             );
             assert!(matches!(
                 checker.check_winning_commit(&win_delete_p1),
-                Err(
-                    CommitConflictError::ConcurrentDeleteRead
-                        | CommitConflictError::ConcurrentDeleteDelete
-                )
+                Err(CommitConflictError::ConcurrentDeleteRead
+                    | CommitConflictError::ConcurrentDeleteDelete)
             ));
         }
     }
