@@ -151,3 +151,32 @@ def test_column_mapping_overwrite_preserves_custom_metadata(spark, tmp_path: Pat
     assert "SPARK::metadata::json" not in id_meta_new
     user_comment = id_meta_new.get("user.comment")
     assert user_comment == "keep-me"
+
+
+def test_unmapped_target_strips_nested_column_mapping_metadata(spark, tmp_path: Path):
+    """Ensure column-mapping keys inside Spark field metadata do not leak into unmapped targets."""
+
+    target = tmp_path / "delta_unmapped_target"
+    schema = StructType(
+        [
+            StructField(
+                "id",
+                IntegerType(),
+                True,
+                metadata={
+                    "delta.columnMapping.id": 1,
+                    "delta.columnMapping.physicalName": "col-never-written",
+                    "user.label": "preserved",
+                },
+            )
+        ]
+    )
+    df = spark.createDataFrame([Row(id=42)], schema=schema)
+    df.write.format("delta").mode("overwrite").save(str(target))
+
+    metadata = _latest_metadata(target)
+    field_meta = _field_metadata(_schema_json(metadata), "id")
+    assert "delta.columnMapping.id" not in field_meta
+    assert "delta.columnMapping.physicalName" not in field_meta
+    assert field_meta.get("user.label") == "preserved"
+    assert [tuple(r) for r in spark.read.format("delta").load(str(target)).collect()] == [(42,)]

@@ -118,7 +118,7 @@ impl DataSource for DeltaLakeSource {
             bucket_by: _,
             sort_order: _,
             options,
-            read_case_sensitive: _,
+            read_case_sensitive,
             snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
@@ -128,6 +128,7 @@ impl DataSource for DeltaLakeSource {
             table_url,
             schema,
             options,
+            read_case_sensitive,
             lakehouse_table,
             snapshot_pins.as_deref(),
         )
@@ -144,7 +145,7 @@ impl DataSource for DeltaLakeSource {
             bucket_by: _,
             sort_order: _,
             options,
-            read_case_sensitive: _,
+            read_case_sensitive,
             snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
@@ -154,6 +155,7 @@ impl DataSource for DeltaLakeSource {
             table_url,
             schema,
             options,
+            read_case_sensitive,
             lakehouse_table,
             snapshot_pins.as_deref(),
         )
@@ -373,7 +375,7 @@ impl LakeSource for DeltaLakeSource {
             bucket_by: _,
             sort_order: _,
             options,
-            read_case_sensitive: _,
+            read_case_sensitive,
             snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
@@ -383,6 +385,7 @@ impl LakeSource for DeltaLakeSource {
             table_url,
             schema,
             options,
+            read_case_sensitive,
             lakehouse_table,
             snapshot_pins.as_deref(),
         )
