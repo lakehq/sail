@@ -381,4 +381,61 @@ mod tests {
         .map_err(|err| DeltaError::Transaction(TransactionError::CommitConflict(err)))?;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn overwrite_clustering_update_conflicts_with_concurrent_append() -> DeltaResult<()> {
+        let protocol = clustered_protocol();
+        let metadata = make_metadata(
+            vec![StructField::nullable("id", DataType::INTEGER)],
+            vec![],
+            HashMap::new(),
+        )?;
+        let snapshot = snapshot_from_actions(&[
+            CommitAction::Protocol(protocol),
+            CommitAction::Metadata(metadata),
+        ])
+        .await?;
+
+        let overwrite_operation = insert_overwrite_op();
+        assert!(!overwrite_operation.read_whole_table());
+
+        let overwrite_actions = vec![CommitAction::DomainMetadata(DomainMetadata {
+            domain: CLUSTERING_DOMAIN_NAME.to_string(),
+            configuration: r#"{"clusteringColumns":[["id"]]}"#.to_string(),
+            removed: false,
+        })];
+        let overwrite_txn = TransactionInfo::try_new(
+            &snapshot,
+            &overwrite_actions,
+            overwrite_operation.read_whole_table(),
+        )?;
+
+        let concurrent_append = WinningCommitSummary {
+            actions: vec![Action::Add(Add {
+                path: "concurrent.parquet".to_string(),
+                size: 128,
+                modification_time: 1,
+                data_change: true,
+                ..Default::default()
+            })],
+            commit_info: Some(crate::spec::CommitInfo {
+                is_blind_append: Some(true),
+                ..Default::default()
+            }),
+        };
+
+        let err = ConflictChecker::new(
+            &overwrite_txn,
+            concurrent_append,
+            Some(&overwrite_operation),
+        )
+        .check_conflicts()
+        .err()
+        .ok_or_else(|| DeltaError::generic("expected ConcurrentAppend error"))?;
+        assert!(
+            matches!(err, CommitConflictError::ConcurrentAppend),
+            "{err:?}"
+        );
+        Ok(())
+    }
 }

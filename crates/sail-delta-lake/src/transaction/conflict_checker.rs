@@ -486,16 +486,23 @@ impl<'a, 'b> ConflictChecker<'a, 'b> {
     fn check_for_added_files_that_should_have_been_read_by_current_txn(
         &self,
     ) -> Result<(), CommitConflictError> {
-        // Changing clustering columns requires all table files to have statistics for the new
-        // clustering columns, so any concurrent file addition (including blind appends under
-        // WriteSerializable or SnapshotIsolation) must conflict rather than bypass validation.
-        if matches!(
+        // Changing clustering columns (whether via ALTER TABLE CLUSTER BY or an overwrite/replace
+        // emitting explicit nonempty `delta.clustering` domain metadata) requires all table files
+        // to have statistics for the new clustering columns, so any concurrent file addition
+        // (including blind appends under WriteSerializable or SnapshotIsolation) must conflict.
+        let sets_nonempty_clustering_columns = matches!(
             self.operation,
             Some(DeltaOperation::ClusterBy {
                 new_clustering_columns,
                 ..
             }) if !new_clustering_columns.is_empty()
-        ) && !self.winning_commit_summary.added_files().is_empty()
+        )
+            || super::clustering::clustering_columns_from_actions(self.txn_info.actions)
+                .map_err(|source| CommitConflictError::CorruptedState {
+                    source: Box::new(source),
+                })?
+                .is_some_and(|cols| !cols.is_empty());
+        if sets_nonempty_clustering_columns && !self.winning_commit_summary.added_files().is_empty()
         {
             return Err(CommitConflictError::ConcurrentAppend);
         }
