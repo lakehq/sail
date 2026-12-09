@@ -335,9 +335,13 @@ impl StatisticsProvider for AggregateStatisticsProvider {
 }
 
 /// Completes `HashJoinExec` statistics by:
-/// 1. Applying a conservative selectivity factor when the join carries a
+/// 1. Flooring inexact `LeftAnti` / `RightAnti` row estimates at a conservative
+///    fraction of the outer side (`ANTI_JOIN_MIN_SELECTIVITY`) so DataFusion's
+///    `outer_rows.saturating_sub(semi)` cannot collapse to `0` and trigger
+///    `CollectLeft` broadcasts on large tables.
+/// 2. Applying a conservative selectivity factor when the join carries a
 ///    residual non-equi `filter`, which DataFusion's built-in estimator ignores.
-/// 2. Computing `total_byte_size` from child byte widths and output schema
+/// 3. Computing `total_byte_size` from child byte widths and output schema
 ///    width when DataFusion leaves `total_byte_size` as [`Precision::Absent`],
 ///    so `JoinSelection` compares byte sizes consistently and uses the
 ///    byte-based `CollectLeft` threshold rather than falling back to the
