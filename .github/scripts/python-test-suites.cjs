@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const CHECKLIST_MARKER = "<!-- python-test-selection -->";
+const OPT_IN_SUITES = new Set(["slow", "tpch", "tpcds"]);
 
 function resolveSuiteChoices(suites, event, overrides) {
   if (!["pull_request", "push", "schedule"].includes(event)) {
@@ -14,7 +15,7 @@ function resolveSuiteChoices(suites, event, overrides) {
       }
       return (
         event === "schedule" ||
-        (name !== "slow" && !name.startsWith("integration-"))
+        (!OPT_IN_SUITES.has(name) && !name.startsWith("integration-"))
       );
     })
     .map(({ name }) => name);

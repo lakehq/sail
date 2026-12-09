@@ -26,11 +26,10 @@ SPARSE_CHECK_MIN_LOGICAL_BYTES = 16 * 1024 * 1024
 EPOCH_DATE = datetime.date(1970, 1, 1)
 
 SPARSE_DATA_DIR = Path(__file__).resolve().parent / "data"
-DEFAULT_SF3000_METADATA_YAML = SPARSE_DATA_DIR / "tpcds_sf3000_metadata.yaml"
 
 
-def sparse_metadata_yaml_path(scale_factor: int) -> Path:
-    return SPARSE_DATA_DIR / f"tpcds_sf{scale_factor}_metadata.yaml"
+def sparse_metadata_yaml_path(benchmark: str, scale_factor: int) -> Path:
+    return SPARSE_DATA_DIR / f"{benchmark}_sf{scale_factor}_metadata.yaml"
 
 
 _FILE_GROUPS_RE = re.compile(r"file_groups=\{(\d+\s+groups?):\s*(\[.*?\])\}(?=,|\s|$)")
@@ -92,7 +91,7 @@ class SparseFileUnsupportedError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class SparseTpcdsDataset:
+class SparseDataset:
     scale_factor: float
     directory: Path
     tables: tuple[str, ...]
@@ -546,7 +545,7 @@ def synthesize_parquet_footer(table_spec: dict[str, Any], *, compression: str = 
 
     # FileMetaData field 6: created_by
     buf.extend(_field_header(_FT_BINARY, 6, 5))
-    buf.extend(_binary(b"sail-tpcds-sparse-synthesizer"))
+    buf.extend(_binary(b"sail-tpc-sparse-synthesizer"))
 
     # FileMetaData field 7: column_orders (TypeDefinedOrder per leaf column)
     buf.extend(_field_header(_FT_LIST, 7, 6))
@@ -626,24 +625,40 @@ def _write_sparse_parquet_file(path: Path, *, footer_offset: int, footer: bytes)
         raise
 
 
-def load_sparse_tpcds_catalog(metadata_yaml_path: Path = DEFAULT_SF3000_METADATA_YAML) -> dict[str, Any]:
+def load_sparse_catalog(metadata_yaml_path: Path) -> dict[str, Any]:
     """Load the human-readable YAML metadata catalog using the fastest available SafeLoader."""
     loader_cls = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     with metadata_yaml_path.open("r", encoding="utf-8") as f:
         data = yaml.load(f, Loader=loader_cls)  # noqa: S506
     if not isinstance(data, dict) or "tables" not in data:
-        msg = f"Invalid sparse TPC-DS metadata catalog: {metadata_yaml_path}"
+        msg = f"Invalid sparse TPC metadata catalog: {metadata_yaml_path}"
         raise ValueError(msg)
     return data
 
 
-def materialize_sparse_tpcds_dataset(
+def _probe_sparse_file_support(output_dir: Path) -> None:
+    """Verify sparse-file support with a small probe before materializing large files."""
+    probe_path = output_dir / ".sparse_probe"
+    try:
+        with probe_path.open("wb") as f:
+            if sys.platform == "win32":
+                _mark_windows_handle_sparse(f)
+            f.write(PARQUET_MAGIC)
+            f.seek(SPARSE_CHECK_MIN_LOGICAL_BYTES)
+            f.write(PARQUET_MAGIC)
+        _verify_sparse_parquet_stat(probe_path, logical_bytes=SPARSE_CHECK_MIN_LOGICAL_BYTES + len(PARQUET_MAGIC))
+    finally:
+        probe_path.unlink(missing_ok=True)
+
+
+def materialize_sparse_dataset(
     output_dir: Path,
-    metadata_yaml_path: Path = DEFAULT_SF3000_METADATA_YAML,
-) -> SparseTpcdsDataset:
-    """Synthesize sparse footer-only TPC-DS Parquet files from a human-readable YAML catalog."""
+    metadata_yaml_path: Path,
+) -> SparseDataset:
+    """Synthesize sparse footer-only TPC Parquet files from a human-readable YAML catalog."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    catalog = load_sparse_tpcds_catalog(metadata_yaml_path)
+    _probe_sparse_file_support(output_dir)
+    catalog = load_sparse_catalog(metadata_yaml_path)
     compression = str(catalog.get("compression", "ZSTD"))
 
     table_names: list[str] = []
@@ -653,16 +668,16 @@ def materialize_sparse_tpcds_dataset(
         _write_sparse_parquet_file(out_file, footer_offset=footer_offset, footer=footer_bytes)
         table_names.append(str(table_name))
 
-    return SparseTpcdsDataset(
+    return SparseDataset(
         scale_factor=float(catalog["scale_factor"]),
         directory=output_dir,
         tables=tuple(table_names),
     )
 
 
-def read_tpcds_sql_statements(query: str) -> list[str]:
-    """Read non-empty SQL statements for a TPC-DS query (e.g. 'q1'..'q99')."""
-    queries_dir = Path(pysail.__file__).resolve().parent / "data" / "tpcds" / "queries"
+def read_tpc_sql_statements(benchmark: str, query: str) -> list[str]:
+    """Read non-empty SQL statements for a TPC-H or TPC-DS query (e.g. 'q1')."""
+    queries_dir = Path(pysail.__file__).resolve().parent / "data" / benchmark / "queries"
     sql_text = (queries_dir / f"{query}.sql").read_text(encoding="utf-8")
     statements: list[str] = []
     for raw_stmt in sql_text.split(";"):
@@ -671,6 +686,8 @@ def read_tpcds_sql_statements(query: str) -> list[str]:
             continue
         has_sql = any(line.strip() and not line.lstrip().startswith("--") for line in stmt.splitlines())
         if has_sql:
+            if benchmark == "tpch":
+                stmt = stmt.replace("create view", "create temp view")
             statements.append(stmt)
     return statements
 

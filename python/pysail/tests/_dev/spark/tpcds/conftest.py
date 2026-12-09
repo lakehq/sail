@@ -6,11 +6,11 @@ import contextlib
 
 import pytest
 
-from pysail.testing._dev.spark.tpcds import (
+from pysail.testing._dev.spark.tpc import (
     SparseFileUnsupportedError,
     format_sparse_plan_snapshot,
-    materialize_sparse_tpcds_dataset,
-    read_tpcds_sql_statements,
+    materialize_sparse_dataset,
+    read_tpc_sql_statements,
     sparse_metadata_yaml_path,
 )
 from pysail.testing.spark.session import spark_connect_server
@@ -38,7 +38,7 @@ def remote():
 def sparse_tpcds_views(spark, tmp_path_factory, scale_factor: int):
     data_dir = tmp_path_factory.mktemp(f"tpcds_sf{scale_factor}_sparse")
     try:
-        dataset = materialize_sparse_tpcds_dataset(data_dir, sparse_metadata_yaml_path(scale_factor))
+        dataset = materialize_sparse_dataset(data_dir, sparse_metadata_yaml_path("tpcds", scale_factor))
     except SparseFileUnsupportedError as err:
         pytest.skip(str(err))
 
@@ -53,7 +53,7 @@ def sparse_tpcds_views(spark, tmp_path_factory, scale_factor: int):
 
 
 def assert_tpcds_query_plan_matches_snapshot(spark, query: str, snapshot) -> None:
-    for sql in read_tpcds_sql_statements(query):
+    for sql in read_tpc_sql_statements("tpcds", query):
         raw_plan = spark.sql(sql)._explain_string()  # noqa: SLF001
         assert "Physical plan error" not in raw_plan
         assert format_sparse_plan_snapshot(raw_plan) == snapshot
