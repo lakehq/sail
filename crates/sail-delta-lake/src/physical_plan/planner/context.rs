@@ -358,14 +358,21 @@ impl<'a> PlannerContext<'a> {
             crate::transaction::PROTOCOL
                 .can_write_to_protocol(protocol)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let has_explicit_clustering = context
+                .commit_context
+                .domain_metadata_actions
+                .iter()
+                .any(|dm| dm.domain == crate::clustering::CLUSTERING_DOMAIN_NAME);
+            let allow_enable_clustering = has_explicit_clustering
+                || context
+                    .operation
+                    .as_ref()
+                    .is_some_and(crate::spec::DeltaOperation::is_table_replace);
             crate::transaction::clustering::validate_clustering_write_target(
                 self.table_snapshot().map(|snapshot| snapshot.protocol()),
                 protocol,
                 effective_metadata,
-                context
-                    .operation
-                    .as_ref()
-                    .is_some_and(crate::spec::DeltaOperation::is_table_replace),
+                allow_enable_clustering,
             )
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         }

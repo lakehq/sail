@@ -37,6 +37,10 @@ impl HilbertKeyExpr {
         }
         Ok(Self { column_paths })
     }
+
+    pub fn column_paths(&self) -> &[Vec<String>] {
+        &self.column_paths
+    }
 }
 
 impl fmt::Display for HilbertKeyExpr {
@@ -408,6 +412,8 @@ pub fn coords_to_hilbert_bytes(coords: &[u64]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    #![expect(clippy::unwrap_used, clippy::panic)]
+
     use datafusion::arrow::array::FixedSizeBinaryArray;
     use datafusion::arrow::datatypes::{Field, Fields};
 
@@ -439,7 +445,10 @@ mod tests {
             let (x1, y1) = window[0].1;
             let (x2, y2) = window[1].1;
             let dist = x1.abs_diff(x2) + y1.abs_diff(y2);
-            assert_eq!(dist, 1, "expected adjacent points, got ({x1},{y1}) -> ({x2},{y2})");
+            assert_eq!(
+                dist, 1,
+                "expected adjacent points, got ({x1},{y1}) -> ({x2},{y2})"
+            );
         }
     }
 
@@ -469,15 +478,28 @@ mod tests {
 
     #[test]
     fn sortable_u64_preserves_order_across_types() {
-        let ints = Int64Array::from(vec![Some(i64::MIN), Some(-1), Some(0), Some(1), Some(i64::MAX)]);
+        let ints = Int64Array::from(vec![
+            Some(i64::MIN),
+            Some(-1),
+            Some(0),
+            Some(1),
+            Some(i64::MAX),
+        ]);
         let mapped = array_to_sortable_u64(&ints).unwrap();
         assert!(mapped.windows(2).all(|w| w[0] < w[1]));
 
-        let floats = Float64Array::from(vec![Some(-100.5), Some(-0.0), Some(0.0), Some(1.5), Some(1e30)]);
+        let floats = Float64Array::from(vec![
+            Some(-100.5),
+            Some(-0.0),
+            Some(0.0),
+            Some(1.5),
+            Some(1e30),
+        ]);
         let mapped = array_to_sortable_u64(&floats).unwrap();
         assert!(mapped.windows(2).all(|w| w[0] <= w[1]));
 
-        let strings = StringArray::from(vec![Some(""), Some("a"), Some("ab"), Some("b"), Some("z")]);
+        let strings =
+            StringArray::from(vec![Some(""), Some("a"), Some("ab"), Some("b"), Some("z")]);
         let mapped = array_to_sortable_u64(&strings).unwrap();
         assert!(mapped.windows(2).all(|w| w[0] < w[1]));
     }

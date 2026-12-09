@@ -161,7 +161,16 @@ message ExtendedPhysicalExprNode {
     IcebergPartitionTransformExprNode iceberg_partition_transform = 5;
     SchemaEvolutionDefaultExprNode schema_evolution_default = 6;
     Float16LiteralExprNode float16_literal = 7;
+    HilbertKeyExprNode hilbert_key = 8;
   }
+}
+
+message HilbertKeyExprNode {
+  repeated HilbertColumnPath column_paths = 1;
+}
+
+message HilbertColumnPath {
+  repeated string segments = 1;
 }
 
 message Float16LiteralExprNode {

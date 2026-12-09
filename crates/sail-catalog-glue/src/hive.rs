@@ -872,6 +872,7 @@ mod tests {
             }],
             sort_by: vec![],
             bucket_by: None,
+            cluster_by: None,
             mode: CreateTableMode::CreateOrReplace,
             properties: vec![],
             is_external: true,

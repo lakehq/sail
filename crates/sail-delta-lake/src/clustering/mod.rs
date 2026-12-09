@@ -63,7 +63,9 @@ pub fn is_liquid_clustered(snapshot: &DeltaSnapshot) -> bool {
 }
 
 /// Extracts the physical clustering column paths from a snapshot's `delta.clustering` domain metadata.
-pub fn extract_physical_clustering_columns(snapshot: &DeltaSnapshot) -> DeltaResult<Vec<Vec<String>>> {
+pub fn extract_physical_clustering_columns(
+    snapshot: &DeltaSnapshot,
+) -> DeltaResult<Vec<Vec<String>>> {
     if !is_liquid_clustered(snapshot) {
         return Ok(vec![]);
     }
@@ -75,7 +77,9 @@ pub fn extract_physical_clustering_columns(snapshot: &DeltaSnapshot) -> DeltaRes
 
 /// Extracts the logical clustering column paths from a snapshot, mapping physical names back
 /// to logical names according to the snapshot's column mapping mode.
-pub fn extract_logical_clustering_columns(snapshot: &DeltaSnapshot) -> DeltaResult<Vec<Vec<String>>> {
+pub fn extract_logical_clustering_columns(
+    snapshot: &DeltaSnapshot,
+) -> DeltaResult<Vec<Vec<String>>> {
     let physical_cols = extract_physical_clustering_columns(snapshot)?;
     if physical_cols.is_empty() {
         return Ok(vec![]);
@@ -183,7 +187,9 @@ pub fn resolve_and_validate_clustering_columns(
 
     for logical_path in requested {
         if logical_path.is_empty() {
-            return Err(DeltaError::generic("Clustering column path cannot be empty"));
+            return Err(DeltaError::generic(
+                "Clustering column path cannot be empty",
+            ));
         }
         let (physical_path, leaf_field) =
             resolve_field_path(schema, logical_path, column_mapping_mode, case_sensitive)?;
@@ -255,7 +261,9 @@ fn resolve_field_path<'a>(
         }
     }
 
-    Err(DeltaError::generic("Clustering column path cannot be empty"))
+    Err(DeltaError::generic(
+        "Clustering column path cannot be empty",
+    ))
 }
 
 /// Validates that all active clustering columns still exist in `updated_schema` (used when
@@ -313,11 +321,12 @@ fn physical_path_exists(
 
 #[cfg(test)]
 mod tests {
+    #![expect(clippy::unwrap_used)]
+
     use std::collections::HashMap;
 
-    use crate::spec::{DataType as DeltaDataType, MetadataValue, PrimitiveType};
-
     use super::*;
+    use crate::spec::{DataType as DeltaDataType, MetadataValue, PrimitiveType};
 
     fn sample_schema() -> StructType {
         StructType::try_new(vec![
@@ -388,8 +397,11 @@ mod tests {
             MetadataValue::String("col-phys-1".to_string()),
         );
         let schema = StructType::try_new(vec![
-            StructField::nullable("logical_a", DeltaDataType::Primitive(PrimitiveType::Integer))
-                .with_metadata(metadata),
+            StructField::nullable(
+                "logical_a",
+                DeltaDataType::Primitive(PrimitiveType::Integer),
+            )
+            .with_metadata(metadata),
         ])
         .unwrap();
         let resolved = resolve_and_validate_clustering_columns(

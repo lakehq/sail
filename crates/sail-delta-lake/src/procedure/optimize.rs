@@ -13,9 +13,9 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_expr::expressions::PhysicalSortExpr;
 use datafusion_physical_expr::utils::reassign_expr_columns;
-use datafusion_physical_expr::LexOrdering;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
 use sail_data_source::options::ResolveOptions;
@@ -150,18 +150,20 @@ pub(crate) async fn plan(
             }
         }
         eligible.sort_by(|a, b| a.size.cmp(&b.size).then(a.path.cmp(&b.path)));
-        let should_rewrite = if is_full {
-            !eligible.is_empty()
-        } else {
-            eligible.len() > 1
-                || eligible.first().is_some_and(|file| {
-                    file.deletion_vector.is_some()
-                        || file.clustering_provider.as_deref()
-                            != Some(crate::clustering::LIQUID_CLUSTERING_PROVIDER)
-                })
-        };
-        if should_rewrite {
-            bins.push(eligible);
+        let mut bin = vec![];
+        let mut size = 0_i64;
+        for file in eligible {
+            if size.saturating_add(file.size) > max_size && !bin.is_empty() {
+                retain_clustered_bin(&mut bins, std::mem::take(&mut bin), is_full);
+                size = 0;
+            }
+            size = size
+                .checked_add(file.size)
+                .ok_or_else(|| DeltaError::generic("OPTIMIZE bin size overflow"))?;
+            bin.push(file);
+        }
+        retain_clustered_bin(&mut bins, bin, is_full);
+        if !bins.is_empty() {
             optimized_partitions = 1;
         }
     } else {
@@ -457,7 +459,7 @@ pub(super) async fn finish(
             "inputOtherFiles": {"numFiles": other_files, "size": other_size},
             "inputNumZCubes": if zcube_files > 0 { 1 } else { 0 },
             "mergedFiles": {"numFiles": added.len() as i64, "size": added_size},
-            "numOutputZCubes": if !added.is_empty() { 1 } else { 0 }
+            "numOutputZCubes": if !added.is_empty() { *num_bins as i64 } else { 0 }
         })
     } else {
         Value::Null
@@ -483,6 +485,22 @@ fn retain_bin(bins: &mut Vec<Vec<Add>>, bin: Vec<Add>) {
             .first()
             .is_some_and(|file| file.deletion_vector.is_some())
     {
+        bins.push(bin);
+    }
+}
+
+fn retain_clustered_bin(bins: &mut Vec<Vec<Add>>, bin: Vec<Add>, is_full: bool) {
+    let should_retain = if is_full {
+        !bin.is_empty()
+    } else {
+        bin.len() > 1
+            || bin.first().is_some_and(|file| {
+                file.deletion_vector.is_some()
+                    || file.clustering_provider.as_deref()
+                        != Some(crate::clustering::LIQUID_CLUSTERING_PROVIDER)
+            })
+    };
+    if should_retain {
         bins.push(bin);
     }
 }

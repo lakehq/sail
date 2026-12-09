@@ -31,7 +31,7 @@ pub(crate) async fn alter_clustering(
     use crate::lake_source::merge_protocol_for_upgrade;
     use crate::spec::StructType;
 
-    let table = open_table(ctx, path, lakehouse).await?;
+    let table = open_table_with_files(ctx, path, lakehouse, !columns.is_empty()).await?;
     let snapshot = table
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?
@@ -51,6 +51,10 @@ pub(crate) async fn alter_clustering(
         case_sensitive,
     )
     .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+
+    if !physical_cols.is_empty() {
+        validate_existing_file_stats_for_clustering(&snapshot, &columns, &physical_cols)?;
+    }
 
     let old_clustering_columns = extract_logical_clustering_columns(&snapshot)
         .map_err(|e| DataFusionError::External(Box::new(e)))?
@@ -86,6 +90,65 @@ pub(crate) async fn alter_clustering(
         },
     )
     .await
+}
+
+fn validate_existing_file_stats_for_clustering(
+    snapshot: &DeltaSnapshot,
+    logical_cols: &[Vec<String>],
+    physical_cols: &[Vec<String>],
+) -> Result<()> {
+    use crate::clustering::format_logical_column_path;
+
+    for add in snapshot.adds() {
+        let stats = add
+            .get_stats()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let Some(stats) = stats else {
+            let first = logical_cols
+                .first()
+                .map(|p| format_logical_column_path(p))
+                .unwrap_or_default();
+            return plan_err!(
+                "Cannot cluster by column '{first}': existing file '{}' is missing statistics",
+                add.path
+            );
+        };
+        if stats.num_records == 0 {
+            continue;
+        }
+        for (logical_path, physical_path) in logical_cols.iter().zip(physical_cols.iter()) {
+            let Some((first_seg, rest)) = physical_path.split_first() else {
+                continue;
+            };
+            let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+            let has_min = stats
+                .min_values
+                .get(first_seg)
+                .and_then(|v| v.get_path(&rest_refs))
+                .and_then(|v| v.as_value())
+                .is_some();
+            let has_max = stats
+                .max_values
+                .get(first_seg)
+                .and_then(|v| v.get_path(&rest_refs))
+                .and_then(|v| v.as_value())
+                .is_some();
+            let all_null = stats
+                .null_count
+                .get(first_seg)
+                .and_then(|v| v.get_path(&rest_refs))
+                .and_then(|v| v.as_value())
+                == Some(stats.num_records);
+            if !(has_min && has_max) && !all_null {
+                return plan_err!(
+                    "Cannot cluster by column '{}': existing file '{}' is missing statistics for this column",
+                    format_logical_column_path(logical_path),
+                    add.path
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn drop_check_constraint(
@@ -816,6 +879,18 @@ pub(crate) async fn open_table<C>(
 where
     C: SessionExtensionAccessor + ?Sized,
 {
+    open_table_with_files(ctx, path, lakehouse, false).await
+}
+
+async fn open_table_with_files<C>(
+    ctx: &C,
+    path: &str,
+    lakehouse: Option<&LakehouseExecutionContext>,
+    require_files: bool,
+) -> Result<DeltaTable>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
     let url = if lakehouse.is_some() {
         crate::lake_source::parse_location_to_url(path)?
     } else {
@@ -825,7 +900,7 @@ where
     let log_store = create_logstore_with_object_store(store, url.clone(), StorageConfig)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let config = DeltaSnapshotConfig {
-        require_files: false,
+        require_files,
         ..Default::default()
     };
     open_catalog_table(ctx, lakehouse, log_store, config, None)

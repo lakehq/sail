@@ -593,6 +593,7 @@ impl CatalogCommand {
                 };
                 let is_write_precondition = options.is_write_precondition;
                 let original_columns = options.columns.clone();
+                let original_cluster_by = options.cluster_by.clone();
                 let (status, initial_credentials) = if let Some(create_commit) = created_metadata {
                     let staging_table_id = create_plan
                         .staged
@@ -661,6 +662,7 @@ impl CatalogCommand {
                         &status,
                         &create_plan,
                         &original_columns,
+                        original_cluster_by,
                     )
                     .await?;
                 }
@@ -1675,6 +1677,7 @@ async fn prepare_created_table_storage_metadata(
     status: &sail_common_datafusion::catalog::TableStatus,
     create_plan: &LakehouseCreatePlan,
     original_columns: &[CreateTableColumnOptions],
+    original_cluster_by: Option<Vec<Vec<String>>>,
 ) -> CatalogResult<()> {
     let LakehouseCreateMaterialization::AfterCatalogLakeSource { mode, .. } =
         &create_plan.materialization
@@ -1742,7 +1745,7 @@ async fn prepare_created_table_storage_metadata(
             columns,
             comment: comment.clone(),
             partition_by: partition_by.clone(),
-            cluster_by: None,
+            cluster_by: original_cluster_by,
             properties: properties.clone(),
             replace: false,
             lakehouse_table,

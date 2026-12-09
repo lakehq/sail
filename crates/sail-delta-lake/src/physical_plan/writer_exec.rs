@@ -696,18 +696,38 @@ impl DeltaWriterExec {
             let schema_updated = schema_actions
                 .iter()
                 .any(|action| matches!(action, Action::Metadata(_)));
-            let required_stats_columns = match (effective_protocol, operation.as_ref()) {
-                (Some(protocol), Some(op)) => effective_clustering_columns_for_write(
-                    existing_clustering.as_ref(),
-                    protocol,
-                    logical_stats_schema,
-                    kernel_mode,
-                    op,
-                    schema_updated,
-                )
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .into_columns(),
-                _ => Vec::new(),
+            let explicit_clustering_columns = write_context
+                .commit_context
+                .domain_metadata_actions
+                .iter()
+                .rev()
+                .find(|dm| dm.domain == crate::clustering::CLUSTERING_DOMAIN_NAME)
+                .map(|dm| {
+                    crate::clustering::ClusteringMetadata::from_domain_metadata(dm)
+                        .map(|meta| {
+                            meta.clustering_columns
+                                .into_iter()
+                                .map(crate::spec::ColumnName::new)
+                                .collect::<Vec<_>>()
+                        })
+                        .map_err(|e| DataFusionError::External(Box::new(e)))
+                })
+                .transpose()?;
+            let required_stats_columns = match explicit_clustering_columns {
+                Some(cols) => cols,
+                None => match (effective_protocol, operation.as_ref()) {
+                    (Some(protocol), Some(op)) => effective_clustering_columns_for_write(
+                        existing_clustering.as_ref(),
+                        protocol,
+                        logical_stats_schema,
+                        kernel_mode,
+                        op,
+                        schema_updated,
+                    )
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                    .into_columns(),
+                    _ => Vec::new(),
+                },
             };
             let non_partition_fields = logical_stats_schema
                 .fields()

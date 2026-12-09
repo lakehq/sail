@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from pyspark.sql import Row
 
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.delta.utils import _active_files, _commits
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _domain_metadata(path: Path) -> dict[str, dict]:
@@ -40,9 +43,7 @@ def test_create_table_cluster_by_and_none(spark, tmp_path, request):
 
     domains = _domain_metadata(path)
     assert "delta.clustering" in domains
-    assert json.loads(domains["delta.clustering"]["configuration"]) == {
-        "clusteringColumns": [["id"], ["category"]]
-    }
+    assert json.loads(domains["delta.clustering"]["configuration"]) == {"clusteringColumns": [["id"], ["category"]]}
 
     # CREATE TABLE ... CLUSTER BY NONE
     path_none = tmp_path / "clustered_none"
@@ -63,7 +64,7 @@ def test_ctas_and_rtas_cluster_by(spark, tmp_path, request):
     path = tmp_path / "ctas"
     name = "lc_ctas"
     spark.sql(
-        f"CREATE TABLE {name} USING delta CLUSTER BY (a, b) "
+        f"CREATE TABLE {name} USING delta CLUSTER BY (a, b) "  # noqa: S608
         f"LOCATION '{escape_sql_string_literal(str(path))}' "
         f"AS SELECT id AS a, CAST(id % 5 AS STRING) AS b, id * 10 AS c FROM range(20)"
     ).collect()
@@ -75,7 +76,7 @@ def test_ctas_and_rtas_cluster_by(spark, tmp_path, request):
 
     # CREATE OR REPLACE TABLE ... CLUSTER BY (c)
     spark.sql(
-        f"CREATE OR REPLACE TABLE {name} USING delta CLUSTER BY (c) "
+        f"CREATE OR REPLACE TABLE {name} USING delta CLUSTER BY (c) "  # noqa: S608
         f"LOCATION '{escape_sql_string_literal(str(path))}' "
         f"AS SELECT id AS a, CAST(id % 3 AS STRING) AS b, id * 2 AS c FROM range(10)"
     ).collect()
@@ -85,6 +86,7 @@ def test_ctas_and_rtas_cluster_by(spark, tmp_path, request):
     assert spark.table(name).count() == 10
 
 
+@pytest.mark.spark(version=">=4", reason="Uses DataFrameWriter.clusterBy")
 def test_dataframe_writer_cluster_by(spark, tmp_path, request):
     path = tmp_path / "df_writer"
     df = spark.createDataFrame([(1, "x", 10.0), (2, "y", 20.0)], ["id", "tag", "val"])
@@ -96,6 +98,19 @@ def test_dataframe_writer_cluster_by(spark, tmp_path, request):
         Row(id=1, tag="x", val=10.0),
         Row(id=2, tag="y", val=20.0),
     ]
+
+    # Overwriting an existing non-clustered table with clusterBy enables liquid clustering.
+    overwrite_path = tmp_path / "df_writer_overwrite"
+    df.write.format("delta").save(str(overwrite_path))
+    assert list(spark.sql(f"DESCRIBE DETAIL delta.`{overwrite_path}`").first().clusteringColumns) == []
+    df.write.mode("overwrite").format("delta").clusterBy("id").save(str(overwrite_path))
+    assert list(spark.sql(f"DESCRIBE DETAIL delta.`{overwrite_path}`").first().clusteringColumns) == ["id"]
+
+    # Nested struct column path in DataFrameWriter.clusterBy
+    nested_path = tmp_path / "df_writer_nested"
+    nested_df = spark.sql("SELECT 1 AS a, named_struct('x', 10, 'y', 'p') AS s")
+    nested_df.write.format("delta").clusterBy("a", "s.x").save(str(nested_path))
+    assert list(spark.sql(f"DESCRIBE DETAIL delta.`{nested_path}`").first().clusteringColumns) == ["a", "s.x"]
 
     table_name = "lc_df_save_as_table"
     table_path = tmp_path / "df_table"
@@ -110,11 +125,10 @@ def test_alter_table_cluster_by_and_upgrade(spark, tmp_path, request):
     name = "lc_alter_upgrade"
     # Start as a regular unpartitioned Delta table without Liquid Clustering.
     spark.sql(
-        f"CREATE TABLE {name} (a INT, b STRING, c BIGINT) USING delta "
-        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+        f"CREATE TABLE {name} (a INT, b STRING, c BIGINT) USING delta LOCATION '{escape_sql_string_literal(str(path))}'"
     ).collect()
     request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
-    spark.sql(f"INSERT INTO {name} VALUES (1, 'x', 100), (2, 'y', 200)").collect()
+    spark.sql(f"INSERT INTO {name} VALUES (1, 'x', 100), (2, 'y', 200)").collect()  # noqa: S608
 
     assert list(spark.sql(f"DESCRIBE DETAIL {name}").first().clusteringColumns) == []
 
@@ -149,8 +163,7 @@ def test_optimize_incremental_and_full_liquid_clustering(spark, tmp_path, reques
     # Insert multiple batches to produce multiple unclustered files.
     for batch in range(4):
         values = ", ".join(
-            f"({(batch * 10 + i) % 17}, {(batch * 7 + i * 3) % 13}, 'row_{batch}_{i}')"
-            for i in range(10)
+            f"({(batch * 10 + i) % 17}, {(batch * 7 + i * 3) % 13}, 'row_{batch}_{i}')" for i in range(10)
         )
         spark.sql(f"INSERT INTO {name} VALUES {values}").collect()  # noqa: S608
 
@@ -196,8 +209,8 @@ def test_nested_struct_and_column_mapping_rename(spark, tmp_path, request):
     ).collect()
     request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
 
-    spark.sql(f"INSERT INTO {name} VALUES (1, named_struct('x', 10, 'y', 'p'))").collect()
-    spark.sql(f"INSERT INTO {name} VALUES (2, named_struct('x', 20, 'y', 'q'))").collect()
+    spark.sql(f"INSERT INTO {name} VALUES (1, named_struct('x', 10, 'y', 'p'))").collect()  # noqa: S608
+    spark.sql(f"INSERT INTO {name} VALUES (2, named_struct('x', 20, 'y', 'q'))").collect()  # noqa: S608
 
     assert list(spark.sql(f"DESCRIBE DETAIL {name}").first().clusteringColumns) == ["a", "s.x"]
 
@@ -292,9 +305,39 @@ def test_liquid_clustering_validation_errors(spark, tmp_path, request):
     # 9. OPTIMIZE FULL rejected on non-clustered table
     plain_name = "lc_err_full_plain"
     spark.sql(
-        f"CREATE TABLE {plain_name} (id INT) USING delta "
-        f"LOCATION '{escape_sql_string_literal(str(tmp_path / 'e9'))}'"
+        f"CREATE TABLE {plain_name} (id INT) USING delta LOCATION '{escape_sql_string_literal(str(tmp_path / 'e9'))}'"
     ).collect()
     request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {plain_name}").collect())
     with pytest.raises(Exception, match=r"(?i)OPTIMIZE FULL"):
         spark.sql(f"OPTIMIZE {plain_name} FULL").collect()
+
+    # 10. ALTER TABLE CLUSTER BY rejected when existing files lack statistics
+    no_stats_name = "lc_err_no_stats"
+    spark.sql(
+        f"CREATE TABLE {no_stats_name} (id INT, val STRING) USING delta "
+        f"LOCATION '{escape_sql_string_literal(str(tmp_path / 'e10'))}' "
+        f"TBLPROPERTIES ('delta.dataSkippingNumIndexedCols' = '0')"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {no_stats_name}").collect())
+    spark.sql(f"INSERT INTO {no_stats_name} VALUES (1, 'a')").collect()  # noqa: S608
+    with pytest.raises(Exception, match=r"(?i)missing statistics"):
+        spark.sql(f"ALTER TABLE {no_stats_name} CLUSTER BY (id)").collect()
+
+
+def test_clustering_stats_collected_despite_num_indexed_cols_zero(spark, tmp_path, request):
+    path = tmp_path / "stats_override"
+    name = "lc_stats_override"
+    spark.sql(
+        f"CREATE TABLE {name} USING delta CLUSTER BY (id) "  # noqa: S608
+        f"LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ('delta.dataSkippingNumIndexedCols' = '0') "
+        f"AS SELECT id, CAST(id AS STRING) AS val FROM range(5)"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
+
+    files = _active_files(path)
+    assert len(files) >= 1
+    for f in files:
+        stats = json.loads(f.stats)
+        assert "id" in stats["minValues"]
+        assert "id" in stats["maxValues"]

@@ -1564,9 +1564,15 @@ impl PlanResolver<'_> {
         if cluster_by.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(
-                cluster_by.into_iter().map(spec::ObjectName::bare).collect(),
-            ))
+            let names = cluster_by
+                .into_iter()
+                .map(|ident| {
+                    let raw: String = ident.into();
+                    let ast = sail_sql_analyzer::parser::parse_object_name(&raw)?;
+                    Ok(sail_sql_analyzer::expression::from_ast_object_name(ast)?)
+                })
+                .collect::<PlanResult<Vec<_>>>()?;
+            Ok(Some(names))
         }
     }
 

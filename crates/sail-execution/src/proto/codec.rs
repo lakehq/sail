@@ -389,8 +389,8 @@ use crate::plan::r#gen::extended_stream_udf::StreamUdfKind;
 use crate::plan::r#gen::extended_window_udf::UdwfKind;
 use crate::plan::r#gen::{
     CastColumnExprNode, ExtendedAggregateUdf, ExtendedPhysicalExprNode, ExtendedPhysicalPlanNode,
-    ExtendedScalarUdf, ExtendedStreamUdf, ExtendedWindowUdf, IcebergPartitionTransformExprNode,
-    LambdaExprNode, LambdaVariableExprNode,
+    ExtendedScalarUdf, ExtendedStreamUdf, ExtendedWindowUdf, HilbertColumnPath, HilbertKeyExprNode,
+    IcebergPartitionTransformExprNode, LambdaExprNode, LambdaVariableExprNode,
 };
 use crate::plan::{StageInputExec, r#gen};
 use crate::proto::converter::MAX_EMPTY_GROUPING_SETS;
@@ -5961,6 +5961,19 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     transform,
                 )))
             }
+            ExprKind::HilbertKey(node) => {
+                if !inputs.is_empty() {
+                    return plan_err!("HilbertKeyExpr has no inputs, got {}", inputs.len());
+                }
+                let column_paths = node
+                    .column_paths
+                    .into_iter()
+                    .map(|p| p.segments)
+                    .collect::<Vec<_>>();
+                Ok(Arc::new(
+                    sail_delta_lake::clustering::hilbert::HilbertKeyExpr::try_new(column_paths)?,
+                ))
+            }
             other => plan_err!("Unsupported physical expr node: {other:?}"),
         }
     }
@@ -6000,6 +6013,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             }
             ExprKind::IcebergPartitionTransform(IcebergPartitionTransformExprNode {
                 transform: transform.transform().to_string(),
+            })
+        } else if let Some(hilbert) =
+            node.downcast_ref::<sail_delta_lake::clustering::hilbert::HilbertKeyExpr>()
+        {
+            ExprKind::HilbertKey(HilbertKeyExprNode {
+                column_paths: hilbert
+                    .column_paths()
+                    .iter()
+                    .map(|segments| HilbertColumnPath {
+                        segments: segments.clone(),
+                    })
+                    .collect(),
             })
         } else {
             return plan_err!("unsupported physical expr extension: {node}");
@@ -8281,6 +8306,7 @@ mod tests {
             optimized_partitions: 0,
             num_bins: 4,
             parallelism: 2,
+            clustering_columns: vec!["id".to_string()],
         };
         let maintenance = DeltaMaintenanceExec::try_new(call.clone(), Default::default(), None)?
             .with_optimize(rewrite, plan)?;
@@ -9786,6 +9812,29 @@ mod tests {
                 .try_encode_expr(&unknown, &mut Vec::new(), &encode_context)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_hilbert_key_expr() -> Result<()> {
+        let column_paths = vec![
+            vec!["id".to_string()],
+            vec!["nested".to_string(), "x".to_string()],
+        ];
+        let expression = Arc::new(
+            sail_delta_lake::clustering::hilbert::HilbertKeyExpr::try_new(column_paths.clone())?,
+        ) as Arc<dyn PhysicalExpr>;
+        let context = UnusedPhysicalExprCodecContext;
+        let encode_context = PhysicalExprEncodeCtx::new(&context);
+        let mut buf = Vec::new();
+        RemoteExecutionCodec.try_encode_expr(&expression, &mut buf, &encode_context)?;
+        let schema = Schema::empty();
+        let decode_context = PhysicalExprDecodeCtx::new(&schema, &context);
+        let decoded = RemoteExecutionCodec.try_decode_expr(&buf, &[], &decode_context)?;
+        let decoded_hilbert = decoded
+            .downcast_ref::<sail_delta_lake::clustering::hilbert::HilbertKeyExpr>()
+            .ok_or_else(|| plan_datafusion_err!("expected HilbertKeyExpr after decode"))?;
+        assert_eq!(decoded_hilbert.column_paths(), column_paths.as_slice());
         Ok(())
     }
 

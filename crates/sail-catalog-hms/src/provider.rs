@@ -2046,6 +2046,7 @@ mod tests {
             partition_by: vec![],
             sort_by: vec![],
             bucket_by: None,
+            cluster_by: None,
             mode: super::CreateTableMode::CreateOrReplace,
             properties: vec![],
             is_external: true,
