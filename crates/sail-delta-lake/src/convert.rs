@@ -24,6 +24,7 @@ use sail_common_datafusion::lakesource::{
 };
 use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use sail_common_datafusion::schema::nullable_query_field;
+use sail_common_datafusion::session::time_zone::session_time_zone;
 use sail_data_source::listing::parse_hive_partition_value;
 use sail_data_source::listing::utils::{
     NanosecondTimestamps, is_hidden_path_name, is_metadata_file, try_merge_normalized,
@@ -656,19 +657,11 @@ pub(crate) async fn prepare(
     let effective_time_zone = configuration
         .iter()
         .find_map(|(k, v)| {
-            (k.eq_ignore_ascii_case("option.timeZone")
-                || k.eq_ignore_ascii_case("option.time_zone"))
-            .then_some(v.as_str())
-            .filter(|v| !v.is_empty())
+            k.eq_ignore_ascii_case("option.timeZone")
+                .then_some(v.as_str())
+                .filter(|v| !v.is_empty())
         })
-        .or_else(|| {
-            ctx.session_config()
-                .options()
-                .execution
-                .time_zone
-                .as_ref()
-                .map(|tz| tz.as_str())
-        })
+        .or_else(|| session_time_zone(ctx.session_config().options()))
         .map(str::to_owned);
 
     let allow_missing_dir = info.table_columns.is_some();
