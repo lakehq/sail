@@ -45,17 +45,68 @@ fn table_column_to_lake_column(column: &TableColumnStatus) -> LakeSourceCreateTa
     }
 }
 
+fn validate_catalog_source(
+    columns: &[TableColumnStatus],
+    properties: &[(String, String)],
+) -> CatalogResult<()> {
+    for column in columns {
+        if column.default.is_some()
+            || column.generated_always_as.is_some()
+            || column.identity.is_some()
+        {
+            return Err(CatalogError::NotSupported(format!(
+                "CONVERT TO DELTA does not support column '{}' with a default, generation expression, or identity",
+                column.name
+            )));
+        }
+    }
+    for (key, value) in properties {
+        let lower = key.to_ascii_lowercase();
+        if lower == "transactional" && value.eq_ignore_ascii_case("true") {
+            return Err(CatalogError::NotSupported(
+                "CONVERT TO DELTA does not support transactional source tables".into(),
+            ));
+        }
+        match lower.as_str() {
+            "option.basepath" => {
+                return Err(CatalogError::NotSupported(format!(
+                    "CONVERT TO DELTA does not support source option '{key}'"
+                )));
+            }
+            "option.pathglobfilter" | "option.path_glob_filter" if !value.is_empty() => {
+                return Err(CatalogError::NotSupported(format!(
+                    "CONVERT TO DELTA does not support source option '{key}'"
+                )));
+            }
+            "option.recursivefilelookup" if !value.eq_ignore_ascii_case("false") => {
+                return Err(CatalogError::NotSupported(format!(
+                    "CONVERT TO DELTA does not support source option '{key}'"
+                )));
+            }
+            "option.modifiedbefore" | "option.modifiedafter" if !value.is_empty() => {
+                return Err(CatalogError::NotSupported(format!(
+                    "CONVERT TO DELTA does not support source option '{key}'"
+                )));
+            }
+            "delta.columnmapping.mode" if !value.eq_ignore_ascii_case("none") => {
+                return Err(CatalogError::NotSupported(
+                    "CONVERT TO DELTA does not support tables with delta.columnMapping.mode enabled"
+                        .into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn filter_catalog_properties(properties: &[(String, String)]) -> Vec<(String, String)> {
     properties
         .iter()
         .filter(|(key, _)| {
             !matches!(
                 key.to_ascii_lowercase().as_str(),
-                "path"
-                    | "provider"
-                    | "location"
-                    | "serialization.format"
-                    | "transient_lastddltime"
+                "path" | "provider" | "location" | "serialization.format" | "transient_lastddltime"
             )
         })
         .cloned()
@@ -133,6 +184,7 @@ pub(crate) async fn convert_to_delta(
                     "Partition schema cannot be specified when converting a catalog table".into(),
                 ));
             }
+            validate_catalog_source(columns, properties)?;
             let location = location.clone().ok_or_else(|| {
                 CatalogError::InvalidArgument(
                     "CONVERT TO DELTA requires a table with a storage location".into(),
@@ -231,9 +283,8 @@ pub(crate) async fn convert_to_delta(
 
             let _cache_guard = ListingCacheScope::resolve(ctx)
                 .map(|scope| scope.guard_locations(std::slice::from_ref(&location)));
-            let publish = Box::pin(async move {
-                prepared.publish.await.map_err(map_publish_error)
-            });
+            let publish =
+                Box::pin(async move { prepared.publish.await.map_err(map_publish_error) });
             manager
                 .publish_table_replacement(replacement, publish)
                 .await?;

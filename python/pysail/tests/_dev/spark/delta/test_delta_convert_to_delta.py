@@ -6,7 +6,7 @@ from __future__ import annotations
 import datetime
 import json
 import uuid
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -14,6 +14,9 @@ import pytest
 from pyspark.errors import PySparkException
 
 from pysail.testing.spark.utils.sql import escape_sql_identifier, escape_sql_string_literal
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _parquet_identifier(path: Path) -> str:
@@ -38,7 +41,9 @@ def _logs(path: Path) -> dict[str, bytes]:
 
 def test_convert_unpartitioned_parquet_path(spark, tmp_path):
     table_path = tmp_path / "unpartitioned_parquet"
-    df = spark.createDataFrame([(1, "a", 10.5), (2, "b", 20.0), (3, None, 30.25)], "id BIGINT, name STRING, score DOUBLE")
+    df = spark.createDataFrame(
+        [(1, "a", 10.5), (2, "b", 20.0), (3, None, 30.25)], "id BIGINT, name STRING, score DOUBLE"
+    )
     df.write.format("parquet").mode("overwrite").save(str(table_path))
 
     # Add hidden/metadata files that should be ignored during conversion.
@@ -126,10 +131,7 @@ def test_convert_partitioned_parquet_path(spark, tmp_path):
 
     # Partition pruning query should work on converted Delta table.
     filtered = [
-        tuple(r)
-        for r in spark.sql(
-            f"SELECT id, p_str FROM {_delta_identifier(table_path)} WHERE p_int = 20"
-        ).collect()
+        tuple(r) for r in spark.sql(f"SELECT id, p_str FROM {_delta_identifier(table_path)} WHERE p_int = 20").collect()
     ]
     assert filtered == [(3, "a/b%c")]
 
@@ -152,10 +154,7 @@ def test_convert_no_statistics(spark, tmp_path):
     commit_info = next(a["commitInfo"] for a in actions if "commitInfo" in a)
     assert commit_info["operationParameters"]["collectStats"] == "false"
 
-    actual = [
-        tuple(r)
-        for r in spark.sql(f"SELECT id, p FROM {_delta_identifier(table_path)} ORDER BY id").collect()
-    ]
+    actual = [tuple(r) for r in spark.sql(f"SELECT id, p FROM {_delta_identifier(table_path)} ORDER BY id").collect()]
     assert actual == [(1, "x"), (2, "y")]
 
 
@@ -170,8 +169,7 @@ def test_convert_schema_merge_across_files(spark, tmp_path):
 
     spark.sql(f"CONVERT TO DELTA {_parquet_identifier(table_path)}")
     actual = [
-        tuple(r)
-        for r in spark.sql(f"SELECT id, a, b FROM {_delta_identifier(table_path)} ORDER BY id").collect()
+        tuple(r) for r in spark.sql(f"SELECT id, a, b FROM {_delta_identifier(table_path)} ORDER BY id").collect()
     ]
     assert actual == [(1, "x", None), (2, "y", None), (3, None, 100)]
 
@@ -184,9 +182,7 @@ def test_convert_catalog_parquet_table(spark, tmp_path, partitioned):
     part_clause = " PARTITIONED BY (p)" if partitioned else ""
 
     try:
-        spark.sql(
-            f"CREATE TABLE {table_name} (id BIGINT, p STRING) USING PARQUET{part_clause} LOCATION '{location}'"
-        )
+        spark.sql(f"CREATE TABLE {table_name} (id BIGINT, p STRING) USING PARQUET{part_clause} LOCATION '{location}'")
         spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a'), (2, 'b')")
 
         assert spark.sql(f"CONVERT TO DELTA {table_name}").collect() == []
@@ -284,3 +280,78 @@ def test_convert_errors(spark, tmp_path):
             spark.sql(f"CONVERT TO DELTA {cat_table} PARTITIONED BY (p STRING)")
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {cat_table}")
+
+
+def test_convert_empty_catalog_table_without_directory(spark, tmp_path):
+    table_name = f"convert_empty_nodir_{uuid.uuid4().hex}"
+    table_path = tmp_path / table_name
+    location = escape_sql_string_literal(str(table_path))
+    assert not table_path.exists()
+
+    try:
+        spark.sql(f"CREATE TABLE {table_name} (id BIGINT, name STRING) USING PARQUET LOCATION '{location}'")
+        assert not table_path.exists()
+
+        spark.sql(f"CONVERT TO DELTA {table_name}").collect()
+        assert (table_path / "_delta_log" / "00000000000000000000.json").exists()
+        assert spark.sql(f"SELECT * FROM {table_name}").collect() == []
+
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'a')")
+        assert [tuple(r) for r in spark.sql(f"SELECT id, name FROM {table_name}").collect()] == [(1, "a")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_convert_escaped_partition_column_name(spark, tmp_path):
+    table_path = tmp_path / "escaped_part_key"
+    df = spark.createDataFrame([(1, "v1"), (2, "v2")], "id BIGINT, `p%key` STRING")
+    df.write.format("parquet").partitionBy("p%key").mode("overwrite").save(str(table_path))
+
+    spark.sql(f"CONVERT TO DELTA {_parquet_identifier(table_path)} PARTITIONED BY (`p%key` STRING)").collect()
+    actual = [
+        tuple(r) for r in spark.sql(f"SELECT id, `p%key` FROM {_delta_identifier(table_path)} ORDER BY id").collect()
+    ]
+    assert actual == [(1, "v1"), (2, "v2")]
+
+
+def test_convert_rejects_unsupported_catalog_table_features(spark, tmp_path):
+    # 1. Filtered Parquet table (option.pathGlobFilter)
+    filtered_table = f"convert_filtered_{uuid.uuid4().hex}"
+    filtered_path = tmp_path / filtered_table
+    try:
+        spark.sql(
+            f"CREATE TABLE {filtered_table} (id BIGINT) USING PARQUET "
+            f"LOCATION '{escape_sql_string_literal(str(filtered_path))}' "
+            f"TBLPROPERTIES ('option.pathGlobFilter' = '*.parquet')"
+        )
+        with pytest.raises(PySparkException, match="pathGlobFilter"):
+            spark.sql(f"CONVERT TO DELTA {filtered_table}").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {filtered_table}")
+
+    # 2. Column with DEFAULT value
+    default_table = f"convert_default_{uuid.uuid4().hex}"
+    default_path = tmp_path / default_table
+    try:
+        spark.sql(
+            f"CREATE TABLE {default_table} (id BIGINT, val INT DEFAULT 7) USING PARQUET "
+            f"LOCATION '{escape_sql_string_literal(str(default_path))}'"
+        )
+        with pytest.raises(PySparkException, match="default"):
+            spark.sql(f"CONVERT TO DELTA {default_table}").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {default_table}")
+
+    # 3. Table with delta.columnMapping.mode enabled
+    cm_table = f"convert_cm_{uuid.uuid4().hex}"
+    cm_path = tmp_path / cm_table
+    try:
+        spark.sql(
+            f"CREATE TABLE {cm_table} (id BIGINT) USING PARQUET "
+            f"LOCATION '{escape_sql_string_literal(str(cm_path))}' "
+            f"TBLPROPERTIES ('delta.columnMapping.mode' = 'name')"
+        )
+        with pytest.raises(PySparkException, match=r"delta\.columnMapping\.mode"):
+            spark.sql(f"CONVERT TO DELTA {cm_table}").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {cm_table}")

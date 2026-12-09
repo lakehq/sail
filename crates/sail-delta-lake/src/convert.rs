@@ -32,7 +32,10 @@ use crate::conversion::scalar::{NULL_PARTITION_VALUE_DATA_PATH, ScalarExt, parse
 use crate::schema::normalize::normalize_delta_schema;
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::utils::encode_path;
-use crate::spec::{Add, CommitAction, DataSkippingNumIndexedCols, DeltaOperation, StructType};
+use crate::spec::{
+    Add, ColumnMappingMode, CommitAction, DataSkippingNumIndexedCols, DeltaOperation, StructType,
+    TableProperties,
+};
 use crate::table::{
     create_logstore_with_object_store, open_table_with_object_store_and_table_config,
 };
@@ -45,7 +48,7 @@ fn external(error: impl std::error::Error + Send + Sync + 'static) -> DataFusion
     DataFusionError::External(Box::new(error))
 }
 
-fn table_url(path: &str) -> Result<Url> {
+fn table_url(path: &str, allow_missing_dir: bool) -> Result<Url> {
     let mut url = resolve_table_url(path.to_string())?;
     if url.query().is_some() || url.fragment().is_some() {
         return plan_err!("Delta table locations cannot contain query strings or fragments");
@@ -53,9 +56,10 @@ fn table_url(path: &str) -> Result<Url> {
     if url.scheme() == "file" {
         let local = canonical_local_path(&url)?;
         if !local.exists() {
-            return plan_err!("Path does not exist: {path}");
-        }
-        if !local.is_dir() {
+            if !allow_missing_dir {
+                return plan_err!("Path does not exist: {path}");
+            }
+        } else if !local.is_dir() {
             return plan_err!("CONVERT TO DELTA target must be a directory: {path}");
         }
         url = Url::from_directory_path(local)
@@ -83,9 +87,9 @@ fn relative_path_from_root(root: &Path, full: &Path) -> Option<String> {
 }
 
 fn is_ignored_relative_path(relative: &str) -> bool {
-    relative
-        .split('/')
-        .any(|segment| segment.is_empty() || is_hidden_path_name(segment) || is_metadata_file(segment))
+    relative.split('/').any(|segment| {
+        segment.is_empty() || is_hidden_path_name(segment) || is_metadata_file(segment)
+    })
 }
 
 struct DiscoveredParquetFile {
@@ -110,9 +114,12 @@ fn parse_hive_partitions(
     let dir_segments = &segments[..segments.len().saturating_sub(1)];
 
     if partition_columns.is_empty() {
-        let detected_keys: Vec<&str> = dir_segments
+        let detected_keys: Vec<String> = dir_segments
             .iter()
-            .filter_map(|seg| seg.split_once('=').map(|(k, _)| k))
+            .filter_map(|seg| {
+                seg.split_once('=')
+                    .map(|(k, _)| percent_decode_str(k).decode_utf8_lossy().into_owned())
+            })
             .collect();
         if !detected_keys.is_empty() {
             return plan_err!(
@@ -146,20 +153,24 @@ fn parse_hive_partitions(
                 segment
             );
         };
-        if !key.eq_ignore_ascii_case(&col.name) {
+        let decoded_key = percent_decode_str(key).decode_utf8().map_err(|e| {
+            DataFusionError::Plan(format!(
+                "Invalid UTF-8 in partition column name '{}' in file path '{relative_path}': {e}",
+                key
+            ))
+        })?;
+        if !decoded_key.eq_ignore_ascii_case(&col.name) {
             return plan_err!(
-                "Partition column mismatch in file path '{relative_path}': expected '{}', found '{key}'",
+                "Partition column mismatch in file path '{relative_path}': expected '{}', found '{decoded_key}'",
                 col.name
             );
         }
-        let decoded = percent_decode_str(raw_value)
-            .decode_utf8()
-            .map_err(|e| {
-                DataFusionError::Plan(format!(
-                    "Invalid UTF-8 in partition value '{}' for column '{}': {e}",
-                    raw_value, col.name
-                ))
-            })?;
+        let decoded = percent_decode_str(raw_value).decode_utf8().map_err(|e| {
+            DataFusionError::Plan(format!(
+                "Invalid UTF-8 in partition value '{}' for column '{}': {e}",
+                raw_value, col.name
+            ))
+        })?;
         let scalar = if decoded == NULL_PARTITION_VALUE_DATA_PATH || decoded.is_empty() {
             if !col.nullable {
                 return plan_err!(
@@ -186,21 +197,55 @@ fn validate_partition_columns(partition_columns: &[LakeSourceCreateTableColumn])
     for col in partition_columns {
         let lower = col.name.to_ascii_lowercase();
         if !seen.insert(lower) {
-            return plan_err!("Duplicate partition column '{}' in PARTITIONED BY", col.name);
+            return plan_err!(
+                "Duplicate partition column '{}' in PARTITIONED BY",
+                col.name
+            );
         }
+    }
+    Ok(())
+}
+
+fn validate_columns(columns: &[LakeSourceCreateTableColumn]) -> Result<()> {
+    for col in columns {
+        if col.default.is_some() || col.generated_always_as.is_some() || col.identity.is_some() {
+            return plan_err!(
+                "CONVERT TO DELTA does not support column '{}' with a default, generation expression, or identity",
+                col.name
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_configuration(configuration: &HashMap<String, String>) -> Result<()> {
+    let table_properties = TableProperties::from(configuration.iter());
+    let column_mapping_enabled = table_properties
+        .column_mapping_mode
+        .is_some_and(|mode| !matches!(mode, ColumnMappingMode::None))
+        || configuration.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("delta.columnMapping.mode") && !v.eq_ignore_ascii_case("none")
+        });
+    if column_mapping_enabled {
+        return plan_err!(
+            "CONVERT TO DELTA does not support tables with delta.columnMapping.mode enabled"
+        );
     }
     Ok(())
 }
 
 fn column_to_field(col: &LakeSourceCreateTableColumn) -> Field {
     let mut field = Field::new(&col.name, col.data_type.clone(), col.nullable);
-    if !col.metadata.is_empty() {
-        field = field.with_metadata(
-            col.metadata
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<HashMap<_, _>>(),
-        );
+    let mut metadata: HashMap<String, String> = col
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Some(comment) = &col.comment {
+        metadata.insert("comment".to_string(), comment.clone());
+    }
+    if !metadata.is_empty() {
+        field = field.with_metadata(metadata);
     }
     field
 }
@@ -234,7 +279,8 @@ fn build_final_arrow_schema(
         .map(|col| (col.name.to_ascii_lowercase(), col))
         .collect();
 
-    let mut fields: Vec<Field> = Vec::with_capacity(merged_data.fields().len() + partition_columns.len());
+    let mut fields: Vec<Field> =
+        Vec::with_capacity(merged_data.fields().len() + partition_columns.len());
     for field in merged_data.fields() {
         let lower = field.name().to_ascii_lowercase();
         if let Some(part_col) = part_names.get(&lower) {
@@ -318,8 +364,15 @@ pub(crate) async fn prepare(
     info: LakeSourceConvertToDeltaInfo,
 ) -> Result<LakeSourceConvertToDelta> {
     validate_partition_columns(&info.partition_columns)?;
+    validate_columns(&info.partition_columns)?;
+    if let Some(table_columns) = info.table_columns.as_deref() {
+        validate_columns(table_columns)?;
+    }
+    let configuration: HashMap<String, String> = info.properties.into_iter().collect();
+    validate_configuration(&configuration)?;
 
-    let url = table_url(&info.path)?;
+    let allow_missing_dir = info.table_columns.is_some();
+    let url = table_url(&info.path, allow_missing_dir)?;
     let root = Path::from_url_path(url.path())?;
     let runtime = ctx.runtime_env();
     let store = runtime
@@ -362,7 +415,8 @@ pub(crate) async fn prepare(
         Err(
             DeltaTableError::MissingDeltaLog
             | DeltaTableError::InvalidTableLocation(_)
-            | DeltaTableError::FileNotFound(_),
+            | DeltaTableError::FileNotFound(_)
+            | DeltaTableError::ObjectStore(object_store::Error::NotFound { .. }),
         ) => {}
         Err(error) => return Err(error.into()),
     }
@@ -370,7 +424,12 @@ pub(crate) async fn prepare(
     // List all candidate Parquet files under the table root.
     let mut discovered = Vec::new();
     let mut listing = store.list(Some(&root));
-    while let Some(meta) = listing.try_next().await? {
+    while let Some(item) = listing.next().await {
+        let meta = match item {
+            Ok(meta) => meta,
+            Err(object_store::Error::NotFound { .. }) if allow_missing_dir => break,
+            Err(err) => return Err(err.into()),
+        };
         let Some(relative_path) = relative_path_from_root(&root, &meta.location) else {
             continue;
         };
@@ -445,7 +504,6 @@ pub(crate) async fn prepare(
         .iter()
         .map(|c| c.name.clone())
         .collect();
-    let configuration: HashMap<String, String> = info.properties.into_iter().collect();
 
     let mut metadata = crate::schema::metadata_for_create_with_struct_type(
         kernel_schema,
@@ -474,7 +532,10 @@ pub(crate) async fn prepare(
     actions.push(CommitAction::Protocol(protocol));
     actions.push(CommitAction::Metadata(metadata));
     for file in &loaded {
-        actions.push(CommitAction::Add(build_add_action(file, info.collect_stats)?));
+        actions.push(CommitAction::Add(build_add_action(
+            file,
+            info.collect_stats,
+        )?));
     }
 
     let operation = DeltaOperation::Convert {

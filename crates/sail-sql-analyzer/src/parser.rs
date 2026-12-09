@@ -629,7 +629,10 @@ mod tests {
         assert_eq!(
             plan,
             spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ConvertToDelta {
-                table: spec::ObjectName::from(vec!["parquet".to_string(), "/tmp/my_table".to_string()]),
+                table: spec::ObjectName::from(vec![
+                    "parquet".to_string(),
+                    "/tmp/my_table".to_string()
+                ]),
                 collect_stats: true,
                 partition_by: vec![],
             }))
@@ -641,7 +644,10 @@ mod tests {
         assert_eq!(
             plan,
             spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ConvertToDelta {
-                table: spec::ObjectName::from(vec!["parquet".to_string(), "/tmp/my_table".to_string()]),
+                table: spec::ObjectName::from(vec![
+                    "parquet".to_string(),
+                    "/tmp/my_table".to_string()
+                ]),
                 collect_stats: false,
                 partition_by: vec![
                     spec::TableColumnDefinition {
