@@ -88,9 +88,10 @@ Lake builds each scenario root module <code><SyntaxText raw="<module>'.lean'" />
 
 Follow the steps below to add a new verification scenario.
 
-1. Configure a distinct output directory under `lean/scenarios/` in `hax.toml`.
-2. Register the library in `lakefile.toml` and set its `srcDir` relative to `lean/`.
-3. Create a root module that imports the extraction entry point and handwritten proofs.
+1. Add a scenario entry in `hax.toml` with a distinct `output-dir` under `lean/scenarios/`.
+   Note that hax resolves `output-dir` relative to the target crate directory, such as <code><SyntaxText raw="'../../lean/scenarios/'<scenario>" /></code> for crates under `crates/`.
+2. Register the library in `lakefile.toml` with `name` matching the PascalCase Lean module name derived from the scenario name, and set `srcDir` relative to `lean/`.
+3. Create the scenario root module <code><SyntaxText raw="<module>'.lean'" /></code> under its output directory in `lean/scenarios/`, importing the extraction entry point and handwritten proofs.
 4. Add the library to `defaultTargets` in `lakefile.toml` so that `lake build` includes it.
 
 <script setup>

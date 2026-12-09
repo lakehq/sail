@@ -2,7 +2,6 @@
 
 module
 
-public import Lean
 public import Std.Time.Date.PlainDate
 import all Std.Time.Date.PlainDate
 import all Std.Time.Date.Unit.Day
@@ -17,7 +16,7 @@ namespace CommonUtils
 
 open Std.Time
 
-/-- Days before March 1 of `year`, counted from March 1 of year 0. -/
+/-- Days before March 1 of `y`, counted from March 1 of year 0. -/
 def marchYearStart (y : Int) : Int := 365 * y + y / 4 - y / 100 + y / 400
 
 private def corrected (d : Int) : Int := d - d / 1460 + d / 36524
