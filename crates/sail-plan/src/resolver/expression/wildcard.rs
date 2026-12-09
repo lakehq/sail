@@ -15,7 +15,7 @@ use sail_function::scalar::multi_expr::MultiExpr;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
-use crate::resolver::expression::attribute::qualifier_matches;
+use crate::resolver::expression::attribute::qualifier_matches_field;
 use crate::resolver::state::{PlanResolverState, ident_eq};
 
 impl PlanResolver<'_> {
@@ -62,20 +62,33 @@ impl PlanResolver<'_> {
     ) -> PlanResult<NamedExpr> {
         for (q, remaining) in Self::generate_qualified_wildcard_candidates(name.parts()) {
             if remaining.is_empty() {
-                let in_input = schema.iter().any(|(qualifier, _)| {
-                    qualifier_matches(q.as_ref(), qualifier, self.config.case_sensitive, state)
+                let in_input = schema.iter().any(|(qualifier, field)| {
+                    qualifier_matches_field(
+                        q.as_ref(),
+                        qualifier,
+                        Some(field.name()),
+                        self.config.case_sensitive,
+                        state,
+                    )
                 });
                 let in_outer = state.get_outer_query_schema().is_some_and(|outer_schema| {
-                    outer_schema.iter().any(|(qualifier, _)| {
-                        qualifier_matches(q.as_ref(), qualifier, self.config.case_sensitive, state)
+                    outer_schema.iter().any(|(qualifier, field)| {
+                        qualifier_matches_field(
+                            q.as_ref(),
+                            qualifier,
+                            Some(field.name()),
+                            self.config.case_sensitive,
+                            state,
+                        )
                     })
                 });
                 if in_input
-                    && schema.iter().any(|(qualifier, _)| {
-                        qualifier.is_some_and(|qualifier| state.is_multipart_relation(qualifier))
-                            && qualifier_matches(
+                    && schema.iter().any(|(qualifier, field)| {
+                        state.field_has_extended_qualifier(qualifier, field.name())
+                            && qualifier_matches_field(
                                 q.as_ref(),
                                 qualifier,
+                                Some(field.name()),
                                 self.config.case_sensitive,
                                 state,
                             )
@@ -86,9 +99,10 @@ impl PlanResolver<'_> {
                         .filter_map(|(qualifier, field)| {
                             let info = state.get_field_info(field.name()).ok()?;
                             (!info.is_hidden()
-                                && qualifier_matches(
+                                && qualifier_matches_field(
                                     q.as_ref(),
                                     qualifier,
+                                    Some(field.name()),
                                     self.config.case_sensitive,
                                     state,
                                 ))
@@ -123,9 +137,10 @@ impl PlanResolver<'_> {
                         let Ok(info) = state.get_field_info(field.name()) else {
                             return None;
                         };
-                        if qualifier_matches(
+                        if qualifier_matches_field(
                             q.as_ref(),
                             qualifier,
+                            Some(field.name()),
                             self.config.case_sensitive,
                             state,
                         ) && info.matches(column.as_ref(), None)
@@ -153,54 +168,34 @@ impl PlanResolver<'_> {
         &self,
         target: &spec::ObjectName,
         schema: &DFSchemaRef,
-        state: &PlanResolverState,
+        state: &mut PlanResolverState,
     ) -> PlanResult<TableReference> {
         let target_parts: Vec<String> = target
             .parts()
             .iter()
             .map(|p| p.as_ref().to_string())
             .collect();
-        let collect_multipart_matches = |s: &DFSchemaRef| -> Vec<TableReference> {
-            let mut matched = Vec::new();
-            for (qualifier, _) in s.iter() {
-                if let Some(q) = qualifier
-                    && state.is_multipart_relation(q)
-                    && qualifier_matches(
-                        Some(&target_parts),
-                        Some(q),
-                        self.config.case_sensitive,
-                        state,
-                    )
-                    && !matched.contains(q)
-                {
-                    matched.push(q.clone());
-                }
-            }
-            matched
+        let has_match = |s: &DFSchemaRef| -> bool {
+            s.iter().any(|(qualifier, field)| {
+                qualifier_matches_field(
+                    Some(&target_parts),
+                    qualifier,
+                    Some(field.name()),
+                    self.config.case_sensitive,
+                    state,
+                )
+            })
         };
-
-        let mut matches = collect_multipart_matches(schema);
-        if matches.is_empty()
-            && let Some(outer) = state.get_outer_query_schema()
-        {
-            matches = collect_multipart_matches(outer);
-        }
-        if matches.len() == 1 {
-            return matches.into_iter().next().ok_or_else(|| {
-                PlanError::AnalysisError(format!("cannot resolve wildcard: {target:?}"))
-            });
-        }
-        if matches.len() > 1 {
-            return Err(PlanError::AnalysisError(format!(
-                "ambiguous wildcard qualifier: {target:?}"
-            )));
-        }
-        if target.parts().len() > 3 {
+        if !has_match(schema) && !state.get_outer_query_schema().is_some_and(has_match) {
             return Err(PlanError::AnalysisError(format!(
                 "cannot resolve wildcard: {target:?}"
             )));
         }
-        self.resolve_table_reference(target)
+        if target_parts.len() > 3 {
+            Ok(state.register_relation_name(target_parts))
+        } else {
+            self.resolve_table_reference(target)
+        }
     }
 
     fn resolve_nested_field_wildcard<T: AsRef<str>>(

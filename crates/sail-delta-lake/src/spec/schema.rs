@@ -656,16 +656,9 @@ impl StructType {
             return Some(exact);
         }
         let target = crate::schema::delta_col_key(name);
-        if let Some(found) = self
-            .fields
+        self.fields
             .values()
             .find(|field| crate::schema::delta_col_key(&field.name) == target)
-        {
-            return Some(found);
-        }
-        self.fields.values().find(|field| {
-            sail_common::utils::string::spark_case_insensitive_name_eq(&field.name, name)
-        })
     }
 
     pub fn fields(

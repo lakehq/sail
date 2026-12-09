@@ -1119,6 +1119,7 @@ Feature: Unity Catalog managed Delta table operations
       | 1  | {"k":42} | [1,2] | ok  |
 
   Scenario: Managed Delta column features round-trip DEFAULT, GENERATED ALWAYS AS, IDENTITY, and comments
+    Given Unity Catalog Delta REST API is available
     Given statement
       """
       CREATE TABLE unity_table_test.managed_delta_col_features_t (
@@ -1152,6 +1153,7 @@ Feature: Unity Catalog managed Delta table operations
       | total    | int       | computed total |
 
   Scenario: Managed Delta rejects VOID columns, containers, and partitions before staging
+    Given Unity Catalog Delta REST API is available
     Given statement with error (?i)void|null|not supported
       """
       CREATE TABLE unity_table_test.managed_delta_void_t (
@@ -1187,6 +1189,7 @@ Feature: Unity Catalog managed Delta table operations
       """
 
   Scenario: Managed Delta DESCRIBE and table comments refresh authoritatively on set, empty string, and NULL
+    Given Unity Catalog Delta REST API is available
     Given statement
       """
       CREATE TABLE unity_table_test.managed_delta_comment_refresh_t (
@@ -1237,6 +1240,7 @@ Feature: Unity Catalog managed Delta table operations
     Then query result does not have row where "col_name" is "Comment"
 
   Scenario: Managed table creation canonicalizes required properties and rejects reserved or non-Delta requests
+    Given Unity Catalog Delta REST API is available
     Given statement
       """
       CREATE TABLE unity_table_test.managed_delta_canon_props_t (id INT)
@@ -1281,3 +1285,65 @@ Feature: Unity Catalog managed Delta table operations
       CREATE TABLE unity_table_test.managed_parquet_no_loc (id INT)
       USING parquet
       """
+
+  Scenario: Managed Delta ADD CONSTRAINT and direct Delta path versus catalog precedence
+    Given Unity Catalog Delta REST API is available
+    Given statement
+      """
+      CREATE TABLE unity_table_test.managed_checked_items (id INT, amount INT)
+      USING delta
+      """
+    Given statement
+      """
+      INSERT INTO unity_table_test.managed_checked_items VALUES (1, 10)
+      """
+    Given statement with error (?i)__CHAR_VARCHAR_STRING_LENGTH_CHECK__
+      """
+      ALTER TABLE unity_table_test.managed_checked_items
+      ADD CONSTRAINT __char_varchar_string_length_check__ CHECK (amount > 0)
+      """
+    Given statement
+      """
+      ALTER TABLE unity_table_test.managed_checked_items
+      ADD CONSTRAINT pos_amount CHECK (amount > 0)
+      """
+    Given statement with error DELTA_VIOLATE_CONSTRAINT_WITH_VALUES
+      """
+      INSERT INTO unity_table_test.managed_checked_items VALUES (2, 0)
+      """
+    Given statement
+      """
+      INSERT INTO unity_table_test.managed_checked_items VALUES (2, 25)
+      """
+    When query
+      """
+      SELECT id, amount FROM unity_table_test.managed_checked_items ORDER BY id
+      """
+    Then query result ordered
+      | id | amount |
+      | 1  | 10     |
+      | 2  | 25     |
+    Given variable direct_dir for temporary directory uc_direct_delta_path
+    Given statement template
+      """
+      CREATE TABLE delta.`{{ direct_dir.string }}` (id INT)
+      USING delta
+      AS SELECT 40 AS id
+      """
+    Given statement template
+      """
+      INSERT INTO delta.`{{ direct_dir.string }}` VALUES (42)
+      """
+    When query template
+      """
+      SELECT id FROM delta.`{{ direct_dir.string }}` ORDER BY id
+      """
+    Then query result ordered
+      | id |
+      | 40 |
+      | 42 |
+    When query
+      """
+      SELECT * FROM delta.nonexistent_uc_table
+      """
+    Then query error (?i)not found

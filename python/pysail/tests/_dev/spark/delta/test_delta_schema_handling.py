@@ -5,6 +5,7 @@ Test Delta Lake schema handling (mergeSchema, overwriteSchema, evolution) in Sai
 """
 
 import json
+import math
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -1212,11 +1213,100 @@ def test_delta_partition_by_case_preservation_and_locale_root(spark, tmp_path):
     latest_meta = next(a["metaData"] for a in reversed(_delta_log_actions(delta_path)) if "metaData" in a)
     assert latest_meta["partitionColumns"] == ["ÉclairPart"]
 
-    # Subsequent append specifying lowercase `éclairpart` preserves canonical `ÉclairPart`.
+    # Subsequent append specifying lowercase `éclairpart` preserves canonical `ÉclairPart`,
+    # and appending uppercase `ÉCLAIRPART` without `.partitionBy(...)` also preserves `ÉclairPart`.
     df_append = spark.createDataFrame([(3, "east")], ["id", "éclairpart"])
     df_append.write.format("delta").mode("append").partitionBy("éclairpart").save(str(delta_path))
+    df_no_part_opt = spark.createDataFrame([(4, "west")], ["ID", "ÉCLAIRPART"])
+    df_no_part_opt.write.format("delta").mode("append").save(str(delta_path))
+    latest_meta_after = next(a["metaData"] for a in reversed(_delta_log_actions(delta_path)) if "metaData" in a)
+    assert latest_meta_after["partitionColumns"] == ["ÉclairPart"]
     rows = spark.read.format("delta").load(str(delta_path)).orderBy("Id").collect()
-    assert [(r.Id, r["ÉclairPart"]) for r in rows] == [(1, "north"), (2, "south"), (3, "east")]
+    assert [(r.Id, r["ÉclairPart"]) for r in rows] == [(1, "north"), (2, "south"), (3, "east"), (4, "west")]
+
+    # Under `spark.sql.caseSensitive = true`, Delta DataFrame `.partitionBy` and `.mode("append")`
+    # still use Delta's `Locale.ROOT` case-insensitive column matching (`SchemaUtils` / `ImplicitMetadataOperation`).
+    cs_prev = spark.conf.get("spark.sql.caseSensitive")
+    cs_path = tmp_path / "delta_cs_true_df_write"
+    try:
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        spark.createDataFrame([(1, "v1")], ["Foo", "Bar"]).write.format("delta").partitionBy("foo").save(str(cs_path))
+        spark.createDataFrame([(2, "v2")], ["foo", "BAR"]).write.format("delta").mode("append").save(str(cs_path))
+        cs_rows = spark.read.format("delta").load(str(cs_path)).orderBy("Foo").collect()
+        assert [(r.Foo, r.Bar) for r in cs_rows] == [(1, "v1"), (2, "v2")]
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", cs_prev)
+
+    # Negative `Locale.ROOT` DataFrame write & `ARRAY<STRUCT>` checks: Turkish dotless-i (`\u0131`),
+    # Turkish dotted-I (`\u0130`), and Latin long-s (`\u017f`) must NOT match ASCII `i`/`I`/`s`/`S`.
+    cm_locale_path = tmp_path / "delta_cm_locale_negative"
+    (
+        spark.createDataFrame([(1, 10, [Row(Id=100)])], "Id INT, Score INT, Arr ARRAY<STRUCT<Id: INT>>")
+        .write.format("delta")
+        .option("delta.columnMapping.mode", "name")
+        .save(str(cm_locale_path))
+    )
+    for bad_df in (
+        spark.createDataFrame([(2, 20)], "\u0131d INT, Score INT"),
+        spark.createDataFrame([(2, 20)], "\u0130d INT, Score INT"),
+        spark.createDataFrame([(2, 20)], "Id INT, \u017fcore INT"),
+        spark.createDataFrame(
+            [(2, 20, [(200,)])],
+            "Id INT, Score INT, Arr ARRAY<STRUCT<\u0131d: INT>>",
+        ),
+    ):
+        with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|cannot)"):
+            bad_df.write.format("delta").mode("append").save(str(cm_locale_path))
+
+    # With `mergeSchema=true`, `\u0131d` is added as a distinct column alongside `Id`.
+    (
+        spark.createDataFrame([(3, 30, 300)], "Id INT, Score INT, \u0131d INT")
+        .write.format("delta")
+        .mode("append")
+        .option("mergeSchema", "true")
+        .save(str(cm_locale_path))
+    )
+    cm_evolved = _latest_delta_schema(cm_locale_path)
+    assert [f["name"] for f in cm_evolved["fields"]] == ["Id", "Score", "Arr", "\u0131d"]
+
+    # With `overwriteSchema=true`, `(Id, \u0131d)` assigns distinct `delta.columnMapping.id` values.
+    ow_locale_path = tmp_path / "delta_ow_locale_ids"
+    (
+        spark.createDataFrame([(1,)], "Id INT")
+        .write.format("delta")
+        .option("delta.columnMapping.mode", "name")
+        .save(str(ow_locale_path))
+    )
+    (
+        spark.createDataFrame([(10, 20)], "Id INT, \u0131d INT")
+        .write.format("delta")
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+        .save(str(ow_locale_path))
+    )
+    ow_fields = _latest_delta_schema(ow_locale_path)["fields"]
+    assert len(ow_fields) == 2
+    assert ow_fields[0]["metadata"]["delta.columnMapping.id"] != ow_fields[1]["metadata"]["delta.columnMapping.id"]
+
+    # `'delta.columnMapping.mode' = 'id'` preserves column IDs across case-insensitive top-level and nested writes.
+    id_mode_path = tmp_path / "delta_id_mode_ci"
+    (
+        spark.createDataFrame([(1, Row(Alpha="a1", Beta=10))], "Id INT, Info STRUCT<Alpha: STRING, Beta: INT>")
+        .write.format("delta")
+        .option("delta.columnMapping.mode", "id")
+        .save(str(id_mode_path))
+    )
+    id_before = _latest_delta_schema(id_mode_path)
+    (
+        spark.createDataFrame([(2, Row(BETA=20, ALPHA="a2"))], "id INT, info STRUCT<BETA: INT, ALPHA: STRING>")
+        .write.format("delta")
+        .mode("append")
+        .save(str(id_mode_path))
+    )
+    id_after = _latest_delta_schema(id_mode_path)
+    assert id_after == id_before
+    id_rows = spark.read.format("delta").load(str(id_mode_path)).orderBy("Id").collect()
+    assert [(r.Id, r.Info.Alpha, r.Info.Beta) for r in id_rows] == [(1, "a1", 10), (2, "a2", 20)]
 
     # Locale.ROOT distinct pairs (`i` vs U+0130) remain distinct under checkColumnNameDuplication,
     # while DELTA_COL_RESOLVER (`equalsIgnoreCase`) detects ambiguity when both exist and rejects
@@ -1367,7 +1457,7 @@ def test_delta_as_nullable_keeps_map_keys_non_null_and_overwrite_schema_hygiene(
         # Post-commit non-UC catalog sync preserves exact non-trailing partition column order `(p, keep_id, ...)`.
         assert spark.table(table_name).columns == ["p", "keep_id", "retype_col", "mp", "nested"]
 
-        # Guardrail #3: overwriteSchema with TIMESTAMP_NTZ on a legacy (1, 2) table without timestampNtz
+        # overwriteSchema with TIMESTAMP_NTZ on a legacy (1, 2) table without timestampNtz
         # does NOT auto-upgrade protocol to (3, 7) timestampNtz.
         legacy_path = tmp_path / "delta_no_auto_ntz_upgrade"
         spark.createDataFrame([(1, "a")], ["id", "name"]).write.format("delta").save(str(legacy_path))
@@ -1416,8 +1506,114 @@ def test_delta_replace_where_with_merge_schema_and_type_widening(spark, tmp_path
             (1, "keep", None),
             (3000000000, "replace", "brand_new"),
         ]
+
+        # Change Data Feed at version 2 records the `replaceWhere` delete + insert cleanly.
+        cdf_sql = (
+            f"SELECT id, grp, extra, _change_type FROM table_changes('{table_name}', 2) "  # noqa: S608
+            "ORDER BY _change_type, id"
+        )
+        cdf_rows = spark.sql(cdf_sql).collect()
+        assert [(r.id, r.grp, r.extra, r["_change_type"]) for r in cdf_rows] == [
+            (2, "replace", None, "delete"),
+            (3000000000, "replace", "brand_new", "insert"),
+        ]
+
+        # `replaceWhere` on a column-mapped table containing `MAP<STRING, STRUCT<a: BIGINT>>`
+        # aligns physical nested struct metadata across surviving and replacement rows.
+        map_rw_path = tmp_path / "delta_replace_where_cm_map_struct"
+        map_rw_tbl = "delta_replace_where_cm_map_struct_tbl"
+        spark.sql(f"DROP TABLE IF EXISTS {map_rw_tbl}").collect()
+        try:
+            spark.sql(
+                f"""
+                CREATE TABLE {map_rw_tbl} (
+                  grp STRING,
+                  m MAP<STRING, STRUCT<a: BIGINT>>
+                )
+                USING DELTA
+                LOCATION '{escape_sql_string_literal(str(map_rw_path))}'
+                TBLPROPERTIES ('delta.columnMapping.mode' = 'name')
+                """
+            ).collect()
+            spark.sql(
+                f"""
+                INSERT INTO {map_rw_tbl} VALUES
+                  ('keep', map('k1', named_struct('a', 10L))),
+                  ('swap', map('k2', named_struct('a', 20L)))
+                """  # noqa: S608
+            ).collect()
+            (
+                spark.sql("SELECT 'swap' AS grp, map('k3', named_struct('a', 30L)) AS m")
+                .write.format("delta")
+                .mode("overwrite")
+                .option("replaceWhere", "grp = 'swap'")
+                .save(str(map_rw_path))
+            )
+            map_rows = spark.sql(f"SELECT grp, m FROM {map_rw_tbl} ORDER BY grp").collect()  # noqa: S608
+            assert map_rows == [
+                Row(grp="keep", m={"k1": Row(a=10)}),
+                Row(grp="swap", m={"k3": Row(a=30)}),
+            ]
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {map_rw_tbl}").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
+
+
+def test_delta_mixed_non_float_and_float_parquet_filter_preserves_nan_and_neg_zero(spark, tmp_path):
+    """Mixed non-float + float filters prune non-float Parquet row groups while preserving
+    Spark IEEE 754 `-0.0 == 0.0`, `-0.0` sign bit, and `NaN > finite` total-order semantics."""
+    flt_path = tmp_path / "delta_float_safe_parquet_scan"
+    for grp, rows_sql in (
+        (
+            "skip_grp",
+            "(100, CAST('NaN' AS DOUBLE), named_struct('f', CAST('NaN' AS FLOAT)))",
+        ),
+        (
+            "target",
+            "(1, CAST('-0.0' AS DOUBLE), named_struct('f', CAST('-0.0' AS FLOAT))), "
+            "(2, CAST('0.0' AS DOUBLE), named_struct('f', CAST('1.5' AS FLOAT))), "
+            "(3, CAST('5.0' AS DOUBLE), named_struct('f', CAST('2.5' AS FLOAT))), "
+            "(4, CAST('NaN' AS DOUBLE), named_struct('f', CAST('NaN' AS FLOAT)))",
+        ),
+    ):
+        (
+            spark.sql(f"SELECT '{grp}' AS grp, * FROM VALUES {rows_sql} AS t(k, d, s)")  # noqa: S608
+            .coalesce(1)
+            .write.format("delta")
+            .mode("append")
+            .save(str(flt_path))
+        )
+
+    zero_rows = (
+        spark.read.format("delta")
+        .load(str(flt_path))
+        .where("grp = 'target' AND k <= 2 AND d = 0.0D")
+        .selectExpr("k", "CAST(1.0D / d AS STRING) AS recip")
+        .orderBy("k")
+        .collect()
+    )
+    assert [(r.k, r.recip) for r in zero_rows] == [(1, "-Infinity"), (2, "Infinity")]
+
+    gt_rows = (
+        spark.read.format("delta")
+        .load(str(flt_path))
+        .where("grp = 'target' AND k >= 2 AND d > 1.0D")
+        .orderBy("k")
+        .collect()
+    )
+    assert [r.k for r in gt_rows] == [3, 4]
+    assert gt_rows[0].d == 5.0
+    assert math.isnan(gt_rows[1].d)
+
+    nested_nan = (
+        spark.read.format("delta").load(str(flt_path)).where("grp = 'target' AND s.f = CAST('NaN' AS FLOAT)").collect()
+    )
+    assert [r.k for r in nested_nan] == [4]
+    assert math.isnan(nested_nan[0].s.f)
+
+    empty_rows = spark.read.format("delta").load(str(flt_path)).where("grp = 'nonexistent' AND d > 0.0D").collect()
+    assert empty_rows == []
 
 
 def test_delta_merge_schema_rejects_dependent_expressions_and_variant_struct_aliasing(spark, tmp_path):

@@ -3929,6 +3929,15 @@ def test_preview_fallback_ddl_staging_variant_and_comment_clear_on_v070(
         spark.sql(f"INSERT INTO {prev_cat}.db.t_ddl SELECT 1, parse_json('{{\"ok\":true}}')")
         assert _rows(spark, f"SELECT id, to_json(v) AS vj FROM {prev_cat}.db.t_ddl") == [(1, '{"ok":true}')]
 
+        # Preview mode ADD COLUMNS and CREATE TABLE IF NOT EXISTS on VARIANT table.
+        spark.sql(f"ALTER TABLE {prev_cat}.db.t_ddl ADD COLUMNS (extra STRING)")
+        spark.sql(f"INSERT INTO {prev_cat}.db.t_ddl SELECT 2, parse_json('7'), 'added'")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {prev_cat}.db.t_ddl (id INT, v VARIANT) USING delta")
+        assert _rows(spark, f"SELECT id, to_json(v) AS vj, extra FROM {prev_cat}.db.t_ddl ORDER BY id") == [
+            (1, '{"ok":true}', None),
+            (2, "7", "added"),
+        ]
+
         unity_fault_proxy.clear_records()
         spark.sql(f"COMMENT ON TABLE {prev_cat}.db.t_ddl IS NULL")
         commit_payloads = [
@@ -3940,6 +3949,55 @@ def test_preview_fallback_ddl_staging_variant_and_comment_clear_on_v070(
         assert commit_payloads[-1]["metadata"]["description"] == ""
         ext_rows = spark.sql(f"DESCRIBE TABLE EXTENDED {prev_cat}.db.t_ddl").collect()
         assert not any(str(r["col_name"]).strip() == "Comment" for r in ext_rows), ext_rows
+
+        # Pre-staging wire-level checks on `main` v0.7.0 catalog: `catalogManaged = 'false'`,
+        # managed Parquet CTAS without LOCATION, and external `_delta_log` with `"void"` column
+        # must fail with zero `POST .../staging-tables` requests and zero orphaned UC tables.
+        unity_fault_proxy.clear_records()
+        with pytest.raises(Exception, match=r"(?i)catalogManaged|supported"):
+            spark.sql(
+                f"CREATE TABLE {DEFAULT_CATALOG}.default.bad_cm_false_wire (id INT) USING delta "
+                "TBLPROPERTIES ('delta.feature.catalogManaged' = 'false')"
+            )
+        with pytest.raises(Exception, match=r"(?i)LOCATION|managed|Delta"):
+            spark.sql(f"CREATE TABLE {DEFAULT_CATALOG}.default.bad_managed_pq_ctas USING parquet AS SELECT 1 AS id")
+        staging_posts = [
+            r
+            for r in unity_fault_proxy.records("main")
+            if r.method == "POST" and urlsplit(r.rel_path).path.endswith("/staging-tables")
+        ]
+        assert staging_posts == [], f"pre-staging guard leaked staging-tables POSTs: {staging_posts}"
+
+        ext_void_dir = unity_storage_root / f"ext_void_{uuid.uuid4().hex[:8]}"
+        (ext_void_dir / "_delta_log").mkdir(parents=True, exist_ok=True)
+        void_schema = {
+            "type": "struct",
+            "fields": [
+                {"name": "id", "type": "integer", "nullable": True, "metadata": {}},
+                {"name": "empty_v", "type": "void", "nullable": True, "metadata": {}},
+            ],
+        }
+        void_v0 = [
+            {"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}},
+            {
+                "metaData": {
+                    "id": str(uuid.uuid4()),
+                    "format": {"provider": "parquet", "options": {}},
+                    "schemaString": json.dumps(void_schema, separators=(",", ":")),
+                    "partitionColumns": [],
+                    "configuration": {},
+                    "createdTime": int(time.time() * 1000),
+                }
+            },
+        ]
+        (ext_void_dir / "_delta_log" / "00000000000000000000.json").write_text(
+            "\n".join(json.dumps(a, separators=(",", ":")) for a in void_v0) + "\n",
+            encoding="utf-8",
+        )
+        ext_void_tbl = f"{DEFAULT_CATALOG}.default.ext_void_reg_{uuid.uuid4().hex[:6]}"
+        with pytest.raises(Exception, match=r"(?i)void|null|not supported"):
+            spark.sql(f"CREATE TABLE {ext_void_tbl} USING delta LOCATION '{ext_void_dir.as_uri()}'")
+        assert not spark.catalog.tableExists(ext_void_tbl)
     finally:
         unity_fault_proxy.reset()
         delete_uc_catalog(unity_rest_url, prev_cat)
@@ -4028,7 +4086,7 @@ def test_http_url_guard_workspace_uri_oauth_trailing_slash_legacy_get_retries_an
             )
 
         cached_cat_cfg = (
-            f'[{{name="sail", type="unity", uri="{proxy.origin_url}/", default_catalog="{DEFAULT_CATALOG}", '
+            f'[{{name="sail", type="unity", default_catalog="{DEFAULT_CATALOG}", '
             'database_cache_type="session", table_cache_type="session", view_cache_type="session"}]'
         )
         with (
@@ -4037,6 +4095,7 @@ def test_http_url_guard_workspace_uri_oauth_trailing_slash_legacy_get_retries_an
                 envs={
                     "SAIL_CATALOG__LIST": cached_cat_cfg,
                     "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                    "UNITY_HOST": f"{proxy.origin_url}/",
                     "UNITY_ALLOW_HTTP_URL": "true",
                     "UNITY_AUTHORITY_ID": "test-tenant",
                     "UNITY_CLIENT_ID": "test-client",

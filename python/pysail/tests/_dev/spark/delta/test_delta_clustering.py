@@ -370,7 +370,8 @@ def test_clustering_feature_creation_and_guard_rejections(spark, tmp_path):
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {plain_name}").collect()
 
-    # 3. ALTER TABLE DROP COLUMNS and conditional replaceWhere dropping a clustering column are rejected.
+    # 3. ALTER TABLE DROP COLUMNS dropping a clustering column is rejected, while conditional
+    # replaceWhere ignores overwriteSchema and retains clustering columns.
     mapped_name = _table_name("clustered_drop_guard")
     mapped_path = tmp_path / "clustered_drop_guard"
     spark.sql(
@@ -386,15 +387,17 @@ def test_clustering_feature_creation_and_guard_rejections(spark, tmp_path):
             spark.sql(f"ALTER TABLE {mapped_name} DROP COLUMNS (key)").collect()
         assert "key" in str(drop_exc.value)
         assert physical_key[0] not in str(drop_exc.value)
-        with pytest.raises(Exception, match=r"(?i)(clustering columns|overwriteSchema|replaceWhere|schema)"):
-            (
-                spark.createDataFrame([(1, "b")], "id BIGINT, value STRING")
-                .write.format("delta")
-                .mode("overwrite")
-                .option("replaceWhere", "id = 1")
-                .option("overwriteSchema", "true")
-                .save(str(mapped_path))
-            )
+        (
+            spark.createDataFrame([(1, "b")], "id BIGINT, value STRING")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("replaceWhere", "id = 1")
+            .option("overwriteSchema", "true")
+            .save(str(mapped_path))
+        )
+        after_rw = spark.read.format("delta").load(str(mapped_path))
+        assert after_rw.columns == ["id", "key", "value"]
+        assert [tuple(r) for r in after_rw.collect()] == [(1, None, "b")]
         assert _clustering_columns(mapped_path) == [physical_key]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {mapped_name}").collect()

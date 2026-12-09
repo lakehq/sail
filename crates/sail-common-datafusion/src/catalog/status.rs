@@ -411,11 +411,9 @@ impl TableColumnStatus {
 }
 
 fn status_names_match(left: &str, right: &str, case_sensitive: bool) -> bool {
-    if case_sensitive {
-        left == right
-    } else {
-        left.to_lowercase() == right.to_lowercase()
-    }
+    left == right
+        || (!case_sensitive
+            && sail_common::utils::string::spark_case_insensitive_name_eq(left, right))
 }
 
 pub fn alter_column_type(
@@ -480,14 +478,14 @@ pub fn alter_column_default(
     columns: &mut [TableColumnStatus],
     path: &[String],
     default: Option<String>,
+    case_sensitive: bool,
 ) -> Result<()> {
     let [name] = path else {
         return plan_err!("ALTER COLUMN DEFAULT only supports top-level columns");
     };
-    let target_lower = name.to_lowercase();
     let Some(column) = columns
         .iter_mut()
-        .find(|column| column.name.to_lowercase() == target_lower)
+        .find(|column| status_names_match(&column.name, name, case_sensitive))
     else {
         return plan_err!("column '{}' does not exist", path.join("."));
     };
@@ -964,14 +962,14 @@ mod tests {
         }];
         alter_columns(&mut columns, &changes, false)?;
         assert_eq!(columns[0].default.as_deref(), Some("7"));
-        alter_column_default(&mut columns, &["x".into()], Some("9".into()))?;
+        alter_column_default(&mut columns, &["x".into()], Some("9".into()), false)?;
         assert_eq!(
             ColumnFeatures::from_field(&columns[0].field())
                 .current_default()
                 .as_deref(),
             Some("9")
         );
-        alter_column_default(&mut columns, &["x".into()], None)?;
+        alter_column_default(&mut columns, &["x".into()], None, false)?;
         alter_columns(&mut columns, &changes, false)?;
         assert_eq!(columns[0].default, None);
         assert_eq!(

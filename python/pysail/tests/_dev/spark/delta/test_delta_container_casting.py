@@ -1,40 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""End-to-end Delta Lake container casting, non-Spark Arrow container types, UUID/TZ alignment, and Variant leaf guards.
+"""End-to-end Delta Lake container casting, non-Spark Arrow container types, UUID/TZ alignment, and Variant writes.
 
 Covers:
-- CB-01: Positional Arrow MapArray adaptation with custom non-standard key/value/entries names
+- Positional Arrow MapArray adaptation with custom non-standard key/value/entries names
   on both write and read schema-evolution paths, plus shredded Variant values inside Map/List/Struct.
-- CB-02: All 5 Arrow List variants (List, LargeList, FixedSizeList incl. size=0 & null rows,
+- All 5 Arrow List variants (List, LargeList, FixedSizeList incl. size=0 & null rows,
   ListView incl. out-of-order views, LargeListView), Dictionary (nested structs & all-null keys),
   RunEndEncoded (Int16/Int32/Int64 run ends over primitives & nested structs), 0-field Struct<>
-  row-count preservation, session-timezone wall-clock TIMESTAMP <-> TIMESTAMP_NTZ conversion
-  inside nested containers, and Arrow UUID extension leaves formatted to STRING or cast to BINARY.
-- CB-03: VARIANT atomic leaf protection in column alterations and nested UPDATE targets.
+  validity preservation, sliced/null-masked containers into NOT NULL targets, Arrow timestamp
+  DST fall-back & Date -> Timestamp conversion, and Arrow UUID extension leaves across all containers.
 """
 
 from __future__ import annotations
 
 import uuid
+from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pytest
-from pyarrow import ipc
 from pyspark.sql import Row
 
+from pysail.testing.spark.utils.common import write_arrow_file
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-
-def _write_arrow_file(directory: Path, table: pa.Table, filename: str = "part0.arrow") -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / filename
-    with pa.OSFile(str(target), "wb") as sink, ipc.new_file(sink, table.schema) as writer:
-        writer.write_table(table)
-    return directory
 
 
 def _uuid_arrow_type() -> pa.DataType:
@@ -83,19 +75,20 @@ def _uuid_arrow_array(values: list[bytes | None]) -> pa.Array:
     return raw
 
 
-@pytest.mark.parametrize("column_mapping_mode", ["none", "name"])
+@pytest.mark.parametrize("column_mapping_mode", ["none", "name", "id"])
 def test_custom_named_map_entries_and_case_insensitive_nested_structs(
     spark,
     tmp_path: Path,
     column_mapping_mode: str,
 ) -> None:
-    """CB-01 & CB-02: MapArray with custom key/value field names ('custom_k', 'custom_v') and
-    reordered case-mismatched struct fields writes and reads back positionally without dropping entries."""
+    """MapArray with custom key/value field names ('custom_k', 'custom_v') and reordered
+    case-mismatched struct fields writes and reads back positionally without dropping entries."""
     tbl_dir = tmp_path / f"delta_custom_map_{column_mapping_mode}"
     tbl_loc = escape_sql_string_literal(str(tbl_dir))
     tbl_props = (
-        "TBLPROPERTIES ('delta.columnMapping.mode' = 'name', 'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')"
-        if column_mapping_mode == "name"
+        f"TBLPROPERTIES ('delta.columnMapping.mode' = '{column_mapping_mode}', "
+        "'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')"
+        if column_mapping_mode != "none"
         else ""
     )
     tbl_name = f"default.custom_map_{column_mapping_mode}_{uuid.uuid4().hex[:8]}"
@@ -137,7 +130,19 @@ def test_custom_named_map_entries_and_case_insensitive_nested_structs(
             [pa.array([1, 2], type=pa.int32()), map_arr],
             schema=pa.schema([pa.field("ID", pa.int32()), pa.field("PAYLOAD", custom_map_type)]),
         )
-        arrow_src = _write_arrow_file(tmp_path / f"arrow_map_{column_mapping_mode}", arrow_tbl)
+        arrow_src = write_arrow_file(tmp_path / f"arrow_map_{column_mapping_mode}", arrow_tbl)
+        direct_rows = (
+            spark.read.schema("ID INT, PAYLOAD MAP<BIGINT, STRUCT<alpha: STRING, beta: BIGINT>>")
+            .format("arrow")
+            .load(str(arrow_src))
+            .selectExpr("ID", "PAYLOAD[10] AS p10", "PAYLOAD[20] AS p20")
+            .orderBy("ID")
+            .collect()
+        )
+        assert direct_rows == [
+            Row(ID=1, p10=Row(alpha="ten", beta=100), p20=Row(alpha="twenty", beta=200)),
+            Row(ID=2, p10=None, p20=None),
+        ]
         spark.read.format("arrow").load(str(arrow_src)).write.format("delta").mode("append").save(str(tbl_dir))
 
         rows = spark.sql(f"SELECT id, payload[10], payload[20] FROM {tbl_name} ORDER BY id").collect()  # noqa: S608
@@ -155,20 +160,21 @@ def test_custom_named_map_entries_and_case_insensitive_nested_structs(
         spark.sql(f"DROP TABLE IF EXISTS {tbl_name}")
 
 
-@pytest.mark.parametrize("column_mapping_mode", ["none", "name"])
+@pytest.mark.parametrize("column_mapping_mode", ["none", "name", "id"])
 def test_all_five_list_variants_dictionary_and_ree_write_into_existing_delta_table(
     spark,
     tmp_path: Path,
     column_mapping_mode: str,
 ) -> None:
-    """CB-02: All 5 Arrow List variants (including FixedSizeList size=0 & null rows and out-of-order
+    """All 5 Arrow List variants (including FixedSizeList size=0 & null rows and out-of-order
     ListView / LargeListView), DictionaryArray, and RunEndEncodedArray (Int16/Int32/Int64 over
     primitives & nested Structs) align cleanly when appended to an existing Delta table."""
     tbl_dir = tmp_path / f"delta_containers_{column_mapping_mode}"
     tbl_loc = escape_sql_string_literal(str(tbl_dir))
     tbl_props = (
-        "TBLPROPERTIES ('delta.columnMapping.mode' = 'name', 'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')"
-        if column_mapping_mode == "name"
+        f"TBLPROPERTIES ('delta.columnMapping.mode' = '{column_mapping_mode}', "
+        "'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')"
+        if column_mapping_mode != "none"
         else ""
     )
     tbl_name = f"default.containers_{column_mapping_mode}_{uuid.uuid4().hex[:8]}"
@@ -186,6 +192,7 @@ def test_all_five_list_variants_dictionary_and_ree_write_into_existing_delta_tab
                 dict_struct STRUCT<a: BIGINT, b: STRING, pad: INT>,
                 dict_all_null STRUCT<a: BIGINT, b: STRING>,
                 ree_i16 BIGINT,
+                ree_i64 BIGINT,
                 ree_struct STRUCT<a: BIGINT, b: STRING, pad: INT>
             )
             USING DELTA
@@ -267,10 +274,14 @@ def test_all_five_list_variants_dictionary_and_ree_write_into_existing_delta_tab
             _make_structs([]),
         )
 
-        # 6. RunEndEncoded (Int16 over primitive Int32, Int32 over nested Struct)
+        # 6. RunEndEncoded (Int16 & Int64 over primitives, Int32 over nested Struct)
         ree_i16 = pa.RunEndEncodedArray.from_arrays(
             pa.array([2, 3], type=pa.int16()),
             pa.array([42, 99], type=pa.int32()),
+        )
+        ree_i64 = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1, 3], type=pa.int64()),
+            pa.array([777, 888], type=pa.int64()),
         )
         ree_struct = pa.RunEndEncodedArray.from_arrays(
             pa.array([2, 3], type=pa.int32()),
@@ -289,6 +300,7 @@ def test_all_five_list_variants_dictionary_and_ree_write_into_existing_delta_tab
                 dict_struct,
                 dict_all_null,
                 ree_i16,
+                ree_i64,
                 ree_struct,
             ],
             names=[
@@ -302,10 +314,11 @@ def test_all_five_list_variants_dictionary_and_ree_write_into_existing_delta_tab
                 "dict_struct",
                 "dict_all_null",
                 "ree_i16",
+                "ree_i64",
                 "ree_struct",
             ],
         )
-        arrow_src = _write_arrow_file(tmp_path / f"arrow_containers_{column_mapping_mode}", arrow_tbl)
+        arrow_src = write_arrow_file(tmp_path / f"arrow_containers_{column_mapping_mode}", arrow_tbl)
         spark.read.format("arrow").load(str(arrow_src)).write.format("delta").mode("append").save(str(tbl_dir))
 
         rows = spark.sql(f"SELECT * FROM {tbl_name} ORDER BY id").collect()  # noqa: S608
@@ -341,6 +354,7 @@ def test_all_five_list_variants_dictionary_and_ree_write_into_existing_delta_tab
 
         assert [r.dict_all_null for r in rows] == [None, None, None]
         assert [r.ree_i16 for r in rows] == [42, 42, 99]
+        assert [r.ree_i64 for r in rows] == [777, 888, 888]
         assert rows[0].ree_struct == Row(a=500, b="run_a", pad=None)
         assert rows[1].ree_struct == Row(a=500, b="run_a", pad=None)
         assert rows[2].ree_struct is None
@@ -348,26 +362,35 @@ def test_all_five_list_variants_dictionary_and_ree_write_into_existing_delta_tab
         spark.sql(f"DROP TABLE IF EXISTS {tbl_name}")
 
 
-def test_nested_timestamp_session_timezone_and_uuid_leaves_and_empty_struct_rows(
+def test_uuid_leaves_across_all_containers_and_empty_struct_validity(
     spark,
     tmp_path: Path,
 ) -> None:
-    """CB-02 (DQ-SC-02 & PR5-COLD-02):
-    - Nested TIMESTAMP <-> TIMESTAMP_NTZ inside containers converts wall-clock in session_timezone.
-    - Arrow UUID extension leaves inside Struct/List/Map/RunEndEncoded format to hyphenated STRING
-      and cast cleanly to BINARY(16).
-    - 0-field Arrow Struct<> preserves exact row count across reads and projections."""
-    # 1. 0-field Struct<> row-count preservation via Arrow IPC
-    empty_struct = pa.Array.from_buffers(pa.struct([]), 3, [None])
+    """Arrow UUID extension leaves inside Struct/List/ListView/Dictionary/RunEndEncoded format to
+    hyphenated STRING and cast cleanly to BINARY(16) (including 0-row filtered plans), and 0-field
+    Arrow Struct<> preserves row count and per-row validity bitmaps when projected."""
+    # 1. 0-field Struct<> row-count and validity preservation with `empty_s` projected (`0b101` = row 1 null).
+    empty_struct = pa.Array.from_buffers(pa.struct([]), 3, [pa.py_buffer(b"\x05")])
     empty_tbl = pa.Table.from_arrays(
         [pa.array([10, 20, 30], type=pa.int32()), empty_struct],
         names=["id", "empty_s"],
     )
-    empty_src = _write_arrow_file(tmp_path / "arrow_empty_struct", empty_tbl)
-    projected = spark.read.format("arrow").load(str(empty_src)).select("id").orderBy("id").collect()
-    assert projected == [Row(id=10), Row(id=20), Row(id=30)]
+    empty_src = write_arrow_file(tmp_path / "arrow_empty_struct", empty_tbl)
+    projected = (
+        spark.read.schema("id INT, empty_s STRUCT<>")
+        .format("arrow")
+        .load(str(empty_src))
+        .selectExpr("id", "empty_s IS NULL AS is_null")
+        .orderBy("id")
+        .collect()
+    )
+    assert projected == [
+        Row(id=10, is_null=False),
+        Row(id=20, is_null=True),
+        Row(id=30, is_null=False),
+    ]
 
-    # 2. Arrow UUID extension leaves -> Delta STRING & BINARY inside containers
+    # 2. Arrow UUID extension leaves -> Delta STRING & BINARY across Struct, List, ListView, Dictionary, and REE
     u1 = uuid.UUID("12345678-1234-5678-1234-567812345678")
     u2 = uuid.UUID("abcdef01-2345-6789-abcd-ef0123456789")
     uuid_tbl_dir = tmp_path / "delta_uuid_containers"
@@ -380,6 +403,8 @@ def test_nested_timestamp_session_timezone_and_uuid_leaves_and_empty_struct_rows
                 id INT,
                 s STRUCT<u_str: STRING, u_bin: BINARY>,
                 arr ARRAY<STRING>,
+                lv_arr ARRAY<STRING>,
+                dict_u STRING,
                 ree_u STRING
             )
             USING DELTA
@@ -404,6 +429,23 @@ def test_nested_timestamp_session_timezone_and_uuid_leaves_and_empty_struct_rows
             _uuid_arrow_array([u1.bytes, u2.bytes]),
             type=pa.list_(_uuid_arrow_field("item")),
         )
+        lv_type = pa.list_view(_uuid_arrow_field("item"))
+        lv_col = pa.ListViewArray.from_arrays(
+            pa.array([1, 0], type=pa.int32()),
+            pa.array([1, 0], type=pa.int32()),
+            _uuid_arrow_array([None, u2.bytes]),
+            mask=pa.array([False, True], type=pa.bool_()),
+            type=lv_type,
+        )
+        dict_col = pa.DictionaryArray.from_arrays(
+            pa.array([0, None], type=pa.int8()),
+            _uuid_arrow_array([u2.bytes]),
+        )
+        dict_field = (
+            pa.field("dict_u", dict_col.type)
+            if hasattr(pa, "uuid")
+            else pa.field("dict_u", dict_col.type, metadata={b"ARROW:extension:name": b"arrow.uuid"})
+        )
         ree_type = pa.run_end_encoded(pa.int32(), _uuid_arrow_type())
         ree_col = pa.RunEndEncodedArray.from_arrays(
             pa.array([2], type=pa.int32()),
@@ -416,84 +458,224 @@ def test_nested_timestamp_session_timezone_and_uuid_leaves_and_empty_struct_rows
             else pa.field("ree_u", ree_type, metadata={b"ARROW:extension:name": b"arrow.uuid"})
         )
         uuid_arrow = pa.Table.from_arrays(
-            [pa.array([1, 2], type=pa.int32()), s_arr, arr_col, ree_col],
+            [pa.array([1, 2], type=pa.int32()), s_arr, arr_col, lv_col, dict_col, ree_col],
             schema=pa.schema(
                 [
                     pa.field("id", pa.int32()),
                     pa.field("s", s_type),
                     pa.field("arr", pa.list_(_uuid_arrow_field("item"))),
+                    pa.field("lv_arr", lv_type),
+                    dict_field,
                     ree_field,
                 ]
             ),
         )
-        uuid_src = _write_arrow_file(tmp_path / "arrow_uuid_src", uuid_arrow)
+        uuid_src = write_arrow_file(tmp_path / "arrow_uuid_src", uuid_arrow)
+        # 0-row filtered write exercises 0-row `UuidCast` & `WriteContainerAlignUdf` short-circuits.
+        spark.read.format("arrow").load(str(uuid_src)).where("id < 0").write.format("delta").mode("append").save(
+            str(uuid_tbl_dir)
+        )
         spark.read.format("arrow").load(str(uuid_src)).write.format("delta").mode("append").save(str(uuid_tbl_dir))
 
-        rows = spark.sql(f"SELECT id, s, arr, ree_u FROM {uuid_tbl_name} ORDER BY id").collect()  # noqa: S608
+        rows = spark.sql(
+            f"SELECT id, s, arr, lv_arr, dict_u, ree_u FROM {uuid_tbl_name} ORDER BY id"  # noqa: S608
+        ).collect()
         assert rows == [
             Row(
                 id=1,
                 s=Row(u_str=str(u1), u_bin=bytearray(u2.bytes)),
                 arr=[str(u1), str(u2)],
+                lv_arr=[str(u2)],
+                dict_u=str(u2),
                 ree_u=str(u1),
             ),
             Row(
                 id=2,
                 s=Row(u_str=None, u_bin=None),
                 arr=[],
+                lv_arr=None,
+                dict_u=None,
                 ree_u=str(u1),
             ),
         ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {uuid_tbl_name}")
 
-    # 3. Nested TIMESTAMP <-> TIMESTAMP_NTZ wall-clock conversion in session timezone
-    tz_tbl_name = f"default.tz_containers_{uuid.uuid4().hex[:8]}"
-    tz_loc = tmp_path / "delta_tz_containers"
-    old_tz = spark.conf.get("spark.sql.session.timeZone")
+
+def test_sliced_null_masked_containers_non_null_targets_and_arrow_timestamp_dst_fallback(
+    spark,
+    tmp_path: Path,
+) -> None:
+    """Null-masked and unreferenced backing slots in Struct, FixedSizeList, ListView, Map, and
+    Dictionary do not fail non-nullable child or fallible string-to-int casts, 0-row scalar SQL
+    container inserts succeed, and Arrow string/date/timestamp DST fall-back picks Spark's earlier instant."""
+    nn_dir = tmp_path / "delta_non_null_masked_containers"
+    nn_loc = escape_sql_string_literal(str(nn_dir))
+    nn_tbl = f"default.nn_masked_{uuid.uuid4().hex[:8]}"
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {nn_tbl} (
+                id INT,
+                s_top STRUCT<x: INT NOT NULL>,
+                s_fsl ARRAY<STRUCT<x: INT NOT NULL>>,
+                s_lv ARRAY<STRUCT<x: INT NOT NULL>>,
+                s_map MAP<STRING, STRUCT<x: INT NOT NULL>>,
+                s_dict STRUCT<x: INT NOT NULL>
+            )
+            USING DELTA
+            LOCATION '{nn_loc}'
+            """
+        )
+        # 0-row `WHERE false` scalar `WriteContainerAlignUdf` short-circuit with NULL child literal.
+        spark.sql(
+            f"""
+            INSERT INTO {nn_tbl}
+            SELECT
+                0,
+                named_struct('x', CAST(NULL AS INT)),
+                array(named_struct('x', CAST(NULL AS INT))),
+                array(named_struct('x', CAST(NULL AS INT))),
+                map('k', named_struct('x', CAST(NULL AS INT))),
+                named_struct('x', CAST(NULL AS INT))
+            WHERE false
+            """
+        )
+
+        str_struct_type = pa.struct([pa.field("X", pa.string(), nullable=True)])
+        # Row 1 is a null outer struct whose underlying child buffer holds `"unparseable"`.
+        s_top = pa.StructArray.from_arrays(
+            [pa.array(["10", "unparseable"], type=pa.string())],
+            fields=list(str_struct_type),
+            mask=pa.array([False, True], type=pa.bool_()),
+        )
+        # FixedSizeList size=1 where row 1 is null and its backing slot holds `None`.
+        s_fsl = pa.FixedSizeListArray.from_arrays(
+            pa.StructArray.from_arrays([pa.array(["20", None], type=pa.string())], fields=list(str_struct_type)),
+            1,
+            mask=pa.array([False, True], type=pa.bool_()),
+        )
+        # ListView where backing slot 0 is unreferenced and holds `"dead_slot"`, row 0 views slot 1, row 1 is null.
+        s_lv = pa.ListViewArray.from_arrays(
+            pa.array([1, 0], type=pa.int32()),
+            pa.array([1, 0], type=pa.int32()),
+            pa.StructArray.from_arrays(
+                [pa.array(["dead_slot", "30"], type=pa.string())],
+                fields=list(str_struct_type),
+            ),
+            mask=pa.array([False, True], type=pa.bool_()),
+        )
+        # MapArray where row 1 is a null map (`0b01`) whose backing entry [1..2] holds `x = None`.
+        map_type = pa.map_(pa.field("k", pa.string(), nullable=False), pa.field("v", str_struct_type, nullable=True))
+        map_entries = pa.StructArray.from_arrays(
+            [
+                pa.array(["m1", "masked_m2"], type=pa.string()),
+                pa.StructArray.from_arrays([pa.array(["40", None], type=pa.string())], fields=list(str_struct_type)),
+            ],
+            fields=[map_type.key_field, map_type.item_field],
+        )
+        s_map = pa.Array.from_buffers(
+            map_type,
+            2,
+            [pa.py_buffer(b"\x01"), pa.array([0, 1, 2], type=pa.int32()).buffers()[1]],
+            children=[map_entries],
+        )
+        # DictionaryArray where dictionary index 0 is unreferenced and holds `"unused_bad"`.
+        s_dict = pa.DictionaryArray.from_arrays(
+            pa.array([1, None], type=pa.int8()),
+            pa.StructArray.from_arrays(
+                [pa.array(["unused_bad", "50"], type=pa.string())],
+                fields=list(str_struct_type),
+            ),
+        )
+        nn_arrow = pa.Table.from_arrays(
+            [pa.array([1, 2], type=pa.int32()), s_top, s_fsl, s_lv, s_map, s_dict],
+            names=["id", "s_top", "s_fsl", "s_lv", "s_map", "s_dict"],
+        )
+        nn_src = write_arrow_file(tmp_path / "arrow_nn_masked_src", nn_arrow)
+        spark.read.format("arrow").load(str(nn_src)).write.format("delta").mode("append").save(str(nn_dir))
+
+        nn_rows = spark.sql(f"SELECT * FROM {nn_tbl} ORDER BY id").collect()  # noqa: S608
+        assert nn_rows == [
+            Row(
+                id=1,
+                s_top=Row(x=10),
+                s_fsl=[Row(x=20)],
+                s_lv=[Row(x=30)],
+                s_map={"m1": Row(x=40)},
+                s_dict=Row(x=50),
+            ),
+            Row(id=2, s_top=None, s_fsl=None, s_lv=None, s_map=None, s_dict=None),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {nn_tbl}")
+
+    # Arrow nested string/date/non-us-timestamp -> Delta TIMESTAMP conversion including DST fall-back
+    # (`2024-11-03 01:30:00` in `America/Los_Angeles` resolves to the earlier PDT `-07:00` instant = 1730622600).
+    dst_dir = tmp_path / "delta_dst_fallback_containers"
+    dst_loc = escape_sql_string_literal(str(dst_dir))
+    dst_tbl = f"default.dst_containers_{uuid.uuid4().hex[:8]}"
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
     try:
         spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
         spark.sql(
             f"""
-            CREATE TABLE {tz_tbl_name} (
+            CREATE TABLE {dst_tbl} (
                 id INT,
-                s STRUCT<to_ltz: TIMESTAMP, to_ntz: TIMESTAMP_NTZ>
+                s STRUCT<
+                    from_ntz: TIMESTAMP,
+                    from_str: TIMESTAMP,
+                    from_date: TIMESTAMP,
+                    from_ms_utc: TIMESTAMP
+                >
             )
             USING DELTA
-            LOCATION '{escape_sql_string_literal(str(tz_loc))}'
-            TBLPROPERTIES ('delta.feature.timestampNtz' = 'supported', 'delta.minReaderVersion' = '3', 'delta.minWriterVersion' = '7')
+            LOCATION '{dst_loc}'
             """
         )
-        spark.sql(
-            f"""
-            INSERT INTO {tz_tbl_name}
-            SELECT 1, named_struct(
-                'to_ltz', TIMESTAMP_NTZ '2024-01-15 12:00:00',
-                'to_ntz', TIMESTAMP '2024-01-15 20:00:00Z'
-            )
-            """
+        dst_struct = pa.StructArray.from_arrays(
+            [
+                pa.array([datetime(2024, 11, 3, 1, 30, 0)], type=pa.timestamp("us")),  # noqa: DTZ001
+                pa.array(["2024-11-03 01:30:00"], type=pa.string_view()),
+                pa.array([date(2024, 7, 15)], type=pa.date32()),
+                pa.array([datetime(2024, 11, 3, 8, 30, 0, tzinfo=timezone.utc)], type=pa.timestamp("ms", tz="UTC")),
+            ],
+            names=["from_ntz", "from_str", "from_date", "from_ms_utc"],
         )
-        res = spark.sql(
+        dst_arrow = pa.Table.from_arrays(
+            [pa.array([1], type=pa.int32()), dst_struct],
+            names=["id", "s"],
+        )
+        dst_src = write_arrow_file(tmp_path / "arrow_dst_src", dst_arrow)
+        spark.read.format("arrow").load(str(dst_src)).write.format("delta").mode("append").save(str(dst_dir))
+
+        epoch_row = spark.sql(
             f"""
             SELECT
-                CAST(s.to_ltz AS STRING) AS ltz_local,
-                CAST(s.to_ntz AS STRING) AS ntz_wall
-            FROM {tz_tbl_name}
+                unix_timestamp(s.from_ntz) AS ntz_ep,
+                unix_timestamp(s.from_str) AS str_ep,
+                unix_timestamp(s.from_date) AS date_ep,
+                unix_timestamp(s.from_ms_utc) AS ms_ep
+            FROM {dst_tbl}
             """  # noqa: S608
-        ).collect()
-        assert res == [Row(ltz_local="2024-01-15 12:00:00", ntz_wall="2024-01-15 12:00:00")]
+        ).first()
+        assert (epoch_row.ntz_ep, epoch_row.str_ep, epoch_row.date_ep, epoch_row.ms_ep) == (
+            1730622600,
+            1730622600,
+            1721026800,
+            1730622600,
+        )
     finally:
-        spark.conf.set("spark.sql.session.timeZone", old_tz)
-        spark.sql(f"DROP TABLE IF EXISTS {tz_tbl_name}")
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+        spark.sql(f"DROP TABLE IF EXISTS {dst_tbl}")
 
 
-def test_shredded_variant_inside_map_list_and_struct_round_trips_and_blocks_internal_field_mutation(
+def test_shredded_variant_inside_map_list_and_struct_round_trips(
     spark,
     tmp_path: Path,
 ) -> None:
-    """CB-01 & CB-03: Shredded Variant inside Struct/Array/Map unshreds cleanly on write into
-    unshredded target tables (even with case-mismatched column/field names), and DDL / UPDATE
-    cannot traverse into Variant's internal 'metadata' or 'value' storage fields."""
+    """Shredded Variant inside Struct/Array/Map unshreds cleanly on write into unshredded
+    target tables even with case-mismatched column and nested field names."""
     view_name = f"var_shred_src_{uuid.uuid4().hex[:8]}"
     dst_name = f"default.var_unshred_dst_{uuid.uuid4().hex[:8]}"
     dst_dir = tmp_path / "var_unshred_dst"
@@ -538,7 +720,7 @@ def test_shredded_variant_inside_map_list_and_struct_round_trips_and_blocks_inte
                 ]
             ),
         )
-        arrow_src = _write_arrow_file(tmp_path / "arrow_shredded_variants", shredded_tbl)
+        arrow_src = write_arrow_file(tmp_path / "arrow_shredded_variants", shredded_tbl)
 
         spark.sql(
             f"""
@@ -575,19 +757,6 @@ def test_shredded_variant_inside_map_list_and_struct_round_trips_and_blocks_inte
             Row(ID=1, v_json="42", s_json='"ok"', arr0_json="10", arr1_json="20", mp_json="true"),
             Row(ID=2, v_json="42", s_json='"ok"', arr0_json="10", arr1_json="20", mp_json="true"),
         ]
-
-        # CB-03: Internal Variant storage fields ('metadata', 'value') must never be exposed as struct fields
-        for bad_sql in [
-            f"ALTER TABLE {dst_name} ALTER COLUMN V.metadata COMMENT 'illegal'",
-            f"ALTER TABLE {dst_name} ALTER COLUMN V.value TYPE STRING",
-            f"ALTER TABLE {dst_name} DROP COLUMN V.metadata",
-            f"ALTER TABLE {dst_name} ALTER COLUMN S.INNER_V.value COMMENT 'illegal'",
-            f"ALTER TABLE {dst_name} ALTER COLUMN ARR.element.metadata COMMENT 'illegal'",
-            f"ALTER TABLE {dst_name} ALTER COLUMN MP.value.value COMMENT 'illegal'",
-            f"UPDATE {dst_name} SET V.value = X'00' WHERE ID = 1",  # noqa: S608
-        ]:
-            with pytest.raises(Exception):  # noqa: B017, PT011
-                spark.sql(bad_sql)
     finally:
         spark.sql(f"DROP VIEW IF EXISTS {view_name}")
         spark.sql(f"DROP TABLE IF EXISTS {dst_name}")

@@ -21,10 +21,14 @@ use datafusion::physical_plan::filter::FilterExec;
 use crate::conversion::scalar::{
     CANONICAL_F16_NAN_BITS, CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS, F16,
 };
-use crate::datasource::pruning::canonicalize_float_scalar;
+use crate::datasource::pruning::{
+    canonicalize_float_scalar, canonicalize_physical_predicate_floats,
+};
 use crate::datasource::{predicate_uses_struct_value, simplify_expr};
 use crate::physical_plan::DeltaMetadataStatsExec;
-use crate::schema::{logical_to_physical_arrow_paths, make_physical_arrow_schema};
+use crate::schema::{
+    delta_col_eq, delta_col_key, logical_to_physical_arrow_paths, make_physical_arrow_schema,
+};
 use crate::spec::fields::{
     FIELD_NAME_STATS_PARSED, STATS_FIELD_MAX_VALUES, STATS_FIELD_MIN_VALUES,
     STATS_FIELD_NULL_COUNT, STATS_FIELD_NUM_RECORDS,
@@ -37,7 +41,7 @@ pub(crate) fn predicate_requires_stats(expr: &Expr, partition_columns: &[String]
     expr.column_refs().iter().any(|col| {
         !partition_columns
             .iter()
-            .any(|part| sail_common::utils::string::spark_case_insensitive_name_eq(part, &col.name))
+            .any(|part| delta_col_eq(part, &col.name))
     })
 }
 
@@ -97,6 +101,7 @@ pub(crate) fn build_metadata_filter(
     let predicate = type_partition_columns(predicate, &partition_columns, logical_schema)?;
     let df_schema = input.schema().to_dfschema()?;
     let physical_expr = simplify_expr(session, &df_schema, predicate)?;
+    let physical_expr = canonicalize_physical_predicate_floats(physical_expr)?;
     Ok(Arc::new(FilterExec::try_new(physical_expr, input)?))
 }
 
@@ -111,9 +116,10 @@ fn type_partition_columns(
             let Expr::Column(column) = &expr else {
                 return Ok(Transformed::no(expr));
             };
-            if !partition_columns.iter().any(|part| {
-                sail_common::utils::string::spark_case_insensitive_name_eq(part, &column.name)
-            }) {
+            if !partition_columns
+                .iter()
+                .any(|part| delta_col_eq(part, &column.name))
+            {
                 return Ok(Transformed::no(expr));
             }
             let field =
@@ -133,10 +139,10 @@ fn type_partition_columns(
                 column_expr(field.name())
             };
             let value = nullif(col_expr, lit(""));
-            Ok(Transformed::yes(Expr::Cast(Cast::new(
-                Box::new(value),
-                data_type,
-            ))))
+            let cast_expr = Expr::Cast(Cast::new(Box::new(value), data_type.clone()));
+            let canonical =
+                wrap_canonical_float_expr(cast_expr.clone(), &data_type).unwrap_or(cast_expr);
+            Ok(Transformed::yes(canonical))
         })
         .map(|transformed| transformed.data)
 }
@@ -151,21 +157,21 @@ pub(crate) fn build_metadata_stats_schema(
         .column_refs()
         .iter()
         .filter_map(|column| {
-            let col_lower = column.name.to_lowercase();
+            let col_lower = delta_col_key(&column.name);
             if snapshot
                 .schema()
                 .fields()
                 .iter()
-                .any(|f| f.name().to_lowercase() == col_lower)
+                .any(|f| delta_col_key(f.name()) == col_lower)
             {
                 Some(col_lower)
             } else {
-                let root_lower = column.name.split('.').next()?.to_lowercase();
+                let root_lower = delta_col_key(column.name.split('.').next()?);
                 snapshot
                     .schema()
                     .fields()
                     .iter()
-                    .any(|f| f.name().to_lowercase() == root_lower)
+                    .any(|f| delta_col_key(f.name()) == root_lower)
                     .then_some(root_lower)
             }
         })
@@ -175,11 +181,11 @@ pub(crate) fn build_metadata_stats_schema(
         .fields()
         .iter()
         .filter(|field| {
-            !partition_cols.iter().any(|part| {
-                sail_common::utils::string::spark_case_insensitive_name_eq(part, field.name())
-            })
+            !partition_cols
+                .iter()
+                .any(|part| delta_col_eq(part, field.name()))
         })
-        .filter(|field| referenced_lower.contains(&field.name().to_lowercase()))
+        .filter(|field| referenced_lower.contains(&delta_col_key(field.name())))
         .map(|field| field.as_ref().clone())
         .collect::<Vec<_>>();
     let logical_non_partition = ArrowSchema::new(non_partition_fields);
@@ -204,7 +210,7 @@ fn rewrite_predicate_for_metadata_with_logical_schema(
         .iter()
         .map(|(k, v)| {
             (
-                k.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>(),
+                k.iter().map(|s| delta_col_key(s)).collect::<Vec<_>>(),
                 v.clone(),
             )
         })
@@ -252,9 +258,9 @@ struct ExprTemplate {
 impl MetadataPredicateRewriter<'_> {
     fn rewrite(&self, expr: Expr) -> Expr {
         if expr.column_refs().iter().all(|column| {
-            self.partition_columns.iter().any(|part| {
-                sail_common::utils::string::spark_case_insensitive_name_eq(part, &column.name)
-            })
+            self.partition_columns
+                .iter()
+                .any(|part| delta_col_eq(part, &column.name))
         }) {
             return expr;
         }
@@ -499,12 +505,10 @@ impl MetadataPredicateRewriter<'_> {
 
     fn is_partition_column(&self, template: &ExprTemplate) -> bool {
         template.logical_path.len() == 1
-            && self.partition_columns.iter().any(|part| {
-                sail_common::utils::string::spark_case_insensitive_name_eq(
-                    part,
-                    template.root_name(),
-                )
-            })
+            && self
+                .partition_columns
+                .iter()
+                .any(|part| delta_col_eq(part, template.root_name()))
     }
 
     fn stats_num_records_expr(&self) -> Expr {
@@ -552,7 +556,7 @@ impl MetadataPredicateRewriter<'_> {
 
     fn logical_leaf_type(&self, logical_path: &[String]) -> Option<&ArrowDataType> {
         let (root, rest) = logical_path.split_first()?;
-        let root_lower = root.to_lowercase();
+        let root_lower = delta_col_key(root);
         let mut current_type = self
             .logical_schema
             .field_with_name(root)
@@ -561,7 +565,7 @@ impl MetadataPredicateRewriter<'_> {
                 self.logical_schema
                     .fields()
                     .iter()
-                    .find(|f| f.name().to_lowercase() == root_lower)
+                    .find(|f| delta_col_key(f.name()) == root_lower)
                     .map(AsRef::as_ref)
             })?
             .data_type();
@@ -569,11 +573,11 @@ impl MetadataPredicateRewriter<'_> {
             let ArrowDataType::Struct(fields) = current_type else {
                 return None;
             };
-            let seg_lower = segment.to_lowercase();
+            let seg_lower = delta_col_key(segment);
             let field = fields
                 .find(segment)
                 .map(|(_, f)| f)
-                .or_else(|| fields.iter().find(|f| f.name().to_lowercase() == seg_lower))?;
+                .or_else(|| fields.iter().find(|f| delta_col_key(f.name()) == seg_lower))?;
             current_type = field.data_type();
         }
         (!matches!(current_type, ArrowDataType::Struct(_))).then_some(current_type)
@@ -593,7 +597,7 @@ impl MetadataPredicateRewriter<'_> {
             .or_else(|| {
                 let lower = logical_path
                     .iter()
-                    .map(|s| s.to_lowercase())
+                    .map(|s| delta_col_key(s))
                     .collect::<Vec<_>>();
                 self.ci_stats_paths.get(&lower).cloned()
             })
@@ -602,11 +606,11 @@ impl MetadataPredicateRewriter<'_> {
             let ArrowDataType::Struct(fields) = current_type else {
                 return None;
             };
-            let seg_lower = segment.to_lowercase();
+            let seg_lower = delta_col_key(&segment);
             let matched_field = fields
                 .find(&segment)
                 .map(|(_, f)| f)
-                .or_else(|| fields.iter().find(|f| f.name().to_lowercase() == seg_lower))?;
+                .or_else(|| fields.iter().find(|f| delta_col_key(f.name()) == seg_lower))?;
             current_type = matched_field.data_type();
             expr = get_field(expr, matched_field.name());
         }

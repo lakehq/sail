@@ -96,7 +96,8 @@ impl PlanResolver<'_> {
         } = table;
 
         // Check if the name is in the form `<format>.<path>` where `<format>` is a
-        // registered data source and `<path>` is an explicit path/URI.
+        // registered data source and `<path>` is an explicit path/URI identifier.
+        // Bare 2-part identifiers such as `delta.tbl` resolve through the catalog first.
         if let [format, path] = name.parts()
             && is_sql_path_identifier(path.as_ref())
         {
@@ -104,15 +105,15 @@ impl PlanResolver<'_> {
             let registry = self.ctx.extension::<DataSourceRegistry>()?;
             if registry.get_data_source(&format).is_ok() {
                 let is_lake = registry.get_lake_source(&format).is_ok();
-                let path_str = path.as_ref().to_string();
                 let temporal_options = self
                     .resolve_time_travel_options(&format, temporal, state)
                     .await?;
+                let raw_path = path.as_ref().to_string();
                 let source = spec::ReadDataSource {
                     format: Some(format),
                     schema: None,
                     options: options.into_iter().chain(temporal_options).collect(),
-                    paths: vec![path_str.clone()],
+                    paths: vec![raw_path.clone()],
                     predicates: vec![],
                 };
                 let plan = self
@@ -120,7 +121,7 @@ impl PlanResolver<'_> {
                     .await
                     .map_err(|err| {
                         if is_lake {
-                            map_plan_missing_lake_path_error(err, &path_str)
+                            map_plan_missing_lake_path_error(err, &raw_path)
                         } else {
                             err
                         }
@@ -330,8 +331,10 @@ impl PlanResolver<'_> {
                         if required_format.is_none()
                             && matches!(error, CatalogError::NotFound(_, _))
                             && let [first, second] = reference.as_slice()
-                            && first.eq_ignore_ascii_case("iceberg")
                             && !is_sql_path_identifier(second)
+                            && data_source_registry
+                                .get_lake_source_if_supported(first)?
+                                .is_some_and(|s| s.allows_bare_two_part_path_fallback())
                         {
                             let format = first.to_ascii_lowercase();
                             let temporal_options = self
@@ -394,12 +397,50 @@ impl PlanResolver<'_> {
                 required_format,
             ));
         }
-        let table_reference = match table_reference {
-            Ok(table_reference) => table_reference,
-            Err(_) if reference.len() > 3 || lake_relation.is_some() => {
-                state.register_relation_name(reference.clone())
+        let relation_fqn = if matches!(
+            &status.kind,
+            TableKind::Table { .. } | TableKind::View { .. }
+        ) {
+            let mut base = manager
+                .resolve_fully_qualified_object_name(&catalog_reference)
+                .ok()
+                .or_else(|| resolved.as_ref().map(|r| r.execution.catalog_table.clone()))
+                .or_else(|| {
+                    status.catalog.as_ref().map(|catalog| {
+                        std::iter::once(catalog.clone())
+                            .chain(status.database.iter().cloned())
+                            .chain(std::iter::once(status.name.clone()))
+                            .collect()
+                    })
+                });
+            if let (Some(parts), Some((_, relation))) = (&mut base, lake_relation.as_ref()) {
+                parts.push(relation.name().to_string());
             }
-            Err(error) => return Err(error),
+            base
+        } else {
+            None
+        };
+        let (table_reference, extra_relation_fqn) = match relation_fqn {
+            Some(parts) if parts.len() > 3 || lake_relation.is_some() => {
+                (state.register_relation_name(parts), None)
+            }
+            Some(parts) => match table_reference {
+                Ok(table_reference) => {
+                    let extra = (name.parts().len() < parts.len()).then_some(parts);
+                    (table_reference, extra)
+                }
+                Err(_) if reference.len() > 3 => {
+                    (state.register_relation_name(reference.clone()), None)
+                }
+                Err(error) => return Err(error),
+            },
+            None => match table_reference {
+                Ok(table_reference) => (table_reference, None),
+                Err(_) if reference.len() > 3 || lake_relation.is_some() => {
+                    (state.register_relation_name(reference.clone()), None)
+                }
+                Err(error) => return Err(error),
+            },
         };
         let plan = match &status.kind {
             TableKind::Table { format, .. } => {
@@ -480,7 +521,12 @@ impl PlanResolver<'_> {
                     state,
                 ))
                 .await?;
-                self.resolve_catalog_table_scans(sources, table_reference, origin, state)?
+                let plan =
+                    self.resolve_catalog_table_scans(sources, table_reference, origin, state)?;
+                if let Some(fqn) = extra_relation_fqn {
+                    state.set_schema_relation_fqn(plan.schema(), fqn);
+                }
+                plan
             }
             TableKind::View {
                 definition,
@@ -493,13 +539,18 @@ impl PlanResolver<'_> {
                         "SQL time travel is not supported for views",
                     ));
                 }
-                self.resolve_table_view(
-                    definition.clone(),
-                    columns.clone(),
-                    table_reference.clone(),
-                    state,
-                )
-                .await?
+                let plan = self
+                    .resolve_table_view(
+                        definition.clone(),
+                        columns.clone(),
+                        table_reference.clone(),
+                        state,
+                    )
+                    .await?;
+                if let Some(fqn) = extra_relation_fqn {
+                    state.set_schema_relation_fqn(plan.schema(), fqn);
+                }
+                plan
             }
             TableKind::TemporaryView { plan, .. } | TableKind::GlobalTemporaryView { plan, .. } => {
                 if temporal.is_some() {

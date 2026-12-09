@@ -355,7 +355,8 @@ fn merge_metadata(prev: &StructField, new: &StructField) -> HashMap<String, Meta
 
     for (key, value) in new.metadata() {
         let is_column_mapping_key = key == ColumnMetadataKey::ColumnMappingId.as_ref()
-            || key == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref();
+            || key == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref()
+            || key == "delta.columnMapping.nested.ids";
 
         if is_column_mapping_key {
             // Preserve existing column mapping metadata if present; otherwise add it.
@@ -590,6 +591,7 @@ fn overwrite_struct(
                 }
             });
 
+            let reused = reuse_pair.is_some();
             let (assigned_id, assigned_phys) = reuse_pair.unwrap_or_else(|| {
                 (
                     counter.fetch_add(1, Ordering::Relaxed),
@@ -607,6 +609,16 @@ fn overwrite_struct(
                     .to_string(),
                 MetadataValue::String(assigned_phys),
             );
+            if reused
+                && let Some(prev_field) = prev
+                && let Some(nested_ids) =
+                    prev_field.metadata().get("delta.columnMapping.nested.ids")
+            {
+                metadata.insert(
+                    "delta.columnMapping.nested.ids".to_string(),
+                    nested_ids.clone(),
+                );
+            }
 
             let new_data_type =
                 overwrite_nested_type(prev.map(StructField::data_type), nf.data_type(), counter);

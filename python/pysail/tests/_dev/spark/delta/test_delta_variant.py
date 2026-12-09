@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -12,6 +13,7 @@ from pyspark.sql import Row
 from pyspark.sql import functions as F  # noqa: N812
 
 from pysail.testing._dev.spark.utils.jvm import classic_spark_mode
+from pysail.testing.spark.utils.common import write_arrow_file
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.delta.utils import _effective, _tree
 
@@ -238,12 +240,10 @@ def test_delta_shredded_variant_pre_1970_timestamp_nanos_stats(spark, tmp_path: 
                 ]
             ),
         )
-        ns_arrow_file = tmp_path / "ns_timestamps.arrow"
-        with pa.OSFile(str(ns_arrow_file), "wb") as sink, pa.ipc.new_file(sink, pa_table.schema) as writer:
-            writer.write_table(pa_table)
+        ns_arrow_dir = write_arrow_file(tmp_path / "ns_timestamps", pa_table)
         (
             spark.read.format("arrow")
-            .load(str(ns_arrow_file))
+            .load(str(ns_arrow_dir))
             .selectExpr(
                 "id",
                 "CAST(ts_utc AS VARIANT) AS v_utc",
@@ -288,6 +288,56 @@ def test_delta_shredded_variant_pre_1970_timestamp_nanos_stats(spark, tmp_path: 
         assert "1969-12-31" in rows[1].utc_json
         assert "1969-12-31" in rows[1].ntz_json
         assert "1969-12-31" in rows[1].obj_json
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_delta_shredded_variant_nan_and_negative_zero_float_stats(spark, tmp_path: Path):
+    table_path = tmp_path / "delta_variant_shredded_floats"
+    table_name = "delta_variant_shredded_floats_table"
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (
+          id INT,
+          v_num VARIANT,
+          v_obj VARIANT
+        )
+        USING DELTA
+        LOCATION '{escape_sql_string_literal(table_path.as_posix())}'
+        TBLPROPERTIES ('delta.enableVariantShredding' = 'true')
+        """
+    )
+    try:
+        spark.sql(
+            f"""
+            INSERT INTO {table_name}
+            SELECT * FROM VALUES
+              (1, CAST(CAST('NaN' AS DOUBLE) AS VARIANT), to_variant_object(named_struct('d', CAST('NaN' AS DOUBLE)))),
+              (2, CAST(CAST('-0.0' AS DOUBLE) AS VARIANT), to_variant_object(named_struct('d', CAST('-0.0' AS DOUBLE))))
+            """  # noqa: S608
+        )
+        stats = _first_add_stats(table_path)
+        assert stats["numRecords"] == 2
+        assert stats["nullCount"]["v_num"] == 0
+        assert stats["nullCount"]["v_obj"] == 0
+
+        rows = (
+            spark.read.format("delta")
+            .load(str(table_path))
+            .selectExpr(
+                "id",
+                "variant_get(v_num, '$', 'double') AS num_d",
+                "variant_get(v_obj, '$.d', 'double') AS obj_d",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert len(rows) == 2
+        assert math.isnan(rows[0].num_d)
+        assert math.isnan(rows[0].obj_d)
+        assert rows[1].num_d == 0.0
+        assert rows[1].obj_d == 0.0
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")
 

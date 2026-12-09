@@ -421,13 +421,19 @@ fn str_is_truthy(value: &str) -> bool {
 
 /// Returns the URI of the Unity Catalog API for a workspace URL.
 ///
-/// The API path is added if the URL has no path, since the host of a workspace
-/// (e.g. `DATABRICKS_HOST`) is configured without it.
+/// Preserves any reverse-proxy subpath prefix (such as `https://proxy.corp/uc-gateway`)
+/// and appends `/api/2.1/unity-catalog` unless already present.
 fn workspace_api_uri(workspace_url: &str) -> String {
     let trimmed = workspace_url.trim().trim_end_matches('/');
     match reqwest::Url::parse(trimmed) {
-        Ok(url) if url.has_host() && matches!(url.path(), "" | "/") => {
-            format!("{}{WORKSPACE_API_PATH}", url.origin().ascii_serialization())
+        Ok(url) if url.has_host() => {
+            let path = url.path().trim_end_matches('/');
+            let origin = url.origin().ascii_serialization();
+            if path.ends_with(WORKSPACE_API_PATH) {
+                format!("{origin}{path}")
+            } else {
+                format!("{origin}{path}{WORKSPACE_API_PATH}")
+            }
         }
         _ => trimmed.to_string(),
     }

@@ -173,7 +173,7 @@ fn merge_name_key(name: &str, case_sensitive: bool) -> String {
     if case_sensitive {
         name.to_string()
     } else {
-        name.to_lowercase()
+        sail_common::utils::string::spark_case_insensitive_name_key(name)
     }
 }
 
@@ -181,7 +181,7 @@ fn merge_names_equal(left: &str, right: &str, case_sensitive: bool) -> bool {
     if case_sensitive {
         left == right
     } else {
-        left.to_lowercase() == right.to_lowercase()
+        sail_common::utils::string::spark_case_insensitive_name_eq(left, right)
     }
 }
 
@@ -1947,7 +1947,7 @@ fn schema_implies_unique_for_columns(schema: &DFSchema, key_cols: &[String]) -> 
     use std::collections::{HashMap, HashSet};
 
     fn norm_ident(s: &str) -> String {
-        s.to_lowercase()
+        sail_common::utils::string::spark_case_insensitive_name_key(s)
     }
 
     let mut index_by_name: HashMap<String, usize> = HashMap::new();
@@ -2020,7 +2020,7 @@ fn same_column_set_case_insensitive(a: &[String], b: &[String]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let norm = |s: &String| s.to_lowercase();
+    let norm = |s: &String| sail_common::utils::string::spark_case_insensitive_name_key(s);
     let sa: HashSet<String> = a.iter().map(norm).collect();
     let sb: HashSet<String> = b.iter().map(norm).collect();
     sa.len() == a.len() && sb.len() == b.len() && sa == sb

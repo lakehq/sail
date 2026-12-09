@@ -208,19 +208,30 @@ impl ObjectStore for BucketPrefixObjectStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, Result<ObjectMeta>> {
-        let stripped_prefix = match self.strip_optional_prefix(prefix) {
-            Ok(stripped) => stripped,
-            Err(err) => return futures::stream::once(async move { Err(err) }).boxed(),
-        };
-        let stripped_offset = match self.strip_bucket(offset) {
-            Ok(stripped) => stripped,
-            Err(err) => return futures::stream::once(async move { Err(err) }).boxed(),
-        };
-        let bucket_path = self.bucket_path.clone();
-        self.inner
-            .list_with_offset(stripped_prefix.as_ref(), &stripped_offset)
-            .map(move |res| res.map(|meta| Self::prepend_meta_path(&bucket_path, meta)))
-            .boxed()
+        let offset_str = offset.as_ref();
+        let bucket_slash = format!("{}/", self.bucket);
+        if let Some(inner_offset) = offset_str.strip_prefix(bucket_slash.as_str()) {
+            if inner_offset.is_empty() {
+                return self.list(prefix);
+            }
+            let stripped_prefix = match self.strip_optional_prefix(prefix) {
+                Ok(stripped) => stripped,
+                Err(err) => return futures::stream::once(async move { Err(err) }).boxed(),
+            };
+            let stripped_offset = Path::from(inner_offset);
+            let bucket_path = self.bucket_path.clone();
+            self.inner
+                .list_with_offset(stripped_prefix.as_ref(), &stripped_offset)
+                .map(move |res| res.map(|meta| Self::prepend_meta_path(&bucket_path, meta)))
+                .boxed()
+        } else if offset_str < bucket_slash.as_str() {
+            self.list(prefix)
+        } else {
+            if let Err(err) = self.strip_optional_prefix(prefix) {
+                return futures::stream::once(async move { Err(err) }).boxed();
+            }
+            futures::stream::empty().boxed()
+        }
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
@@ -314,9 +325,10 @@ impl MultipartStore for BucketPrefixObjectStore {
 /// Host-level path-style cloud HTTP(S) [`ObjectStore`] (`https://<host>[:<port>]/`) that
 /// lazily builds and caches per-bucket/container inner cloud stores wrapped in
 /// [`BucketPrefixObjectStore`].
+#[derive(Clone)]
 pub struct PathStyleCloudObjectStore {
     base_url: Url,
-    stores: DashMap<String, StoreWithMultipart>,
+    stores: Arc<DashMap<String, StoreWithMultipart>>,
 }
 
 impl fmt::Debug for PathStyleCloudObjectStore {
@@ -335,15 +347,15 @@ impl PathStyleCloudObjectStore {
         base_url.set_path("/");
         Self {
             base_url,
-            stores: DashMap::new(),
+            stores: Arc::new(DashMap::new()),
         }
     }
 
-    fn extract_bucket(location: &Path) -> Result<String> {
+    fn extract_bucket(location: &Path) -> Result<&str> {
         location
-            .parts()
+            .as_ref()
+            .split('/')
             .next()
-            .map(|part| part.as_ref().to_string())
             .filter(|bucket| !bucket.is_empty())
             .ok_or_else(|| object_store::Error::NotFound {
                 path: location.to_string(),
@@ -387,12 +399,12 @@ impl PathStyleCloudObjectStore {
 
     fn store_for_path(&self, location: &Path) -> Result<Arc<dyn ObjectStore>> {
         let bucket = Self::extract_bucket(location)?;
-        Ok(self.resolve_bucket_pair(&bucket)?.0)
+        Ok(self.resolve_bucket_pair(bucket)?.0)
     }
 
     fn multipart_for_path(&self, location: &Path) -> Result<Arc<dyn MultipartStore>> {
         let bucket = Self::extract_bucket(location)?;
-        self.resolve_bucket_pair(&bucket)?
+        self.resolve_bucket_pair(bucket)?
             .1
             .ok_or_else(|| object_store::Error::NotSupported {
                 source: "multipart upload is not supported for this object store".into(),
@@ -446,15 +458,11 @@ impl ObjectStore for PathStyleCloudObjectStore {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
-        let base_url = self.base_url.clone();
-        let stores = self.stores.clone();
+        let this = self.clone();
         locations
             .chunks(DELETE_GROUP_SIZE)
             .flat_map(move |batch| {
-                let helper = PathStyleCloudObjectStore {
-                    base_url: base_url.clone(),
-                    stores: stores.clone(),
-                };
+                let this = this.clone();
                 let mut errors: Vec<Result<Path>> = Vec::new();
                 let mut groups: Vec<(String, Arc<dyn ObjectStore>, Vec<Path>)> = Vec::new();
                 for item in batch {
@@ -472,17 +480,18 @@ impl ObjectStore for PathStyleCloudObjectStore {
                             continue;
                         }
                     };
-                    let store = match helper.resolve_bucket_pair(&bucket) {
+                    if let Some((_, _, paths)) = groups.iter_mut().find(|(b, _, _)| b == bucket) {
+                        paths.push(loc);
+                        continue;
+                    }
+                    let store = match this.resolve_bucket_pair(bucket) {
                         Ok((s, _)) => s,
                         Err(err) => {
                             errors.push(Err(err));
                             continue;
                         }
                     };
-                    match groups.iter_mut().find(|(b, _, _)| b == &bucket) {
-                        Some((_, _, paths)) => paths.push(loc),
-                        None => groups.push((bucket, store, vec![loc])),
-                    }
+                    groups.push((bucket.to_string(), store, vec![loc]));
                 }
                 let deleted = groups.into_iter().map(|(_, store, group)| {
                     store.delete_stream(futures::stream::iter(group.into_iter().map(Ok)).boxed())
@@ -515,12 +524,21 @@ impl ObjectStore for PathStyleCloudObjectStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, Result<ObjectMeta>> {
-        let target_for_bucket = prefix.filter(|p| !p.as_ref().is_empty()).unwrap_or(offset);
-        let store = match self.store_for_path(target_for_bucket) {
+        let Some(p) = prefix.filter(|p| !p.as_ref().is_empty()) else {
+            return futures::stream::once(async {
+                Err(object_store::Error::NotSupported {
+                    source:
+                        "listing a path-style cloud HTTP(S) host requires a bucket or container prefix"
+                            .into(),
+                })
+            })
+            .boxed();
+        };
+        let store = match self.store_for_path(p) {
             Ok(store) => store,
             Err(err) => return futures::stream::once(async move { Err(err) }).boxed(),
         };
-        store.list_with_offset(prefix, offset)
+        store.list_with_offset(Some(p), offset)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
@@ -543,7 +561,7 @@ impl ObjectStore for PathStyleCloudObjectStore {
                     .into(),
             });
         }
-        self.resolve_bucket_pair(&from_bucket)?
+        self.resolve_bucket_pair(from_bucket)?
             .0
             .copy_opts(from, to, options)
             .await
@@ -558,7 +576,7 @@ impl ObjectStore for PathStyleCloudObjectStore {
                     .into(),
             });
         }
-        self.resolve_bucket_pair(&from_bucket)?
+        self.resolve_bucket_pair(from_bucket)?
             .0
             .rename_opts(from, to, options)
             .await

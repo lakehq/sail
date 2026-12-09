@@ -26,35 +26,16 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
-        if let [format, path] = table.parts()
-            && is_sql_path_identifier(path.as_ref())
-            && registry
-                .get_lake_source(&format.as_ref().to_ascii_lowercase())
-                .is_ok()
-        {
-            let target = self.resolve_row_level_target(&table, state).await?;
-            let source = registry.get_lake_source(&target.format)?;
-            let target_plan = Arc::new(self.resolve_row_level_table_plan(table, state).await?);
-            let truncate = source
-                .plan_row_level_operation(
-                    &self.ctx.state(),
-                    RowLevelOperation::Truncate {
-                        target_plan,
-                        target: Box::new(target),
-                    },
-                )
-                .await?;
-            return Ok(LogicalPlan::Extension(Extension {
-                node: Arc::new(BarrierNode::new(
-                    vec![Arc::new(truncate)],
-                    Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
-                        produce_one_row: false,
-                        schema: Arc::new(DFSchema::empty()),
-                    })),
-                )),
-            }));
-        }
-        // Resolve views before format paths, including temporary views shadowing tables.
+        let is_direct_lake_path = |tbl: &spec::ObjectName| -> bool {
+            let [format, path] = tbl.parts() else {
+                return false;
+            };
+            is_sql_path_identifier(path.as_ref())
+                && registry
+                    .get_lake_source(&format.as_ref().to_ascii_lowercase())
+                    .is_ok()
+        };
+        // Resolve views and catalog tables before format paths, including temporary views shadowing tables.
         let manager = self.ctx.extension::<CatalogManager>()?;
         let reference: Vec<String> = table.clone().into();
         let lookup_table = match Self::lookup_catalog_table_or_view(&manager, &reference, state)
@@ -113,11 +94,19 @@ impl PlanResolver<'_> {
                     )
                 {
                     table
+                } else if is_direct_lake_path(&table) {
+                    table
                 } else {
                     return Err(error.into());
                 }
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                if is_direct_lake_path(&table) {
+                    table
+                } else {
+                    return Err(error.into());
+                }
+            }
         };
         let target = self.resolve_row_level_target(&lookup_table, state).await?;
         let source = registry.get_lake_source(&target.format)?;

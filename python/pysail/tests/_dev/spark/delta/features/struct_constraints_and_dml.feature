@@ -99,6 +99,18 @@ Feature: Delta Lake Nested Struct NOT NULL Constraints, Container Alignment, and
         ON t.id = src.id
         WHEN MATCHED THEN UPDATE SET t.s = NULL
         """
+      Given statement
+        """
+        UPDATE delta_nested_struct_not_null_tbl
+        SET s.inner.x = CASE WHEN id = 1 THEN 77 ELSE CAST(NULL AS INT) END
+        WHERE id = 1
+        """
+      Given statement with error DELTA_NOT_NULL_CONSTRAINT_VIOLATED.*column: s\.inner\.x
+        """
+        UPDATE delta_nested_struct_not_null_tbl
+        SET s.inner.x = NULL
+        WHERE id = 1
+        """
       When query
         """
         SELECT id, s.inner.x AS x, s.inner.y AS y, s.tag AS tag
@@ -106,7 +118,7 @@ Feature: Delta Lake Nested Struct NOT NULL Constraints, Container Alignment, and
         """
       Then query result ordered
         | id | x  | y | tag       |
-        | 1  | 50 | 4 | merged_ok |
+        | 1  | 77 | 4 | merged_ok |
 
   Rule: INSERT BY NAME, container struct alignment, and VARIANT boundary safety
 
@@ -227,3 +239,82 @@ Feature: Delta Lake Nested Struct NOT NULL Constraints, Container Alignment, and
       Then query result ordered
         | id | pastry | score |
         | 1  | filled | 19    |
+
+    Scenario: Constrained table aligns partial-case and subset non-null named_struct writes without dropping fields to NULL
+      Given variable location for temporary directory delta_constrained_partial_struct
+      Given final statement
+        """
+        DROP TABLE IF EXISTS t_constrained_partial_struct
+        """
+      Given statement template
+        """
+        CREATE TABLE t_constrained_partial_struct (
+          id INT,
+          s STRUCT<a: STRING NOT NULL, b: STRING>
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO t_constrained_partial_struct BY NAME
+        SELECT named_struct('B', 'from_b', 'a', 'from_a') AS s, 1 AS id
+        """
+      Given append query to catalog delta table t_constrained_partial_struct
+        """
+        SELECT 2 AS id, named_struct('A', 'only_a') AS s
+        """
+      Given append query to catalog delta table t_constrained_partial_struct fails with DELTA_NOT_NULL_CONSTRAINT_VIOLATED.*column: s\.a
+        """
+        SELECT 3 AS id, named_struct('B', 'only_b') AS s
+        """
+      When query
+        """
+        SELECT id, s.a AS sa, s.b AS sb
+        FROM t_constrained_partial_struct
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | sa     | sb     |
+        | 1  | from_a | from_b |
+        | 2  | only_a | NULL   |
+
+    Scenario: Nested TIMESTAMP and TIMESTAMP_NTZ convert wall-clock values in session timeZone
+      Given variable location for temporary directory delta_tz_containers
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_tz_containers_tbl
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_tz_containers_tbl (
+          id INT,
+          s STRUCT<to_ltz: TIMESTAMP, to_ntz: TIMESTAMP_NTZ>
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.feature.timestampNtz' = 'supported',
+          'delta.minReaderVersion' = '3',
+          'delta.minWriterVersion' = '7'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_tz_containers_tbl
+        SELECT 1, named_struct(
+          'to_ltz', TIMESTAMP_NTZ '2024-01-15 12:00:00',
+          'to_ntz', TIMESTAMP '2024-01-15 20:00:00Z'
+        )
+        """
+      When query
+        """
+        SELECT
+          CAST(s.to_ltz AS STRING) AS ltz_local,
+          CAST(s.to_ntz AS STRING) AS ntz_wall
+        FROM delta_tz_containers_tbl
+        """
+      Then query result ordered
+        | ltz_local           | ntz_wall            |
+        | 2024-01-15 12:00:00 | 2024-01-15 12:00:00 |

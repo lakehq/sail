@@ -195,7 +195,7 @@ pub(crate) async fn replace_columns(
             &current,
             snapshot.metadata().configuration(),
             &full_path,
-            DependentMutation::DdlTypeChange,
+            DependentMutation::ReplaceColumnsTypeChange,
             &drops,
         )
         .map_err(|e| DataFusionError::Plan(e.to_string()))?;

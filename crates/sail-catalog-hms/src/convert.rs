@@ -366,8 +366,9 @@ pub(crate) fn alter_spark_column_default(
     table: &mut Table,
     column_path: &[String],
     default: Option<String>,
+    case_sensitive: bool,
 ) -> CatalogResult<()> {
-    alter_spark_schema_field(table, column_path, |field| {
+    alter_spark_schema_field(table, column_path, case_sensitive, |field| {
         let metadata = field
             .as_object_mut()
             .ok_or_else(|| {
@@ -396,10 +397,21 @@ pub(crate) fn alter_spark_column_type(
     table: &mut Table,
     column_path: &[String],
     data_type: &DataType,
+    case_sensitive: bool,
 ) -> CatalogResult<()> {
     let schema = spark_struct_json_from_fields(&[Field::new("column", data_type.clone(), true)])?;
-    alter_spark_schema_field(table, column_path, |field| {
-        field["type"] = schema["fields"][0]["type"].clone();
+    alter_spark_schema_field(table, column_path, case_sensitive, |field| {
+        let obj = field.as_object_mut().ok_or_else(|| {
+            CatalogError::InvalidArgument("Invalid Spark schema field JSON".to_string())
+        })?;
+        if let Some(new_type) = schema
+            .get("fields")
+            .and_then(|f| f.get(0))
+            .and_then(|f| f.get("type"))
+            .cloned()
+        {
+            obj.insert("type".to_string(), new_type);
+        }
         Ok(())
     })
 }
@@ -407,6 +419,7 @@ pub(crate) fn alter_spark_column_type(
 fn alter_spark_schema_field(
     table: &mut Table,
     column_path: &[String],
+    case_sensitive: bool,
     update: impl FnOnce(&mut serde_json::Value) -> CatalogResult<()>,
 ) -> CatalogResult<()> {
     let [column_name] = column_path else {
@@ -430,7 +443,14 @@ fn alter_spark_schema_field(
         field
             .get("name")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|name| name.eq_ignore_ascii_case(column_name))
+            .is_some_and(|name| {
+                name == column_name
+                    || (!case_sensitive
+                        && sail_common::utils::string::spark_case_insensitive_name_eq(
+                            name,
+                            column_name,
+                        ))
+            })
     }) else {
         // Delta may omit its schema from HMS; its transaction log owns these columns.
         if table_provider_format(table.parameters.as_ref()).as_deref() == Some("delta") {
@@ -990,28 +1010,62 @@ pub(crate) fn replace_columns(
     replace_columns_with_partitions(table, schema, partition_names)
 }
 
+pub(crate) fn set_partitioning(
+    table: &mut Table,
+    partition_by: &[sail_catalog::provider::CatalogPartitionField],
+) -> CatalogResult<()> {
+    if is_iceberg_table_parameters(table.parameters.as_ref()) {
+        return Ok(());
+    }
+    if partition_by.iter().any(|p| p.transform.is_some()) {
+        return Err(CatalogError::NotSupported(
+            "partition transforms are not supported by Hive Metastore for non-Iceberg tables"
+                .to_string(),
+        ));
+    }
+    let spark_schema = read_large_table_prop(table.parameters.as_ref(), SPARK_SCHEMA_KEY)?;
+    let fields = if let Some(schema) = spark_schema {
+        spark_struct_json_to_fields(&schema)?
+    } else {
+        columns_from_hms(table.sd.as_ref(), table.partition_keys.as_ref())?
+            .iter()
+            .map(TableColumnStatus::field)
+            .collect()
+    };
+    let schema = arrow::datatypes::Schema::new(fields);
+    let partition_names: Vec<String> = partition_by.iter().map(|p| p.column.clone()).collect();
+    replace_columns_with_partitions(table, &schema, partition_names)
+}
+
 fn replace_columns_with_partitions(
     table: &mut Table,
     updated: &arrow::datatypes::Schema,
     partition_names: Vec<String>,
 ) -> CatalogResult<()> {
     let mut columns = Vec::new();
-    let mut partitions = Vec::new();
+    let mut partition_slots: Vec<Option<FieldSchema>> = vec![None; partition_names.len()];
+    let mut resolved_partition_names: Vec<String> = partition_names.clone();
     for field in updated.fields() {
         let column = create_field_schema(
             field.name().clone(),
             field.data_type(),
             field.metadata().get("comment").cloned(),
         )?;
-        if partition_names
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(field.name()))
-        {
-            partitions.push(column);
+        if let Some(index) = partition_names.iter().position(|name| {
+            name == field.name()
+                || sail_common::utils::string::spark_case_insensitive_name_eq(name, field.name())
+        }) {
+            if let Some(slot) = partition_slots.get_mut(index) {
+                *slot = Some(column);
+            }
+            if let Some(name_slot) = resolved_partition_names.get_mut(index) {
+                *name_slot = field.name().clone();
+            }
         } else {
             columns.push(column);
         }
     }
+    let partitions: Vec<FieldSchema> = partition_slots.into_iter().flatten().collect();
     let storage = table
         .sd
         .as_mut()
@@ -1035,11 +1089,21 @@ fn replace_columns_with_partitions(
     let json = serde_json::to_string(&value).map_err(|e| CatalogError::External(e.to_string()))?;
     let parameters = table.parameters.get_or_insert_with(HashMap::new);
     write_large_table_prop(parameters, SPARK_SCHEMA_KEY, &json);
-    for (i, partition) in partition_names.iter().enumerate() {
+    parameters.retain(|key, _| {
+        key != "spark.sql.sources.schema.numPartCols"
+            && !key.starts_with("spark.sql.sources.schema.partCol.")
+    });
+    if !resolved_partition_names.is_empty() {
         parameters.insert(
-            format!("spark.sql.sources.schema.partCol.{i}"),
-            partition.clone(),
+            "spark.sql.sources.schema.numPartCols".to_string(),
+            resolved_partition_names.len().to_string(),
         );
+        for (i, partition) in resolved_partition_names.iter().enumerate() {
+            parameters.insert(
+                format!("spark.sql.sources.schema.partCol.{i}"),
+                partition.clone(),
+            );
+        }
     }
     Ok(())
 }
@@ -1677,8 +1741,13 @@ mod tests {
         .unwrap();
         inject_spark_metadata(&mut table, &columns, &[], "parquet").unwrap();
 
-        super::alter_spark_column_default(&mut table, &["id".to_string()], Some("42".to_string()))
-            .unwrap();
+        super::alter_spark_column_default(
+            &mut table,
+            &["id".to_string()],
+            Some("42".to_string()),
+            false,
+        )
+        .unwrap();
 
         let columns = columns_from_spark_properties(table.parameters.as_ref())
             .unwrap()
@@ -1687,7 +1756,7 @@ mod tests {
         assert_eq!(columns[0].comment.as_deref(), Some("pk"));
         assert_eq!(columns[1].generated_always_as.as_deref(), Some("id + 1"));
 
-        super::alter_spark_column_default(&mut table, &["id".to_string()], None).unwrap();
+        super::alter_spark_column_default(&mut table, &["id".to_string()], None, false).unwrap();
         let columns = columns_from_spark_properties(table.parameters.as_ref())
             .unwrap()
             .expect("expected Spark schema metadata");
@@ -1717,6 +1786,7 @@ mod tests {
             &mut table,
             &["a".to_string()],
             Some("'new'".to_string()),
+            false,
         )
         .unwrap();
 

@@ -348,9 +348,10 @@ impl PlanResolver<'_> {
         state: &'a PlanResolverState,
     ) -> impl Iterator<Item = (Option<&'a TableReference>, &'a FieldRef, &'a FieldInfo)> {
         schema.iter().filter_map(move |(field_qualifier, field)| {
-            if !qualifier_matches(
+            if !qualifier_matches_field(
                 qualifier,
                 field_qualifier,
+                Some(field.name()),
                 self.config.case_sensitive,
                 state,
             ) {
@@ -663,9 +664,10 @@ fn legacy_integer_key(name: &str, key_type: &DataType) -> Option<ScalarValue> {
 }
 
 /// A qualifier matches a suffix of the relation name, including multipart namespaces.
-pub(in crate::resolver) fn qualifier_matches(
+pub(in crate::resolver) fn qualifier_matches_field(
     qualifier: Option<&Vec<String>>,
     target: Option<&TableReference>,
+    field_id: Option<&str>,
     case_sensitive: bool,
     state: &PlanResolverState,
 ) -> bool {
@@ -675,7 +677,7 @@ pub(in crate::resolver) fn qualifier_matches(
     let Some(target) = target else {
         return false;
     };
-    let target = state.relation_name(target);
+    let target = state.field_relation_name(target, field_id);
     qualifier.len() <= target.len()
         && qualifier
             .iter()

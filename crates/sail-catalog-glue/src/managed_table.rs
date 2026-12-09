@@ -66,6 +66,9 @@ pub(crate) fn apply_alter_table_input(
     if let AlterTableOptions::ReplaceColumns { fields, .. } = &options {
         return replace_columns(input, &arrow::datatypes::Schema::new(fields.clone()));
     }
+    if let AlterTableOptions::SetPartitioning { partition_by } = &options {
+        return set_partitioning(input, partition_by);
+    }
     if let AlterTableOptions::AlterColumns {
         changes,
         case_sensitive,
@@ -112,19 +115,23 @@ pub(crate) fn apply_alter_table_input(
                     .is_some_and(|value| value.eq_ignore_ascii_case("delta"))
             })
     });
+    let Some(first_name) = name.first() else {
+        return Err(CatalogError::InvalidArgument(
+            "Glue ALTER COLUMN requires a non-empty column path".to_string(),
+        ));
+    };
     let column = input
         .storage_descriptor
         .iter_mut()
         .flat_map(|storage| storage.columns.iter_mut().flatten())
         .chain(input.partition_keys.iter_mut().flatten())
-        .find(|column| column.name.eq_ignore_ascii_case(&name[0]));
+        .find(|column| column.name.eq_ignore_ascii_case(first_name));
     let Some(column) = column else {
         if is_delta {
             return Ok(());
         }
         return Err(CatalogError::InvalidArgument(format!(
-            "Column '{}' does not exist on '{database}.{table}'",
-            name[0]
+            "Column '{first_name}' does not exist on '{database}.{table}'"
         )));
     };
     match options {
@@ -140,7 +147,7 @@ pub(crate) fn apply_alter_table_input(
                 parameters.remove(key);
             }
         }
-        _ => unreachable!(),
+        _ => {}
     }
     Ok(())
 }
@@ -303,6 +310,85 @@ pub(crate) fn replace_columns(
     replace_columns_with_partitions(input, schema, partition_names)
 }
 
+fn refresh_glue_spark_partition_parameters(
+    parameters: Option<&mut HashMap<String, String>>,
+    partition_names: &[String],
+) {
+    let Some(params) = parameters else {
+        return;
+    };
+    let has_spark_source_props = params.keys().any(|k| k.starts_with("spark.sql.sources."));
+    params.retain(|key, _| {
+        key != "spark.sql.sources.schema.numPartCols"
+            && !key.starts_with("spark.sql.sources.schema.partCol.")
+    });
+    if has_spark_source_props && !partition_names.is_empty() {
+        params.insert(
+            "spark.sql.sources.schema.numPartCols".to_string(),
+            partition_names.len().to_string(),
+        );
+        for (i, partition) in partition_names.iter().enumerate() {
+            params.insert(
+                format!("spark.sql.sources.schema.partCol.{i}"),
+                partition.clone(),
+            );
+        }
+    }
+}
+
+fn set_partitioning(
+    input: &mut TableInput,
+    partition_by: &[sail_catalog::provider::CatalogPartitionField],
+) -> CatalogResult<()> {
+    if crate::iceberg::is_iceberg_parameters(input.parameters.as_ref()) {
+        return Ok(());
+    }
+    if partition_by.iter().any(|p| p.transform.is_some()) {
+        return Err(CatalogError::NotSupported(
+            "partition transforms are not supported by AWS Glue for non-Iceberg tables".to_string(),
+        ));
+    }
+    let all_columns: Vec<aws_sdk_glue::types::Column> = input
+        .storage_descriptor
+        .as_ref()
+        .and_then(|s| s.columns.as_ref())
+        .into_iter()
+        .flatten()
+        .chain(input.partition_keys.iter().flatten())
+        .cloned()
+        .collect();
+    let partition_names: Vec<String> = partition_by.iter().map(|p| p.column.clone()).collect();
+    let mut regular_columns = Vec::new();
+    let mut partition_slots: Vec<Option<aws_sdk_glue::types::Column>> =
+        vec![None; partition_names.len()];
+    let mut resolved_partition_names = partition_names.clone();
+    for col in all_columns {
+        if let Some(index) = partition_names.iter().position(|name| {
+            name == &col.name
+                || sail_common::utils::string::spark_case_insensitive_name_eq(name, &col.name)
+        }) {
+            if let Some(name_slot) = resolved_partition_names.get_mut(index) {
+                *name_slot = col.name.clone();
+            }
+            if let Some(slot) = partition_slots.get_mut(index) {
+                *slot = Some(col);
+            }
+        } else {
+            regular_columns.push(col);
+        }
+    }
+    let partitions: Vec<aws_sdk_glue::types::Column> =
+        partition_slots.into_iter().flatten().collect();
+    let storage = input
+        .storage_descriptor
+        .as_mut()
+        .ok_or_else(|| CatalogError::InvalidArgument("Missing Glue storage descriptor".into()))?;
+    storage.columns = Some(regular_columns);
+    input.partition_keys = Some(partitions);
+    refresh_glue_spark_partition_parameters(input.parameters.as_mut(), &resolved_partition_names);
+    Ok(())
+}
+
 fn replace_columns_with_partitions(
     input: &mut TableInput,
     updated: &arrow::datatypes::Schema,
@@ -313,6 +399,7 @@ fn replace_columns_with_partitions(
     use crate::data_type::arrow_to_glue_type;
     let mut columns = Vec::new();
     let mut partition_slots: Vec<Option<Column>> = vec![None; partition_names.len()];
+    let mut resolved_partition_names = partition_names.clone();
     for field in updated.fields() {
         let column = Column::builder()
             .name(field.name())
@@ -328,11 +415,16 @@ fn replace_columns_with_partitions(
             ))
             .build()
             .map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
-        if let Some(index) = partition_names
-            .iter()
-            .position(|name| name.eq_ignore_ascii_case(field.name()))
-        {
-            partition_slots[index] = Some(column);
+        if let Some(index) = partition_names.iter().position(|name| {
+            name == field.name()
+                || sail_common::utils::string::spark_case_insensitive_name_eq(name, field.name())
+        }) {
+            if let Some(slot) = partition_slots.get_mut(index) {
+                *slot = Some(column);
+            }
+            if let Some(name_slot) = resolved_partition_names.get_mut(index) {
+                *name_slot = field.name().clone();
+            }
         } else {
             columns.push(column);
         }
@@ -344,6 +436,7 @@ fn replace_columns_with_partitions(
         .ok_or_else(|| CatalogError::InvalidArgument("Missing Glue storage descriptor".into()))?;
     storage.columns = Some(columns);
     input.partition_keys = Some(partitions);
+    refresh_glue_spark_partition_parameters(input.parameters.as_mut(), &resolved_partition_names);
     Ok(())
 }
 

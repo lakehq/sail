@@ -313,11 +313,16 @@ Feature: Delta Lake Overwrite
         | id | a  |
         | 1  | 10 |
 
-    Scenario: Unmapped Delta tables reject invalid characters in column names without column mapping
+    Scenario: Unmapped Delta tables reject invalid characters in column names across CREATE, mergeSchema, and overwriteSchema
       Given variable location for temporary directory delta_unmapped_invalid_chars
+      Given variable location_valid for temporary directory delta_unmapped_evolve_invalid_chars
       Given final statement
         """
         DROP TABLE IF EXISTS delta_unmapped_invalid_chars
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_unmapped_valid
         """
       Given statement template with error DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES
         """
@@ -327,4 +332,171 @@ Feature: Delta Lake Overwrite
         USING DELTA
         LOCATION {{ location.sql }}
         """
+      Given statement template
+        """
+        CREATE TABLE delta_unmapped_valid (
+          id INT
+        )
+        USING DELTA
+        LOCATION {{ location_valid.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_unmapped_valid VALUES (1)
+        """
+      Given append query to delta table in location_valid with mergeSchema fails with DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES
+        """
+        SELECT 2 AS id, 3 AS `bad col`
+        """
+      Given overwrite query to delta table in location_valid with overwriteSchema fails with DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES
+        """
+        SELECT 1 AS `bad col`
+        """
+      When query
+        """
+        SELECT id FROM delta_unmapped_valid
+        """
+      Then query result ordered
+        | id |
+        | 1  |
+
+    Scenario: Plain (1, 2) tables auto-upgrade VariantType on mergeSchema and overwriteSchema while variantType-preview is preserved
+      Given variable location for temporary directory delta_plain_variant_upgrade_merge
+      Given variable loc_ovw for temporary directory delta_plain_variant_upgrade_ovw
+      Given variable loc_prev for temporary directory delta_preview_variant_preserve
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_plain_variant_merge_tbl
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_plain_variant_ovw_tbl
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_preview_variant_tbl
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_plain_variant_merge_tbl (id INT)
+        USING DELTA
+        LOCATION {{ location.sql }}
+        """
+      Then delta log first commit protocol and metadata contains
+        | path                      | value |
+        | protocol.minReaderVersion | 1     |
+        | protocol.minWriterVersion | 2     |
+      Given append query to delta table in location with mergeSchema
+        """
+        SELECT 1 AS id, parse_json('{"m":1}') AS v
+        """
+      Then delta log latest effective protocol and metadata contains
+        | path                      | value           |
+        | protocol.minReaderVersion | 3               |
+        | protocol.minWriterVersion | 7               |
+        | protocol.readerFeatures   | ["variantType"] |
+      When query template
+        """
+        SELECT id, to_json(v) AS vj FROM delta.`{{ location.string }}`
+        """
+      Then query result ordered
+        | id | vj      |
+        | 1  | {"m":1} |
+      Given statement template
+        """
+        CREATE TABLE delta_plain_variant_ovw_tbl (id INT)
+        USING DELTA
+        LOCATION {{ loc_ovw.sql }}
+        """
+      Given overwrite query to delta table in loc_ovw with overwriteSchema
+        """
+        SELECT 2 AS id, parse_json('{"o":2}') AS v
+        """
+      When query template
+        """
+        SELECT id, to_json(v) AS vj FROM delta.`{{ loc_ovw.string }}`
+        """
+      Then query result ordered
+        | id | vj      |
+        | 2  | {"o":2} |
+      Given statement template
+        """
+        CREATE TABLE delta_preview_variant_tbl (id INT, v1 VARIANT)
+        USING DELTA
+        LOCATION {{ loc_prev.sql }}
+        TBLPROPERTIES ('delta.feature.variantType-preview' = 'supported')
+        """
+      Given append query to delta table in loc_prev with mergeSchema
+        """
+        SELECT 1 AS id, parse_json('1') AS v1, parse_json('2') AS v2
+        """
+      When query template
+        """
+        SELECT id, to_json(v1) AS j1, to_json(v2) AS j2 FROM delta.`{{ loc_prev.string }}`
+        """
+      Then query result ordered
+        | id | j1 | j2 |
+        | 1  | 1  | 2  |
+
+    Scenario: Appending non-nullable literals with mergeSchema evolves nullable fields and reads NULL for prior rows
+      Given variable location for temporary directory delta_merge_literal_null_unmapped
+      Given variable loc_cm for temporary directory delta_merge_literal_null_cm
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_merge_literal_unmapped_tbl
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_merge_literal_cm_tbl
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_merge_literal_unmapped_tbl (id INT)
+        USING DELTA
+        LOCATION {{ location.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_merge_literal_unmapped_tbl VALUES (1)
+        """
+      Given append query to delta table in location with mergeSchema
+        """
+        SELECT 2 AS id, 99 AS b, named_struct('k', 7) AS s
+        """
+      Then delta log latest effective protocol and metadata contains
+        | path                                                   | value |
+        | metaData.schemaString.fields[1].nullable               | true  |
+        | metaData.schemaString.fields[2].nullable               | true  |
+        | metaData.schemaString.fields[2].type.fields[0].nullable | true |
+      When query template
+        """
+        SELECT id, b, s.k AS sk FROM delta.`{{ location.string }}` ORDER BY id
+        """
+      Then query result ordered
+        | id | b    | sk   |
+        | 1  | NULL | NULL |
+        | 2  | 99   | 7    |
+      Given statement template
+        """
+        CREATE TABLE delta_merge_literal_cm_tbl (id INT)
+        USING DELTA
+        LOCATION {{ loc_cm.sql }}
+        TBLPROPERTIES ('delta.columnMapping.mode' = 'name')
+        """
+      Given statement
+        """
+        INSERT INTO delta_merge_literal_cm_tbl VALUES (1)
+        """
+      Given append query to delta table in loc_cm with mergeSchema
+        """
+        SELECT 2 AS id, 99 AS b, named_struct('k', 7) AS s
+        """
+      When query template
+        """
+        SELECT id, b, s.k AS sk FROM delta.`{{ loc_cm.string }}` ORDER BY id
+        """
+      Then query result ordered
+        | id | b    | sk   |
+        | 1  | NULL | NULL |
+        | 2  | 99   | 7    |
 

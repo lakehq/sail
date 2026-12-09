@@ -243,3 +243,108 @@ Feature: Delta Lake Direct Path SQL DML, Catalog Precedence, and Authoritative S
         """
         INSERT INTO delta_authoritative_props_tbl VALUES (4, 0)
         """
+
+    Scenario: Direct path CREATE TABLE, CTAS, INSERT BY NAME, and REPLACE WHERE work while bare 2-part delta.tbl fails as missing schema
+      Given variable direct_ddl for temporary directory delta_direct_create_ddl
+      Given variable direct_ctas for temporary directory delta_direct_create_ctas
+      Given statement with error (?i)(SCHEMA_NOT_FOUND|schema.*delta|database.*delta|not found)
+        """
+        CREATE TABLE delta.bare_non_path_tbl (id INT) USING DELTA
+        """
+      Given statement with error (?i)(SCHEMA_NOT_FOUND|schema.*delta|database.*delta|not found)
+        """
+        CREATE TABLE delta.bare_non_path_pq (id INT) USING PARQUET
+        """
+      Given statement with error (?i)(TABLE_OR_VIEW_NOT_FOUND|not found)
+        """
+        INSERT INTO delta.bare_non_path_tbl VALUES (1)
+        """
+      Given statement template
+        """
+        CREATE TABLE delta.`{{ direct_ddl.string }}` (id INT, tag STRING) USING DELTA
+        """
+      Given statement template
+        """
+        INSERT INTO delta.`{{ direct_ddl.string }}` BY NAME
+        SELECT 'first' AS tag, 10 AS id
+        """
+      Given statement template
+        """
+        INSERT INTO delta.`{{ direct_ddl.string }}`
+        REPLACE WHERE id = 10
+        SELECT 10 AS id, 'replaced' AS tag
+        """
+      When query template
+        """
+        SELECT id, tag FROM delta.`{{ direct_ddl.string }}`
+        """
+      Then query result ordered
+        | id | tag      |
+        | 10 | replaced |
+      Given statement template
+        """
+        CREATE TABLE delta.`{{ direct_ctas.string }}`
+        USING DELTA
+        AS SELECT 1 AS id, 'seed' AS tag
+        """
+      When query template
+        """
+        SELECT id, tag FROM delta.`{{ direct_ctas.string }}`
+        """
+      Then query result ordered
+        | id | tag  |
+        | 1  | seed |
+
+    Scenario: Case-sensitive ALTER COLUMN TYPE and SET or DROP DEFAULT reject wrong-case names without mutating _delta_log
+      Given variable location for temporary directory delta_cs_alter_atomicity
+      Given config spark.sql.caseSensitive = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cs_alter_tbl
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cs_alter_tbl (
+          Id INT DEFAULT 5
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.enableTypeWidening' = 'true',
+          'delta.feature.allowColumnDefaults' = 'supported'
+        )
+        """
+      Given statement with error (?i)(cannot resolve|does not exist|not found|Id|id)
+        """
+        ALTER TABLE delta_cs_alter_tbl ALTER COLUMN id TYPE BIGINT
+        """
+      Given statement with error (?i)(cannot resolve|does not exist|not found|Id|id)
+        """
+        ALTER TABLE delta_cs_alter_tbl ALTER COLUMN id SET DEFAULT 9
+        """
+      Given statement with error (?i)(cannot resolve|does not exist|not found|Id|id)
+        """
+        ALTER TABLE delta_cs_alter_tbl ALTER COLUMN id DROP DEFAULT
+        """
+      Then delta log latest effective protocol and metadata contains
+        | path                                 | value     |
+        | metaData.schemaString.fields[0].type | "integer" |
+      Given statement
+        """
+        ALTER TABLE delta_cs_alter_tbl ALTER COLUMN Id TYPE BIGINT
+        """
+      Given statement
+        """
+        ALTER TABLE delta_cs_alter_tbl ALTER COLUMN Id SET DEFAULT 9
+        """
+      Given statement
+        """
+        INSERT INTO delta_cs_alter_tbl VALUES (DEFAULT)
+        """
+      When query
+        """
+        SELECT Id FROM delta_cs_alter_tbl
+        """
+      Then query result ordered
+        | Id |
+        | 9  |

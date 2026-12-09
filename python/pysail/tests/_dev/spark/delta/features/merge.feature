@@ -2182,11 +2182,15 @@ Feature: Delta Lake Merge
       Given statement
         """
         CREATE OR REPLACE TEMP VIEW src_merge_cdf_nested_struct AS
-        SELECT * FROM VALUES
-          (1, named_struct('CODE', 11, 'LABEL', 'updated'), 'update'),
-          (2, named_struct('CODE', 20, 'LABEL', 'ignored'), 'delete'),
-          (3, named_struct('CODE', 30, 'LABEL', 'inserted'), 'insert')
-        AS src(id, payload, action)
+        SELECT
+          id,
+          named_struct('CODE', CASE WHEN id > 0 THEN code_val ELSE CAST(NULL AS INT) END, 'LABEL', label_val) AS payload,
+          action
+        FROM VALUES
+          (1, 11, 'updated', 'update'),
+          (2, 20, 'ignored', 'delete'),
+          (3, 30, 'inserted', 'insert')
+        AS src(id, code_val, label_val, action)
         """
       Given statement
         """

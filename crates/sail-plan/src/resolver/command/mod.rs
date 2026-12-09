@@ -421,3 +421,41 @@ impl PlanResolver<'_> {
         }))
     }
 }
+
+pub(super) fn unwrap_encoded_field(
+    field: &datafusion::arrow::datatypes::Field,
+) -> Option<datafusion::arrow::datatypes::Field> {
+    use datafusion::arrow::datatypes::{DataType, Field};
+    match field.data_type() {
+        DataType::Dictionary(_, value_type) => Some(
+            Field::new(
+                field.name(),
+                value_type.as_ref().clone(),
+                field.is_nullable(),
+            )
+            .with_metadata(field.metadata().clone()),
+        ),
+        DataType::RunEndEncoded(_, values_field) => {
+            let mut inner = values_field.as_ref().clone();
+            if inner.metadata().is_empty() && !field.metadata().is_empty() {
+                inner = inner.with_metadata(field.metadata().clone());
+            }
+            Some(inner)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn list_element_field(
+    data_type: &datafusion::arrow::datatypes::DataType,
+) -> Option<&datafusion::arrow::datatypes::Field> {
+    use datafusion::arrow::datatypes::DataType;
+    match data_type {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field) => Some(field.as_ref()),
+        _ => None,
+    }
+}

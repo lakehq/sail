@@ -96,10 +96,20 @@ fn row_level_struct_match_mode(
     match (case_sensitive, alignment) {
         (true, StructFieldAlignment::Exact) => StructFieldMatchMode::ExactNameStrict,
         (true, StructFieldAlignment::FillMissingWithNull) => StructFieldMatchMode::ExactName,
-        (false, StructFieldAlignment::Exact) => StructFieldMatchMode::CaseInsensitiveNameStrict,
-        (false, StructFieldAlignment::FillMissingWithNull) => {
-            StructFieldMatchMode::CaseInsensitiveName
+        (false, StructFieldAlignment::Exact) => {
+            StructFieldMatchMode::SparkCaseInsensitiveNameStrict
         }
+        (false, StructFieldAlignment::FillMissingWithNull) => {
+            StructFieldMatchMode::SparkCaseInsensitiveName
+        }
+    }
+}
+
+fn row_level_names_equal(left: &str, right: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        left == right
+    } else {
+        sail_common::utils::string::spark_case_insensitive_name_eq(left, right)
     }
 }
 
@@ -173,13 +183,8 @@ pub fn align_row_level_field_value(
             .call(vec![value]));
         }
 
-        let names_equal = |left: &str, right: &str| {
-            if case_sensitive {
-                left == right
-            } else {
-                left.to_lowercase() == right.to_lowercase()
-            }
-        };
+        let names_equal =
+            |left: &str, right: &str| row_level_names_equal(left, right, case_sensitive);
         if alignment == StructFieldAlignment::Exact {
             for source_child in source_fields {
                 if !target_fields
@@ -310,13 +315,8 @@ pub fn evolve_row_level_field(
         else {
             return target_type.clone();
         };
-        let names_equal = |left: &str, right: &str| {
-            if case_sensitive {
-                left == right
-            } else {
-                left.to_lowercase() == right.to_lowercase()
-            }
-        };
+        let names_equal =
+            |left: &str, right: &str| row_level_names_equal(left, right, case_sensitive);
         let mut evolved_fields = target_fields
             .iter()
             .map(|field| field.as_ref().clone())
@@ -1270,19 +1270,14 @@ pub fn validate_row_level_internal_columns(
         .into_iter()
         .chain(row_index_column);
     for reserved_name in reserved {
-        if resolved_field_names.iter().any(|name| {
-            if case_sensitive {
-                name == reserved_name
-            } else {
-                name.to_lowercase() == reserved_name.to_lowercase()
-            }
-        }) || input_schema.fields().iter().any(|field| {
-            if case_sensitive {
-                field.name() == reserved_name
-            } else {
-                field.name().to_lowercase() == reserved_name.to_lowercase()
-            }
-        }) {
+        if resolved_field_names
+            .iter()
+            .any(|name| row_level_names_equal(name, reserved_name, case_sensitive))
+            || input_schema
+                .fields()
+                .iter()
+                .any(|field| row_level_names_equal(field.name(), reserved_name, case_sensitive))
+        {
             return plan_err!(
                 "row-level target column '{reserved_name}' uses a reserved internal column name"
             );
@@ -1366,13 +1361,7 @@ fn resolve_assignment_column<'a>(
 ) -> Result<&'a str> {
     let matches = field_names
         .iter()
-        .filter(|field| {
-            if case_sensitive {
-                field.as_str() == column
-            } else {
-                field.to_lowercase() == column.to_lowercase()
-            }
-        })
+        .filter(|field| row_level_names_equal(field, column, case_sensitive))
         .collect::<Vec<_>>();
     let [matched] = matches.as_slice() else {
         return plan_err!("unable to resolve column {column} in UPDATE target projection");
@@ -1384,7 +1373,7 @@ fn row_level_name_key(name: &str, case_sensitive: bool) -> String {
     if case_sensitive {
         name.to_string()
     } else {
-        name.to_lowercase()
+        sail_common::utils::string::spark_case_insensitive_name_key(name)
     }
 }
 

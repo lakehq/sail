@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion_common::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
+use datafusion_common::arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, JoinType, ScalarValue};
 use datafusion_expr::utils::{expr_to_columns, find_aggregate_exprs, split_conjunction};
@@ -28,6 +28,7 @@ use sail_logical_plan::row_level::{
 };
 use sail_sql_analyzer::expression::expr_with_default_column_values;
 
+use super::{list_element_field, unwrap_encoded_field};
 use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -180,12 +181,16 @@ impl PlanResolver<'_> {
             &resolved_target_field_names,
             &default_column_exprs,
         )?;
+        let assignment_schema_ctx = MergeAssignmentSchemaContext {
+            target_schema,
+            source_schema,
+            target_names: &resolved_target_field_names,
+            allow_nullable_container_children: target_metadata.format.eq_ignore_ascii_case("delta"),
+        };
         self.validate_merge_star_columns(
             &matched_clauses,
             &not_matched_by_target,
-            target_schema,
-            source_schema,
-            &resolved_target_field_names,
+            &assignment_schema_ctx,
             &resolved_source_field_names,
             with_schema_evolution,
         )?;
@@ -194,9 +199,7 @@ impl PlanResolver<'_> {
             &mut not_matched_by_source,
             &mut not_matched_by_target,
             &merge_schema,
-            target_schema,
-            source_schema,
-            &resolved_target_field_names,
+            &assignment_schema_ctx,
         )?;
         let check_constraint_exprs = self
             .resolve_delta_row_level_check_constraints(
@@ -682,7 +685,7 @@ impl PlanResolver<'_> {
         if self.config.case_sensitive {
             name.to_string()
         } else {
-            name.to_lowercase()
+            sail_common::utils::string::spark_case_insensitive_name_key(name)
         }
     }
 
@@ -803,9 +806,7 @@ impl PlanResolver<'_> {
         &self,
         matched_clauses: &[MergeMatchedClause],
         not_matched_by_target_clauses: &[MergeNotMatchedByTargetClause],
-        target_schema: &datafusion_common::DFSchemaRef,
-        source_schema: &datafusion_common::DFSchemaRef,
-        target_names: &[String],
+        ctx: &MergeAssignmentSchemaContext<'_>,
         source_names: &[String],
         with_schema_evolution: bool,
     ) -> PlanResult<()> {
@@ -819,7 +820,7 @@ impl PlanResolver<'_> {
             return Ok(());
         }
 
-        for (target_field, target_name) in target_schema.fields().iter().zip(target_names) {
+        for (target_field, target_name) in ctx.target_schema.fields().iter().zip(ctx.target_names) {
             let source_index = source_names
                 .iter()
                 .position(|source_name| self.merge_names_equal(source_name, target_name));
@@ -835,11 +836,15 @@ impl PlanResolver<'_> {
                     "Cannot resolve source column `{target_name}` for MERGE * action without schema evolution"
                 )));
             };
-            let source_field = source_schema.fields().get(source_index).ok_or_else(|| {
-                PlanError::invalid(format!(
-                    "MERGE source schema is missing field `{target_name}`"
-                ))
-            })?;
+            let source_field = ctx
+                .source_schema
+                .fields()
+                .get(source_index)
+                .ok_or_else(|| {
+                    PlanError::invalid(format!(
+                        "MERGE source schema is missing field `{target_name}`"
+                    ))
+                })?;
             let evolved_target = with_schema_evolution.then(|| {
                 evolve_row_level_field(target_field, source_field, self.config.case_sensitive)
             });
@@ -848,6 +853,7 @@ impl PlanResolver<'_> {
                 source_field.as_ref(),
                 target_field_for_check,
                 target_name,
+                ctx.allow_nullable_container_children,
             )?;
         }
         Ok(())
@@ -995,28 +1001,16 @@ impl PlanResolver<'_> {
         not_matched_by_source_clauses: &mut [MergeNotMatchedBySourceClause],
         not_matched_by_target_clauses: &mut [MergeNotMatchedByTargetClause],
         merge_schema: &datafusion_common::DFSchemaRef,
-        target_schema: &datafusion_common::DFSchemaRef,
-        source_schema: &datafusion_common::DFSchemaRef,
-        target_names: &[String],
+        ctx: &MergeAssignmentSchemaContext<'_>,
     ) -> PlanResult<()> {
         for clause in matched_clauses {
             if let MergeMatchedAction::UpdateSet(assignments) = &mut clause.action {
-                self.validate_and_align_merge_assignments(
-                    assignments,
-                    merge_schema,
-                    target_schema,
-                    target_names,
-                )?;
+                self.validate_and_align_merge_assignments(assignments, merge_schema, ctx)?;
             }
         }
         for clause in not_matched_by_source_clauses {
             if let MergeNotMatchedBySourceAction::UpdateSet(assignments) = &mut clause.action {
-                self.validate_and_align_merge_assignments(
-                    assignments,
-                    target_schema,
-                    target_schema,
-                    target_names,
-                )?;
+                self.validate_and_align_merge_assignments(assignments, ctx.target_schema, ctx)?;
             }
         }
         for clause in not_matched_by_target_clauses {
@@ -1024,13 +1018,12 @@ impl PlanResolver<'_> {
                 &mut clause.action
             {
                 for (column, value) in columns.iter().zip(values.iter_mut()) {
-                    let target_index = Self::merge_target_field_index(target_schema, column)?;
+                    let target_index = Self::merge_target_field_index(ctx.target_schema, column)?;
                     self.validate_and_align_merge_value(
                         value,
-                        source_schema,
+                        ctx.source_schema,
                         target_index,
-                        target_schema,
-                        target_names,
+                        ctx,
                     )?;
                 }
             }
@@ -1042,17 +1035,16 @@ impl PlanResolver<'_> {
         &self,
         assignments: &mut [MergeAssignment],
         value_schema: &datafusion_common::DFSchemaRef,
-        target_schema: &datafusion_common::DFSchemaRef,
-        target_names: &[String],
+        ctx: &MergeAssignmentSchemaContext<'_>,
     ) -> PlanResult<()> {
         for assignment in assignments {
-            let target_index = Self::merge_target_field_index(target_schema, &assignment.column)?;
+            let target_index =
+                Self::merge_target_field_index(ctx.target_schema, &assignment.column)?;
             self.validate_and_align_merge_value(
                 &mut assignment.value,
                 value_schema,
                 target_index,
-                target_schema,
-                target_names,
+                ctx,
             )?;
         }
         Ok(())
@@ -1063,20 +1055,24 @@ impl PlanResolver<'_> {
         value: &mut Expr,
         value_schema: &datafusion_common::DFSchemaRef,
         target_index: usize,
-        target_schema: &datafusion_common::DFSchemaRef,
-        target_names: &[String],
+        ctx: &MergeAssignmentSchemaContext<'_>,
     ) -> PlanResult<()> {
         let (_, write_field) = value.to_field(value_schema)?;
-        let target_field = target_schema.fields().get(target_index).ok_or_else(|| {
-            PlanError::invalid("MERGE target field is missing during assignment validation")
-        })?;
-        let target_name = target_names.get(target_index).ok_or_else(|| {
+        let target_field = ctx
+            .target_schema
+            .fields()
+            .get(target_index)
+            .ok_or_else(|| {
+                PlanError::invalid("MERGE target field is missing during assignment validation")
+            })?;
+        let target_name = ctx.target_names.get(target_index).ok_or_else(|| {
             PlanError::invalid("MERGE target field name is missing during assignment validation")
         })?;
         self.validate_store_assignment_field(
             write_field.as_ref(),
             target_field.as_ref(),
             target_name,
+            ctx.allow_nullable_container_children,
         )?;
         *value = align_row_level_field_value(
             value.clone(),
@@ -1094,12 +1090,14 @@ impl PlanResolver<'_> {
         write_field: &Field,
         target_field: &Field,
         target_name: &str,
+        allow_nullable_container_children: bool,
     ) -> PlanResult<()> {
         if store_assignment_compatible_field(
             write_field,
             target_field,
             self.config.store_assignment_policy,
             self.config.case_sensitive,
+            allow_nullable_container_children,
         ) {
             Ok(())
         } else {
@@ -1159,25 +1157,11 @@ fn validate_merge_clause_order(clauses: &[spec::MergeClause]) -> PlanResult<()> 
     Ok(())
 }
 
-fn unwrap_encoded_field(field: &Field) -> Option<Field> {
-    match field.data_type() {
-        DataType::Dictionary(_, value_type) => Some(
-            Field::new(
-                field.name(),
-                value_type.as_ref().clone(),
-                field.is_nullable(),
-            )
-            .with_metadata(field.metadata().clone()),
-        ),
-        DataType::RunEndEncoded(_, values_field) => {
-            let mut inner = values_field.as_ref().clone();
-            if inner.metadata().is_empty() && !field.metadata().is_empty() {
-                inner = inner.with_metadata(field.metadata().clone());
-            }
-            Some(inner)
-        }
-        _ => None,
-    }
+struct MergeAssignmentSchemaContext<'a> {
+    target_schema: &'a datafusion_common::DFSchemaRef,
+    source_schema: &'a datafusion_common::DFSchemaRef,
+    target_names: &'a [String],
+    allow_nullable_container_children: bool,
 }
 
 fn store_assignment_compatible_field(
@@ -1185,6 +1169,7 @@ fn store_assignment_compatible_field(
     target_field: &Field,
     policy: StoreAssignmentPolicy,
     case_sensitive: bool,
+    allow_nullable_container_children: bool,
 ) -> bool {
     let write_type = write_field.data_type();
     let target_type = target_field.data_type();
@@ -1194,10 +1179,22 @@ fn store_assignment_compatible_field(
     }
 
     if let Some(unwrapped) = unwrap_encoded_field(write_field) {
-        return store_assignment_compatible_field(&unwrapped, target_field, policy, case_sensitive);
+        return store_assignment_compatible_field(
+            &unwrapped,
+            target_field,
+            policy,
+            case_sensitive,
+            allow_nullable_container_children,
+        );
     }
     if let Some(unwrapped) = unwrap_encoded_field(target_field) {
-        return store_assignment_compatible_field(write_field, &unwrapped, policy, case_sensitive);
+        return store_assignment_compatible_field(
+            write_field,
+            &unwrapped,
+            policy,
+            case_sensitive,
+            allow_nullable_container_children,
+        );
     }
 
     match (
@@ -1213,25 +1210,35 @@ fn store_assignment_compatible_field(
         list_element_field(write_type),
         list_element_field(target_type),
     ) {
-        return resolvable_nullability(write_elem.is_nullable(), target_elem.is_nullable())
+        return (allow_nullable_container_children
+            || resolvable_nullability(write_elem.is_nullable(), target_elem.is_nullable()))
             && store_assignment_compatible_field(
-                write_elem.as_ref(),
-                target_elem.as_ref(),
+                write_elem,
+                target_elem,
                 policy,
                 case_sensitive,
+                allow_nullable_container_children,
             );
     }
 
     if let (Some((write_key, write_value)), Some((target_key, target_value))) =
         (map_fields(write_type), map_fields(target_type))
     {
-        return resolvable_nullability(write_value.is_nullable(), target_value.is_nullable())
-            && store_assignment_compatible_field(write_key, target_key, policy, case_sensitive)
+        return (allow_nullable_container_children
+            || resolvable_nullability(write_value.is_nullable(), target_value.is_nullable()))
+            && store_assignment_compatible_field(
+                write_key,
+                target_key,
+                policy,
+                case_sensitive,
+                allow_nullable_container_children,
+            )
             && store_assignment_compatible_field(
                 write_value,
                 target_value,
                 policy,
                 case_sensitive,
+                allow_nullable_container_children,
             );
     }
 
@@ -1252,6 +1259,7 @@ fn store_assignment_compatible_field(
                         target_child.as_ref(),
                         policy,
                         case_sensitive,
+                        allow_nullable_container_children,
                     )
             });
     }
@@ -1266,17 +1274,6 @@ fn store_assignment_compatible_field(
             strict_store_assignment_compatible(write_type, target_type)
         }
         StoreAssignmentPolicy::Legacy => false,
-    }
-}
-
-fn list_element_field(data_type: &DataType) -> Option<&FieldRef> {
-    match data_type {
-        DataType::List(field)
-        | DataType::ListView(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::LargeList(field)
-        | DataType::LargeListView(field) => Some(field),
-        _ => None,
     }
 }
 

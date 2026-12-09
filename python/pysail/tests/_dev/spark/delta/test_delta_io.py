@@ -687,32 +687,44 @@ def test_delta_io_replace_where_preserves_identity_rules(spark, tmp_path, merge_
 
 
 @pytest.mark.parametrize(
-    ("row", "input_schema"),
+    ("row", "input_schema", "expected_rows"),
     [
-        pytest.param((1, 99), "p INT, extra INT", id="extra-and-omitted"),
-        pytest.param((1, 11, 99), "p INT, v INT, extra INT", id="extra"),
-        pytest.param((1,), "p BIGINT", id="type-change-and-omitted"),
-        pytest.param((1, 11), "p BIGINT, v INT", id="type-change"),
-        pytest.param(("1",), "p STRING", id="string-and-omitted"),
+        pytest.param((1, 99), "p INT, extra INT", [(1, None, 99), (2, 12, None)], id="extra-and-omitted"),
+        pytest.param((1, 11, 99), "p INT, v INT, extra INT", [(1, 11, 99), (2, 12, None)], id="extra"),
+        pytest.param((1,), "p BIGINT", None, id="type-change-and-omitted"),
+        pytest.param((1, 11), "p BIGINT, v INT", None, id="type-change"),
+        pytest.param(("1",), "p STRING", None, id="string-and-omitted"),
     ],
 )
 @pytest.mark.usefixtures("replace_where_check")
-def test_delta_io_replace_where_merge_does_not_discard_schema_changes(spark, tmp_path, row, input_schema):
+def test_delta_io_replace_where_merge_does_not_discard_schema_changes(
+    spark, tmp_path, row, input_schema, expected_rows
+):
     path = tmp_path / "merge_schema_changes"
     table = "delta_merge_schema_changes"
     spark.sql(f"CREATE TABLE {table} (p INT, v INT) USING DELTA LOCATION '{escape_sql_string_literal(str(path))}'")
     try:
         spark.sql("INSERT INTO delta_merge_schema_changes VALUES (1, 11), (2, 12)")
         before = {file.relative_to(path): file.read_bytes() for file in path.rglob("*") if file.is_file()}
-        # Conditional schema evolution is unsupported; completion must not drop extra
-        # fields or cast away a type mismatch to make the write succeed.
-        with pytest.raises(Exception, match=r"(?i)(schema|field|type)"):
-            spark.createDataFrame([row], input_schema).write.format("delta").mode("overwrite").option(
-                "replaceWhere", "p = 1"
-            ).option("mergeSchema", "true").saveAsTable(table)
-        assert {file.relative_to(path): file.read_bytes() for file in path.rglob("*") if file.is_file()} == before
-        assert spark.table(table).orderBy("p").collect() == [(1, 11), (2, 12)]
-        assert spark.read.format("delta").load(str(path)).orderBy("p").collect() == [(1, 11), (2, 12)]
+        writer = (
+            spark.createDataFrame([row], input_schema)
+            .write.format("delta")
+            .mode("overwrite")
+            .option("replaceWhere", "p = 1")
+            .option("mergeSchema", "true")
+        )
+        if expected_rows is not None:
+            writer.saveAsTable(table)
+            assert spark.table(table).columns == ["p", "v", "extra"]
+            assert spark.table(table).orderBy("p").collect() == expected_rows
+            assert spark.read.format("delta").load(str(path)).orderBy("p").collect() == expected_rows
+        else:
+            # Incompatible or non-widening type mismatches must fail without mutating storage.
+            with pytest.raises(Exception, match=r"(?i)(schema|field|type|merge)"):
+                writer.saveAsTable(table)
+            assert {file.relative_to(path): file.read_bytes() for file in path.rglob("*") if file.is_file()} == before
+            assert spark.table(table).orderBy("p").collect() == [(1, 11), (2, 12)]
+            assert spark.read.format("delta").load(str(path)).orderBy("p").collect() == [(1, 11), (2, 12)]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
@@ -954,17 +966,14 @@ def test_delta_io_save_as_table_overwrite_schema_evolution(spark, tmp_path, cond
             .option("overwriteSchema", "true")
         )
         if conditional:
-            # Conditional schema evolution is not supported yet; it must not drop the extra column.
             before = _delta_commits(path)
-            with pytest.raises(Exception, match="schema evolution not yet implemented"):
-                writer.option("replaceWhere", "p = 1").option("mergeSchema", "true").saveAsTable(table)
-            assert _delta_commits(path) == before
-            expected = [(1, 10), (2, 11)]
-            assert spark.table(table).columns == ["p", "v"]
+            writer.option("replaceWhere", "p = 1").option("mergeSchema", "true").saveAsTable(table)
+            assert len(_delta_commits(path)) == len(before) + 1
+            expected = [(2, 11, None), (1, 20, 30)]
         else:
             writer.saveAsTable(table)
             expected = [(1, 20, 30)]
-            assert spark.table(table).columns == ["p", "v", "extra"]
+        assert spark.table(table).columns == ["p", "v", "extra"]
         assert spark.table(table).orderBy("v").collect() == expected
         assert spark.read.format("delta").load(str(path)).orderBy("v").collect() == expected
     finally:

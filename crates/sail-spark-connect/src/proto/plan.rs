@@ -193,14 +193,10 @@ impl TryFrom<RelType> for RelationNode {
                             unparsed_identifier,
                             options,
                         } = x;
-                        // The options come from a protobuf map, so sort stably by key for a
-                        // deterministic order across distinct keys while preserving wire arrival
-                        // order for duplicate entries of the same key.
-                        let mut options = options
+                        let options = options
                             .into_iter()
                             .map(|e| (e.key, e.value))
                             .collect::<Vec<_>>();
-                        options.sort_by(|a, b| a.0.cmp(&b.0));
                         spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
                             name: from_ast_object_name(parse_object_name(
                                 unparsed_identifier.as_str(),
@@ -236,14 +232,10 @@ impl TryFrom<RelType> for RelationNode {
                             .into_iter()
                             .map(|x| Ok(from_ast_expression(parse_expression(x.as_str())?)?))
                             .collect::<SparkResult<Vec<_>>>()?;
-                        // The options come from a protobuf map, so sort stably by key for a
-                        // deterministic order across distinct keys while preserving wire arrival
-                        // order for duplicate entries of the same key.
-                        let mut options = options
+                        let options = options
                             .into_iter()
                             .map(|e| (e.key, e.value))
                             .collect::<Vec<_>>();
-                        options.sort_by(|a, b| a.0.cmp(&b.0));
                         spec::ReadType::DataSource(Box::new(spec::ReadDataSource {
                             format,
                             schema,
@@ -2186,7 +2178,7 @@ mod tests {
     }
 
     #[test]
-    fn test_named_table_read_options_are_sorted() -> SparkResult<()> {
+    fn test_named_table_read_options_preserve_wire_order() -> SparkResult<()> {
         use sc::read::{NamedTable, ReadType, named_table};
         use sc::relation;
 
@@ -2218,9 +2210,32 @@ mod tests {
         else {
             return Err(SparkError::internal("expected a named table read"));
         };
-        // The options come from a map, so distinct keys sort deterministically by key while
-        // duplicate keys preserve wire arrival order.
-        assert_eq!(table.options, pairs(&[("a", "1"), ("b", "2"), ("c", "3")]));
+        assert_eq!(table.options, pairs(&[("c", "3"), ("a", "1"), ("b", "2")]));
+
+        let json_decoded: NamedTable = serde_json::from_str(
+            r#"{"unparsedIdentifier":"t","options":{"versionasof":"0","versionAsOf":"1"}}"#,
+        )
+        .map_err(|e| SparkError::internal(e.to_string()))?;
+        assert_eq!(
+            json_decoded
+                .options
+                .iter()
+                .map(|e| (e.key.clone(), e.value.clone()))
+                .collect::<Vec<_>>(),
+            pairs(&[("versionasof", "0"), ("versionAsOf", "1")])
+        );
+        let reencoded =
+            serde_json::to_value(&json_decoded).map_err(|e| SparkError::internal(e.to_string()))?;
+        assert_eq!(
+            reencoded,
+            serde_json::json!({
+                "unparsedIdentifier": "t",
+                "options": {
+                    "versionAsOf": "1",
+                    "versionasof": "0"
+                }
+            })
+        );
         Ok(())
     }
 

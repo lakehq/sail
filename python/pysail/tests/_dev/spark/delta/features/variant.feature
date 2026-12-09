@@ -486,3 +486,191 @@ Feature: Delta Lake Variant support
       INSERT INTO delta_variant_incompatible_merge
       SELECT 1 AS id, named_struct('metadata', X'01', 'value', X'00') AS v, named_struct('metadata', X'01', 'value', X'00') AS s
       """
+
+  Scenario: Variant blocks internal storage field DDL and UPDATE while allowing ordinary binary STRUCT DDL, container ADD COLUMN, and NULL Variant writes
+    Given variable location for temporary directory delta_variant_boundary_ddl
+    Given final statement
+      """
+      DROP TABLE IF EXISTS delta_variant_boundary_ddl
+      """
+    Given statement template
+      """
+      CREATE TABLE delta_variant_boundary_ddl (
+        id INT,
+        v VARIANT,
+        s STRUCT<inner_v: VARIANT>,
+        arr ARRAY<VARIANT>,
+        mp MAP<STRING, VARIANT>,
+        plain_s STRUCT<metadata: BINARY, value: BINARY>
+      )
+      USING DELTA
+      LOCATION {{ location.sql }}
+      TBLPROPERTIES ('delta.columnMapping.mode' = 'name')
+      """
+    Given statement with error (?i)(not a struct|cannot.*variant|cannot resolve|does not exist|field)
+      """
+      ALTER TABLE delta_variant_boundary_ddl ALTER COLUMN v.metadata COMMENT 'illegal'
+      """
+    Given statement with error (?i)(not a struct|cannot.*variant|cannot resolve|does not exist|field|type)
+      """
+      ALTER TABLE delta_variant_boundary_ddl ALTER COLUMN v.value TYPE STRING
+      """
+    Given statement with error (?i)(not a struct|cannot.*variant|cannot resolve|does not exist|field|drop)
+      """
+      ALTER TABLE delta_variant_boundary_ddl DROP COLUMN v.metadata
+      """
+    Given statement with error (?i)(not a struct|cannot.*variant|cannot resolve|does not exist|field|drop)
+      """
+      ALTER TABLE delta_variant_boundary_ddl DROP COLUMN IF EXISTS v.nonexistent
+      """
+    Given statement with error (?i)(not a struct|cannot.*variant|cannot resolve|does not exist|field|rename)
+      """
+      ALTER TABLE delta_variant_boundary_ddl RENAME COLUMN v.value TO val
+      """
+    Given statement with error (?i)(not a struct|cannot.*variant|cannot resolve|does not exist|field)
+      """
+      ALTER TABLE delta_variant_boundary_ddl ALTER COLUMN s.inner_v.value COMMENT 'illegal'
+      """
+    Given statement with error (?i)(not a struct|cannot.*variant|cannot resolve|does not exist|field)
+      """
+      ALTER TABLE delta_variant_boundary_ddl ALTER COLUMN arr.ELEMENT.metadata COMMENT 'illegal'
+      """
+    Given statement with error (?i)(not a struct|cannot.*variant|cannot resolve|does not exist|field)
+      """
+      ALTER TABLE delta_variant_boundary_ddl ALTER COLUMN mp.VALUE.value COMMENT 'illegal'
+      """
+    Given statement
+      """
+      ALTER TABLE delta_variant_boundary_ddl ALTER COLUMN plain_s.value COMMENT 'ordinary struct ok'
+      """
+    Given statement with error (?i)(Cannot add a required column|NOT NULL|nullable)
+      """
+      ALTER TABLE delta_variant_boundary_ddl ADD COLUMN v_req VARIANT NOT NULL
+      """
+    Given statement with error (?i)(Cannot add a required column|NOT NULL|nullable)
+      """
+      ALTER TABLE delta_variant_boundary_ddl ADD COLUMN arr_req ARRAY<STRUCT<x: INT NOT NULL>>
+      """
+    Given statement with error (?i)(Cannot add a required column|NOT NULL|nullable)
+      """
+      ALTER TABLE delta_variant_boundary_ddl ADD COLUMN mp_req MAP<STRING, STRUCT<x: INT NOT NULL>>
+      """
+    Given statement
+      """
+      ALTER TABLE delta_variant_boundary_ddl ADD COLUMN arr_v ARRAY<VARIANT>
+      """
+    Given statement
+      """
+      ALTER TABLE delta_variant_boundary_ddl ADD COLUMN mp_v MAP<STRING, VARIANT>
+      """
+    Given statement
+      """
+      ALTER TABLE delta_variant_boundary_ddl ADD COLUMN plain_arr ARRAY<STRUCT<metadata: BINARY, value: BINARY>>
+      """
+    Given statement with error (?i)(cannot change|cannot.*replace|incompatible|variant|data type|nullable)
+      """
+      ALTER TABLE delta_variant_boundary_ddl
+      REPLACE COLUMNS (
+        id INT,
+        v VARIANT,
+        s STRUCT<inner_v: VARIANT>,
+        arr ARRAY<VARIANT>,
+        mp MAP<STRING, VARIANT>,
+        plain_s VARIANT,
+        arr_v ARRAY<VARIANT>,
+        mp_v MAP<STRING, VARIANT>,
+        plain_arr ARRAY<STRUCT<metadata: BINARY, value: BINARY>>
+      )
+      """
+    Given statement with error (?i)(cannot change|cannot.*replace|incompatible|variant|data type|nullable)
+      """
+      ALTER TABLE delta_variant_boundary_ddl
+      REPLACE COLUMNS (
+        id INT,
+        v VARIANT,
+        s STRUCT<inner_v: VARIANT>,
+        arr ARRAY<STRUCT<metadata: BINARY, value: BINARY>>,
+        mp MAP<STRING, VARIANT>,
+        plain_s STRUCT<metadata: BINARY, value: BINARY>,
+        arr_v ARRAY<VARIANT>,
+        mp_v MAP<STRING, VARIANT>,
+        plain_arr ARRAY<STRUCT<metadata: BINARY, value: BINARY>>
+      )
+      """
+    Given statement with error (?i)(cannot change|cannot.*replace|incompatible|variant|data type|nullable)
+      """
+      ALTER TABLE delta_variant_boundary_ddl
+      REPLACE COLUMNS (
+        id INT,
+        v VARIANT,
+        s STRUCT<inner_v: VARIANT>,
+        arr ARRAY<VARIANT>,
+        mp MAP<STRING, VARIANT>,
+        plain_s STRUCT<metadata: BINARY, value: BINARY>,
+        arr_v ARRAY<VARIANT>,
+        mp_v MAP<STRING, VARIANT>,
+        plain_arr ARRAY<VARIANT>
+      )
+      """
+    Given statement with error (?i)(cannot change|cannot.*replace|incompatible|variant|data type|nullable)
+      """
+      ALTER TABLE delta_variant_boundary_ddl
+      REPLACE COLUMNS (
+        id INT,
+        v STRING,
+        s STRUCT<inner_v: VARIANT>,
+        arr ARRAY<VARIANT>,
+        mp MAP<STRING, VARIANT>,
+        plain_s STRUCT<metadata: BINARY, value: BINARY>,
+        arr_v ARRAY<VARIANT>,
+        mp_v MAP<STRING, VARIANT>,
+        plain_arr ARRAY<STRUCT<metadata: BINARY, value: BINARY>>
+      )
+      """
+    Given statement with error (?i)(cannot change|cannot.*replace|incompatible|variant|data type|nullable|NOT NULL)
+      """
+      ALTER TABLE delta_variant_boundary_ddl
+      REPLACE COLUMNS (
+        id INT,
+        v VARIANT NOT NULL,
+        s STRUCT<inner_v: VARIANT>,
+        arr ARRAY<VARIANT>,
+        mp MAP<STRING, VARIANT>,
+        plain_s STRUCT<metadata: BINARY, value: BINARY>,
+        arr_v ARRAY<VARIANT>,
+        mp_v MAP<STRING, VARIANT>,
+        plain_arr ARRAY<STRUCT<metadata: BINARY, value: BINARY>>
+      )
+      """
+    Given statement
+      """
+      INSERT INTO delta_variant_boundary_ddl
+      SELECT
+        1 AS id,
+        NULL AS v,
+        CAST(NULL AS STRUCT<inner_v: VARIANT>) AS s,
+        array(parse_json('1'), NULL) AS arr,
+        CAST(NULL AS MAP<STRING, VARIANT>) AS mp,
+        named_struct('metadata', X'01', 'value', X'02') AS plain_s,
+        CAST(NULL AS ARRAY<VARIANT>) AS arr_v,
+        CAST(NULL AS MAP<STRING, VARIANT>) AS mp_v,
+        CAST(NULL AS ARRAY<STRUCT<metadata: BINARY, value: BINARY>>) AS plain_arr
+      """
+    Given statement with error (?i)Cannot update nested field .* because .* is not a struct
+      """
+      UPDATE delta_variant_boundary_ddl SET v.value = X'00' WHERE id = 1
+      """
+    Given append query to delta table in location with mergeSchema
+      """
+      SELECT 2 AS id, NULL AS v
+      """
+    When query
+      """
+      SELECT id, to_json(v) AS vj, to_json(arr[0]) AS a0, to_json(arr[1]) AS a1
+      FROM delta_variant_boundary_ddl
+      ORDER BY id
+      """
+    Then query result ordered
+      | id | vj   | a0   | a1   |
+      | 1  | NULL | 1    | NULL |
+      | 2  | NULL | NULL | NULL |

@@ -16,7 +16,9 @@ use parquet_variant_compute::VariantType;
 use sail_common::spec::{
     SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY, SPARK_METADATA_JSON_KEY,
 };
-use sail_common_datafusion::variant::{is_variant_storage_field, variant_metadata_field};
+use sail_common_datafusion::variant::{
+    is_marked_variant_storage_type, is_variant_storage_field, variant_metadata_field,
+};
 
 use crate::schema::mapping::is_column_mapping_metadata_key;
 use crate::spec::schema::{
@@ -107,7 +109,6 @@ fn is_delta_internal_field_metadata_key(key: &str) -> bool {
         || key == ColumnMetadataKey::IdentityHighWaterMark.as_ref()
         || key == ColumnMetadataKey::IdentityAllowExplicitInsert.as_ref()
         || key == ColumnMetadataKey::TypeChanges.as_ref()
-        || key == ColumnMetadataKey::Invariants.as_ref()
         || key == "delta.isInternalColumn"
         || key == "delta.metadataSpec"
 }
@@ -230,12 +231,39 @@ impl TryFrom<ArrowSchemaRef> for StructType {
     }
 }
 
+fn unwrap_encoded_arrow_field(field: &ArrowField) -> std::borrow::Cow<'_, ArrowField> {
+    match field.data_type() {
+        ArrowDataType::Dictionary(_, value_type) => std::borrow::Cow::Owned(
+            unwrap_encoded_arrow_field(&field.clone().with_data_type((**value_type).clone()))
+                .into_owned(),
+        ),
+        ArrowDataType::RunEndEncoded(_, values_field) => {
+            let mut next = field
+                .clone()
+                .with_data_type(values_field.data_type().clone());
+            if !next.metadata().contains_key(EXTENSION_TYPE_NAME_KEY)
+                && let Some(ext) = values_field.metadata().get(EXTENSION_TYPE_NAME_KEY)
+            {
+                let mut meta = next.metadata().clone();
+                meta.insert(EXTENSION_TYPE_NAME_KEY.to_string(), ext.clone());
+                if let Some(ext_meta) = values_field.metadata().get(EXTENSION_TYPE_METADATA_KEY) {
+                    meta.insert(EXTENSION_TYPE_METADATA_KEY.to_string(), ext_meta.clone());
+                }
+                next = next.with_metadata(meta);
+            }
+            std::borrow::Cow::Owned(unwrap_encoded_arrow_field(&next).into_owned())
+        }
+        _ => std::borrow::Cow::Borrowed(field),
+    }
+}
+
 impl TryFrom<&ArrowField> for StructField {
     type Error = ArrowError;
     fn try_from(arrow_field: &ArrowField) -> Result<Self, ArrowError> {
-        let is_variant = is_variant_storage_field(arrow_field);
+        let unwrapped_field = unwrap_encoded_arrow_field(arrow_field);
+        let is_variant = is_variant_storage_field(unwrapped_field.as_ref());
         let data_type = if is_variant {
-            if !is_unshredded_variant_arrow_type(arrow_field.data_type()) {
+            if !is_unshredded_variant_arrow_type(unwrapped_field.data_type()) {
                 return Err(ArrowError::SchemaError(format!(
                     "Invalid Variant data type for Delta Lake: {}",
                     arrow_field.data_type()
@@ -243,7 +271,7 @@ impl TryFrom<&ArrowField> for StructField {
             }
             DataType::unshredded_variant()
         } else {
-            DataType::try_from(arrow_field.data_type())?
+            DataType::try_from(unwrapped_field.data_type())?
         };
         let mut metadata = HashMap::new();
         if let Some(spark_json) = arrow_field.metadata().get(SPARK_METADATA_JSON_KEY) {
@@ -394,12 +422,18 @@ impl TryFrom<&ArrowDataType> for DataType {
             // Any timezone-aware timestamp maps to Delta TIMESTAMP regardless of the timezone
             // label — the session/display timezone does not affect the logical type.
             ArrowDataType::Timestamp(_, Some(_)) => Ok(DataType::TIMESTAMP),
-            ArrowDataType::Struct(fields) => DataType::try_struct_type_from_results(
-                fields
-                    .iter()
-                    .map(|field| StructField::try_from(field.as_ref())),
-            )
-            .map_err(|e| ArrowError::from_external_error(Box::new(e))),
+            ArrowDataType::Struct(fields) => {
+                if is_marked_variant_storage_type(arrow_datatype) {
+                    Ok(DataType::unshredded_variant())
+                } else {
+                    DataType::try_struct_type_from_results(
+                        fields
+                            .iter()
+                            .map(|field| StructField::try_from(field.as_ref())),
+                    )
+                    .map_err(|e| ArrowError::from_external_error(Box::new(e)))
+                }
+            }
             ArrowDataType::List(field)
             | ArrowDataType::ListView(field)
             | ArrowDataType::LargeList(field)
@@ -436,6 +470,9 @@ impl TryFrom<&ArrowDataType> for DataType {
             }
             ArrowDataType::Dictionary(_, value_type) => {
                 Ok(DataType::try_from(value_type.as_ref())?)
+            }
+            ArrowDataType::RunEndEncoded(_, values_field) => {
+                Ok(StructField::try_from(values_field.as_ref())?.data_type)
             }
             unsupported => Err(ArrowError::SchemaError(format!(
                 "Invalid data type for Delta Lake: {unsupported}"

@@ -387,8 +387,12 @@ pub(crate) fn protocol_and_metadata_properties(
     protocol: &crate::spec::Protocol,
     metadata: &crate::spec::Metadata,
 ) -> Vec<(String, String)> {
-    let mut properties = metadata.configuration().clone();
-    properties.remove("path");
+    let mut properties: std::collections::BTreeMap<String, String> = metadata
+        .configuration()
+        .iter()
+        .filter(|(k, _)| k.as_str() != "path")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     properties.insert(
         "delta.minReaderVersion".to_string(),
         protocol.min_reader_version().to_string(),
@@ -828,6 +832,48 @@ where
             Err(DeltaTableError::MissingDeltaLog | DeltaTableError::FileNotFound(_)) => Ok(None),
             Err(error) => Err(open_table_error(error)),
         },
+    }
+}
+
+/// Opens a catalog or path Delta table for metadata inference, returning `Ok(None)` whenever no
+/// Delta log exists yet (without failing on tables registered after version 0).
+pub(crate) async fn try_open_catalog_table_if_exists<C>(
+    ctx: &C,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    log_store: LogStoreRef,
+    config: DeltaSnapshotConfig,
+    version: Option<i64>,
+) -> Result<Option<DeltaTable>>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    let config = DeltaSnapshotConfig {
+        catalog_managed_commits: None,
+        ..config
+    };
+    let result = match resolved_delta_catalog_context(lakehouse_table) {
+        Some(lakehouse_table) => {
+            try_open_resolved_table_inner(ctx, lakehouse_table, log_store, config, version, false)
+                .await
+        }
+        None => match load_table_snapshot(log_store, config, version, false).await {
+            Ok(table) => Ok(Some(table)),
+            Err(
+                DeltaTableError::MissingVersion
+                | DeltaTableError::MissingDeltaLog
+                | DeltaTableError::InvalidTableLocation(_)
+                | DeltaTableError::FileNotFound(_)
+                | DeltaTableError::ObjectStore(object_store::Error::NotFound { .. }),
+            ) => Ok(None),
+            Err(error) => Err(open_table_error(error)),
+        },
+    };
+    match result {
+        Ok(table) => Ok(table),
+        Err(err) if sail_common_datafusion::error::is_missing_lake_table_location_error(&err) => {
+            Ok(None)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -1556,13 +1602,26 @@ fn refresh_catalog_delta_field(
             metadata.insert(k.clone(), v.clone());
         }
     }
-    let mut spark_json = catalog_field
+    let mut spark_json = snapshot_field
         .metadata()
         .get(SPARK_METADATA_JSON_KEY)
         .and_then(|raw| {
             serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw).ok()
         })
         .unwrap_or_default();
+    if let Some(catalog_spark_json) = catalog_field
+        .metadata()
+        .get(SPARK_METADATA_JSON_KEY)
+        .and_then(|raw| {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw).ok()
+        })
+    {
+        for (k, v) in catalog_spark_json {
+            if k == "__CHAR_VARCHAR_TYPE_STRING" && !spark_json.contains_key(&k) {
+                spark_json.insert(k, v);
+            }
+        }
+    }
     spark_json.retain(|k, _| !crate::schema::mapping::is_column_mapping_metadata_key(k));
     if let Some(comment) = snapshot_field.metadata().get("comment") {
         spark_json.insert(

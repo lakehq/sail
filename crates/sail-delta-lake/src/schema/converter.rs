@@ -345,6 +345,66 @@ fn adapt_array_to_physical_field(
     )
 }
 
+fn can_skip_logical_alignment(
+    source_type: &ArrowDataType,
+    source_field: Option<&Field>,
+    logical_field: &Field,
+) -> bool {
+    if source_type != logical_field.data_type()
+        || is_variant_storage_field(logical_field)
+        || logical_field
+            .metadata()
+            .contains_key("ARROW:extension:name")
+        || source_field.is_some_and(|sf| {
+            is_variant_storage_field(sf) || sf.metadata().contains_key("ARROW:extension:name")
+        })
+    {
+        return false;
+    }
+    fn has_no_special_containers(dt: &ArrowDataType) -> bool {
+        match dt {
+            ArrowDataType::Dictionary(_, _)
+            | ArrowDataType::RunEndEncoded(_, _)
+            | ArrowDataType::ListView(_)
+            | ArrowDataType::LargeListView(_) => false,
+            ArrowDataType::Struct(fields) => fields.iter().all(|f| {
+                !is_variant_storage_field(f)
+                    && !f.metadata().contains_key("ARROW:extension:name")
+                    && has_no_special_containers(f.data_type())
+            }),
+            ArrowDataType::List(elem)
+            | ArrowDataType::LargeList(elem)
+            | ArrowDataType::FixedSizeList(elem, _) => {
+                !is_variant_storage_field(elem)
+                    && !elem.metadata().contains_key("ARROW:extension:name")
+                    && has_no_special_containers(elem.data_type())
+            }
+            ArrowDataType::Map(entries, _) => {
+                let ArrowDataType::Struct(kv) = entries.data_type() else {
+                    return false;
+                };
+                kv.iter().all(|f| {
+                    !is_variant_storage_field(f)
+                        && !f.metadata().contains_key("ARROW:extension:name")
+                        && has_no_special_containers(f.data_type())
+                })
+            }
+            _ => true,
+        }
+    }
+    has_no_special_containers(source_type)
+}
+
+fn expand_fixed_size_list_nulls(nulls: &NullBuffer, value_len: i32) -> Option<NullBuffer> {
+    let width = usize::try_from(value_len).ok().filter(|&w| w > 0)?;
+    let mut expanded = Vec::with_capacity(nulls.len().saturating_mul(width));
+    for row in 0..nulls.len() {
+        let valid = nulls.is_valid(row);
+        expanded.extend(std::iter::repeat_n(valid, width));
+    }
+    Some(NullBuffer::from(expanded))
+}
+
 pub(crate) fn adapt_array_to_physical_field_with_source_and_tz(
     source: &ArrayRef,
     source_field: Option<&Field>,
@@ -352,14 +412,18 @@ pub(crate) fn adapt_array_to_physical_field_with_source_and_tz(
     physical_field: &Field,
     session_timezone: Option<&str>,
 ) -> Result<ArrayRef> {
-    if source.data_type() == &ArrowDataType::Null {
-        if !physical_field.is_nullable() && !source.is_empty() {
-            return exec_err!(
-                "required field '{}' contains null values",
-                logical_field.name()
-            );
-        }
-        return Ok(new_null_array(physical_field.data_type(), source.len()));
+    if source.data_type() == &ArrowDataType::Null
+        && !physical_field.is_nullable()
+        && !source.is_empty()
+    {
+        return exec_err!(
+            "required field '{}' contains null values",
+            logical_field.name()
+        );
+    }
+
+    if can_skip_logical_alignment(source.data_type(), source_field, logical_field) {
+        return rebind_logical_to_physical_field(source, logical_field, physical_field, None);
     }
 
     let aligned_logical = cast_field_recursively_with_tz(
@@ -378,24 +442,46 @@ fn rebind_logical_to_physical_field(
     physical_field: &Field,
     parent_nulls: Option<&NullBuffer>,
 ) -> Result<ArrayRef> {
-    if !physical_field.is_nullable()
-        && (aligned.data_type() == &ArrowDataType::Null || aligned.null_count() > 0)
-        && (0..aligned.len()).any(|index| {
-            parent_nulls.is_none_or(|nulls| nulls.is_valid(index))
-                && (aligned.data_type() == &ArrowDataType::Null || aligned.is_null(index))
-        })
-    {
-        return exec_err!(
-            "required field '{}' contains null values",
-            logical_field.name()
-        );
+    if !physical_field.is_nullable() {
+        if aligned.data_type() == &ArrowDataType::Null {
+            if (0..aligned.len())
+                .any(|index| parent_nulls.is_none_or(|nulls| nulls.is_valid(index)))
+            {
+                return exec_err!(
+                    "required field '{}' contains null values",
+                    logical_field.name()
+                );
+            }
+        } else if let Some(logical_nulls) = aligned.logical_nulls()
+            && logical_nulls.null_count() > 0
+            && (0..aligned.len()).any(|index| {
+                parent_nulls.is_none_or(|nulls| nulls.is_valid(index))
+                    && logical_nulls.is_null(index)
+            })
+        {
+            return exec_err!(
+                "required field '{}' contains null values",
+                logical_field.name()
+            );
+        }
     }
 
-    if aligned.data_type() == &ArrowDataType::Null {
+    if aligned.data_type() == &ArrowDataType::Null
+        && physical_field.data_type() == &ArrowDataType::Null
+    {
         return Ok(new_null_array(physical_field.data_type(), aligned.len()));
     }
 
     if is_variant_storage_field(logical_field) || is_variant_storage_field(physical_field) {
+        if aligned.data_type() == &ArrowDataType::Null {
+            return cast_field_recursively_with_tz(
+                aligned,
+                Some(logical_field),
+                physical_field,
+                StructFieldMatchMode::CaseInsensitiveName,
+                None,
+            );
+        }
         return Ok(Arc::clone(aligned));
     }
 
@@ -414,6 +500,7 @@ fn rebind_logical_to_physical_field(
                     physical_fields.len()
                 );
             }
+            let combined_nulls = NullBuffer::union(parent_nulls, source_struct.nulls());
             let arrays = logical_fields
                 .iter()
                 .zip(physical_fields.iter())
@@ -423,14 +510,21 @@ fn rebind_logical_to_physical_field(
                         source_struct.column(idx),
                         logical.as_ref(),
                         physical.as_ref(),
-                        source_struct.nulls(),
+                        combined_nulls.as_ref(),
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let struct_nulls = if parent_nulls.is_some_and(|n| n.null_count() > 0)
+                && physical_fields.iter().any(|f| !f.is_nullable())
+            {
+                combined_nulls
+            } else {
+                source_struct.nulls().cloned()
+            };
             Ok(Arc::new(StructArray::try_new_with_length(
                 physical_fields.clone(),
                 arrays,
-                source_struct.nulls().cloned(),
+                struct_nulls,
                 source_struct.len(),
             )?))
         }
@@ -515,13 +609,28 @@ fn rebind_logical_to_physical_field(
                     physical_len
                 );
             }
-            let values =
-                rebind_logical_to_physical_field(source_list.values(), logical, physical, None)?;
+            let combined_list_nulls = NullBuffer::union(parent_nulls, source_list.nulls());
+            let expanded_child_nulls = combined_list_nulls
+                .as_ref()
+                .filter(|n| n.null_count() > 0)
+                .and_then(|n| expand_fixed_size_list_nulls(n, *physical_len));
+            let values = rebind_logical_to_physical_field(
+                source_list.values(),
+                logical,
+                physical,
+                expanded_child_nulls.as_ref(),
+            )?;
+            let list_nulls =
+                if parent_nulls.is_some_and(|n| n.null_count() > 0) && !physical.is_nullable() {
+                    combined_list_nulls
+                } else {
+                    source_list.nulls().cloned()
+                };
             Ok(Arc::new(FixedSizeListArray::try_new_with_length(
                 Arc::clone(physical),
                 *physical_len,
                 values,
-                source_list.nulls().cloned(),
+                list_nulls,
                 source_list.len(),
             )?))
         }

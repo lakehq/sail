@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::TaskContext;
@@ -1666,12 +1664,13 @@ async fn prepare_create_table_storage_metadata(
     let metadata = materialize_lake_source_create_metadata(ctx, &options.format, info).await?;
     let created_metadata = metadata.created_metadata;
     if let Some(schema) = metadata.schema {
+        use sail_common::utils::string::spark_case_insensitive_name_key;
         let declared_columns = std::mem::take(&mut options.columns);
         let mut declared_by_lower: std::collections::HashMap<String, &CreateTableColumnOptions> =
             std::collections::HashMap::with_capacity(declared_columns.len());
         for col in &declared_columns {
             declared_by_lower
-                .entry(col.name.to_lowercase())
+                .entry(spark_case_insensitive_name_key(&col.name))
                 .or_insert(col);
         }
         options.columns = schema
@@ -1683,12 +1682,18 @@ async fn prepare_create_table_storage_metadata(
                     let declared = declared_columns
                         .iter()
                         .find(|c| c.name == *field.name())
-                        .or_else(|| declared_by_lower.get(&field.name().to_lowercase()).copied());
+                        .or_else(|| {
+                            declared_by_lower
+                                .get(&spark_case_insensitive_name_key(field.name()))
+                                .copied()
+                        });
                     if let Some(declared) = declared {
-                        col.data_type = preserve_create_column_timestamp_timezone(
-                            &declared.data_type,
-                            &col.data_type,
-                        );
+                        col.data_type =
+                            sail_common_datafusion::lakesource::preserve_declared_timestamp_timezone(
+                                &declared.data_type,
+                                &col.data_type,
+                                false,
+                            );
                     }
                 }
                 col
@@ -1809,124 +1814,6 @@ async fn prepare_created_table_storage_metadata(
     )
     .await
     .map(|_| ())
-}
-
-fn preserve_create_column_timestamp_timezone(
-    declared: &datafusion::arrow::datatypes::DataType,
-    inferred: &datafusion::arrow::datatypes::DataType,
-) -> datafusion::arrow::datatypes::DataType {
-    use datafusion::arrow::datatypes::DataType;
-    if sail_common_datafusion::variant::is_marked_variant_storage_type(declared)
-        || sail_common_datafusion::variant::is_marked_variant_storage_type(inferred)
-    {
-        return inferred.clone();
-    }
-    match (declared, inferred) {
-        (DataType::Timestamp(u1, Some(declared_tz)), DataType::Timestamp(u2, Some(_)))
-            if u1 == u2 =>
-        {
-            DataType::Timestamp(*u2, Some(Arc::clone(declared_tz)))
-        }
-        (DataType::Struct(old_fields), DataType::Struct(new_fields)) => {
-            let fields = new_fields
-                .iter()
-                .map(|nf| {
-                    if sail_common_datafusion::variant::is_variant_storage_field(nf) {
-                        return Arc::clone(nf);
-                    }
-                    let old_match =
-                        old_fields
-                            .iter()
-                            .find(|of| of.name() == nf.name())
-                            .or_else(|| {
-                                let lower = nf.name().to_lowercase();
-                                old_fields
-                                    .iter()
-                                    .find(|of| of.name().to_lowercase() == lower)
-                            });
-                    if let Some(of) = old_match {
-                        let dt = preserve_create_column_timestamp_timezone(
-                            of.data_type(),
-                            nf.data_type(),
-                        );
-                        Arc::new(nf.as_ref().clone().with_data_type(dt))
-                    } else {
-                        Arc::clone(nf)
-                    }
-                })
-                .collect::<Vec<_>>();
-            DataType::Struct(fields.into())
-        }
-        (
-            DataType::List(old_e)
-            | DataType::LargeList(old_e)
-            | DataType::FixedSizeList(old_e, _)
-            | DataType::ListView(old_e)
-            | DataType::LargeListView(old_e),
-            DataType::List(new_e),
-        ) if !sail_common_datafusion::variant::is_variant_storage_field(new_e) => {
-            let dt =
-                preserve_create_column_timestamp_timezone(old_e.data_type(), new_e.data_type());
-            DataType::List(Arc::new(new_e.as_ref().clone().with_data_type(dt)))
-        }
-        (
-            DataType::List(old_e)
-            | DataType::LargeList(old_e)
-            | DataType::FixedSizeList(old_e, _)
-            | DataType::ListView(old_e)
-            | DataType::LargeListView(old_e),
-            DataType::LargeList(new_e),
-        ) if !sail_common_datafusion::variant::is_variant_storage_field(new_e) => {
-            let dt =
-                preserve_create_column_timestamp_timezone(old_e.data_type(), new_e.data_type());
-            DataType::LargeList(Arc::new(new_e.as_ref().clone().with_data_type(dt)))
-        }
-        (
-            DataType::List(old_e)
-            | DataType::LargeList(old_e)
-            | DataType::FixedSizeList(old_e, _)
-            | DataType::ListView(old_e)
-            | DataType::LargeListView(old_e),
-            DataType::FixedSizeList(new_e, size),
-        ) if !sail_common_datafusion::variant::is_variant_storage_field(new_e) => {
-            let dt =
-                preserve_create_column_timestamp_timezone(old_e.data_type(), new_e.data_type());
-            DataType::FixedSizeList(Arc::new(new_e.as_ref().clone().with_data_type(dt)), *size)
-        }
-        (DataType::Map(old_entries, _), DataType::Map(new_entries, sorted)) => {
-            if let (DataType::Struct(old_kv), DataType::Struct(new_kv)) =
-                (old_entries.data_type(), new_entries.data_type())
-                && let ([ok, ov], [nk, nv]) = (old_kv.as_ref(), new_kv.as_ref())
-            {
-                let k_dt = if sail_common_datafusion::variant::is_variant_storage_field(nk) {
-                    nk.data_type().clone()
-                } else {
-                    preserve_create_column_timestamp_timezone(ok.data_type(), nk.data_type())
-                };
-                let v_dt = if sail_common_datafusion::variant::is_variant_storage_field(nv) {
-                    nv.data_type().clone()
-                } else {
-                    preserve_create_column_timestamp_timezone(ov.data_type(), nv.data_type())
-                };
-                let updated_kv = vec![
-                    Arc::new(nk.as_ref().clone().with_data_type(k_dt)),
-                    Arc::new(nv.as_ref().clone().with_data_type(v_dt)),
-                ];
-                DataType::Map(
-                    Arc::new(
-                        new_entries
-                            .as_ref()
-                            .clone()
-                            .with_data_type(DataType::Struct(updated_kv.into())),
-                    ),
-                    *sorted,
-                )
-            } else {
-                inferred.clone()
-            }
-        }
-        _ => inferred.clone(),
-    }
 }
 
 async fn hydrate_lakehouse_table_metadata(

@@ -264,21 +264,33 @@ impl Debug for WorkspaceOAuthProvider {
 impl WorkspaceOAuthProvider {
     /// Creates a provider for the workspace of the given URL.
     ///
-    /// The token endpoint is at the root of the workspace host, so the path of the URL
-    /// (e.g. `/api/2.1/unity-catalog`) is ignored.
+    /// Strips any trailing `/api/2.1/unity-catalog` (or `/oidc/v1/token`) suffix while
+    /// preserving any reverse-proxy subpath prefix on the workspace URL.
     pub fn new(
         client_id: impl Into<String>,
         client_secret: impl Into<String>,
         workspace_url: impl Into<String>,
     ) -> Self {
+        const OIDC_TOKEN_PATH: &str = "/oidc/v1/token";
         let workspace_url = workspace_url.into();
-        let trimmed = workspace_url.trim();
-        let workspace_host = match reqwest::Url::parse(trimmed) {
-            Ok(url) if url.has_host() => url.origin().ascii_serialization(),
-            _ => trimmed.trim_end_matches('/').to_string(),
+        let trimmed = workspace_url.trim().trim_end_matches('/');
+        let workspace_base = match reqwest::Url::parse(trimmed) {
+            Ok(url) if url.has_host() => {
+                let path = url.path().trim_end_matches('/');
+                let prefix = path
+                    .strip_suffix(crate::provider::WORKSPACE_API_PATH)
+                    .or_else(|| path.strip_suffix(OIDC_TOKEN_PATH))
+                    .unwrap_or(path);
+                format!("{}{prefix}", url.origin().ascii_serialization())
+            }
+            _ => trimmed
+                .strip_suffix(crate::provider::WORKSPACE_API_PATH)
+                .or_else(|| trimmed.strip_suffix(OIDC_TOKEN_PATH))
+                .unwrap_or(trimmed)
+                .to_string(),
         };
         Self {
-            token_url: format!("{workspace_host}/oidc/v1/token"),
+            token_url: format!("{workspace_base}{OIDC_TOKEN_PATH}"),
             client_id: client_id.into(),
             client_secret: client_secret.into(),
         }

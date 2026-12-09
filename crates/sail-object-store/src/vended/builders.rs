@@ -38,7 +38,7 @@ use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
 use crate::path_style_https::BucketPrefixObjectStore;
 use crate::registry::{
-    canonical_object_store_url, normalize_azure_builder_url, normalize_gcs_builder_url,
+    canonical_object_store_url, configure_azure_builder_url, normalize_gcs_builder_url,
     rewrite_url_scheme, with_multipart,
 };
 use crate::s3::{
@@ -222,15 +222,14 @@ fn build_vended_azure_store(
             builder = builder.with_config(config_key, value);
         }
     }
-    let normalized = normalize_azure_builder_url(location);
+    let builder = configure_azure_builder_url(builder, location, endpoint.is_some())?;
     let inner = builder
-        .with_url(normalized.as_str())
         .with_credentials(Arc::clone(&provider))
         .with_skip_signature(false)
         .build()?;
     VendedAzureSasStore::try_new(
         inner,
-        normalized.as_ref(),
+        location,
         endpoint.as_deref(),
         account_override.as_deref(),
         provider,

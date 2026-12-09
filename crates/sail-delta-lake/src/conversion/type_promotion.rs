@@ -12,7 +12,50 @@ use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::variant::is_variant_storage_field;
 
 use crate::schema::arrow_conversions::unshredded_variant_arrow_type;
-use crate::schema::{delta_col_eq, delta_col_key};
+use crate::schema::{delta_col_eq, delta_col_key, strip_implicit_column_features_arrow_field};
+
+fn unwrap_encoded_delta_field(field: &Field) -> Option<Field> {
+    match field.data_type() {
+        DataType::Dictionary(_, value_type) => {
+            Some(field.clone().with_data_type((**value_type).clone()))
+        }
+        DataType::RunEndEncoded(_, values_field) => {
+            let mut unwrapped = field
+                .clone()
+                .with_data_type(values_field.data_type().clone());
+            let mut meta: Option<std::collections::HashMap<String, String>> = None;
+            for ext_key in ["ARROW:extension:name", "ARROW:extension:metadata"] {
+                if !unwrapped.metadata().contains_key(ext_key)
+                    && let Some(ext_val) = values_field.metadata().get(ext_key)
+                {
+                    meta.get_or_insert_with(|| unwrapped.metadata().clone().into())
+                        .insert(ext_key.to_string(), ext_val.clone());
+                }
+            }
+            if let Some(meta) = meta {
+                unwrapped = unwrapped.with_metadata(meta);
+            }
+            Some(unwrapped)
+        }
+        _ => None,
+    }
+}
+
+fn extract_map_kv<'a>(
+    kv_dt: &'a DataType,
+    prefix: &str,
+    field_name: &str,
+) -> Result<(&'a FieldRef, &'a FieldRef)> {
+    if let DataType::Struct(children) = kv_dt
+        && let [key, val] = children.as_ref()
+    {
+        Ok((key, val))
+    } else {
+        Err(DataFusionError::Plan(format!(
+            "{prefix} '{field_name}': {kv_dt:?}"
+        )))
+    }
+}
 
 /// Shared type conversion utilities for Delta Lake operations.
 #[derive(Debug)]
@@ -20,47 +63,15 @@ pub struct DeltaTypeConverter;
 
 impl DeltaTypeConverter {
     pub fn promote_field_types(table_field: &Field, input_field: &Field) -> Result<Field> {
+        if let Some(unwrapped_table) = unwrap_encoded_delta_field(table_field) {
+            return Self::promote_field_types(&unwrapped_table, input_field);
+        }
+        if let Some(unwrapped_input) = unwrap_encoded_delta_field(input_field) {
+            return Self::promote_field_types(table_field, &unwrapped_input);
+        }
+
         let table_type = table_field.data_type();
         let input_type = input_field.data_type();
-
-        if let DataType::Dictionary(_, table_value) = table_type {
-            let unwrapped_table = table_field.clone().with_data_type((**table_value).clone());
-            return Self::promote_field_types(&unwrapped_table, input_field);
-        }
-        if let DataType::Dictionary(_, input_value) = input_type {
-            let unwrapped_input = input_field.clone().with_data_type((**input_value).clone());
-            return Self::promote_field_types(table_field, &unwrapped_input);
-        }
-        if let DataType::RunEndEncoded(_, table_values) = table_type {
-            let mut unwrapped_table = table_field
-                .clone()
-                .with_data_type(table_values.data_type().clone());
-            if !unwrapped_table
-                .metadata()
-                .contains_key("ARROW:extension:name")
-                && let Some(ext) = table_values.metadata().get("ARROW:extension:name")
-            {
-                let mut meta = unwrapped_table.metadata().clone();
-                meta.insert("ARROW:extension:name".to_string(), ext.clone());
-                unwrapped_table = unwrapped_table.with_metadata(meta);
-            }
-            return Self::promote_field_types(&unwrapped_table, input_field);
-        }
-        if let DataType::RunEndEncoded(_, input_values) = input_type {
-            let mut unwrapped_input = input_field
-                .clone()
-                .with_data_type(input_values.data_type().clone());
-            if !unwrapped_input
-                .metadata()
-                .contains_key("ARROW:extension:name")
-                && let Some(ext) = input_values.metadata().get("ARROW:extension:name")
-            {
-                let mut meta = unwrapped_input.metadata().clone();
-                meta.insert("ARROW:extension:name".to_string(), ext.clone());
-                unwrapped_input = unwrapped_input.with_metadata(meta);
-            }
-            return Self::promote_field_types(table_field, &unwrapped_input);
-        }
 
         match (
             is_variant_storage_field(table_field),
@@ -92,7 +103,26 @@ impl DeltaTypeConverter {
         }
 
         let merged_type = match (table_type, input_type) {
-            (DataType::Null, _) => Some(nullable_query_field(input_field).data_type().clone()),
+            (DataType::Null, _) => {
+                let cleaned_input =
+                    strip_implicit_column_features_arrow_field(&nullable_query_field(input_field));
+                let mut promoted = table_field
+                    .clone()
+                    .with_data_type(cleaned_input.data_type().clone());
+                let mut meta: Option<std::collections::HashMap<String, String>> = None;
+                for ext_key in ["ARROW:extension:name", "ARROW:extension:metadata"] {
+                    if !promoted.metadata().contains_key(ext_key)
+                        && let Some(ext_val) = cleaned_input.metadata().get(ext_key)
+                    {
+                        meta.get_or_insert_with(|| promoted.metadata().clone().into())
+                            .insert(ext_key.to_string(), ext_val.clone());
+                    }
+                }
+                if let Some(meta) = meta {
+                    promoted = promoted.with_metadata(meta);
+                }
+                return Ok(promoted);
+            }
             (_, DataType::Null) => Some(table_type.clone()),
             (DataType::Struct(table_fields), DataType::Struct(input_fields)) => {
                 let mut merged_fields: IndexMap<String, Field> = table_fields
@@ -105,53 +135,28 @@ impl DeltaTypeConverter {
                         let merged_child = Self::promote_field_types(&existing, inf.as_ref())?;
                         merged_fields.insert(key, merged_child);
                     } else {
-                        merged_fields.insert(key, nullable_query_field(inf.as_ref()));
+                        merged_fields.insert(
+                            key,
+                            strip_implicit_column_features_arrow_field(&nullable_query_field(
+                                inf.as_ref(),
+                            )),
+                        );
                     }
                 }
                 let merged_children: Vec<Field> = merged_fields.into_values().collect();
                 Some(DataType::Struct(merged_children.into()))
             }
             (DataType::Map(table_kv, t_sorted), DataType::Map(input_kv, i_sorted)) => {
-                let t_kv_dt = table_kv.data_type();
-                let i_kv_dt = input_kv.data_type();
-                let (t_key, t_val) = match t_kv_dt {
-                    DataType::Struct(children) => match children.as_ref() {
-                        [key, val] => (key, val),
-                        _ => {
-                            return Err(DataFusionError::Plan(format!(
-                                "Unexpected map child layout for field '{}': {:?}",
-                                table_field.name(),
-                                t_kv_dt
-                            )));
-                        }
-                    },
-                    _ => {
-                        return Err(DataFusionError::Plan(format!(
-                            "Unexpected map child layout for field '{}': {:?}",
-                            table_field.name(),
-                            t_kv_dt
-                        )));
-                    }
-                };
-                let (i_key, i_val) = match i_kv_dt {
-                    DataType::Struct(children) => match children.as_ref() {
-                        [key, val] => (key, val),
-                        _ => {
-                            return Err(DataFusionError::Plan(format!(
-                                "Unexpected map child layout for input field '{}': {:?}",
-                                table_field.name(),
-                                i_kv_dt
-                            )));
-                        }
-                    },
-                    _ => {
-                        return Err(DataFusionError::Plan(format!(
-                            "Unexpected map child layout for input field '{}': {:?}",
-                            table_field.name(),
-                            i_kv_dt
-                        )));
-                    }
-                };
+                let (t_key, t_val) = extract_map_kv(
+                    table_kv.data_type(),
+                    "Unexpected map child layout for field",
+                    table_field.name(),
+                )?;
+                let (i_key, i_val) = extract_map_kv(
+                    input_kv.data_type(),
+                    "Unexpected map child layout for input field",
+                    table_field.name(),
+                )?;
                 let merged_key = Self::promote_field_types(t_key, i_key)?;
                 let merged_val = Self::promote_field_types(t_val, i_val)?;
                 let kv_struct = DataType::Struct(vec![merged_key, merged_val].into());
@@ -250,38 +255,10 @@ impl DeltaTypeConverter {
         to_field: &Field,
         field_name: &str,
     ) -> Result<()> {
-        if let DataType::Dictionary(_, source_value) = from_field.data_type() {
-            let unwrapped = from_field.clone().with_data_type((**source_value).clone());
+        if let Some(unwrapped) = unwrap_encoded_delta_field(from_field) {
             return Self::validate_field_cast_safety(&unwrapped, to_field, field_name);
         }
-        if let DataType::Dictionary(_, target_value) = to_field.data_type() {
-            let unwrapped = to_field.clone().with_data_type((**target_value).clone());
-            return Self::validate_field_cast_safety(from_field, &unwrapped, field_name);
-        }
-        if let DataType::RunEndEncoded(_, source_values) = from_field.data_type() {
-            let mut unwrapped = from_field
-                .clone()
-                .with_data_type(source_values.data_type().clone());
-            if !unwrapped.metadata().contains_key("ARROW:extension:name")
-                && let Some(ext) = source_values.metadata().get("ARROW:extension:name")
-            {
-                let mut meta = unwrapped.metadata().clone();
-                meta.insert("ARROW:extension:name".to_string(), ext.clone());
-                unwrapped = unwrapped.with_metadata(meta);
-            }
-            return Self::validate_field_cast_safety(&unwrapped, to_field, field_name);
-        }
-        if let DataType::RunEndEncoded(_, target_values) = to_field.data_type() {
-            let mut unwrapped = to_field
-                .clone()
-                .with_data_type(target_values.data_type().clone());
-            if !unwrapped.metadata().contains_key("ARROW:extension:name")
-                && let Some(ext) = target_values.metadata().get("ARROW:extension:name")
-            {
-                let mut meta = unwrapped.metadata().clone();
-                meta.insert("ARROW:extension:name".to_string(), ext.clone());
-                unwrapped = unwrapped.with_metadata(meta);
-            }
+        if let Some(unwrapped) = unwrap_encoded_delta_field(to_field) {
             return Self::validate_field_cast_safety(from_field, &unwrapped, field_name);
         }
 

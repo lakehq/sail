@@ -135,6 +135,32 @@ fn java_char_eq_ignore_case(case_mapper: &CaseMapperBorrowed<'_>, left: char, ri
         || case_mapper.simple_lowercase(left_upper) == case_mapper.simple_lowercase(right_upper)
 }
 
+/// Lowercases an identifier using OpenJDK 17 `String.toLowerCase(Locale.ROOT)` semantics
+/// (Unicode 13.0 age guard; ASCII fast-path).
+pub fn delta_col_key(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
+    let mut buffer = [0u8; 4];
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+        } else if JDK_17_ASSIGNED_CHARACTER.is_match(ch.encode_utf8(&mut buffer)) {
+            out.extend(ch.to_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Compares two identifiers using OpenJDK 17 `String.toLowerCase(Locale.ROOT)` equality.
+#[inline]
+pub fn delta_col_eq(left: &str, right: &str) -> bool {
+    delta_col_key(left) == delta_col_key(right)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{spark_case_insensitive_name_eq, spark_case_insensitive_name_key};

@@ -328,6 +328,10 @@ impl LakeRelationProvider for IcebergLakeSource {
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
+    fn allows_bare_two_part_path_fallback(&self) -> bool {
+        true
+    }
+
     fn relation_provider(self: Arc<Self>) -> Option<Arc<dyn LakeRelationProvider>> {
         Some(self)
     }

@@ -144,11 +144,7 @@ impl PlanResolver<'_> {
                     ));
                 }
             };
-            let column_key = if self.config.case_sensitive {
-                column.clone()
-            } else {
-                column.to_lowercase()
-            };
+            let column_key = self.merge_name_key(&column);
             if !seen_columns.insert(column_key) {
                 return Err(PlanError::invalid(format!(
                     "UPDATE assigns column '{column}' more than once"
@@ -207,10 +203,12 @@ impl PlanResolver<'_> {
                 };
             }
             let (_, write_field) = value.to_field(&input_schema)?;
+            let is_delta = target_format.eq_ignore_ascii_case("delta");
             self.validate_store_assignment_field(
                 write_field.as_ref(),
                 target_field.as_ref(),
                 &column,
+                is_delta,
             )?;
             value = align_row_level_field_value(
                 value,

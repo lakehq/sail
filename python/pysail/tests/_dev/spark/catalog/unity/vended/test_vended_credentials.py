@@ -1345,16 +1345,27 @@ def test_s3_path_style_https_s3a_pin_coherence_path_style_access_and_read_write_
         return stg_loc.rstrip("/"), rel.strip("/")
 
     _, rel_https = _seed_table("t_https", 100)
+    _, rel_ds = _seed_table("t_dualstack", 150)
     loc_ps_true_b, _ = _seed_table("t_ps_true_bool", 201)
     loc_ps_true_s, _ = _seed_table("t_ps_true_str", 202)
     loc_ps_false_b, _ = _seed_table("t_ps_false_bool", 203)
     loc_ps_false_no_ep, _ = _seed_table("t_ps_false_no_ep", 204)
 
     loc_https = f"https://s3.{REGION}.amazonaws.com/unity/{rel_https}"
+    loc_ds = f"https://s3.dualstack.{REGION}.amazonaws.com/unity/{rel_ds}"
     sts_https = assume_silo_role(
         vended_storage.endpoint,
         "unity",
         rel_https,
+        writable=True,
+        admin_user=STORE_USER,
+        admin_password=STORE_PASSWORD,
+        region=REGION,
+    )
+    sts_ds = assume_silo_role(
+        vended_storage.endpoint,
+        "unity",
+        rel_ds,
         writable=True,
         admin_user=STORE_USER,
         admin_password=STORE_PASSWORD,
@@ -1373,6 +1384,8 @@ def test_s3_path_style_https_s3a_pin_coherence_path_style_access_and_read_write_
     def _table_tx(path: str, data: dict[str, Any]) -> dict[str, Any]:
         if path.endswith((".t_https", "/t_https")):
             return rewrite_table_location(data, loc_https)
+        if path.endswith((".t_dualstack", "/t_dualstack")):
+            return rewrite_table_location(data, loc_ds)
         return data
 
     def _cred_tx(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
@@ -1402,6 +1415,22 @@ def test_s3_path_style_https_s3a_pin_coherence_path_style_access_and_read_write_
                         operation=eff_op,
                         expiration_time_ms=sts_https["expiration_ms"],
                     ),
+                ]
+            }
+            return 200, json.dumps(payload).encode("utf-8")
+        if "/t_dualstack/" in path:
+            payload = {
+                "storage-credentials": [
+                    _s3_cred_entry(
+                        f"s3://unity/{rel_ds}",
+                        access_key_id=sts_ds["access_key_id"],
+                        secret_access_key=sts_ds["secret_access_key"],
+                        session_token=sts_ds["session_token"],
+                        endpoint=vended_storage.endpoint,
+                        region=REGION,
+                        operation=eff_op,
+                        expiration_time_ms=sts_ds["expiration_ms"],
+                    )
                 ]
             }
             return 200, json.dumps(payload).encode("utf-8")
@@ -1511,6 +1540,36 @@ def test_s3_path_style_https_s3a_pin_coherence_path_style_access_and_read_write_
         ).collect()
         assert [tuple(r) for r in https_joined] == [(100, "t_https"), (101, "w1"), (102, "w2")]
 
+        # Single-statement cross-scheme self-reading append (`https://s3...` catalog table reading `s3a://`)
+        # shares the pinned Delta snapshot and records `isBlindAppend: false` in `commitInfo`.
+        session.sql(
+            f"INSERT INTO {db}.t_https SELECT id + 1000, val FROM delta.`s3a://unity/{rel_https}` WHERE id = 100"
+        ).collect()
+        v3_body = (
+            s3_admin.get_object(Bucket="unity", Key=f"{rel_https}/_delta_log/00000000000000000003.json")["Body"]
+            .read()
+            .decode("utf-8")
+        )
+        v3_commit_info = next(
+            json.loads(line)["commitInfo"] for line in v3_body.splitlines() if "commitInfo" in json.loads(line)
+        )
+        assert v3_commit_info["isBlindAppend"] is False
+        assert session.sql(f"SELECT id, val FROM {db}.t_https ORDER BY id").collect() == [
+            (100, "t_https"),
+            (101, "w1"),
+            (102, "w2"),
+            (1100, "t_https"),
+        ]
+
+        # 5-label AWS path-style dualstack HTTPS URL (`https://s3.dualstack.<region>.amazonaws.com/unity/...`)
+        # routes to bucket `unity` instead of matching the 5-label S3 Express wildcard.
+        assert session.sql(f"SELECT id, val FROM {db}.t_dualstack").collect() == [(150, "t_dualstack")]
+        session.sql(f"INSERT INTO {db}.t_dualstack VALUES (151, 'ds_ok')").collect()
+        assert session.sql(f"SELECT id, val FROM {db}.t_dualstack ORDER BY id").collect() == [
+            (150, "t_dualstack"),
+            (151, "ds_ok"),
+        ]
+
         # 2. `s3.path-style-access` = True / "true" succeeds against path-style Silo endpoint, and
         #    `s3://` and `s3a://` paths to that same Delta table share the vended route & snapshot pin!
         assert session.sql(f"SELECT id, val FROM {db}.t_ps_true_bool").collect() == [(201, "t_ps_true_bool")]
@@ -1528,3 +1587,71 @@ def test_s3_path_style_https_s3a_pin_coherence_path_style_access_and_read_write_
             session.sql(f"SELECT id, val FROM {db}.t_ps_false_bool").collect()
         with pytest.raises(Exception, match=r"(?i)unity\.s3-env-vh\.invalid"):
             session.sql(f"SELECT id, val FROM {db}.t_ps_false_no_ep").collect()
+
+
+def test_cold_optimize_and_vacuum_read_write_purpose_and_501_ambient_fallback(
+    spark: SparkSession,
+    sail_mode: SailMode,
+    vended_storage: VendedStorage,
+    vended_unity_url: str,
+):
+    """Cold `OPTIMIZE` and `VACUUM` request `READ_WRITE` credentials in a single RPC (no prior `READ` RPC),
+    and fall back to ambient S3 write credentials when Unity Catalog returns 501 for `READ_WRITE`."""
+    tbl_vended = _table()
+    spark.sql(f"CREATE TABLE {tbl_vended} (id INT, val STRING) USING DELTA")
+    spark.sql(f"INSERT INTO {tbl_vended} VALUES (1, 'a')")
+    spark.sql(f"INSERT INTO {tbl_vended} VALUES (2, 'b')")
+
+    # 1. Vended `READ_WRITE` = 200 (zero ambient credentials): cold OPTIMIZE and cold VACUUM each
+    #    issue a single `READ_WRITE` credential request with zero redundant `READ` requests.
+    with (
+        unity_rbac_proxy(vended_unity_url) as proxy_rw,
+        unity_vended_server(proxy_rw.unity_url, mode=sail_mode, aws_endpoint=vended_storage.endpoint) as remote_rw,
+        spark_session_factory(remote_rw) as sessions_rw,
+    ):
+        opt_sess = sessions_rw.create()
+        proxy_rw.clear_requests()
+        opt_sess.sql(f"OPTIMIZE {tbl_vended}").collect()
+        opt_ops = [op for _, op, st in proxy_rw.snapshot_credential_requests() if st == 200]
+        assert opt_ops == ["READ_WRITE"], opt_ops
+
+        vac_sess = sessions_rw.create()
+        vac_sess.sql("SET spark.databricks.delta.retentionDurationCheck.enabled = false").collect()
+        proxy_rw.clear_requests()
+        vac_sess.sql(f"VACUUM {tbl_vended} RETAIN 0 HOURS").collect()
+        vac_ops = [op for _, op, st in proxy_rw.snapshot_credential_requests() if st == 200]
+        assert vac_ops == ["READ_WRITE"], vac_ops
+        assert vac_sess.sql(f"SELECT id, val FROM {tbl_vended} ORDER BY id").collect() == [(1, "a"), (2, "b")]
+
+    # 2. Split-RBAC `READ_WRITE` = 501, `READ` = 200 with valid ambient S3 write credentials:
+    #    cold OPTIMIZE and cold VACUUM fall back cleanly and preserve table data.
+    tbl_split = _table()
+    spark.sql(f"CREATE TABLE {tbl_split} (id INT, val STRING) USING DELTA")
+    spark.sql(f"INSERT INTO {tbl_split} VALUES (10, 'x')")
+    spark.sql(f"INSERT INTO {tbl_split} VALUES (20, 'y')")
+
+    with (
+        unity_rbac_proxy(vended_unity_url, read_write_override=_NOT_IMPLEMENTED_501) as proxy_501,
+        unity_vended_server(
+            proxy_501.unity_url,
+            mode=sail_mode,
+            aws_endpoint=vended_storage.endpoint,
+            ambient_credentials=(STORE_USER, STORE_PASSWORD),
+        ) as remote_501,
+        spark_session_factory(remote_501) as sessions_501,
+    ):
+        opt_sess_501 = sessions_501.create()
+        proxy_501.clear_requests()
+        opt_sess_501.sql(f"OPTIMIZE {tbl_split}").collect()
+        opt_calls_501 = [(op, st) for _, op, st in proxy_501.snapshot_credential_requests()]
+        assert ("READ_WRITE", 501) in opt_calls_501, opt_calls_501
+        assert ("READ", 200) in opt_calls_501, opt_calls_501
+
+        vac_sess_501 = sessions_501.create()
+        vac_sess_501.sql("SET spark.databricks.delta.retentionDurationCheck.enabled = false").collect()
+        proxy_501.clear_requests()
+        vac_sess_501.sql(f"VACUUM {tbl_split} RETAIN 0 HOURS").collect()
+        vac_calls_501 = [(op, st) for _, op, st in proxy_501.snapshot_credential_requests()]
+        assert ("READ_WRITE", 501) in vac_calls_501, vac_calls_501
+        assert ("READ", 200) in vac_calls_501, vac_calls_501
+        assert vac_sess_501.sql(f"SELECT id, val FROM {tbl_split} ORDER BY id").collect() == [(10, "x"), (20, "y")]

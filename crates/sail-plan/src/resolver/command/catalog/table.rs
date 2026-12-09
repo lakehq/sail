@@ -881,6 +881,7 @@ impl PlanResolver<'_> {
                 AlterTableOptions::AlterColumnDefault {
                     name: name.into(),
                     default,
+                    case_sensitive: self.config.case_sensitive,
                 }
             }
             spec::AlterTableOperation::DropCheckConstraint { name, if_exists } => {

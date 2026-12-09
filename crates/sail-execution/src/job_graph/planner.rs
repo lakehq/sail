@@ -94,6 +94,8 @@ impl JobGraph {
             &mut graph,
         )?
         .plan;
+        let final_stage_idx = graph.stages.len();
+        record_barrier_owner_stages(&last, final_stage_idx, &mut graph.stage_barriers)?;
         let (last, inputs) = rewrite_inputs(last)?;
         graph.stages.push(Stage {
             inputs,
@@ -113,7 +115,6 @@ impl JobGraph {
         for barrier in &mut graph.stage_barriers {
             barrier.find_stages(&graph.stages);
         }
-        graph.close_stage_barriers();
         Ok(graph)
     }
 }
@@ -318,8 +319,23 @@ fn ensure_worker_input_for_driver_commit(
             || is_plain_exchange(plan.as_ref())
     }
 
+    fn is_driver_local_commit_payload(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
+            return is_driver_local_commit_payload(cooperative.input());
+        }
+        plan.is::<EmptyExec>()
+            || plan.downcast_ref::<DataSourceExec>().is_some_and(|source| {
+                source
+                    .data_source()
+                    .downcast_ref::<MemorySourceConfig>()
+                    .is_some()
+            })
+    }
+
     Ok(plan
         .transform_up(|plan| {
+            let is_lakehouse_commit =
+                plan.is::<DeltaCommitExec>() || plan.is::<IcebergCommitExec>();
             let input = if let Some(procedure) = plan.downcast_ref::<IcebergProcedureExec>() {
                 procedure.input()
             } else if let Some(procedure) =
@@ -339,7 +355,8 @@ fn ensure_worker_input_for_driver_commit(
             let Some(input) = input else {
                 return Ok(Transformed::no(plan));
             };
-            if has_exchange(input) {
+            if has_exchange(input) || (is_lakehouse_commit && is_driver_local_commit_payload(input))
+            {
                 return Ok(Transformed::no(plan));
             }
             // A single writer partition still belongs on a worker. Insert the exchange after
@@ -1433,7 +1450,6 @@ fn build_barrier_job_graph(
 
     let mut preconditions = Vec::with_capacity(barrier.preconditions().len());
     let mut precondition_stages = Vec::new();
-    let mut barrier_input_stages = Vec::new();
     let mut preconditions_have_pending_scalar_subquery_expr = false;
 
     for precondition in barrier.preconditions() {
@@ -1495,9 +1511,6 @@ fn build_barrier_job_graph(
             if !precondition_stages.contains(&stage_idx) {
                 precondition_stages.push(stage_idx);
             }
-            if !barrier_input_stages.contains(&stage_idx) {
-                barrier_input_stages.push(stage_idx);
-            }
         }
         preconditions_have_pending_scalar_subquery_expr |= planned.has_pending_scalar_subquery_expr;
         preconditions.push(planned.plan);
@@ -1517,18 +1530,19 @@ fn build_barrier_job_graph(
         scalar_context,
     )?;
     let plan_end = graph.stages.len();
-    if !precondition_stages.is_empty() && plan_start < plan_end {
-        graph.stage_barriers.push(StageBarrier::new(
-            precondition_stages,
-            barrier_input_stages,
-            (plan_start..plan_end).collect(),
-            plan_end,
-        ));
-    }
 
     let barrier_has_pending_scalar_subquery_expr =
         preconditions_have_pending_scalar_subquery_expr || plan.has_pending_scalar_subquery_expr;
-    let barrier = Arc::new(BarrierExec::new(preconditions, plan.plan)) as Arc<dyn ExecutionPlan>;
+    let barrier_exec = Arc::new(BarrierExec::new(preconditions, plan.plan));
+    let barrier_id = Arc::as_ptr(&barrier_exec) as usize;
+    if !precondition_stages.is_empty() && plan_start < plan_end {
+        graph.stage_barriers.push(StageBarrier::new(
+            precondition_stages,
+            (plan_start..plan_end).collect(),
+            barrier_id,
+        ));
+    }
+    let barrier = Arc::clone(&barrier_exec) as Arc<dyn ExecutionPlan>;
     let barrier = PlannedSubtree::new(barrier, barrier_has_pending_scalar_subquery_expr);
     if plan_is_driver_stage && !matches!(driver_stage_handling, DriverStageHandling::PreserveRoot) {
         Ok(PlannedSubtree::without_pending_scalar_subquery_expr(
@@ -1877,6 +1891,28 @@ fn rewrite_inputs(
     Ok((result.data()?, inputs))
 }
 
+fn record_barrier_owner_stages(
+    plan: &Arc<dyn ExecutionPlan>,
+    stage_idx: usize,
+    barriers: &mut [StageBarrier],
+) -> ExecutionResult<()> {
+    if barriers.is_empty() {
+        return Ok(());
+    }
+    plan.apply(|node| {
+        if let Some(barrier) = node.downcast_ref::<BarrierExec>() {
+            let ptr = std::ptr::from_ref(barrier) as usize;
+            for sb in barriers.iter_mut() {
+                if sb.barrier_id() == ptr {
+                    sb.add_dependent_stage(stage_idx);
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
+}
+
 fn push_stage(
     plan: Arc<dyn ExecutionPlan>,
     graph: &mut JobGraph,
@@ -1884,6 +1920,8 @@ fn push_stage(
     placement: TaskPlacement,
     mode: OutputMode,
 ) -> ExecutionResult<usize> {
+    let index = graph.stages.len();
+    record_barrier_owner_stages(&plan, index, &mut graph.stage_barriers)?;
     let (plan, inputs) = rewrite_inputs(plan)?;
     let stage = Stage {
         inputs,
@@ -1893,7 +1931,6 @@ fn push_stage(
         distribution,
         placement,
     };
-    let index = graph.stages.len();
     graph.stages.push(stage);
     Ok(index)
 }

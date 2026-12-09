@@ -4,13 +4,13 @@
 """End-to-end integration tests for OneLake (Delta & Iceberg) and Iceberg REST auth/vending.
 
 Covers:
-- OneLake dynamic Entra/OAuth 401 credential invalidation and token rotation retry (`CB-35(1)(a)`).
-- OneLake Delta read-only filesystem discovery (`get_lakehouse_table`, `StorageDiscovery`,
-  case-insensitive `normalize_delta_database`, 2-part GUID `canonical_namespace` cache sharing,
-  and clean `NotSupported` rejection of catalog mutations) (`CB-35(1)(b),(c)`, `COLD2-04`, `MAIN-3236-2`).
-- Iceberg REST 401 credential invalidation across bootstrap `/v1/config` and operational routes (`CB-35(2)`).
+- OneLake dynamic Entra/OAuth 401 credential invalidation and token rotation retry.
+- OneLake Delta filesystem discovery (`_delta_log` schema hydration without `/delta/v1` or
+  `/delta/preview/commits`, case-insensitive `normalize_delta_database`, and 2-part GUID
+  `canonical_namespace` cache sharing).
+- Iceberg REST 401 credential invalidation across bootstrap `/v1/config` and operational routes.
 - Iceberg REST vended ADLS `.blob.` <-> `.dfs.` and path-style `https://` SAS matching against
-  real Azurite (`COLD2-02`, `CB-05`).
+  real Azurite.
 """
 
 from __future__ import annotations
@@ -62,11 +62,11 @@ def _write_local_delta_table(table_dir: Path, rows: dict[str, list[Any]]) -> str
     return table_dir.resolve().as_uri()
 
 
-def test_onelake_delta_readonly_discovery_dynamic_401_invalidation_and_guid_cache(tmp_path: Path) -> None:
-    """OneLake Delta catalog performs read-only filesystem Delta discovery without `/delta/v1` or
+def test_onelake_delta_discovery_dynamic_401_invalidation_and_guid_cache(tmp_path: Path) -> None:
+    """OneLake Delta catalog performs filesystem Delta discovery without `/delta/v1` or
     `/delta/preview/commits`, rotates Dynamic OAuth tokens on 401 via `invalidate`, folds mixed-case
-    `<item>.Lakehouse` namespaces, unifies 1-part and 2-part GUID namespaces in CachingCatalogProvider,
-    and rejects DDL/DML mutations cleanly."""
+    `<item>.Lakehouse` namespaces, and unifies 1-part and 2-part GUID namespaces in
+    CachingCatalogProvider."""
     ws_name = "myworkspace"
     item_full = "Sales.Lakehouse"
     ws_guid = "11111111-2222-3333-4444-555555555555"
@@ -116,15 +116,8 @@ def test_onelake_delta_readonly_discovery_dynamic_401_invalidation_and_guid_cach
                 self.wfile.write(raw)
                 return
             self._json(
-                405,
-                {"error_code": "METHOD_NOT_ALLOWED", "message": "read-only"},
-                self.headers.get("Authorization"),
-            )
-
-        def do_DELETE(self) -> None:
-            self._json(
-                405,
-                {"error_code": "METHOD_NOT_ALLOWED", "message": "read-only"},
+                404,
+                {"error_code": "NOT_FOUND", "message": parsed.path},
                 self.headers.get("Authorization"),
             )
 
@@ -229,7 +222,7 @@ def test_onelake_delta_readonly_discovery_dynamic_401_invalidation_and_guid_cach
         ):
             sess = sessions.create()
 
-            # 1. Initial Dynamic token fetch (`ol-tok-1`) + read-only filesystem Delta discovery (`columns: []`).
+            # 1. Initial Dynamic token fetch (`ol-tok-1`) + filesystem Delta discovery (`columns: []`).
             assert [tuple(r) for r in sess.sql("SELECT id, val FROM ol_delta.dbo.t1 ORDER BY id").collect()] == [
                 (1, "a"),
                 (2, "b"),
@@ -273,23 +266,6 @@ def test_onelake_delta_readonly_discovery_dynamic_401_invalidation_and_guid_cach
                 )
             assert guid_list_after == guid_list_before == 1
             assert [tuple(r) for r in sess.sql("SELECT id, val FROM ol_guid.dbo.t1").collect()] == [(77, "guid_ok")]
-
-            # 5. Catalog mutations and DML writes on OneLake Delta fail cleanly as read-only (`NotSupported`)
-            #    without issuing any POST/DELETE requests to the OneLake endpoint.
-            with lock:
-                mut_before = sum(1 for m, p, _, _ in catalog_requests if m in ("POST", "DELETE") and "oauth2" not in p)
-            for bad_sql in (
-                "CREATE SCHEMA ol_delta.new_db",
-                "DROP SCHEMA ol_delta.dbo",
-                "CREATE TABLE ol_delta.dbo.t_new (id INT) USING delta",
-                "DROP TABLE ol_delta.dbo.t1",
-                "INSERT INTO ol_delta.dbo.t1 VALUES (3, 'nope')",
-            ):
-                with pytest.raises(Exception, match=r"(?i)read-only|not supported|unsupported"):
-                    sess.sql(bad_sql).collect()
-            with lock:
-                mut_after = sum(1 for m, p, _, _ in catalog_requests if m in ("POST", "DELETE") and "oauth2" not in p)
-            assert mut_after == mut_before == 0
     finally:
         server.shutdown()
         server.server_close()

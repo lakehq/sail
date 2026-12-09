@@ -127,6 +127,7 @@ pub(crate) fn alter_column_type(
     path: &[String],
     full_path: &[String],
     data_type: DataType,
+    case_sensitive: bool,
 ) -> DeltaResult<StructType> {
     let Some((name, nested_path)) = path.split_first() else {
         return Err(DeltaTableError::schema(
@@ -136,9 +137,15 @@ pub(crate) fn alter_column_type(
 
     let mut found = false;
     let schema = StructType::try_from_results(schema.fields().map(|field| {
-        if delta_col_eq(field.name(), name) {
+        if field.name() == name || (!case_sensitive && delta_col_eq(field.name(), name)) {
             found = true;
-            alter_field_type(field, nested_path, full_path, data_type.clone())
+            alter_field_type(
+                field,
+                nested_path,
+                full_path,
+                data_type.clone(),
+                case_sensitive,
+            )
         } else {
             Ok(field.clone())
         }
@@ -257,11 +264,18 @@ fn alter_field_type(
     path: &[String],
     full_path: &[String],
     data_type: DataType,
+    case_sensitive: bool,
 ) -> DeltaResult<StructField> {
     let data_type = if path.is_empty() {
         data_type
     } else {
-        alter_nested_data_type(field.data_type(), path, full_path, data_type)?
+        alter_nested_data_type(
+            field.data_type(),
+            path,
+            full_path,
+            data_type,
+            case_sensitive,
+        )?
     };
     Ok(StructField {
         name: field.name().clone(),
@@ -276,6 +290,7 @@ fn alter_nested_data_type(
     path: &[String],
     full_path: &[String],
     data_type: DataType,
+    case_sensitive: bool,
 ) -> DeltaResult<DataType> {
     let Some((name, nested_path)) = path.split_first() else {
         return Ok(data_type);
@@ -286,24 +301,43 @@ fn alter_nested_data_type(
             path,
             full_path,
             data_type,
+            case_sensitive,
         )?))),
-        DataType::Array(array) if delta_col_eq(name, "element") => {
+        DataType::Array(array) if name.eq_ignore_ascii_case("element") => {
             Ok(DataType::Array(Box::new(ArrayType::new(
-                alter_nested_data_type(array.element_type(), nested_path, full_path, data_type)?,
+                alter_nested_data_type(
+                    array.element_type(),
+                    nested_path,
+                    full_path,
+                    data_type,
+                    case_sensitive,
+                )?,
                 array.contains_null(),
             ))))
         }
-        DataType::Map(map) if delta_col_eq(name, "key") => {
+        DataType::Map(map) if name.eq_ignore_ascii_case("key") => {
             Ok(DataType::Map(Box::new(MapType::new(
-                alter_nested_data_type(map.key_type(), nested_path, full_path, data_type)?,
+                alter_nested_data_type(
+                    map.key_type(),
+                    nested_path,
+                    full_path,
+                    data_type,
+                    case_sensitive,
+                )?,
                 map.value_type().clone(),
                 map.value_contains_null(),
             ))))
         }
-        DataType::Map(map) if delta_col_eq(name, "value") => {
+        DataType::Map(map) if name.eq_ignore_ascii_case("value") => {
             Ok(DataType::Map(Box::new(MapType::new(
                 map.key_type().clone(),
-                alter_nested_data_type(map.value_type(), nested_path, full_path, data_type)?,
+                alter_nested_data_type(
+                    map.value_type(),
+                    nested_path,
+                    full_path,
+                    data_type,
+                    case_sensitive,
+                )?,
                 map.value_contains_null(),
             ))))
         }

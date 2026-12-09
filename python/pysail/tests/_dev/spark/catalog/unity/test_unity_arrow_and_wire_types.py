@@ -14,10 +14,10 @@ from urllib.parse import urlsplit
 import pyarrow as pa
 import pyspark.sql.types as T  # noqa: N812
 import pytest
-from pyarrow import ipc
 
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
 from pysail.testing._dev.isolated_server import isolated_spark_connect_server
+from pysail.testing.spark.utils.common import write_arrow_file
 from pysail.tests._dev.spark.catalog.unity._fault_proxy import (
     FaultRule,
     RecordedRequest,
@@ -37,14 +37,6 @@ _U32_BOUNDARIES = [0, 2147483647, 2147483648, 4294967295]
 _U8_ARRAYS = [[0, 127], [128, 255], [255], [0, 255]]
 _U16_ARRAYS = [[0, 32767], [32768, 65535], [65535], [0, 65535]]
 _U32_ARRAYS = [[0, 2147483647], [2147483648, 4294967295], [4294967295], [0, 4294967295]]
-
-
-def _write_arrow_file(directory: Path, table: pa.Table, filename: str = "part0.arrow") -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / filename
-    with pa.OSFile(str(target), "wb") as sink, ipc.new_file(sink, table.schema) as writer:
-        writer.write_table(table)
-    return directory
 
 
 def _as_utc(dt: datetime.datetime) -> datetime.datetime:
@@ -286,7 +278,7 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
             },
             schema=arrow_schema,
         )
-        src_dir = _write_arrow_file(tmp_path / "arrow_src", arrow_tbl)
+        src_dir = write_arrow_file(tmp_path / "arrow_src", arrow_tbl)
         out_loc = (unity_storage_root / database / "ext_arrow_pq").as_uri()
         spark.read.format("arrow").load(str(src_dir)).write.format("parquet").option("path", out_loc).saveAsTable(
             f"{database}.ext_arrow_pq"
@@ -526,7 +518,7 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
             {"x": pa.array([1], type=pa.int32())},
             schema=pa.schema([pa.field("x", pa.int32(), metadata={b"SPARK::metadata::json": b"{not-json"})]),
         )
-        bad_dir = _write_arrow_file(tmp_path / "bad_meta", bad_meta_tbl)
+        bad_dir = write_arrow_file(tmp_path / "bad_meta", bad_meta_tbl)
         with pytest.raises(Exception, match=r"(?i)metadata|json|invalid"):
             spark.read.format("arrow").load(str(bad_dir)).write.format("parquet").option(
                 "path", (unity_storage_root / database / "bad_meta_pq").as_uri()
@@ -637,7 +629,7 @@ def test_external_csv_and_json_lossless_unsigned_round_trip(
                 "u32": pa.array(_U32_BOUNDARIES, type=pa.uint32()),
             }
         )
-        flat_src = _write_arrow_file(tmp_path / "unsigned_flat", flat_tbl)
+        flat_src = write_arrow_file(tmp_path / "unsigned_flat", flat_tbl)
 
         for fmt in ("csv", "json"):
             tbl_name = f"{database}.ext_unsigned_{fmt}"
@@ -679,7 +671,7 @@ def test_external_csv_and_json_lossless_unsigned_round_trip(
                 "u_arr32": pa.array(_U32_ARRAYS, type=pa.list_(pa.uint32())),
             }
         )
-        nested_src = _write_arrow_file(tmp_path / "unsigned_nested_json", nested_json_tbl)
+        nested_src = write_arrow_file(tmp_path / "unsigned_nested_json", nested_json_tbl)
         nested_tbl_name = f"{database}.ext_unsigned_nested_json"
         nested_loc = (unity_storage_root / database / "ext_unsigned_nested_json").as_uri()
         spark.read.format("arrow").load(str(nested_src)).write.format("json").option("path", nested_loc).saveAsTable(
@@ -877,7 +869,7 @@ def test_unsupported_arrow_types_rejected_without_orphaned_uc_tables(
         ]
 
         src_dirs = {
-            label: _write_arrow_file(tmp_path / f"rej_{label}", tbl)
+            label: write_arrow_file(tmp_path / f"rej_{label}", tbl)
             for label, tbl, _ in [*all_cases, *parquet_only_cases]
         }
 
@@ -1253,7 +1245,7 @@ def test_delta_v1_arrow_normalization_round_trip_and_pre_staging_rejection(
             ],
             schema=norm_schema,
         )
-        norm_src = _write_arrow_file(tmp_path / "norm_delta_v1", norm_table)
+        norm_src = write_arrow_file(tmp_path / "norm_delta_v1", norm_table)
 
         mgr_tbl = f"{database}.norm_mgr_v1"
         ext_tbl = f"{database}.norm_ext_v1"
@@ -1308,7 +1300,7 @@ def test_delta_v1_arrow_normalization_round_trip_and_pre_staging_rejection(
         ]
         unity_fault_proxy.clear_records()
         for label, bad_tbl in pre_stage_rejected:
-            bad_dir = _write_arrow_file(tmp_path / f"pre_stage_rej_{label}", bad_tbl)
+            bad_dir = write_arrow_file(tmp_path / f"pre_stage_rej_{label}", bad_tbl)
             bad_name = f"{database}.pre_stage_rej_{label}"
             with pytest.raises(Exception, match=r"(?i)not supported|unsupported|empty schema|void|interval|duration"):
                 spark.read.format("arrow").load(str(bad_dir)).write.format("delta").saveAsTable(bad_name)

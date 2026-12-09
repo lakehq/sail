@@ -884,6 +884,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                                 scoped_reader,
                             ),
                         )
+                    } else if sail_data_source::formats::parquet::schema_contains_float_or_variant(
+                        table_schema.file_schema(),
+                    ) {
+                        Arc::new(
+                            sail_data_source::formats::parquet::FloatSafeParquetReaderFactory(
+                                scoped_reader,
+                            ),
+                        )
                     } else {
                         scoped_reader
                     };

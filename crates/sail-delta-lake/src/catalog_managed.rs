@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use sail_common_datafusion::catalog::delta::{DELTA_TABLE_TYPE_VALUE, DELTA_UNITY_TABLE_ID_KEY};
+pub(crate) use sail_common_datafusion::catalog::delta::UC_MANAGED_DELTA_REQUIRED_PROPERTIES;
+use sail_common_datafusion::catalog::delta::{
+    DELTA_TABLE_TYPE_VALUE, DELTA_UNITY_TABLE_ID_KEY, is_user_forbidden_reserved_delta_property,
+};
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, TableColumnStatus, TableKind, TableStatus,
 };
@@ -79,29 +82,19 @@ pub(crate) fn is_spark_v2_reserved_table_property(key: &str) -> bool {
 }
 
 pub(crate) fn is_user_forbidden_reserved_property(key: &str) -> bool {
-    key.eq_ignore_ascii_case("is_managed_location")
-        || key.eq_ignore_ascii_case("option.is_managed_location")
+    is_user_forbidden_reserved_delta_property(key)
 }
-
-/// Unity Catalog OSS `/delta/v1` required Delta table properties (`DeltaRestService.java:70-76`).
-pub(crate) const UC_MANAGED_DELTA_REQUIRED_PROPERTIES: [(&str, &str); 5] = [
-    ("delta.enableInCommitTimestamps", "true"),
-    ("delta.enableDeletionVectors", "true"),
-    ("delta.checkpointPolicy", "v2"),
-    ("delta.checkpoint.writeStatsAsStruct", "true"),
-    ("delta.checkpoint.writeStatsAsJson", "true"),
-];
 
 pub(crate) fn uc_managed_required_property_value(
     canonical_key: &str,
     iceberg_compat_v2_enabled: bool,
 ) -> Option<&'static str> {
-    if canonical_key == "delta.enableDeletionVectors" && iceberg_compat_v2_enabled {
+    if canonical_key.eq_ignore_ascii_case("delta.enableDeletionVectors")
+        && iceberg_compat_v2_enabled
+    {
         return None;
     }
-    UC_MANAGED_DELTA_REQUIRED_PROPERTIES
-        .iter()
-        .find_map(|&(key, required)| (key == canonical_key).then_some(required))
+    sail_common_datafusion::catalog::delta::uc_managed_required_property_value(canonical_key)
 }
 
 pub(crate) fn protocol_with_catalog_managed(protocol: &Protocol) -> Protocol {

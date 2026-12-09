@@ -367,20 +367,30 @@ fn nested_fields_match_for_alignment(src: &Field, target: &Field) -> bool {
         (DataType::Struct(sf), DataType::Struct(tf)) => {
             sf.len() == tf.len()
                 && sf.iter().zip(tf.iter()).all(|(sc, tc)| {
-                    sc.name() == tc.name() && nested_fields_match_for_alignment(sc, tc)
+                    sc.name() == tc.name()
+                        && sc.metadata() == tc.metadata()
+                        && nested_fields_match_for_alignment(sc, tc)
                 })
         }
         (DataType::List(se), DataType::List(te))
         | (DataType::LargeList(se), DataType::LargeList(te))
         | (DataType::ListView(se), DataType::ListView(te))
         | (DataType::LargeListView(se), DataType::LargeListView(te)) => {
-            se.name() == te.name() && nested_fields_match_for_alignment(se, te)
+            se.name() == te.name()
+                && se.metadata() == te.metadata()
+                && nested_fields_match_for_alignment(se, te)
         }
         (DataType::FixedSizeList(se, sn), DataType::FixedSizeList(te, tn)) => {
-            sn == tn && se.name() == te.name() && nested_fields_match_for_alignment(se, te)
+            sn == tn
+                && se.name() == te.name()
+                && se.metadata() == te.metadata()
+                && nested_fields_match_for_alignment(se, te)
         }
         (DataType::Map(se, ss), DataType::Map(te, ts)) => {
-            ss == ts && se.name() == te.name() && nested_fields_match_for_alignment(se, te)
+            ss == ts
+                && se.name() == te.name()
+                && se.metadata() == te.metadata()
+                && nested_fields_match_for_alignment(se, te)
         }
         (a, b) => a == b,
     }
@@ -530,23 +540,6 @@ pub fn align_plan_to_target_schema(
     }
 
     Ok(Arc::new(ProjectionExec::try_new(projections, plan)?))
-}
-
-pub fn align_schemas_for_union(
-    new_data_plan: Arc<dyn ExecutionPlan>,
-    old_data_plan: Arc<dyn ExecutionPlan>,
-) -> Result<(Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> {
-    let target_schema = new_data_plan.schema();
-    let default_options = Arc::new(datafusion::config::ConfigOptions::default());
-    let aligned_new = align_plan_to_target_schema(
-        new_data_plan,
-        &target_schema,
-        None,
-        Arc::clone(&default_options),
-    )?;
-    let aligned_old =
-        align_plan_to_target_schema(old_data_plan, &target_schema, None, default_options)?;
-    Ok((aligned_new, aligned_old))
 }
 
 /// Build the standard log replay pipeline:

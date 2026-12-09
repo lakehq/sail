@@ -10,7 +10,7 @@ from urllib.parse import unquote
 import pyarrow.parquet as pq
 import pyspark.sql.functions as F  # noqa: N812
 import pytest
-from pyspark.sql.types import Row
+from pyspark.sql.types import IntegerType, Row, StructField, StructType
 
 
 def test_delta_write_option_write_batch_size(spark, tmp_path):
@@ -335,13 +335,14 @@ def test_delta_wire_ordered_boolean_options_and_empty_value(spark, tmp_path):
 
     extra_df = spark.createDataFrame([(2, "b", 99)], "id INT, name STRING, extra INT")
 
-    # `"true"` followed by `"false"` must resolve to false (last-wins in wire arrival order).
+    # Distinct-case keys (`"mergeSchema"` vs `"mergeschema"`) remain distinct in PySpark's client
+    # option dict and travel as two entries on the Spark Connect wire; last entry wins.
     with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|extra)"):
         (
             extra_df.write.format("delta")
             .mode("append")
             .option("mergeSchema", "true")
-            .option("mergeSchema", "false")
+            .option("mergeschema", "false")
             .save(str(path))
         )
 
@@ -349,39 +350,55 @@ def test_delta_wire_ordered_boolean_options_and_empty_value(spark, tmp_path):
     (
         extra_df.write.format("delta")
         .mode("append")
-        .option("mergeSchema", "false")
+        .option("mergeschema", "false")
         .option("mergeSchema", "true")
         .save(str(path))
     )
     rows = spark.read.format("delta").load(str(path)).orderBy("id").collect()
     assert [(r.id, r.name, r.extra) for r in rows] == [(1, "a", None), (2, "b", 99)]
 
-    # Conflicting `overwriteSchema` wire order: `"true"` -> `"false"` rejects incompatible overwrite,
-    # `"false"` -> `"true"` succeeds.
+    # Conflicting `overwriteSchema` wire order with distinct-case keys: `"true"` -> `"false"` rejects
+    # incompatible overwrite, `"false"` -> `"true"` succeeds.
     replacement_df = spark.createDataFrame([("only_text",)], "only_col STRING")
     with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|incompatible)"):
         (
             replacement_df.write.format("delta")
             .mode("overwrite")
             .option("overwriteSchema", "true")
-            .option("overwriteSchema", "false")
+            .option("overwriteschema", "false")
             .save(str(path))
         )
     (
         replacement_df.write.format("delta")
         .mode("overwrite")
-        .option("overwriteSchema", "false")
+        .option("overwriteschema", "false")
         .option("overwriteSchema", "true")
         .save(str(path))
     )
     assert [r.only_col for r in spark.read.format("delta").load(str(path)).collect()] == ["only_text"]
+
+    # Read-side distinct-case / cross-alias time-travel options preserve wire arrival order (last wins).
+    v2_rows = spark.read.format("delta").option("versionasof", "0").option("versionAsOf", "2").load(str(path)).collect()
+    assert [r.only_col for r in v2_rows] == ["only_text"]
+    v0_rows = spark.read.format("delta").option("versionAsOf", "2").option("versionasof", "0").load(str(path)).collect()
+    assert [(r.id, r.name) for r in v0_rows] == [(1, "a")]
+    v1_rows = (
+        spark.read.format("delta")
+        .option("versionAsOf", "2")
+        .option("version_as_of", "1")
+        .load(str(path))
+        .orderBy("id")
+        .collect()
+    )
+    assert [(r.id, r.name, r.extra) for r in v1_rows] == [(1, "a", None), (2, "b", 99)]
 
     # Non-standard boolean strings `"1"` and `"0"` must be rejected cleanly.
     for bad_bool in ("1", "0"):
         with pytest.raises(Exception, match=r"(?i)boolean|invalid option"):
             extra_df.write.format("delta").mode("append").option("mergeSchema", bad_bool).save(str(path))
 
-    # Empty string `""` option value must survive Spark Connect wire serialization intact.
+    # Empty string `""` option value survives wire serialization, and explicit writer
+    # `.option("mergeSchema", "false")` overrides table-level `OPTIONS ('mergeSchema' = 'true')`.
     tbl = "delta_empty_option_wire_tbl"
     empty_opt_path = tmp_path / "empty_opt_tbl"
     try:
@@ -391,10 +408,29 @@ def test_delta_wire_ordered_boolean_options_and_empty_value(spark, tmp_path):
             .mode("overwrite")
             .option("path", str(empty_opt_path))
             .option("empty_tag", "")
+            .option("mergeSchema", "true")
             .saveAsTable(tbl)
         )
         prop_val = spark.sql(f"SHOW TBLPROPERTIES {tbl} ('option.empty_tag')").first().value
         assert prop_val == ""
+        with pytest.raises(Exception, match=r"(?i)(schema|column|mismatch|extra)"):
+            (
+                spark.createDataFrame([(2, "blocked")], "id INT, extra STRING")
+                .write.format("delta")
+                .mode("append")
+                .option("mergeSchema", "false")
+                .saveAsTable(tbl)
+            )
+        (
+            spark.createDataFrame([(3, "evolved")], "id INT, extra STRING")
+            .write.format("delta")
+            .mode("append")
+            .saveAsTable(tbl)
+        )
+        named_v0 = spark.read.option("versionAsOf", "1").option("versionasof", "0").table(tbl).collect()
+        assert [r.id for r in named_v0] == [1]
+        named_v1 = spark.read.option("versionasof", "0").option("versionAsOf", "1").table(tbl).orderBy("id").collect()
+        assert [(r.id, r.extra) for r in named_v1] == [(1, None), (3, "evolved")]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {tbl}")
 
@@ -403,15 +439,15 @@ def test_delta_replace_where_case_insensitive_evolved_and_last_wins(spark, tmp_p
     path = tmp_path / "replace_where_ci"
     spark.createDataFrame([(1, "North"), (2, "South")], "Id INT, Region STRING").write.format("delta").save(str(path))
 
-    # Duplicate `.option("replaceWhere", ...)`: last option wins (`region = 'South'`) AND
-    # `replaceWhere` resolves against mixed-case + `mergeSchema`-evolved columns.
+    # Distinct-case `.option("replaceWhere", ...)` and `.option("replacewhere", ...)`: last option
+    # wins (`region = 'South'`) AND `replaceWhere` resolves against mixed-case + `mergeSchema`-evolved columns.
     (
         spark.createDataFrame([(20, "South", "new_tag")], "id INT, region STRING, ExtraTag STRING")
         .write.format("delta")
         .mode("overwrite")
         .option("mergeSchema", "true")
         .option("replaceWhere", "region = 'North'")
-        .option("replaceWhere", "region = 'South' AND extratag IS NOT NULL")
+        .option("replacewhere", "region = 'South' AND extratag IS NOT NULL")
         .save(str(path))
     )
     rows = spark.read.format("delta").load(str(path)).orderBy("Id").collect()
@@ -421,12 +457,13 @@ def test_delta_replace_where_case_insensitive_evolved_and_last_wins(spark, tmp_p
         (20, "South", "new_tag"),
     ]
 
-    # Replacing rows where the evolved column is NULL (or matches the new row) deletes `(2, 'South', None)`
-    # while keeping both `(1, 'North', None)` and `(20, 'South', 'new_tag')`.
+    # Reversed casing order (`"replacewhere"` then `"replaceWhere"`): last option wins, replacing
+    # `(2, 'South', None)` while keeping `(1, 'North', None)` and `(20, 'South', 'new_tag')`.
     (
         spark.createDataFrame([(200, "South", "replaced_tag")], "id INT, region STRING, extratag STRING")
         .write.format("delta")
         .mode("overwrite")
+        .option("replacewhere", "region = 'North'")
         .option("replaceWhere", "region = 'South' AND (extratag IS NULL OR extratag = 'replaced_tag')")
         .save(str(path))
     )
@@ -514,6 +551,26 @@ def test_delta_save_as_table_overwrite_preserves_table_definition_and_partition_
         assert [(r.p, r.v, r.note) for r in spark.table(tbl).collect()] == [("a", 7, "good")]
         assert spark.sql(f"SHOW TBLPROPERTIES {tbl} ('custom.keep')").first().value == "yes"
 
+        # Plain V1 `saveAsTable("overwrite")` (`overwriteSchema=false`) also enforces `CHECK` constraints,
+        # and `overwriteSchema=true` omitting a `CHECK`-referenced column (`v`) fails without committing.
+        with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+            (
+                spark.createDataFrame([("a", -5, "bad_plain")], "p STRING, v INT, note STRING")
+                .write.format("delta")
+                .mode("overwrite")
+                .saveAsTable(tbl)
+            )
+        with pytest.raises(Exception, match=r"(?i)(pos_v|\bv\b|constraint|cannot resolve|not found)"):
+            (
+                spark.createDataFrame([("a", 123)], "p STRING, other INT")
+                .write.format("delta")
+                .mode("overwrite")
+                .option("overwriteSchema", "true")
+                .partitionBy("p")
+                .saveAsTable(tbl)
+            )
+        assert [(r.p, r.v, r.note) for r in spark.table(tbl).collect()] == [("a", 7, "good")]
+
         # 5. Unpartitioned table allows `overwriteSchema=true` even when session `partitionOverwriteMode=dynamic`.
         spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
         spark.createDataFrame([(1,)], "id INT").write.format("delta").mode("overwrite").saveAsTable(unpart_tbl)
@@ -571,7 +628,7 @@ def test_delta_save_and_save_as_table_merge_schema_column_features(spark, tmp_pa
             """
         )
 
-        # 1. Explicit `BY DEFAULT` insert does NOT advance IDENTITY highWaterMark (Guardrail #2):
+        # 1. Explicit `BY DEFAULT` insert does NOT advance IDENTITY highWaterMark:
         # inserting explicit id=500 leaves auto-generated sequence starting at 10!
         (
             spark.createDataFrame([(500, 3, "explicit_id")], "id BIGINT, base INT, extra STRING")
@@ -608,7 +665,8 @@ def test_delta_save_and_save_as_table_merge_schema_column_features(spark, tmp_pa
             )
 
         # 4. Widening a `GENERATED ALWAYS AS` column (`doubled` INT -> BIGINT) under
-        # `mergeSchema=true` + `delta.enableTypeWidening=true` raises `DELTA_GENERATED_COLUMNS_EXPR_TYPE_MISMATCH`.
+        # `mergeSchema=true` + `delta.enableTypeWidening=true` raises `DELTA_GENERATED_COLUMNS_EXPR_TYPE_MISMATCH`,
+        # and supplying an explicit mismatched `GENERATED ALWAYS AS` value (`doubled = 999` for `base = 5`) fails.
         with pytest.raises(Exception, match="DELTA_GENERATED_COLUMNS_EXPR_TYPE_MISMATCH"):
             (
                 spark.createDataFrame([(5, 10)], "base INT, doubled BIGINT")
@@ -617,6 +675,39 @@ def test_delta_save_and_save_as_table_merge_schema_column_features(spark, tmp_pa
                 .option("mergeSchema", "true")
                 .save(str(path))
             )
+        with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+            (
+                spark.createDataFrame([(5, 999, "bad_gen")], "base INT, doubled INT, gen_extra STRING")
+                .write.format("delta")
+                .mode("append")
+                .option("mergeSchema", "true")
+                .save(str(path))
+            )
+
+        # 5. `GENERATED ALWAYS AS IDENTITY` rejects explicit `id` values even under `mergeSchema=true`.
+        always_id_path = tmp_path / "merge_schema_always_identity"
+        always_id_tbl = "delta_merge_schema_always_identity_tbl"
+        spark.sql(
+            f"""
+            CREATE TABLE {always_id_tbl} (
+              id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 1 INCREMENT BY 1),
+              base INT
+            )
+            USING DELTA
+            LOCATION '{always_id_path}'
+            """
+        )
+        try:
+            with pytest.raises(Exception, match=r"(?i)(explicit|IDENTITY|GENERATED ALWAYS)"):
+                (
+                    spark.createDataFrame([(99, 1, "x")], "id BIGINT, base INT, extra STRING")
+                    .write.format("delta")
+                    .mode("append")
+                    .option("mergeSchema", "true")
+                    .save(str(always_id_path))
+                )
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {always_id_tbl}")
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {tbl}")
 
@@ -678,3 +769,139 @@ def test_delta_column_invariants_ordering_null_and_unrecognized_json(spark, tmp_
     )
     with pytest.raises(Exception, match="DELTA_UNRECOGNIZED_INVARIANT"):
         spark.sql(f"INSERT INTO delta.`{bad_inv_path}` VALUES (1)")  # noqa: S608
+
+    # DataFrame `StructField.metadata["delta.invariants"]` is preserved and enforced across
+    # new-table `.save()`, `overwriteSchema=true`, and `mergeSchema=true`, and read back on `df.schema`.
+    df_inv_path = tmp_path / "df_invariants_tbl"
+    df_inv_schema = StructType(
+        [
+            StructField(
+                "val",
+                IntegerType(),
+                True,
+                metadata={"delta.invariants": '{"expression":{"expression":"val > 0"}}'},
+            )
+        ]
+    )
+    with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+        spark.createDataFrame([(-5,)], schema=df_inv_schema).write.format("delta").save(str(df_inv_path))
+    spark.createDataFrame([(12,)], schema=df_inv_schema).write.format("delta").save(str(df_inv_path))
+    read_back_schema = spark.read.format("delta").load(str(df_inv_path)).schema
+    assert read_back_schema["val"].metadata.get("delta.invariants") == '{"expression":{"expression":"val > 0"}}'
+
+    ow_inv_schema = StructType(
+        [
+            StructField(
+                "val",
+                IntegerType(),
+                True,
+                metadata={"delta.invariants": '{"expression":{"expression":"val > 100"}}'},
+            )
+        ]
+    )
+    with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+        (
+            spark.createDataFrame([(50,)], schema=ow_inv_schema)
+            .write.format("delta")
+            .mode("overwrite")
+            .option("overwriteSchema", "true")
+            .save(str(df_inv_path))
+        )
+    (
+        spark.createDataFrame([(150,)], schema=ow_inv_schema)
+        .write.format("delta")
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+        .save(str(df_inv_path))
+    )
+
+    merge_inv_schema = StructType(
+        [
+            StructField("val", IntegerType(), True),
+            StructField(
+                "bonus",
+                IntegerType(),
+                True,
+                metadata={"delta.invariants": '{"expression":{"expression":"bonus >= 10"}}'},
+            ),
+        ]
+    )
+    with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+        (
+            spark.createDataFrame([(200, 3)], schema=merge_inv_schema)
+            .write.format("delta")
+            .mode("append")
+            .option("mergeSchema", "true")
+            .save(str(df_inv_path))
+        )
+    (
+        spark.createDataFrame([(200, 20)], schema=merge_inv_schema)
+        .write.format("delta")
+        .mode("append")
+        .option("mergeSchema", "true")
+        .save(str(df_inv_path))
+    )
+    assert [(r.val, r.bonus) for r in spark.read.format("delta").load(str(df_inv_path)).orderBy("val").collect()] == [
+        (150, None),
+        (200, 20),
+    ]
+
+    bad_df_inv_schema = StructType(
+        [StructField("val", IntegerType(), True, metadata={"delta.invariants": "not-valid-json"})]
+    )
+    with pytest.raises(Exception, match="DELTA_UNRECOGNIZED_INVARIANT"):
+        spark.createDataFrame([(1,)], schema=bad_df_inv_schema).write.format("delta").save(
+            str(tmp_path / "bad_df_inv_tbl")
+        )
+
+    # Nested `STRUCT<x: INT NOT NULL>` field `delta.invariants` is enforced across INSERT, UPDATE, and MERGE.
+    nested_inv_path = tmp_path / "nested_invariants_tbl"
+    nested_inv_schema = StructType(
+        [
+            StructField("id", IntegerType(), False),
+            StructField(
+                "s",
+                StructType(
+                    [
+                        StructField(
+                            "x",
+                            IntegerType(),
+                            False,
+                            metadata={"delta.invariants": '{"expression":{"expression":"s.x > 10"}}'},
+                        )
+                    ]
+                ),
+                True,
+            ),
+        ]
+    )
+    spark.createDataFrame([(1, Row(x=15))], schema=nested_inv_schema).write.format("delta").save(str(nested_inv_path))
+    with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+        spark.sql(f"INSERT INTO delta.`{nested_inv_path}` VALUES (2, named_struct('x', 5))")  # noqa: S608
+    with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+        spark.sql(f"UPDATE delta.`{nested_inv_path}` SET s = named_struct('x', 3) WHERE id = 1")  # noqa: S608
+    with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+        spark.sql(
+            f"""
+            MERGE INTO delta.`{nested_inv_path}` AS t
+            USING (SELECT 1 AS id, named_struct('x', 2) AS s) AS src
+            ON t.id = src.id
+            WHEN MATCHED THEN UPDATE SET s = src.s
+            """
+        )
+
+    # Malformed nested struct `delta.invariants` also fails with `DELTA_UNRECOGNIZED_INVARIANT`.
+    bad_nested_inv_path = tmp_path / "bad_nested_inv_tbl"
+    bad_nested_schema = StructType(
+        [
+            StructField(
+                "s",
+                StructType([StructField("x", IntegerType(), True, metadata={"delta.invariants": "not-valid-json"})]),
+                True,
+            )
+        ]
+    )
+    with pytest.raises(Exception, match="DELTA_UNRECOGNIZED_INVARIANT"):
+        spark.createDataFrame([(Row(x=1),)], schema=bad_nested_schema).write.format("delta").save(
+            str(bad_nested_inv_path)
+        )

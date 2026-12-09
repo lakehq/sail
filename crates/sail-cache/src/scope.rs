@@ -462,10 +462,35 @@ pub(crate) fn invalidation_scope_key(base_scope: &str) -> Cow<'_, str> {
         } else {
             Cow::Borrowed(host)
         };
-        if let Some((account, domain)) = lower_host.split_once('.')
-            && let Some(service) = domain.strip_prefix("dfs.")
-            && matches!(service, "core.windows.net" | "fabric.microsoft.com")
+        let rewritten_host = if lower_host.as_ref() == "onelake.fabric.microsoft.com" {
+            Some("onelake.blob.fabric.microsoft.com".to_string())
+        } else if let Some((account, domain)) = lower_host.split_once('.')
+            && !account.is_empty()
         {
+            if let Some(service) = domain
+                .strip_prefix("dfs.")
+                .or_else(|| domain.strip_prefix("onelake."))
+                && matches!(
+                    service,
+                    "core.windows.net"
+                        | "core.usgovcloudapi.net"
+                        | "core.chinacloudapi.cn"
+                        | "fabric.microsoft.com"
+                )
+            {
+                Some(format!("{account}.blob.{service}"))
+            } else if let Some((zone, rest)) = domain.split_once('.')
+                && !zone.is_empty()
+                && rest == "onelake.fabric.microsoft.com"
+            {
+                Some(format!("{account}.{zone}.dfs.fabric.microsoft.com"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(norm_host) = rewritten_host {
             let port_lower;
             let (colon, port_str) = match port {
                 Some(p) => {
@@ -475,11 +500,8 @@ pub(crate) fn invalidation_scope_key(base_scope: &str) -> Cow<'_, str> {
                 None => ("", ""),
             };
             Some(match userinfo {
-                Some(user) => format!(
-                    "{}@{account}.blob.{service}{colon}{port_str}",
-                    user.to_ascii_lowercase()
-                ),
-                None => format!("{account}.blob.{service}{colon}{port_str}"),
+                Some(user) => format!("{}@{norm_host}{colon}{port_str}", user.to_ascii_lowercase()),
+                None => format!("{norm_host}{colon}{port_str}"),
             })
         } else {
             None

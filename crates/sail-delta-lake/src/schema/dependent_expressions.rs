@@ -15,6 +15,7 @@ pub enum DependentMutation {
     Drop,
     Rename,
     DdlTypeChange,
+    ReplaceColumnsTypeChange,
     WriteTypeEvolution,
 }
 
@@ -69,7 +70,8 @@ pub fn validate_no_dependent_expressions(
             let msg = match mutation {
                 DependentMutation::Drop
                 | DependentMutation::Rename
-                | DependentMutation::DdlTypeChange => format!(
+                | DependentMutation::DdlTypeChange
+                | DependentMutation::ReplaceColumnsTypeChange => format!(
                     "[DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE] Cannot change column '{}' because CHECK constraint '{}' ({sql}) depends on it",
                     changed_norm.join("."),
                     constraint_name
@@ -82,6 +84,10 @@ pub fn validate_no_dependent_expressions(
             };
             return Err(DeltaTableError::schema(msg));
         }
+    }
+
+    if matches!(mutation, DependentMutation::ReplaceColumnsTypeChange) {
+        return Ok(());
     }
 
     for field in schema.fields() {
@@ -107,7 +113,8 @@ pub fn validate_no_dependent_expressions(
             let msg = match mutation {
                 DependentMutation::Drop
                 | DependentMutation::Rename
-                | DependentMutation::DdlTypeChange => format!(
+                | DependentMutation::DdlTypeChange
+                | DependentMutation::ReplaceColumnsTypeChange => format!(
                     "[DELTA_GENERATED_COLUMNS_DEPENDENT_COLUMN_CHANGE] Cannot change column '{}' because generated column '{}' ({gen_sql}) depends on it",
                     changed_norm.join("."),
                     field.name()
@@ -524,8 +531,42 @@ fn walk_expr(
             walk_expr(left, schema, bound_lambda_vars, out);
             walk_expr(right, schema, bound_lambda_vars, out);
         }
+        spec::Expr::UnresolvedStar {
+            target,
+            wildcard_options,
+            ..
+        } => {
+            match target {
+                None => {
+                    for field in schema.fields() {
+                        if !is_bound_lambda_var(field.name(), bound_lambda_vars) {
+                            out.push(vec![field.name().clone()]);
+                        }
+                    }
+                }
+                Some(target_name) => {
+                    if let Some((path, target_dt)) =
+                        resolve_attribute_chain(target_name.parts(), schema, bound_lambda_vars, out)
+                    {
+                        if let DataType::Struct(st) = target_dt {
+                            for child in st.fields() {
+                                let mut child_path = path.clone();
+                                child_path.push(child.name().clone());
+                                out.push(child_path);
+                            }
+                        } else {
+                            out.push(path);
+                        }
+                    }
+                }
+            }
+            if let Some(replace_columns) = &wildcard_options.replace_columns {
+                for replace in replace_columns {
+                    walk_expr(&replace.expression, schema, bound_lambda_vars, out);
+                }
+            }
+        }
         spec::Expr::Literal(_)
-        | spec::Expr::UnresolvedStar { .. }
         | spec::Expr::UnresolvedRegex { .. }
         | spec::Expr::UnresolvedNamedLambdaVariable(_)
         | spec::Expr::DefaultColumnValue

@@ -23,10 +23,10 @@ use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 
 use super::DeltaSnapshot;
 use crate::datasource::pruning::{
-    arrow_type_contains_timestamp, canonicalize_float_stat_array, widen_timestamp_max_scalar,
-    widen_timestamp_max_stat,
+    arrow_type_contains_timestamp, canonicalize_float_nan_array, canonicalize_float_stat_array,
+    widen_timestamp_max_scalar, widen_timestamp_max_stat,
 };
-use crate::schema::arrow_field_physical_name;
+use crate::schema::{arrow_field_physical_name, delta_col_key};
 use crate::spec::fields::{
     DV_FIELD_CARDINALITY, FIELD_NAME_DELETION_VECTOR, FIELD_NAME_PARTITION_VALUES_PARSED,
     FIELD_NAME_SIZE, FIELD_NAME_STATS_PARSED, STATS_FIELD_MAX_VALUES, STATS_FIELD_MIN_VALUES,
@@ -336,7 +336,7 @@ impl<'a> SnapshotPruningStats<'a> {
             contributing_files.push(true);
         }
 
-        let canonical = canonicalize_float_stat_array(Arc::clone(array));
+        let canonical = canonicalize_float_nan_array(Arc::clone(array));
         exact_bounds_for_files(&canonical, BooleanArray::from(contributing_files), fun_type)
     }
 
@@ -391,7 +391,7 @@ impl<'a> SnapshotPruningStats<'a> {
         }
         let live_files =
             BooleanArray::from_iter(file_rows.iter().map(|counts| Some(counts.logical > 0)));
-        let canonical = canonicalize_float_stat_array(Arc::clone(values));
+        let canonical = canonicalize_float_nan_array(Arc::clone(values));
         exact_bounds_for_files(&canonical, live_files, fun_type)
     }
 
@@ -492,7 +492,12 @@ impl<'a> SnapshotPruningStats<'a> {
         }
         // TODO: Pruning still uses the float maximum, which leaves out NaN.
         if !is_partition && data_type.is_floating() {
-            (min_value, max_value) = float_file_statistics_bounds(min_value, max_value, None);
+            let non_null_count = match (self.num_records(), &null_count) {
+                (Precision::Exact(rows), Precision::Exact(nulls)) => rows.checked_sub(*nulls),
+                _ => None,
+            };
+            (min_value, max_value) =
+                float_file_statistics_bounds(min_value, max_value, non_null_count);
         }
         let contains_timestamp = arrow_type_contains_timestamp(&data_type);
         if !is_partition && contains_timestamp {
@@ -533,12 +538,12 @@ impl<'a> SnapshotPruningStats<'a> {
 
     fn pick_stats(&self, column: &Column, stats_field: &'static str) -> Option<ArrayRef> {
         let schema = self.snapshot.schema();
-        let col_lower = column.name.to_lowercase();
+        let col_lower = delta_col_key(&column.name);
         let field = schema.field_with_name(&column.name).ok().or_else(|| {
             schema
                 .fields()
                 .iter()
-                .find(|f| f.name().to_lowercase() == col_lower)
+                .find(|f| delta_col_key(f.name()) == col_lower)
                 .map(AsRef::as_ref)
         })?;
         let physical_name =
@@ -562,7 +567,8 @@ impl<'a> SnapshotPruningStats<'a> {
         }
 
         if (stats_field == STATS_FIELD_MIN_VALUES || stats_field == STATS_FIELD_MAX_VALUES)
-            && is_binary_like_arrow_type(field.data_type())
+            && (is_binary_like_arrow_type(field.data_type())
+                || matches!(field.data_type(), ArrowDataType::Struct(_)))
         {
             return None;
         }

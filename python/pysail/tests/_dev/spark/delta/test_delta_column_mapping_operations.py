@@ -276,8 +276,17 @@ def _load_rows(spark: SparkSession, rows: list[tuple]) -> DataFrame:
     return spark.createDataFrame(rows, schema=_SCHEMA)
 
 
+def _to_plain_df(df: DataFrame) -> DataFrame:
+    return df.withColumnRenamed("spaced col", "spaced_col") if "spaced col" in df.columns else df
+
+
+def _from_plain_df(df: DataFrame) -> DataFrame:
+    return df.withColumnRenamed("spaced_col", "spaced col") if "spaced_col" in df.columns else df
+
+
 def _write_delta(df: DataFrame, path: Path, *, mode: str, column_mapping_mode: str, partitioned: bool) -> None:
-    writer = df.write.format("delta").mode(mode)
+    target_df = _to_plain_df(df) if column_mapping_mode == "none" else df
+    writer = target_df.write.format("delta").mode(mode)
     if column_mapping_mode != "none":
         writer = writer.option("delta.columnMapping.mode", column_mapping_mode)
     if partitioned:
@@ -324,7 +333,7 @@ def column_mapped_views(request, spark: SparkSession, tmp_path_factory) -> dict:
     reference = f"cm_reference_{suffix}"
     path_view = f"cm_path_{suffix}"
     table = f"cm_table_{suffix}"
-    spark.read.format("delta").load(str(reference_path)).createOrReplaceTempView(reference)
+    _from_plain_df(spark.read.format("delta").load(str(reference_path))).createOrReplaceTempView(reference)
     spark.read.format("delta").load(str(path)).createOrReplaceTempView(path_view)
     spark.sql(f"CREATE TABLE {table} USING delta LOCATION '{escape_sql_string_literal(str(path))}'")
     yield {
@@ -449,8 +458,9 @@ class _TablePair:
             self.spark.sql(statement.format(t=self.table(key))).collect()
 
     def write(self, df: DataFrame, *, mode: str, **options: str) -> None:
-        for path in self.paths.values():
-            writer = df.write.format("delta").mode(mode)
+        for key, path in self.paths.items():
+            target_df = _to_plain_df(df) if self.modes[key] == "none" else df
+            writer = target_df.write.format("delta").mode(mode)
             for name, value in options.items():
                 writer = writer.option(name, value)
             writer.save(str(path))
@@ -459,7 +469,8 @@ class _TablePair:
         reader = self.spark.read.format("delta")
         for name, value in options.items():
             reader = reader.option(name, value)
-        return reader.load(str(self.paths[key]))
+        df = reader.load(str(self.paths[key]))
+        return _from_plain_df(df) if self.modes[key] == "none" else df
 
     def assert_same(self, **options: str) -> None:
         mapped = self.read("mapped", **options)
@@ -533,16 +544,21 @@ def test_column_mapped_merge(spark: SparkSession, table_pair: _TablePair) -> Non
             _row(9, "g2", a=9, b="new", c=90),
         ],
     )
-    source.createOrReplaceTempView("cm_merge_source")
-    try:
-        table_pair.sql(
-            "MERGE INTO {t} AS target USING cm_merge_source AS source ON target.id = source.id"
-            " WHEN MATCHED AND source.s.a > 50 THEN DELETE"
-            " WHEN MATCHED THEN UPDATE SET target.s = source.s, target.m_s = source.m_s"
-            " WHEN NOT MATCHED THEN INSERT *"
-        )
-    finally:
-        spark.catalog.dropTempView("cm_merge_source")
+    for key in table_pair.paths:
+        key_source = _to_plain_df(source) if table_pair.modes[key] == "none" else source
+        key_source.createOrReplaceTempView("cm_merge_source")
+        try:
+            target_tbl = table_pair.table(key)
+            merge_sql = (
+                f"MERGE INTO {target_tbl} AS target USING cm_merge_source AS source "
+                "ON target.id = source.id"
+                " WHEN MATCHED AND source.s.a > 50 THEN DELETE"
+                " WHEN MATCHED THEN UPDATE SET target.s = source.s, target.m_s = source.m_s"
+                " WHEN NOT MATCHED THEN INSERT *"
+            )
+            spark.sql(merge_sql).collect()
+        finally:
+            spark.catalog.dropTempView("cm_merge_source")
     table_pair.assert_same()
 
 
@@ -555,9 +571,6 @@ def test_column_mapped_append_and_overwrite(spark: SparkSession, table_pair: _Ta
     table_pair.assert_same()
 
 
-@pytest.mark.xfail(
-    reason="replaceWhere fails with mismatched nested types in the union, also without column mapping", strict=True
-)
 def test_column_mapped_replace_where(spark: SparkSession, table_pair: _TablePair) -> None:
     replacement = [_row(11, "g1", a=11, b="replaced", c=110)]
     options = {"partitionBy": "grp"} if table_pair.partitioned else {}
@@ -580,10 +593,6 @@ def test_column_mapped_schema_evolution(spark: SparkSession, table_pair: _TableP
         assert df.schema["s"].dataType["added"].dataType == IntegerType()
 
 
-@pytest.mark.xfail(
-    reason="reading old files after a mergeSchema append of a non-nullable column fails, also without column mapping",
-    strict=True,
-)
 def test_column_mapped_schema_evolution_non_nullable_column(spark: SparkSession, table_pair: _TablePair) -> None:
     evolved = _load_rows(spark, [_row(12, "g1", a=12, b="evolved", c=120)]).withColumn("extra", F.lit("e"))
     options = {"partitionBy": "grp"} if table_pair.partitioned else {}
@@ -591,10 +600,6 @@ def test_column_mapped_schema_evolution_non_nullable_column(spark: SparkSession,
     table_pair.assert_same()
 
 
-@pytest.mark.skip(
-    reason="reading old files after a mergeSchema append of a non-nullable nested field panics the server,"
-    " also without column mapping"
-)
 def test_column_mapped_schema_evolution_non_nullable_nested_field(spark: SparkSession, table_pair: _TablePair) -> None:
     evolved = _load_rows(spark, [_row(12, "g1", a=12, b="evolved", c=120)]).withColumn(
         "s", F.col("s").withField("added", F.lit(1))
@@ -604,9 +609,6 @@ def test_column_mapped_schema_evolution_non_nullable_nested_field(spark: SparkSe
     table_pair.assert_same()
 
 
-@pytest.mark.xfail(
-    reason="setting a struct column to NULL fails a type check, also without column mapping", strict=True
-)
 def test_column_mapped_update_struct_to_null(table_pair: _TablePair) -> None:
     table_pair.sql("UPDATE {t} SET s = NULL WHERE id = 1")
     table_pair.assert_same()

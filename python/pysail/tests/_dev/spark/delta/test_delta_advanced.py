@@ -217,7 +217,9 @@ def test_delta_feature_time_travel_uses_in_commit_timestamp_not_json_mtime(spark
         AS SELECT 1 AS id, 'v0' AS value
         """
     )
-    spark.createDataFrame([Row(id=2, value="v1")]).write.format("delta").mode("append").save(delta_table_path)
+    spark.createDataFrame([(2, "v1")], "id INT, value STRING").write.format("delta").mode("append").save(
+        delta_table_path
+    )
 
     log_dir = delta_path / "_delta_log"
     _rewrite_in_commit_timestamp(log_dir, 0, 100)

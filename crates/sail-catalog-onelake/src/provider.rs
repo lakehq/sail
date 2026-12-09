@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 
 use sail_catalog::credentials::CatalogCredentials;
-use sail_catalog::error::{CatalogError, CatalogResult};
+use sail_catalog::error::CatalogResult;
 use sail_catalog::lakehouse::{
     BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
     LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
-    StagedTableReplacement, TableAccessPurpose, TableAccessSession, TableStorageCredentialsRequest,
+    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
     TableStorageCredentialsUpdate,
 };
 use sail_catalog::provider::{
@@ -26,9 +26,7 @@ use sail_catalog_iceberg::{
 use sail_catalog_unity::{UnityCatalogOptions, UnityCatalogProvider};
 use sail_common::utils::http::SAIL_USER_AGENT;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
-use sail_common_datafusion::catalog::{
-    CommitAuthority, DatabaseStatus, LakehouseAuthority, TableStatus, TableStorageCredentials,
-};
+use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 use url::Url;
 
 use crate::credentials::OneLakeCredentials;
@@ -60,6 +58,7 @@ pub struct OneLakeCatalogProvider {
     name: String,
     config: OneLakeCatalogConfig,
     inner: Arc<dyn CatalogProvider>,
+    resolved_item_name: StdRwLock<Option<String>>,
 }
 
 impl OneLakeCatalogProvider {
@@ -114,6 +113,12 @@ impl OneLakeCatalogProvider {
                 let allow_http_url = endpoint_override
                     .as_deref()
                     .is_some_and(|ep| ep.starts_with("http://"));
+                let parsed_override = endpoint_override
+                    .as_deref()
+                    .and_then(|ep| Url::parse(ep.trim()).ok());
+                let normalizer = move |loc: &str| {
+                    normalize_onelake_https_location_with_override(loc, parsed_override.as_ref())
+                };
                 let uri = format!("{base_endpoint}/{item_path}/api/2.1/unity-catalog");
                 let catalog_name = onelake_catalog_name(&item_name, item_type.as_deref());
                 Arc::new(
@@ -136,7 +141,7 @@ impl OneLakeCatalogProvider {
                     // Normalize OneLake `https://onelake.dfs.fabric.microsoft.com/...` URLs
                     // to `abfss://...` uniformly inside UnityCatalogProvider (including
                     // internal comparisons such as in-place Delta REPLACE TABLE).
-                    .with_location_normalizer(normalize_onelake_https_location),
+                    .with_location_normalizer(normalizer),
                 )
             }
             OneLakeApiKind::Iceberg => {
@@ -168,6 +173,7 @@ impl OneLakeCatalogProvider {
                 api,
             },
             inner,
+            resolved_item_name: StdRwLock::new(None),
         })
     }
 
@@ -206,12 +212,18 @@ impl OneLakeCatalogProvider {
     }
 
     fn normalize_delta_database(&self, database: Vec<String>) -> Vec<String> {
-        let catalog_lower = self.catalog_name().to_lowercase();
-        if database
+        let catalog_name = self.catalog_name();
+        let first_matches_catalog = database
             .first()
-            .is_some_and(|x| x.to_lowercase() == catalog_lower)
-            || (self.config.item_type.is_none() && database.len() == 2)
-        {
+            .is_some_and(|x| x.eq_ignore_ascii_case(&catalog_name));
+        if first_matches_catalog || (self.config.item_type.is_none() && database.len() == 2) {
+            if !first_matches_catalog
+                && let Some(first) = database.first()
+                && !first.is_empty()
+                && let Ok(mut guard) = self.resolved_item_name.write()
+            {
+                *guard = Some(first.clone());
+            }
             database.into_iter().skip(1).collect()
         } else {
             database
@@ -233,15 +245,73 @@ impl OneLakeCatalogProvider {
     }
 }
 
-// Converts OneLake's absolute `https://` DFS location form into `abfss://`:
+// Converts OneLake's absolute `https://` location form into `abfss://`:
 //   From: https://onelake.dfs.fabric.microsoft.com/workspace/item.ItemType/Tables/schema/table
 //   To:   abfss://workspace@onelake.dfs.fabric.microsoft.com/item.ItemType/Tables/schema/table
 fn normalize_onelake_https_location(location: &str) -> Option<String> {
+    normalize_onelake_https_location_with_override(location, None)
+}
+
+fn normalize_onelake_https_location_with_override(
+    location: &str,
+    endpoint_override: Option<&Url>,
+) -> Option<String> {
     let trimmed = location.trim();
-    let rest = trimmed.strip_prefix("https://onelake.dfs.fabric.microsoft.com/")?;
-    let (workspace, rest) = rest.split_once('/')?;
+    let parsed = Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let lower_host = host.to_ascii_lowercase();
+    let target_host = if parsed.scheme() == "https" {
+        let labels: Vec<&str> = lower_host.split('.').collect();
+        match labels.as_slice() {
+            ["onelake", "fabric", "microsoft", "com"]
+            | [
+                "onelake",
+                "dfs" | "blob" | "onelake",
+                "fabric",
+                "microsoft",
+                "com",
+            ] => Some("onelake.dfs.fabric.microsoft.com".to_string()),
+            [
+                acct,
+                "dfs" | "blob" | "onelake",
+                "fabric",
+                "microsoft",
+                "com",
+            ] if !acct.is_empty() => Some(format!("{acct}.dfs.fabric.microsoft.com")),
+            [
+                ws,
+                zone,
+                "dfs" | "blob" | "onelake",
+                "fabric",
+                "microsoft",
+                "com",
+            ] if !ws.is_empty() && !zone.is_empty() => Some(lower_host),
+            _ => None,
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        let ep = endpoint_override?;
+        let same_origin = parsed.scheme() == ep.scheme()
+            && ep
+                .host_str()
+                .is_some_and(|ep_host| host.eq_ignore_ascii_case(ep_host))
+            && parsed.port_or_known_default() == ep.port_or_known_default();
+        same_origin.then(|| "onelake.dfs.fabric.microsoft.com".to_string())
+    })?;
+
+    let path = parsed.path().strip_prefix('/')?.trim_end_matches('/');
+    let (workspace, rest) = path.split_once('/')?;
     (!workspace.is_empty() && !rest.is_empty())
-        .then(|| format!("abfss://{workspace}@onelake.dfs.fabric.microsoft.com/{rest}"))
+        .then(|| format!("abfss://{workspace}@{target_host}/{rest}"))
 }
 
 // OneLake reports locations in different forms depending on the API:
@@ -299,10 +369,24 @@ impl CatalogProvider for OneLakeCatalogProvider {
             && self.config.item_type.is_none()
             && database.tail.len() == 1
         {
-            return Namespace {
-                head: Arc::from(self.catalog_name()),
-                tail: database.tail.clone(),
-            };
+            let catalog_name = self.catalog_name();
+            let matches_catalog = database.head.eq_ignore_ascii_case(&catalog_name)
+                || self
+                    .resolved_item_name
+                    .read()
+                    .ok()
+                    .and_then(|guard| {
+                        guard
+                            .as_ref()
+                            .map(|resolved| database.head.eq_ignore_ascii_case(resolved))
+                    })
+                    .unwrap_or(false);
+            if matches_catalog {
+                return Namespace {
+                    head: Arc::from(catalog_name),
+                    tail: database.tail.clone(),
+                };
+            }
         }
         self.inner.canonical_namespace(database)
     }
@@ -324,12 +408,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         database: &Namespace,
         options: CreateDatabaseOptions,
     ) -> CatalogResult<DatabaseStatus> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::NotSupported(
-                "OneLake Delta Table API is read-only and does not support creating databases"
-                    .to_string(),
-            ));
-        }
         let status = self.inner.create_database(database, options).await?;
         Ok(self.normalize_database_status(status))
     }
@@ -352,12 +430,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         database: &Namespace,
         options: DropDatabaseOptions,
     ) -> CatalogResult<()> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::NotSupported(
-                "OneLake Delta Table API is read-only and does not support dropping databases"
-                    .to_string(),
-            ));
-        }
         self.inner.drop_database(database, options).await
     }
 
@@ -367,12 +439,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::NotSupported(
-                "OneLake Delta Table API is read-only and does not support creating tables"
-                    .to_string(),
-            ));
-        }
         let status = self.inner.create_table(database, table, options).await?;
         Ok(self.normalize_table_status(status))
     }
@@ -383,12 +449,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::NotSupported(
-                "OneLake Delta Table API is read-only and does not support creating tables"
-                    .to_string(),
-            ));
-        }
         let (status, credentials) = self
             .inner
             .create_table_with_credentials(database, table, options)
@@ -413,12 +473,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: RegisterStagedDeltaTableRequest,
     ) -> CatalogResult<TableStatus> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::NotSupported(
-                "OneLake Delta Table API is read-only and does not support staged Delta registration"
-                    .to_string(),
-            ));
-        }
         let status = self
             .inner
             .register_staged_delta_table(database, table, request)
@@ -432,12 +486,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: DeltaInPlaceReplaceRequest,
     ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::NotSupported(
-                "OneLake Delta Table API is read-only and does not support replacing tables"
-                    .to_string(),
-            ));
-        }
         self.inner
             .prepare_delta_in_place_replace(database, table, request)
             .await
@@ -449,12 +497,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         options: StageTableOptions,
     ) -> CatalogResult<Option<StagedTableReplacement>> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::NotSupported(
-                "OneLake Delta Table API is read-only and does not support replacing tables"
-                    .to_string(),
-            ));
-        }
         self.inner
             .stage_table_replacement(database, table, options)
             .await
@@ -465,12 +507,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         replacement: sail_common_datafusion::catalog::TableReplacement,
         publication: TablePublication,
     ) -> CatalogResult<()> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::NotSupported(
-                "OneLake Delta Table API is read-only and does not support replacing tables"
-                    .to_string(),
-            ));
-        }
         self.inner
             .publish_table_replacement(replacement, publication)
             .await
@@ -480,21 +516,11 @@ impl CatalogProvider for OneLakeCatalogProvider {
         &self,
         options: &CreateTableOptions,
     ) -> CatalogResult<CreateTableMetadataRequirement> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::NotSupported(
-                "OneLake Delta Table API is read-only and does not support creating tables"
-                    .to_string(),
-            ));
-        }
         self.inner.create_table_metadata_requirement(options)
     }
 
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            vec![]
-        } else {
-            self.inner.lakehouse_capabilities()
-        }
+        self.inner.lakehouse_capabilities()
     }
 
     async fn get_lakehouse_table(
@@ -503,22 +529,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            if !matches!(
-                request.operation,
-                sail_common_datafusion::catalog::LakehouseOperation::Read
-            ) {
-                return Err(CatalogError::NotSupported(
-                    "OneLake Delta Table API is read-only and does not support modifying tables"
-                        .to_string(),
-                ));
-            }
-            let status = self.get_table(database, table).await?;
-            let resolved = self
-                .resolve_lakehouse_table(database, table, &status, request)
-                .await?;
-            return Ok((status, resolved));
-        }
         let (status, resolved) = self
             .inner
             .get_lakehouse_table(database, table, request)
@@ -533,33 +543,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         status: &TableStatus,
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<LakehouseResolvedTable> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            if !matches!(
-                request.operation,
-                sail_common_datafusion::catalog::LakehouseOperation::Read
-            ) {
-                return Err(CatalogError::NotSupported(
-                    "OneLake Delta Table API is read-only and does not support modifying tables"
-                        .to_string(),
-                ));
-            }
-            let mut resolved = sail_catalog::lakehouse::resolve_lakehouse_table_status(
-                self.get_name(),
-                request.catalog_table,
-                status,
-                request.operation,
-                &[],
-            );
-            resolved.execution.commit = CommitAuthority::ReadOnly;
-            match &mut resolved.execution.authority {
-                LakehouseAuthority::CatalogRegistered { commit, .. }
-                | LakehouseAuthority::CatalogAuthoritative { commit, .. } => {
-                    *commit = CommitAuthority::ReadOnly;
-                }
-                _ => {}
-            }
-            return Ok(resolved);
-        }
         self.inner
             .resolve_lakehouse_table(database, table, status, request)
             .await
@@ -571,12 +554,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: LakehouseCreateRequest,
     ) -> CatalogResult<LakehouseCreatePlan> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::NotSupported(
-                "OneLake Delta Table API is read-only and does not support creating tables"
-                    .to_string(),
-            ));
-        }
         self.inner
             .plan_lakehouse_create(database, table, request)
             .await
@@ -588,20 +565,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: BeginTableAccessRequest,
     ) -> CatalogResult<TableAccessSession> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            if matches!(
-                request.purpose,
-                TableAccessPurpose::DataWrite | TableAccessPurpose::Commit
-            ) {
-                return Err(CatalogError::NotSupported(
-                    "OneLake Delta Table API is read-only and does not support modifying tables"
-                        .to_string(),
-                ));
-            }
-            return Err(CatalogError::UnsupportedCapability(
-                "table access sessions".to_string(),
-            ));
-        }
         self.inner
             .begin_table_access(database, table, request)
             .await
@@ -613,11 +576,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: TableStorageCredentialsRequest,
     ) -> CatalogResult<Option<TableStorageCredentials>> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::UnsupportedCapability(
-                "OneLake Delta Table API storage credential vending".to_string(),
-            ));
-        }
         self.inner
             .get_table_storage_credentials(database, table, request)
             .await
@@ -640,11 +598,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: LakehouseCommitRequest,
     ) -> CatalogResult<LakehouseCommitOutcome> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::UnsupportedCapability(
-                "OneLake Delta Table API catalog commits".to_string(),
-            ));
-        }
         self.inner
             .commit_lakehouse_table(database, table, request)
             .await
@@ -656,11 +609,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         commit: DeltaCatalogCommit,
     ) -> CatalogResult<DeltaCommitOutcome> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::UnsupportedCapability(
-                "OneLake Delta Table API ratified Delta commits".to_string(),
-            ));
-        }
         self.inner.commit_delta_table(database, table, commit).await
     }
 
@@ -670,11 +618,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         request: DeltaRatifiedCommitRequest,
     ) -> CatalogResult<DeltaRatifiedCommitResponse> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::UnsupportedCapability(
-                "OneLake Delta Table API ratified Delta commits".to_string(),
-            ));
-        }
         self.inner
             .get_delta_ratified_commits(database, table, request)
             .await
@@ -696,12 +639,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         options: DropTableOptions,
     ) -> CatalogResult<()> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::NotSupported(
-                "OneLake Delta Table API is read-only and does not support dropping tables"
-                    .to_string(),
-            ));
-        }
         self.inner.drop_table(database, table, options).await
     }
 
@@ -723,12 +660,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        if matches!(self.config.api, OneLakeApiKind::Delta) {
-            return Err(CatalogError::NotSupported(
-                "OneLake Delta Table API is read-only and does not support altering tables"
-                    .to_string(),
-            ));
-        }
         self.inner.alter_table(database, table, options).await
     }
 
@@ -950,6 +881,7 @@ mod tests {
                 api,
             },
             inner: inner.clone(),
+            resolved_item_name: StdRwLock::new(None),
         };
         let source = Namespace {
             head: "item.Lakehouse".into(),
@@ -1015,6 +947,7 @@ mod tests {
                 api: OneLakeApiKind::Iceberg,
             },
             inner: inner.clone(),
+            resolved_item_name: StdRwLock::new(None),
         };
         let database = Namespace {
             head: "dbo".into(),
@@ -1127,6 +1060,7 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 result: Mutex::new(None),
             }),
+            resolved_item_name: StdRwLock::new(None),
         };
 
         let friendly = make_provider("lh", Some("Lakehouse"));

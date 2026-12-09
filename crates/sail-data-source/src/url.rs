@@ -858,7 +858,11 @@ async fn resolve_read_urls_with_syntax(
         }
         if expand_input_globs {
             if matches.is_empty() {
-                return plan_err!("[PATH_NOT_FOUND] Path does not exist: {path}");
+                return Err(
+                    sail_common_datafusion::error::MissingLakeTableLocationError::into_datafusion_error(
+                        format!("[PATH_NOT_FOUND] Path does not exist: {path}"),
+                    ),
+                );
             }
             matches.retain(|url| {
                 !url.prefix()

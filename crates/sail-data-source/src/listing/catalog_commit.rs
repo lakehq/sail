@@ -3121,19 +3121,19 @@ mod tests {
             handle,
         )));
         let abfs_root = Url::parse("abfs://cont@acct.dfs.core.windows.net").unwrap();
-        let wasb_root = Url::parse("abfss://Cont@acct.dfs.core.windows.net").unwrap();
+        let upper_cont_root = Url::parse("abfss://Cont@acct.dfs.core.windows.net").unwrap();
         let abfs_base: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let wasb_base: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let upper_cont_base: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         reg.register_store(&abfs_root, Arc::clone(&abfs_base));
-        reg.register_store(&wasb_root, Arc::clone(&wasb_base));
+        reg.register_store(&upper_cont_root, Arc::clone(&upper_cont_base));
 
         let abfs_vended_sub: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let wasb_vended_sub: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let upper_cont_vended_sub: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let abfs_sub_for_factory = Arc::clone(&abfs_vended_sub);
-        let wasb_sub_for_factory = Arc::clone(&wasb_vended_sub);
+        let upper_cont_sub_for_factory = Arc::clone(&upper_cont_vended_sub);
         let factory: VendedStoreFactory = Arc::new(move |req| {
             if req.location.username() == "Cont" {
-                Ok(Arc::clone(&wasb_sub_for_factory))
+                Ok(Arc::clone(&upper_cont_sub_for_factory))
             } else {
                 Ok(Arc::clone(&abfs_sub_for_factory))
             }
@@ -3175,7 +3175,8 @@ mod tests {
 
         let abfs_url = ObjectStoreUrl::parse("abfs://cont@acct.dfs.core.windows.net").unwrap();
         let abfss_url = ObjectStoreUrl::parse("abfss://cont@acct.dfs.core.windows.net").unwrap();
-        let wasbs_url = ObjectStoreUrl::parse("abfss://Cont@acct.dfs.core.windows.net").unwrap();
+        let upper_cont_url =
+            ObjectStoreUrl::parse("abfss://Cont@acct.dfs.core.windows.net").unwrap();
 
         // Install a vended route ONLY on `abfs://...`.
         vended
@@ -3191,61 +3192,65 @@ mod tests {
         let mut stores = BTreeMap::new();
         stores.insert(abfs_url.clone(), Arc::clone(&abfs_routed));
 
-        // Unrouted alias `wasbs://...` still reuses `abfs_routed`.
+        // Unrouted case-distinct container `abfss://Cont@...` still reuses `abfs_routed` when unrouted.
         assert!(!super::has_distinct_vended_routing_store(
-            &ctx, &abfs_url, &wasbs_url
+            &ctx,
+            &abfs_url,
+            &upper_cont_url
         ));
         let (eff_store, eff_url) = super::resolve_effective_store(
             &abfs_routed,
             &abfs_url,
             &stores,
             &ctx,
-            wasbs_url.clone(),
+            upper_cont_url.clone(),
         )
         .unwrap();
         assert!(Arc::ptr_eq(&eff_store, &abfs_routed));
         assert_eq!(eff_url, abfs_url);
         assert!(Arc::ptr_eq(
-            &super::lookup_or_open_store(&stores, &ctx, &wasbs_url).unwrap(),
+            &super::lookup_or_open_store(&stores, &ctx, &upper_cont_url).unwrap(),
             &abfs_routed
         ));
 
-        // Install an explicit vended route on the distinct alias key `wasb://...`.
+        // Install an explicit vended route on the case-distinct container `abfss://Cont@...`.
         let ext_part_owner = TableOwnerKey::new("cat", ["db"], "ext_part", false);
         vended
             .install_all(
                 &ext_part_owner,
                 vec![make_install(StorageRouteTarget::new(
-                    wasb_root.clone(),
+                    upper_cont_root.clone(),
                     Path::from("relocated"),
                 ))],
             )
             .unwrap();
-        let wasb_routed = reg.get_store(&wasb_root).unwrap();
-        assert!(!Arc::ptr_eq(&abfs_routed, &wasb_routed));
+        let upper_cont_routed = reg.get_store(&upper_cont_root).unwrap();
+        assert!(!Arc::ptr_eq(&abfs_routed, &upper_cont_routed));
 
-        // Same canonical_storage_key (`abfs` vs `abfss`) is NOT distinct; `wasbs` IS distinct.
+        // Same canonical_storage_key (`abfs` vs `abfss` for `cont`) is NOT distinct; `Cont` IS distinct.
         assert!(!super::has_distinct_vended_routing_store(
             &ctx, &abfs_url, &abfss_url
         ));
         assert!(super::has_distinct_vended_routing_store(
-            &ctx, &abfs_url, &wasbs_url
+            &ctx,
+            &abfs_url,
+            &upper_cont_url
         ));
 
-        let opened = super::lookup_or_open_store(&stores, &ctx, &wasbs_url).unwrap();
-        assert!(Arc::ptr_eq(&opened, &wasb_routed));
+        let opened = super::lookup_or_open_store(&stores, &ctx, &upper_cont_url).unwrap();
+        assert!(Arc::ptr_eq(&opened, &upper_cont_routed));
         let (eff_store, eff_url) = super::resolve_effective_store(
             &abfs_routed,
             &abfs_url,
             &stores,
             &ctx,
-            wasbs_url.clone(),
+            upper_cont_url.clone(),
         )
         .unwrap();
-        assert!(Arc::ptr_eq(&eff_store, &wasb_routed));
-        assert_eq!(eff_url, wasbs_url);
+        assert!(Arc::ptr_eq(&eff_store, &upper_cont_routed));
+        assert_eq!(eff_url, upper_cont_url);
 
-        // Publishing from `abfs_routed` to `eff_store` streams through `wasb_routed`'s vended store.
+        // Publishing from `abfs_routed` to `eff_store` streams through `upper_cont_routed`'s vended store.
         let src = Path::from("tbl/._sail_staging/part-0.csv");
         let dst = Path::from("relocated/part-0.csv");
         abfs_vended_sub
@@ -3265,7 +3270,7 @@ mod tests {
         .unwrap();
         assert_eq!(outcome, PublishMoveOutcome::Copied);
         assert_eq!(
-            wasb_vended_sub
+            upper_cont_vended_sub
                 .get(&dst)
                 .await
                 .unwrap()
@@ -3276,28 +3281,30 @@ mod tests {
             b"1,vended\n"
         );
 
-        // Removing the distinct alias route leaves the emptied `PrefixRoutingObjectStore` in
+        // Removing the distinct container route leaves the emptied `PrefixRoutingObjectStore` in
         // `StoreMap` / the registry, while `has_distinct_vended_routing_store` returns `false`
-        // and alias reuse onto `table_store` (`abfs_routed`) is restored.
+        // and fallback reuse onto `table_store` (`abfs_routed`) is restored.
         vended.remove(&ext_part_owner);
-        let emptied = reg.get_store(&wasb_root).unwrap();
-        assert!(Arc::ptr_eq(&emptied, &wasb_routed));
-        assert!(!vended.has_routing_store(&wasb_root));
+        let emptied = reg.get_store(&upper_cont_root).unwrap();
+        assert!(Arc::ptr_eq(&emptied, &upper_cont_routed));
+        assert!(!vended.has_routing_store(&upper_cont_root));
         assert!(!super::has_distinct_vended_routing_store(
-            &ctx, &abfs_url, &wasbs_url
+            &ctx,
+            &abfs_url,
+            &upper_cont_url
         ));
         let (eff_store, eff_url) = super::resolve_effective_store(
             &abfs_routed,
             &abfs_url,
             &stores,
             &ctx,
-            wasbs_url.clone(),
+            upper_cont_url.clone(),
         )
         .unwrap();
         assert!(Arc::ptr_eq(&eff_store, &abfs_routed));
         assert_eq!(eff_url, abfs_url);
         assert!(Arc::ptr_eq(
-            &super::lookup_or_open_store(&stores, &ctx, &wasbs_url).unwrap(),
+            &super::lookup_or_open_store(&stores, &ctx, &upper_cont_url).unwrap(),
             &abfs_routed
         ));
     }

@@ -222,7 +222,10 @@ pub(crate) async fn load_metadata_file_bytes(
     let metadata_data = object_store
         .get(&metadata_path)
         .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .map_err(|e| match e {
+            object_store::Error::NotFound { .. } => DataFusionError::ObjectStore(Box::new(e)),
+            other => DataFusionError::External(Box::new(other)),
+        })?
         .bytes()
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -237,9 +240,9 @@ pub async fn find_latest_metadata_file(
     latest_metadata_file(object_store, table_url)
         .await?
         .ok_or_else(|| {
-            DataFusionError::Plan(format!(
-                "No metadata files found in table location: {table_url}"
-            ))
+            sail_common_datafusion::error::MissingLakeTableLocationError::into_datafusion_error(
+                format!("No metadata files found in table location: {table_url}"),
+            )
         })
 }
 

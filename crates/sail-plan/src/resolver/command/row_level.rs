@@ -23,30 +23,15 @@ use crate::resolver::state::PlanResolverState;
 
 pub(in crate::resolver) fn is_sql_path_identifier(candidate: &str) -> bool {
     Path::new(candidate).is_absolute()
+        || candidate.contains(":/")
+        || candidate.starts_with("./")
+        || candidate.starts_with("../")
         || candidate.contains(['/', '\\'])
         || Url::parse(candidate).is_ok_and(|u| !u.cannot_be_a_base() && u.scheme().len() > 1)
 }
 
 pub(in crate::resolver) fn is_missing_lake_path_datafusion_error(err: &DataFusionError) -> bool {
-    match err {
-        DataFusionError::Configuration(msg) => msg.contains("No commit files found in _delta_log"),
-        DataFusionError::Execution(msg) => msg.contains("No table version found"),
-        DataFusionError::ObjectStore(os_err) => {
-            matches!(os_err.as_ref(), object_store::Error::NotFound { .. })
-        }
-        DataFusionError::IoError(io_err) => io_err.kind() == std::io::ErrorKind::NotFound,
-        DataFusionError::Plan(msg) => {
-            msg.contains("Path does not exist")
-                || msg.contains("No metadata files found")
-                || msg.contains("Table metadata file not found")
-        }
-        DataFusionError::External(ext) => {
-            let msg = ext.to_string();
-            msg.contains("No commit files found in _delta_log")
-                || msg.contains("No table version found")
-        }
-        _ => false,
-    }
+    sail_common_datafusion::error::is_missing_lake_table_location_error(err)
 }
 
 pub(in crate::resolver) fn map_missing_lake_path_error(
@@ -115,54 +100,63 @@ impl PlanResolver<'_> {
         )?))
     }
 
+    async fn resolve_direct_lake_path_row_level_target(
+        &self,
+        table: &spec::ObjectName,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Option<RowLevelTarget>> {
+        let [format, path] = table.parts() else {
+            return Ok(None);
+        };
+        if !is_sql_path_identifier(path.as_ref()) {
+            return Ok(None);
+        }
+        let format = format.as_ref().to_ascii_lowercase();
+        let registry = self.ctx.extension::<DataSourceRegistry>()?;
+        let Ok(lake_source) = registry.get_lake_source(&format) else {
+            return Ok(None);
+        };
+        let location = path.as_ref().to_string();
+        let metadata = lake_source
+            .infer_metadata(
+                &self.ctx.state(),
+                SourceInfo {
+                    paths: vec![location.clone()],
+                    lakehouse_table: None,
+                    schema: None,
+                    constraints: Default::default(),
+                    partition_by: vec![],
+                    bucket_by: None,
+                    sort_order: vec![],
+                    options: vec![],
+                    read_case_sensitive: self.config.case_sensitive,
+                    snapshot_pins: state.existing_lake_snapshot_pins(),
+                },
+            )
+            .await
+            .map_err(|err| map_missing_lake_path_error(err, &location))?;
+        Ok(Some(RowLevelTarget {
+            table_name: table.clone().into(),
+            format,
+            location,
+            partition_by: metadata
+                .partition_by
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| f.column)
+                .collect(),
+            options: vec![OptionLayer::TablePropertyList {
+                items: metadata.properties,
+            }],
+            lakehouse_table: None,
+        }))
+    }
+
     pub(super) async fn resolve_row_level_target(
         &self,
         table: &spec::ObjectName,
         state: &mut PlanResolverState,
     ) -> PlanResult<RowLevelTarget> {
-        if let [format, path] = table.parts()
-            && is_sql_path_identifier(path.as_ref())
-        {
-            let format = format.as_ref().to_ascii_lowercase();
-            let registry = self.ctx.extension::<DataSourceRegistry>()?;
-            if let Ok(lake_source) = registry.get_lake_source(&format) {
-                let location = path.as_ref().to_string();
-                let metadata = lake_source
-                    .infer_metadata(
-                        &self.ctx.state(),
-                        SourceInfo {
-                            paths: vec![location.clone()],
-                            lakehouse_table: None,
-                            schema: None,
-                            constraints: Default::default(),
-                            partition_by: vec![],
-                            bucket_by: None,
-                            sort_order: vec![],
-                            options: vec![],
-                            read_case_sensitive: self.config.case_sensitive,
-                            snapshot_pins: state.existing_lake_snapshot_pins(),
-                        },
-                    )
-                    .await
-                    .map_err(|err| map_missing_lake_path_error(err, &location))?;
-                return Ok(RowLevelTarget {
-                    table_name: table.clone().into(),
-                    format,
-                    location,
-                    partition_by: metadata
-                        .partition_by
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|f| f.column)
-                        .collect(),
-                    options: vec![OptionLayer::TablePropertyList {
-                        items: metadata.properties,
-                    }],
-                    lakehouse_table: None,
-                });
-            }
-        }
-
         let catalog_manager = self.ctx.extension::<CatalogManager>()?;
         let table_name: Vec<String> = table.clone().into();
         // The target shares the catalog lookup of its scan and of the other reads in the
@@ -190,10 +184,32 @@ impl PlanResolver<'_> {
                         CatalogError::NotFound(_, _)
                         | CatalogError::NotSupported(_)
                         | CatalogError::InvalidArgument(_),
-                    ) => return Err(error.into()),
-                    Err(base_error) => return Err(base_error.into()),
+                    ) => {
+                        if let Some(target) = self
+                            .resolve_direct_lake_path_row_level_target(table, state)
+                            .await?
+                        {
+                            return Ok(target);
+                        }
+                        return Err(error.into());
+                    }
+                    Err(base_error) => {
+                        if let Some(target) = self
+                            .resolve_direct_lake_path_row_level_target(table, state)
+                            .await?
+                        {
+                            return Ok(target);
+                        }
+                        return Err(base_error.into());
+                    }
                 };
                 let TableKind::Table { format, .. } = &base_lookup.0.kind else {
+                    if let Some(target) = self
+                        .resolve_direct_lake_path_row_level_target(table, state)
+                        .await?
+                    {
+                        return Ok(target);
+                    }
                     return Err(error.into());
                 };
                 let registry = self.ctx.extension::<DataSourceRegistry>()?;
@@ -204,7 +220,15 @@ impl PlanResolver<'_> {
                     return Err(error.into());
                 };
                 match relation_provider.resolve_relation(candidate_name) {
-                    LakeRelationResolution::Unrecognized => return Err(error.into()),
+                    LakeRelationResolution::Unrecognized => {
+                        if let Some(target) = self
+                            .resolve_direct_lake_path_row_level_target(table, state)
+                            .await?
+                        {
+                            return Ok(target);
+                        }
+                        return Err(error.into());
+                    }
                     LakeRelationResolution::Unsupported { reason } => {
                         return Err(PlanError::unsupported(reason));
                     }
@@ -218,7 +242,15 @@ impl PlanResolver<'_> {
                     },
                 }
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                if let Some(target) = self
+                    .resolve_direct_lake_path_row_level_target(table, state)
+                    .await?
+                {
+                    return Ok(target);
+                }
+                return Err(error.into());
+            }
         };
         let (status, resolved) = lookup.as_ref();
         match &status.kind {

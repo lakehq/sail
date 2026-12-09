@@ -12,8 +12,8 @@ use std::sync::Arc;
 use chrono::{DateTime, TimeZone, Utc};
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Float16Array, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, StructArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array,
+    Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
 };
 use datafusion::arrow::compute::{CastOptions, cast, cast_with_options};
 use datafusion::arrow::datatypes::{
@@ -34,6 +34,33 @@ pub(crate) type F16 = <Float16Type as ArrowPrimitiveType>::Native;
 pub(crate) const CANONICAL_F16_NAN_BITS: u16 = 0x7e00;
 pub(crate) const CANONICAL_F32_NAN_BITS: u32 = 0x7fc0_0000;
 pub(crate) const CANONICAL_F64_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+
+#[inline]
+pub(crate) fn canonicalize_nan_f16(v: F16) -> F16 {
+    if v.is_nan() {
+        F16::from_bits(CANONICAL_F16_NAN_BITS)
+    } else {
+        v
+    }
+}
+
+#[inline]
+pub(crate) fn canonicalize_nan_f32(v: f32) -> f32 {
+    if v.is_nan() {
+        f32::from_bits(CANONICAL_F32_NAN_BITS)
+    } else {
+        v
+    }
+}
+
+#[inline]
+pub(crate) fn canonicalize_nan_f64(v: f64) -> f64 {
+    if v.is_nan() {
+        f64::from_bits(CANONICAL_F64_NAN_BITS)
+    } else {
+        v
+    }
+}
 
 #[inline]
 pub(crate) fn canonicalize_f16(v: F16) -> F16 {
@@ -79,90 +106,54 @@ pub(crate) fn format_delta_non_finite_float(v: f64) -> &'static str {
     }
 }
 
-fn parse_delta_float_str_f64(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim();
+#[derive(Clone, Copy)]
+enum NonFiniteFloat {
+    Nan,
+    PosInf,
+    NegInf,
+}
+
+fn classify_non_finite_float_str(trimmed: &str) -> Option<NonFiniteFloat> {
     if trimmed.eq_ignore_ascii_case("nan")
         || trimmed.eq_ignore_ascii_case("+nan")
         || trimmed.eq_ignore_ascii_case("-nan")
     {
-        return Some(f64::from_bits(CANONICAL_F64_NAN_BITS));
-    }
-    if trimmed.eq_ignore_ascii_case("infinity")
+        Some(NonFiniteFloat::Nan)
+    } else if trimmed.eq_ignore_ascii_case("infinity")
         || trimmed.eq_ignore_ascii_case("+infinity")
         || trimmed.eq_ignore_ascii_case("inf")
         || trimmed.eq_ignore_ascii_case("+inf")
     {
-        return Some(f64::INFINITY);
+        Some(NonFiniteFloat::PosInf)
+    } else if trimmed.eq_ignore_ascii_case("-infinity") || trimmed.eq_ignore_ascii_case("-inf") {
+        Some(NonFiniteFloat::NegInf)
+    } else {
+        None
     }
-    if trimmed.eq_ignore_ascii_case("-infinity") || trimmed.eq_ignore_ascii_case("-inf") {
-        return Some(f64::NEG_INFINITY);
+}
+
+fn parse_delta_float_str_f64(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    match classify_non_finite_float_str(trimmed) {
+        Some(NonFiniteFloat::Nan) => Some(f64::from_bits(CANONICAL_F64_NAN_BITS)),
+        Some(NonFiniteFloat::PosInf) => Some(f64::INFINITY),
+        Some(NonFiniteFloat::NegInf) => Some(f64::NEG_INFINITY),
+        None => trimmed.parse::<f64>().ok().map(canonicalize_nan_f64),
     }
-    trimmed.parse::<f64>().ok().map(canonicalize_f64)
 }
 
 fn parse_delta_float_str_f32(raw: &str) -> Option<f32> {
     let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("nan")
-        || trimmed.eq_ignore_ascii_case("+nan")
-        || trimmed.eq_ignore_ascii_case("-nan")
-    {
-        return Some(f32::from_bits(CANONICAL_F32_NAN_BITS));
+    match classify_non_finite_float_str(trimmed) {
+        Some(NonFiniteFloat::Nan) => Some(f32::from_bits(CANONICAL_F32_NAN_BITS)),
+        Some(NonFiniteFloat::PosInf) => Some(f32::INFINITY),
+        Some(NonFiniteFloat::NegInf) => Some(f32::NEG_INFINITY),
+        None => trimmed.parse::<f32>().ok().map(canonicalize_nan_f32),
     }
-    if trimmed.eq_ignore_ascii_case("infinity")
-        || trimmed.eq_ignore_ascii_case("+infinity")
-        || trimmed.eq_ignore_ascii_case("inf")
-        || trimmed.eq_ignore_ascii_case("+inf")
-    {
-        return Some(f32::INFINITY);
-    }
-    if trimmed.eq_ignore_ascii_case("-infinity") || trimmed.eq_ignore_ascii_case("-inf") {
-        return Some(f32::NEG_INFINITY);
-    }
-    trimmed.parse::<f32>().ok().map(canonicalize_f32)
 }
 
 fn parse_delta_float_str_f16(raw: &str) -> Option<F16> {
-    parse_delta_float_str_f32(raw).map(|v| canonicalize_f16(F16::from_f32(v)))
-}
-
-fn is_arrow_struct_bound_eligible(dt: &ArrowDataType) -> bool {
-    if is_binary_like_arrow_type(dt) {
-        return false;
-    }
-    match dt {
-        ArrowDataType::Int8
-        | ArrowDataType::Int16
-        | ArrowDataType::Int32
-        | ArrowDataType::Int64
-        | ArrowDataType::UInt8
-        | ArrowDataType::UInt16
-        | ArrowDataType::UInt32
-        | ArrowDataType::UInt64
-        | ArrowDataType::Float16
-        | ArrowDataType::Float32
-        | ArrowDataType::Float64
-        | ArrowDataType::Decimal32(_, _)
-        | ArrowDataType::Decimal64(_, _)
-        | ArrowDataType::Decimal128(_, _)
-        | ArrowDataType::Decimal256(_, _)
-        | ArrowDataType::Date32
-        | ArrowDataType::Date64
-        | ArrowDataType::Timestamp(_, _)
-        | ArrowDataType::Utf8
-        | ArrowDataType::LargeUtf8
-        | ArrowDataType::Utf8View => true,
-        ArrowDataType::Dictionary(_, value_type) => is_arrow_struct_bound_eligible(value_type),
-        ArrowDataType::RunEndEncoded(_, values_field) => {
-            is_arrow_struct_bound_eligible(values_field.data_type())
-        }
-        ArrowDataType::Struct(fields) => {
-            !fields.is_empty()
-                && fields
-                    .iter()
-                    .all(|field| is_arrow_struct_bound_eligible(field.data_type()))
-        }
-        _ => false,
-    }
+    parse_delta_float_str_f32(raw).map(|v| canonicalize_nan_f16(F16::from_f32(v)))
 }
 
 pub const NULL_PARTITION_VALUE_DATA_PATH: &str = "__HIVE_DEFAULT_PARTITION__";
@@ -257,7 +248,7 @@ impl ScalarConverter {
                 typed_array!(Float16Array, |value: &StatValue| match value {
                     StatValue::Number(value) => value
                         .as_f64()
-                        .map(|v| canonicalize_f16(F16::from_f32(v as f32))),
+                        .map(|v| canonicalize_nan_f16(F16::from_f32(v as f32))),
                     StatValue::ExactNumber(value) => parse_delta_float_str_f16(value.get()),
                     StatValue::String(value) => parse_delta_float_str_f16(value),
                     _ => None,
@@ -265,14 +256,16 @@ impl ScalarConverter {
             }
             ArrowDataType::Float32 => {
                 typed_array!(Float32Array, |value: &StatValue| match value {
-                    StatValue::Number(value) => value.as_f64().map(|v| canonicalize_f32(v as f32)),
+                    StatValue::Number(value) => {
+                        value.as_f64().map(|v| canonicalize_nan_f32(v as f32))
+                    }
                     StatValue::ExactNumber(value) => parse_delta_float_str_f32(value.get()),
                     StatValue::String(value) => parse_delta_float_str_f32(value),
                     _ => None,
                 })
             }
             ArrowDataType::Float64 => typed_array!(Float64Array, |value: &StatValue| match value {
-                StatValue::Number(value) => value.as_f64().map(canonicalize_f64),
+                StatValue::Number(value) => value.as_f64().map(canonicalize_nan_f64),
                 StatValue::ExactNumber(value) => parse_delta_float_str_f64(value.get()),
                 StatValue::String(value) => parse_delta_float_str_f64(value),
                 _ => None,
@@ -320,32 +313,7 @@ impl ScalarConverter {
             (ColumnValueStat::Value(value), _) => {
                 Self::stat_value_to_arrow_scalar_value(value, field_dt)
             }
-            (ColumnValueStat::Column(values), ArrowDataType::Struct(fields)) => {
-                if !is_arrow_struct_bound_eligible(field_dt) {
-                    return Ok(None);
-                }
-                let mut arrays = Vec::with_capacity(fields.len());
-                for field in fields {
-                    let scalar = match values.get(field.name()) {
-                        Some(value) => match Self::column_value_stat_to_arrow_scalar_value(
-                            value,
-                            field.data_type(),
-                        )? {
-                            Some(scalar) if !scalar.is_null() => scalar,
-                            _ if field.is_nullable() => return Ok(None),
-                            _ => ScalarValue::try_new_null(field.data_type())?,
-                        },
-                        None if field.is_nullable() => return Ok(None),
-                        None => ScalarValue::try_new_null(field.data_type())?,
-                    };
-                    arrays.push(scalar.to_array_of_size(1)?);
-                }
-                // Missing statistics on a required child violate its non-null constraint.
-                // Return an error so scan planning can discard this unusable bound.
-                Ok(Some(ScalarValue::Struct(Arc::new(
-                    StructArray::try_new_with_length(fields.clone(), arrays, None, 1)?,
-                ))))
-            }
+            (ColumnValueStat::Column(_), ArrowDataType::Struct(_)) => Ok(None),
             _ => Ok(None),
         }
     }
@@ -447,13 +415,13 @@ impl ScalarConverter {
             ArrowDataType::UInt64 => value.as_u64().map(|v| ScalarValue::UInt64(Some(v))),
             ArrowDataType::Float16 => value
                 .as_f64()
-                .map(|v| ScalarValue::Float16(Some(canonicalize_f16(F16::from_f32(v as f32))))),
+                .map(|v| ScalarValue::Float16(Some(canonicalize_nan_f16(F16::from_f32(v as f32))))),
             ArrowDataType::Float32 => value
                 .as_f64()
-                .map(|v| ScalarValue::Float32(Some(canonicalize_f32(v as f32)))),
+                .map(|v| ScalarValue::Float32(Some(canonicalize_nan_f32(v as f32)))),
             ArrowDataType::Float64 => value
                 .as_f64()
-                .map(|v| ScalarValue::Float64(Some(canonicalize_f64(v)))),
+                .map(|v| ScalarValue::Float64(Some(canonicalize_nan_f64(v)))),
             _ => None,
         };
 
@@ -568,21 +536,21 @@ impl ScalarExt for ScalarValue {
                 if !v.is_finite() {
                     Cow::Borrowed(format_delta_non_finite_float(f64::from(v.to_f32())))
                 } else {
-                    Cow::Owned(canonicalize_f16(*v).to_string())
+                    Cow::Owned(canonicalize_nan_f16(*v).to_string())
                 }
             }
             ScalarValue::Float32(Some(v)) => {
                 if !v.is_finite() {
                     Cow::Borrowed(format_delta_non_finite_float(f64::from(*v)))
                 } else {
-                    Cow::Owned(canonicalize_f32(*v).to_string())
+                    Cow::Owned(canonicalize_nan_f32(*v).to_string())
                 }
             }
             ScalarValue::Float64(Some(v)) => {
                 if !v.is_finite() {
                     Cow::Borrowed(format_delta_non_finite_float(*v))
                 } else {
-                    Cow::Owned(canonicalize_f64(*v).to_string())
+                    Cow::Owned(canonicalize_nan_f64(*v).to_string())
                 }
             }
             ScalarValue::Boolean(Some(v)) => Cow::Owned(v.to_string()),
@@ -796,7 +764,7 @@ fn number_from_f64(value: f64) -> Value {
     if !value.is_finite() {
         return Value::String(format_delta_non_finite_float(value).to_string());
     }
-    let normalized = canonicalize_f64(value);
+    let normalized = canonicalize_nan_f64(value);
     serde_json::Number::from_f64(normalized)
         .map(Value::Number)
         .unwrap_or_else(|| Value::String(format_delta_non_finite_float(normalized).to_string()))
@@ -867,12 +835,13 @@ mod tests {
             .into(),
         );
         let stats = crate::spec::ColumnValueStat::Column(Default::default());
-        assert!(
+        assert_eq!(
             super::ScalarConverter::column_value_stat_to_arrow_scalar_value(
                 &stats,
                 &required_int_struct,
             )
-            .is_err()
+            .ok(),
+            Some(None)
         );
 
         let binary_struct = ArrowDataType::Struct(

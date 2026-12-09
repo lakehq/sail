@@ -196,9 +196,7 @@ impl ScalarUDFImpl for ArrayFromValues {
                         DataType::FixedSizeBinary(16)
                             | DataType::Interval(arrow::datatypes::IntervalUnit::YearMonth)
                             | DataType::Duration(arrow::datatypes::TimeUnit::Microsecond)
-                    ) || sail_common_datafusion::variant::is_marked_variant_storage_type(
-                        &new_type,
-                    ))
+                    ) || sail_common_datafusion::variant::is_variant_storage_type(&new_type))
                 {
                     DataType::Null
                 } else {

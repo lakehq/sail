@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::{
-    DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType, Field, Fields, IntervalUnit, TimeUnit,
+    DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType, Field, Fields, IntervalUnit, Schema,
+    TimeUnit,
 };
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::provider::CreateTableColumnOptions;
@@ -13,8 +14,11 @@ use sail_common::spec::{
     SAIL_MAP_VALUE_FIELD_NAME, SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY,
     SPARK_METADATA_JSON_KEY, SparkIntervalMetadata,
 };
+use sail_common::utils::string::delta_col_key;
 use sail_common_datafusion::catalog::CatalogPartitionField;
-use sail_common_datafusion::uuid::is_uuid_field;
+use sail_common_datafusion::catalog::delta::{
+    normalize_delta_arrow_field, validate_no_duplicate_delta_arrow_fields,
+};
 use sail_common_datafusion::variant::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
     VARIANT_METADATA_FIELD_NAME, VARIANT_VALUE_FIELD_NAME, VariantType, is_binary_variant_field,
@@ -143,69 +147,10 @@ pub(crate) fn normalize_unity_delta_column_type(
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect::<HashMap<_, _>>(),
     );
-    normalize_unity_delta_field(&field).data_type().clone()
+    normalize_delta_arrow_field(&field).data_type().clone()
 }
 
-fn normalize_unity_delta_field(field: &Field) -> Field {
-    if let DataType::Dictionary(_, value_type) = field.data_type() {
-        let unwrapped = field.clone().with_data_type((**value_type).clone());
-        return normalize_unity_delta_field(&unwrapped);
-    }
-    if is_variant_type_with_metadata(
-        field.data_type(),
-        field
-            .metadata()
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str())),
-    ) {
-        return with_variant_extension_if_marked_storage(field.clone());
-    }
-    let normalized_type = match field.data_type() {
-        DataType::Timestamp(_, Some(_)) => {
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
-        }
-        DataType::Timestamp(
-            TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Nanosecond,
-            None,
-        ) => DataType::Timestamp(TimeUnit::Microsecond, None),
-        DataType::Date64 => DataType::Date32,
-        DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
-        DataType::LargeBinary | DataType::BinaryView => DataType::Binary,
-        DataType::FixedSizeBinary(_) if !is_uuid_field(field) => DataType::Binary,
-        DataType::UInt8 => DataType::Int16,
-        DataType::UInt16 => DataType::Int32,
-        DataType::UInt32 => DataType::Int64,
-        DataType::UInt64 => DataType::Decimal128(20, 0),
-        DataType::List(elem)
-        | DataType::LargeList(elem)
-        | DataType::FixedSizeList(elem, _)
-        | DataType::ListView(elem)
-        | DataType::LargeListView(elem) => {
-            DataType::List(Arc::new(normalize_unity_delta_field(elem.as_ref())))
-        }
-        DataType::Map(entries, sorted) => DataType::Map(
-            Arc::new(normalize_unity_delta_field(entries.as_ref())),
-            *sorted,
-        ),
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| Arc::new(normalize_unity_delta_field(f.as_ref())))
-                .collect::<Fields>(),
-        ),
-        other => other.clone(),
-    };
-    if &normalized_type != field.data_type() {
-        field.clone().with_data_type(normalized_type)
-    } else {
-        field.clone()
-    }
-}
-
-fn reject_delta_unsupported_types_and_duplicate_fields(
-    data_type: &DataType,
-    is_variant: bool,
-) -> CatalogResult<()> {
+fn reject_delta_unsupported_types(data_type: &DataType, is_variant: bool) -> CatalogResult<()> {
     if is_variant {
         return Ok(());
     }
@@ -221,23 +166,15 @@ fn reject_delta_unsupported_types_and_duplicate_fields(
         | DataType::FixedSizeList(field, _)
         | DataType::ListView(field)
         | DataType::LargeListView(field)
-        | DataType::Map(field, _) => reject_delta_unsupported_types_and_duplicate_fields(
+        | DataType::Map(field, _)
+        | DataType::RunEndEncoded(_, field) => reject_delta_unsupported_types(
             field.data_type(),
             is_variant_storage_field(field.as_ref()),
         ),
-        DataType::Dictionary(_, value) => {
-            reject_delta_unsupported_types_and_duplicate_fields(value.as_ref(), false)
-        }
+        DataType::Dictionary(_, value) => reject_delta_unsupported_types(value.as_ref(), false),
         DataType::Struct(fields) => {
-            let mut seen = HashSet::with_capacity(fields.len());
             for field in fields.iter() {
-                if !seen.insert(field.name().to_lowercase()) {
-                    return Err(CatalogError::InvalidArgument(format!(
-                        "[DELTA_DUPLICATE_COLUMNS_FOUND] Found duplicate column(s): {}",
-                        field.name()
-                    )));
-                }
-                reject_delta_unsupported_types_and_duplicate_fields(
+                reject_delta_unsupported_types(
                     field.data_type(),
                     is_variant_storage_field(field.as_ref()),
                 )?;
@@ -251,41 +188,48 @@ fn reject_delta_unsupported_types_and_duplicate_fields(
 fn validate_non_empty_physical_delta_type(
     data_type: &DataType,
     is_variant: bool,
-) -> CatalogResult<bool> {
+) -> CatalogResult<()> {
     if is_variant {
-        return Ok(true);
+        return Ok(());
     }
     match data_type {
-        DataType::Null => Ok(false),
         DataType::Struct(fields) => {
-            let mut has_physical = false;
-            for field in fields.iter() {
-                if validate_non_empty_physical_delta_type(
-                    field.data_type(),
-                    is_variant_storage_field(field.as_ref()),
-                )? {
-                    has_physical = true;
-                }
-            }
-            if !has_physical {
+            if fields.is_empty() {
                 return Err(CatalogError::InvalidArgument(
                     "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA] Cannot write Delta table with an empty \
-                     struct or a struct containing only VOID fields"
+                     struct"
                         .to_string(),
                 ));
             }
-            Ok(true)
+            for field in fields.iter() {
+                validate_non_empty_physical_delta_type(
+                    field.data_type(),
+                    is_variant_storage_field(field.as_ref()),
+                )?;
+            }
+            Ok(())
         }
         DataType::List(field)
         | DataType::LargeList(field)
         | DataType::FixedSizeList(field, _)
         | DataType::ListView(field)
-        | DataType::LargeListView(field) => validate_non_empty_physical_delta_type(
+        | DataType::LargeListView(field)
+        | DataType::RunEndEncoded(_, field) => validate_non_empty_physical_delta_type(
             field.data_type(),
             is_variant_storage_field(field.as_ref()),
         ),
+        DataType::Dictionary(_, value) => {
+            validate_non_empty_physical_delta_type(value.as_ref(), false)
+        }
         DataType::Map(entries, _) => {
             if let DataType::Struct(fields) = entries.data_type() {
+                if fields.is_empty() {
+                    return Err(CatalogError::InvalidArgument(
+                        "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA] Cannot write Delta table with an empty \
+                         struct"
+                            .to_string(),
+                    ));
+                }
                 for field in fields.iter() {
                     validate_non_empty_physical_delta_type(
                         field.data_type(),
@@ -293,35 +237,27 @@ fn validate_non_empty_physical_delta_type(
                     )?;
                 }
             }
-            Ok(true)
+            Ok(())
         }
-        _ => Ok(true),
+        _ => Ok(()),
     }
 }
 
 /// Validates a Unity Catalog Delta table schema upfront before allocating staging tables
-/// or writing data files (`PR4-COLD-01`).
+/// or writing data files.
 pub(crate) fn validate_unity_delta_schema(
     columns: &[CreateTableColumnOptions],
     partition_by: &[CatalogPartitionField],
     is_write_precondition: bool,
 ) -> CatalogResult<()> {
-    let mut seen_top = HashSet::with_capacity(columns.len());
-    let partition_lower: HashSet<String> = partition_by
+    let partition_keys: HashSet<String> = partition_by
         .iter()
-        .map(|p| p.column.trim().to_lowercase())
+        .map(|p| delta_col_key(p.column.trim()))
         .collect();
+    let mut normalized_fields = Vec::with_capacity(columns.len());
     let mut non_partition_physical_cols = 0usize;
 
     for column in columns {
-        let folded_name = column.name.trim().to_lowercase();
-        if !seen_top.insert(folded_name.clone()) {
-            return Err(CatalogError::InvalidArgument(format!(
-                "[DELTA_DUPLICATE_COLUMNS_FOUND] Found duplicate column(s): {}",
-                column.name
-            )));
-        }
-
         let raw_field = Field::new(&column.name, column.data_type.clone(), column.nullable)
             .with_metadata(
                 column
@@ -330,7 +266,19 @@ pub(crate) fn validate_unity_delta_schema(
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect::<HashMap<_, _>>(),
             );
-        let normalized_field = normalize_unity_delta_field(&raw_field);
+        let normalized_field = normalize_delta_arrow_field(&raw_field);
+        normalized_fields.push(normalized_field);
+    }
+
+    if let Err(dup_col) =
+        validate_no_duplicate_delta_arrow_fields(&Schema::new(normalized_fields.clone()))
+    {
+        return Err(CatalogError::InvalidArgument(format!(
+            "[DELTA_DUPLICATE_COLUMNS_FOUND] Found duplicate column(s): {dup_col}"
+        )));
+    }
+
+    for normalized_field in &normalized_fields {
         let normalized_dt = normalized_field.data_type();
         let top_is_variant = is_variant_type_with_metadata(
             normalized_dt,
@@ -339,7 +287,7 @@ pub(crate) fn validate_unity_delta_schema(
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str())),
         );
-        reject_delta_unsupported_types_and_duplicate_fields(normalized_dt, top_is_variant)?;
+        reject_delta_unsupported_types(normalized_dt, top_is_variant)?;
         validate_unity_column_type(
             normalized_dt,
             normalized_field
@@ -348,11 +296,10 @@ pub(crate) fn validate_unity_delta_schema(
                 .map(|(k, v)| (k.as_str(), v.as_str())),
         )?;
 
-        let is_partition = partition_lower.contains(&folded_name);
+        let is_partition = partition_keys.contains(&delta_col_key(normalized_field.name().trim()));
         if is_write_precondition {
-            let has_physical =
-                validate_non_empty_physical_delta_type(normalized_dt, top_is_variant)?;
-            if !is_partition && has_physical {
+            validate_non_empty_physical_delta_type(normalized_dt, top_is_variant)?;
+            if !is_partition {
                 non_partition_physical_cols = non_partition_physical_cols.saturating_add(1);
             }
         }

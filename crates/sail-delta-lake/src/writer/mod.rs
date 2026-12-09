@@ -10,12 +10,14 @@ mod partitioning;
 mod stats;
 pub(crate) mod variant_shredding;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, Float16Array, Float32Array, Float64Array, RecordBatch, StructArray,
 };
+use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
     DataType, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
@@ -474,14 +476,22 @@ impl PartitionWriter {
     }
 
     async fn write_physical_batch(&mut self, batch: &RecordBatch) -> Result<(), DeltaTableError> {
-        let (batch, void_null_paths) = strip_null_type_from_batch(batch)?;
-        if self.arrow_writer.is_none() {
-            self.physical_file_schema = batch.schema();
-            self.void_null_paths = void_null_paths;
-            self.reset_writer()?;
+        let batch: Cow<'_, RecordBatch> = if self.arrow_writer.is_some()
+            && self.void_null_paths.is_empty()
+            && !schema_has_null_type(batch.schema().as_ref())
+        {
+            Cow::Borrowed(batch)
         } else {
-            self.void_null_paths = void_null_paths;
-        }
+            let (stripped, void_null_paths) = strip_null_type_from_batch(batch)?;
+            if self.arrow_writer.is_none() {
+                self.physical_file_schema = stripped.schema();
+                self.void_null_paths = void_null_paths;
+                self.reset_writer()?;
+            } else {
+                self.void_null_paths = void_null_paths;
+            }
+            Cow::Owned(stripped)
+        };
 
         if batch.schema() != self.physical_file_schema {
             return Err(DeltaTableError::generic(format!(
@@ -517,9 +527,14 @@ impl PartitionWriter {
     }
 
     fn accumulate_float_bounds(&mut self, batch: &RecordBatch) -> DeltaResult<()> {
+        let mut path = Vec::new();
         for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+            if !data_type_has_float_leaf(field.data_type()) {
+                continue;
+            }
             let in_variant = self.stats_excluded_columns.contains(field.name());
-            let mut path = vec![field.name().clone()];
+            path.clear();
+            path.push(field.name().clone());
             self.accumulate_column_float_bounds(
                 field.data_type(),
                 column,
@@ -536,7 +551,7 @@ impl PartitionWriter {
         data_type: &DataType,
         column: &ArrayRef,
         path: &mut Vec<String>,
-        ancestor_nulls: Option<&[bool]>,
+        ancestor_nulls: Option<&NullBuffer>,
         in_variant: bool,
     ) -> DeltaResult<()> {
         match data_type {
@@ -550,129 +565,93 @@ impl PartitionWriter {
                             path.join(".")
                         ))
                     })?;
-                let effective_nulls = (0..values.len())
-                    .map(|index| {
-                        ancestor_nulls
-                            .and_then(|nulls| nulls.get(index))
-                            .copied()
-                            .unwrap_or(false)
-                            || values.is_null(index)
-                    })
-                    .collect::<Vec<_>>();
+                let effective_nulls = NullBuffer::union(ancestor_nulls, values.nulls());
                 let variant_value_col = if in_variant {
                     values.column_by_name("value")
                 } else {
                     None
                 };
                 for (index, field) in fields.iter().enumerate() {
+                    if !data_type_has_float_leaf(field.data_type()) {
+                        continue;
+                    }
                     let child_nulls_for_typed_value;
-                    let child_nulls: &[bool] = if in_variant
+                    let child_nulls = if in_variant
                         && field.name() == "typed_value"
                         && let Some(val_col) = variant_value_col
                     {
-                        child_nulls_for_typed_value = (0..values.len())
-                            .map(|row| {
-                                effective_nulls.get(row).copied().unwrap_or(true)
-                                    || val_col.is_valid(row)
-                            })
-                            .collect::<Vec<_>>();
-                        &child_nulls_for_typed_value
+                        child_nulls_for_typed_value =
+                            NullBuffer::from_iter((0..values.len()).map(|row| {
+                                effective_nulls.as_ref().is_none_or(|n| n.is_valid(row))
+                                    && val_col.is_null(row)
+                            }));
+                        Some(&child_nulls_for_typed_value)
                     } else {
-                        &effective_nulls
+                        effective_nulls.as_ref()
                     };
                     path.push(field.name().clone());
                     self.accumulate_column_float_bounds(
                         field.data_type(),
                         values.column(index),
                         path,
-                        Some(child_nulls),
+                        child_nulls,
                         in_variant,
                     )?;
                     path.pop();
                 }
             }
-            DataType::Float16 => {
-                let arr = column
-                    .as_any()
-                    .downcast_ref::<Float16Array>()
-                    .ok_or_else(|| {
-                        DeltaTableError::generic(format!(
-                            "expected Float16Array for path {}",
-                            path.join(".")
-                        ))
-                    })?;
-                let mut slot = self
-                    .float_bounds
-                    .get(&ColumnName::new(path.iter().cloned()))
-                    .copied();
-                for row in 0..arr.len() {
-                    let masked = ancestor_nulls
-                        .and_then(|nulls| nulls.get(row))
-                        .copied()
-                        .unwrap_or(false);
-                    if !masked && arr.is_valid(row) {
-                        FloatStatBounds::observe_f32(&mut slot, arr.value(row).to_f32());
+            DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+                let col_name = ColumnName::new(path.iter().cloned());
+                let mut slot = self.float_bounds.get(&col_name).copied();
+                macro_rules! observe_float_array {
+                    ($arr_ty:ty, $label:literal, $observe:ident, $conv:expr) => {{
+                        let arr = column.as_any().downcast_ref::<$arr_ty>().ok_or_else(|| {
+                            DeltaTableError::generic(format!(
+                                "expected {} for path {}",
+                                $label,
+                                path.join(".")
+                            ))
+                        })?;
+                        if ancestor_nulls.is_none_or(|n| n.null_count() == 0)
+                            && arr.null_count() == 0
+                        {
+                            for &raw in arr.values() {
+                                FloatStatBounds::$observe(&mut slot, ($conv)(raw));
+                            }
+                        } else {
+                            for row in 0..arr.len() {
+                                if ancestor_nulls.is_none_or(|n| n.is_valid(row))
+                                    && arr.is_valid(row)
+                                {
+                                    FloatStatBounds::$observe(&mut slot, ($conv)(arr.value(row)));
+                                }
+                            }
+                        }
+                    }};
+                }
+                match data_type {
+                    DataType::Float16 => {
+                        observe_float_array!(
+                            Float16Array,
+                            "Float16Array",
+                            observe_f32,
+                            |v: crate::conversion::scalar::F16| v.to_f32()
+                        );
                     }
+                    DataType::Float32 => {
+                        observe_float_array!(Float32Array, "Float32Array", observe_f32, |v: f32| v);
+                    }
+                    DataType::Float64 => {
+                        observe_float_array!(Float64Array, "Float64Array", observe_f64, |v: f64| v);
+                    }
+                    _ => {}
                 }
                 if let Some(bounds) = slot {
-                    self.float_bounds
-                        .insert(ColumnName::new(path.iter().cloned()), bounds);
-                }
-            }
-            DataType::Float32 => {
-                let arr = column
-                    .as_any()
-                    .downcast_ref::<Float32Array>()
-                    .ok_or_else(|| {
-                        DeltaTableError::generic(format!(
-                            "expected Float32Array for path {}",
-                            path.join(".")
-                        ))
-                    })?;
-                let mut slot = self
-                    .float_bounds
-                    .get(&ColumnName::new(path.iter().cloned()))
-                    .copied();
-                for row in 0..arr.len() {
-                    let masked = ancestor_nulls
-                        .and_then(|nulls| nulls.get(row))
-                        .copied()
-                        .unwrap_or(false);
-                    if !masked && arr.is_valid(row) {
-                        FloatStatBounds::observe_f32(&mut slot, arr.value(row));
+                    if let Some(existing) = self.float_bounds.get_mut(&col_name) {
+                        *existing = bounds;
+                    } else {
+                        self.float_bounds.insert(col_name, bounds);
                     }
-                }
-                if let Some(bounds) = slot {
-                    self.float_bounds
-                        .insert(ColumnName::new(path.iter().cloned()), bounds);
-                }
-            }
-            DataType::Float64 => {
-                let arr = column
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .ok_or_else(|| {
-                        DeltaTableError::generic(format!(
-                            "expected Float64Array for path {}",
-                            path.join(".")
-                        ))
-                    })?;
-                let mut slot = self
-                    .float_bounds
-                    .get(&ColumnName::new(path.iter().cloned()))
-                    .copied();
-                for row in 0..arr.len() {
-                    let masked = ancestor_nulls
-                        .and_then(|nulls| nulls.get(row))
-                        .copied()
-                        .unwrap_or(false);
-                    if !masked && arr.is_valid(row) {
-                        FloatStatBounds::observe_f64(&mut slot, arr.value(row));
-                    }
-                }
-                if let Some(bounds) = slot {
-                    self.float_bounds
-                        .insert(ColumnName::new(path.iter().cloned()), bounds);
                 }
             }
             DataType::Dictionary(_, value_type) => {
@@ -992,6 +971,20 @@ fn record_batch_without_partitions_projected(
 
     RecordBatch::try_new(file_schema, projected.columns().to_vec())
         .map_err(|e| DeltaTableError::generic(format!("Failed to build record batch: {e}")))
+}
+
+fn data_type_has_float_leaf(dt: &DataType) -> bool {
+    match dt {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| data_type_has_float_leaf(field.data_type())),
+        DataType::Dictionary(_, inner) => unpacked_float_leaf_type(inner).is_some(),
+        DataType::RunEndEncoded(_, values_field) => {
+            unpacked_float_leaf_type(values_field.data_type()).is_some()
+        }
+        _ => false,
+    }
 }
 
 fn unpacked_float_leaf_type(dt: &DataType) -> Option<DataType> {

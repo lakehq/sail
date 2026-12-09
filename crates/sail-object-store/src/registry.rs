@@ -18,10 +18,12 @@ use object_store::memory::InMemory;
 use object_store::multipart::MultipartStore;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreScheme};
+use percent_encoding::percent_decode_str;
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::{
-    canonical_azure_authority, canonical_storage_key, canonical_storage_scheme,
-    is_path_style_https_cloud_host, normalize_public_azure_endpoint_host,
+    CloudBackendKind, canonical_azure_authority, canonical_storage_key, canonical_storage_scheme,
+    classify_cloud_storage_url, is_path_style_https_cloud_host,
+    normalize_public_azure_endpoint_host,
 };
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use tokio::runtime::Handle;
@@ -551,17 +553,30 @@ fn get_dynamic_object_store(url: &Url) -> object_store::Result<StoreWithMultipar
             without_multipart(HuggingFaceObjectStore::try_new()?)
         }
         "oss" => lazy_s3_store(url.clone()),
-        scheme
-            if matches!(scheme, "http" | "https")
-                && url.host_str().is_some_and(is_path_style_https_cloud_host) =>
-        {
-            let mut base_host_url = url.clone();
-            base_host_url.set_query(None);
-            base_host_url.set_fragment(None);
-            base_host_url.set_path("/");
-            with_multipart(PathStyleCloudObjectStore::new(base_host_url))
+        scheme if matches!(scheme, "http" | "https") => {
+            if url.host_str().is_some_and(is_path_style_https_cloud_host) {
+                let mut base_host_url = url.clone();
+                base_host_url.set_query(None);
+                base_host_url.set_fragment(None);
+                base_host_url.set_path("/");
+                with_multipart(PathStyleCloudObjectStore::new(base_host_url))
+            } else {
+                let base_url = store_base_url(url);
+                match classify_cloud_storage_url(&base_url) {
+                    Some(CloudBackendKind::S3) => lazy_s3_store(base_url),
+                    Some(CloudBackendKind::Azure) => lazy_azure_store(base_url),
+                    Some(CloudBackendKind::Gcs) => lazy_gcs_store(base_url),
+                    None => {
+                        let base = base_url[..url::Position::BeforePath].to_string();
+                        let store = LazyObjectStore::new(move || {
+                            let base = base.clone();
+                            async move { get_http_object_store(base).await }
+                        });
+                        without_multipart(store)
+                    }
+                }
+            }
         }
-        _ if is_aliyun_oss_url(url) => lazy_s3_store(url.clone()),
         _ => {
             let normalized = canonical_object_store_url(url).unwrap_or_else(|| url.clone());
             let base_url = store_base_url(&normalized);
@@ -594,6 +609,7 @@ fn get_dynamic_object_store(url: &Url) -> object_store::Result<StoreWithMultipar
     Ok((Arc::new(LoggingObjectStore::new(store)), multipart))
 }
 
+#[cfg(test)]
 fn is_aliyun_oss_url(url: &Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
         return false;
@@ -671,12 +687,157 @@ pub(crate) fn normalize_gcs_builder_url(url: &Url) -> object_store::Result<Strin
         .to_string())
 }
 
+/// Configures [`MicrosoftAzureBuilder`] from `url`, handling Sovereign Azure clouds
+/// (`*.core.usgovcloudapi.net`, `*.core.chinacloudapi.cn`), 6-label Fabric private-link hosts,
+/// `http://` endpoints, custom `:port` authorities, and percent-encoded container segments
+/// without double-encoding.
+pub(crate) fn configure_azure_builder_url(
+    mut builder: MicrosoftAzureBuilder,
+    url: &Url,
+    has_env_endpoint: bool,
+) -> object_store::Result<MicrosoftAzureBuilder> {
+    let parse_azure_host_details = |lower_host: &str,
+                                    scheme: &str,
+                                    port: Option<u16>|
+     -> Option<(String, String, bool, bool)> {
+        let port_suffix = port.map(|p| format!(":{p}")).unwrap_or_default();
+        let labels: Vec<&str> = lower_host.split('.').collect();
+        match labels.as_slice() {
+            ["onelake", "fabric", "microsoft", "com"] => Some((
+                "onelake".to_string(),
+                format!("{scheme}://onelake.blob.fabric.microsoft.com{port_suffix}"),
+                true,
+                false,
+            )),
+            [acct, "dfs" | "blob", "core", "windows", "net"] if !acct.is_empty() => Some((
+                (*acct).to_string(),
+                format!("{scheme}://{acct}.blob.core.windows.net{port_suffix}"),
+                false,
+                false,
+            )),
+            [acct, "dfs" | "blob", "core", "usgovcloudapi", "net"] if !acct.is_empty() => Some((
+                (*acct).to_string(),
+                format!("{scheme}://{acct}.blob.core.usgovcloudapi.net{port_suffix}"),
+                false,
+                true,
+            )),
+            [acct, "dfs" | "blob", "core", "chinacloudapi", "cn"] if !acct.is_empty() => Some((
+                (*acct).to_string(),
+                format!("{scheme}://{acct}.blob.core.chinacloudapi.cn{port_suffix}"),
+                false,
+                true,
+            )),
+            [
+                acct,
+                "dfs" | "blob" | "onelake",
+                "fabric",
+                "microsoft",
+                "com",
+            ] if !acct.is_empty() => Some((
+                (*acct).to_string(),
+                format!("{scheme}://{acct}.blob.fabric.microsoft.com{port_suffix}"),
+                true,
+                false,
+            )),
+            [
+                ws,
+                zone,
+                "dfs" | "blob" | "onelake",
+                "fabric",
+                "microsoft",
+                "com",
+            ] if !ws.is_empty() && !zone.is_empty() => Some((
+                (*ws).to_string(),
+                format!("{scheme}://{lower_host}{port_suffix}"),
+                true,
+                false,
+            )),
+            _ => None,
+        }
+    };
+
+    match url.scheme() {
+        "http" | "https" => {
+            let allow_http = url.scheme() == "http";
+            if let Some(host) = url.host_str() {
+                let lower_host = host.to_ascii_lowercase();
+                let raw_container = url
+                    .path_segments()
+                    .into_iter()
+                    .flatten()
+                    .find(|s| !s.is_empty());
+                let decoded_container =
+                    raw_container.map(|c| percent_decode_str(c).decode_utf8_lossy().into_owned());
+                let container_was_encoded = raw_container != decoded_container.as_deref();
+                if let Some((account, endpoint_url, is_fabric, is_sovereign)) =
+                    parse_azure_host_details(&lower_host, url.scheme(), url.port())
+                    && (is_sovereign
+                        || allow_http
+                        || url.port().is_some()
+                        || container_was_encoded
+                        || lower_host.contains(".onelake."))
+                {
+                    builder = builder.with_account(account);
+                    if let Some(container) = decoded_container {
+                        builder = builder.with_container_name(container);
+                    }
+                    if is_fabric {
+                        builder = builder.with_use_fabric_endpoint(true);
+                    }
+                    if allow_http {
+                        builder = builder.with_allow_http(true);
+                    }
+                    if !has_env_endpoint {
+                        builder = builder.with_endpoint(endpoint_url);
+                    }
+                    return Ok(builder);
+                }
+            }
+        }
+        "abfs" | "abfss" | "wasb" | "wasbs" | "az" | "adl" => {
+            let raw_user = url.username();
+            if !raw_user.is_empty()
+                && let Some(host) = url.host_str()
+            {
+                let lower_host = host.to_ascii_lowercase();
+                let decoded_user = percent_decode_str(raw_user).decode_utf8_lossy();
+                let user_was_encoded = decoded_user.as_ref() != raw_user;
+                if let Some((account, endpoint_url, is_fabric, is_sovereign)) =
+                    parse_azure_host_details(&lower_host, "https", url.port())
+                    && (is_sovereign
+                        || url.port().is_some()
+                        || user_was_encoded
+                        || lower_host.contains(".onelake."))
+                {
+                    builder = builder
+                        .with_account(account)
+                        .with_container_name(decoded_user.into_owned());
+                    if is_fabric {
+                        builder = builder.with_use_fabric_endpoint(true);
+                    }
+                    if !has_env_endpoint {
+                        builder = builder.with_endpoint(endpoint_url);
+                    }
+                    return Ok(builder);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let normalized = normalize_azure_builder_url(url);
+    Ok(builder.with_url(normalized.as_str()))
+}
+
 // The following implementations are basic for now just to get preliminary functionality.
 pub async fn get_azure_object_store(url: &Url) -> object_store::Result<MicrosoftAzure> {
-    let normalized = normalize_azure_builder_url(url);
-    MicrosoftAzureBuilder::from_env()
-        .with_url(normalized.as_str())
-        .build()
+    let has_env_endpoint = std::env::vars_os().any(|(k, _)| {
+        k.to_str().is_some_and(|s| {
+            s.eq_ignore_ascii_case("AZURE_STORAGE_ENDPOINT")
+                || s.eq_ignore_ascii_case("AZURE_ENDPOINT")
+        })
+    });
+    configure_azure_builder_url(MicrosoftAzureBuilder::from_env(), url, has_env_endpoint)?.build()
 }
 
 pub async fn get_gcs_object_store(url: &Url) -> object_store::Result<GoogleCloudStorage> {

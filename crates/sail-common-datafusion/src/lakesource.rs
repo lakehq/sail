@@ -156,7 +156,7 @@ fn is_internal_storage_column_metadata_key(key: &str) -> bool {
     )
 }
 
-fn preserve_declared_timestamp_timezone(
+pub fn preserve_declared_timestamp_timezone(
     existing: &DataType,
     inferred: &DataType,
     case_sensitive: bool,
@@ -280,6 +280,36 @@ fn preserve_declared_timestamp_timezone(
                 case_sensitive,
             );
             DataType::FixedSizeList(Arc::new(new_e.as_ref().clone().with_data_type(dt)), *size)
+        }
+        (
+            DataType::List(old_e)
+            | DataType::LargeList(old_e)
+            | DataType::FixedSizeList(old_e, _)
+            | DataType::ListView(old_e)
+            | DataType::LargeListView(old_e),
+            DataType::ListView(new_e),
+        ) if !crate::variant::is_variant_storage_field(new_e) => {
+            let dt = preserve_declared_timestamp_timezone(
+                old_e.data_type(),
+                new_e.data_type(),
+                case_sensitive,
+            );
+            DataType::ListView(Arc::new(new_e.as_ref().clone().with_data_type(dt)))
+        }
+        (
+            DataType::List(old_e)
+            | DataType::LargeList(old_e)
+            | DataType::FixedSizeList(old_e, _)
+            | DataType::ListView(old_e)
+            | DataType::LargeListView(old_e),
+            DataType::LargeListView(new_e),
+        ) if !crate::variant::is_variant_storage_field(new_e) => {
+            let dt = preserve_declared_timestamp_timezone(
+                old_e.data_type(),
+                new_e.data_type(),
+                case_sensitive,
+            );
+            DataType::LargeListView(Arc::new(new_e.as_ref().clone().with_data_type(dt)))
         }
         (DataType::Map(old_entries, _), DataType::Map(new_entries, sorted)) => {
             if let (DataType::Struct(old_kv), DataType::Struct(new_kv)) =
@@ -557,6 +587,7 @@ pub enum LakeSourceAlterTableOperation {
     AlterColumnDefault {
         column_path: Vec<String>,
         default: Option<String>,
+        case_sensitive: bool,
     },
     /// Adds a CHECK constraint after the caller has validated existing rows.
     AddCheckConstraint {
@@ -572,6 +603,10 @@ pub enum LakeSourceAlterTableOperation {
 /// A lakehouse data source with table metadata, DML, and DDL semantics.
 #[async_trait]
 pub trait LakeSource: DataSource {
+    fn allows_bare_two_part_path_fallback(&self) -> bool {
+        false
+    }
+
     fn relation_provider(self: Arc<Self>) -> Option<Arc<dyn LakeRelationProvider>> {
         None
     }
@@ -733,6 +768,7 @@ pub trait LakeSource: DataSource {
             LakeSourceAlterTableOperation::AlterColumnDefault {
                 column_path,
                 default,
+                ..
             } => {
                 self.alter_table_column_default(runtime_env, path, column_path, default)
                     .await

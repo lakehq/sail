@@ -167,6 +167,174 @@ fn build_proto() -> Result<(), Box<dyn std::error::Error>> {
     pbjson_build::Builder::new()
         .register_descriptors(&modified_bytes)?
         .build(&[".spark.connect"])?;
+    patch_wire_map_serde(&out_dir.join("spark.connect.serde.rs"))?;
+    Ok(())
+}
+
+fn replace_in_impl_block(
+    src: &mut String,
+    header: &str,
+    target: &str,
+    replacement: &str,
+) -> Result<(), String> {
+    let start = src
+        .find(header)
+        .ok_or_else(|| format!("missing `{header}` in spark.connect.serde.rs"))?;
+    let tail = src
+        .get(start..)
+        .ok_or_else(|| format!("invalid slice start for `{header}`"))?;
+    let rel_end = tail
+        .find("\n}\n")
+        .ok_or_else(|| format!("unterminated impl block `{header}` in spark.connect.serde.rs"))?;
+    let end = start + rel_end + 3;
+    let block = src
+        .get(start..end)
+        .ok_or_else(|| format!("invalid slice range for `{header}`"))?;
+    let pos = block
+        .find(target)
+        .ok_or_else(|| format!("missing `{target}` inside `{header}`"))?;
+    if block
+        .get(pos + target.len()..)
+        .is_some_and(|rest| rest.contains(target))
+    {
+        return Err(format!("ambiguous `{target}` inside `{header}`"));
+    }
+    src.replace_range(start + pos..start + pos + target.len(), replacement);
+    Ok(())
+}
+
+fn patch_wire_map_serde(serde_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    const WIRE_MAP_FIELDS: &[(&str, &str, &str)] = &[
+        ("WriteOperation", "options", "options"),
+        ("WriteOperationV2", "options", "options"),
+        ("WriteOperationV2", "table_properties", "tableProperties"),
+        ("WriteStreamOperationStart", "options", "options"),
+        ("read::NamedTable", "options", "options"),
+        ("read::DataSource", "options", "options"),
+        ("CreateExternalTable", "options", "options"),
+        ("CreateTable", "options", "options"),
+    ];
+
+    let mut serde_src = std::fs::read_to_string(serde_path)?;
+    for &(rust_type, rust_field, json_field) in WIRE_MAP_FIELDS {
+        let ser_header = format!("impl serde::Serialize for {rust_type} {{");
+        let ser_target =
+            format!("struct_ser.serialize_field(\"{json_field}\", &self.{rust_field})?;");
+        let ser_replacement = format!(
+            "struct_ser.serialize_field(\"{json_field}\", &wire_map_serde::AsProtoMap(&self.{rust_field}))?;"
+        );
+        replace_in_impl_block(&mut serde_src, &ser_header, &ser_target, &ser_replacement)?;
+
+        let de_header = format!("impl<'de> serde::Deserialize<'de> for {rust_type} {{");
+        let de_target = format!("{rust_field}__ = Some(map_.next_value()?);");
+        let de_replacement = format!(
+            "{rust_field}__ = Some(map_.next_value_seed(wire_map_serde::WireMapSeed(std::marker::PhantomData))?);"
+        );
+        replace_in_impl_block(&mut serde_src, &de_header, &de_target, &de_replacement)?;
+    }
+
+    serde_src.push_str(
+        r#"
+mod wire_map_serde {
+    pub(super) trait WireMapEntry: Sized {
+        fn entry_kv(&self) -> (&str, &str);
+        fn from_entry_kv(key: String, value: String) -> Self;
+    }
+
+    macro_rules! impl_wire_map_entry {
+        ($ty:path) => {
+            impl WireMapEntry for $ty {
+                fn entry_kv(&self) -> (&str, &str) {
+                    (self.key.as_str(), self.value.as_str())
+                }
+
+                fn from_entry_kv(key: String, value: String) -> Self {
+                    Self { key, value }
+                }
+            }
+        };
+    }
+
+    impl_wire_map_entry!(super::write_operation::OptionsEntry);
+    impl_wire_map_entry!(super::write_operation_v2::OptionsEntry);
+    impl_wire_map_entry!(super::write_operation_v2::TablePropertiesEntry);
+    impl_wire_map_entry!(super::write_stream_operation_start::OptionsEntry);
+    impl_wire_map_entry!(super::read::named_table::OptionsEntry);
+    impl_wire_map_entry!(super::read::data_source::OptionsEntry);
+    impl_wire_map_entry!(super::create_external_table::OptionsEntry);
+    impl_wire_map_entry!(super::create_table::OptionsEntry);
+
+    pub(super) struct AsProtoMap<'a, E>(pub(super) &'a [E]);
+
+    impl<E: WireMapEntry> serde::Serialize for AsProtoMap<'_, E> {
+        fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            use serde::ser::SerializeMap;
+            let mut map = serializer.serialize_map(Some(self.0.len()))?;
+            for entry in self.0 {
+                let (k, v) = entry.entry_kv();
+                map.serialize_entry(k, v)?;
+            }
+            map.end()
+        }
+    }
+
+    pub(super) struct WireMapSeed<E>(pub(super) std::marker::PhantomData<E>);
+
+    impl<'de, E> serde::de::DeserializeSeed<'de> for WireMapSeed<E>
+    where
+        E: WireMapEntry + serde::Deserialize<'de>,
+    {
+        type Value = Vec<E>;
+
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct WireMapVisitor<E>(std::marker::PhantomData<E>);
+
+            impl<'de, E> serde::de::Visitor<'de> for WireMapVisitor<E>
+            where
+                E: WireMapEntry + serde::Deserialize<'de>,
+            {
+                type Value = Vec<E>;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a map object or sequence of key/value entries")
+                }
+
+                fn visit_map<M>(self, mut access: M) -> std::result::Result<Self::Value, M::Error>
+                where
+                    M: serde::de::MapAccess<'de>,
+                {
+                    let mut out = Vec::with_capacity(access.size_hint().unwrap_or(0));
+                    while let Some((k, v)) = access.next_entry::<String, String>()? {
+                        out.push(E::from_entry_kv(k, v));
+                    }
+                    Ok(out)
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                    while let Some(entry) = seq.next_element::<E>()? {
+                        out.push(entry);
+                    }
+                    Ok(out)
+                }
+            }
+
+            deserializer.deserialize_any(WireMapVisitor(std::marker::PhantomData))
+        }
+    }
+}
+"#,
+    );
+    std::fs::write(serde_path, serde_src)?;
     Ok(())
 }
 

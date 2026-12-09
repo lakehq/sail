@@ -19,6 +19,7 @@ from urllib.parse import quote, unquote, urlparse
 import pyarrow.parquet as pq
 import pytest
 import requests
+from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 from pytest_bdd import given, parsers, then
 
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
@@ -82,6 +83,14 @@ def _configure_unity_catalog_spark(
 def unity_uses_delta_api(unity_server: UnityCatalogServer) -> bool:
     """Whether the server has the Unity Catalog Delta REST API, which Sail then uses for managed Delta tables."""
     return unity_server.delta_api
+
+
+@given("Unity Catalog Delta REST API is available")
+def unity_delta_rest_api_is_available(
+    unity_uses_delta_api: bool,  # noqa: FBT001
+) -> None:
+    if not unity_uses_delta_api:
+        pytest.skip("Unity Catalog v0.7.0 only")
 
 
 @then(
@@ -864,3 +873,71 @@ def delta_table_has_column_mapping(location_var: str, mode: str, variables: dict
     assert data_files, f"no data files in {location}"
     for path in data_files:
         assert set(pq.read_schema(location / unquote(path)).names) == data_columns, path
+
+
+@given(
+    parsers.parse(
+        "Delta directory {subdir} in {storage_var} is seeded with NOT NULL struct fields and user field metadata"
+    )
+)
+def seed_external_delta_with_user_metadata_and_not_null(
+    subdir: str,
+    storage_var: str,
+    spark: SparkSession,
+    variables: dict,
+) -> None:
+    storage = variables.get(storage_var)
+    assert storage is not None, f"Variable {storage_var!r} not found"
+    target = Path(storage.path) / subdir
+    spark.sql(f"CREATE TABLE delta.`{target}` (id INT NOT NULL, s STRUCT<a: INT NOT NULL, b: STRING>) USING DELTA")
+    append_schema = StructType(
+        [
+            StructField("id", IntegerType(), nullable=False),
+            StructField(
+                "s",
+                StructType(
+                    [
+                        StructField("a", IntegerType(), nullable=False),
+                        StructField("b", StringType(), nullable=True),
+                    ]
+                ),
+                nullable=True,
+            ),
+            StructField("note", StringType(), nullable=True, metadata={"user.tag": "keep-me", "num": 7}),
+        ]
+    )
+    spark.createDataFrame([(1, (10, "init"), "seeded")], schema=append_schema).write.format("delta").mode(
+        "append"
+    ).option("mergeSchema", "true").save(str(target))
+
+
+@given(parsers.parse("overwrite external Unity Catalog Delta table {table_name} with mergeSchema subset"))
+def overwrite_external_unity_delta_table_with_merge_schema_subset(
+    table_name: str,
+    spark: SparkSession,
+) -> None:
+    subset_schema = StructType(
+        [
+            StructField("id", IntegerType(), nullable=False),
+            StructField(
+                "s",
+                StructType([StructField("A", IntegerType(), nullable=False)]),
+                nullable=False,
+            ),
+        ]
+    )
+    spark.createDataFrame([(10, (99,))], schema=subset_schema).write.format("delta").mode("overwrite").option(
+        "mergeSchema", "true"
+    ).saveAsTable(table_name)
+    spark.sql(f"SELECT id, s.a, s.b, note FROM {table_name}").collect()  # noqa: S608
+
+
+@then(parsers.parse("Unity Catalog table {table_name} preserves user field metadata on column {column_name}"))
+def unity_table_preserves_user_field_metadata(
+    table_name: str,
+    column_name: str,
+    spark: SparkSession,
+) -> None:
+    field_meta = spark.table(table_name).schema[column_name].metadata
+    assert field_meta.get("user.tag") == "keep-me", f"expected user.tag='keep-me', got {field_meta!r}"
+    assert field_meta.get("num") == 7, f"expected num=7, got {field_meta!r}"

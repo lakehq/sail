@@ -269,6 +269,8 @@ def test_unity_vended_azure_schemes_and_case_isolation(multicloud_unity_url: str
             return stg_loc.rstrip("/")
 
         loc_abfss = _seed_azure(cat_main, "t_abfss", {"id": [20], "val": ["abfss"]})
+        loc_az_alias_canonical = _seed_azure(cat_main, "t_az_alias", {"id": [25], "val": ["az_scheme"]})
+        loc_az_alias = loc_az_alias_canonical.replace("abfss://", "az://", 1)
         loc_wasbs_canonical = _seed_azure(cat_wasb, "t_wasbs", {"id": [22], "val": ["wasbs"]})
         loc_wasbs_alias = loc_wasbs_canonical.replace(
             f"abfss://wasbcont@{dfs_host}/", f"wasbs://wasbcont@{blob_host}/", 1
@@ -278,6 +280,8 @@ def test_unity_vended_azure_schemes_and_case_isolation(multicloud_unity_url: str
         azurite.put_blob("azcont", f"{db}/unvended.json", b'{"id": 1}\n')
 
         def _table_tx(path: str, data: dict[str, Any]) -> dict[str, Any]:
+            if path.endswith((".t_az_alias", "/t_az_alias")):
+                return rewrite_table_location(data, loc_az_alias)
             if path.endswith((".t_wasbs", "/t_wasbs")):
                 return rewrite_table_location(data, loc_wasbs_alias)
             return data
@@ -288,6 +292,16 @@ def test_unity_vended_azure_schemes_and_case_isolation(multicloud_unity_url: str
                 creds = [
                     {
                         "prefix": loc_abfss.replace("abfss://", "abfs://", 1),
+                        "operation": effective_op,
+                        "expiration-time-ms": future_ms(),
+                        "config": {"azure.sas-token": azcont_sas},
+                    }
+                ]
+                return 200, json.dumps({"storage-credentials": creds}).encode("utf-8")
+            if "/t_az_alias/" in path:
+                creds = [
+                    {
+                        "prefix": loc_az_alias_canonical,
                         "operation": effective_op,
                         "expiration-time-ms": future_ms(),
                         "config": {"azure.sas-token": azcont_sas},
@@ -373,7 +387,10 @@ def test_unity_vended_azure_schemes_and_case_isolation(multicloud_unity_url: str
                 Row(id=21, val="az_written"),
             ]
 
-            # 2. wasbs:// alias matches wasb:// prefix with leading-`?` genuine Azurite SAS!
+            # 2. az:// and wasbs:// aliases match abfss:// and wasb:// vended SAS credentials!
+            assert session.sql(f"SELECT id, val FROM az_main.{db}.t_az_alias").collect() == [
+                Row(id=25, val="az_scheme")
+            ]
             assert session.sql(f"SELECT id, val FROM az_wasb.{db}.t_wasbs").collect() == [Row(id=22, val="wasbs")]
 
             # 3. Azure container-case isolation: uppercase prefix fails closed; lowercase wins over decoy.
@@ -563,14 +580,43 @@ def test_unity_vended_path_style_https_gcs_azure_cross_scheme_and_onelake_hosts(
                 Row(id=3, val="g2"),
             ]
 
-            # Path-style HTTPS Azure Blob covered by uppercase `@ACCT.dfs...` `abfss://` prefix: read + 2 commits!
+            # Path-style HTTPS Azure Blob covered by uppercase `@ACCT.dfs...` `abfss://` prefix:
+            # read, sequential writes, cross-scheme self-reading append (`isBlindAppend: false`),
+            # and `DELETE` + `VACUUM` single-blob SAS deletion through `BucketPrefixObjectStore::delete_stream`!
+            rel_az_clean = rel_az.strip("/")
+            v0_raw = azurite.get_blob(cont_az, f"{rel_az_clean}/_delta_log/00000000000000000000.json")
+            assert v0_raw is not None
+            v0_add_path = next(
+                json.loads(line)["add"]["path"]
+                for line in v0_raw.decode("utf-8").splitlines()
+                if "add" in json.loads(line)
+            )
+            assert azurite.get_blob(cont_az, f"{rel_az_clean}/{v0_add_path}") is not None
+
             assert session.sql(f"SELECT id, val FROM az_https.{db}.t_az_https").collect() == [Row(id=10, val="a0")]
             session.sql(f"INSERT INTO az_https.{db}.t_az_https VALUES (11, 'a1')")
             session.sql(f"INSERT INTO az_https.{db}.t_az_https VALUES (12, 'a2')")
+            session.sql(
+                f"INSERT INTO az_https.{db}.t_az_https "
+                f"SELECT id + 100, val FROM delta.`abfss://{cont_az}@{dfs_host}/{rel_az_clean}` WHERE id = 10"
+            )
+            v3_raw = azurite.get_blob(cont_az, f"{rel_az_clean}/_delta_log/00000000000000000003.json")
+            assert v3_raw is not None
+            v3_ci = next(
+                json.loads(line)["commitInfo"]
+                for line in v3_raw.decode("utf-8").splitlines()
+                if "commitInfo" in json.loads(line)
+            )
+            assert v3_ci["isBlindAppend"] is False
+
+            session.sql("SET spark.databricks.delta.retentionDurationCheck.enabled = false")
+            session.sql(f"DELETE FROM az_https.{db}.t_az_https WHERE id = 10")
+            session.sql(f"VACUUM az_https.{db}.t_az_https RETAIN 0 HOURS")
+            assert azurite.get_blob(cont_az, f"{rel_az_clean}/{v0_add_path}") is None
             assert session.sql(f"SELECT id, val FROM az_https.{db}.t_az_https ORDER BY id").collect() == [
-                Row(id=10, val="a0"),
                 Row(id=11, val="a1"),
                 Row(id=12, val="a2"),
+                Row(id=110, val="a0"),
             ]
 
             # 4-label and 5-label OneLake HTTPS locations normalize cleanly and support read + write commits!

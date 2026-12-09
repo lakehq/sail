@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use datafusion::arrow::datatypes::{
+    DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields,
+};
 use indexmap::IndexSet;
+use sail_common::spec::SPARK_METADATA_JSON_KEY;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::CatalogTableColumnIdentity;
+use sail_common_datafusion::variant::is_variant_storage_field;
 
 use super::delta_col_eq;
 use super::mapping::{
@@ -200,11 +206,10 @@ pub fn evolve_schema(
     Ok(updated)
 }
 
-fn is_implicit_write_column_feature_key(key: &str) -> bool {
+pub(crate) fn is_implicit_write_column_feature_key(key: &str) -> bool {
     key == ColumnMetadataKey::GenerationExpression.as_ref()
         || key == ColumnMetadataKey::CurrentDefault.as_ref()
         || key == ColumnMetadataKey::ExistsDefault.as_ref()
-        || key == ColumnMetadataKey::Invariants.as_ref()
         || key == ColumnMetadataKey::TypeChanges.as_ref()
         || key == ColumnMetadataKey::IdentityStart.as_ref()
         || key == ColumnMetadataKey::IdentityStep.as_ref()
@@ -213,9 +218,88 @@ fn is_implicit_write_column_feature_key(key: &str) -> bool {
         || key.starts_with("delta.identity.")
 }
 
+pub(crate) fn strip_implicit_column_features_arrow_field(field: &ArrowField) -> ArrowField {
+    fn strip_data_type(data_type: &ArrowDataType) -> ArrowDataType {
+        match data_type {
+            ArrowDataType::Struct(fields) => ArrowDataType::Struct(
+                fields
+                    .iter()
+                    .map(|f| Arc::new(strip_implicit_column_features_arrow_field(f.as_ref())))
+                    .collect::<ArrowFields>(),
+            ),
+            ArrowDataType::List(elem) => ArrowDataType::List(Arc::new(
+                strip_implicit_column_features_arrow_field(elem.as_ref()),
+            )),
+            ArrowDataType::LargeList(elem) => ArrowDataType::LargeList(Arc::new(
+                strip_implicit_column_features_arrow_field(elem.as_ref()),
+            )),
+            ArrowDataType::ListView(elem) => ArrowDataType::ListView(Arc::new(
+                strip_implicit_column_features_arrow_field(elem.as_ref()),
+            )),
+            ArrowDataType::LargeListView(elem) => ArrowDataType::LargeListView(Arc::new(
+                strip_implicit_column_features_arrow_field(elem.as_ref()),
+            )),
+            ArrowDataType::FixedSizeList(elem, len) => ArrowDataType::FixedSizeList(
+                Arc::new(strip_implicit_column_features_arrow_field(elem.as_ref())),
+                *len,
+            ),
+            ArrowDataType::Map(entries, sorted) => ArrowDataType::Map(
+                Arc::new(strip_implicit_column_features_arrow_field(entries.as_ref())),
+                *sorted,
+            ),
+            ArrowDataType::Dictionary(key, val) => {
+                ArrowDataType::Dictionary(key.clone(), Box::new(strip_data_type(val)))
+            }
+            ArrowDataType::RunEndEncoded(run_ends, values) => ArrowDataType::RunEndEncoded(
+                Arc::clone(run_ends),
+                Arc::new(strip_implicit_column_features_arrow_field(values.as_ref())),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    let cleaned_type = if is_variant_storage_field(field) {
+        field.data_type().clone()
+    } else {
+        strip_data_type(field.data_type())
+    };
+    let mut cleaned = if &cleaned_type != field.data_type() {
+        field.clone().with_data_type(cleaned_type)
+    } else {
+        field.clone()
+    };
+    if !cleaned.metadata().is_empty() {
+        let mut meta = cleaned.metadata().clone();
+        let prev_len = meta.len();
+        meta.retain(|k, _| !is_implicit_write_column_feature_key(k));
+        let mut changed = meta.len() != prev_len;
+        if let Some(spark_json) = meta.get(SPARK_METADATA_JSON_KEY)
+            && let Ok(serde_json::Value::Object(mut obj)) =
+                serde_json::from_str::<serde_json::Value>(spark_json)
+        {
+            let obj_len = obj.len();
+            obj.retain(|k, _| !is_implicit_write_column_feature_key(k));
+            if obj.len() != obj_len {
+                changed = true;
+                if obj.is_empty() {
+                    meta.remove(SPARK_METADATA_JSON_KEY);
+                } else if let Ok(serialized) =
+                    serde_json::to_string(&serde_json::Value::Object(obj))
+                {
+                    meta.insert(SPARK_METADATA_JSON_KEY.to_string(), serialized);
+                }
+            }
+        }
+        if changed {
+            cleaned = cleaned.with_metadata(meta);
+        }
+    }
+    cleaned
+}
+
 /// Strip DDL-only column feature metadata (`delta.generationExpression`, `CURRENT_DEFAULT`,
-/// `EXISTS_DEFAULT`, `delta.identity.*`, `delta.invariants`, `delta.typeChanges`) from an
-/// implicit query-derived write or `overwriteSchema = true` schema while preserving `"comment"`
+/// `EXISTS_DEFAULT`, `delta.identity.*`, `delta.typeChanges`) from an implicit query-derived
+/// write or `overwriteSchema = true` schema while preserving `"delta.invariants"`, `"comment"`,
 /// and `DataType::Variant`.
 pub fn strip_implicit_write_column_feature_metadata(schema: &StructType) -> StructType {
     fn strip_field(field: &StructField) -> StructField {

@@ -17,6 +17,7 @@ use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::config::TableParquetOptions;
 use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource, wrap_partition_type_in_dict,
     wrap_partition_value_in_dict,
@@ -37,7 +38,7 @@ use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
 use crate::conversion::ScalarConverter;
 use crate::datasource::deletion_vector::{DeltaFileDeletionVector, DeltaParquetSource};
 use crate::datasource::pruning::{
-    arrow_type_contains_timestamp, canonicalize_float_scalar, widen_timestamp_max_scalar,
+    arrow_type_contains_timestamp, canonicalize_float_nan_scalar, widen_timestamp_max_scalar,
 };
 use crate::datasource::{DeltaScanConfig, create_object_store_url, partitioned_file_from_action};
 use crate::delta_log::LogStoreRef;
@@ -378,17 +379,10 @@ pub async fn build_file_scan_config(
     }
 
     // Configure Parquet source with pushdown filter.
-    // Parquet file/page statistics and bloom filters omit NaNs and distinguish -0.0/+0.0,
-    // so disable Parquet-level pruning whenever the file schema contains any float field.
-    let mut parquet_options = TableParquetOptions {
+    let parquet_options = TableParquetOptions {
         global: session.config_options().execution.parquet.clone(),
         ..Default::default()
     };
-    if schema_contains_float(&logical_file_schema) {
-        parquet_options.global.pruning = false;
-        parquet_options.global.enable_page_index = false;
-        parquet_options.global.bloom_filter_on_read = false;
-    }
 
     let has_deletion_vectors = files.iter().any(|add| add.deletion_vector.is_some());
     let mut table_schema = TableSchema::builder(logical_file_schema)
@@ -474,12 +468,23 @@ pub async fn build_file_scan_config(
         .get_file_metadata_cache();
     let metadata_fetcher =
         ScopedParquetMetadataFetcher::new(&object_store_url, session, Arc::clone(&metadata_cache));
-    let reader_factory = Arc::new(ScopedParquetFileReaderFactory::new(
-        Arc::clone(&store),
-        &object_store_url,
-        session,
-        metadata_cache,
-    ));
+    let scoped_reader: Arc<dyn ParquetFileReaderFactory> =
+        Arc::new(ScopedParquetFileReaderFactory::new(
+            Arc::clone(&store),
+            &object_store_url,
+            session,
+            metadata_cache,
+        ));
+    let reader_factory: Arc<dyn ParquetFileReaderFactory> =
+        if sail_data_source::formats::parquet::schema_contains_float_or_variant(
+            table_schema.file_schema(),
+        ) {
+            Arc::new(
+                sail_data_source::formats::parquet::FloatSafeParquetReaderFactory(scoped_reader),
+            )
+        } else {
+            scoped_reader
+        };
     let mut parquet_source =
         with_parquet_options(ParquetSource::new(table_schema), parquet_options)
             .with_parquet_file_reader_factory(reader_factory);
@@ -732,34 +737,6 @@ fn rewrite_data_file_location(table_root: &url::Url, location: &str) -> Result<P
     Ok(Path::from_url_path(url.path())?)
 }
 
-fn data_type_contains_float(data_type: &ArrowDataType) -> bool {
-    match data_type {
-        ArrowDataType::Float16 | ArrowDataType::Float32 | ArrowDataType::Float64 => true,
-        ArrowDataType::Struct(fields) => fields
-            .iter()
-            .any(|field| data_type_contains_float(field.data_type())),
-        ArrowDataType::List(field)
-        | ArrowDataType::LargeList(field)
-        | ArrowDataType::ListView(field)
-        | ArrowDataType::LargeListView(field)
-        | ArrowDataType::FixedSizeList(field, _)
-        | ArrowDataType::Map(field, _)
-        | ArrowDataType::RunEndEncoded(_, field) => data_type_contains_float(field.data_type()),
-        ArrowDataType::Dictionary(_, value_type) => data_type_contains_float(value_type),
-        ArrowDataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, field)| data_type_contains_float(field.data_type())),
-        _ => false,
-    }
-}
-
-fn schema_contains_float(schema: &ArrowSchema) -> bool {
-    schema
-        .fields()
-        .iter()
-        .any(|field| data_type_contains_float(field.data_type()))
-}
-
 fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Statistics>>> {
     let stats = action
         .get_stats()
@@ -787,7 +764,7 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
                     .flatten()
             })
             .filter(|value| !value.is_null())
-            .map(canonicalize_float_scalar)
+            .map(canonicalize_float_nan_scalar)
             .map(bound)
             .unwrap_or(Precision::Absent);
         let mut max_value = stats
@@ -799,7 +776,7 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
                     .flatten()
             })
             .filter(|value| !value.is_null())
-            .map(canonicalize_float_scalar)
+            .map(canonicalize_float_nan_scalar)
             .map(bound)
             .unwrap_or(Precision::Absent);
         let null_count = stats

@@ -62,8 +62,11 @@ pub fn canonical_storage_scheme(scheme: &str) -> Cow<'_, str> {
 /// Normalizes public Azure & OneLake DNS hosts by exact `.`-split label slice pattern:
 /// - `["onelake", "fabric", "microsoft", "com"]` -> `"onelake.dfs.fabric.microsoft.com"`
 /// - `[acct, "blob", "core", "windows", "net"]` -> `"{acct}.dfs.core.windows.net"`
+/// - `[acct, "blob", "core", "usgovcloudapi", "net"]` -> `"{acct}.dfs.core.usgovcloudapi.net"`
+/// - `[acct, "blob", "core", "chinacloudapi", "cn"]` -> `"{acct}.dfs.core.chinacloudapi.cn"`
 /// - `[acct, "blob" | "onelake", "fabric", "microsoft", "com"]` -> `"{acct}.dfs.fabric.microsoft.com"`
-/// - `_` -> unchanged (preserving 6-label Fabric private-link hosts and custom hosts).
+/// - `[ws, zone, "blob" | "onelake", "fabric", "microsoft", "com"]` -> `"{ws}.{zone}.dfs.fabric.microsoft.com"`
+/// - `_` -> unchanged (preserving custom hosts).
 pub fn normalize_public_azure_endpoint_host(lower_host: &str) -> String {
     let labels: Vec<&str> = lower_host.split('.').collect();
     match labels.as_slice() {
@@ -71,8 +74,19 @@ pub fn normalize_public_azure_endpoint_host(lower_host: &str) -> String {
         [acct, "blob", "core", "windows", "net"] if !acct.is_empty() => {
             format!("{acct}.dfs.core.windows.net")
         }
+        [acct, "blob", "core", "usgovcloudapi", "net"] if !acct.is_empty() => {
+            format!("{acct}.dfs.core.usgovcloudapi.net")
+        }
+        [acct, "blob", "core", "chinacloudapi", "cn"] if !acct.is_empty() => {
+            format!("{acct}.dfs.core.chinacloudapi.cn")
+        }
         [acct, "blob" | "onelake", "fabric", "microsoft", "com"] if !acct.is_empty() => {
             format!("{acct}.dfs.fabric.microsoft.com")
+        }
+        [ws, zone, "blob" | "onelake", "fabric", "microsoft", "com"]
+            if !ws.is_empty() && !zone.is_empty() =>
+        {
+            format!("{ws}.{zone}.dfs.fabric.microsoft.com")
         }
         _ => lower_host.to_string(),
     }
@@ -143,6 +157,7 @@ fn is_aws_s3_path_style_host(lower: &str) -> bool {
             !region.is_empty()
         }
         ["s3-fips", region] | ["s3-fips", "dualstack", region] => !region.is_empty(),
+        ["s3-accelerate", "dualstack"] => true,
         _ => false,
     }
 }
@@ -153,6 +168,20 @@ fn extract_aws_s3_virtual_hosted_bucket<'a>(raw_host: &'a str, lower: &str) -> O
         let service_host = lower.get(idx.saturating_add(1)..)?;
         if !bucket.is_empty() && is_aws_s3_path_style_host(service_host) {
             return Some(bucket);
+        }
+    }
+    if let Some(prefix) = lower
+        .strip_suffix(".amazonaws.com")
+        .or_else(|| lower.strip_suffix(".amazonaws.com.cn"))
+    {
+        let mut rparts = prefix.rsplitn(3, '.');
+        if let (Some(region), Some(zone), Some(bucket_lower)) =
+            (rparts.next(), rparts.next(), rparts.next())
+            && !region.is_empty()
+            && !bucket_lower.is_empty()
+            && (zone.starts_with("s3express-") || zone.ends_with("--x-s3"))
+        {
+            return raw_host.get(..bucket_lower.len());
         }
     }
     None
@@ -188,6 +217,13 @@ fn extract_aliyun_oss_virtual_hosted<'a>(
 ) -> Option<(&'a str, String)> {
     if is_aliyun_s3_path_style_host(lower) {
         return None;
+    }
+    if let Some(idx) = lower.rfind(".s3.oss-") {
+        let bucket = raw_host.get(..idx)?;
+        let service = lower.get(idx.saturating_add(1)..)?;
+        if !bucket.is_empty() && service.ends_with(".aliyuncs.com") {
+            return Some((bucket, service.to_string()));
+        }
     }
     let idx = lower.rfind(".oss-")?;
     let bucket = raw_host.get(..idx)?;
@@ -448,7 +484,7 @@ impl StorageLocationPrefix {
             ));
         }
 
-        let (authority, host) = if scheme == "abfs" {
+        let (authority, host) = if is_azure_scheme(&scheme) {
             let auth = canonical_azure_authority(&url);
             let h = if url.authority().contains('@') {
                 url.host_str()
@@ -655,7 +691,7 @@ impl StorageLocationPrefix {
                 bucket_or_container: self.host.clone()?,
                 object_segments: self.decoded_segments.clone(),
             }),
-            "abfs" => {
+            "abfs" | "adl" => {
                 if self.authority.contains('@') {
                     let lower_host = self.host.as_deref()?.to_ascii_lowercase();
                     let norm_host = normalize_public_azure_endpoint_host(&lower_host);
@@ -714,17 +750,27 @@ impl StorageLocationPrefix {
                     })
                 } else if is_aws_s3_path_style_host(&lower) {
                     let (bucket, rest) = self.decoded_segments.split_first()?;
+                    let partition_host = if lower.ends_with(".amazonaws.com.cn") {
+                        "amazonaws.com.cn".to_string()
+                    } else {
+                        String::new()
+                    };
                     Some(LogicalCloudLocation {
                         backend: CloudBackendKind::S3,
-                        account_host: with_opt_port(String::new()),
+                        account_host: with_opt_port(partition_host),
                         bucket_or_container: bucket.clone(),
                         object_segments: rest.to_vec(),
                     })
                 } else if let Some(bucket) = extract_aws_s3_virtual_hosted_bucket(raw_host, &lower)
                 {
+                    let partition_host = if lower.ends_with(".amazonaws.com.cn") {
+                        "amazonaws.com.cn".to_string()
+                    } else {
+                        String::new()
+                    };
                     Some(LogicalCloudLocation {
                         backend: CloudBackendKind::S3,
-                        account_host: with_opt_port(String::new()),
+                        account_host: with_opt_port(partition_host),
                         bucket_or_container: bucket.to_string(),
                         object_segments: self.decoded_segments.clone(),
                     })

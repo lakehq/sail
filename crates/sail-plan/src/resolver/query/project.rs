@@ -21,7 +21,7 @@ use sail_function::scalar::multi_expr::MultiExpr;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
-use crate::resolver::expression::attribute::qualifier_matches;
+use crate::resolver::expression::attribute::qualifier_matches_field;
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::tree::PlanRewriter;
 use crate::resolver::tree::exists::ExistsRewriter;
@@ -519,6 +519,7 @@ impl PlanResolver<'_> {
         fn expand_outer_wildcard(
             qualifier_filter: Option<&TableReference>,
             input_schema: &DFSchemaRef,
+            case_sensitive: bool,
             state: &PlanResolverState,
             projected: &mut Vec<NamedExpr>,
         ) -> PlanResult<()> {
@@ -526,10 +527,24 @@ impl PlanResolver<'_> {
                 return Ok(());
             }
 
-            if let Some(expected) = qualifier_filter {
-                let qualifier_in_input = input_schema
-                    .iter()
-                    .any(|(q, _)| q.is_some_and(|q| *q == *expected));
+            let expected_parts = qualifier_filter.map(|expected| {
+                state
+                    .relation_name(expected)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            });
+
+            if expected_parts.is_some() {
+                let qualifier_in_input = input_schema.iter().any(|(q, field)| {
+                    qualifier_matches_field(
+                        expected_parts.as_ref(),
+                        q,
+                        Some(field.name()),
+                        case_sensitive,
+                        state,
+                    )
+                });
                 if qualifier_in_input {
                     return Ok(());
                 }
@@ -537,8 +552,14 @@ impl PlanResolver<'_> {
 
             if let Some(outer_schema) = state.get_outer_query_schema() {
                 for (qualifier, field) in outer_schema.iter() {
-                    if let Some(expected) = qualifier_filter
-                        && qualifier.is_none_or(|q| expected != q)
+                    if expected_parts.is_some()
+                        && !qualifier_matches_field(
+                            expected_parts.as_ref(),
+                            qualifier,
+                            Some(field.name()),
+                            case_sensitive,
+                            state,
+                        )
                     {
                         continue;
                     }
@@ -574,7 +595,13 @@ impl PlanResolver<'_> {
                     for e in expand_wildcard(schema, &input, Some(&options))? {
                         projected.extend(to_named_expr(e, false, state)?)
                     }
-                    expand_outer_wildcard(None, schema, state, &mut projected)?;
+                    expand_outer_wildcard(
+                        None,
+                        schema,
+                        self.config.case_sensitive,
+                        state,
+                        &mut projected,
+                    )?;
                 }
                 #[expect(deprecated)]
                 Expr::Wildcard {
@@ -588,16 +615,17 @@ impl PlanResolver<'_> {
                         .collect();
                     let qualifiers = schema
                         .iter()
-                        .filter_map(|(q, _)| q)
-                        .filter(|q| {
-                            qualifier_matches(
+                        .filter_map(|(q, field)| {
+                            let q = q?;
+                            qualifier_matches_field(
                                 Some(&parts),
                                 Some(q),
+                                Some(field.name()),
                                 self.config.case_sensitive,
                                 state,
                             )
+                            .then_some(q.clone())
                         })
-                        .cloned()
                         .collect::<std::collections::HashSet<_>>();
                     if !qualifiers.is_empty() {
                         let expanded = qualifiers
@@ -611,7 +639,14 @@ impl PlanResolver<'_> {
                             .collect::<Vec<_>>();
                         // Walk the schema to preserve source column order.
                         for (q, field) in schema.iter() {
-                            if expanded.contains(&Expr::Column(Column::from((q, field)))) {
+                            if qualifier_matches_field(
+                                Some(&parts),
+                                q,
+                                Some(field.name()),
+                                self.config.case_sensitive,
+                                state,
+                            ) && expanded.contains(&Expr::Column(Column::from((q, field))))
+                            {
                                 projected.extend(to_named_expr(
                                     Expr::Column(Column::from((q, field))),
                                     true,
@@ -621,7 +656,13 @@ impl PlanResolver<'_> {
                         }
                     } else {
                         let before = projected.len();
-                        expand_outer_wildcard(Some(&qualifier), schema, state, &mut projected)?;
+                        expand_outer_wildcard(
+                            Some(&qualifier),
+                            schema,
+                            self.config.case_sensitive,
+                            state,
+                            &mut projected,
+                        )?;
                         if projected.len() == before {
                             return Err(PlanError::analysis(format!(
                                 "cannot resolve wildcard: {qualifier}.*"

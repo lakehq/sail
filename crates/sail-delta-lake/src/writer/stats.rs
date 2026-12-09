@@ -21,7 +21,7 @@ use parquet_variant::{ObjectBuilder, VariantBuilder};
 
 use crate::conversion::ScalarExt;
 use crate::conversion::scalar::{
-    canonicalize_f32, canonicalize_f64, format_delta_non_finite_float,
+    canonicalize_nan_f32, canonicalize_nan_f64, format_delta_non_finite_float,
 };
 use crate::deletion_vector::z85;
 use crate::spec::utils::encode_path;
@@ -39,7 +39,7 @@ pub(crate) enum FloatStatBounds {
 
 impl FloatStatBounds {
     pub(crate) fn observe_f32(slot: &mut Option<Self>, raw: f32) {
-        let val = canonicalize_f32(raw);
+        let val = canonicalize_nan_f32(raw);
         match slot {
             Some(Self::F32 { min, max }) => {
                 if val.total_cmp(min).is_lt() {
@@ -50,7 +50,7 @@ impl FloatStatBounds {
                 }
             }
             Some(Self::F64 { min, max }) => {
-                let val64 = canonicalize_f64(f64::from(val));
+                let val64 = canonicalize_nan_f64(f64::from(val));
                 if val64.total_cmp(min).is_lt() {
                     *min = val64;
                 }
@@ -65,7 +65,7 @@ impl FloatStatBounds {
     }
 
     pub(crate) fn observe_f64(slot: &mut Option<Self>, raw: f64) {
-        let val = canonicalize_f64(raw);
+        let val = canonicalize_nan_f64(raw);
         match slot {
             Some(Self::F64 { min, max }) => {
                 if val.total_cmp(min).is_lt() {
@@ -76,8 +76,8 @@ impl FloatStatBounds {
                 }
             }
             Some(Self::F32 { min, max }) => {
-                let min64 = canonicalize_f64(f64::from(*min));
-                let max64 = canonicalize_f64(f64::from(*max));
+                let min64 = canonicalize_nan_f64(f64::from(*min));
+                let max64 = canonicalize_nan_f64(f64::from(*max));
                 *slot = Some(Self::F64 {
                     min: if val.total_cmp(&min64).is_lt() {
                         val
@@ -682,8 +682,8 @@ impl StatsScalar {
                 scale: decimal.scale,
             }),
             (Statistics::Int64(v), _) => Ok(Self::Int64(get_stat!(v))),
-            (Statistics::Float(v), _) => Ok(Self::Float32(canonicalize_f32(get_stat!(v)))),
-            (Statistics::Double(v), _) => Ok(Self::Float64(canonicalize_f64(get_stat!(v)))),
+            (Statistics::Float(v), _) => Ok(Self::Float32(canonicalize_nan_f32(get_stat!(v)))),
+            (Statistics::Double(v), _) => Ok(Self::Float64(canonicalize_nan_f64(get_stat!(v)))),
             (Statistics::ByteArray(v), logical_type) => {
                 let bytes = if use_min {
                     v.min_bytes_opt()
@@ -825,7 +825,7 @@ impl TryFrom<StatsScalar> for StatValue {
                 if !v.is_finite() {
                     Self::String(format_delta_non_finite_float(f64::from(v)).to_string())
                 } else {
-                    let normalized = f64::from(canonicalize_f32(v));
+                    let normalized = f64::from(canonicalize_nan_f32(v));
                     serde_json::Number::from_f64(normalized)
                         .map(Self::Number)
                         .unwrap_or_else(|| {
@@ -837,7 +837,7 @@ impl TryFrom<StatsScalar> for StatValue {
                 if !v.is_finite() {
                     Self::String(format_delta_non_finite_float(v).to_string())
                 } else {
-                    let normalized = canonicalize_f64(v);
+                    let normalized = canonicalize_nan_f64(v);
                     serde_json::Number::from_f64(normalized)
                         .map(Self::Number)
                         .unwrap_or_else(|| {
@@ -873,8 +873,8 @@ impl TryFrom<StatsScalar> for StatValue {
 fn stats_scalar_min(lhs: StatsScalar, rhs: StatsScalar) -> StatsScalar {
     match (&lhs, &rhs) {
         (StatsScalar::Float32(l), StatsScalar::Float32(r)) => {
-            let l = canonicalize_f32(*l);
-            let r = canonicalize_f32(*r);
+            let l = canonicalize_nan_f32(*l);
+            let r = canonicalize_nan_f32(*r);
             if l.total_cmp(&r).is_le() {
                 StatsScalar::Float32(l)
             } else {
@@ -882,8 +882,8 @@ fn stats_scalar_min(lhs: StatsScalar, rhs: StatsScalar) -> StatsScalar {
             }
         }
         (StatsScalar::Float64(l), StatsScalar::Float64(r)) => {
-            let l = canonicalize_f64(*l);
-            let r = canonicalize_f64(*r);
+            let l = canonicalize_nan_f64(*l);
+            let r = canonicalize_nan_f64(*r);
             if l.total_cmp(&r).is_le() {
                 StatsScalar::Float64(l)
             } else {
@@ -903,8 +903,8 @@ fn stats_scalar_min(lhs: StatsScalar, rhs: StatsScalar) -> StatsScalar {
 fn stats_scalar_max(lhs: StatsScalar, rhs: StatsScalar) -> StatsScalar {
     match (&lhs, &rhs) {
         (StatsScalar::Float32(l), StatsScalar::Float32(r)) => {
-            let l = canonicalize_f32(*l);
-            let r = canonicalize_f32(*r);
+            let l = canonicalize_nan_f32(*l);
+            let r = canonicalize_nan_f32(*r);
             if l.total_cmp(&r).is_ge() {
                 StatsScalar::Float32(l)
             } else {
@@ -912,8 +912,8 @@ fn stats_scalar_max(lhs: StatsScalar, rhs: StatsScalar) -> StatsScalar {
             }
         }
         (StatsScalar::Float64(l), StatsScalar::Float64(r)) => {
-            let l = canonicalize_f64(*l);
-            let r = canonicalize_f64(*r);
+            let l = canonicalize_nan_f64(*l);
+            let r = canonicalize_nan_f64(*r);
             if l.total_cmp(&r).is_ge() {
                 StatsScalar::Float64(l)
             } else {
@@ -973,13 +973,6 @@ impl AggregatedStats {
                 has_unindexed_non_null: !provably_all_null,
             }
         }
-    }
-}
-
-impl From<(&Statistics, Option<&LogicalType>)> for AggregatedStats {
-    fn from(value: (&Statistics, Option<&LogicalType>)) -> Self {
-        let (stats, logical_type) = value;
-        Self::from_parquet(stats, logical_type, true, None)
     }
 }
 
@@ -1181,14 +1174,14 @@ mod tests {
         let missing_bounds = Statistics::int32(None, None, None, Some(2), false);
         let missing_null_count = Statistics::int32(Some(0), Some(4), None, None, false);
 
-        let mut bounds = AggregatedStats::from((&complete, None));
-        bounds += AggregatedStats::from((&missing_bounds, None));
+        let mut bounds = AggregatedStats::from_parquet(&complete, None, true, None);
+        bounds += AggregatedStats::from_parquet(&missing_bounds, None, true, None);
         assert_eq!(bounds.min, None);
         assert_eq!(bounds.max, None);
         assert_eq!(bounds.null_count, Some(2));
 
-        let mut nulls = AggregatedStats::from((&complete, None));
-        nulls += AggregatedStats::from((&missing_null_count, None));
+        let mut nulls = AggregatedStats::from_parquet(&complete, None, true, None);
+        nulls += AggregatedStats::from_parquet(&missing_null_count, None, true, None);
         assert_eq!(nulls.null_count, None);
     }
 

@@ -642,6 +642,82 @@ Feature: Delta Lake Checkpoint stats_parsed and partitionValues_parsed
       Then query result
         | total_rows | non_null_bin |
         | 3          | 2            |
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_binary_bounds_struct VALUES
+          (4, X'0080FF', named_struct('a', 40, 'b', X'0080FF'))
+        """
+      When query
+        """
+        SELECT hex(MIN(bin)) AS min_hex, hex(MAX(bin)) AS max_hex
+        FROM delta_cp_stats_binary_bounds_struct
+        """
+      Then query result
+        | min_hex | max_hex |
+        | 0080FF  | FFFF    |
+      When query
+        """
+        SELECT hex(MIN(bin)) AS min_hex, hex(MAX(bin)) AS max_hex
+        FROM delta_cp_stats_binary_bounds_meta
+        """
+      Then query result
+        | min_hex | max_hex |
+        | 0080FF  | FFFF    |
+
+    Scenario: External commit JSON string bounds on BINARY columns do not falsely prune binary or struct predicates
+      Given variable location for temporary directory delta_ext_binary_json_stats
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_ext_binary_json_default
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_ext_binary_json_meta
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_ext_binary_json_default (
+          id INT,
+          bin BINARY,
+          nested STRUCT<a: INT, b: BINARY>
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_ext_binary_json_default VALUES
+          (1, X'0080FF', named_struct('a', 10, 'b', X'AABB'))
+        """
+      Given delta log commit 1 in location add stats JSON is replaced with
+        """
+        {"numRecords":1,"minValues":{"id":1,"bin":"0080ff","nested":{"b":"zzz","a":10}},"maxValues":{"id":1,"bin":"0080ff","nested":{"b":"zzz","a":10}},"nullCount":{"id":0,"bin":0,"nested":{"a":0,"b":0}}}
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_ext_binary_json_meta
+        USING DELTA
+        LOCATION {{ location.sql }}
+        OPTIONS (metadataAsDataRead 'true')
+        """
+      When query
+        """
+        SELECT id, hex(bin) AS hbin
+        FROM delta_ext_binary_json_default
+        WHERE bin = X'0080FF' AND nested = named_struct('a', 10, 'b', X'AABB')
+        """
+      Then query result ordered
+        | id | hbin   |
+        | 1  | 0080FF |
+      When query
+        """
+        SELECT id, hex(bin) AS hbin
+        FROM delta_ext_binary_json_meta
+        WHERE bin = X'0080FF' AND nested = named_struct('a', 10, 'b', X'AABB')
+        """
+      Then query result ordered
+        | id | hbin   |
+        | 1  | 0080FF |
 
   Rule: Floating-point NaN, Infinity, -Infinity, and -0.0 bounds survive checkpoints, pruning, and metadata aggregates
 
@@ -707,6 +783,11 @@ Feature: Delta Lake Checkpoint stats_parsed and partitionValues_parsed
         | stats_parsed.numRecords   | 3     |
         | stats_parsed.minValues.d  | 1.0   |
         | stats_parsed.nullCount.d  | 0     |
+      Then delta log commit 1 in location add stats raw JSON contains "NaN"
+      Then delta log commit 1 in location add stats raw JSON does not contain "nan"
+      Then delta log commit 2 in location add stats raw JSON contains "Infinity"
+      Then delta log commit 2 in location add stats raw JSON contains "-Infinity"
+      Then delta log commit 2 in location add stats raw JSON does not contain "inf"
       When query
         """
         SELECT
@@ -852,6 +933,187 @@ Feature: Delta Lake Checkpoint stats_parsed and partitionValues_parsed
         | min_d | max_d | cnt_d |
         | NULL  | NULL  | 0     |
 
+    Scenario: Signed -0.0 preserves negative zero sign on MIN and MAX while composite STRUCT bounds never falsely prune NULL children or fabricate extrema
+      Given variable loc_neg_zero for temporary directory delta_neg_zero_extrema
+      Given variable loc_struct_null for temporary directory delta_struct_null_child_prune
+      Given variable loc_struct_extrema for temporary directory delta_struct_extrema
+      Given variable loc_all_nan for temporary directory delta_all_nan_and_part
+      Given variable loc_nan_part for temporary directory delta_neg_nan_partition
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_neg_zero_default
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_neg_zero_meta
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_struct_null_child_tbl
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_struct_extrema_tbl
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_all_nan_struct_tbl
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_neg_nan_part_default
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_neg_nan_part_meta
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_neg_zero_default (d DOUBLE, f FLOAT)
+        USING DELTA
+        LOCATION {{ loc_neg_zero.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_neg_zero_default VALUES (CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT))
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_neg_zero_meta
+        USING DELTA
+        LOCATION {{ loc_neg_zero.sql }}
+        OPTIONS (metadataAsDataRead 'true')
+        """
+      When query
+        """
+        SELECT
+          CASE WHEN 1.0D / MIN(d) = CAST('-Infinity' AS DOUBLE) THEN '-Infinity' ELSE 'WRONG' END AS inv_min_d,
+          CASE WHEN 1.0D / MAX(d) = CAST('-Infinity' AS DOUBLE) THEN '-Infinity' ELSE 'WRONG' END AS inv_max_d
+        FROM delta_neg_zero_default
+        """
+      Then query result
+        | inv_min_d | inv_max_d |
+        | -Infinity | -Infinity |
+      When query
+        """
+        SELECT
+          CASE WHEN 1.0D / MIN(d) = CAST('-Infinity' AS DOUBLE) THEN '-Infinity' ELSE 'WRONG' END AS inv_min_d,
+          CASE WHEN 1.0D / MAX(d) = CAST('-Infinity' AS DOUBLE) THEN '-Infinity' ELSE 'WRONG' END AS inv_max_d
+        FROM delta_neg_zero_meta
+        """
+      Then query result
+        | inv_min_d | inv_max_d |
+        | -Infinity | -Infinity |
+      Given statement template
+        """
+        CREATE TABLE delta_struct_null_child_tbl (id INT, s STRUCT<a: INT, b: INT>)
+        USING DELTA
+        LOCATION {{ loc_struct_null.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_struct_null_child_tbl VALUES
+          (1, named_struct('a', 1, 'b', CAST(NULL AS INT))),
+          (2, named_struct('a', 2, 'b', 50))
+        """
+      When query
+        """
+        SELECT id FROM delta_struct_null_child_tbl
+        WHERE s < named_struct('a', 1, 'b', 10)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 1  |
+      When query
+        """
+        SELECT id FROM delta_struct_null_child_tbl
+        WHERE s <=> named_struct('a', 1, 'b', CAST(NULL AS INT))
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 1  |
+      Given statement template
+        """
+        CREATE TABLE delta_struct_extrema_tbl (s STRUCT<a: INT, b: INT>)
+        USING DELTA
+        LOCATION {{ loc_struct_extrema.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_struct_extrema_tbl VALUES
+          (named_struct('a', 1, 'b', 100)),
+          (named_struct('a', 2, 'b', 1))
+        """
+      When query
+        """
+        SELECT MIN(s).a AS min_a, MIN(s).b AS min_b, MAX(s).a AS max_a, MAX(s).b AS max_b
+        FROM delta_struct_extrema_tbl
+        """
+      Then query result
+        | min_a | min_b | max_a | max_b |
+        | 1     | 100   | 2     | 1     |
+      Given statement template
+        """
+        CREATE TABLE delta_all_nan_struct_tbl (id INT, d DOUBLE, ns STRUCT<d: DOUBLE>)
+        USING DELTA
+        LOCATION {{ loc_all_nan.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_all_nan_struct_tbl VALUES
+          (10, CAST('NaN' AS DOUBLE), named_struct('d', CAST('NaN' AS DOUBLE)))
+        """
+      When query
+        """
+        SELECT id FROM delta_all_nan_struct_tbl WHERE d < 5.0D
+        """
+      Then query result ordered
+        | id |
+      When query
+        """
+        SELECT id FROM delta_all_nan_struct_tbl
+        WHERE d = CAST('NaN' AS DOUBLE) AND ns.d = CAST('NaN' AS DOUBLE)
+        """
+      Then query result ordered
+        | id |
+        | 10 |
+      Given statement template
+        """
+        CREATE TABLE delta_neg_nan_part_default (id INT, p DOUBLE)
+        USING DELTA
+        PARTITIONED BY (p)
+        LOCATION {{ loc_nan_part.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_neg_nan_part_default VALUES
+          (1, CAST('NaN' AS DOUBLE)),
+          (2, 1.5D)
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_neg_nan_part_meta
+        USING DELTA
+        LOCATION {{ loc_nan_part.sql }}
+        OPTIONS (metadataAsDataRead 'true')
+        """
+      When query
+        """
+        SELECT id FROM delta_neg_nan_part_default WHERE p = -CAST('NaN' AS DOUBLE)
+        """
+      Then query result ordered
+        | id |
+        | 1  |
+      When query
+        """
+        SELECT id FROM delta_neg_nan_part_meta WHERE p = -CAST('NaN' AS DOUBLE)
+        """
+      Then query result ordered
+        | id |
+        | 1  |
+
   Rule: Special-character partition column names and empty-string partition values round-trip cleanly
 
     Scenario: Special characters in partition column names and empty, null, and default-marker values remain distinct
@@ -934,3 +1196,36 @@ Feature: Delta Lake Checkpoint stats_parsed and partitionValues_parsed
       Then query result ordered
         | id |
         | 4  |
+
+    Scenario: Double-slash and trailing-percent partition column names round-trip without empty-segment path errors
+      Given variable location for temporary directory delta_cp_stats_double_slash_part
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_double_slash_part_tbl
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_double_slash_part_tbl (
+          id INT,
+          `a//b` STRING,
+          `tax%` INT
+        )
+        USING DELTA
+        PARTITIONED BY (`a//b`, `tax%`)
+        LOCATION {{ location.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_double_slash_part_tbl VALUES
+          (1, 'north', 10),
+          (2, 'south//east', 25)
+        """
+      When query
+        """
+        SELECT id, `a//b` AS ab, `tax%` AS tax
+        FROM delta_cp_stats_double_slash_part_tbl
+        WHERE `tax%` = 25
+        """
+      Then query result ordered
+        | id | ab          | tax |
+        | 2  | south//east | 25  |

@@ -252,6 +252,9 @@ pub(super) struct FieldInfo {
     /// A hidden field is helpful for filtering or sorting plans using columns
     /// of its child plans (e.g. a key column of the left/right plans in an outer join).
     hidden: bool,
+    /// Full `[catalog, ...database, table]` qualifier for an unaliased catalog relation scan
+    /// whose `TableReference` in `DFSchema` was written in shorter 1/2-part form.
+    relation_fqn: Option<(TableReference, Vec<String>)>,
 }
 
 impl FieldInfo {
@@ -439,6 +442,61 @@ impl PlanResolverState {
         self.relation_names.contains_key(reference)
     }
 
+    pub fn set_schema_relation_fqn(
+        &mut self,
+        schema: &datafusion_common::DFSchema,
+        fqn: Vec<String>,
+    ) {
+        for (qualifier, field) in schema.iter() {
+            if let (Some(q), Some(info)) = (qualifier, self.fields.get_mut(field.name())) {
+                info.relation_fqn = Some((q.clone(), fqn.clone()));
+            }
+        }
+    }
+
+    pub fn clear_schema_relation_fqn(&mut self, schema: &datafusion_common::DFSchema) {
+        for (_, field) in schema.iter() {
+            if let Some(info) = self.fields.get_mut(field.name()) {
+                info.relation_fqn = None;
+            }
+        }
+    }
+
+    pub fn field_relation_name<'a>(
+        &'a self,
+        reference: &'a TableReference,
+        field_id: Option<&str>,
+    ) -> Vec<&'a str> {
+        if let Some(name) = self.relation_names.get(reference) {
+            return name.iter().map(String::as_str).collect();
+        }
+        if let Some(field_id) = field_id
+            && let Some(info) = self.fields.get(field_id)
+            && let Some((orig_ref, fqn)) = &info.relation_fqn
+            && orig_ref == reference
+        {
+            return fqn.iter().map(String::as_str).collect();
+        }
+        self.relation_name(reference)
+    }
+
+    pub fn field_has_extended_qualifier(
+        &self,
+        reference: Option<&TableReference>,
+        field_id: &str,
+    ) -> bool {
+        let Some(reference) = reference else {
+            return false;
+        };
+        if self.is_multipart_relation(reference) {
+            return true;
+        }
+        self.fields
+            .get(field_id)
+            .and_then(|info| info.relation_fqn.as_ref())
+            .is_some_and(|(orig_ref, _)| orig_ref == reference)
+    }
+
     pub fn next_field_id(&mut self) -> String {
         let id = self.next_id;
         self.next_id += 1;
@@ -465,6 +523,7 @@ impl PlanResolverState {
                 name: String::new(),
                 // Temporary bindings must not participate in wildcard expansion.
                 hidden: true,
+                relation_fqn: None,
             },
         );
         Ok(field_id)
@@ -496,6 +555,7 @@ impl PlanResolverState {
             origin,
             name,
             hidden,
+            relation_fqn: None,
         };
         self.fields.insert(field_id.clone(), info);
         field_id
@@ -526,6 +586,7 @@ impl PlanResolverState {
                 origin: self.next_origin(),
                 name,
                 hidden: false,
+                relation_fqn: None,
             };
             self.fields.insert(field_id.to_string(), info);
         }

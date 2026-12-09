@@ -541,10 +541,9 @@ impl IcebergRestCatalogProvider {
     }
 
     /// Run a single outbound REST request, retrying it once if the server
-    /// answers `401 Unauthorized`. Each attempt builds an [`ApiClient`] from a
-    /// freshly resolved credential, so a projected service account token that
-    /// rotated mid-operation (or a cached dynamic token invalidated on `401`)
-    /// is picked up on the retry.
+    /// answers `401 Unauthorized`. Invalidating the rejected token first lets
+    /// caching credential providers refresh before the retry while preserving
+    /// unconditional single-retry recovery for rotating credential sources.
     async fn with_auth_retry<T, E, F, Fut>(&self, call: F) -> CatalogResult<Result<T, ApiError<E>>>
     where
         F: Fn(ApiClient) -> Fut,

@@ -132,20 +132,20 @@ impl IcebergCredentialPrefix {
 fn is_supported_cloud_scheme(scheme: &str) -> bool {
     matches!(
         canonical_storage_scheme(scheme).as_ref(),
-        "s3" | "abfs" | "wasb" | "gs" | "http" | "https"
+        "s3" | "abfs" | "wasb" | "adl" | "gs" | "http" | "https"
     )
 }
 
 fn is_supported_scheme_only_prefix(scheme: &str) -> bool {
     matches!(
         canonical_storage_scheme(scheme).as_ref(),
-        "s3" | "abfs" | "wasb" | "gs"
+        "s3" | "abfs" | "wasb" | "adl" | "gs"
     )
 }
 
 fn is_routable_cloud_location(prefix: &StorageLocationPrefix) -> bool {
     match canonical_storage_scheme(prefix.scheme()).as_ref() {
-        "s3" | "abfs" | "wasb" | "gs" => prefix.host().is_some(),
+        "s3" | "abfs" | "wasb" | "adl" | "gs" => prefix.host().is_some(),
         "http" | "https" => prefix.to_logical_cloud_location().is_some(),
         _ => false,
     }
@@ -207,29 +207,32 @@ pub(crate) fn parent_directory_location(location: &str) -> Option<String> {
 }
 
 /// Specificity rank for a covering prefix match:
-/// `(kind, raw_match_len, segment_len, exact_raw)`.
+/// `(kind, logical_depth, raw_match_len, exact_raw)`.
 ///
 /// Full URL prefixes (`kind = 1`) always outrank scheme-only prefixes (`kind = 0`).
-/// Among full URL prefixes, a longer verbatim-matching raw path prefix outranks a
-/// shorter one, longer decoded segment prefixes outrank shorter ancestors, and exact
-/// raw-segment matches outrank percent-decoded fallback matches of the same length.
+/// Among full URL prefixes, deeper logical object-path depth outranks shallower ancestors
+/// (including across equivalent cloud schemes/endpoints), longer verbatim-matching raw
+/// path prefixes outrank shorter or cross-scheme matches of the same depth, and exact
+/// same-scheme raw-segment matches set `exact_raw = true`.
 type PrefixRank = (u8, usize, usize, bool);
 
 fn location_covers_rank(
     prefix: &StorageLocationPrefix,
     target: &StorageLocationPrefix,
 ) -> Option<PrefixRank> {
-    if !prefix.covers(target) {
-        return None;
+    let logical_depth = prefix.logical_cloud_cover_depth(target)?;
+    if prefix.covers(target) {
+        let raw_match_len = prefix
+            .raw_segments()
+            .iter()
+            .zip(target.raw_segments().iter())
+            .take_while(|(p, t)| p == t)
+            .count();
+        let exact_raw = raw_match_len == prefix.raw_segments().len();
+        Some((1, logical_depth, raw_match_len, exact_raw))
+    } else {
+        Some((1, logical_depth, 0, false))
     }
-    let raw_match_len = prefix
-        .raw_segments()
-        .iter()
-        .zip(target.raw_segments().iter())
-        .take_while(|(p, t)| p == t)
-        .count();
-    let exact_raw = raw_match_len == prefix.raw_segments().len();
-    Some((1, raw_match_len, prefix.decoded_segments().len(), exact_raw))
 }
 
 /// Returns a specificity rank if `prefix` covers `target` on a decoded path-segment boundary.
@@ -238,12 +241,33 @@ fn prefix_covers(
     target: &StorageLocationPrefix,
 ) -> Option<PrefixRank> {
     match prefix {
-        IcebergCredentialPrefix::SchemeOnly(p_scheme) if target.scheme() == p_scheme => {
-            Some((0, 0, p_scheme.len(), false))
+        IcebergCredentialPrefix::SchemeOnly(p_scheme) => {
+            let matches_scheme = target.scheme() == p_scheme
+                || resolve_cloud_backend_and_host(p_scheme, None)
+                    .map(|(b, _)| b)
+                    .zip(
+                        target
+                            .to_logical_cloud_location()
+                            .map(|loc| loc.backend)
+                            .or_else(|| {
+                                resolve_cloud_backend_and_host(target.scheme(), target.host())
+                                    .map(|(b, _)| b)
+                            }),
+                    )
+                    .is_some_and(|(left, right)| left == right);
+            matches_scheme.then_some((0, 0, p_scheme.len(), false))
         }
         IcebergCredentialPrefix::Location(p_loc) => location_covers_rank(p_loc, target),
-        _ => None,
     }
+}
+
+fn is_strict_logical_ancestor(
+    prefix: &StorageLocationPrefix,
+    target: &StorageLocationPrefix,
+) -> bool {
+    prefix
+        .logical_cloud_cover_depth(target)
+        .is_some_and(|depth| depth < target.object_segments().len())
 }
 
 fn is_strict_ancestor(prefix: &StorageLocationPrefix, target: &StorageLocationPrefix) -> bool {
@@ -497,7 +521,7 @@ fn resolve_cloud_backend_and_host<'a>(
 ) -> Option<(CloudBackendKind, Option<&'a str>)> {
     match canonical_storage_scheme(scheme).as_ref() {
         "s3" => Some((CloudBackendKind::S3, host)),
-        "abfs" | "wasb" => Some((CloudBackendKind::Azure, host)),
+        "abfs" | "wasb" | "adl" => Some((CloudBackendKind::Azure, host)),
         "gs" => Some((CloudBackendKind::Gcs, host)),
         "http" | "https" => {
             let h = host?;
@@ -617,7 +641,7 @@ fn parse_storage_credentials<'a>(
                 if !is_supported_scheme_only_prefix(scheme) || !covers_any_root {
                     continue;
                 }
-                if matches!(scheme.as_str(), "abfs" | "wasb") {
+                if matches!(scheme.as_str(), "abfs" | "wasb" | "adl") {
                     None
                 } else {
                     let extracted = extract_credential(
@@ -765,7 +789,7 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             .collect();
     let out_of_root_extras: Vec<(&str, &StorageLocationPrefix)> = parsed_additional_locations
         .iter()
-        .filter(|(_, extra)| !table_prefix.covers(extra))
+        .filter(|(_, extra)| table_prefix.logical_cloud_cover_depth(extra).is_none())
         .map(|(raw, extra)| (*raw, extra))
         .collect();
 
@@ -803,19 +827,22 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             let IcebergCredentialPrefix::Location(entry_loc) = &entry.prefix else {
                 continue;
             };
-            if entry_loc.is_bucket_root() || entry_loc.covers(&table_prefix) {
+            if entry_loc.is_bucket_root()
+                || entry_loc.logical_cloud_cover_depth(&table_prefix).is_some()
+            {
                 continue;
             }
             // Broad ancestors covering out-of-root table locations (e.g. a shared warehouse
             // prefix covering `write.data.path` and sibling tables) must not be installed
             // verbatim; clamp them strictly to the validated `additional_table_locations` below.
-            let covers_extra_outside_table_roots = !table_prefix.covers(entry_loc)
-                && !out_of_root_extras
-                    .iter()
-                    .any(|(_, extra)| is_strict_ancestor(extra, entry_loc))
-                && out_of_root_extras
-                    .iter()
-                    .any(|(_, extra)| entry_loc.covers(extra));
+            let covers_extra_outside_table_roots =
+                table_prefix.logical_cloud_cover_depth(entry_loc).is_none()
+                    && !out_of_root_extras
+                        .iter()
+                        .any(|(_, extra)| is_strict_logical_ancestor(extra, entry_loc))
+                    && out_of_root_extras
+                        .iter()
+                        .any(|(_, extra)| entry_loc.logical_cloud_cover_depth(extra).is_some());
             if covers_extra_outside_table_roots {
                 continue;
             }

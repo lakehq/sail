@@ -92,6 +92,8 @@ impl PageTokens {
 }
 
 /// Provider for Unity Catalog.
+type LocationNormalizer = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 pub struct UnityCatalogProvider {
     name: String,
     options: UnityCatalogOptions,
@@ -102,7 +104,7 @@ pub struct UnityCatalogProvider {
     fixed_delta_commit_api: Option<DeltaCommitApi>,
     /// Optional location normalizer applied to catalog-reported storage locations and
     /// internal location comparisons (e.g. OneLake `https://onelake.dfs...` -> `abfss://...`).
-    location_normalizer: Option<fn(&str) -> Option<String>>,
+    location_normalizer: Option<LocationNormalizer>,
     /// Per-catalog single-flight discovery cells for the Delta commit API (lowercased keys).
     delta_commit_apis: Mutex<HashMap<String, Arc<OnceCell<DeltaCommitApi>>>>,
 }
@@ -185,13 +187,16 @@ impl UnityCatalogProvider {
 
     /// Configures a location normalizer applied uniformly to storage locations returned
     /// by Unity Catalog and compared internally (such as OneLake `https://` -> `abfss://`).
-    pub fn with_location_normalizer(mut self, normalizer: fn(&str) -> Option<String>) -> Self {
-        self.location_normalizer = Some(normalizer);
+    pub fn with_location_normalizer(
+        mut self,
+        normalizer: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.location_normalizer = Some(Arc::new(normalizer));
         self
     }
 
     pub(super) fn normalize_location(&self, location: String) -> String {
-        match self.location_normalizer {
+        match self.location_normalizer.as_ref() {
             Some(normalizer) => normalizer(&location).unwrap_or(location),
             None => location,
         }
@@ -331,6 +336,39 @@ impl UnityCatalogProvider {
         }
     }
 
+    pub(super) fn column_info_to_status(
+        mut col: r#gen::ColumnInfo,
+        is_partition: bool,
+    ) -> CatalogResult<TableColumnStatus> {
+        let resolved = unity_type_to_data_type_with_metadata(
+            col.type_name.map(|type_name| *type_name),
+            col.type_json.take(),
+            col.type_text.take(),
+            col.type_precision,
+            col.type_scale,
+            col.type_interval_type.take(),
+        )?;
+        let metadata: BTreeMap<String, String> = resolved.metadata.into_iter().collect();
+        let features = ColumnFeatures::from_metadata_map(&metadata);
+        let comment = col.comment.take().or_else(|| features.comment());
+        let default = features.current_default();
+        let generated_always_as = features.generation_expression();
+        let identity = features.identity();
+        Ok(TableColumnStatus {
+            metadata,
+            name: col.name.unwrap_or_default(),
+            data_type: resolved.data_type,
+            nullable: col.nullable.unwrap_or(true),
+            comment,
+            default,
+            generated_always_as,
+            identity,
+            is_partition,
+            is_bucket: false,
+            is_cluster: false,
+        })
+    }
+
     pub(super) fn table_info_to_table_status(
         &self,
         table_info: r#gen::TableInfo,
@@ -372,60 +410,20 @@ impl UnityCatalogProvider {
         let converted_columns = raw_columns
             .into_iter()
             .enumerate()
-            .map(|(col_idx, col)| {
-                let r#gen::ColumnInfo {
-                    comment,
-                    name,
-                    nullable,
-                    partition_index,
-                    position,
-                    type_interval_type,
-                    type_json,
-                    type_name,
-                    type_precision,
-                    type_scale,
-                    type_text,
-                } = col;
+            .map(|(col_idx, mut col)| {
                 let partition_index = if ignore_partition_index {
                     None
                 } else {
-                    partition_index.filter(|&idx| idx >= 0)
+                    col.partition_index.filter(|&idx| idx >= 0)
                 };
-                let name = name.unwrap_or_default();
                 if let Some(idx) = partition_index
-                    && !name.is_empty()
+                    && let Some(name) = col.name.as_deref().filter(|n| !n.is_empty())
                 {
-                    let pos_tie = position.map_or(i64::MAX, i64::from);
-                    partition_entries.push((idx, pos_tie, col_idx, name.clone()));
+                    let pos_tie = col.position.map_or(i64::MAX, i64::from);
+                    partition_entries.push((idx, pos_tie, col_idx, name.to_string()));
                 }
-                let resolved = unity_type_to_data_type_with_metadata(
-                    type_name.map(|type_name| *type_name),
-                    type_json,
-                    type_text,
-                    type_precision,
-                    type_scale,
-                    type_interval_type,
-                )?;
-                let metadata: BTreeMap<String, String> = resolved.metadata.into_iter().collect();
-                let features = ColumnFeatures::from_metadata_map(&metadata);
-                let comment = comment.or_else(|| features.comment());
-                let default = features.current_default();
-                let generated_always_as = features.generation_expression();
-                let identity = features.identity();
-                let nullable = nullable.unwrap_or(true);
-                Ok(TableColumnStatus {
-                    metadata,
-                    name,
-                    data_type: resolved.data_type,
-                    nullable,
-                    comment,
-                    default,
-                    generated_always_as,
-                    identity,
-                    is_partition: partition_index.is_some(),
-                    is_bucket: false,
-                    is_cluster: false,
-                })
+                col.name = Some(col.name.unwrap_or_default());
+                Self::column_info_to_status(col, partition_index.is_some())
             })
             .collect::<CatalogResult<Vec<_>>>();
 
@@ -1293,7 +1291,7 @@ impl CatalogProvider for UnityCatalogProvider {
 
 /// Enriches top-level column metadata with `comment`, `CURRENT_DEFAULT`,
 /// `delta.generationExpression`, and `delta.identity.*` from [`CreateTableColumnOptions`]
-/// so Unity Catalog `ColumnInfo.type_json` preserves full column features (`CB-04`, `CB-31(2)`).
+/// so Unity Catalog `ColumnInfo.type_json` preserves full column features.
 fn enrich_unity_column_metadata(col: &CreateTableColumnOptions) -> Vec<(String, String)> {
     let mut col_metadata = col.metadata.clone();
     if let Some(comment) = &col.comment {

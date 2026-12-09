@@ -2705,7 +2705,7 @@ fn cast_array_with_schema_evolution_inner(
     }
 }
 
-fn prepare_list_values_and_offsets<O: OffsetSizeTrait>(
+pub(crate) fn prepare_list_values_and_offsets<O: OffsetSizeTrait>(
     offsets: &OffsetBuffer<O>,
     values: &ArrayRef,
     effective_nulls: Option<&NullBuffer>,
@@ -3194,7 +3194,7 @@ fn rebase_list_view_offsets_and_sizes<O: OffsetSizeTrait>(
     )
 }
 
-fn prepare_list_view_values_and_offsets<O: OffsetSizeTrait>(
+pub(crate) fn prepare_list_view_values_and_offsets<O: OffsetSizeTrait>(
     offsets: &ScalarBuffer<O>,
     sizes: &ScalarBuffer<O>,
     values: &ArrayRef,
@@ -3643,7 +3643,7 @@ fn dictionary_active_mask<K: ArrowDictionaryKeyType>(
     NullBuffer::from(used)
 }
 
-fn dictionary_active_mask_dynamic(
+pub(crate) fn dictionary_active_mask_dynamic(
     source: &dyn Array,
     parent_nulls: Option<&NullBuffer>,
 ) -> Result<NullBuffer> {
@@ -3666,7 +3666,7 @@ fn fill_null_keys_with_zero<T: ArrowPrimitiveType>(keys: &PrimitiveArray<T>) -> 
     ))
 }
 
-fn fill_null_dictionary_keys_with_zero(keys: &dyn Array) -> Result<ArrayRef> {
+pub(crate) fn fill_null_dictionary_keys_with_zero(keys: &dyn Array) -> Result<ArrayRef> {
     downcast_integer_array! {
         keys => Ok(fill_null_keys_with_zero(keys)),
         other => exec_err!("Unsupported dictionary key type: {other}"),

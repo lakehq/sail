@@ -344,7 +344,7 @@ impl PlanResolver<'_> {
                 });
                 let full_width = input_columns.len() == remaining.clone().count();
                 remaining
-                    .filter(|c| full_width || !info.column_is_omittable(c, &column_match))
+                    .filter(|c| full_width || !info.column_is_omittable(c, &column_match, true))
                     .map(|c| c.name.clone().into())
                     .collect()
             }
@@ -481,13 +481,7 @@ impl PlanResolver<'_> {
             properties: vec![],
             write_options: vec![],
         };
-        let tracked = Self::omitted_identity_columns(
-            &input,
-            &column_match,
-            &info,
-            false,
-            self.config.case_sensitive,
-        )?;
+        let tracked = self.omitted_identity_columns(&input, &column_match, &info, true, false)?;
         let input = self
             .rewrite_write_input(input, column_match, &info, true, &[], false, state)
             .await?;
@@ -594,18 +588,12 @@ impl PlanResolver<'_> {
             };
             (input, mode, column_match, None)
         };
-        let tracked = Self::omitted_identity_columns(
-            &input,
-            &column_match,
-            &info,
-            false,
-            self.config.case_sensitive,
-        )?;
+        let tracked = self.omitted_identity_columns(&input, &column_match, &info, true, false)?;
         let input = self
             .rewrite_write_input(input, column_match, &info, true, &[], false, state)
             .await?;
         let input = self
-            .apply_delta_table_constraints(input, &info, state)
+            .apply_delta_table_constraints(input, &info, false, state)
             .await?;
         let mut builder = WritePlanBuilder::new()
             .with_identity_columns_to_track(tracked)

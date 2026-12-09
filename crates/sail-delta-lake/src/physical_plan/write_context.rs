@@ -866,8 +866,9 @@ fn merge_schemas(table_schema: &Schema, input_schema: &Schema) -> Result<SchemaR
                 DeltaTypeConverter::promote_field_types(existing_field, input_field)?;
             field_map.insert(key, promoted_field);
         } else {
-            let new_field =
-                strip_implicit_column_features_arrow(&nullable_query_field(input_field.as_ref()));
+            let new_field = crate::schema::strip_implicit_column_features_arrow_field(
+                &nullable_query_field(input_field.as_ref()),
+            );
             field_map.insert(key.clone(), new_field);
             field_order.push(key);
         }
@@ -885,30 +886,6 @@ fn merge_schemas(table_schema: &Schema, input_schema: &Schema) -> Result<SchemaR
         .collect::<Result<Vec<Field>>>()?;
 
     Ok(Arc::new(Schema::new(merged_fields)))
-}
-
-fn strip_implicit_column_features_arrow(field: &Field) -> Field {
-    let mut cleaned = field.clone();
-    if !cleaned.metadata().is_empty() {
-        let mut meta = cleaned.metadata().clone();
-        meta.retain(|k, _| {
-            !matches!(
-                k.as_str(),
-                "delta.generationExpression"
-                    | "CURRENT_DEFAULT"
-                    | "EXISTS_DEFAULT"
-                    | "delta.invariants"
-                    | "delta.typeChanges"
-            ) && !k.starts_with("delta.identity.")
-        });
-        cleaned = Field::new(
-            cleaned.name().clone(),
-            cleaned.data_type().clone(),
-            cleaned.is_nullable(),
-        )
-        .with_metadata(meta);
-    }
-    cleaned
 }
 
 fn validate_schema_compatibility(table_schema: &Schema, input_schema: &Schema) -> Result<()> {

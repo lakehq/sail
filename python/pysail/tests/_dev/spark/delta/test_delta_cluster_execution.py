@@ -3,19 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pyspark.sql.functions as F  # noqa: N812
 import pytest
-from pyarrow import ipc
 from pyspark.errors import PySparkException
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
+from pysail.testing.spark.utils.common import write_arrow_file
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 pytestmark = pytest.mark.spark(skip_if_jvm=True, reason="Sail local-cluster mode only")
 
@@ -60,14 +56,6 @@ def observer_spark(cluster_sessions):
     # Query `system.execution.*` from a separate observer session so observation
     # queries do not register jobs inside the session under test.
     return cluster_sessions.create()
-
-
-def _write_arrow_file(directory: Path, table: pa.Table, filename: str = "part0.arrow") -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / filename
-    with pa.OSFile(str(target), "wb") as sink, ipc.new_file(sink, table.schema) as writer:
-        writer.write_table(table)
-    return directory
 
 
 def _server_session_id(observer, target_spark) -> str:
@@ -122,7 +110,7 @@ def _jobs_since(spark, session_id: str, prev_job_id: int):
 def test_single_partition_delta_and_iceberg_writes_separate_worker_and_driver_stages(
     cluster_spark, observer_spark, shuffle_backend, tmp_path
 ):
-    """CB-38 + COLD2-13: 1-partition Delta/Iceberg writes execute writers on workers and
+    """Single-partition Delta and Iceberg writes execute writers on workers and
     commits on the driver without double-shuffling existing 1-partition exchanges."""
     spark = cluster_spark
     session_id = _server_session_id(observer_spark, spark)
@@ -185,7 +173,7 @@ def test_single_partition_delta_and_iceberg_writes_separate_worker_and_driver_st
 
 
 def test_stage_barrier_orders_preconditions_before_dependent_stages(cluster_spark, observer_spark, tmp_path):
-    """CB-37: Precondition stages complete strictly before dependent stages start, and a
+    """Precondition stages complete strictly before dependent stages start, and a
     failed precondition prevents dependent worker stages from being scheduled."""
     spark = cluster_spark
     session_id = _server_session_id(observer_spark, spark)
@@ -251,12 +239,39 @@ def test_stage_barrier_orders_preconditions_before_dependent_stages(cluster_spar
         scheduled_worker_tasks = [t for t in fail_tasks if t.job_id == failed_job and t.stage in failed_worker_stages]
         assert scheduled_worker_tasks == []
         assert not fail_dir.exists() or list(fail_dir.iterdir()) == []
+
+        # Also verify a failing precondition on a `USING delta` CTAS keeps dependent Worker
+        # stages unscheduled and creates neither data files nor `_delta_log`.
+        fail_delta_dir = tmp_path / "barrier_delta_ctas_missing_ns"
+        fail_delta_loc = escape_sql_string_literal(fail_delta_dir.as_uri())
+        before_delta_fail = _max_job_id(observer_spark, session_id)
+        with pytest.raises(PySparkException, match=r"(?i)(missing_barrier_schema|schema|database|not found)"):
+            spark.sql(
+                f"""
+                CREATE TABLE missing_barrier_schema.barrier_delta_ctas
+                USING delta LOCATION '{fail_delta_loc}' AS
+                SELECT id % 13 AS k, COUNT(*) AS v
+                FROM range(0, 200, 1, 4)
+                GROUP BY id % 13
+                """  # noqa: S608
+            )
+        delta_fail_stages, delta_fail_tasks = _jobs_since(observer_spark, session_id, before_delta_fail)
+        if delta_fail_stages:
+            failed_delta_job = max(s.job_id for s in delta_fail_stages)
+            failed_delta_workers = {
+                s.stage for s in delta_fail_stages if s.job_id == failed_delta_job and s.placement == "Worker"
+            }
+            scheduled_delta_tasks = [
+                t for t in delta_fail_tasks if t.job_id == failed_delta_job and t.stage in failed_delta_workers
+            ]
+            assert scheduled_delta_tasks == []
+        assert not fail_delta_dir.exists() or list(fail_delta_dir.iterdir()) == []
     finally:
         spark.sql("DROP TABLE IF EXISTS barrier_ctas")
 
 
 def test_stage_barrier_delta_constraints_truncate_and_shared_cte_siblings(cluster_spark, tmp_path):
-    """CB-37 + DQ-SC-07: Delta ADD CONSTRAINT validation barrier, TRUNCATE barrier, and
+    """Delta ADD CONSTRAINT validation barrier, TRUNCATE barrier, and
     shared CTEs consumed across sibling branches execute cleanly in local-cluster."""
     spark = cluster_spark
     loc = escape_sql_string_literal((tmp_path / "delta_barrier_ops").as_uri())
@@ -302,8 +317,8 @@ def test_stage_barrier_delta_constraints_truncate_and_shared_cte_siblings(cluste
 
 
 def test_distributed_write_container_align_udf_replace_where_and_arrow_containers(cluster_spark, tmp_path):
-    """CB-09 + CB-25 + Section 8.1: WriteContainerAlignUdf serializes over protobuf tag 47
-    to cluster workers for evolved replaceWhere writes and nested Arrow container alignment."""
+    """WriteContainerAlignUdf serializes over execution plan protobuf to cluster workers
+    for evolved replaceWhere writes and nested Arrow container alignment."""
     spark = cluster_spark
     prev_tz = spark.conf.get("spark.sql.session.timeZone")
     spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
@@ -380,7 +395,7 @@ def test_distributed_write_container_align_udf_replace_where_and_arrow_container
                 ]
             ),
         )
-        evolve_src = _write_arrow_file(tmp_path / "arrow_cluster_evolve", evolve_table)
+        evolve_src = write_arrow_file(tmp_path / "arrow_cluster_evolve", evolve_table)
         (
             spark.read.format("arrow")
             .load(str(evolve_src))
@@ -424,7 +439,7 @@ def test_distributed_write_container_align_udf_replace_where_and_arrow_container
                 ]
             ),
         )
-        arrow_src = _write_arrow_file(tmp_path / "arrow_cluster_align", pa_table)
+        arrow_src = write_arrow_file(tmp_path / "arrow_cluster_align", pa_table)
 
         (
             spark.read.format("arrow")

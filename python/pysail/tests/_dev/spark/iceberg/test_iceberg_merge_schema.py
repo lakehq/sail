@@ -22,14 +22,15 @@ def test_iceberg_wire_ordered_merge_schema_options_and_strict_booleans(spark, sq
         )
         extra_df = spark.createDataFrame([(2, "extra_row", 42)], "id LONG, name STRING, bonus INT")
 
-        # Both `mergeSchema` and `merge-schema` spellings set to `"false"` must reject the extra column.
-        for key in ("mergeSchema", "merge-schema"):
+        # Cross-alias keys (`mergeSchema` vs `merge-schema`) remain distinct in PySpark's client
+        # option dict and travel as two wire entries; last entry in wire arrival order wins.
+        for first_key, second_key in (("mergeSchema", "merge-schema"), ("merge-schema", "mergeSchema")):
             with pytest.raises(Exception, match=r"(?i)(column|schema|not found|bonus)"):
                 (
                     extra_df.write.format("iceberg")
                     .mode("append")
-                    .option(key, "true")
-                    .option(key, "false")
+                    .option(first_key, "true")
+                    .option(second_key, "false")
                     .save(table.location())
                 )
 
@@ -38,11 +39,11 @@ def test_iceberg_wire_ordered_merge_schema_options_and_strict_booleans(spark, sq
             with pytest.raises(Exception, match=r"(?i)boolean|invalid option"):
                 extra_df.write.format("iceberg").mode("append").option("mergeSchema", bad_bool).save(table.location())
 
-        # `merge-schema` set to `"true"` must evolve the schema.
+        # `"false"` followed by `"true"` across distinct option aliases must evolve the schema.
         (
             extra_df.write.format("iceberg")
             .mode("append")
-            .option("merge-schema", "false")
+            .option("mergeSchema", "false")
             .option("merge-schema", "true")
             .save(table.location())
         )
@@ -92,5 +93,46 @@ def test_iceberg_catalog_table_write_preserves_metadata_location_and_properties(
         assert "current-snapshot-id" in props
         metadata_files = sorted((table_path / "metadata").glob("*.metadata.json"))
         assert len(metadata_files) >= 4
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_iceberg_positional_and_case_insensitive_insert_after_column_reorder(spark, tmp_path):
+    table_name = "iceberg_reordered_positional_insert"
+    table_path = tmp_path / "iceberg_reordered_tbl"
+    escaped_path = escape_sql_string_literal(str(table_path))
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {table_name} (
+              ID INT,
+              Note STRING
+            )
+            USING iceberg
+            LOCATION '{escaped_path}'
+            """
+        )
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'initial')")  # noqa: S608
+        spark.sql(f"ALTER TABLE {table_name} ALTER COLUMN Note FIRST")
+
+        # Positional INSERT uses the authoritative reordered Iceberg snapshot schema `(Note, ID)`,
+        # while named INSERT and DataFrame `saveAsTable("append")` match mixed-case columns cleanly.
+        spark.sql(f"INSERT INTO {table_name} VALUES ('reordered_pos', 2)")  # noqa: S608
+        spark.sql(f"INSERT INTO {table_name} (id, note) VALUES (3, 'named_ci')")  # noqa: S608
+        (
+            spark.createDataFrame([(4, "df_ci")], "id INT, note STRING")
+            .write.format("iceberg")
+            .mode("append")
+            .saveAsTable(table_name)
+        )
+
+        assert spark.table(table_name).columns == ["Note", "ID"]
+        rows = spark.table(table_name).orderBy("ID").collect()
+        assert [(r.Note, r.ID) for r in rows] == [
+            ("initial", 1),
+            ("reordered_pos", 2),
+            ("named_ci", 3),
+            ("df_ci", 4),
+        ]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")

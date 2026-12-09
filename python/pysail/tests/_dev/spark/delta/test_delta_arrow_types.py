@@ -12,15 +12,16 @@ from __future__ import annotations
 
 import datetime
 import json
+import struct
 import uuid
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pytest
-from pyarrow import ipc
 from pyspark.sql import Row
 
+from pysail.testing.spark.utils.common import write_arrow_file
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.delta.test_delta_clustering import (
     _inject_clustering_commit,
@@ -32,14 +33,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _VARIANT_EXT_NAME = b"arrow.parquet.variant"
-
-
-def _write_arrow_file(directory: Path, table: pa.Table, filename: str = "part0.arrow") -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / filename
-    with pa.OSFile(str(target), "wb") as sink, ipc.new_file(sink, table.schema) as writer:
-        writer.write_table(table)
-    return directory
 
 
 def _field_json(name: str, data_type: Any, *, nullable: bool = True) -> dict[str, Any]:
@@ -133,7 +126,7 @@ def test_arrow_types_delta_log_schema_conversion(spark, tmp_path: Path) -> None:
             ),
         }
     )
-    src_supported = _write_arrow_file(tmp_path / "src_supported", supported_table)
+    src_supported = write_arrow_file(tmp_path / "src_supported", supported_table)
     out_supported = tmp_path / "delta_supported"
     spark.read.format("arrow").load(str(src_supported)).write.format("delta").save(str(out_supported))
 
@@ -203,9 +196,7 @@ def test_arrow_types_delta_log_schema_conversion(spark, tmp_path: Path) -> None:
             pa.field("ts_ns_ntz", pa.timestamp("ns")),
         ]
     )
-    src_schema_only = _write_arrow_file(
-        tmp_path / "src_schema_only", pa.Table.from_pylist([], schema=schema_only_arrow)
-    )
+    src_schema_only = write_arrow_file(tmp_path / "src_schema_only", pa.Table.from_pylist([], schema=schema_only_arrow))
     out_schema_only = tmp_path / "delta_schema_only"
     spark.read.format("arrow").load(str(src_schema_only)).write.format("delta").save(str(out_schema_only))
     assert _delta_schema_fields(out_schema_only) == {
@@ -249,7 +240,7 @@ def test_arrow_types_delta_log_schema_conversion(spark, tmp_path: Path) -> None:
         ("sparse_union", pa.table({"c": pa.UnionArray.from_sparse(pa.array([], type=pa.int8()), [])}))
     )
     for label, arrow_tbl in unsupported_tables:
-        src = _write_arrow_file(tmp_path / f"src_bad_{label}", arrow_tbl)
+        src = write_arrow_file(tmp_path / f"src_bad_{label}", arrow_tbl)
         out = tmp_path / f"delta_bad_{label}"
         with pytest.raises(Exception):  # noqa: B017, PT011
             spark.read.format("arrow").load(str(src)).write.format("delta").save(str(out))
@@ -299,7 +290,7 @@ def test_non_spark_arrow_types_stats_schema_and_skipping_eligibility(spark, tmp_
             "bool_col": pa.array([True, None], type=pa.bool_()),
         }
     )
-    src = _write_arrow_file(tmp_path / "src_arrow_stats", arrow_table)
+    src = write_arrow_file(tmp_path / "src_arrow_stats", arrow_table)
     out = tmp_path / "delta_arrow_stats"
 
     # Bootstrap empty v0 table from the Arrow schema, enable zero default indexed cols + checkpointing,
@@ -354,7 +345,7 @@ def test_arrow_decimal_variants_promotion_and_narrowing(spark, tmp_path: Path) -
     and Decimal256 inputs consistently: widening succeeds under `mergeSchema`, narrower inputs
     do not shrink the table's decimal type, and narrowing / incompatible scales are rejected."""
     table_path = tmp_path / "delta_decimal_promo"
-    src_base = _write_arrow_file(
+    src_base = write_arrow_file(
         tmp_path / "src_dec128_base",
         pa.table({"amount": pa.array([Decimal("12.34")], type=pa.decimal128(10, 2))}),
     )
@@ -368,7 +359,7 @@ def test_arrow_decimal_variants_promotion_and_narrowing(spark, tmp_path: Path) -
     assert _delta_schema_fields(table_path) == {"amount": "decimal(10,2)"}
 
     # 1. Appending Decimal32(9, 2) into Decimal128(10, 2) widens cleanly and does not shrink schema.
-    src_d32 = _write_arrow_file(
+    src_d32 = write_arrow_file(
         tmp_path / "src_dec32",
         pa.table({"amount": pa.array([Decimal("5.67")], type=pa.decimal32(9, 2))}),
     )
@@ -379,7 +370,7 @@ def test_arrow_decimal_variants_promotion_and_narrowing(spark, tmp_path: Path) -
 
     # 2. Appending wider Decimal64(15, 2) without `mergeSchema` fails precision-loss / schema checks,
     # and succeeds with `mergeSchema=true` widening the table to decimal(15,2).
-    src_d64 = _write_arrow_file(
+    src_d64 = write_arrow_file(
         tmp_path / "src_dec64",
         pa.table({"amount": pa.array([Decimal("1234567890.12")], type=pa.decimal64(15, 2))}),
     )
@@ -394,7 +385,7 @@ def test_arrow_decimal_variants_promotion_and_narrowing(spark, tmp_path: Path) -
 
     # 3. Appending wider Decimal256(20, 2) without `mergeSchema` fails, and succeeds with `mergeSchema=true`.
     # Use two distinct values so DataFusion scans Parquet rather than folding 1-row file stats.
-    src_d256 = _write_arrow_file(
+    src_d256 = write_arrow_file(
         tmp_path / "src_dec256",
         pa.table(
             {
@@ -432,7 +423,7 @@ def test_arrow_decimal_variants_promotion_and_narrowing(spark, tmp_path: Path) -
         f"LOCATION '{escape_sql_string_literal(str(mismatch_path))}'"
     ).collect()
     try:
-        src_bad_scale = _write_arrow_file(
+        src_bad_scale = write_arrow_file(
             tmp_path / "src_dec64_bad_scale",
             pa.table({"amount": pa.array([Decimal("1.2345")], type=pa.decimal64(10, 4))}),
         )
@@ -487,7 +478,7 @@ def test_arrow_decimal_variants_promotion_and_narrowing(spark, tmp_path: Path) -
             "TBLPROPERTIES ('delta.enableTypeWidening' = 'true')"
         ).collect()
         try:
-            src_narrow = _write_arrow_file(tmp_path / f"src_{label}", src_tbl)
+            src_narrow = write_arrow_file(tmp_path / f"src_{label}", src_tbl)
             for merge_schema in ("false", "true"):
                 with pytest.raises(Exception, match=r"(?i)precision|scale|mismatch|decimal|unsafe"):
                     spark.read.format("arrow").load(str(src_narrow)).write.format("delta").mode("append").option(
@@ -505,7 +496,7 @@ def test_arrow_list_variants_schema_merging_and_fixed_size_list(spark, tmp_path:
     table_path = tmp_path / "delta_list_variants"
 
     # Bootstrap with `FixedSizeList<Int32, 2>` (Delta stores canonical `array<integer>`).
-    src_base = _write_arrow_file(
+    src_base = write_arrow_file(
         tmp_path / "src_fsl2_i32",
         pa.table({"items": pa.array([[1, 2]], type=pa.list_(pa.int32(), 2))}),
     )
@@ -519,7 +510,7 @@ def test_arrow_list_variants_schema_merging_and_fixed_size_list(spark, tmp_path:
     assert _delta_schema_fields(table_path) == {"items": _array_json("integer")}
 
     # Incompatible element type (`FixedSizeList<String, 2>`) is rejected both with and without mergeSchema.
-    src_bad_elem = _write_arrow_file(
+    src_bad_elem = write_arrow_file(
         tmp_path / "src_fsl2_str",
         pa.table({"items": pa.array([["a", "b"]], type=pa.list_(pa.string(), 2))}),
     )
@@ -531,7 +522,7 @@ def test_arrow_list_variants_schema_merging_and_fixed_size_list(spark, tmp_path:
 
     # Mismatched-length `FixedSizeList<Int64, 3>` fails without mergeSchema (element widening),
     # then succeeds with `mergeSchema=true` promoting to canonical `array<long>`.
-    src_fsl3_i64 = _write_arrow_file(
+    src_fsl3_i64 = write_arrow_file(
         tmp_path / "src_fsl3_i64",
         pa.table({"items": pa.array([[3, 4, 5]], type=pa.list_(pa.int64(), 3))}),
     )
@@ -545,19 +536,19 @@ def test_arrow_list_variants_schema_merging_and_fixed_size_list(spark, tmp_path:
 
     # Cross-variant appends: `LargeList<Int64>` and `List<Int64>` (with rows), plus 0-row
     # `ListView<Int64>` and `LargeListView<Int64>` all merge cleanly into canonical `array<long>`.
-    src_large_list = _write_arrow_file(
+    src_large_list = write_arrow_file(
         tmp_path / "src_large_list_i64",
         pa.table({"items": pa.array([[6, 7]], type=pa.large_list(pa.int64()))}),
     )
-    src_list = _write_arrow_file(
+    src_list = write_arrow_file(
         tmp_path / "src_list_i64",
         pa.table({"items": pa.array([[8]], type=pa.list_(pa.int64()))}),
     )
-    src_list_view = _write_arrow_file(
+    src_list_view = write_arrow_file(
         tmp_path / "src_list_view_i64",
         pa.Table.from_pylist([], schema=pa.schema([pa.field("items", pa.list_view(pa.int64()))])),
     )
-    src_large_list_view = _write_arrow_file(
+    src_large_list_view = write_arrow_file(
         tmp_path / "src_large_list_view_i64",
         pa.Table.from_pylist([], schema=pa.schema([pa.field("items", pa.large_list_view(pa.int64()))])),
     )
@@ -576,7 +567,7 @@ def test_arrow_list_variants_schema_merging_and_fixed_size_list(spark, tmp_path:
         ("large_list_view", pa.large_list_view(pa.int64())),
     ]:
         view_path = tmp_path / f"delta_{label}_widen"
-        src_init = _write_arrow_file(
+        src_init = write_arrow_file(
             tmp_path / f"src_{label}_init",
             pa.table({"items": pa.array([[10]], type=pa.list_(pa.int32()))}),
         )
@@ -587,7 +578,7 @@ def test_arrow_list_variants_schema_merging_and_fixed_size_list(spark, tmp_path:
             .option("delta.enableTypeWidening", "true")
             .save(str(view_path))
         )
-        src_view = _write_arrow_file(
+        src_view = write_arrow_file(
             tmp_path / f"src_{label}_widen",
             pa.Table.from_pylist([], schema=pa.schema([pa.field("items", view_type)])),
         )
@@ -669,7 +660,7 @@ def test_delta_add_stats_json_skipping_eligibility_and_decimals(spark, tmp_path:
         ),
     )
 
-    src = _write_arrow_file(tmp_path / "src_add_stats_json", table)
+    src = write_arrow_file(tmp_path / "src_add_stats_json", table)
     out = tmp_path / "delta_add_stats_json"
     spark.read.format("arrow").load(str(src)).coalesce(1).write.format("delta").save(str(out))
 
@@ -702,7 +693,7 @@ def test_arrow_timestamp_variants_merge_schema(spark, tmp_path: Path) -> None:
     ltz_path = tmp_path / "delta_arrow_ts_ltz"
     ntz_path = tmp_path / "delta_arrow_ts_ntz"
 
-    src_ltz_base = _write_arrow_file(
+    src_ltz_base = write_arrow_file(
         tmp_path / "src_ltz_base",
         pa.table(
             {
@@ -714,7 +705,7 @@ def test_arrow_timestamp_variants_merge_schema(spark, tmp_path: Path) -> None:
             }
         ),
     )
-    src_ntz_base = _write_arrow_file(
+    src_ntz_base = write_arrow_file(
         tmp_path / "src_ntz_base",
         pa.table(
             {
@@ -730,7 +721,7 @@ def test_arrow_timestamp_variants_merge_schema(spark, tmp_path: Path) -> None:
     spark.read.format("arrow").load(str(src_ntz_base)).write.format("delta").save(str(ntz_path))
 
     # Same-kind timezone-aware variants: Timestamp(Second, Some("UTC")) and Timestamp(Microsecond, Some("America/New_York")).
-    src_ltz_sec = _write_arrow_file(
+    src_ltz_sec = write_arrow_file(
         tmp_path / "src_ltz_sec",
         pa.table(
             {
@@ -742,7 +733,7 @@ def test_arrow_timestamp_variants_merge_schema(spark, tmp_path: Path) -> None:
             }
         ),
     )
-    src_ltz_ny = _write_arrow_file(
+    src_ltz_ny = write_arrow_file(
         tmp_path / "src_ltz_ny",
         pa.table(
             {
@@ -773,7 +764,7 @@ def test_arrow_timestamp_variants_merge_schema(spark, tmp_path: Path) -> None:
     ]
 
     # Same-kind timezone-naive variant: Timestamp(Nanosecond, None) -> Timestamp(Microsecond, None).
-    src_ntz_ns = _write_arrow_file(
+    src_ntz_ns = write_arrow_file(
         tmp_path / "src_ntz_ns",
         pa.table(
             {
@@ -862,7 +853,7 @@ def test_void_ddl_evolution_unsigned_safety_and_field_metadata_preservation(spar
         f"CREATE TABLE {int32_tbl} (val INT) USING DELTA LOCATION '{escape_sql_string_literal(str(int32_path))}'"
     ).collect()
     try:
-        src_u32 = _write_arrow_file(
+        src_u32 = write_arrow_file(
             tmp_path / "src_u32_overflow",
             pa.table({"val": pa.array([3_000_000_000], type=pa.uint32())}),
         )
@@ -890,7 +881,7 @@ def test_void_ddl_evolution_unsigned_safety_and_field_metadata_preservation(spar
             )
         ]
     )
-    src_meta = _write_arrow_file(
+    src_meta = write_arrow_file(
         tmp_path / "src_field_metadata",
         pa.table([pa.array([7], type=pa.int32())], schema=meta_arrow_schema),
     )
@@ -909,9 +900,125 @@ def test_void_ddl_evolution_unsigned_safety_and_field_metadata_preservation(spar
     assert "SPARK::metadata::json" not in field_meta
 
     # Case-insensitive non-ASCII write into `Éclair` via `éclair`.
-    src_ci = _write_arrow_file(
+    src_ci = write_arrow_file(
         tmp_path / "src_eclair_lower",
         pa.table({"éclair": pa.array([9], type=pa.int32())}),
     )
     spark.read.format("arrow").load(str(src_ci)).write.format("delta").mode("append").save(str(out_meta))
     assert [r[0] for r in spark.read.format("delta").load(str(out_meta)).orderBy("`Éclair`").collect()] == [7, 9]
+
+    # 4. Max unsigned values (`UInt8..UInt64`) round-trip across `.save()` and `.mode("append")`,
+    # while lossy same-width signed targets (`BYTE`, `SHORT`, `INT`, `BIGINT`) reject unsigned appends.
+    max_u64 = (1 << 64) - 1
+    unsigned_tbl = pa.table(
+        {
+            "id": pa.array([1], type=pa.int32()),
+            "u8": pa.array([255], type=pa.uint8()),
+            "u16": pa.array([65535], type=pa.uint16()),
+            "u32": pa.array([4_294_967_295], type=pa.uint32()),
+            "u64": pa.array([max_u64], type=pa.uint64()),
+        }
+    )
+    src_u_max = write_arrow_file(tmp_path / "src_unsigned_max", unsigned_tbl)
+    out_u_max = tmp_path / "delta_unsigned_max"
+    spark.read.format("arrow").load(str(src_u_max)).write.format("delta").save(str(out_u_max))
+    spark.read.format("arrow").load(str(src_u_max)).write.format("delta").mode("append").save(str(out_u_max))
+    u_rows = spark.read.format("delta").load(str(out_u_max)).collect()
+    assert [(r.u8, r.u16, r.u32, r.u64) for r in u_rows] == [
+        (255, 65535, 4_294_967_295, Decimal(max_u64)),
+        (255, 65535, 4_294_967_295, Decimal(max_u64)),
+    ]
+
+    for label, sql_type, pa_arr in (
+        ("u8_to_byte", "BYTE", pa.array([200], type=pa.uint8())),
+        ("u16_to_short", "SHORT", pa.array([50000], type=pa.uint16())),
+        ("u64_to_bigint", "BIGINT", pa.array([max_u64], type=pa.uint64())),
+    ):
+        signed_path = tmp_path / f"delta_{label}"
+        signed_tbl = _table_name(label)
+        spark.sql(
+            f"CREATE TABLE {signed_tbl} (val {sql_type}) USING DELTA "
+            f"LOCATION '{escape_sql_string_literal(str(signed_path))}'"
+        ).collect()
+        try:
+            src_lossy = write_arrow_file(tmp_path / f"src_{label}", pa.table({"val": pa_arr}))
+            with pytest.raises(Exception, match=r"(?i)(schema|cast|mismatch|overflow|incompatible)"):
+                spark.read.format("arrow").load(str(src_lossy)).write.format("delta").mode("append").save(
+                    str(signed_path)
+                )
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {signed_tbl}").collect()
+
+    # 5. Nested `STRUCT<a: INT, v: VOID>` DDL table supports `INSERT`, `SELECT`, and `mergeSchema` evolution.
+    nested_void_path = tmp_path / "delta_nested_void_evolve"
+    nested_void_tbl = _table_name("nested_void_evolve")
+    spark.sql(
+        f"CREATE TABLE {nested_void_tbl} (id INT, s STRUCT<a: INT, v: VOID>) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(nested_void_path))}'"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {nested_void_tbl} VALUES (1, named_struct('a', 10, 'v', NULL))").collect()  # noqa: S608
+        initial_nested = spark.sql(f"SELECT id, s.a, s.v FROM {nested_void_tbl}").collect()  # noqa: S608
+        assert initial_nested == [Row(id=1, a=10, v=None)]
+        (
+            spark.sql("SELECT 2 AS id, named_struct('a', 20, 'v', 'nested_ok') AS s")
+            .write.format("delta")
+            .mode("append")
+            .option("mergeSchema", "true")
+            .save(str(nested_void_path))
+        )
+        assert spark.sql(f"SELECT id, s.a, s.v FROM {nested_void_tbl} ORDER BY id").collect() == [  # noqa: S608
+            Row(id=1, a=10, v=None),
+            Row(id=2, a=20, v="nested_ok"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {nested_void_tbl}").collect()
+
+    # 6. IEEE `-NaN` bit patterns (`0xFFF8000000000001` and `0xFFC00001`) canonicalize cleanly
+    # for Delta statistics, metadata aggregates, and `= NaN` predicates.
+    neg_nan_f64 = struct.unpack("<d", struct.pack("<Q", 0xFFF8000000000001))[0]
+    neg_nan_f32 = struct.unpack("<f", struct.pack("<I", 0xFFC00001))[0]
+    src_neg_nan = write_arrow_file(
+        tmp_path / "src_neg_nan_bits",
+        pa.table(
+            {
+                "id": pa.array([1], type=pa.int32()),
+                "d": pa.array([neg_nan_f64], type=pa.float64()),
+                "f": pa.array([neg_nan_f32], type=pa.float32()),
+            }
+        ),
+    )
+    out_neg_nan = tmp_path / "delta_neg_nan_bits"
+    spark.read.format("arrow").load(str(src_neg_nan)).write.format("delta").save(str(out_neg_nan))
+    nan_agg = (
+        spark.read.format("delta")
+        .load(str(out_neg_nan))
+        .selectExpr(
+            "isnan(MIN(d)) AS min_d",
+            "isnan(MAX(d)) AS max_d",
+            "isnan(MIN(f)) AS min_f",
+            "isnan(MAX(f)) AS max_f",
+        )
+        .first()
+    )
+    assert (nan_agg.min_d, nan_agg.max_d, nan_agg.min_f, nan_agg.max_f) == (True, True, True, True)
+    assert (
+        spark.read.format("delta")
+        .load(str(out_neg_nan))
+        .where("d = CAST('NaN' AS DOUBLE) AND f = CAST('NaN' AS FLOAT)")
+        .count()
+        == 1
+    )
+
+    # 7. Duplicate case-colliding sibling fields inside `ARRAY<STRUCT>` and `MAP<..., STRUCT>`
+    # via Arrow IPC fail with `DELTA_DUPLICATE_COLUMNS_FOUND` without creating `_delta_log`.
+    dup_struct = pa.struct([pa.field("x", pa.int32()), pa.field("X", pa.int32())])
+    for label, bad_schema in (
+        ("dup_arr_struct", pa.schema([pa.field("a", pa.list_(dup_struct))])),
+        ("dup_map_struct", pa.schema([pa.field("m", pa.map_(pa.string(), dup_struct))])),
+    ):
+        src_dup = write_arrow_file(tmp_path / f"src_{label}", pa.Table.from_pylist([], schema=bad_schema))
+        out_dup = tmp_path / f"delta_{label}"
+        with pytest.raises(Exception, match="DELTA_DUPLICATE_COLUMNS_FOUND"):
+            spark.read.format("arrow").load(str(src_dup)).write.format("delta").save(str(out_dup))
+        assert not (out_dup / "_delta_log").exists(), label

@@ -1712,33 +1712,24 @@ impl std::future::IntoFuture for PreparedCommit {
                         }
                         read_snapshot = Some(Arc::new(snapshot));
                     }
-                    if creation_intent
-                        && let DeltaOperation::Create { mode, .. } = &this.data.operation
-                    {
-                        match mode {
-                            SaveMode::ErrorIfExists => {
-                                return Err(TransactionError::TableAlreadyExists(
-                                    this.log_store.root_uri(),
-                                )
-                                .into());
-                            }
-                            SaveMode::Ignore => {
-                                return Err(TransactionError::CreationIgnored.into());
-                            }
-                            SaveMode::Overwrite => {
-                                return Err(TransactionError::CommitConflict(
-                                    CommitConflictError::MetadataChanged,
-                                )
-                                .into());
-                            }
-                            SaveMode::Append => {}
-                        }
-                    }
-
                     if let Some(snapshot) = &read_snapshot {
                         // For creation attempts where the table now exists, ensure protocol/metadata match
                         // and strip creation-only actions before retrying as an append.
                         if creation_intent {
+                            let is_empty_v0_placeholder =
+                                snapshot.version() == 0 && snapshot.adds().is_empty();
+                            if !is_empty_v0_placeholder
+                                && matches!(
+                                    &this.data.operation,
+                                    DeltaOperation::Create {
+                                        mode: SaveMode::Ignore,
+                                        ..
+                                    }
+                                )
+                            {
+                                return Err(TransactionError::CreationIgnored.into());
+                            }
+
                             if let Some(txn_protocol) = creation_protocol.as_ref()
                                 && txn_protocol != snapshot.protocol()
                             {
@@ -1763,6 +1754,29 @@ impl std::future::IntoFuture for PreparedCommit {
                             check_creation_domain_metadata_conflicts(snapshot, &local_actions)
                                 .map_err(TransactionError::CommitConflict)?;
 
+                            if !is_empty_v0_placeholder
+                                && let DeltaOperation::Create { mode, .. } = &this.data.operation
+                            {
+                                match mode {
+                                    SaveMode::ErrorIfExists => {
+                                        return Err(TransactionError::TableAlreadyExists(
+                                            this.log_store.root_uri(),
+                                        )
+                                        .into());
+                                    }
+                                    SaveMode::Ignore => {
+                                        return Err(TransactionError::CreationIgnored.into());
+                                    }
+                                    SaveMode::Overwrite => {
+                                        return Err(TransactionError::CommitConflict(
+                                            CommitConflictError::MetadataChanged,
+                                        )
+                                        .into());
+                                    }
+                                    SaveMode::Append => {}
+                                }
+                            }
+
                             if !creation_actions_stripped
                                 && local_actions.iter().any(|action| {
                                     matches!(
@@ -1784,6 +1798,29 @@ impl std::future::IntoFuture for PreparedCommit {
                                     }
                                 }
                                 creation_actions_stripped = true;
+                            }
+
+                            if is_empty_v0_placeholder
+                                && snapshot.protocol().is_catalog_managed()
+                                && local_actions
+                                    .iter()
+                                    .all(|action| matches!(action, CommitAction::CommitInfo(_)))
+                            {
+                                return Ok(PostCommit {
+                                    version: snapshot.version(),
+                                    data: CommitData {
+                                        actions: Vec::new(),
+                                        operation: this.data.operation.clone(),
+                                    },
+                                    create_checkpoint: false,
+                                    cleanup_expired_logs: Some(false),
+                                    log_store: this.log_store,
+                                    table_data: read_snapshot,
+                                    custom_execute_handler: this.post_commit_hook_handler,
+                                    metrics: CommitMetrics {
+                                        num_retries: attempt_number as u64 - 1,
+                                    },
+                                });
                             }
                         }
 

@@ -109,9 +109,8 @@ impl RangeShuffle {
 #[derive(Debug, Clone)]
 pub struct StageBarrier {
     precondition_stages: Vec<usize>,
-    barrier_input_stages: Vec<usize>,
     dependent_stages: Vec<usize>,
-    barrier_plan_end: usize,
+    barrier_id: usize,
     before: Vec<bool>,
     after: Vec<bool>,
 }
@@ -119,17 +118,25 @@ pub struct StageBarrier {
 impl StageBarrier {
     pub(crate) fn new(
         precondition_stages: Vec<usize>,
-        barrier_input_stages: Vec<usize>,
         dependent_stages: Vec<usize>,
-        barrier_plan_end: usize,
+        barrier_id: usize,
     ) -> Self {
         Self {
             precondition_stages,
-            barrier_input_stages,
             dependent_stages,
-            barrier_plan_end,
+            barrier_id,
             before: vec![],
             after: vec![],
+        }
+    }
+
+    pub(crate) fn barrier_id(&self) -> usize {
+        self.barrier_id
+    }
+
+    pub(crate) fn add_dependent_stage(&mut self, stage: usize) {
+        if !self.dependent_stages.contains(&stage) {
+            self.dependent_stages.push(stage);
         }
     }
 
@@ -167,16 +174,8 @@ impl StageBarrier {
                 .inputs
                 .iter()
                 .any(|input| after.get(input.stage).copied().unwrap_or(false));
-            // Also include the barrier's own stage (`s >= self.barrier_plan_end` that directly
-            // consumes the barrier's precondition stage inputs when `dependent_stages` were created):
-            let is_barrier_consumer = s >= self.barrier_plan_end
-                && !self.barrier_input_stages.is_empty()
-                && self
-                    .barrier_input_stages
-                    .iter()
-                    .all(|&pre| stage.inputs.iter().any(|i| i.stage == pre));
             if let Some(slot) = after.get_mut(s) {
-                *slot = is_dep || reads_after || is_barrier_consumer;
+                *slot = is_dep || reads_after;
             }
         }
         // Any non-`before` stage (such as a `SharedCte` hoisted outside `BarrierExec`) whose
@@ -244,61 +243,18 @@ impl JobGraph {
             .any(|shuffle| shuffle.before[producer] && !shuffle.before[consumer])
     }
 
-    /// Whether the consumer stage reads the producer stage across a stage barrier, where the
-    /// producer runs before the barrier and the consumer runs after the barrier. Sibling
-    /// consumers outside the barrier have `after[consumer] == false` and stay pipelined.
+    /// Whether the edge from `producer` to `consumer` crosses a stage-barrier boundary
+    /// (`before -> !before` or `!after -> after`), cutting pipelined task regions so
+    /// pre-barrier stages complete before post-barrier stages and sibling stages outside
+    /// the barrier remain decoupled from post-barrier execution.
     pub fn reads_after_stage_barrier(&self, producer: usize, consumer: usize) -> bool {
         self.stage_barriers.iter().any(|barrier| {
-            barrier.before.get(producer).copied().unwrap_or(false)
-                && barrier.after.get(consumer).copied().unwrap_or(false)
+            let before_p = barrier.before.get(producer).copied().unwrap_or(false);
+            let before_c = barrier.before.get(consumer).copied().unwrap_or(false);
+            let after_p = barrier.after.get(producer).copied().unwrap_or(false);
+            let after_c = barrier.after.get(consumer).copied().unwrap_or(false);
+            (before_p && !before_c) || (!after_p && after_c)
         })
-    }
-
-    /// Extends each barrier's `before` mask across undirected pipelined stage edges that
-    /// remain outside `after` and are not already cut by a range shuffle or stage barrier,
-    /// ensuring no pipelined task region spans both a pre-barrier stage and a post-barrier stage.
-    pub(crate) fn close_stage_barriers(&mut self) {
-        loop {
-            let mut changed = false;
-            for b_idx in 0..self.stage_barriers.len() {
-                for (consumer_idx, consumer) in self.stages.iter().enumerate() {
-                    for input in &consumer.inputs {
-                        let producer_idx = input.stage;
-                        let is_pipelined = self
-                            .stages
-                            .get(producer_idx)
-                            .is_some_and(|p| matches!(p.mode, OutputMode::Pipelined))
-                            && !self.reads_after_range_split_points(producer_idx, consumer_idx)
-                            && !self.reads_after_stage_barrier(producer_idx, consumer_idx);
-                        if !is_pipelined {
-                            continue;
-                        }
-                        let Some(barrier) = self.stage_barriers.get_mut(b_idx) else {
-                            continue;
-                        };
-                        let after_p = barrier.after.get(producer_idx).copied().unwrap_or(false);
-                        let after_c = barrier.after.get(consumer_idx).copied().unwrap_or(false);
-                        if after_p || after_c {
-                            continue;
-                        }
-                        let before_p = barrier.before.get(producer_idx).copied().unwrap_or(false);
-                        let before_c = barrier.before.get(consumer_idx).copied().unwrap_or(false);
-                        if before_p != before_c {
-                            if let Some(slot) = barrier.before.get_mut(producer_idx) {
-                                *slot = true;
-                            }
-                            if let Some(slot) = barrier.before.get_mut(consumer_idx) {
-                                *slot = true;
-                            }
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
     }
 
     /// Gives the range shuffle its number of partitions, and changes the partitions of the

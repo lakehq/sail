@@ -1099,6 +1099,80 @@ fn should_resolve_bucket_region_info(
         && !s3_express
 }
 
+fn parse_aws_s3_service_host(lower_service: &str) -> Option<(Option<&str>, bool)> {
+    let (prefix, is_cn) = lower_service
+        .strip_suffix(".amazonaws.com")
+        .map(|p| (p, false))
+        .or_else(|| {
+            lower_service
+                .strip_suffix(".amazonaws.com.cn")
+                .map(|p| (p, true))
+        })?;
+    let parts: Vec<&str> = prefix.split('.').collect();
+    match parts.as_slice() {
+        ["s3"] => Some((None, is_cn)),
+        ["s3-accelerate"] | ["s3-accelerate", "dualstack"] => Some((None, true)),
+        [s3_dash] => {
+            let region = s3_dash.strip_prefix("s3-")?;
+            (!region.is_empty() && region != "fips").then_some((Some(region), is_cn))
+        }
+        ["s3", region] if !region.is_empty() && *region != "s3" => Some((Some(*region), is_cn)),
+        ["s3", "dualstack" | "fips", region] if !region.is_empty() => Some((Some(*region), true)),
+        ["s3", "fips", "dualstack", region] | ["s3", "dualstack", "fips", region]
+            if !region.is_empty() =>
+        {
+            Some((Some(*region), true))
+        }
+        ["s3-fips", region] | ["s3-fips", "dualstack", region] if !region.is_empty() => {
+            Some((Some(*region), true))
+        }
+        _ => None,
+    }
+}
+
+fn extract_aws_s3_virtual_hosted<'a>(
+    raw_host: &'a str,
+    lower_host: &'a str,
+) -> Option<(&'a str, Option<&'a str>, bool)> {
+    for (idx, _) in lower_host.rmatch_indices(".s3") {
+        let bucket = raw_host.get(..idx)?;
+        let service = lower_host.get(idx.saturating_add(1)..)?;
+        if !bucket.is_empty()
+            && let Some((region, needs_endpoint)) = parse_aws_s3_service_host(service)
+        {
+            return Some((bucket, region, needs_endpoint));
+        }
+    }
+    None
+}
+
+fn extract_aws_s3_express_virtual_hosted<'a>(
+    raw_host: &'a str,
+    lower_host: &'a str,
+) -> Option<(&'a str, &'a str, bool)> {
+    let (prefix, is_cn) = lower_host
+        .strip_suffix(".amazonaws.com")
+        .map(|p| (p, false))
+        .or_else(|| {
+            lower_host
+                .strip_suffix(".amazonaws.com.cn")
+                .map(|p| (p, true))
+        })?;
+    let mut rparts = prefix.rsplitn(3, '.');
+    let (Some(region), Some(zone), Some(bucket_lower)) =
+        (rparts.next(), rparts.next(), rparts.next())
+    else {
+        return None;
+    };
+    if region.is_empty()
+        || bucket_lower.is_empty()
+        || !(zone.starts_with("s3express-") || zone.ends_with("--x-s3"))
+    {
+        return None;
+    }
+    Some((raw_host.get(..bucket_lower.len())?, region, is_cn))
+}
+
 fn parse_s3_url_info(url: &Url) -> object_store::Result<ParsedS3Url> {
     let scheme = url.scheme();
     let host = url.host_str().ok_or_else(|| object_store::Error::Generic {
@@ -1134,92 +1208,119 @@ fn parse_s3_url_info(url: &Url) -> object_store::Result<ParsedS3Url> {
             if scheme == "http" {
                 parsed.allow_http = true;
             }
+            let lower = host.to_ascii_lowercase();
+            let has_port = url.port().is_some();
             let endpoint = || url[..url::Position::BeforePath].to_string();
-            let labels = host.split('.').collect::<Vec<&str>>();
-            match labels.as_slice() {
-                // Support for path-style continues for buckets created on/before Sept. 30, 2020:
-                // https://aws.amazon.com/blogs/aws/amazon-s3-path-deprecation-plan-the-rest-of-the-story/
-                ["s3", "amazonaws", "com"] => {
-                    if let Some(bucket) = first_path_segment {
-                        parsed.bucket = Some(bucket.to_string());
-                        parsed.virtual_hosted_style = Some(false);
-                    }
-                }
-                ["s3", region, "amazonaws", "com"] => {
-                    parsed.region = Some((*region).to_string());
-                    if let Some(bucket) = first_path_segment {
-                        parsed.bucket = Some(bucket.to_string());
-                        parsed.virtual_hosted_style = Some(false);
-                    }
-                }
-                [bucket, "s3", "amazonaws", "com"] => {
-                    parsed.bucket = Some((*bucket).to_string());
-                    parsed.virtual_hosted_style = Some(true);
-                }
-                [bucket, "s3", region, "amazonaws", "com"] => {
-                    parsed.bucket = Some((*bucket).to_string());
-                    parsed.region = Some((*region).to_string());
-                    parsed.virtual_hosted_style = Some(true);
-                }
-                [bucket, "s3-accelerate", "amazonaws", "com"] => {
-                    parsed.bucket = Some((*bucket).to_string());
-                    parsed.endpoint = Some(EndpointSpec {
-                        url: format!("{scheme}://{bucket}.s3-accelerate.amazonaws.com"),
-                        addressing: EndpointAddressing::BucketAddressed,
-                    });
-                    parsed.virtual_hosted_style = Some(true);
-                }
-                [bucket, "s3-accelerate", "dualstack", "amazonaws", "com"] => {
-                    parsed.bucket = Some((*bucket).to_string());
-                    parsed.endpoint = Some(EndpointSpec {
-                        url: format!("{scheme}://{bucket}.s3-accelerate.dualstack.amazonaws.com"),
-                        addressing: EndpointAddressing::BucketAddressed,
-                    });
-                    parsed.virtual_hosted_style = Some(true);
-                }
-                [account, "r2", "cloudflarestorage", "com"] => {
-                    parsed.region = Some("auto".to_string());
-                    parsed.endpoint = Some(EndpointSpec {
-                        url: format!("{scheme}://{account}.r2.cloudflarestorage.com"),
-                        addressing: EndpointAddressing::Service,
-                    });
-                    if let Some(bucket) = first_path_segment {
-                        parsed.bucket = Some(bucket.to_string());
-                    }
-                }
-                [bucket, "s3", region, "aliyuncs", "com"] if region.starts_with("oss-") => {
-                    parsed.bucket = Some((*bucket).to_string());
-                    parsed.region = Some(region.trim_start_matches("oss-").to_string());
-                    parsed.endpoint = Some(EndpointSpec {
-                        url: endpoint(),
-                        addressing: EndpointAddressing::BucketAddressed,
-                    });
-                    parsed.virtual_hosted_style = Some(true);
-                }
-                ["s3", region, "aliyuncs", "com"] if region.starts_with("oss-") => {
-                    parsed.region = Some(region.trim_start_matches("oss-").to_string());
-                    parsed.endpoint = Some(EndpointSpec {
-                        url: endpoint(),
-                        addressing: EndpointAddressing::Service,
-                    });
+            let non_empty_first_seg = first_path_segment.filter(|s| !s.is_empty());
+
+            if let Some((region, needs_endpoint)) = parse_aws_s3_service_host(&lower) {
+                parsed.region = region.map(str::to_string);
+                if let Some(bucket) = non_empty_first_seg {
+                    parsed.bucket = Some(bucket.to_string());
                     parsed.virtual_hosted_style = Some(false);
-                    if let Some(bucket) = first_path_segment {
+                }
+                if needs_endpoint || has_port {
+                    parsed.endpoint = Some(EndpointSpec {
+                        url: endpoint(),
+                        addressing: EndpointAddressing::Service,
+                    });
+                }
+            } else if let Some((bucket, region, needs_endpoint)) =
+                extract_aws_s3_virtual_hosted(host, &lower)
+            {
+                parsed.bucket = Some(bucket.to_string());
+                parsed.region = region.map(str::to_string);
+                parsed.virtual_hosted_style = Some(true);
+                if needs_endpoint || has_port {
+                    parsed.endpoint = Some(EndpointSpec {
+                        url: endpoint(),
+                        addressing: EndpointAddressing::BucketAddressed,
+                    });
+                }
+            } else if let Some((bucket, region, is_cn)) =
+                extract_aws_s3_express_virtual_hosted(host, &lower)
+            {
+                parsed.bucket = Some(bucket.to_string());
+                parsed.region = Some(region.to_string());
+                parsed.s3_express = true;
+                if is_cn || has_port {
+                    parsed.endpoint = Some(EndpointSpec {
+                        url: endpoint(),
+                        addressing: EndpointAddressing::BucketAddressed,
+                    });
+                }
+            } else if let Some(prefix) = lower.strip_suffix(".r2.cloudflarestorage.com")
+                && !prefix.is_empty()
+            {
+                parsed.region = Some("auto".to_string());
+                if let Some(dot_idx) = prefix.rfind('.') {
+                    let bucket = host.get(..dot_idx).unwrap_or_default();
+                    let acct = prefix.get(dot_idx.saturating_add(1)..).unwrap_or_default();
+                    if bucket.is_empty() || acct.is_empty() {
+                        return Err(object_store::Error::Generic {
+                            store: "S3",
+                            source: Box::new(plan_datafusion_err!(
+                                "URL did not match any known pattern for scheme: {url}"
+                            )),
+                        });
+                    }
+                    parsed.bucket = Some(bucket.to_string());
+                    parsed.endpoint = Some(EndpointSpec {
+                        url: endpoint(),
+                        addressing: EndpointAddressing::BucketAddressed,
+                    });
+                    parsed.virtual_hosted_style = Some(true);
+                } else {
+                    parsed.endpoint = Some(EndpointSpec {
+                        url: endpoint(),
+                        addressing: EndpointAddressing::Service,
+                    });
+                    if let Some(bucket) = non_empty_first_seg {
                         parsed.bucket = Some(bucket.to_string());
                     }
                 }
-                [bucket, _s3express_zone_id, region, "amazonaws", "com"] => {
-                    parsed.bucket = Some((*bucket).to_string());
-                    parsed.region = Some((*region).to_string());
-                    parsed.s3_express = true;
+            } else if let Some(region) = lower
+                .strip_prefix("s3.oss-")
+                .and_then(|rest| rest.strip_suffix(".aliyuncs.com"))
+                .filter(|r| !r.is_empty() && !r.contains('.'))
+            {
+                parsed.region = Some(region.to_string());
+                parsed.endpoint = Some(EndpointSpec {
+                    url: endpoint(),
+                    addressing: EndpointAddressing::Service,
+                });
+                parsed.virtual_hosted_style = Some(false);
+                if let Some(bucket) = non_empty_first_seg {
+                    parsed.bucket = Some(bucket.to_string());
                 }
-                _ => {
-                    return Err(object_store::Error::Generic {
-                        store: "S3",
-                        source: Box::new(plan_datafusion_err!(
-                            "URL did not match any known pattern for scheme: {url}"
-                        )),
-                    });
-                }
+            } else if let Some((idx, region_start)) = lower
+                .rfind(".s3.oss-")
+                .map(|i| (i, i.saturating_add(".s3.oss-".len())))
+                .or_else(|| {
+                    lower
+                        .rfind(".oss-")
+                        .map(|i| (i, i.saturating_add(".oss-".len())))
+                })
+                && let Some(bucket) = host.get(..idx).filter(|b| !b.is_empty())
+                && let Some(region) = lower
+                    .get(region_start..)
+                    .and_then(|rest| rest.strip_suffix(".aliyuncs.com"))
+                    .filter(|r| !r.is_empty() && !r.contains('.'))
+            {
+                parsed.bucket = Some(bucket.to_string());
+                parsed.region = Some(region.to_string());
+                parsed.endpoint = Some(EndpointSpec {
+                    url: endpoint(),
+                    addressing: EndpointAddressing::BucketAddressed,
+                });
+                parsed.virtual_hosted_style = Some(true);
+            } else {
+                return Err(object_store::Error::Generic {
+                    store: "S3",
+                    source: Box::new(plan_datafusion_err!(
+                        "URL did not match any known pattern for scheme: {url}"
+                    )),
+                });
             }
         }
         scheme => {
