@@ -18,13 +18,14 @@ use crate::ast::identifier::{Ident, ObjectName, table_ident};
 use crate::ast::keywords::{
     Add, After, All, Alter, Always, Analyze, And, As, Buckets, By, Cache, Call, Cascade, Catalog,
     Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collection, Column, Columns,
-    Comment, Compute, Constraint, Cost, Create, Data, Database, Databases, Dbproperties, Default,
-    Defined, Delete, Delimited, Desc, Describe, Detail, Directory, Distributed, Drop, Dry, Escaped,
+    Comment, Compute, Constraint, Convert, Cost, Create, Data, Database, Databases, Dbproperties,
+    Default, Defined, Delete, Delimited, Delta, Desc, Describe, Detail, Directory, Distributed,
+    Drop, Dry, Escaped,
     Evolution, Exists, Explain, Extended, External, Fields, Fileformat, First, For, Format,
     Formatted, From, Full, Function, Functions, Generated, Global, History, Hours, Identity, If,
     In, Increment, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys, Lazy, Like, Limit,
-    Lines, Lite, Load, Local, Location, Map, Matched, Merge, Name, Namespace, Namespaces, Noscan,
-    Not, Null, On, Optimize, Options, Or, Outputformat, Overwrite, Partition, Partitioned,
+    Lines, Lite, Load, Local, Location, Map, Matched, Merge, Name, Namespace, Namespaces, No,
+    Noscan, Not, Null, On, Optimize, Options, Or, Outputformat, Overwrite, Partition, Partitioned,
     Partitions, Properties, Purge, Recover, Refresh, Rename, Replace, Reset, Restrict, Retain, Row,
     Run, Schema, Schemas, Serde, Serdeproperties, Set, Shallow, Show, Sorted, Source, Start,
     Statistics, Stored, System, Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated,
@@ -81,6 +82,15 @@ pub enum Statement {
         vacuum: Vacuum,
         target: Either<StringLiteral, ObjectName>,
         clauses: Vec<VacuumClause>,
+    },
+    ConvertToDelta {
+        convert: Convert,
+        to: To,
+        delta: Delta,
+        target: ObjectName,
+        no_statistics: Option<(No, Statistics)>,
+        #[parser(function = |(_, _, _, d), o| compose(d, o))]
+        partition_by: Option<ConvertToDeltaPartitionByClause>,
     },
     SetCatalog {
         set: Set,
@@ -619,6 +629,17 @@ pub struct ColumnTypeDefinition {
     pub data_type: DataType,
     pub not_null: Option<(Not, Null)>,
     pub comment: Option<(Comment, StringLiteral)>,
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "DataType")]
+pub struct ConvertToDeltaPartitionByClause {
+    pub partitioned: Partitioned,
+    pub by: By,
+    pub left: LeftParenthesis,
+    #[parser(function = |d, o| sequence(compose(d, o), unit(o)))]
+    pub columns: Sequence<ColumnTypeDefinition, Comma>,
+    pub right: RightParenthesis,
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]

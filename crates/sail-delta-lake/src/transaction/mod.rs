@@ -443,6 +443,7 @@ impl OperationMetrics {
             // tableSizeAfterRestore. Requires the restore exec to aggregate these
             // counts from the snapshot diff it produces.
             DeltaOperation::Clone { .. }
+            | DeltaOperation::Convert { .. }
             | DeltaOperation::Restore { .. }
             | DeltaOperation::Write { .. }
             | DeltaOperation::DynamicPartitionOverwrite { .. }

@@ -616,4 +616,70 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn test_convert_to_delta() -> SqlResult<()> {
+        use sail_common::spec;
+
+        use crate::statement::from_ast_statement;
+
+        let plan = from_ast_statement(parse_one_statement(
+            "CONVERT TO DELTA parquet.`/tmp/my_table`",
+        )?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ConvertToDelta {
+                table: spec::ObjectName::from(vec!["parquet".to_string(), "/tmp/my_table".to_string()]),
+                collect_stats: true,
+                partition_by: vec![],
+            }))
+        );
+
+        let plan = from_ast_statement(parse_one_statement(
+            "CONVERT TO DELTA parquet.`/tmp/my_table` NO STATISTICS PARTITIONED BY (p INT, q STRING)",
+        )?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ConvertToDelta {
+                table: spec::ObjectName::from(vec!["parquet".to_string(), "/tmp/my_table".to_string()]),
+                collect_stats: false,
+                partition_by: vec![
+                    spec::TableColumnDefinition {
+                        name: "p".to_string(),
+                        data_type: spec::DataType::Int32,
+                        nullable: true,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                    },
+                    spec::TableColumnDefinition {
+                        name: "q".to_string(),
+                        data_type: spec::DataType::ConfiguredUtf8 {
+                            utf8_type: spec::Utf8Type::Configured,
+                        },
+                        nullable: true,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                    },
+                ],
+            }))
+        );
+
+        let plan = from_ast_statement(parse_one_statement("CONVERT TO DELTA db.my_table")?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ConvertToDelta {
+                table: spec::ObjectName::from(vec!["db".to_string(), "my_table".to_string()]),
+                collect_stats: true,
+                partition_by: vec![],
+            }))
+        );
+
+        // Ensure `convert` and `delta` remain usable as non-reserved identifiers.
+        assert!(parse_one_statement("SELECT convert, delta FROM delta").is_ok());
+        Ok(())
+    }
 }

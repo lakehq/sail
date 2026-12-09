@@ -22,9 +22,9 @@ use crate::lakehouse::{
 use crate::manager::CatalogManager;
 use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId};
 use crate::provider::{
-    AlterTableOptions, CreateDatabaseOptions, CreateTableOptions, CreateTemporaryViewOptions,
-    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropTemporaryViewOptions,
-    DropViewOptions,
+    AlterTableOptions, CreateDatabaseOptions, CreateTableColumnOptions, CreateTableOptions,
+    CreateTemporaryViewOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
+    DropTemporaryViewOptions, DropViewOptions,
 };
 use crate::utils::{quote_names_if_needed, quote_namespace_if_needed};
 
@@ -46,6 +46,12 @@ pub enum CloneTarget {
         name: Vec<String>,
         default_location: String,
     },
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum ConvertTarget {
+    Path(String),
+    Table(Vec<String>),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
@@ -92,6 +98,11 @@ pub enum CatalogCommand {
         location: Option<String>,
         mode: sail_common::spec::CreateTableMode,
         is_external: bool,
+    },
+    ConvertToDelta {
+        target: ConvertTarget,
+        collect_stats: bool,
+        partition_by: Vec<CreateTableColumnOptions>,
     },
     TableExists {
         table: Vec<String>,
@@ -224,6 +235,7 @@ impl CatalogCommand {
             CatalogCommand::DropDatabase { .. } => "DropDatabase",
             CatalogCommand::CreateTable { .. } => "CreateTable",
             CatalogCommand::CloneTable { .. } => "CloneTable",
+            CatalogCommand::ConvertToDelta { .. } => "ConvertToDelta",
             CatalogCommand::TableExists { .. } => "TableExists",
             CatalogCommand::GetTable { .. } => "GetTable",
             CatalogCommand::ShowTables { .. } => "ShowTables",
@@ -283,7 +295,8 @@ impl CatalogCommand {
             | CatalogCommand::SetCurrentDatabase { .. }
             | CatalogCommand::SetCurrentNamespace { .. }
             | CatalogCommand::RegisterFunction { .. }
-            | CatalogCommand::RegisterTableFunction { .. } => display.empty().schema()?,
+            | CatalogCommand::RegisterTableFunction { .. }
+            | CatalogCommand::ConvertToDelta { .. } => display.empty().schema()?,
             CatalogCommand::CurrentCatalog | CatalogCommand::CurrentDatabase => {
                 display.strings().schema()?
             }
@@ -541,6 +554,15 @@ impl CatalogCommand {
                     metrics.as_slice(),
                     clone_result_schema()?,
                 )?
+            }
+            CatalogCommand::ConvertToDelta {
+                target,
+                collect_stats,
+                partition_by,
+            } => {
+                super::convert::convert_to_delta(ctx, manager, target, collect_stats, partition_by)
+                    .await?;
+                display.empty().to_record_batch(vec![])?
             }
             CatalogCommand::TableExists { table } => {
                 let value = match manager.get_table_or_view(&table).await {

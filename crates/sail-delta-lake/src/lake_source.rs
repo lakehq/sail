@@ -259,6 +259,14 @@ impl LakeSource for DeltaLakeSource {
         crate::clone::prepare(ctx, source, destination, mode).await
     }
 
+    async fn prepare_convert_to_delta(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+        info: sail_common_datafusion::lakesource::LakeSourceConvertToDeltaInfo,
+    ) -> Result<sail_common_datafusion::lakesource::LakeSourceConvertToDelta> {
+        crate::convert::prepare(ctx, info).await
+    }
+
     fn procedure_provider(
         self: Arc<Self>,
     ) -> Option<Arc<dyn sail_common_datafusion::lakeprocedure::LakeProcedureProvider>> {

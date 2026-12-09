@@ -19,7 +19,8 @@ use sail_sql_parser::ast::statement::{
     AlterColumnOperation, AlterTableOperation, AlterViewOperation, AnalyzeTableModifier,
     AsQueryClause, Assignment, AssignmentList, ColumnAlteration, ColumnAlterationList,
     ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList, ColumnDefinitionOption,
-    ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue, CreateDatabaseClause,
+    ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue,
+    ConvertToDeltaPartitionByClause, CreateDatabaseClause,
     CreateTableClause, CreateViewClause, CreateViewDefinition, DeleteTableAlias,
     DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, InsertDirectoryDestination,
     MergeMatchClause, MergeMatchedAction, MergeNotMatchedBySourceAction,
@@ -188,6 +189,50 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 arguments.push((key.into(), value));
             }
             delta_table_procedure("vacuum", target, arguments)
+        }
+        Statement::ConvertToDelta {
+            convert: _,
+            to: _,
+            delta: _,
+            target,
+            no_statistics,
+            partition_by,
+        } => {
+            let table = from_ast_object_name(target)?;
+            let collect_stats = no_statistics.is_none();
+            let partition_by = match partition_by {
+                Some(ConvertToDeltaPartitionByClause { columns, .. }) => columns
+                    .into_items()
+                    .map(|column| {
+                        let ColumnTypeDefinition {
+                            name,
+                            data_type,
+                            not_null,
+                            comment,
+                            colon: _,
+                        } = column;
+                        let data_type = from_ast_data_type(data_type)?;
+                        let comment = comment.map(|(_, s)| from_ast_string(s)).transpose()?;
+                        Ok(spec::TableColumnDefinition {
+                            name: name.value,
+                            data_type,
+                            nullable: not_null.is_none(),
+                            comment,
+                            default: None,
+                            generated_always_as: None,
+                            identity: None,
+                        })
+                    })
+                    .collect::<SqlResult<Vec<_>>>()?,
+                None => vec![],
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(
+                spec::CommandNode::ConvertToDelta {
+                    table,
+                    collect_stats,
+                    partition_by,
+                },
+            )))
         }
         Statement::SetCatalog {
             set: _,

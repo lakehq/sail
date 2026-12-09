@@ -2,7 +2,7 @@
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion_expr::LogicalPlan;
-use sail_catalog::command::{CatalogCommand, CloneTarget};
+use sail_catalog::command::{CatalogCommand, CloneTarget, ConvertTarget};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
@@ -100,6 +100,71 @@ impl PlanResolver<'_> {
             location: definition.location,
             mode: definition.mode,
             is_external: definition.external,
+        })
+    }
+
+    pub(in super::super) async fn resolve_catalog_convert_to_delta(
+        &self,
+        table: spec::ObjectName,
+        collect_stats: bool,
+        partition_by: Vec<spec::TableColumnDefinition>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let target = if let Some(path) = manager.format_table_path(table.parts(), "parquet").await?
+        {
+            ConvertTarget::Path(path.into())
+        } else if let [format, _] = table.parts()
+            && matches!(
+                format.as_ref().to_ascii_lowercase().as_str(),
+                "csv" | "json" | "orc" | "avro" | "text" | "binaryfile" | "iceberg" | "delta"
+            )
+            && manager
+                .format_table_path(table.parts(), format.as_ref())
+                .await?
+                .is_some()
+        {
+            return Err(PlanError::unsupported(format!(
+                "CONVERT TO DELTA only supports Parquet tables, got '{}'",
+                format.as_ref()
+            )));
+        } else {
+            ConvertTarget::Table(table.into())
+        };
+
+        let partition_by = partition_by
+            .into_iter()
+            .map(|col| {
+                let field = self.resolve_field(
+                    &spec::Field {
+                        name: col.name.clone(),
+                        data_type: col.data_type,
+                        nullable: col.nullable,
+                        metadata: vec![],
+                    },
+                    state,
+                )?;
+                Ok(CreateTableColumnOptions {
+                    metadata: field
+                        .metadata()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    name: col.name,
+                    data_type: field.data_type().clone(),
+                    nullable: col.nullable,
+                    comment: col.comment,
+                    default: col.default,
+                    generated_always_as: col.generated_always_as,
+                    identity: None,
+                })
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+
+        self.resolve_catalog_command(CatalogCommand::ConvertToDelta {
+            target,
+            collect_stats,
+            partition_by,
         })
     }
 

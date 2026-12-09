@@ -6,6 +6,7 @@ mod change_data_feed;
 mod checkpoint;
 mod clone;
 pub mod conversion;
+mod convert;
 pub mod datasource;
 mod ddl;
 pub mod deletion_vector;

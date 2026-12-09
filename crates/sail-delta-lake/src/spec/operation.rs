@@ -59,6 +59,12 @@ pub enum DeltaOperation {
         source_version: i64,
         is_shallow: bool,
     },
+    #[serde(rename_all = "camelCase")]
+    Convert {
+        num_files: i64,
+        partition_by: Vec<String>,
+        collect_stats: bool,
+    },
     Optimize {
         predicate: Option<String>,
     },
@@ -152,6 +158,7 @@ impl DeltaOperation {
     pub fn name(&self) -> &str {
         match self {
             Self::Clone { .. } => "CLONE",
+            Self::Convert { .. } => "CONVERT",
             Self::Optimize { .. } => "OPTIMIZE",
             Self::VacuumStart { .. } => "VACUUM START",
             Self::VacuumEnd { .. } => "VACUUM END",
@@ -208,6 +215,15 @@ impl DeltaOperation {
                 insert_opt(&mut parameters, "source", Some(source));
                 insert_opt(&mut parameters, "sourceVersion", Some(source_version));
                 insert_opt(&mut parameters, "isShallow", Some(is_shallow));
+            }
+            Self::Convert {
+                num_files,
+                partition_by,
+                collect_stats,
+            } => {
+                insert_opt(&mut parameters, "numFiles", Some(num_files));
+                insert_json(&mut parameters, "partitionedBy", partition_by)?;
+                insert_opt(&mut parameters, "collectStats", Some(collect_stats));
             }
             Self::Optimize { predicate } => {
                 insert_json(

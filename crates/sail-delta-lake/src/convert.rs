@@ -1,0 +1,508 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use chrono::Utc;
+use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
+use datafusion::common::scalar::ScalarValue;
+use datafusion::execution::TaskContext;
+use datafusion_common::{DataFusionError, Result, plan_err};
+use futures::{StreamExt, TryStreamExt};
+use indexmap::IndexMap;
+use object_store::ObjectMeta;
+use object_store::path::Path;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::file::metadata::ParquetMetaData;
+use percent_encoding::percent_decode_str;
+use sail_common_datafusion::catalog::identity_partition_fields;
+use sail_common_datafusion::lakesource::{
+    LakeSourceConvertToDelta, LakeSourceConvertToDeltaInfo, LakeSourceCreateTableColumn,
+    LakeSourceMetadata,
+};
+use sail_common_datafusion::scan::ObjectStoreParquetReader;
+use sail_data_source::listing::utils::{
+    NanosecondTimestamps, is_hidden_path_name, is_metadata_file, try_merge_normalized,
+};
+use sail_data_source::{canonical_local_path, resolve_table_url};
+use url::Url;
+
+use crate::DeltaTableError;
+use crate::conversion::scalar::{NULL_PARTITION_VALUE_DATA_PATH, ScalarExt, parse_partition_value};
+use crate::schema::normalize::normalize_delta_schema;
+use crate::snapshot::DeltaSnapshotConfig;
+use crate::spec::utils::encode_path;
+use crate::spec::{Add, CommitAction, DeltaOperation, StructType};
+use crate::table::{
+    create_logstore_with_object_store, open_table_with_object_store_and_table_config,
+};
+use crate::transaction::{CommitBuilder, CommitProperties};
+use crate::writer::stats::create_add;
+
+const FOOTER_READ_CONCURRENCY: usize = 16;
+const DEFAULT_DATA_SKIPPING_NUM_INDEXED_COLS: i32 = 32;
+
+fn external(error: impl std::error::Error + Send + Sync + 'static) -> DataFusionError {
+    DataFusionError::External(Box::new(error))
+}
+
+fn table_url(path: &str) -> Result<Url> {
+    let mut url = resolve_table_url(path.to_string())?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return plan_err!("Delta table locations cannot contain query strings or fragments");
+    }
+    if url.scheme() == "file" {
+        let local = canonical_local_path(&url)?;
+        if !local.exists() {
+            return plan_err!("Path does not exist: {path}");
+        }
+        if !local.is_dir() {
+            return plan_err!("CONVERT TO DELTA target must be a directory: {path}");
+        }
+        url = Url::from_directory_path(local)
+            .map_err(|_| DataFusionError::Plan("invalid local Delta path".into()))?;
+    } else if !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
+    Ok(url)
+}
+
+fn relative_path_from_root(root: &Path, full: &Path) -> Option<String> {
+    let root_str = root.as_ref();
+    let full_str = full.as_ref();
+    if root_str.is_empty() {
+        Some(full_str.to_string())
+    } else {
+        let stripped = full_str.strip_prefix(root_str)?;
+        let stripped = stripped.strip_prefix('/')?;
+        if stripped.is_empty() {
+            None
+        } else {
+            Some(stripped.to_string())
+        }
+    }
+}
+
+fn is_ignored_relative_path(relative: &str) -> bool {
+    relative
+        .split('/')
+        .any(|segment| segment.is_empty() || is_hidden_path_name(segment) || is_metadata_file(segment))
+}
+
+struct DiscoveredParquetFile {
+    relative_path: String,
+    meta: ObjectMeta,
+    partition_values: IndexMap<String, ScalarValue>,
+}
+
+struct LoadedParquetFile {
+    relative_path: String,
+    meta: ObjectMeta,
+    partition_values: IndexMap<String, ScalarValue>,
+    arrow_schema: SchemaRef,
+    parquet_metadata: Arc<ParquetMetaData>,
+}
+
+fn parse_hive_partitions(
+    relative_path: &str,
+    partition_columns: &[LakeSourceCreateTableColumn],
+) -> Result<IndexMap<String, ScalarValue>> {
+    let segments: Vec<&str> = relative_path.split('/').collect();
+    let dir_segments = &segments[..segments.len().saturating_sub(1)];
+
+    if partition_columns.is_empty() {
+        let detected_keys: Vec<&str> = dir_segments
+            .iter()
+            .filter_map(|seg| seg.split_once('=').map(|(k, _)| k))
+            .collect();
+        if !detected_keys.is_empty() {
+            return plan_err!(
+                "Expecting 0 partition column(s): [], but found {} partition column(s): [{}] from parsing the file name: {relative_path}. Please specify PARTITIONED BY.",
+                detected_keys.len(),
+                detected_keys.join(", ")
+            );
+        }
+        return Ok(IndexMap::new());
+    }
+
+    if dir_segments.len() != partition_columns.len() {
+        return plan_err!(
+            "Expecting {} partition column(s): [{}], but found {} directory level(s) in file path: {relative_path}",
+            partition_columns.len(),
+            partition_columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            dir_segments.len()
+        );
+    }
+
+    let mut values = IndexMap::with_capacity(partition_columns.len());
+    for (segment, col) in dir_segments.iter().zip(partition_columns.iter()) {
+        let Some((key, raw_value)) = segment.split_once('=') else {
+            return plan_err!(
+                "Failed to parse partition column '{}' from directory segment '{}' in file path: {relative_path}",
+                col.name,
+                segment
+            );
+        };
+        if !key.eq_ignore_ascii_case(&col.name) {
+            return plan_err!(
+                "Partition column mismatch in file path '{relative_path}': expected '{}', found '{key}'",
+                col.name
+            );
+        }
+        let decoded = percent_decode_str(raw_value)
+            .decode_utf8()
+            .map_err(|e| {
+                DataFusionError::Plan(format!(
+                    "Invalid UTF-8 in partition value '{}' for column '{}': {e}",
+                    raw_value, col.name
+                ))
+            })?;
+        let scalar = if decoded == NULL_PARTITION_VALUE_DATA_PATH || decoded.is_empty() {
+            if !col.nullable {
+                return plan_err!(
+                    "Null partition value found for non-nullable partition column '{}' in '{relative_path}'",
+                    col.name
+                );
+            }
+            ScalarValue::try_new_null(&col.data_type)?
+        } else {
+            parse_partition_value(&decoded, &col.data_type).map_err(|e| {
+                DataFusionError::Plan(format!(
+                    "Failed to cast partition value '{decoded}' for column '{}' to {:?}: {e}",
+                    col.name, col.data_type
+                ))
+            })?
+        };
+        values.insert(col.name.clone(), scalar);
+    }
+    Ok(values)
+}
+
+fn validate_partition_columns(partition_columns: &[LakeSourceCreateTableColumn]) -> Result<()> {
+    let mut seen = HashSet::with_capacity(partition_columns.len());
+    for col in partition_columns {
+        let lower = col.name.to_ascii_lowercase();
+        if !seen.insert(lower) {
+            return plan_err!("Duplicate partition column '{}' in PARTITIONED BY", col.name);
+        }
+    }
+    Ok(())
+}
+
+fn column_to_field(col: &LakeSourceCreateTableColumn) -> Field {
+    let mut field = Field::new(&col.name, col.data_type.clone(), col.nullable);
+    if !col.metadata.is_empty() {
+        field = field.with_metadata(
+            col.metadata
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<HashMap<_, _>>(),
+        );
+    }
+    field
+}
+
+fn build_final_arrow_schema(
+    table_columns: Option<&[LakeSourceCreateTableColumn]>,
+    partition_columns: &[LakeSourceCreateTableColumn],
+    file_schemas: Vec<Schema>,
+) -> Result<SchemaRef> {
+    if let Some(catalog_columns) = table_columns {
+        // Use the catalog schema, placing partition columns after data columns in partition order
+        // (matching Spark / Delta Lake layout).
+        let mut ordered: Vec<&LakeSourceCreateTableColumn> = catalog_columns.iter().collect();
+        ordered.sort_by_cached_key(|col| {
+            partition_columns
+                .iter()
+                .position(|p| p.name.eq_ignore_ascii_case(&col.name))
+        });
+        let fields: Vec<Field> = ordered.into_iter().map(column_to_field).collect();
+        return Ok(Arc::new(Schema::new(fields)));
+    }
+
+    if file_schemas.is_empty() {
+        return plan_err!("No Parquet files found; cannot infer schema for CONVERT TO DELTA");
+    }
+
+    let merged_data = try_merge_normalized(file_schemas, NanosecondTimestamps::Report)?;
+
+    let part_names: HashMap<String, &LakeSourceCreateTableColumn> = partition_columns
+        .iter()
+        .map(|col| (col.name.to_ascii_lowercase(), col))
+        .collect();
+
+    let mut fields: Vec<Field> = Vec::with_capacity(merged_data.fields().len() + partition_columns.len());
+    for field in merged_data.fields() {
+        let lower = field.name().to_ascii_lowercase();
+        if let Some(part_col) = part_names.get(&lower) {
+            if field.data_type() != &part_col.data_type {
+                return plan_err!(
+                    "Partition column '{}' type {:?} conflicts with Parquet data column type {:?}",
+                    part_col.name,
+                    part_col.data_type,
+                    field.data_type()
+                );
+            }
+            // Partition column will be appended in PARTITIONED BY order below.
+            continue;
+        }
+        fields.push(field.as_ref().clone());
+    }
+    for part_col in partition_columns {
+        fields.push(column_to_field(part_col));
+    }
+    Ok(Arc::new(Schema::new(fields)))
+}
+
+fn build_add_action(file: &LoadedParquetFile, collect_stats: bool) -> Result<Add> {
+    let modification_time = file.meta.last_modified.timestamp_millis();
+    let size = file.meta.size as i64;
+    if collect_stats {
+        let mut add = create_add(
+            &file.partition_values,
+            file.relative_path.clone(),
+            size,
+            file.parquet_metadata.as_ref(),
+            DEFAULT_DATA_SKIPPING_NUM_INDEXED_COLS,
+            &None,
+            &HashSet::new(),
+            &HashMap::new(),
+        )
+        .map_err(external)?;
+        add.modification_time = modification_time;
+        Ok(add)
+    } else {
+        Ok(Add {
+            path: encode_path(&file.relative_path),
+            size,
+            partition_values: file
+                .partition_values
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        if v.is_null() {
+                            None
+                        } else {
+                            Some(v.serialize().into_owned())
+                        },
+                    )
+                })
+                .collect(),
+            modification_time,
+            data_change: true,
+            stats: None,
+            tags: None,
+            deletion_vector: None,
+            base_row_id: None,
+            default_row_commit_version: None,
+            clustering_provider: None,
+            commit_version: None,
+            commit_timestamp: None,
+        })
+    }
+}
+
+pub(crate) async fn prepare(
+    ctx: &TaskContext,
+    info: LakeSourceConvertToDeltaInfo,
+) -> Result<LakeSourceConvertToDelta> {
+    validate_partition_columns(&info.partition_columns)?;
+
+    let url = table_url(&info.path)?;
+    let root = Path::from_url_path(url.path())?;
+    let runtime = ctx.runtime_env();
+    let store = runtime
+        .object_store_registry
+        .get_store(&url)
+        .map_err(external)?;
+
+    // Check if the location is already a Delta table (idempotent no-op).
+    match open_table_with_object_store_and_table_config(
+        url.clone(),
+        store.clone(),
+        Default::default(),
+        DeltaSnapshotConfig {
+            require_files: false,
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        Ok(table) => {
+            let snapshot = table.snapshot().map_err(external)?;
+            return Ok(LakeSourceConvertToDelta {
+                already_delta: true,
+                metadata: LakeSourceMetadata {
+                    schema: snapshot.logical_arrow_schema()?,
+                    properties: snapshot
+                        .metadata()
+                        .configuration()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    partition_by: Some(identity_partition_fields(
+                        snapshot.metadata().partition_columns(),
+                    )),
+                },
+                publish: Box::pin(async { Ok(()) }),
+                post_commit: Box::pin(async {}),
+            });
+        }
+        Err(DeltaTableError::InvalidTableLocation(_) | DeltaTableError::FileNotFound(_)) => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    // List all candidate Parquet files under the table root.
+    let mut discovered = Vec::new();
+    let mut listing = store.list(Some(&root));
+    while let Some(meta) = listing.try_next().await? {
+        let Some(relative_path) = relative_path_from_root(&root, &meta.location) else {
+            continue;
+        };
+        if is_ignored_relative_path(&relative_path) {
+            continue;
+        }
+        let partition_values = parse_hive_partitions(&relative_path, &info.partition_columns)?;
+        discovered.push(DiscoveredParquetFile {
+            relative_path,
+            meta,
+            partition_values,
+        });
+    }
+
+    // Sort deterministically by relative path so schema merging and log ordering are stable.
+    discovered.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+
+    if discovered.is_empty() && info.table_columns.is_none() {
+        return plan_err!(
+            "No Parquet files found at '{}'; cannot infer schema for CONVERT TO DELTA",
+            info.path
+        );
+    }
+
+    // Read Parquet footers concurrently to extract Arrow schemas and file statistics.
+    let loaded: Vec<LoadedParquetFile> = futures::stream::iter(discovered)
+        .map(|file| {
+            let store = Arc::clone(&store);
+            async move {
+                let mut reader = ObjectStoreParquetReader::new(
+                    store,
+                    file.meta.location.clone(),
+                    file.meta.size,
+                    None,
+                );
+                let arrow_metadata =
+                    ArrowReaderMetadata::load_async(&mut reader, ArrowReaderOptions::default())
+                        .await
+                        .map_err(|e| {
+                            DataFusionError::Plan(format!(
+                                "Failed to read Parquet metadata for '{}': {e}",
+                                file.relative_path
+                            ))
+                        })?;
+                Ok::<_, DataFusionError>(LoadedParquetFile {
+                    relative_path: file.relative_path,
+                    meta: file.meta,
+                    partition_values: file.partition_values,
+                    arrow_schema: arrow_metadata.schema().clone(),
+                    parquet_metadata: arrow_metadata.metadata().clone(),
+                })
+            }
+        })
+        .buffered(FOOTER_READ_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    let file_schemas: Vec<Schema> = loaded
+        .iter()
+        .map(|f| f.arrow_schema.as_ref().clone())
+        .collect();
+    let arrow_schema = build_final_arrow_schema(
+        info.table_columns.as_deref(),
+        &info.partition_columns,
+        file_schemas,
+    )?;
+
+    let normalized_schema = normalize_delta_schema(&arrow_schema);
+    let kernel_schema = StructType::try_from(normalized_schema.as_ref()).map_err(external)?;
+    let partition_column_names: Vec<String> = info
+        .partition_columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    let configuration: HashMap<String, String> = info.properties.into_iter().collect();
+
+    let mut metadata = crate::schema::metadata_for_create_with_struct_type(
+        kernel_schema,
+        partition_column_names.clone(),
+        Utc::now().timestamp_millis(),
+        configuration,
+    )
+    .map_err(external)?;
+    if let Some(comment) = info.comment {
+        metadata = metadata.with_description(Some(comment));
+    }
+    let protocol = crate::schema::protocol_for_metadata(&metadata).map_err(external)?;
+
+    let result_metadata = LakeSourceMetadata {
+        schema: normalized_schema,
+        properties: metadata
+            .configuration()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        partition_by: Some(identity_partition_fields(metadata.partition_columns())),
+    };
+
+    let num_files = loaded.len() as i64;
+    let mut actions = Vec::with_capacity(2 + loaded.len());
+    actions.push(CommitAction::Protocol(protocol));
+    actions.push(CommitAction::Metadata(metadata));
+    for file in &loaded {
+        actions.push(CommitAction::Add(build_add_action(file, info.collect_stats)?));
+    }
+
+    let operation = DeltaOperation::Convert {
+        num_files,
+        partition_by: partition_column_names,
+        collect_stats: info.collect_stats,
+    };
+    let history_metrics: HashMap<String, serde_json::Value> = [(
+        "numConvertedFiles".to_string(),
+        serde_json::Value::String(num_files.to_string()),
+    )]
+    .into_iter()
+    .collect();
+
+    let log_store = create_logstore_with_object_store(store, url, Default::default())?;
+    let commit = CommitBuilder::from(
+        CommitProperties::from_session_config(ctx.session_config())?
+            .with_operation_metrics(history_metrics),
+    )
+    .with_actions(actions)
+    .build(None, log_store, operation);
+
+    let prepared = commit.into_prepared_commit_future().await?;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    Ok(LakeSourceConvertToDelta {
+        already_delta: false,
+        metadata: result_metadata,
+        publish: Box::pin(async move {
+            let post_commit = prepared.await?;
+            let _ = sender.send(post_commit);
+            Ok(())
+        }),
+        post_commit: Box::pin(async move {
+            if let Ok(post_commit) = receiver.await
+                && let Err(error) = post_commit.await
+            {
+                log::warn!("Delta convert post-commit maintenance failed: {error}");
+            }
+        }),
+    })
+}
