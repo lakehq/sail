@@ -262,7 +262,13 @@ impl<'a> PreparedConflictChecker<'a> {
         read_scope: &'a CommitReadScope,
         operation: Option<&'a DeltaOperation>,
     ) -> Self {
-        let table_isolation_level = read_snapshot.table_properties().isolation_level();
+        let table_isolation_level =
+            effective_protocol_and_metadata_for_commit(actions, Some(read_snapshot))
+                .map(|(_, metadata)| {
+                    crate::spec::TableProperties::from(metadata.configuration().iter())
+                        .isolation_level()
+                })
+                .unwrap_or_else(|| read_snapshot.table_properties().isolation_level());
         let isolation_level = operation
             .map(|op| effective_isolation_level(actions, op, table_isolation_level))
             .unwrap_or(table_isolation_level);
@@ -1100,6 +1106,42 @@ mod tests {
         assert!(matches!(
             CommitReadScope::infer(&[], &replace_where_op, false),
             CommitReadScope::Predicate(ref pred) if pred == "p = 1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn replacement_upgrading_isolation_level_checks_conflicts_with_effective_metadata() {
+        let snapshot =
+            create_test_snapshot(vec![], IsolationLevel::SnapshotIsolation, vec![]).await;
+        let serializable_metadata = crate::spec::Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([StructField::nullable("id", DataType::LONG)]).unwrap(),
+            vec![],
+            0,
+            HashMap::from([(
+                "delta.isolationLevel".to_string(),
+                "Serializable".to_string(),
+            )]),
+        )
+        .unwrap();
+        let replace_op = DeltaOperation::Create {
+            mode: SaveMode::Overwrite,
+            location: "memory:///".to_string(),
+            protocol: Box::new(snapshot.protocol().clone()),
+            metadata: Box::new(serializable_metadata.clone()),
+        };
+        let current_actions = vec![CommitAction::Metadata(serializable_metadata)];
+        let scope = CommitReadScope::infer(&current_actions, &replace_op, false);
+        let checker =
+            PreparedConflictChecker::new(&snapshot, &current_actions, &scope, Some(&replace_op));
+        let concurrent_append = winning_summary(
+            vec![Action::Add(test_add("concurrent.parquet", None, true))],
+            true,
+        );
+        assert!(matches!(
+            checker.check_winning_commit(&concurrent_append),
+            Err(CommitConflictError::ConcurrentAppend)
         ));
     }
 }
