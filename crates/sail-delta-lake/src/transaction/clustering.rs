@@ -122,18 +122,6 @@ pub(super) fn plan_clustering_commit(
     )? {
         return Ok(ClusteringCommitPlan::KeepExisting);
     }
-    // Preserve existing `delta.clustering` domain metadata when automatic clustering
-    // (`clusterByAuto = true`) is active on an existing clustered table.
-    if existing.is_some_and(|ctx| {
-        ctx.protocol
-            .supports_writer_feature(&TableFeature::Clustering)
-    }) && metadata
-        .configuration()
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("clusterByAuto") && v.eq_ignore_ascii_case("true"))
-    {
-        return Ok(ClusteringCommitPlan::KeepExisting);
-    }
     let schema_updated = actions
         .iter()
         .any(|action| matches!(action, CommitAction::Metadata(_)));

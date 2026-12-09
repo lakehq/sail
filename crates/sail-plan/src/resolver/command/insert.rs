@@ -545,7 +545,9 @@ impl PlanResolver<'_> {
             properties: metadata.properties.clone(),
             write_options: vec![],
         };
-        let (input, mode, column_match) = if !partition.is_empty() {
+        let use_session_overwrite_mode =
+            self.config.dynamic_partition_overwrite && matches!(mode, WriteMode::Truncate);
+        let (input, mode, column_match, overwrite_predicate) = if !partition.is_empty() {
             let static_values = self
                 .resolve_insert_partition(partition, &info, state)
                 .await?;
@@ -554,14 +556,30 @@ impl PlanResolver<'_> {
             } else {
                 (input, column_match)
             };
-            let mode = if matches!(mode, WriteMode::Truncate) {
+            let overwrite_predicate = if !static_values.is_empty()
+                && matches!(mode, WriteMode::Truncate)
+                && !use_session_overwrite_mode
+            {
+                Self::static_partition_predicate(static_values)
+            } else {
+                None
+            };
+            let mode = if matches!(mode, WriteMode::Truncate)
+                && overwrite_predicate.is_none()
+                && use_session_overwrite_mode
+            {
                 WriteMode::TruncatePartitions
             } else {
                 mode
             };
-            (input, mode, column_match)
+            (input, mode, column_match, overwrite_predicate)
         } else {
-            (input, mode, column_match)
+            let mode = if matches!(mode, WriteMode::Truncate) && use_session_overwrite_mode {
+                WriteMode::TruncatePartitions
+            } else {
+                mode
+            };
+            (input, mode, column_match, None)
         };
         let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
         let input = self
@@ -574,10 +592,11 @@ impl PlanResolver<'_> {
             .with_identity_columns_to_track(tracked)
             .with_sql_insert()
             .with_mode(mode)
-            .with_target(WriteTarget::DataSource)
-            .with_format("delta".to_string())
-            .with_table_properties(info.properties)
-            .with_options(vec![("path".to_string(), path.to_string())]);
+            .with_target(WriteTarget::DeltaPath {
+                path: path.to_string(),
+                overwrite_predicate,
+            })
+            .with_format("delta".to_string());
         if !partition_by.is_empty() {
             builder = builder.with_partition_by(partition_by);
         }

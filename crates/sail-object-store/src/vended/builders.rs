@@ -180,8 +180,8 @@ fn build_vended_azure_store(
     location: &Url,
     provider: AzureCredentialProvider,
 ) -> Result<VendedAzureSasStore> {
-    let mut builder = MicrosoftAzureBuilder::new()
-        .with_client_options(apply_env_client_options(ClientOptions::new(), "AZURE_"));
+    let client_options = apply_env_client_options(ClientOptions::new(), "AZURE_");
+    let mut builder = MicrosoftAzureBuilder::new().with_client_options(client_options.clone());
     let mut endpoint = None;
     let mut account_override = None;
     for (key, value) in std::env::vars_os() {
@@ -208,13 +208,14 @@ fn build_vended_azure_store(
         .with_credentials(Arc::clone(&provider))
         .with_skip_signature(false)
         .build()?;
-    Ok(VendedAzureSasStore::new(
+    VendedAzureSasStore::try_new(
         inner,
         location,
         endpoint.as_deref(),
         account_override.as_deref(),
         provider,
-    ))
+        &client_options,
+    )
 }
 
 /// Builds a vended Google Cloud Storage object store isolated from ambient service-account

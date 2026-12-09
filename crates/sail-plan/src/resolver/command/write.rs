@@ -201,6 +201,10 @@ impl WriteMode {
 
 pub(super) enum WriteTarget {
     DataSource,
+    DeltaPath {
+        path: String,
+        overwrite_predicate: Option<Expr>,
+    },
     Table {
         table: spec::ObjectName,
         column_match: WriteColumnMatch,
@@ -474,6 +478,87 @@ impl PlanResolver<'_> {
                 sink_info.mode = self
                     .resolve_write_mode(mode, schema_for_cond, state)
                     .await?;
+            }
+            WriteTarget::DeltaPath {
+                path,
+                overwrite_predicate,
+            } => {
+                write_format = "delta".to_string();
+                sink_info.options.push(OptionLayer::OptionList {
+                    items: vec![("path".to_string(), path.clone())],
+                });
+                let mut effective_properties = table_properties.clone();
+                if let Some(comment) = &table_comment
+                    && !effective_properties
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("comment"))
+                {
+                    effective_properties.push(("comment".to_string(), comment.clone()));
+                }
+                if !effective_properties.is_empty() {
+                    sink_info.options.push(OptionLayer::TablePropertyList {
+                        items: effective_properties,
+                    });
+                }
+                sink_info.partition_by = Self::resolve_partition_columns_against_schema(
+                    sink_info.partition_by,
+                    input_schema.as_ref(),
+                    self.config.case_sensitive,
+                )?;
+                sink_info.mode = match mode {
+                    WriteMode::Replace { error_if_absent } => {
+                        if error_if_absent {
+                            let registry = self.ctx.extension::<DataSourceRegistry>()?;
+                            let lake_source = registry.get_lake_source("delta")?;
+                            lake_source
+                                .infer_metadata(
+                                    &self.ctx.state(),
+                                    SourceInfo {
+                                        paths: vec![path.clone()],
+                                        lakehouse_table: None,
+                                        schema: None,
+                                        constraints: Default::default(),
+                                        partition_by: vec![],
+                                        bucket_by: None,
+                                        sort_order: vec![],
+                                        options: vec![],
+                                        read_case_sensitive: self.config.case_sensitive,
+                                        snapshot_pins: state.existing_lake_snapshot_pins(),
+                                    },
+                                )
+                                .await
+                                .map_err(|_| {
+                                    PlanError::analysis(format!(
+                                        "[TABLE_OR_VIEW_NOT_FOUND] The table delta.`{path}` cannot be found"
+                                    ))
+                                })?;
+                        }
+                        let columns = Self::table_columns_from_format_schema(input_schema.as_ref())
+                            .iter()
+                            .map(LakeSourceCreateTableColumn::from)
+                            .collect();
+                        SinkMode::ReplaceTableDefinition(Box::new(TableDefinitionReplace {
+                            columns,
+                            comment: table_comment,
+                            properties: table_properties,
+                            partition_by: sink_info.partition_by.clone(),
+                            replace_metadata: true,
+                            existing_catalog_schema: None,
+                        }))
+                    }
+                    _ if overwrite_predicate.is_some() => SinkMode::OverwriteIf {
+                        condition: Box::new(ExprWithSource::new(
+                            overwrite_predicate.unwrap_or_else(|| lit(true)),
+                            None,
+                        )),
+                    },
+                    other => {
+                        let schema_for_cond = matches!(other, WriteMode::TruncateIf { .. })
+                            .then_some(input_schema.as_ref());
+                        self.resolve_write_mode(other, schema_for_cond, state)
+                            .await?
+                    }
+                };
             }
             WriteTarget::Table {
                 table,

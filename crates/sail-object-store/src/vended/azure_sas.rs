@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -10,12 +11,12 @@ use object_store::azure::{AzureCredential, AzureCredentialProvider, MicrosoftAzu
 use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartId, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-    Result,
+    ClientConfigKey, ClientOptions, CopyOptions, Error, GetOptions, GetResult, ListResult,
+    MultipartId, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions,
+    PutPayload, PutResult, RenameOptions, Result,
 };
-use reqwest::StatusCode;
 use reqwest::header::CONTENT_LENGTH;
+use reqwest::{Certificate, NoProxy, Proxy, StatusCode};
 use url::Url;
 
 const AZURE_STORAGE_VERSION: &str = "2023-08-03";
@@ -53,21 +54,135 @@ impl fmt::Display for VendedAzureSasStore {
 }
 
 impl VendedAzureSasStore {
-    pub(super) fn new(
+    pub(super) fn try_new(
         inner: MicrosoftAzure,
         location: &Url,
         endpoint: Option<&str>,
         account_override: Option<&str>,
         provider: AzureCredentialProvider,
-    ) -> Self {
+        client_options: &ClientOptions,
+    ) -> Result<Self> {
         let blob_container_url = azure_blob_container_url(location, endpoint, account_override);
-        Self {
+        let http_client = build_delete_http_client(client_options)?;
+        Ok(Self {
             inner,
             blob_container_url,
             provider,
-            http_client: reqwest::Client::new(),
-        }
+            http_client,
+        })
     }
+}
+
+fn parse_bool_option(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn parse_duration_option(value: &str) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("disabled") {
+        return None;
+    }
+    if let Some(ms) = trimmed.strip_suffix("ms") {
+        return ms.trim().parse::<u64>().ok().map(Duration::from_millis);
+    }
+    if let Some(secs) = trimmed.strip_suffix('s') {
+        return secs.trim().parse::<u64>().ok().map(Duration::from_secs);
+    }
+    if let Some(mins) = trimmed.strip_suffix('m') {
+        return mins
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(|m| Duration::from_secs(m.saturating_mul(60)));
+    }
+    trimmed.parse::<u64>().ok().map(Duration::from_secs)
+}
+
+fn build_delete_http_client(options: &ClientOptions) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder();
+
+    let allow_http = options
+        .get_config_value(&ClientConfigKey::AllowHttp)
+        .is_some_and(|v| parse_bool_option(&v));
+    builder = builder.https_only(!allow_http);
+
+    if options
+        .get_config_value(&ClientConfigKey::AllowInvalidCertificates)
+        .is_some_and(|v| parse_bool_option(&v))
+    {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+
+    if let Some(user_agent) = options.get_config_value(&ClientConfigKey::UserAgent) {
+        builder = builder.user_agent(user_agent);
+    }
+
+    if let Some(timeout) = options.get_config_value(&ClientConfigKey::Timeout) {
+        if let Some(duration) = parse_duration_option(&timeout) {
+            builder = builder.timeout(duration);
+        }
+    } else {
+        builder = builder.timeout(Duration::from_secs(30));
+    }
+
+    if let Some(connect_timeout) = options.get_config_value(&ClientConfigKey::ConnectTimeout) {
+        if let Some(duration) = parse_duration_option(&connect_timeout) {
+            builder = builder.connect_timeout(duration);
+        }
+    } else {
+        builder = builder.connect_timeout(Duration::from_secs(5));
+    }
+
+    if let Some(idle_timeout) = options.get_config_value(&ClientConfigKey::PoolIdleTimeout)
+        && let Some(duration) = parse_duration_option(&idle_timeout)
+    {
+        builder = builder.pool_idle_timeout(duration);
+    }
+
+    if let Some(max_idle) = options.get_config_value(&ClientConfigKey::PoolMaxIdlePerHost)
+        && let Ok(max_idle) = max_idle.trim().parse::<usize>()
+    {
+        builder = builder.pool_max_idle_per_host(max_idle);
+    }
+
+    if let Some(proxy_url) = options.get_config_value(&ClientConfigKey::ProxyUrl) {
+        let mut proxy = Proxy::all(&proxy_url).map_err(|err| Error::Generic {
+            store: "Azure",
+            source: format!("invalid Azure proxy URL: {err}").into(),
+        })?;
+        if let Some(excludes) = options.get_config_value(&ClientConfigKey::ProxyExcludes) {
+            proxy = proxy.no_proxy(NoProxy::from_string(&excludes));
+        }
+        builder = builder.proxy(proxy);
+    }
+
+    if let Some(ca_pem) = options.get_config_value(&ClientConfigKey::ProxyCaCertificate) {
+        let cert = Certificate::from_pem(ca_pem.as_bytes()).map_err(|err| Error::Generic {
+            store: "Azure",
+            source: format!("invalid Azure proxy CA certificate: {err}").into(),
+        })?;
+        builder = builder.add_root_certificate(cert);
+    }
+
+    if options
+        .get_config_value(&ClientConfigKey::Http1Only)
+        .is_some_and(|v| parse_bool_option(&v))
+    {
+        builder = builder.http1_only();
+    } else if options
+        .get_config_value(&ClientConfigKey::Http2Only)
+        .is_some_and(|v| parse_bool_option(&v))
+    {
+        builder = builder.http2_prior_knowledge();
+    }
+
+    builder.build().map_err(|err| Error::Generic {
+        store: "Azure",
+        source: format!("failed to build Azure delete HTTP client: {err}").into(),
+    })
 }
 
 #[async_trait]

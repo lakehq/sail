@@ -197,6 +197,13 @@ impl PlanResolver<'_> {
                     if let Some(comment) = &col.comment {
                         metadata.insert("comment".to_string(), comment.clone());
                     }
+                    if let Some(identity) = &col.identity {
+                        let identity_meta =
+                            sail_common_datafusion::column_features::ColumnFeaturesBuilder::new()
+                                .with_identity(identity)
+                                .build();
+                        metadata.extend(identity_meta);
+                    }
                     datafusion::arrow::datatypes::Field::new(
                         col.name.clone(),
                         col.data_type.clone(),
@@ -224,17 +231,18 @@ impl PlanResolver<'_> {
                     error_if_absent: true,
                 },
             };
-            let mut write_options = options;
-            write_options.push(("path".to_string(), path.to_string()));
             let builder = super::super::write::WritePlanBuilder::new()
-                .with_target(super::super::write::WriteTarget::DataSource)
+                .with_target(super::super::write::WriteTarget::DeltaPath {
+                    path: path.to_string(),
+                    overwrite_predicate: None,
+                })
                 .with_mode(write_mode)
                 .with_format(format)
                 .with_partition_by(partition_by)
                 .with_table_properties(properties)
                 .with_table_comment(comment)
                 .with_table_is_external(true)
-                .with_options(write_options);
+                .with_options(options);
             return self
                 .resolve_write_with_builder(empty_input, builder, state)
                 .await;
@@ -392,8 +400,6 @@ impl PlanResolver<'_> {
         let mut write_options = options;
         if let Some(location) = location {
             write_options.push(("path".to_string(), location));
-        } else if let Some(path) = &delta_path {
-            write_options.push(("path".to_string(), path.clone()));
         }
 
         // Set write mode based on create-or-replace / if-not-exists semantics.
@@ -408,8 +414,12 @@ impl PlanResolver<'_> {
             },
         };
         let partition_by = self.resolve_write_partition_by_expressions(partition_by_exprs)?;
-        let target = if delta_path.is_some() {
-            WriteTarget::DataSource
+        let is_delta_path = delta_path.is_some();
+        let target = if let Some(path) = delta_path {
+            WriteTarget::DeltaPath {
+                path,
+                overwrite_predicate: None,
+            }
         } else {
             WriteTarget::Table {
                 table,
@@ -423,7 +433,7 @@ impl PlanResolver<'_> {
             .with_partition_by(partition_by)
             .with_table_properties(properties)
             .with_table_comment(comment)
-            .with_table_is_external(is_external || delta_path.is_some())
+            .with_table_is_external(is_external || is_delta_path)
             .with_options(write_options);
 
         self.resolve_write_with_builder(input, builder, state).await
