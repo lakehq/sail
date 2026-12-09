@@ -399,6 +399,20 @@ def test_convert_rejects_unsupported_catalog_table_features(spark, tmp_path):
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {type_table}")
 
+    # 6. Table with delta.constraints.* CHECK constraint property
+    check_table = f"convert_check_{uuid.uuid4().hex}"
+    check_path = tmp_path / check_table
+    try:
+        spark.sql(
+            f"CREATE TABLE {check_table} (id BIGINT) USING PARQUET "
+            f"LOCATION '{escape_sql_string_literal(str(check_path))}' "
+            f"TBLPROPERTIES ('delta.constraints.positive' = 'id > 0')"
+        )
+        with pytest.raises(PySparkException, match="CHECK constraint"):
+            spark.sql(f"CONVERT TO DELTA {check_table}").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {check_table}")
+
 
 def test_convert_schema_edge_cases(spark, tmp_path):
     # 1. Required (non-nullable) field present in only one Parquet file becomes nullable in Delta
@@ -521,3 +535,53 @@ def test_convert_schema_edge_cases(spark, tmp_path):
         assert rows[0]["ts"] is not None
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {ms_table}")
+
+    # 8. Binary partition preserves raw directory token (matching Parquet reader)
+    bin_path = tmp_path / "binary_part"
+    part_dir = bin_path / "k=a%3Ab"
+    part_dir.mkdir(parents=True)
+    pq.write_table(pa.table({"id": pa.array([1], type=pa.int64())}), part_dir / "part-0.parquet")
+    spark.sql(f"CONVERT TO DELTA {_parquet_identifier(bin_path)} PARTITIONED BY (k BINARY)").collect()
+    bin_add = next(a["add"] for a in _actions(bin_path) if "add" in a)
+    # Encoded bytes should be 'a%3Ab' (0x61 0x25 0x33 0x41 0x62), not percent-decoded 'a:b'.
+    assert bin_add["partitionValues"]["k"] == r"\u0061\u0025\u0033\u0041\u0062"
+
+    # 9. Catalog NOT NULL column with existing NULL in Parquet is widened to nullable
+    nn_table = f"convert_nn_{uuid.uuid4().hex}"
+    nn_path = tmp_path / nn_table
+    nn_path.mkdir()
+    pq.write_table(
+        pa.table({"id": pa.array([1, None], type=pa.int64())}),
+        nn_path / "part-0.parquet",
+    )
+    try:
+        spark.sql(
+            f"CREATE TABLE {nn_table} (id BIGINT NOT NULL) USING PARQUET "
+            f"LOCATION '{escape_sql_string_literal(str(nn_path))}'"
+        )
+        spark.sql(f"CONVERT TO DELTA {nn_table}").collect()
+        assert [r["id"] for r in spark.sql(f"SELECT id FROM {nn_table} ORDER BY id NULLS LAST").collect()] == [
+            1,
+            None,
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {nn_table}")
+
+    # 10. Timestamp partition respects catalog option.timeZone
+    tz_table = f"convert_tz_{uuid.uuid4().hex}"
+    tz_path = tmp_path / tz_table
+    tz_part_dir = tz_path / "k=1970-01-01 09%3A00%3A00"
+    tz_part_dir.mkdir(parents=True)
+    pq.write_table(pa.table({"id": pa.array([1], type=pa.int64())}), tz_part_dir / "part-0.parquet")
+    try:
+        spark.sql(
+            f"CREATE TABLE {tz_table} (id BIGINT, k TIMESTAMP) USING PARQUET PARTITIONED BY (k) "
+            f"OPTIONS (timeZone 'Asia/Tokyo') "
+            f"LOCATION '{escape_sql_string_literal(str(tz_path))}'"
+        )
+        expected_ts = spark.sql(f"SELECT UNIX_TIMESTAMP(k) AS ts FROM {tz_table}").collect()[0]["ts"]
+        spark.sql(f"CONVERT TO DELTA {tz_table}").collect()
+        actual_ts = spark.sql(f"SELECT UNIX_TIMESTAMP(k) AS ts FROM {tz_table}").collect()[0]["ts"]
+        assert actual_ts == expected_ts == 0
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {tz_table}")

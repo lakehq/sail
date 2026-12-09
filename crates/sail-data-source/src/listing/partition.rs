@@ -787,7 +787,7 @@ fn is_negative_interval_literal(unescaped: &str) -> bool {
     outer_neg ^ inner_neg
 }
 
-pub(super) fn parse_partition_value(
+pub fn parse_partition_value(
     value: &str,
     field: &Field,
     time_zone: Option<&str>,

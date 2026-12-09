@@ -24,6 +24,7 @@ use sail_common_datafusion::lakesource::{
 };
 use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use sail_common_datafusion::schema::nullable_query_field;
+use sail_data_source::listing::parse_hive_partition_value;
 use sail_data_source::listing::utils::{
     NanosecondTimestamps, is_hidden_path_name, is_metadata_file, try_merge_normalized,
 };
@@ -31,7 +32,7 @@ use sail_data_source::{canonical_local_path, resolve_table_url};
 use url::Url;
 
 use crate::DeltaTableError;
-use crate::conversion::scalar::{NULL_PARTITION_VALUE_DATA_PATH, ScalarExt, parse_partition_value};
+use crate::conversion::scalar::{NULL_PARTITION_VALUE_DATA_PATH, ScalarExt};
 use crate::schema::normalize::normalize_delta_schema;
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::utils::encode_path;
@@ -112,6 +113,8 @@ struct LoadedParquetFile {
 fn parse_hive_partitions(
     relative_path: &str,
     partition_columns: &[LakeSourceCreateTableColumn],
+    time_zone: Option<&str>,
+    allow_null_partitions: bool,
 ) -> Result<IndexMap<String, ScalarValue>> {
     let segments: Vec<&str> = relative_path.split('/').collect();
     let dir_segments = &segments[..segments.len().saturating_sub(1)];
@@ -168,14 +171,8 @@ fn parse_hive_partitions(
                 col.name
             );
         }
-        let decoded = percent_decode_str(raw_value).decode_utf8().map_err(|e| {
-            DataFusionError::Plan(format!(
-                "Invalid UTF-8 in partition value '{}' for column '{}': {e}",
-                raw_value, col.name
-            ))
-        })?;
-        let scalar = if decoded == NULL_PARTITION_VALUE_DATA_PATH || decoded.is_empty() {
-            if !col.nullable {
+        let scalar = if raw_value == NULL_PARTITION_VALUE_DATA_PATH || raw_value.is_empty() {
+            if !col.nullable && !allow_null_partitions {
                 return plan_err!(
                     "Null partition value found for non-nullable partition column '{}' in '{relative_path}'",
                     col.name
@@ -183,9 +180,10 @@ fn parse_hive_partitions(
             }
             ScalarValue::try_new_null(&col.data_type)?
         } else {
-            parse_partition_value(&decoded, &col.data_type).map_err(|e| {
+            let field = column_to_field(col);
+            parse_hive_partition_value(raw_value, &field, time_zone).map_err(|e| {
                 DataFusionError::Plan(format!(
-                    "Failed to cast partition value '{decoded}' for column '{}' to {:?}: {e}",
+                    "Failed to cast partition value '{raw_value}' for column '{}' to {:?}: {e}",
                     col.name, col.data_type
                 ))
             })?
@@ -232,6 +230,14 @@ fn validate_configuration(configuration: &HashMap<String, String>) -> Result<()>
     if column_mapping_enabled {
         return plan_err!(
             "CONVERT TO DELTA does not support tables with delta.columnMapping.mode enabled"
+        );
+    }
+    if let Some((key, _)) = configuration
+        .iter()
+        .find(|(k, _)| k.to_ascii_lowercase().starts_with("delta.constraints."))
+    {
+        return plan_err!(
+            "CONVERT TO DELTA does not support Delta CHECK constraint property '{key}'"
         );
     }
     Ok(())
@@ -537,7 +543,10 @@ fn build_final_arrow_schema(
                 .iter()
                 .position(|p| p.name.eq_ignore_ascii_case(&col.name))
         });
-        let fields: Vec<Field> = ordered.into_iter().map(column_to_field).collect();
+        let fields: Vec<Field> = ordered
+            .into_iter()
+            .map(|col| nullable_query_field(&column_to_field(col)))
+            .collect();
         return Ok(Arc::new(Schema::new(fields)));
     }
 
@@ -644,6 +653,24 @@ pub(crate) async fn prepare(
     let configuration: HashMap<String, String> = info.properties.into_iter().collect();
     validate_configuration(&configuration)?;
 
+    let effective_time_zone = configuration
+        .iter()
+        .find_map(|(k, v)| {
+            (k.eq_ignore_ascii_case("option.timeZone")
+                || k.eq_ignore_ascii_case("option.time_zone"))
+            .then_some(v.as_str())
+            .filter(|v| !v.is_empty())
+        })
+        .or_else(|| {
+            ctx.session_config()
+                .options()
+                .execution
+                .time_zone
+                .as_ref()
+                .map(|tz| tz.as_str())
+        })
+        .map(str::to_owned);
+
     let allow_missing_dir = info.table_columns.is_some();
     let url = table_url(&info.path, allow_missing_dir)?;
     let root = Path::from_url_path(url.path())?;
@@ -709,7 +736,12 @@ pub(crate) async fn prepare(
         if is_ignored_relative_path(&relative_path) {
             continue;
         }
-        let partition_values = parse_hive_partitions(&relative_path, &info.partition_columns)?;
+        let partition_values = parse_hive_partitions(
+            &relative_path,
+            &info.partition_columns,
+            effective_time_zone.as_deref(),
+            allow_missing_dir,
+        )?;
         discovered.push(DiscoveredParquetFile {
             relative_path,
             meta,

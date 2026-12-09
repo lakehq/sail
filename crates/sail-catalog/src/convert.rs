@@ -67,6 +67,11 @@ fn validate_catalog_source(
                 "CONVERT TO DELTA does not support transactional source tables".into(),
             ));
         }
+        if lower.starts_with("delta.constraints.") {
+            return Err(CatalogError::NotSupported(format!(
+                "CONVERT TO DELTA does not support Delta CHECK constraint property '{key}'"
+            )));
+        }
         match lower.as_str() {
             "option.basepath" => {
                 return Err(CatalogError::NotSupported(format!(
