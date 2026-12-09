@@ -98,6 +98,11 @@ pub(crate) async fn plan(
         // TODO: Preserve row IDs and row commit versions across OPTIMIZE rewrites.
         return not_impl_err!("OPTIMIZE row-tracking preservation is not implemented");
     }
+    let physical_clustering_cols = if is_clustered {
+        crate::clustering::extract_physical_clustering_columns(&snapshot)?
+    } else {
+        vec![]
+    };
     let logical_clustering_cols = if is_clustered {
         crate::clustering::extract_logical_clustering_columns(&snapshot)?
     } else {
@@ -331,6 +336,8 @@ pub(crate) async fn plan(
         .target_partitions()
         .max(1)
         .min(num_bins.max(1));
+    let clustering_string_boundaries =
+        extract_clustering_string_boundaries(&removed, &physical_clustering_cols);
     let rewrite_plan = DeltaOptimizePlan {
         table_url: snapshot.table_url().to_string(),
         table_id: snapshot.metadata().id().to_string(),
@@ -390,11 +397,26 @@ pub(crate) async fn plan(
         .preserve_file_groups(),
     );
     let writer_input: Arc<dyn ExecutionPlan> = if !logical_clustering_cols.is_empty() {
-        let hilbert_expr = Arc::new(crate::clustering::hilbert::HilbertKeyExpr::try_new(
-            logical_clustering_cols,
-        )?);
-        let sort_expr = PhysicalSortExpr::new(hilbert_expr, SortOptions::default());
-        let ordering = LexOrdering::new(vec![sort_expr])
+        let hilbert_expr = Arc::new(
+            crate::clustering::hilbert::HilbertKeyExpr::try_new_with_boundaries(
+                logical_clustering_cols.clone(),
+                clustering_string_boundaries,
+            )?,
+        );
+        let mut sort_exprs = vec![PhysicalSortExpr::new(hilbert_expr, SortOptions::default())];
+        // Append top-level clustering columns as tie-breakers so identical Hilbert keys
+        // (e.g. strings differing beyond the 64-bit coordinate width) remain fully ordered.
+        for path in &logical_clustering_cols {
+            if path.len() == 1
+                && let Ok(idx) = schema.index_of(&path[0])
+            {
+                let col_expr = Arc::new(datafusion_physical_expr::expressions::Column::new(
+                    &path[0], idx,
+                ));
+                sort_exprs.push(PhysicalSortExpr::new(col_expr, SortOptions::default()));
+            }
+        }
+        let ordering = LexOrdering::new(sort_exprs)
             .ok_or_else(|| DeltaError::generic("OPTIMIZE clustering requires a sort expression"))?;
         Arc::new(SortExec::new(ordering, scan).with_preserve_partitioning(true))
     } else {
@@ -562,6 +584,52 @@ pub(super) async fn finish(
     }});
     serde_arrow::to_record_batch(invocation.procedure.schema().fields(), &[row])
         .map_err(|e| DeltaError::generic_err(e).into())
+}
+
+fn extract_clustering_string_boundaries(
+    files: &[Add],
+    physical_clustering_cols: &[Vec<String>],
+) -> Vec<Vec<String>> {
+    const MAX_BOUNDARIES: usize = 1024;
+    if physical_clustering_cols.is_empty() {
+        return vec![];
+    }
+    let mut per_col: Vec<Vec<String>> = vec![Vec::new(); physical_clustering_cols.len()];
+    for file in files {
+        let Ok(Some(stats)) = file.get_stats() else {
+            continue;
+        };
+        for (col_idx, physical_path) in physical_clustering_cols.iter().enumerate() {
+            let Some((first, rest)) = physical_path.split_first() else {
+                continue;
+            };
+            let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+            for values in [&stats.min_values, &stats.max_values] {
+                if let Some(crate::spec::StatValue::String(s)) = values
+                    .get(first)
+                    .and_then(|v| v.get_path(&rest_refs))
+                    .and_then(|v| v.as_value())
+                {
+                    per_col[col_idx].push(s.clone());
+                }
+            }
+        }
+    }
+    for boundaries in &mut per_col {
+        boundaries.sort();
+        boundaries.dedup();
+        if boundaries.len() > MAX_BOUNDARIES {
+            let len = boundaries.len();
+            let mut sampled = Vec::with_capacity(MAX_BOUNDARIES);
+            for i in 0..MAX_BOUNDARIES {
+                let idx = i * (len - 1) / (MAX_BOUNDARIES - 1);
+                sampled.push(boundaries[idx].clone());
+            }
+            sampled.dedup();
+            *boundaries = sampled;
+        }
+    }
+    per_col
 }
 
 fn retain_bin(bins: &mut Vec<Vec<Add>>, bin: Vec<Add>) {

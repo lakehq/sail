@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import json
 from typing import TYPE_CHECKING
 
@@ -364,3 +365,37 @@ def test_clustering_stats_collected_despite_num_indexed_cols_zero(spark, tmp_pat
         stats = json.loads(f.stats)
         assert "id" in stats["minValues"]
         assert "id" in stats["maxValues"]
+
+
+def test_common_prefix_string_clustering_layout(spark, tmp_path, request):
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "common_prefix_lc"
+    name = "lc_common_prefix"
+    spark.sql(
+        f"CREATE TABLE {name} (customer_id STRING, payload STRING) USING delta "
+        f"CLUSTER BY (customer_id) LOCATION '{escape_sql_string_literal(str(path))}'"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {name}").collect())
+
+    # Insert interleaved common-prefix strings (> 8-byte shared prefix) across multiple files.
+    for batch in range(4):
+        values = ", ".join(f"('customer_{i * 4 + batch:04d}', 'row_{batch}_{i}')" for i in range(15))
+        spark.sql(f"INSERT INTO {name} VALUES {values}").collect()  # noqa: S608
+
+    metrics = spark.sql(f"OPTIMIZE {name}").first().metrics
+    assert metrics.numFilesRemoved == 4
+    files = _active_files(path)
+    assert len(files) >= 1
+
+    # Verify the physical row layout inside each output file is ordered by the full string suffix.
+    ranges = []
+    for f in files:
+        stats = json.loads(f.stats)
+        ranges.append((stats["minValues"]["customer_id"], stats["maxValues"]["customer_id"]))
+        col_values = pq.read_table(path / f.path, columns=["customer_id"]).column("customer_id").to_pylist()
+        assert col_values == sorted(col_values)
+
+    ranges.sort()
+    for (_, prev_max), (next_min, _) in itertools.pairwise(ranges):
+        assert prev_max <= next_min

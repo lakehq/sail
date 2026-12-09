@@ -25,10 +25,21 @@ pub const HILBERT_KEY_BYTES: i32 = 32;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HilbertKeyExpr {
     column_paths: Vec<Vec<String>>,
+    /// Optional sorted distinct string boundary values per clustering column (derived from file
+    /// min/max statistics) so common-prefix strings map to distinct, order-preserving coordinates.
+    string_boundaries: Vec<Vec<String>>,
 }
 
 impl HilbertKeyExpr {
     pub fn try_new(column_paths: Vec<Vec<String>>) -> Result<Self> {
+        let count = column_paths.len();
+        Self::try_new_with_boundaries(column_paths, vec![Vec::new(); count])
+    }
+
+    pub fn try_new_with_boundaries(
+        column_paths: Vec<Vec<String>>,
+        string_boundaries: Vec<Vec<String>>,
+    ) -> Result<Self> {
         if column_paths.is_empty() || column_paths.len() > super::MAX_CLUSTERING_COLUMNS {
             return plan_err!(
                 "HilbertKeyExpr requires 1..={} clustering columns, got {}",
@@ -36,11 +47,25 @@ impl HilbertKeyExpr {
                 column_paths.len()
             );
         }
-        Ok(Self { column_paths })
+        if string_boundaries.len() != column_paths.len() {
+            return plan_err!(
+                "HilbertKeyExpr string_boundaries length ({}) must match column_paths length ({})",
+                string_boundaries.len(),
+                column_paths.len()
+            );
+        }
+        Ok(Self {
+            column_paths,
+            string_boundaries,
+        })
     }
 
     pub fn column_paths(&self) -> &[Vec<String>] {
         &self.column_paths
+    }
+
+    pub fn string_boundaries(&self) -> &[Vec<String>] {
+        &self.string_boundaries
     }
 }
 
@@ -60,6 +85,7 @@ impl fmt::Display for HilbertKeyExpr {
 impl Hash for HilbertKeyExpr {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.column_paths.hash(state);
+        self.string_boundaries.hash(state);
     }
 }
 
@@ -75,9 +101,12 @@ impl PhysicalExpr for HilbertKeyExpr {
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let num_rows = batch.num_rows();
         let mut coord_columns = Vec::with_capacity(self.column_paths.len());
-        for path in &self.column_paths {
+        for (path, boundaries) in self.column_paths.iter().zip(self.string_boundaries.iter()) {
             let array = extract_column_by_path(batch, path)?;
-            coord_columns.push(array_to_sortable_u64(array.as_ref())?);
+            coord_columns.push(array_to_sortable_u64_with_boundaries(
+                array.as_ref(),
+                boundaries,
+            )?);
         }
 
         let dims = coord_columns.len();
@@ -158,6 +187,15 @@ fn extract_column_by_path(batch: &RecordBatch, path: &[String]) -> Result<ArrayR
 /// Maps each element of an Arrow array to a deterministic, order-preserving `u64` coordinate.
 /// Null values are mapped to `0`.
 pub fn array_to_sortable_u64(array: &dyn Array) -> Result<Vec<u64>> {
+    array_to_sortable_u64_with_boundaries(array, &[])
+}
+
+/// Maps each element of an Arrow array to a deterministic, order-preserving `u64` coordinate,
+/// using optional sorted `string_boundaries` to strip local common prefixes for string columns.
+pub fn array_to_sortable_u64_with_boundaries(
+    array: &dyn Array,
+    string_boundaries: &[String],
+) -> Result<Vec<u64>> {
     fn downcast<T: 'static>(array: &dyn Array) -> Result<&T> {
         array.as_any().downcast_ref::<T>().ok_or_else(|| {
             datafusion::common::DataFusionError::Internal(format!(
@@ -294,7 +332,7 @@ pub fn array_to_sortable_u64(array: &dyn Array) -> Result<Vec<u64>> {
             let arr = downcast::<StringArray>(array)?;
             for (i, slot) in out.iter_mut().enumerate() {
                 if !arr.is_null(i) {
-                    *slot = str_to_sortable_u64(arr.value(i));
+                    *slot = str_to_sortable_u64_with_boundaries(arr.value(i), string_boundaries);
                 }
             }
         }
@@ -302,7 +340,7 @@ pub fn array_to_sortable_u64(array: &dyn Array) -> Result<Vec<u64>> {
             let arr = downcast::<LargeStringArray>(array)?;
             for (i, slot) in out.iter_mut().enumerate() {
                 if !arr.is_null(i) {
-                    *slot = str_to_sortable_u64(arr.value(i));
+                    *slot = str_to_sortable_u64_with_boundaries(arr.value(i), string_boundaries);
                 }
             }
         }
@@ -310,7 +348,7 @@ pub fn array_to_sortable_u64(array: &dyn Array) -> Result<Vec<u64>> {
             let arr = downcast::<StringViewArray>(array)?;
             for (i, slot) in out.iter_mut().enumerate() {
                 if !arr.is_null(i) {
-                    *slot = str_to_sortable_u64(arr.value(i));
+                    *slot = str_to_sortable_u64_with_boundaries(arr.value(i), string_boundaries);
                 }
             }
         }
@@ -350,11 +388,51 @@ fn f64_to_sortable_u64(v: f64) -> u64 {
 
 #[inline]
 fn str_to_sortable_u64(s: &str) -> u64 {
-    let bytes = s.as_bytes();
+    bytes_to_sortable_u64(s.as_bytes())
+}
+
+#[inline]
+fn bytes_to_sortable_u64(bytes: &[u8]) -> u64 {
     let mut buf = [0u8; 8];
     let n = bytes.len().min(8);
     buf[..n].copy_from_slice(&bytes[..n]);
     u64::from_be_bytes(buf)
+}
+
+#[inline]
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// Maps a string to an order-preserving `u64` coordinate using sorted `boundaries`.
+///
+/// For any string falling within an interior boundary interval `[b_{i-1}, b_i]`, the longest
+/// common prefix shared by `b_{i-1}` and `b_i` is stripped before packing the remaining bytes
+/// beneath the bucket index. This preserves global lexicographical order across batches while
+/// distinguishing strings that share a long prefix (e.g., `customer0001` vs `customer9999`).
+pub fn str_to_sortable_u64_with_boundaries(s: &str, boundaries: &[String]) -> u64 {
+    let m = boundaries.len();
+    if m < 2 {
+        return str_to_sortable_u64(s).max(1);
+    }
+    let bytes = s.as_bytes();
+    let (bucket, lcp) = if s < boundaries[0].as_str() {
+        (0usize, 0usize)
+    } else if s > boundaries[m - 1].as_str() {
+        (m, 0usize)
+    } else {
+        let mut idx = boundaries.partition_point(|b| b.as_str() <= s);
+        if idx >= m {
+            idx = m - 1;
+        }
+        let lcp = common_prefix_len(boundaries[idx - 1].as_bytes(), boundaries[idx].as_bytes());
+        (idx, lcp)
+    };
+    let bucket_bits = (usize::BITS - m.leading_zeros()).min(16);
+    let shift = 64 - bucket_bits;
+    let suffix = bytes_to_sortable_u64(&bytes[lcp.min(bytes.len())..]);
+    let combined = ((bucket as u64) << shift) | (suffix >> bucket_bits);
+    combined.max(1)
 }
 
 /// Converts `1..=4` 64-bit unsigned coordinates to a 256-bit big-endian Hilbert curve index
@@ -572,5 +650,38 @@ mod tests {
         assert_eq!(coords[1], 0);
         assert_eq!(coords[2], 0);
         assert_ne!(coords[0], 0);
+    }
+
+    #[test]
+    fn common_prefix_strings_produce_distinct_ordered_hilbert_keys() {
+        let boundaries = vec![
+            "aaa_long_prefix_0001".to_string(),
+            "aaa_long_prefix_9999".to_string(),
+            "customer0001".to_string(),
+            "customer9999".to_string(),
+        ];
+        let strings = StringArray::from(vec![
+            Some("aaa_long_prefix_0001"),
+            Some("aaa_long_prefix_0002"),
+            Some("aaa_long_prefix_9999"),
+            Some("customer0001"),
+            Some("customer0002"),
+            Some("customer9999"),
+        ]);
+        let coords = array_to_sortable_u64_with_boundaries(&strings, &boundaries).unwrap();
+        assert!(coords.windows(2).all(|w| w[0] < w[1]), "{coords:?}");
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, true)]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(strings)]).unwrap();
+        let expr =
+            HilbertKeyExpr::try_new_with_boundaries(vec![vec!["k".to_string()]], vec![boundaries])
+                .unwrap();
+        let ColumnarValue::Array(arr) = expr.evaluate(&batch).unwrap() else {
+            panic!("expected array");
+        };
+        let keys = arr.as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap();
+        for i in 0..keys.len() - 1 {
+            assert!(keys.value(i) < keys.value(i + 1));
+        }
     }
 }

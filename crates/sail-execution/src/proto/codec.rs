@@ -5965,13 +5965,17 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 if !inputs.is_empty() {
                     return plan_err!("HilbertKeyExpr has no inputs, got {}", inputs.len());
                 }
-                let column_paths = node
-                    .column_paths
-                    .into_iter()
-                    .map(|p| p.segments)
-                    .collect::<Vec<_>>();
+                let mut column_paths = Vec::with_capacity(node.column_paths.len());
+                let mut string_boundaries = Vec::with_capacity(node.column_paths.len());
+                for p in node.column_paths {
+                    column_paths.push(p.segments);
+                    string_boundaries.push(p.string_boundaries);
+                }
                 Ok(Arc::new(
-                    sail_delta_lake::clustering::hilbert::HilbertKeyExpr::try_new(column_paths)?,
+                    sail_delta_lake::clustering::hilbert::HilbertKeyExpr::try_new_with_boundaries(
+                        column_paths,
+                        string_boundaries,
+                    )?,
                 ))
             }
             other => plan_err!("Unsupported physical expr node: {other:?}"),
@@ -6021,8 +6025,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 column_paths: hilbert
                     .column_paths()
                     .iter()
-                    .map(|segments| HilbertColumnPath {
+                    .zip(hilbert.string_boundaries().iter())
+                    .map(|(segments, string_boundaries)| HilbertColumnPath {
                         segments: segments.clone(),
+                        string_boundaries: string_boundaries.clone(),
                     })
                     .collect(),
             })
@@ -9821,8 +9827,15 @@ mod tests {
             vec!["id".to_string()],
             vec!["nested".to_string(), "x".to_string()],
         ];
+        let string_boundaries = vec![
+            vec!["customer0001".to_string(), "customer9999".to_string()],
+            vec![],
+        ];
         let expression = Arc::new(
-            sail_delta_lake::clustering::hilbert::HilbertKeyExpr::try_new(column_paths.clone())?,
+            sail_delta_lake::clustering::hilbert::HilbertKeyExpr::try_new_with_boundaries(
+                column_paths.clone(),
+                string_boundaries.clone(),
+            )?,
         ) as Arc<dyn PhysicalExpr>;
         let context = UnusedPhysicalExprCodecContext;
         let encode_context = PhysicalExprEncodeCtx::new(&context);
@@ -9835,6 +9848,10 @@ mod tests {
             .downcast_ref::<sail_delta_lake::clustering::hilbert::HilbertKeyExpr>()
             .ok_or_else(|| plan_datafusion_err!("expected HilbertKeyExpr after decode"))?;
         assert_eq!(decoded_hilbert.column_paths(), column_paths.as_slice());
+        assert_eq!(
+            decoded_hilbert.string_boundaries(),
+            string_boundaries.as_slice()
+        );
         Ok(())
     }
 

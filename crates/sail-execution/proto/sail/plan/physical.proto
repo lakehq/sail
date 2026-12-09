@@ -171,6 +171,7 @@ message HilbertKeyExprNode {
 
 message HilbertColumnPath {
   repeated string segments = 1;
+  repeated string string_boundaries = 2;
 }
 
 message Float16LiteralExprNode {
