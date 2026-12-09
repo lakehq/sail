@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
-use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use datafusion::common::scalar::ScalarValue;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
@@ -13,7 +13,9 @@ use indexmap::IndexMap;
 use object_store::ObjectMeta;
 use object_store::path::Path;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::schema::types::ColumnDescPtr;
 use percent_encoding::percent_decode_str;
 use sail_common_datafusion::catalog::identity_partition_fields;
 use sail_common_datafusion::lakesource::{
@@ -21,6 +23,7 @@ use sail_common_datafusion::lakesource::{
     LakeSourceMetadata,
 };
 use sail_common_datafusion::scan::ObjectStoreParquetReader;
+use sail_common_datafusion::schema::nullable_query_field;
 use sail_data_source::listing::utils::{
     NanosecondTimestamps, is_hidden_path_name, is_metadata_file, try_merge_normalized,
 };
@@ -234,6 +237,157 @@ fn validate_configuration(configuration: &HashMap<String, String>) -> Result<()>
     Ok(())
 }
 
+fn reconcile_int96_field(
+    field: &Arc<Field>,
+    columns: &mut std::slice::Iter<'_, ColumnDescPtr>,
+) -> Arc<Field> {
+    let new_type = match field.data_type() {
+        DataType::Struct(fields) => {
+            let new_fields: Vec<Arc<Field>> = fields
+                .iter()
+                .map(|child| reconcile_int96_field(child, columns))
+                .collect();
+            DataType::Struct(Fields::from(new_fields))
+        }
+        DataType::List(item) | DataType::ListView(item) => {
+            DataType::List(reconcile_int96_field(item, columns))
+        }
+        DataType::LargeList(item) | DataType::LargeListView(item) => {
+            DataType::LargeList(reconcile_int96_field(item, columns))
+        }
+        DataType::FixedSizeList(item, size) => {
+            DataType::FixedSizeList(reconcile_int96_field(item, columns), *size)
+        }
+        DataType::Map(entries, sorted) => {
+            DataType::Map(reconcile_int96_field(entries, columns), *sorted)
+        }
+        DataType::Timestamp(_, None) => {
+            if let Some(column) = columns.next()
+                && column.physical_type() == PhysicalType::INT96
+            {
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+            } else {
+                return Arc::clone(field);
+            }
+        }
+        _ => {
+            let _ = columns.next();
+            return Arc::clone(field);
+        }
+    };
+    if &new_type == field.data_type() {
+        Arc::clone(field)
+    } else {
+        Arc::new(field.as_ref().clone().with_data_type(new_type))
+    }
+}
+
+fn reconcile_file_schema(arrow_metadata: &ArrowReaderMetadata) -> SchemaRef {
+    let schema = arrow_metadata.schema();
+    let mut columns = arrow_metadata.parquet_schema().columns().iter();
+    let fields: Vec<Arc<Field>> = schema
+        .fields()
+        .iter()
+        .map(|field| reconcile_int96_field(field, &mut columns))
+        .collect();
+    // Drop file-specific schema-level footer metadata (such as
+    // `org.apache.spark.sql.parquet.row.metadata`) so merging files with
+    // different schemas does not fail on footer metadata conflicts.
+    Arc::new(Schema::new(fields))
+}
+
+fn reject_unsigned_data_type(name: &str, data_type: &DataType) -> Result<()> {
+    match data_type {
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+            plan_err!(
+                "CONVERT TO DELTA does not support unsigned integer type {:?} in column '{}'",
+                data_type,
+                name
+            )
+        }
+        DataType::Struct(fields) => {
+            for field in fields {
+                reject_unsigned_data_type(&format!("{name}.{}", field.name()), field.data_type())?;
+            }
+            Ok(())
+        }
+        DataType::List(item)
+        | DataType::ListView(item)
+        | DataType::LargeList(item)
+        | DataType::LargeListView(item)
+        | DataType::FixedSizeList(item, _)
+        | DataType::Map(item, _) => reject_unsigned_data_type(name, item.data_type()),
+        DataType::Dictionary(_, value) => reject_unsigned_data_type(name, value),
+        DataType::RunEndEncoded(_, value) => reject_unsigned_data_type(name, value.data_type()),
+        _ => Ok(()),
+    }
+}
+
+fn reject_unsigned_schema(schema: &Schema) -> Result<()> {
+    for field in schema.fields() {
+        reject_unsigned_data_type(field.name(), field.data_type())?;
+    }
+    Ok(())
+}
+
+fn validate_catalog_type_field_names(
+    catalog_type: &DataType,
+    file_type: &DataType,
+    file_path: &str,
+) -> Result<()> {
+    match (catalog_type, file_type) {
+        (DataType::Struct(cat_fields), DataType::Struct(file_fields)) => {
+            validate_catalog_field_names(cat_fields, file_fields, file_path)
+        }
+        (
+            DataType::List(c) | DataType::LargeList(c) | DataType::FixedSizeList(c, _),
+            DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _),
+        ) => validate_catalog_type_field_names(c.data_type(), f.data_type(), file_path),
+        (DataType::Map(c, _), DataType::Map(f, _)) => {
+            if let (DataType::Struct(cat_kv), DataType::Struct(file_kv)) =
+                (c.data_type(), f.data_type())
+            {
+                for (cat_part, file_part) in cat_kv.iter().zip(file_kv.iter()) {
+                    validate_catalog_type_field_names(
+                        cat_part.data_type(),
+                        file_part.data_type(),
+                        file_path,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_catalog_field_names(
+    catalog_fields: &Fields,
+    file_fields: &Fields,
+    file_path: &str,
+) -> Result<()> {
+    for file_field in file_fields {
+        if let Some(cat_field) = catalog_fields
+            .iter()
+            .find(|c| c.name().eq_ignore_ascii_case(file_field.name()))
+        {
+            if cat_field.name() != file_field.name() {
+                return plan_err!(
+                    "CONVERT TO DELTA cannot convert Parquet file '{file_path}' because physical field '{}' differs in case from catalog column '{}'",
+                    file_field.name(),
+                    cat_field.name()
+                );
+            }
+            validate_catalog_type_field_names(
+                cat_field.data_type(),
+                file_field.data_type(),
+                file_path,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn column_to_field(col: &LakeSourceCreateTableColumn) -> Field {
     let mut field = Field::new(&col.name, col.data_type.clone(), col.nullable);
     let mut metadata: HashMap<String, String> = col
@@ -295,7 +449,7 @@ fn build_final_arrow_schema(
             // Partition column will be appended in PARTITIONED BY order below.
             continue;
         }
-        fields.push(field.as_ref().clone());
+        fields.push(nullable_query_field(field.as_ref()));
     }
     for part_col in partition_columns {
         fields.push(column_to_field(part_col));
@@ -474,11 +628,13 @@ pub(crate) async fn prepare(
                                 file.relative_path
                             ))
                         })?;
+                let arrow_schema = reconcile_file_schema(&arrow_metadata);
+                reject_unsigned_schema(&arrow_schema)?;
                 Ok::<_, DataFusionError>(LoadedParquetFile {
                     relative_path: file.relative_path,
                     meta: file.meta,
                     partition_values: file.partition_values,
-                    arrow_schema: arrow_metadata.schema().clone(),
+                    arrow_schema,
                     parquet_metadata: arrow_metadata.metadata().clone(),
                 })
             }
@@ -496,6 +652,16 @@ pub(crate) async fn prepare(
         &info.partition_columns,
         file_schemas,
     )?;
+    reject_unsigned_schema(&arrow_schema)?;
+    if info.table_columns.is_some() {
+        for file in &loaded {
+            validate_catalog_field_names(
+                arrow_schema.fields(),
+                file.arrow_schema.fields(),
+                &file.relative_path,
+            )?;
+        }
+    }
 
     let normalized_schema = normalize_delta_schema(&arrow_schema);
     let kernel_schema = StructType::try_from(normalized_schema.as_ref()).map_err(external)?;

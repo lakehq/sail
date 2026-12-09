@@ -152,6 +152,7 @@ pub(crate) async fn convert_to_delta(
             let TableKind::Table {
                 columns,
                 comment,
+                constraints,
                 location,
                 format,
                 partition_by: catalog_partition_by,
@@ -177,6 +178,11 @@ pub(crate) async fn convert_to_delta(
             if bucket_by.is_some() {
                 return Err(CatalogError::NotSupported(
                     "CONVERT TO DELTA does not support bucketed tables".into(),
+                ));
+            }
+            if !constraints.is_empty() {
+                return Err(CatalogError::NotSupported(
+                    "CONVERT TO DELTA does not support tables with constraints".into(),
                 ));
             }
             if !partition_by.is_empty() {

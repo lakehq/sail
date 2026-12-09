@@ -355,3 +355,91 @@ def test_convert_rejects_unsupported_catalog_table_features(spark, tmp_path):
             spark.sql(f"CONVERT TO DELTA {cm_table}").collect()
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {cm_table}")
+
+    # 4. Catalog schema case mismatch vs physical Parquet field name
+    case_table = f"convert_case_{uuid.uuid4().hex}"
+    case_path = tmp_path / case_table
+    case_path.mkdir()
+    pq.write_table(pa.table({"id": pa.array([1, 2], type=pa.int64())}), case_path / "part-0.parquet")
+    try:
+        spark.sql(
+            f"CREATE TABLE {case_table} (ID BIGINT) USING PARQUET "
+            f"LOCATION '{escape_sql_string_literal(str(case_path))}'"
+        )
+        with pytest.raises(PySparkException, match="differs in case"):
+            spark.sql(f"CONVERT TO DELTA {case_table}").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {case_table}")
+
+
+def test_convert_schema_edge_cases(spark, tmp_path):
+    # 1. Required (non-nullable) field present in only one Parquet file becomes nullable in Delta
+    nullable_path = tmp_path / "required_in_one_file"
+    nullable_path.mkdir()
+    pq.write_table(
+        pa.table(
+            {"id": pa.array([1], type=pa.int64()), "req": pa.array(["x"], type=pa.string())},
+            schema=pa.schema(
+                [pa.field("id", pa.int64(), nullable=False), pa.field("req", pa.string(), nullable=False)]
+            ),
+        ),
+        nullable_path / "part-0.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {"id": pa.array([2], type=pa.int64())},
+            schema=pa.schema([pa.field("id", pa.int64(), nullable=False)]),
+        ),
+        nullable_path / "part-1.parquet",
+    )
+    spark.sql(f"CONVERT TO DELTA {_parquet_identifier(nullable_path)}").collect()
+    actual = [
+        tuple(r) for r in spark.sql(f"SELECT id, req FROM {_delta_identifier(nullable_path)} ORDER BY id").collect()
+    ]
+    assert actual == [(1, "x"), (2, None)]
+
+    # 2. Multiple Parquet files with differing Spark footer metadata
+    spark_meta_path = tmp_path / "spark_footer_meta"
+    spark_meta_path.mkdir()
+    t1 = pa.table(
+        {"id": pa.array([1], type=pa.int64()), "a": pa.array(["x"], type=pa.string())}
+    ).replace_schema_metadata(
+        {b"org.apache.spark.sql.parquet.row.metadata": b'{"type":"struct","fields":[{"name":"id","type":"long"}]}'}
+    )
+    t2 = pa.table({"id": pa.array([2], type=pa.int64()), "b": pa.array([10], type=pa.int64())}).replace_schema_metadata(
+        {
+            b"org.apache.spark.sql.parquet.row.metadata": b'{"type":"struct","fields":[{"name":"id","type":"long"},{"name":"b","type":"long"}]}'
+        }
+    )
+    pq.write_table(t1, spark_meta_path / "part-0.parquet")
+    pq.write_table(t2, spark_meta_path / "part-1.parquet")
+    spark.sql(f"CONVERT TO DELTA {_parquet_identifier(spark_meta_path)}").collect()
+    actual = [
+        tuple(r) for r in spark.sql(f"SELECT id, a, b FROM {_delta_identifier(spark_meta_path)} ORDER BY id").collect()
+    ]
+    assert actual == [(1, "x", None), (2, None, 10)]
+
+    # 3. Spark legacy INT96 Parquet timestamps
+    int96_path = tmp_path / "int96_timestamps"
+    int96_path.mkdir()
+    ts = datetime.datetime(2025, 1, 15, 12, 30, 0, tzinfo=datetime.timezone.utc)
+    pq.write_table(
+        pa.table({"id": pa.array([1], type=pa.int64()), "ts": pa.array([ts], type=pa.timestamp("us", tz="UTC"))}),
+        int96_path / "part-0.parquet",
+        use_deprecated_int96_timestamps=True,
+    )
+    spark.sql(f"CONVERT TO DELTA {_parquet_identifier(int96_path)}").collect()
+    rows = spark.sql(f"SELECT id, ts FROM {_delta_identifier(int96_path)}").collect()
+    assert len(rows) == 1
+    assert rows[0]["id"] == 1
+    assert rows[0]["ts"] is not None
+
+    # 4. Unsigned integer Parquet files are rejected
+    uint_path = tmp_path / "unsigned_ints"
+    uint_path.mkdir()
+    pq.write_table(
+        pa.table({"id": pa.array([3_000_000_000], type=pa.uint32())}),
+        uint_path / "part-0.parquet",
+    )
+    with pytest.raises(PySparkException, match="unsigned integer"):
+        spark.sql(f"CONVERT TO DELTA {_parquet_identifier(uint_path)}").collect()
