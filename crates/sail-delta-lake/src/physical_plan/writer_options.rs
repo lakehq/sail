@@ -38,6 +38,8 @@ pub struct DeltaWriterExecOptions {
     pub cluster_by: Option<Vec<Vec<String>>>,
     #[serde(default)]
     pub clustering_provider: Option<String>,
+    #[serde(default)]
+    pub clustering_zorder_by: Option<String>,
 }
 
 impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
@@ -58,6 +60,7 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
             identity_columns: HashMap::new(),
             cluster_by: None,
             clustering_provider: None,
+            clustering_zorder_by: None,
         }
     }
 }

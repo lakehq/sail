@@ -131,28 +131,85 @@ pub(crate) async fn plan(
     let mut bins = vec![];
     let mut optimized_partitions = 0;
     if is_clustered && !logical_clustering_cols.is_empty() {
+        let current_zorder_by = serde_json::to_string(&clustering_column_names)
+            .map_err(|e| DeltaError::generic(e.to_string()))?;
         let mut eligible = Vec::new();
-        for add in candidates {
-            let is_foreign_provider = add
-                .clustering_provider
-                .as_deref()
-                .is_some_and(|provider| provider != crate::clustering::LIQUID_CLUSTERING_PROVIDER);
-            if !is_full && is_foreign_provider {
-                continue;
+        if is_full {
+            eligible = candidates;
+        } else {
+            let mut zcube_groups: BTreeMap<String, Vec<(Add, bool)>> = BTreeMap::new();
+            let mut untagged_clustered = Vec::new();
+            let mut unclustered = Vec::new();
+            for add in candidates {
+                let is_foreign_provider =
+                    add.clustering_provider.as_deref().is_some_and(|provider| {
+                        provider != crate::clustering::LIQUID_CLUSTERING_PROVIDER
+                    });
+                if is_foreign_provider {
+                    continue;
+                }
+                let dv_rewrite = add.deletion_vector.as_ref().is_some_and(|dv| {
+                    let records = add
+                        .get_stats()
+                        .ok()
+                        .flatten()
+                        .map(|stats| stats.num_records);
+                    records.is_none_or(|records| {
+                        records <= 0 || dv.cardinality as f64 / records as f64 > ratio
+                    })
+                });
+                if add.clustering_provider.is_none() {
+                    unclustered.push(add);
+                    continue;
+                }
+                let tag_zorder_by = add
+                    .tags
+                    .as_ref()
+                    .and_then(|tags| tags.get(crate::clustering::ZCUBE_ZORDER_BY_TAG))
+                    .and_then(|v| v.as_deref());
+                // Skip files clustered with a different set of clustering columns during
+                // incremental OPTIMIZE (OPTIMIZE FULL reclusters them).
+                if let Some(zorder_by) = tag_zorder_by
+                    && zorder_by != current_zorder_by
+                {
+                    continue;
+                }
+                if let Some(zcube_id) = add
+                    .tags
+                    .as_ref()
+                    .and_then(|tags| tags.get(crate::clustering::ZCUBE_ID_TAG))
+                    .and_then(|v| v.as_deref())
+                {
+                    zcube_groups
+                        .entry(zcube_id.to_string())
+                        .or_default()
+                        .push((add, dv_rewrite));
+                } else if add.size < min_size || dv_rewrite {
+                    untagged_clustered.push(add);
+                }
             }
-            let dv_rewrite = add.deletion_vector.as_ref().is_some_and(|dv| {
-                let records = add
-                    .get_stats()
-                    .ok()
-                    .flatten()
-                    .map(|stats| stats.num_records);
-                records.is_none_or(|records| {
-                    records <= 0 || dv.cardinality as f64 / records as f64 > ratio
-                })
-            });
-            let is_unclustered = add.clustering_provider.is_none();
-            if is_full || is_unclustered || add.size < min_size || dv_rewrite {
-                eligible.push(add);
+            let mut partial_zcubes: Vec<Vec<(Add, bool)>> = Vec::new();
+            for group in zcube_groups.into_values() {
+                let group_size = group
+                    .iter()
+                    .fold(0_i64, |acc, (f, _)| acc.saturating_add(f.size));
+                let has_dv = group.iter().any(|(_, dv)| *dv);
+                if group_size < min_size || has_dv {
+                    partial_zcubes.push(group);
+                }
+            }
+            // Skip an isolated completed ZCube below `min_size` when there are no unclustered
+            // files, no other partial cubes, and no deletion vectors to purge.
+            let isolated_completed_cube = unclustered.is_empty()
+                && untagged_clustered.is_empty()
+                && partial_zcubes.len() == 1
+                && partial_zcubes[0].iter().all(|(_, dv)| !*dv);
+            if !isolated_completed_cube {
+                eligible.extend(unclustered);
+                eligible.extend(untagged_clustered);
+                for group in partial_zcubes {
+                    eligible.extend(group.into_iter().map(|(f, _)| f));
+                }
             }
         }
         eligible.sort_by(|a, b| a.size.cmp(&b.size).then(a.path.cmp(&b.path)));
@@ -245,6 +302,10 @@ pub(crate) async fn plan(
     if is_clustered && !logical_clustering_cols.is_empty() {
         writer_options.clustering_provider =
             Some(crate::clustering::LIQUID_CLUSTERING_PROVIDER.to_string());
+        writer_options.clustering_zorder_by = Some(
+            serde_json::to_string(&clustering_column_names)
+                .map_err(|e| DeltaError::generic(e.to_string()))?,
+        );
     }
     let schema = snapshot.input_schema()?;
     let operation = DeltaOperation::Optimize {
@@ -453,23 +514,36 @@ pub(super) async fn finish(
         let mut zcube_size = 0_i64;
         let mut other_files = 0_i64;
         let mut other_size = 0_i64;
+        let mut distinct_zcube_ids = std::collections::HashSet::new();
+        let mut has_untagged_zcube = false;
         for file in removed {
             if file.clustering_provider.as_deref()
                 == Some(crate::clustering::LIQUID_CLUSTERING_PROVIDER)
             {
                 zcube_files += 1;
                 zcube_size = zcube_size.saturating_add(file.size);
+                if let Some(id) = file
+                    .tags
+                    .as_ref()
+                    .and_then(|tags| tags.get(crate::clustering::ZCUBE_ID_TAG))
+                    .and_then(|v| v.as_deref())
+                {
+                    distinct_zcube_ids.insert(id);
+                } else {
+                    has_untagged_zcube = true;
+                }
             } else {
                 other_files += 1;
                 other_size = other_size.saturating_add(file.size);
             }
         }
-        let added_size = total_size(&added)?;
+        let input_num_zcubes = distinct_zcube_ids.len() as i64 + i64::from(has_untagged_zcube);
+        let removed_size = total_size(removed)?;
         json!({
             "inputZCubeFiles": {"numFiles": zcube_files, "size": zcube_size},
             "inputOtherFiles": {"numFiles": other_files, "size": other_size},
-            "inputNumZCubes": if zcube_files > 0 { 1 } else { 0 },
-            "mergedFiles": {"numFiles": added.len() as i64, "size": added_size},
+            "inputNumZCubes": input_num_zcubes,
+            "mergedFiles": {"numFiles": removed.len() as i64, "size": removed_size},
             "numOutputZCubes": if !added.is_empty() { *num_bins as i64 } else { 0 }
         })
     } else {

@@ -182,11 +182,16 @@ def test_optimize_incremental_and_full_liquid_clustering(spark, tmp_path, reques
     assert metrics1.numFilesAdded >= 1
     assert metrics1.clusteringStats is not None
     assert metrics1.clusteringStats.inputOtherFiles.numFiles == 4
+    assert metrics1.clusteringStats.mergedFiles.numFiles == 4
     assert metrics1.clusteringStats.numOutputZCubes == 1
 
     after_files = _active_files(path)
     assert len(after_files) == metrics1.numFilesAdded
     assert all(getattr(f, "clusteringProvider", None) == "liquid" for f in after_files)
+    zcube_ids = {f.tags.get("ZCUBE_ID") for f in after_files if f.tags}
+    assert len(zcube_ids) == 1
+    assert None not in zcube_ids
+    assert all(json.loads(f.tags["ZCUBE_ZORDER_BY"]) == ["x", "y"] for f in after_files)
     assert spark.table(name).orderBy("x", "y", "payload").collect() == before_rows
 
     # Second incremental OPTIMIZE is a no-op because the single file is already clustered.

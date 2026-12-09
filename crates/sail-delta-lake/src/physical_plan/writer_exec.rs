@@ -1107,11 +1107,28 @@ impl DeltaWriterExec {
                 }
             }
 
+            let zcube_id = options
+                .clustering_provider
+                .as_ref()
+                .map(|_| uuid::Uuid::new_v4().to_string());
             for mut action in actions {
                 if let Action::Add(ref mut add) = action
                     && let Some(provider) = &options.clustering_provider
                 {
                     add.clustering_provider = Some(provider.clone());
+                    let tags = add.tags.get_or_insert_with(Default::default);
+                    if let Some(id) = &zcube_id {
+                        tags.insert(
+                            crate::clustering::ZCUBE_ID_TAG.to_string(),
+                            Some(id.clone()),
+                        );
+                    }
+                    if let Some(zorder_by) = &options.clustering_zorder_by {
+                        tags.insert(
+                            crate::clustering::ZCUBE_ZORDER_BY_TAG.to_string(),
+                            Some(zorder_by.clone()),
+                        );
+                    }
                 }
                 if matches!(action, Action::Add(_) | Action::Cdc(_)) {
                     output_actions.push(action);

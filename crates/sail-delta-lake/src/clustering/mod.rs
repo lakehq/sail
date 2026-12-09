@@ -2,15 +2,14 @@
 
 pub mod hilbert;
 
-use std::collections::HashSet;
-
 use datafusion::arrow::datatypes::DataType;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
 
 use crate::schema::logical_to_physical_arrow_paths;
 use crate::spec::{
     ColumnMappingMode, DataType as DeltaDataType, DeltaError, DeltaResult, DomainMetadata,
-    Protocol, StructField, StructType, TableFeature,
+    Protocol, StructField, StructType, TableFeature, physical_path_eq,
 };
 use crate::table::DeltaSnapshot;
 
@@ -19,6 +18,12 @@ pub const CLUSTERING_DOMAIN_NAME: &str = "delta.clustering";
 
 /// Value stored in `Add.clusteringProvider` for files written by Liquid Clustering.
 pub const LIQUID_CLUSTERING_PROVIDER: &str = "liquid";
+
+/// `Add.tags` key storing the ZCube identifier shared by files produced in one clustering rewrite.
+pub const ZCUBE_ID_TAG: &str = "ZCUBE_ID";
+
+/// `Add.tags` key storing the JSON-encoded clustering column names used to build the ZCube.
+pub const ZCUBE_ZORDER_BY_TAG: &str = "ZCUBE_ZORDER_BY";
 
 /// Maximum number of clustering columns permitted by Delta Lake Liquid Clustering.
 pub const MAX_CLUSTERING_COLUMNS: usize = 4;
@@ -94,12 +99,7 @@ pub fn extract_logical_clustering_columns(
             names
                 .iter()
                 .find_map(|(logical, candidate)| {
-                    (physical.len() == candidate.len()
-                        && physical
-                            .iter()
-                            .zip(candidate)
-                            .all(|(a, b)| a.eq_ignore_ascii_case(b)))
-                    .then_some(logical.clone())
+                    physical_path_eq(physical, candidate).then_some(logical.clone())
                 })
                 .ok_or_else(|| {
                     DeltaError::generic(format!(
@@ -182,8 +182,7 @@ pub fn resolve_and_validate_clustering_columns(
         )));
     }
 
-    let mut physical_paths = Vec::with_capacity(requested.len());
-    let mut seen_physical: HashSet<Vec<String>> = HashSet::with_capacity(requested.len());
+    let mut physical_paths: Vec<Vec<String>> = Vec::with_capacity(requested.len());
 
     for logical_path in requested {
         if logical_path.is_empty() {
@@ -201,12 +200,10 @@ pub fn resolve_and_validate_clustering_columns(
                 arrow_field.data_type()
             )));
         }
-        let dedup_key: Vec<String> = if matches!(column_mapping_mode, ColumnMappingMode::None) {
-            physical_path.iter().map(|s| s.to_lowercase()).collect()
-        } else {
-            physical_path.clone()
-        };
-        if !seen_physical.insert(dedup_key) {
+        if physical_paths
+            .iter()
+            .any(|seen| physical_path_eq(seen, &physical_path))
+        {
             return Err(DeltaError::generic(format!(
                 "Duplicate clustering column '{}'",
                 logical_path.join(".")
@@ -244,16 +241,7 @@ pub fn validate_existing_table_clustering(
         && existing_physical
             .iter()
             .zip(requested_physical.iter())
-            .all(|(existing, req)| {
-                existing.len() == req.len()
-                    && existing.iter().zip(req.iter()).all(|(a, b)| {
-                        if matches!(mode, ColumnMappingMode::None) {
-                            a.eq_ignore_ascii_case(b)
-                        } else {
-                            a == b
-                        }
-                    })
-            });
+            .all(|(existing, req)| physical_path_eq(existing, req));
     if !matches {
         return Err(DeltaError::generic(format!(
             "Specified clustering columns ({requested:?}) do not match existing table clustering columns"
@@ -278,7 +266,7 @@ fn resolve_field_path<'a>(
                 if case_sensitive {
                     f.name() == part
                 } else {
-                    f.name().eq_ignore_ascii_case(part)
+                    spark_case_insensitive_name_eq(f.name(), part)
                 }
             })
             .ok_or_else(|| {
@@ -348,7 +336,7 @@ fn physical_path_exists(
     for (idx, part) in physical_path.iter().enumerate() {
         let Some(field) = current
             .fields()
-            .find(|f| f.physical_name(mode).eq_ignore_ascii_case(part))
+            .find(|f| spark_case_insensitive_name_eq(f.physical_name(mode), part))
         else {
             return false;
         };
