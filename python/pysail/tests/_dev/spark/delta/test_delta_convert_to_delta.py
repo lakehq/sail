@@ -446,7 +446,9 @@ def test_convert_schema_edge_cases(spark, tmp_path):
     t1 = pa.table(
         {"id": pa.array([1], type=pa.int64()), "a": pa.array(["x"], type=pa.string())}
     ).replace_schema_metadata(
-        {b"org.apache.spark.sql.parquet.row.metadata": b'{"type":"struct","fields":[{"name":"id","type":"long"}]}'}
+        {
+            b"org.apache.spark.sql.parquet.row.metadata": b'{"type":"struct","fields":[{"name":"id","type":"long"},{"name":"a","type":"string"}]}'
+        }
     )
     t2 = pa.table({"id": pa.array([2], type=pa.int64()), "b": pa.array([10], type=pa.int64())}).replace_schema_metadata(
         {
@@ -455,6 +457,7 @@ def test_convert_schema_edge_cases(spark, tmp_path):
     )
     pq.write_table(t1, spark_meta_path / "part-0.parquet")
     pq.write_table(t2, spark_meta_path / "part-1.parquet")
+    (spark_meta_path / "empty.parquet").write_bytes(b"")
     spark.sql(f"CONVERT TO DELTA {_parquet_identifier(spark_meta_path)}").collect()
     actual = [
         tuple(r) for r in spark.sql(f"SELECT id, a, b FROM {_delta_identifier(spark_meta_path)} ORDER BY id").collect()

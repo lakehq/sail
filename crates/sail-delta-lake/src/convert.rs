@@ -13,9 +13,7 @@ use indexmap::IndexMap;
 use object_store::ObjectMeta;
 use object_store::path::Path;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
-use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::ParquetMetaData;
-use parquet::schema::types::ColumnDescPtr;
 use percent_encoding::percent_decode_str;
 use sail_common_datafusion::catalog::identity_partition_fields;
 use sail_common_datafusion::lakesource::{
@@ -25,6 +23,7 @@ use sail_common_datafusion::lakesource::{
 use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::session::time_zone::session_time_zone;
+use sail_data_source::formats::parquet::infer_parquet_file_schema;
 use sail_data_source::listing::parse_hive_partition_value;
 use sail_data_source::listing::utils::{
     NanosecondTimestamps, is_hidden_path_name, is_metadata_file, try_merge_normalized,
@@ -242,65 +241,6 @@ fn validate_configuration(configuration: &HashMap<String, String>) -> Result<()>
         );
     }
     Ok(())
-}
-
-fn reconcile_int96_field(
-    field: &Arc<Field>,
-    columns: &mut std::slice::Iter<'_, ColumnDescPtr>,
-) -> Arc<Field> {
-    let new_type = match field.data_type() {
-        DataType::Struct(fields) => {
-            let new_fields: Vec<Arc<Field>> = fields
-                .iter()
-                .map(|child| reconcile_int96_field(child, columns))
-                .collect();
-            DataType::Struct(Fields::from(new_fields))
-        }
-        DataType::List(item) | DataType::ListView(item) => {
-            DataType::List(reconcile_int96_field(item, columns))
-        }
-        DataType::LargeList(item) | DataType::LargeListView(item) => {
-            DataType::LargeList(reconcile_int96_field(item, columns))
-        }
-        DataType::FixedSizeList(item, size) => {
-            DataType::FixedSizeList(reconcile_int96_field(item, columns), *size)
-        }
-        DataType::Map(entries, sorted) => {
-            DataType::Map(reconcile_int96_field(entries, columns), *sorted)
-        }
-        DataType::Timestamp(_, None) => {
-            if let Some(column) = columns.next()
-                && column.physical_type() == PhysicalType::INT96
-            {
-                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
-            } else {
-                return Arc::clone(field);
-            }
-        }
-        _ => {
-            let _ = columns.next();
-            return Arc::clone(field);
-        }
-    };
-    if &new_type == field.data_type() {
-        Arc::clone(field)
-    } else {
-        Arc::new(field.as_ref().clone().with_data_type(new_type))
-    }
-}
-
-fn reconcile_file_schema(arrow_metadata: &ArrowReaderMetadata) -> SchemaRef {
-    let schema = arrow_metadata.schema();
-    let mut columns = arrow_metadata.parquet_schema().columns().iter();
-    let fields: Vec<Arc<Field>> = schema
-        .fields()
-        .iter()
-        .map(|field| reconcile_int96_field(field, &mut columns))
-        .collect();
-    // Drop file-specific schema-level footer metadata (such as
-    // `org.apache.spark.sql.parquet.row.metadata`) so merging files with
-    // different schemas does not fail on footer metadata conflicts.
-    Arc::new(Schema::new(fields))
 }
 
 fn reject_unsupported_data_type(name: &str, data_type: &DataType) -> Result<()> {
@@ -727,6 +667,9 @@ pub(crate) async fn prepare(
         let Some(relative_path) = relative_path_from_root(&root, &meta.location) else {
             continue;
         };
+        if meta.size == 0 {
+            continue;
+        }
         if is_ignored_relative_path(&relative_path) {
             continue;
         }
@@ -766,9 +709,12 @@ pub(crate) async fn prepare(
     }
 
     // Read Parquet footers concurrently to extract Arrow schemas and file statistics.
+    let session_tz: Arc<str> =
+        Arc::from(session_time_zone(ctx.session_config().options()).unwrap_or("UTC"));
     let loaded: Vec<LoadedParquetFile> = futures::stream::iter(discovered)
         .map(|file| {
             let store = Arc::clone(&store);
+            let session_tz = Arc::clone(&session_tz);
             async move {
                 let mut reader = ObjectStoreParquetReader::new(
                     store,
@@ -785,7 +731,7 @@ pub(crate) async fn prepare(
                                 file.relative_path
                             ))
                         })?;
-                let arrow_schema = reconcile_file_schema(&arrow_metadata);
+                let arrow_schema = infer_parquet_file_schema(&arrow_metadata, &session_tz)?;
                 reject_unsupported_schema(&arrow_schema)?;
                 let arrow_schema = normalize_timestamp_schema(&arrow_schema);
                 Ok::<_, DataFusionError>(LoadedParquetFile {
