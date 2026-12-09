@@ -115,11 +115,12 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
             nullable=True,
             metadata={b"ARROW:extension:name": b"arrow.parquet.variant"},
         )
+        supports_pyspark_variant = hasattr(T, "VariantType") and hasattr(T, "VariantVal")
         expected_variants = [
-            T.VariantVal.parseJson('{"k":0}'),
-            T.VariantVal.parseJson('{"k":1}'),
-            T.VariantVal(b"\x00", b"\x01\x00\x00"),
-            T.VariantVal.parseJson('{"k":255}'),
+            (b"\x01\x01\x00\x01k", b"\x02\x01\x00\x00\x02\x0c\x00", '{"k":0}'),
+            (b"\x01\x01\x00\x01k", b"\x02\x01\x00\x00\x02\x0c\x01", '{"k":1}'),
+            (b"\x01\x00\x00", b"\x00", "null"),
+            (b"\x01\x01\x00\x01k", b"\x02\x01\x00\x00\x03\x10\xff\x00", '{"k":255}'),
         ]
         nested_struct = pa.struct(
             [
@@ -279,7 +280,7 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
                     type=nested_struct,
                 ),
                 "raw_variant": pa.array(
-                    [{"metadata": bytes(v.metadata), "value": bytes(v.value)} for v in expected_variants],
+                    [{"metadata": meta, "value": val} for meta, val, _ in expected_variants],
                     type=variant_struct,
                 ),
             },
@@ -349,8 +350,15 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
         assert nested_fields_json["binary_view"]["type"] == "binary"
         assert nested_fields_json["inner_annotated"]["metadata"].get("comment") == "nested-note"
 
-        # Execute real SELECT * and assert widened Spark types and exact lossless values for every column!
-        df = spark.sql(f"SELECT * FROM {database}.ext_arrow_pq ORDER BY u8")
+        # Execute real SELECT and assert widened Spark types and exact lossless values for every column!
+        if unity_uses_delta_api and not supports_pyspark_variant:
+            non_variant_cols = ", ".join(f.name for f in arrow_schema if f.name != "raw_variant")
+            df = spark.sql(
+                f"SELECT {non_variant_cols}, to_json(raw_variant) AS raw_variant_json "
+                f"FROM {database}.ext_arrow_pq ORDER BY u8"
+            )
+        else:
+            df = spark.sql(f"SELECT * FROM {database}.ext_arrow_pq ORDER BY u8")
         assert df.schema["b"].dataType == T.BooleanType()
         assert df.schema["b"].metadata.get("custom_k") == "custom_v"
         assert df.schema["b"].metadata.get("num_meta") == 42
@@ -393,7 +401,9 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
         assert nested_schema["u8"].dataType == T.ShortType()
         assert nested_schema["u16"].dataType == T.IntegerType()
         assert nested_schema["u32"].dataType == T.LongType()
-        if unity_uses_delta_api:
+        if unity_uses_delta_api and not supports_pyspark_variant:
+            assert df.schema["raw_variant_json"].dataType == T.StringType()
+        elif unity_uses_delta_api:
             assert isinstance(df.schema["raw_variant"].dataType, T.VariantType)
         else:
             assert isinstance(df.schema["raw_variant"].dataType, T.StructType)
@@ -438,12 +448,15 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
             assert nested_row["u8"] == _U8_BOUNDARIES[i]
             assert nested_row["u16"] == _U16_BOUNDARIES[i]
             assert nested_row["u32"] == _U32_BOUNDARIES[i]
-            if unity_uses_delta_api:
+            expected_meta, expected_val, expected_json = expected_variants[i]
+            if unity_uses_delta_api and not supports_pyspark_variant:
+                assert json.loads(row["raw_variant_json"]) == json.loads(expected_json)
+            elif unity_uses_delta_api:
                 assert isinstance(row["raw_variant"], T.VariantVal)
-                assert row["raw_variant"].toJson() == expected_variants[i].toJson()
+                assert row["raw_variant"].toJson() == expected_json
             else:
-                assert bytes(row["raw_variant"]["metadata"]) == bytes(expected_variants[i].metadata)
-                assert bytes(row["raw_variant"]["value"]) == bytes(expected_variants[i].value)
+                assert bytes(row["raw_variant"]["metadata"]) == expected_meta
+                assert bytes(row["raw_variant"]["value"]) == expected_val
 
         # SQL YearMonth and DayTime intervals (including sub-qualifiers) map to UC INTERVAL columns
         # without leaking SAIL::spark::interval metadata and round-trip cleanly via INSERT + SELECT.

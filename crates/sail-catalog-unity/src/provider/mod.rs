@@ -569,8 +569,15 @@ impl CatalogProvider for UnityCatalogProvider {
                     Some(&schema_name),
                 ))
             }
-            Err(e) if if_not_exists && is_already_exists_error(&e, "SCHEMA_ALREADY_EXISTS") => {
-                self.get_database(database).await
+            Err(e) if is_already_exists_error(&e, "SCHEMA_ALREADY_EXISTS") => {
+                if if_not_exists {
+                    self.get_database(database).await
+                } else {
+                    Err(CatalogError::AlreadyExists(
+                        CatalogObject::Schema,
+                        quote_names_if_needed(&[&catalog_name, &schema_name]),
+                    ))
+                }
             }
             Err(e) => Err(request_error(
                 e.status(),
