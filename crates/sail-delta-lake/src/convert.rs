@@ -730,10 +730,15 @@ pub(crate) async fn prepare(
         if is_ignored_relative_path(&relative_path) {
             continue;
         }
-        // Unpartitioned catalog Parquet tables only scan direct files in the table root.
+        // Unpartitioned catalog Parquet tables only scan direct files in the table root;
+        // still pass Hive-partitioned paths (`key=value/...`) to `parse_hive_partitions`
+        // so untracked Hive partitions are rejected instead of silently dropped.
         if info.table_columns.is_some()
             && info.partition_columns.is_empty()
             && relative_path.contains('/')
+            && !relative_path
+                .rsplit_once('/')
+                .is_some_and(|(dir, _)| dir.split('/').any(|seg| seg.contains('=')))
         {
             continue;
         }
