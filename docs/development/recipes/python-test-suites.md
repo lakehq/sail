@@ -34,6 +34,30 @@ Your choices are retained as new suites are discovered, and new suites use the d
 If the checklist is missing or a suite has no checkbox, the defaults also apply.
 Removed suites disappear from the checklist.
 
+### Selecting Suites in the Pull Request Description
+
+To apply a custom selection on the first build before the **Python Test Selection** checklist comment is published, repository maintainers (`OWNER`, `MEMBER`, or `COLLABORATOR`) can add a `<!-- python-test-selection -->` block to the pull request description:
+
+```markdown
+<!-- python-test-selection -->
+- [x] `integration-unity`
+- [ ] `benchmark`
+<!-- /python-test-selection -->
+```
+
+Each checked entry enables that suite and each unchecked entry disables it, while unlisted suites keep their defaults.
+You can also use trailing `*` wildcards (applied in order) to select a group or run only specific suites:
+
+```markdown
+<!-- python-test-selection -->
+- [ ] `*`
+- [x] `delta`
+- [x] `integration-delta`
+<!-- /python-test-selection -->
+```
+
+Once the **Python Test Selection** checklist comment is published by a completed build, edits to the checklist comment take precedence over the pull request description.
+
 ## Testing Across PySpark Versions
 
 CI distributes selected tests across compatible PySpark versions.

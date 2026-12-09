@@ -2,6 +2,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const CHECKLIST_MARKER = "<!-- python-test-selection -->";
+const DESCRIPTION_START_RE = /^[ \t]*<!--\s*python-test-selection\s*-->[ \t]*$/;
+const DESCRIPTION_END_RE =
+  /^[ \t]*<!--\s*\/\s*python-test-selection\s*-->[ \t]*$/;
+const MAINTAINER_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
 function resolveSuiteChoices(suites, event, overrides) {
   if (!["pull_request", "push", "schedule"].includes(event)) {
@@ -25,6 +29,71 @@ function parseSuiteChoices(body) {
   const checkboxes = /^- \[([ xX])\] `([a-z0-9][a-z0-9-]*)`(?:\s|$)/gm;
   for (const [, checked, name] of body.matchAll(checkboxes)) {
     choices[name] = checked.toLowerCase() === "x";
+  }
+  return choices;
+}
+
+function extractDescriptionSelectionText(body) {
+  if (!body) return "";
+  const lines = body.split(/\r?\n/);
+  const selected = [];
+  let inBlock = false;
+  let fenceChar = null;
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (fenceChar) {
+      const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (
+      fenceMatch &&
+      (fenceMatch[1][0] === "~" || !fenceMatch[2].includes("`"))
+    ) {
+      fenceChar = fenceMatch[1][0];
+      fenceLen = fenceMatch[1].length;
+      continue;
+    }
+
+    if (DESCRIPTION_START_RE.test(line)) {
+      inBlock = true;
+      continue;
+    }
+    if (inBlock && DESCRIPTION_END_RE.test(line)) {
+      inBlock = false;
+      continue;
+    }
+    if (inBlock) {
+      selected.push(line);
+    }
+  }
+
+  return selected.join("\n");
+}
+
+function parseDescriptionSuiteChoices(body, suites = []) {
+  const section = extractDescriptionSelectionText(body);
+  if (!section) return {};
+  const choices = {};
+  const checkboxes = /^- \[([ xX])\] `(\*|[a-z0-9][a-z0-9-]*\*?)`(?:\s|$)/gm;
+  for (const [, checked, pattern] of section.matchAll(checkboxes)) {
+    const enabled = checked.toLowerCase() === "x";
+    if (pattern.endsWith("*")) {
+      const prefix = pattern.slice(0, -1);
+      for (const { name } of suites) {
+        if (name.startsWith(prefix)) {
+          choices[name] = enabled;
+        }
+      }
+    } else {
+      choices[pattern] = enabled;
+    }
   }
   return choices;
 }
@@ -54,7 +123,7 @@ function validateInventory(inventory) {
   return [...inventory].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-async function readSuiteChoices({ github, context }) {
+async function readSuiteChoices({ github, context, suites = [] }) {
   const pr = context.payload.pull_request;
   if (!pr) return {};
   const comments = await github.paginate(github.rest.issues.listComments, {
@@ -67,7 +136,17 @@ async function readSuiteChoices({ github, context }) {
       user?.login === "github-actions[bot]" &&
       body?.split(/\r?\n/, 3).includes(CHECKLIST_MARKER),
   );
-  return comment ? parseSuiteChoices(comment.body) : {};
+  if (comment) {
+    return parseSuiteChoices(comment.body);
+  }
+  const { data: pullRequest } = await github.rest.pulls.get({
+    ...context.repo,
+    pull_number: pr.number,
+  });
+  if (!MAINTAINER_ASSOCIATIONS.has(pullRequest.author_association)) {
+    return {};
+  }
+  return parseDescriptionSuiteChoices(pullRequest.body ?? "", suites);
 }
 
 function writeSuiteReport({ context, suites, choices, reportPath }) {
@@ -138,7 +217,7 @@ async function preparePythonTestSuites({
   const suites = validateInventory(
     JSON.parse(fs.readFileSync(inventoryPath, "utf8")),
   );
-  const overrides = await readSuiteChoices({ github, context });
+  const overrides = await readSuiteChoices({ github, context, suites });
   const choices = resolveSuiteChoices(suites, context.eventName, overrides);
   writeSuiteReport({ context, suites, choices, reportPath });
   return choices;
@@ -148,6 +227,7 @@ module.exports = {
   resolveSuiteChoices,
   validateInventory,
   parseSuiteChoices,
+  parseDescriptionSuiteChoices,
   renderSuiteChecklist,
   readSuiteChoices,
   writeSuiteReport,
