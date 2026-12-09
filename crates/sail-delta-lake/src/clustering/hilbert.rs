@@ -9,8 +9,9 @@ use datafusion::arrow::array::{
     FixedSizeBinaryBuilder, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
     Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray, StructArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray,
+    TimestampSecondArray, make_array,
 };
+use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit};
 use datafusion::common::{Result, exec_err, plan_err};
 use datafusion::logical_expr::ColumnarValue;
@@ -142,7 +143,14 @@ fn extract_column_by_path(batch: &RecordBatch, path: &[String]) -> Result<ArrayR
                     path.join(".")
                 ))
             })?;
-        array = struct_array.column(child_idx).clone();
+        let child = struct_array.column(child_idx);
+        let nulls = NullBuffer::union(struct_array.nulls(), child.nulls());
+        array = if nulls.is_some() {
+            let data = child.to_data().into_builder().nulls(nulls).build()?;
+            make_array(data)
+        } else {
+            child.clone()
+        };
     }
     Ok(array)
 }
@@ -537,5 +545,32 @@ mod tests {
         let keys = arr.as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap();
         assert_eq!(keys.len(), 2);
         assert_ne!(keys.value(0), keys.value(1));
+    }
+
+    #[test]
+    fn hilbert_expr_preserves_null_parent_struct_mask() {
+        // Parent struct is NULL at row 1, even though child storage holds non-null value 999.
+        let child_field = Arc::new(Field::new("x", DataType::Int32, true));
+        let child_arr: ArrayRef = Arc::new(Int32Array::from(vec![Some(10), Some(999), None]));
+        let parent_nulls = NullBuffer::from(vec![true, false, true]);
+        let struct_arr = StructArray::try_new(
+            Fields::from(vec![child_field.clone()]),
+            vec![child_arr],
+            Some(parent_nulls),
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(Fields::from(vec![child_field])),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(struct_arr)]).unwrap();
+        let extracted =
+            extract_column_by_path(&batch, &["s".to_string(), "x".to_string()]).unwrap();
+        let coords = array_to_sortable_u64(extracted.as_ref()).unwrap();
+        // Row 1 (null parent) must map to the same null coordinate (0) as row 2 (null child).
+        assert_eq!(coords[1], 0);
+        assert_eq!(coords[2], 0);
+        assert_ne!(coords[0], 0);
     }
 }

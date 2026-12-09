@@ -218,6 +218,50 @@ pub fn resolve_and_validate_clustering_columns(
     Ok(physical_paths)
 }
 
+/// Validates that an explicitly supplied `CLUSTER BY` specification matches an existing Delta
+/// table's clustering configuration.
+pub fn validate_existing_table_clustering(
+    snapshot: &DeltaSnapshot,
+    requested: &[Vec<String>],
+    case_sensitive: bool,
+) -> DeltaResult<()> {
+    let existing_schema = StructType::try_from(snapshot.schema())?;
+    let mode = snapshot.effective_column_mapping_mode();
+    let requested_physical = resolve_and_validate_clustering_columns(
+        &existing_schema,
+        mode,
+        snapshot.metadata().partition_columns(),
+        requested,
+        case_sensitive,
+    )?;
+    if !is_liquid_clustered(snapshot) {
+        return Err(DeltaError::generic(
+            "Specified clustering columns do not match existing non-clustered Delta table",
+        ));
+    }
+    let existing_physical = extract_physical_clustering_columns(snapshot)?;
+    let matches = existing_physical.len() == requested_physical.len()
+        && existing_physical
+            .iter()
+            .zip(requested_physical.iter())
+            .all(|(existing, req)| {
+                existing.len() == req.len()
+                    && existing.iter().zip(req.iter()).all(|(a, b)| {
+                        if matches!(mode, ColumnMappingMode::None) {
+                            a.eq_ignore_ascii_case(b)
+                        } else {
+                            a == b
+                        }
+                    })
+            });
+    if !matches {
+        return Err(DeltaError::generic(format!(
+            "Specified clustering columns ({requested:?}) do not match existing table clustering columns"
+        )));
+    }
+    Ok(())
+}
+
 fn resolve_field_path<'a>(
     schema: &'a StructType,
     logical_path: &[String],

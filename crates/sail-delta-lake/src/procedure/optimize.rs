@@ -133,6 +133,13 @@ pub(crate) async fn plan(
     if is_clustered && !logical_clustering_cols.is_empty() {
         let mut eligible = Vec::new();
         for add in candidates {
+            let is_foreign_provider = add
+                .clustering_provider
+                .as_deref()
+                .is_some_and(|provider| provider != crate::clustering::LIQUID_CLUSTERING_PROVIDER);
+            if !is_full && is_foreign_provider {
+                continue;
+            }
             let dv_rewrite = add.deletion_vector.as_ref().is_some_and(|dv| {
                 let records = add
                     .get_stats()
@@ -143,17 +150,21 @@ pub(crate) async fn plan(
                     records <= 0 || dv.cardinality as f64 / records as f64 > ratio
                 })
             });
-            let is_unclustered = add.clustering_provider.as_deref()
-                != Some(crate::clustering::LIQUID_CLUSTERING_PROVIDER);
+            let is_unclustered = add.clustering_provider.is_none();
             if is_full || is_unclustered || add.size < min_size || dv_rewrite {
                 eligible.push(add);
             }
         }
         eligible.sort_by(|a, b| a.size.cmp(&b.size).then(a.path.cmp(&b.path)));
+        // Group multiple target-sized files into each clustering bin (ZCube) so overlapping
+        // files are globally Hilbert-sorted together before splitting output at `max_size`,
+        // while keeping bins bounded so large tables can run in parallel across workers.
+        const CLUSTERING_BIN_MULTIPLIER: i64 = 4;
+        let clustering_bin_size = max_size.saturating_mul(CLUSTERING_BIN_MULTIPLIER);
         let mut bin = vec![];
         let mut size = 0_i64;
         for file in eligible {
-            if size.saturating_add(file.size) > max_size && !bin.is_empty() {
+            if size.saturating_add(file.size) > clustering_bin_size && !bin.is_empty() {
                 retain_clustered_bin(&mut bins, std::mem::take(&mut bin), is_full);
                 size = 0;
             }
@@ -495,9 +506,7 @@ fn retain_clustered_bin(bins: &mut Vec<Vec<Add>>, bin: Vec<Add>, is_full: bool) 
     } else {
         bin.len() > 1
             || bin.first().is_some_and(|file| {
-                file.deletion_vector.is_some()
-                    || file.clustering_provider.as_deref()
-                        != Some(crate::clustering::LIQUID_CLUSTERING_PROVIDER)
+                file.deletion_vector.is_some() || file.clustering_provider.is_none()
             })
     };
     if should_retain {

@@ -106,6 +106,10 @@ def test_dataframe_writer_cluster_by(spark, tmp_path, request):
     df.write.mode("overwrite").format("delta").clusterBy("id").save(str(overwrite_path))
     assert list(spark.sql(f"DESCRIBE DETAIL delta.`{overwrite_path}`").first().clusteringColumns) == ["id"]
 
+    # Appending with mismatched clusterBy is rejected.
+    with pytest.raises(Exception, match=r"(?i)do not match"):
+        df.write.mode("append").format("delta").clusterBy("tag").save(str(overwrite_path))
+
     # Nested struct column path in DataFrameWriter.clusterBy
     nested_path = tmp_path / "df_writer_nested"
     nested_df = spark.sql("SELECT 1 AS a, named_struct('x', 10, 'y', 'p') AS s")
@@ -322,6 +326,20 @@ def test_liquid_clustering_validation_errors(spark, tmp_path, request):
     spark.sql(f"INSERT INTO {no_stats_name} VALUES (1, 'a')").collect()  # noqa: S608
     with pytest.raises(Exception, match=r"(?i)missing statistics"):
         spark.sql(f"ALTER TABLE {no_stats_name} CLUSTER BY (id)").collect()
+
+    # 11. Registering an existing Delta location with mismatched CLUSTER BY is rejected
+    existing_path = tmp_path / "e11"
+    existing_name = "lc_err_existing_src"
+    spark.sql(
+        f"CREATE TABLE {existing_name} (id INT, val STRING) USING delta CLUSTER BY (id) "
+        f"LOCATION '{escape_sql_string_literal(str(existing_path))}'"
+    ).collect()
+    request.addfinalizer(lambda: spark.sql(f"DROP TABLE IF EXISTS {existing_name}").collect())
+    with pytest.raises(Exception, match=r"(?i)do not match"):
+        spark.sql(
+            f"CREATE TABLE lc_err_existing_mismatch (id INT, val STRING) USING delta CLUSTER BY (val) "
+            f"LOCATION '{escape_sql_string_literal(str(existing_path))}'"
+        ).collect()
 
 
 def test_clustering_stats_collected_despite_num_indexed_cols_zero(spark, tmp_path, request):

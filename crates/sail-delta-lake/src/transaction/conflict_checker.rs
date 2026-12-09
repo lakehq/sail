@@ -486,6 +486,20 @@ impl<'a, 'b> ConflictChecker<'a, 'b> {
     fn check_for_added_files_that_should_have_been_read_by_current_txn(
         &self,
     ) -> Result<(), CommitConflictError> {
+        // Changing clustering columns requires all table files to have statistics for the new
+        // clustering columns, so any concurrent file addition (including blind appends under
+        // WriteSerializable or SnapshotIsolation) must conflict rather than bypass validation.
+        if matches!(
+            self.operation,
+            Some(DeltaOperation::ClusterBy {
+                new_clustering_columns,
+                ..
+            }) if !new_clustering_columns.is_empty()
+        ) && !self.winning_commit_summary.added_files().is_empty()
+        {
+            return Err(CommitConflictError::ConcurrentAppend);
+        }
+
         // Skip check, if the operation can be downgraded to snapshot isolation
         if matches!(self.isolation_level, IsolationLevel::SnapshotIsolation) {
             return Ok(());

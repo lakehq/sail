@@ -248,7 +248,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -282,7 +282,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": [
@@ -358,7 +358,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [
                 [
@@ -415,7 +415,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -637,7 +637,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -701,7 +701,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -769,7 +769,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -838,7 +838,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -896,7 +896,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -964,7 +964,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1032,7 +1032,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1099,7 +1099,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1167,7 +1167,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1221,7 +1221,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1286,7 +1286,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1371,7 +1371,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1472,7 +1472,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1538,7 +1538,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1600,7 +1600,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1651,7 +1651,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1707,7 +1707,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1774,7 +1774,7 @@
               ],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1826,7 +1826,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -1882,7 +1882,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2165,7 +2165,7 @@
                 ],
                 "numBuckets": 5
               },
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2221,7 +2221,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2277,7 +2277,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2333,7 +2333,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": [
@@ -2394,7 +2394,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2450,7 +2450,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2506,7 +2506,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2562,7 +2562,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2618,7 +2618,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2674,7 +2674,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2730,7 +2730,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2786,7 +2786,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2842,7 +2842,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2898,7 +2898,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -2954,7 +2954,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3010,7 +3010,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3066,7 +3066,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3122,7 +3122,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3178,7 +3178,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3234,7 +3234,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3290,7 +3290,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3346,7 +3346,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3402,7 +3402,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3458,7 +3458,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3514,7 +3514,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3570,7 +3570,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3626,7 +3626,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3682,7 +3682,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3738,7 +3738,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3794,7 +3794,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3850,7 +3850,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3906,7 +3906,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -3962,7 +3962,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -4018,7 +4018,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -4074,7 +4074,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []
@@ -4130,7 +4130,7 @@
               "partitionBy": [],
               "sortBy": [],
               "bucketBy": null,
-              "clusterBy": [],
+              "clusterBy": null,
               "mode": "replace",
               "options": [],
               "properties": []

@@ -1626,6 +1626,14 @@ impl DeltaLakeSource {
                 let snapshot = table
                     .snapshot()
                     .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                if let Some(requested_cluster_by) = &cluster_by {
+                    crate::clustering::validate_existing_table_clustering(
+                        snapshot,
+                        requested_cluster_by,
+                        false,
+                    )
+                    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+                }
                 return Ok(LakeSourceCreateTableResult {
                     schema: Some(
                         snapshot

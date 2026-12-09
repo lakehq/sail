@@ -425,6 +425,13 @@ pub fn prepare_delta_write_context(
                     .to_domain_metadata()
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 domain_metadata_actions.push(domain_metadata);
+            } else if let Some(requested_cluster_by) = &options.cluster_by {
+                crate::clustering::validate_existing_table_clustering(
+                    snapshot,
+                    requested_cluster_by,
+                    false,
+                )
+                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
             }
             (
                 normalize_delta_schema(&schema),
