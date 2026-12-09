@@ -1856,7 +1856,7 @@ impl PlanResolver<'_> {
         }
     }
 
-    fn table_columns_from_format_schema(schema: &Schema) -> Vec<TableColumnStatus> {
+    pub(super) fn table_columns_from_format_schema(schema: &Schema) -> Vec<TableColumnStatus> {
         schema
             .fields()
             .iter()
