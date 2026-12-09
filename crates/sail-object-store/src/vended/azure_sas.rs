@@ -390,14 +390,20 @@ fn delete_retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
         .min(MAX_DELETE_RETRY_BACKOFF)
 }
 
-/// Resolves the Azure Blob container base URL (`https://<account>.blob.<suffix>/<container>`)
-/// from a table/store URL and optional `AZURE_ENDPOINT` / `AZURE_ACCOUNT_NAME` overrides.
+/// Resolves the Azure Blob base URL for single-blob DELETE requests from a table/store URL
+/// and optional `AZURE_ENDPOINT` / `AZURE_ACCOUNT_NAME` overrides.
+///
+/// For scheme-with-container URLs (`abfss://`, `abfs://`, `wasbs://`, `wasb://`, `az://`, `adl://`),
+/// incoming [`Path`] values are relative to the container, so the returned base URL includes
+/// `/<container>`. For `http`/`https` Azure URLs, `PrefixRoutingObjectStore` retains the
+/// container as the first segment of incoming [`Path`] values, so the returned base URL omits
+/// `/<container>` to avoid duplicating it.
 pub(super) fn azure_blob_container_url(
     location: &Url,
     endpoint: Option<&str>,
     account_override: Option<&str>,
 ) -> Option<Url> {
-    let (container, blob_host) = match location.scheme() {
+    let (container_for_base, blob_host) = match location.scheme() {
         "abfss" | "abfs" | "wasbs" | "wasb" | "az" | "adl" => {
             let user = location.username();
             let host = location.host_str()?;
@@ -410,10 +416,13 @@ pub(super) fn azure_blob_container_url(
                     let account = account_override.unwrap_or(host);
                     format!("{account}.blob.core.windows.net")
                 };
-                (user.to_string(), blob_host)
+                (Some(user.to_string()), blob_host)
             } else {
                 let account = account_override?;
-                (host.to_string(), format!("{account}.blob.core.windows.net"))
+                (
+                    Some(host.to_string()),
+                    format!("{account}.blob.core.windows.net"),
+                )
             }
         }
         "https" | "http" => {
@@ -423,21 +432,19 @@ pub(super) fn azure_blob_container_url(
             } else {
                 host.to_string()
             };
-            let container = location
-                .path_segments()?
-                .find(|segment| !segment.is_empty())?
-                .to_string();
-            (container, blob_host)
+            (None, blob_host)
         }
         _ => return None,
     };
 
     if let Some(endpoint) = endpoint.filter(|e| !e.trim().is_empty()) {
         let mut base = Url::parse(endpoint).ok()?;
-        base.path_segments_mut()
-            .ok()?
-            .pop_if_empty()
-            .push(&container);
+        if let Some(container) = container_for_base {
+            base.path_segments_mut()
+                .ok()?
+                .pop_if_empty()
+                .push(&container);
+        }
         return Some(base);
     }
 
@@ -447,7 +454,9 @@ pub(super) fn azure_blob_container_url(
         "https"
     };
     let mut base = Url::parse(&format!("{scheme}://{blob_host}")).ok()?;
-    base.path_segments_mut().ok()?.push(&container);
+    if let Some(container) = container_for_base {
+        base.path_segments_mut().ok()?.push(&container);
+    }
     Some(base)
 }
 
@@ -480,7 +489,7 @@ mod tests {
             azure_blob_container_url(&https_dfs, None, None)
                 .as_ref()
                 .map(Url::as_str),
-            Some("https://dbstorage.blob.core.windows.net/mycontainer")
+            Some("https://dbstorage.blob.core.windows.net/")
         );
 
         let https_blob = Url::parse("https://dbstorage.blob.core.windows.net/mycontainer/table")?;
@@ -488,7 +497,7 @@ mod tests {
             azure_blob_container_url(&https_blob, None, None)
                 .as_ref()
                 .map(Url::as_str),
-            Some("https://dbstorage.blob.core.windows.net/mycontainer")
+            Some("https://dbstorage.blob.core.windows.net/")
         );
 
         let emulator = azure_blob_container_url(
