@@ -42,6 +42,64 @@ use super::projected::{DecoderBatchReader, ProjectedCsvDecoder, ProjectedCsvOpti
 type CsvBatchReader = Box<dyn Iterator<Item = std::result::Result<RecordBatch, ArrowError>> + Send>;
 
 #[cfg(not(target_arch = "wasm32"))]
+fn prefetch_byte_stream(
+    mut input: BoxStream<'static, Result<Bytes>>,
+) -> BoxStream<'static, Result<Bytes>> {
+    const PREFETCH_CHUNKS: usize = 16;
+    const COALESCE_BYTES: usize = 256 * 1024;
+    if tokio::runtime::Handle::try_current().is_err() {
+        return input;
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(PREFETCH_CHUNKS);
+    let producer = SpawnedTask::spawn(async move {
+        let mut buf = bytes::BytesMut::new();
+        while let Some(item) = input.next().await {
+            match item {
+                Ok(chunk) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if buf.is_empty() && chunk.len() >= COALESCE_BYTES {
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    buf.extend_from_slice(&chunk);
+                    if buf.len() >= COALESCE_BYTES {
+                        let out = buf.split().freeze();
+                        if tx.send(Ok(out)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if !buf.is_empty() && tx.send(Ok(buf.split().freeze())).await.is_err() {
+                        return;
+                    }
+                    let _ = tx.send(Err(err)).await;
+                    return;
+                }
+            }
+        }
+        if !buf.is_empty() {
+            let _ = tx.send(Ok(buf.freeze())).await;
+        }
+    });
+    stream::unfold((rx, producer), |(mut rx, producer)| async move {
+        rx.recv().await.map(|item| (item, (rx, producer)))
+    })
+    .boxed()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn prefetch_byte_stream(
+    input: BoxStream<'static, Result<Bytes>>,
+) -> BoxStream<'static, Result<Bytes>> {
+    input
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn local_csv_chunks(reader: Box<dyn Read + Send>) -> BoxStream<'static, Result<Bytes>> {
     stream::try_unfold(reader, |mut reader| async move {
         SpawnedTask::spawn_blocking(move || {
@@ -492,7 +550,8 @@ impl FileOpener for CsvOpener {
                     )
                     .await?
                     .map_err(DataFusionError::from);
-                    let input = file_compression_type.convert_stream(aligned_stream.boxed())?;
+                    let input = file_compression_type
+                        .convert_stream(prefetch_byte_stream(aligned_stream.boxed()))?;
                     let input =
                         decode_csv_input_stream(input, CsvInputDecoder::new(&config.options))
                             .fuse();
@@ -551,7 +610,9 @@ impl FileOpener for CsvOpener {
                         local_csv_chunks(file_compression_type.convert_read(file)?)
                     }
                     _ => {
-                        let stream = result.into_stream().map_err(DataFusionError::from).boxed();
+                        let stream = prefetch_byte_stream(
+                            result.into_stream().map_err(DataFusionError::from).boxed(),
+                        );
                         file_compression_type.convert_stream(stream)?
                     }
                 };
