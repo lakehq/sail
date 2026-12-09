@@ -32,6 +32,7 @@ pub struct ListingTableSourceConfig {
     pub read_format: Arc<dyn ReadFormat>,
     pub partition_directories_only: bool,
     pub path_glob_filter: Option<PathGlobFilter>,
+    pub partition_time_zone: Option<String>,
     pub compression: CompressionTypeVariant,
 }
 

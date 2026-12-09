@@ -4,7 +4,7 @@
       "input": "\nSELECT * FROM (\n  SELECT year, course, earnings FROM courseSales\n)\nPIVOT (\n  sum(earnings)\n  FOR test-test IN ('dotNET', 'Java')\n);\n        ",
       "exception": "\n[INVALID_IDENTIFIER] The unquoted identifier test-test is invalid and must be back quoted as: `test-test`.\nUnquoted identifiers can only contain ASCII letters ('a' - 'z', 'A' - 'Z'), digits ('0' - '9'), and underbar ('_').\nUnquoted identifiers must also not start with a digit.\nDifferent data sources and meta stores may impose additional restrictions on valid identifiers. SQLSTATE: 42602 (line 7, pos 10)\n\n== SQL ==\n\nSELECT * FROM (\n  SELECT year, course, earnings FROM courseSales\n)\nPIVOT (\n  sum(earnings)\n  FOR test-test IN ('dotNET', 'Java')\n----------^^^\n);\n        \n",
       "output": {
-        "failure": "invalid argument: found test at 98:102 expected '('"
+        "failure": "invalid argument: found - at 102:103 expected 'IN'"
       }
     },
     {

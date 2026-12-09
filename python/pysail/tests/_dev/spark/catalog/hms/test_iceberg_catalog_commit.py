@@ -310,3 +310,178 @@ def test_add_files_catalog_location_with_literal_escape(spark, jvm_spark, hms_s3
     assert expected == [11]
     spark.sql(f"CALL system.add_files('{target}', '{source}')").collect()
     assert [row.id for row in spark.table(target).collect()] == expected
+
+
+def test_stats_procedures(spark, hms_s3_database, jvm_spark, hms_s3_env):
+    from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata
+    from pysail.tests._dev.spark.catalog.stats_utils import check_iceberg_stats
+
+    def read_metadata():
+        return _iceberg_metadata(jvm_spark, hms_s3_database, "procedure_stats", hms_s3_env)[1]
+
+    check_iceberg_stats(spark, f"{hms_s3_database}.procedure_stats", read_metadata)
+
+
+def test_snapshot_publication(spark, jvm_spark, hms_s3_database, hms_s3_env):
+    from pysail.testing._dev.spark.iceberg import exercise_snapshot_publication
+    from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata
+
+    table = f"{hms_s3_database}.publication"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg")
+    exercise_snapshot_publication(
+        spark, table, lambda: _iceberg_metadata(jvm_spark, hms_s3_database, "publication", hms_s3_env)
+    )
+
+
+def test_publish_jvm_staged_snapshots(spark, jvm_spark, hms_s3_database):
+    table = f"{hms_s3_database}.staged"
+    writer = jvm_spark.newSession()
+    reference = f"iceberg.{table}"
+    writer.sql(f"CREATE TABLE {reference} (id BIGINT) USING iceberg TBLPROPERTIES ('write.wap.enabled'='true')")
+    for identifier in (1, 2):
+        writer.conf.set("spark.wap.id", str(identifier))
+        writer.sql(f"INSERT INTO {reference} VALUES ({identifier})")
+    writer.conf.unset("spark.wap.id")
+    assert writer.table(reference).collect() == []
+    staged = {s.summary["wap.id"]: s.snapshot_id for s in writer.table(f"{reference}.snapshots").collect()}
+    first = staged["1"]
+    assert tuple(spark.sql(f"CALL system.cherrypick_snapshot('{table}', {first})").first()) == (first, first)
+    source, head = spark.sql(f"CALL system.publish_changes('{table}', '2')").first()
+    assert source == staged["2"]
+    assert head != source
+    writer.catalog.refreshTable(reference)
+    assert [row.id for row in writer.sql(f"SELECT id FROM {reference} ORDER BY id").collect()] == [1, 2]
+
+
+def test_sail_create_or_replace_table_as_select_hms_iceberg(
+    spark: SparkSession,
+    jvm_spark: SparkSession,
+    hms_s3_database: str,
+    hms_s3_env: dict[str, str],
+) -> None:
+    from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata
+
+    table = "iceberg_replace_as_select"
+    table_fqn = f"{hms_s3_database}.{table}"
+    reference = f"iceberg.{table_fqn}"
+
+    # 1. CREATE OR REPLACE TABLE ... AS SELECT on a non-existent table
+    spark.sql(
+        f"""
+        CREATE OR REPLACE TABLE {table_fqn}
+        USING ICEBERG
+        AS SELECT 1 AS id, 'a' AS name
+        """
+    )
+    first_location, first_metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    _assert_uuid_metadata_location(first_location, 0)
+    assert [(row.id, row.name) for row in spark.sql(f"SELECT id, name FROM {table_fqn}").collect()] == [(1, "a")]
+    jvm_spark.catalog.refreshTable(reference)
+    assert [(row.id, row.name) for row in jvm_spark.sql(f"SELECT id, name FROM {reference}").collect()] == [(1, "a")]
+
+    # 2. CREATE OR REPLACE TABLE ... AS SELECT on an existing table with new schema, partitioning, and properties
+    spark.sql(
+        f"""
+        CREATE OR REPLACE TABLE {table_fqn}
+        USING ICEBERG
+        PARTITIONED BY (p)
+        TBLPROPERTIES ('custom.prop' = 'v2')
+        AS SELECT 2 AS id, 'x' AS p, 'b' AS label
+        """
+    )
+    second_location, second_metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    assert second_location != first_location
+    _assert_uuid_metadata_location(second_location, 1)
+    second_props = _catalog_properties(jvm_spark, hms_s3_database, table)
+    assert second_props.get("previous_metadata_location") == first_location
+    assert second_props.get("custom.prop") == "v2"
+    assert second_metadata["table-uuid"] == first_metadata["table-uuid"]
+    assert len(second_metadata["snapshots"]) == 2
+    assert any(entry["metadata-file"] == first_location for entry in second_metadata["metadata-log"])
+    assert [(row.id, row.p, row.label) for row in spark.sql(f"SELECT id, p, label FROM {table_fqn}").collect()] == [
+        (2, "x", "b")
+    ]
+    jvm_spark.catalog.refreshTable(reference)
+    assert [(row.id, row.p, row.label) for row in jvm_spark.sql(f"SELECT id, p, label FROM {reference}").collect()] == [
+        (2, "x", "b")
+    ]
+
+    # 3. REPLACE TABLE ... AS SELECT on an existing table
+    spark.sql(
+        f"""
+        REPLACE TABLE {table_fqn}
+        USING ICEBERG
+        AS SELECT 3 AS k
+        """
+    )
+    third_location, _ = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    assert third_location != second_location
+    _assert_uuid_metadata_location(third_location, 2)
+    assert [(row.k,) for row in spark.sql(f"SELECT k FROM {table_fqn}").collect()] == [(3,)]
+    jvm_spark.catalog.refreshTable(reference)
+    assert [(row.k,) for row in jvm_spark.sql(f"SELECT k FROM {reference}").collect()] == [(3,)]
+
+    # 4. REPLACE TABLE on a missing table fails
+    with pytest.raises(PySparkException):
+        spark.sql(
+            f"""
+            REPLACE TABLE {hms_s3_database}.missing_replace_target
+            USING ICEBERG
+            AS SELECT 1 AS id
+            """
+        ).collect()
+
+
+def test_sail_empty_create_or_replace_table_hms_iceberg(
+    spark: SparkSession,
+    jvm_spark: SparkSession,
+    hms_s3_database: str,
+    hms_s3_env: dict[str, str],
+) -> None:
+    from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata
+
+    table = "iceberg_empty_replace"
+    table_fqn = f"{hms_s3_database}.{table}"
+    reference = f"iceberg.{table_fqn}"
+
+    # 1. CREATE OR REPLACE TABLE (cols) on a non-existent table
+    spark.sql(f"CREATE OR REPLACE TABLE {table_fqn} (id INT NOT NULL, name STRING) USING ICEBERG")
+    first_location, first_metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    _assert_uuid_metadata_location(first_location, 0)
+    assert first_metadata.get("snapshots", []) == []
+    assert spark.sql(f"SELECT id, name FROM {table_fqn}").collect() == []
+
+    spark.sql(f"INSERT INTO {table_fqn} VALUES (1, 'old')")
+    assert [(r.id, r.name) for r in spark.sql(f"SELECT id, name FROM {table_fqn}").collect()] == [(1, "old")]
+
+    # 2. CREATE OR REPLACE TABLE (cols) on an existing table clears data and preserves UUID & history
+    spark.sql(
+        f"""
+        CREATE OR REPLACE TABLE {table_fqn} (k BIGINT NOT NULL, p STRING)
+        USING ICEBERG
+        PARTITIONED BY (p)
+        TBLPROPERTIES ('custom.empty' = 'yes')
+        """
+    )
+    replaced_location, replaced_metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    _assert_uuid_metadata_location(replaced_location, 2)
+    assert replaced_metadata["table-uuid"] == first_metadata["table-uuid"]
+    assert len(replaced_metadata["snapshots"]) == 1
+    assert spark.sql(f"SELECT k, p FROM {table_fqn}").collect() == []
+    jvm_spark.catalog.refreshTable(reference)
+    assert jvm_spark.sql(f"SELECT k, p FROM {reference}").collect() == []
+
+    spark.sql(f"INSERT INTO {table_fqn} VALUES (99, 'new')")
+    assert [(r.k, r.p) for r in spark.sql(f"SELECT k, p FROM {table_fqn}").collect()] == [(99, "new")]
+    jvm_spark.catalog.refreshTable(reference)
+    assert [(r.k, r.p) for r in jvm_spark.sql(f"SELECT k, p FROM {reference}").collect()] == [(99, "new")]
+
+    # 3. REPLACE TABLE (cols) on an existing table clears data again
+    spark.sql(f"REPLACE TABLE {table_fqn} (z INT) USING ICEBERG")
+    assert spark.sql(f"SELECT z FROM {table_fqn}").collect() == []
+    jvm_spark.catalog.refreshTable(reference)
+    assert jvm_spark.sql(f"SELECT z FROM {reference}").collect() == []
+
+    # 4. REPLACE TABLE (cols) on a missing table fails
+    with pytest.raises(PySparkException):
+        spark.sql(f"REPLACE TABLE {hms_s3_database}.missing_empty_replace (id INT) USING ICEBERG").collect()

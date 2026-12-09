@@ -147,8 +147,8 @@ fn strip_windows_drive_prefix(path: &str) -> Option<&str> {
 fn metadata_file_codec_from_path(path: &str) -> Option<MetadataFileCodec> {
     path.rsplit('/')
         .next()
-        .and_then(parse_metadata_file_name)
-        .map(|file| file.codec)
+        .and_then(metadata_file_stem)
+        .map(|(_, codec)| codec)
 }
 
 pub(crate) fn decode_metadata_file(path: &str, data: &[u8]) -> io::Result<Vec<u8>> {
@@ -198,6 +198,20 @@ pub(crate) async fn write_version_hint(
     {
         log::warn!("Failed to update Iceberg version hint: {error}");
     }
+}
+
+/// A metastore's metadata pointer may live on a different object store than the table data.
+pub(crate) async fn load_registered_metadata(
+    runtime: &datafusion::execution::runtime_env::RuntimeEnv,
+    table_store: &Arc<dyn object_store::ObjectStore>,
+    location: Option<&str>,
+    object_path: &str,
+) -> Result<Vec<u8>> {
+    let store = match location.and_then(crate::utils::parse_absolute_url) {
+        Some(url) => runtime.object_store_registry.get_store(&url)?,
+        None => table_store.clone(),
+    };
+    load_metadata_file_bytes(&store, object_path).await
 }
 
 pub(crate) async fn load_metadata_file_bytes(
@@ -531,5 +545,21 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    #[test]
+    fn roundtrips_gzip_metadata_without_version_prefix() -> io::Result<()> {
+        for path in [
+            "file:///tmp/custom.gz.metadata.json",
+            "s3://bucket/path/backup.metadata.json.gz",
+        ] {
+            let encoded = encode_metadata_file(path, b"{\"format-version\":2}")?;
+            assert_ne!(encoded, b"{\"format-version\":2}");
+            assert_eq!(
+                decode_metadata_file(path, &encoded)?,
+                b"{\"format-version\":2}"
+            );
+        }
+        Ok(())
     }
 }

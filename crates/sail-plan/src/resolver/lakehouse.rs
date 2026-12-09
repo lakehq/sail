@@ -1,70 +1,54 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use sail_catalog::error::CatalogError;
+use std::sync::Arc;
+
 use sail_catalog::lakehouse::{
-    BeginTableAccessRequest, ResolveLakehouseTableRequest, TableAccessPurpose,
+    LakehouseResolvedTable, TableAccessPurpose, TableStorageCredentialsUpdate,
 };
-use sail_catalog::manager::CatalogManager;
-use sail_common_datafusion::catalog::{
-    LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
-};
-use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_catalog::provider::CatalogProvider;
+use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
+use sail_common_datafusion::catalog::{LakehouseExecutionContext, LakehouseOperation};
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
 
 impl PlanResolver<'_> {
-    pub(super) async fn resolve_lakehouse_table_context(
+    /// Begins access for `operation` to a table from a catalog table lookup of the query.
+    pub(super) async fn begin_resolved_table_access(
         &self,
-        table: &[String],
+        resolved: &LakehouseResolvedTable,
         operation: LakehouseOperation,
-        requested_format: Option<&str>,
-        options: Vec<(String, String)>,
     ) -> PlanResult<LakehouseExecutionContext> {
-        let manager = self.ctx.extension::<CatalogManager>()?;
-        let resolved = manager
-            .resolve_lakehouse_table(
-                table,
-                ResolveLakehouseTableRequest {
-                    catalog_table: table.to_vec(),
-                    operation,
-                    requested_format: requested_format.map(LakehouseFormat::from_format_name),
-                    options,
-                },
-            )
-            .await?;
         self.begin_lakehouse_table_access(
-            table,
-            resolved.execution,
+            &resolved.execution.catalog_table,
+            None,
+            resolved.execution.for_operation(operation),
             table_access_purpose(operation),
+            resolved.initial_credentials.clone(),
         )
         .await
     }
 
-    /// Begins access to a table that the catalog has already resolved.
+    /// Begins access to a table that the catalog has already resolved. For a global temporary
+    /// view over a session-local catalog from another session, `session_catalog` supplies
+    /// that catalog provider directly.
     pub(super) async fn begin_lakehouse_table_access(
         &self,
         table: &[String],
+        session_catalog: Option<&Arc<dyn CatalogProvider>>,
         execution: LakehouseExecutionContext,
         access_purpose: TableAccessPurpose,
+        initial_credentials: TableStorageCredentialsUpdate,
     ) -> PlanResult<LakehouseExecutionContext> {
-        let manager = self.ctx.extension::<CatalogManager>()?;
-        match manager
-            .begin_table_access(
-                table,
-                BeginTableAccessRequest {
-                    context: execution.clone(),
-                    purpose: access_purpose,
-                },
-            )
-            .await
-        {
-            Ok(session) => Ok(session.context),
-            Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-                Ok(execution)
-            }
-            Err(error) => Err(error.into()),
-        }
+        Ok(begin_table_access_and_install_credentials(
+            self.ctx,
+            table,
+            session_catalog,
+            execution,
+            access_purpose,
+            initial_credentials,
+        )
+        .await?)
     }
 }
 

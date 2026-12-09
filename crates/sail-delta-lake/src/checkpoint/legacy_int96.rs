@@ -13,8 +13,9 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::compute::kernels::cmp::lt;
 use datafusion::arrow::compute::{cast, nullif};
-use datafusion::arrow::datatypes::{Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datafusion::arrow::error::ArrowError;
+use datafusion_common::{DataFusionError, Result as DataFusionResult};
 use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::ParquetMetaData;
 
@@ -31,7 +32,7 @@ const LEGACY_INT96_CUTOFF_MICROS: i64 = -2_208_902_400_000_000;
 
 /// Returns the column paths of the INT96 `add.stats_parsed` min/max values that Spark would rebase,
 /// or nothing if the file does not use the legacy calendar for INT96.
-pub(super) fn legacy_int96_stats_paths(metadata: &ParquetMetaData) -> Vec<Vec<String>> {
+pub(crate) fn legacy_int96_stats_paths(metadata: &ParquetMetaData) -> Vec<Vec<String>> {
     let file_metadata = metadata.file_metadata();
     let value = |key: &str| {
         file_metadata
@@ -87,13 +88,41 @@ pub(super) fn null_legacy_int96_stats(
     RecordBatch::try_new(Arc::new(schema), array.columns().to_vec())
 }
 
+/// Sets the values before 1900-01-02T00:00:00Z at the given paths relative to `array`
+/// (e.g. `["minValues", "ts"]` within `add.stats_parsed`) to null.
+pub(crate) fn null_legacy_int96_stats_array(
+    array: &ArrayRef,
+    relative_paths: &[Vec<String>],
+) -> DataFusionResult<ArrayRef> {
+    if relative_paths.is_empty() {
+        return Ok(Arc::clone(array));
+    }
+    let mut current = Arc::clone(array);
+    for path in relative_paths {
+        current = null_before_cutoff(&current, path)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+    }
+    Ok(current)
+}
+
 fn null_before_cutoff(array: &ArrayRef, path: &[String]) -> Result<ArrayRef, ArrowError> {
     let Some((name, rest)) = path.split_first() else {
-        let cutoff = cast(
-            &TimestampMicrosecondArray::from(vec![LEGACY_INT96_CUTOFF_MICROS]),
-            array.data_type(),
-        )?;
-        return nullif(array, &lt(array, &Scalar::new(cutoff))?);
+        return match array.data_type() {
+            DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+                let cutoff = TimestampMicrosecondArray::from(vec![LEGACY_INT96_CUTOFF_MICROS])
+                    .with_timezone_opt(tz.clone());
+                let cutoff: ArrayRef = Arc::new(cutoff);
+                nullif(array, &lt(array, &Scalar::new(cutoff))?)
+            }
+            DataType::Timestamp(_, _) => {
+                let cutoff = cast(
+                    &TimestampMicrosecondArray::from(vec![LEGACY_INT96_CUTOFF_MICROS]),
+                    array.data_type(),
+                )?;
+                nullif(array, &lt(array, &Scalar::new(cutoff))?)
+            }
+            _ => Ok(Arc::clone(array)),
+        };
     };
     let Some(parent) = array.as_any().downcast_ref::<StructArray>() else {
         return Ok(Arc::clone(array));
@@ -103,12 +132,17 @@ fn null_before_cutoff(array: &ArrayRef, path: &[String]) -> Result<ArrayRef, Arr
     };
     let mut fields = parent.fields().iter().cloned().collect::<Vec<_>>();
     let mut columns = parent.columns().to_vec();
-    columns[index] = null_before_cutoff(&columns[index], rest)?;
-    fields[index] = Arc::new(
+    let (Some(column_slot), Some(field_slot)) = (columns.get_mut(index), fields.get_mut(index))
+    else {
+        return Ok(Arc::clone(array));
+    };
+    let updated = null_before_cutoff(column_slot, rest)?;
+    *field_slot = Arc::new(
         Field::clone(field)
-            .with_data_type(columns[index].data_type().clone())
+            .with_data_type(updated.data_type().clone())
             .with_nullable(field.is_nullable() || rest.is_empty()),
     );
+    *column_slot = updated;
     Ok(Arc::new(StructArray::try_new(
         fields.into(),
         columns,
@@ -122,7 +156,7 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::array::{AsArray, Int64Array};
-    use datafusion::arrow::datatypes::{DataType, Fields, TimeUnit, TimestampMicrosecondType};
+    use datafusion::arrow::datatypes::{Fields, TimestampMicrosecondType};
     use parquet::file::metadata::{FileMetaData, KeyValue, ParquetMetaData};
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;

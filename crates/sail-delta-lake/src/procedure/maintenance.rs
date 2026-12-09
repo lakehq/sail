@@ -32,7 +32,7 @@ use super::{optimize, vacuum};
 use crate::DeltaLakeSource;
 use crate::options::r#gen::DeltaReadOptions;
 use crate::spec::TableFeature;
-use crate::table::load_delta_read_state;
+use crate::table::{DeltaPinAccess, load_delta_read_state};
 use crate::transaction::PROTOCOL;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Educe)]
@@ -304,7 +304,9 @@ async fn execute(
         None,
         read_options,
         false,
+        false,
         info.lakehouse_table.clone(),
+        DeltaPinAccess::None,
     )
     .await?;
     validate_snapshot(&snapshot, &call.invocation)?;

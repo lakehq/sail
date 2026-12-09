@@ -335,6 +335,20 @@ pub fn renew_cte_definitions(
     next_index: &mut dyn FnMut() -> usize,
     register: &mut dyn FnMut(Arc<CteDefinition>),
 ) -> Result<LogicalPlan> {
+    transform_cte_definitions_up(plan, next_index, register, &mut |node| {
+        Ok(Transformed::no(node))
+    })
+}
+
+/// Like [`renew_cte_definitions`], and also applies `map_node` bottom-up to every node
+/// (other than a [`CteReference`] scan) in the plan, its subqueries, and its renewed CTE
+/// definitions.
+pub fn transform_cte_definitions_up(
+    plan: LogicalPlan,
+    next_index: &mut dyn FnMut() -> usize,
+    register: &mut dyn FnMut(Arc<CteDefinition>),
+    map_node: &mut dyn FnMut(LogicalPlan) -> Result<Transformed<LogicalPlan>>,
+) -> Result<LogicalPlan> {
     fn collect(
         plan: &LogicalPlan,
         definitions: &mut BTreeMap<usize, Arc<CteDefinition>>,
@@ -357,21 +371,22 @@ pub fn renew_cte_definitions(
     fn bind(
         plan: LogicalPlan,
         renewed: &HashMap<usize, Arc<CteDefinition>>,
+        map_node: &mut dyn FnMut(LogicalPlan) -> Result<Transformed<LogicalPlan>>,
     ) -> Result<LogicalPlan> {
-        plan.transform_down_with_subqueries(|plan| {
-            let LogicalPlan::TableScan(mut scan) = plan else {
-                return Ok(Transformed::no(plan));
-            };
-            let Some(definition) = CteReference::try_from_scan(&scan)
-                .and_then(|reference| renewed.get(&reference.definition.index))
-            else {
-                return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
-            };
-            scan.source = Arc::new(CteReference {
-                definition: Arc::clone(definition),
-                body: None,
-            });
-            Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+        plan.transform_up_with_subqueries(|plan| {
+            if let LogicalPlan::TableScan(mut scan) = plan {
+                if let Some(definition) = CteReference::try_from_scan(&scan)
+                    .and_then(|reference| renewed.get(&reference.definition.index))
+                {
+                    scan.source = Arc::new(CteReference {
+                        definition: Arc::clone(definition),
+                        body: None,
+                    });
+                    return Ok(Transformed::yes(LogicalPlan::TableScan(scan)));
+                }
+                return map_node(LogicalPlan::TableScan(scan));
+            }
+            map_node(plan)
         })
         .data()
     }
@@ -380,12 +395,40 @@ pub fn renew_cte_definitions(
     let mut renewed = HashMap::new();
     // A definition refers only to the definitions at earlier positions.
     for (index, definition) in definitions {
-        let resolved = bind(definition.resolved.as_ref().clone(), &renewed)?;
+        let resolved = bind(definition.resolved.as_ref().clone(), &renewed, map_node)?;
         let copy = Arc::new(definition.renew(next_index(), resolved));
         register(Arc::clone(&copy));
         renewed.insert(index, copy);
     }
-    bind(plan, &renewed)
+    bind(plan, &renewed, map_node)
+}
+
+/// Visits every non-[`CteReference`] [`TableScan`] in `plan`, its subqueries, and each
+/// referenced CTE definition (once per definition).
+pub fn visit_scans(
+    plan: &LogicalPlan,
+    visit: &mut dyn FnMut(&TableScan) -> Result<()>,
+) -> Result<()> {
+    fn apply(
+        plan: &LogicalPlan,
+        visit: &mut dyn FnMut(&TableScan) -> Result<()>,
+        visited: &mut HashSet<usize>,
+    ) -> Result<()> {
+        plan.apply_with_subqueries(|plan| {
+            if let LogicalPlan::TableScan(scan) = plan {
+                match CteReference::try_from_scan(scan) {
+                    Some(reference) if visited.insert(reference.definition.index) => {
+                        apply(&reference.definition.resolved, visit, visited)?;
+                    }
+                    Some(_) => {}
+                    None => visit(scan)?,
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(())
+    }
+    apply(plan, visit, &mut HashSet::new())
 }
 
 /// Returns the plan in which each reference to a definition whose top projection computes

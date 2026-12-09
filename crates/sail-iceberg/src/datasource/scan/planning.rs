@@ -13,9 +13,7 @@ use crate::datasource::predicate::Predicate;
 use crate::datasource::pruning::{
     prune_data_files_by_partition_values, prune_manifests_by_partition_summaries,
 };
-use crate::io::{
-    StoreContext, load_manifest as io_load_manifest, load_manifest_list as io_load_manifest_list,
-};
+use crate::io::{StoreContext, load_manifest as io_load_manifest, load_snapshot_manifest_list};
 use crate::spec::delete_index::{DeleteFileIndex, MatchedDeletes};
 use crate::spec::{DataFile, ManifestContentType, ManifestList, ManifestStatus, PartitionSpec};
 use crate::utils::get_object_store_from_session;
@@ -86,7 +84,7 @@ impl IcebergScan {
         let mut files = self
             .load_data_files_with_seq(&pruning_filters, &store_ctx, &manifests)
             .await?;
-        if let Some(predicate) = &self.copy_on_write_predicate {
+        if let Some(predicate) = &self.candidate_file_predicate {
             files = crate::datasource::copy_on_write::select_copy_on_write_files(
                 predicate,
                 &self.schema,
@@ -158,10 +156,7 @@ impl IcebergScan {
                 "Iceberg table has no current snapshot".to_string(),
             )
         })?;
-        let manifest_list_str = snapshot.manifest_list();
-        log::trace!("Manifest list path: {}", manifest_list_str);
-        let ml = io_load_manifest_list(store_ctx, manifest_list_str).await?;
-        Ok(ml)
+        load_snapshot_manifest_list(store_ctx, snapshot).await
     }
 
     /// Load live data files from manifests, preserving per-file data sequence numbers and the
@@ -178,7 +173,7 @@ impl IcebergScan {
             .map(|s| (s.spec_id(), s.clone()))
             .collect();
         let candidate_filters = self
-            .copy_on_write_predicate
+            .candidate_file_predicate
             .as_ref()
             .map(|predicate| vec![predicate.clone()]);
         let manifest_files = prune_manifests_by_partition_summaries(

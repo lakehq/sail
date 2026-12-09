@@ -1,15 +1,104 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::ops::Range;
 use std::sync::Arc;
 
+use bytes::Bytes;
+use datafusion::config::TableParquetOptions;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::FileGroup;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
+use datafusion::datasource::physical_plan::{FileGroup, ParquetSource};
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
-use datafusion::object_store::ObjectStore;
-use datafusion::parquet::file::metadata::FileMetaData;
+use datafusion::object_store::path::Path as ObjectPath;
+use datafusion::object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
+use datafusion::parquet::arrow::async_reader::AsyncFileReader;
+use datafusion::parquet::errors::{ParquetError, Result as ParquetResult};
+use datafusion::parquet::file::metadata::{
+    FileMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
+};
 use datafusion_common::{DataFusionError, Result};
-use futures::TryStreamExt;
+use futures::future::BoxFuture;
+use futures::{FutureExt, TryFutureExt, TryStreamExt};
+
+fn parquet_object_store_error(error: object_store::Error) -> ParquetError {
+    ParquetError::External(Box::new(error))
+}
+
+#[derive(Debug, Clone)]
+pub struct ObjectStoreParquetReader {
+    store: Arc<dyn ObjectStore>,
+    path: ObjectPath,
+    file_size: u64,
+    metadata_size_hint: Option<usize>,
+}
+
+impl ObjectStoreParquetReader {
+    pub fn new(
+        store: Arc<dyn ObjectStore>,
+        path: ObjectPath,
+        file_size: u64,
+        metadata_size_hint: Option<usize>,
+    ) -> Self {
+        Self {
+            store,
+            path,
+            file_size,
+            metadata_size_hint,
+        }
+    }
+}
+
+impl AsyncFileReader for ObjectStoreParquetReader {
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
+        self.store
+            .get_range(&self.path, range)
+            .map_err(parquet_object_store_error)
+            .boxed()
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
+        async move {
+            self.store
+                .get_ranges(&self.path, &ranges)
+                .await
+                .map_err(parquet_object_store_error)
+        }
+        .boxed()
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        options: Option<&'a ArrowReaderOptions>,
+    ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
+        let file_size = self.file_size;
+        let metadata_size_hint = self.metadata_size_hint;
+        async move {
+            let metadata = ParquetMetaDataReader::new()
+                .with_prefetch_hint(metadata_size_hint)
+                .with_arrow_reader_options(options)
+                .load_and_finish(self, file_size)
+                .await?;
+            Ok(Arc::new(metadata))
+        }
+        .boxed()
+    }
+}
+
+/// Sets the Parquet options and applies their metadata size hint to the source.
+///
+/// The file opener reads the hint from the source, not from the options.
+pub fn with_parquet_options(source: ParquetSource, options: TableParquetOptions) -> ParquetSource {
+    let metadata_size_hint = options.global.metadata_size_hint;
+    let source = source.with_table_parquet_options(options);
+    match metadata_size_hint {
+        Some(metadata_size_hint) => source.with_metadata_size_hint(metadata_size_hint),
+        None => source,
+    }
+}
 
 /// Planning-only Parquet metadata attached to a `PartitionedFile`.
 ///
@@ -29,18 +118,51 @@ pub struct ParquetRowGroup {
     pub num_rows: u64,
 }
 
+/// Fetches Parquet footer metadata for scan planning, allowing cache-scoping
+/// implementations (such as `sail-cache`) to wrap metadata reads without
+/// introducing a crate dependency cycle.
+pub trait ParquetMetadataFetcher: Send + Sync {
+    fn fetch_metadata<'a>(
+        &'a self,
+        store: &'a Arc<dyn ObjectStore>,
+        object_meta: &'a ObjectMeta,
+        metadata_size_hint: Option<usize>,
+        page_index_policy: Option<PageIndexPolicy>,
+    ) -> BoxFuture<'a, Result<Arc<ParquetMetaData>>>;
+}
+
+impl ParquetMetadataFetcher for Arc<FileMetadataCache> {
+    fn fetch_metadata<'a>(
+        &'a self,
+        store: &'a Arc<dyn ObjectStore>,
+        object_meta: &'a ObjectMeta,
+        metadata_size_hint: Option<usize>,
+        page_index_policy: Option<PageIndexPolicy>,
+    ) -> BoxFuture<'a, Result<Arc<ParquetMetaData>>> {
+        async move {
+            DFParquetMetadata::new(store.as_ref(), object_meta)
+                .with_metadata_size_hint(metadata_size_hint)
+                .with_page_index_policy(page_index_policy)
+                .with_file_metadata_cache(Some(Arc::clone(self)))
+                .fetch_metadata()
+                .await
+        }
+        .boxed()
+    }
+}
+
 /// Retain the footer metadata needed for partition planning, using the same cache as scan readers.
 pub async fn load_parquet_scan_metadata(
     file_groups: Vec<FileGroup>,
     store: &Arc<dyn ObjectStore>,
-    metadata_cache: &Arc<FileMetadataCache>,
+    metadata_fetcher: &(impl ParquetMetadataFetcher + ?Sized),
     metadata_size_hint: Option<usize>,
     concurrency: usize,
 ) -> Result<Vec<FileGroup>> {
     load_parquet_scan_metadata_with_validation(
         file_groups,
         store,
-        metadata_cache,
+        metadata_fetcher,
         metadata_size_hint,
         concurrency,
         |_, _| Ok(()),
@@ -52,7 +174,7 @@ pub async fn load_parquet_scan_metadata(
 pub async fn load_parquet_scan_metadata_with_validation(
     file_groups: Vec<FileGroup>,
     store: &Arc<dyn ObjectStore>,
-    metadata_cache: &Arc<FileMetadataCache>,
+    metadata_fetcher: &(impl ParquetMetadataFetcher + ?Sized),
     metadata_size_hint: Option<usize>,
     concurrency: usize,
     validate: impl Fn(&mut PartitionedFile, &FileMetaData) -> Result<()> + Sync,
@@ -68,10 +190,13 @@ pub async fn load_parquet_scan_metadata_with_validation(
 
     futures::stream::iter(files.iter_mut().flatten().map(Ok))
         .try_for_each_concurrent(concurrency, |file: &mut PartitionedFile| async move {
-            let metadata = DFParquetMetadata::new(store.as_ref(), &file.object_meta)
-                .with_metadata_size_hint(file.metadata_size_hint.or(metadata_size_hint))
-                .with_file_metadata_cache(Some(Arc::clone(metadata_cache)))
-                .fetch_metadata()
+            let metadata = metadata_fetcher
+                .fetch_metadata(
+                    store,
+                    &file.object_meta,
+                    file.metadata_size_hint.or(metadata_size_hint),
+                    None,
+                )
                 .await?;
             validate(file, metadata.file_metadata())?;
             let row_groups = metadata

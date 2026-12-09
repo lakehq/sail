@@ -74,6 +74,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -209,6 +212,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -494,6 +500,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       DeltaCommitExec(table_path=file://<tmp>/delta_update/)
@@ -709,6 +718,9 @@ data:
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSatisfiedKeyDistribution:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteExplicitRepartition:
     DeltaCommitExec(table_path=file://<tmp>/delta_update/)
       CoalescePartitionsExec
@@ -892,14 +904,6 @@ data:
     placement=Driver
     DeltaCommitExec(table_path=file://<tmp>/delta_update/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 8 ===
-    inputs=[StageInput(stage=7, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_explain_update_on_a_dvenabled_table_writes_changed_rows_and_deletion_vectors"
 data:

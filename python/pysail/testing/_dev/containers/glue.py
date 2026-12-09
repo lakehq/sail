@@ -13,7 +13,7 @@ from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-_MOTO_IMAGE = "motoserver/moto:5.1.22"
+_MOTO_IMAGE = "motoserver/moto:5.2.6"
 _MOTO_PORT = 5000
 
 

@@ -95,7 +95,11 @@ pub(crate) fn table_to_status(
         for (key, value) in parameters {
             if matches!(
                 key.to_ascii_lowercase().as_str(),
-                "pathglobfilter" | "path_glob_filter" | "recursivefilelookup" | "basepath"
+                "pathglobfilter"
+                    | "path_glob_filter"
+                    | "recursivefilelookup"
+                    | "basepath"
+                    | "timezone"
             ) {
                 let option = format!("option.{key}");
                 if !properties
@@ -159,6 +163,7 @@ pub(crate) fn table_to_status(
             properties,
             is_external,
         },
+        catalog_metadata: vec![],
     })
 }
 
@@ -195,6 +200,7 @@ pub(crate) fn view_to_status(
             comment: extract_property(table.parameters.as_ref(), COMMENT_KEY),
             properties: map_to_vec(table.parameters.as_ref()),
         },
+        catalog_metadata: vec![],
     })
 }
 
@@ -569,7 +575,7 @@ fn get_case_insensitive<'a>(
         .map(|(_, value)| value.as_str())
 }
 
-fn is_iceberg_table_parameters(parameters: Option<&HashMap<String, String>>) -> bool {
+pub(crate) fn is_iceberg_table_parameters(parameters: Option<&HashMap<String, String>>) -> bool {
     parameters.is_some_and(|properties| {
         properties
             .iter()
@@ -834,7 +840,7 @@ pub(crate) fn map_to_vec(values: Option<&HashMap<String, String>>) -> Vec<(Strin
     values
 }
 
-fn build_columns(
+pub(crate) fn build_columns(
     columns: Vec<CreateTableColumnOptions>,
     partition_columns: &[String],
 ) -> CatalogResult<(Vec<FieldSchema>, Vec<FieldSchema>)> {

@@ -3,12 +3,14 @@
 use std::fmt;
 use std::sync::Arc;
 
+use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use futures::future::{join_all, try_join_all};
 use indexmap::IndexMap;
 use sail_common::actor::ActorHandle;
+use sail_common_datafusion::error::CommonErrorCause;
 use tokio::sync::oneshot;
 
 use crate::error::ExecutionResult;
@@ -16,7 +18,8 @@ use crate::id::{JobId, TaskKey, TaskStreamKey, TaskStreamKeySet, WorkerId};
 use crate::stream::merge::merged_stream;
 use crate::stream::reader::{TaskStreamReader, TaskStreamSource};
 use crate::stream::writer::{
-    MultiChannelTaskStreamSink, TaskStreamChannelSink, TaskStreamSink, TaskStreamWriter,
+    MultiChannelTaskStreamSink, TaskStreamChannelSink, TaskStreamSink, TaskStreamWriteState,
+    TaskStreamWriter,
 };
 use crate::task::definition::{
     TaskInput, TaskInputKey, TaskInputLocator, TaskOutput, TaskOutputLocator,
@@ -458,6 +461,42 @@ impl fmt::Debug for MultiChannelTaskStreamWriter {
     }
 }
 
+/// Wraps a [`TaskStreamSink`] so that mid-stream failures flush any pending
+/// worker `NotIssued` storage-route failure reports to the driver before the
+/// data-plane error is surfaced to downstream consumers.
+struct FlushingTaskStreamSink {
+    inner: Box<dyn TaskStreamSink>,
+    handle: ActorHandle<TaskRunnerActor>,
+}
+
+#[tonic::async_trait]
+impl TaskStreamSink for FlushingTaskStreamSink {
+    async fn write(&mut self, batches: Vec<Option<RecordBatch>>) -> Result<TaskStreamWriteState> {
+        self.inner.write(batches).await
+    }
+
+    async fn commit(self: Box<Self>) -> Result<()> {
+        self.inner.commit().await
+    }
+
+    async fn abort(self: Box<Self>) -> Result<()> {
+        self.inner.abort().await
+    }
+
+    async fn fail(self: Box<Self>, cause: CommonErrorCause) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .handle
+            .send(TaskRunnerMessage::FlushFailedStorageRoutes { reply })
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+        self.inner.fail(cause).await
+    }
+}
+
 #[tonic::async_trait]
 impl TaskStreamWriter for MultiChannelTaskStreamWriter {
     async fn open(&self, partition: usize) -> Result<Box<dyn TaskStreamSink>> {
@@ -468,7 +507,7 @@ impl TaskStreamWriter for MultiChannelTaskStreamWriter {
             )));
         }
         let channels = self.output.channels();
-        match &self.output.locator {
+        let sink: Box<dyn TaskStreamSink> = match &self.output.locator {
             TaskOutputLocator::Pipelined { replicas, bounded } => {
                 self.streams
                     .create_local_stream(
@@ -478,7 +517,7 @@ impl TaskStreamWriter for MultiChannelTaskStreamWriter {
                         *bounded,
                         self.schema.clone(),
                     )
-                    .await
+                    .await?
             }
             TaskOutputLocator::Blocking => {
                 let sinks = try_join_all((0..channels).map(|channel| {
@@ -488,11 +527,15 @@ impl TaskStreamWriter for MultiChannelTaskStreamWriter {
                     )
                 }))
                 .await?;
-                Ok(Box::new(MultiChannelTaskStreamSink {
+                Box::new(MultiChannelTaskStreamSink {
                     sinks: sinks.into_iter().map(Some).collect(),
-                }))
+                })
             }
-        }
+        };
+        Ok(Box::new(FlushingTaskStreamSink {
+            inner: sink,
+            handle: self.streams.handle.clone(),
+        }))
     }
 }
 
@@ -538,14 +581,19 @@ impl TaskStreamWriter for CelebornTaskStreamWriter {
                 self.key.partition
             )));
         }
-        self.streams
+        let sink = self
+            .streams
             .create_celeborn_stream(
                 self.key.clone(),
                 self.mappers,
                 self.channels,
                 self.schema.clone(),
             )
-            .await
+            .await?;
+        Ok(Box::new(FlushingTaskStreamSink {
+            inner: sink,
+            handle: self.streams.handle.clone(),
+        }))
     }
 }
 

@@ -15,6 +15,7 @@ use sail_common_datafusion::datasource::{
     MergeNotMatchedBySourceAction, RowLevelCommand, RowLevelWriteMode,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_logical_plan::merge::pruning::merge_key_file_predicates;
 use sail_logical_plan::merge::{
     MergePlanRequirements, expand_merge, validate_merge_internal_columns,
 };
@@ -53,21 +54,21 @@ pub fn expand_merge_node(info: MergeInfo) -> Result<LogicalPlan> {
         MERGE_FILE_COLUMN,
         row_index_column,
     )?;
-    if mode == RowLevelWriteMode::CopyOnWrite
-        && info.options.not_matched_by_source_clauses.is_empty()
-        && let Some(predicate) = conjunction(info.options.target_only_predicates.clone())
-    {
-        let predicate = sail_logical_plan::row_level::rewrite_row_level_target_condition(
-            Some(ExprWithSource::new(predicate, None)),
+    let mut file_predicates = merge_key_file_predicates(&info);
+    if info.options.not_matched_by_source_clauses.is_empty() {
+        let target_predicate = conjunction(info.options.target_only_predicates.clone())
+            .map(|expr| ExprWithSource::new(expr, None));
+        if let Some(predicate) = sail_logical_plan::row_level::rewrite_row_level_target_condition(
+            target_predicate,
             &info.options.resolved_target_schema,
             info.target.schema(),
             &info.options.resolved_target_field_names,
-        )?
-        .ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!("Missing MERGE target predicate")
-        })?;
-        target_plan =
-            super::row_level::select_copy_on_write_candidates(target_plan, predicate.expr)?;
+        )? {
+            file_predicates.push(predicate.expr);
+        }
+    }
+    if let Some(predicate) = conjunction(file_predicates) {
+        target_plan = super::row_level::select_candidate_files(target_plan, predicate)?;
     }
     let target_fields: Vec<String> = target_plan
         .schema()

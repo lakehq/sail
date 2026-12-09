@@ -84,7 +84,7 @@ You may use the `-k` flag to only update snapshots for specific tests.
 ### Testing with Different Spark Versions
 
 The `test` matrix environments allow you to run tests against multiple Spark versions.
-Suppose the package is available in the `target/wheels` directory,
+If the package is available in the `target/wheels` directory,
 you can install the package in all `test` environments using the following command.
 
 ```bash

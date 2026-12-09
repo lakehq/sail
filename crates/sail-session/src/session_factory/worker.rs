@@ -3,16 +3,20 @@
 use std::sync::Arc;
 
 use datafusion::common::Result;
-use datafusion::common::config::ConfigNonZeroUsize;
 use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::object_store::ObjectStoreRegistry;
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::prelude::{SessionConfig, SessionContext};
+use sail_cache::file_listing_cache::MokaFileListingCache;
 use sail_common::config::AppConfig;
 use sail_common::runtime::RuntimeHandle;
+use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
 use sail_delta_lake::session_extension::DeltaTableCache;
+use sail_object_store::{DynamicObjectStoreRegistry, VendedObjectStores, VendedRegistryTarget};
 
-use crate::runtime::RuntimeEnvFactory;
+use crate::runtime::{RegisteredSessionRuntime, RuntimeEnvFactory};
 use crate::session_factory::SessionFactory;
 
 pub struct WorkerSessionFactory {
@@ -28,52 +32,123 @@ impl WorkerSessionFactory {
             config,
         }
     }
-}
 
-impl SessionFactory<()> for WorkerSessionFactory {
-    fn create(&mut self, _info: ()) -> Result<SessionContext> {
-        let runtime = self.runtime_env.create(Ok)?;
+    /// Creates an isolated per-worker session that shares the session's memory pool,
+    /// disk manager, and file caches from `base_runtime` while isolating its
+    /// [`DynamicObjectStoreRegistry`], [`MultipartStoreProvider`], [`VendedObjectStores`],
+    /// and [`DeltaTableCache`].
+    pub(crate) fn create_with_base_runtime(
+        config: &AppConfig,
+        runtime: &RuntimeHandle,
+        base_runtime: &Arc<RuntimeEnv>,
+        file_listing_cache: Option<Arc<MokaFileListingCache>>,
+    ) -> Result<SessionContext> {
+        let registry = Arc::new(DynamicObjectStoreRegistry::new(runtime.clone()));
+        let multipart = {
+            let registry = Arc::clone(&registry);
+            Arc::new(MultipartStoreProvider::new_for_path(move |url, path| {
+                registry.multipart_store_for_path(url, path)
+            }))
+        };
+        let runtime_env = RuntimeEnvBuilder::from_runtime_env(base_runtime)
+            .with_object_store_registry(Arc::clone(&registry) as Arc<dyn ObjectStoreRegistry>)
+            .build_arc()?;
+        Ok(Self::build_session(
+            config,
+            runtime,
+            runtime_env,
+            Some(multipart),
+            file_listing_cache,
+            VendedRegistryTarget::Dynamic(registry),
+        ))
+    }
+
+    fn build_session(
+        app_config: &AppConfig,
+        runtime: &RuntimeHandle,
+        runtime_env: Arc<RuntimeEnv>,
+        multipart: Option<Arc<MultipartStoreProvider>>,
+        file_listing_cache: Option<Arc<MokaFileListingCache>>,
+        registry_target: VendedRegistryTarget,
+    ) -> SessionContext {
         // We still add default features for the worker session
         // since we need built-in functions to be available for the codec
         // when decoding the execution plan.
         let mut config = SessionConfig::default()
+            .with_extension(Arc::new(runtime.clone()))
             .with_extension(Arc::new(DeltaTableCache::default()))
             .with_extension(Arc::new(RepartitionBufferConfig::new(
-                self.config.cluster.task_stream_buffer,
+                app_config.cluster.task_stream_buffer,
             )))
             .with_extension(Arc::new(ShuffleWriteConfig::new(
-                self.config.cluster.shuffle_write_buffer_size,
+                app_config.cluster.shuffle_write_buffer_size,
+            )))
+            .with_extension(Arc::new(VendedObjectStores::new(
+                runtime.clone(),
+                registry_target,
             )));
-        let execution = &mut config.options_mut().execution;
-        execution.batch_size = ConfigNonZeroUsize::try_new(self.config.execution.batch_size)?;
-        execution.spill_compression =
-            super::temporary_file_compression(self.config.runtime.temporary_files.compression);
-        execution.enable_nlj_coordinated_fallback = false;
-        super::apply_parquet_config(&mut execution.parquet, &self.config.parquet)?;
+        if let Some(multipart) = multipart {
+            config.set_extension(multipart);
+        }
+        if let Some(cache) = file_listing_cache {
+            config.set_extension(cache);
+        }
+        // Tasks run with the options of the driver session, so only the options that stay
+        // worker-local are set here (see `create_job_context_with_storage` in `sail-execution`).
+        config.options_mut().execution.spill_compression =
+            super::temporary_file_compression(app_config.runtime.temporary_files.compression);
+        // Overwritten per job in `create_job_context_with_storage`, kept disabled here defensively.
+        config
+            .options_mut()
+            .execution
+            .enable_nlj_coordinated_fallback = false;
         let state = SessionStateBuilder::new()
             .with_config(config)
-            .with_runtime_env(runtime)
+            .with_runtime_env(runtime_env)
             .with_default_features()
             .build();
-        let session = SessionContext::new_with_state(state);
-        Ok(session)
+        SessionContext::new_with_state(state)
+    }
+}
+
+impl SessionFactory<()> for WorkerSessionFactory {
+    fn create(&mut self, _info: ()) -> Result<SessionContext> {
+        let RegisteredSessionRuntime {
+            runtime_env,
+            multipart,
+            file_listing_cache,
+            registry_target,
+        } = self.runtime_env.create_with_registry(Ok)?;
+        Ok(Self::build_session(
+            &self.config,
+            self.runtime_env.runtime(),
+            runtime_env,
+            multipart,
+            file_listing_cache,
+            registry_target,
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use datafusion::common::parquet_config::{DFParquetCompression, DFTimeUnit};
+    use datafusion::common::config::SpillCompression;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use sail_common::config::TemporaryFileCompression;
     use sail_common_datafusion::extension::SessionExtensionAccessor;
+    use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 
     use super::*;
+
+    fn worker_session(config: AppConfig) -> Result<SessionContext> {
+        WorkerSessionFactory::new(Arc::new(config), RuntimeHandle::current()).create(())
+    }
 
     #[tokio::test]
     async fn worker_applies_shuffle_write_buffer_size() -> Result<(), Box<dyn std::error::Error>> {
         let mut config = AppConfig::load()?;
         config.cluster.shuffle_write_buffer_size = 1024;
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
-        let session = WorkerSessionFactory::new(Arc::new(config), runtime).create(())?;
+        let session = worker_session(config)?;
         let context = session.task_ctx();
         let shuffle = context.extension::<ShuffleWriteConfig>()?;
         assert_eq!(shuffle.buffer_size(), 1024);
@@ -81,42 +156,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_applies_parquet_config() -> Result<(), Box<dyn std::error::Error>> {
+    async fn worker_has_multipart_store_provider() -> Result<(), Box<dyn std::error::Error>> {
+        let session = worker_session(AppConfig::load()?)?;
+        let context = session.task_ctx();
+        let provider = context.extension::<MultipartStoreProvider>()?;
+        let memory = ObjectStoreUrl::parse("memory://")?;
+        assert!(provider.multipart_store(memory.as_ref())?.is_some());
+        let file = ObjectStoreUrl::local_filesystem();
+        assert!(provider.multipart_store(file.as_ref())?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_applies_temporary_file_compression() -> Result<(), Box<dyn std::error::Error>> {
         let mut config = AppConfig::load()?;
-        config.parquet.enable_page_index = false;
-        config.parquet.pruning = false;
-        config.parquet.metadata_size_hint = Some(32768);
-        config.parquet.pushdown_filters = true;
-        config.parquet.schema_force_view_types = false;
-        config.parquet.binary_as_string = true;
-        config.parquet.compression = "gzip(3)".to_string();
-        config.parquet.max_row_group_size = 2048;
-        config.parquet.force_filter_selections = true;
-        config.parquet.max_in_list_size = 50;
-        config.parquet.max_row_group_bytes = Some(8192);
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
-        let session = WorkerSessionFactory::new(Arc::new(config), runtime).create(())?;
-        let state = session.state_ref();
-        let state = state.read();
-        let parquet = &state.config_options().execution.parquet;
-        assert!(!parquet.enable_page_index);
-        assert!(!parquet.pruning);
-        assert_eq!(parquet.metadata_size_hint, Some(32768));
-        assert!(parquet.pushdown_filters);
-        assert!(!parquet.schema_force_view_types);
-        assert!(parquet.binary_as_string);
-        assert_eq!(parquet.compression, Some(DFParquetCompression::Gzip(3)));
-        assert_eq!(parquet.max_row_group_size, 2048);
-        assert!(parquet.force_filter_selections);
-        assert_eq!(parquet.max_in_list_size, 50);
-        assert_eq!(parquet.max_row_group_bytes.map(|v| v.get()), Some(8192));
-        assert_eq!(parquet.coerce_int96, Some(DFTimeUnit::Microsecond));
-        assert_eq!(parquet.bloom_filter_ndv, None);
-        assert_eq!(
-            parquet.created_by,
-            sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY
-        );
+        config.runtime.temporary_files.compression = TemporaryFileCompression::Lz4Frame;
+        let session = worker_session(config)?;
+        let context = session.task_ctx();
+        let execution = &context.session_config().options().execution;
+        assert_eq!(execution.spill_compression, SpillCompression::Lz4Frame);
         Ok(())
     }
 }

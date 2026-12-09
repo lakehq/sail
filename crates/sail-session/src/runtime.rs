@@ -10,6 +10,7 @@ use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{
     FairSpillPool, GreedyMemoryPool, MemoryPool, UnboundedMemoryPool,
 };
+use datafusion::execution::object_store::ObjectStoreRegistry;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion_common::Result;
 use log::debug;
@@ -20,13 +21,27 @@ use sail_common::config::{
     AppConfig, CacheType, FairMemoryPoolConfig, GreedyMemoryPoolConfig, MemoryPoolConfig,
 };
 use sail_common::runtime::RuntimeHandle;
-use sail_object_store::DynamicObjectStoreRegistry;
+use sail_common_datafusion::session::multipart::MultipartStoreProvider;
+use sail_object_store::{DynamicObjectStoreRegistry, VendedRegistryTarget};
+
+pub struct SessionRuntime {
+    pub runtime_env: Arc<RuntimeEnv>,
+    pub multipart: Arc<MultipartStoreProvider>,
+    pub file_listing_cache: Option<Arc<MokaFileListingCache>>,
+}
+
+pub(crate) struct RegisteredSessionRuntime {
+    pub runtime_env: Arc<RuntimeEnv>,
+    pub multipart: Option<Arc<MultipartStoreProvider>>,
+    pub file_listing_cache: Option<Arc<MokaFileListingCache>>,
+    pub registry_target: VendedRegistryTarget,
+}
 
 pub struct RuntimeEnvFactory {
     config: Arc<AppConfig>,
     runtime: RuntimeHandle,
-    global_file_listing_cache: Option<Arc<ListFilesCache>>,
-    global_file_statistics_cache: Option<Arc<FileStatisticsCache>>,
+    global_file_listing_cache: Option<Arc<MokaFileListingCache>>,
+    global_file_statistics_cache: Option<Arc<MokaFileStatisticsCache>>,
     global_file_metadata_cache: Option<Arc<MokaFileMetadataCache>>,
 }
 
@@ -41,14 +56,56 @@ impl RuntimeEnvFactory {
         }
     }
 
-    pub fn create<M>(&mut self, mutator: M) -> Result<Arc<RuntimeEnv>>
+    pub fn runtime(&self) -> &RuntimeHandle {
+        &self.runtime
+    }
+
+    /// Creates the runtime environment of a session, the session extension
+    /// that gives the multipart upload interface of the object stores of
+    /// the runtime environment, and the concrete file listing cache extension
+    /// when a file listing cache is enabled. A session that writes files or
+    /// that completes a write must have these extensions.
+    pub fn create<M>(&mut self, mutator: M) -> Result<SessionRuntime>
     where
         M: FnOnce(RuntimeEnvBuilder) -> Result<RuntimeEnvBuilder>,
     {
-        let registry = DynamicObjectStoreRegistry::new(self.runtime.clone());
+        let RegisteredSessionRuntime {
+            runtime_env,
+            multipart,
+            file_listing_cache,
+            registry_target: _,
+        } = self.create_with_registry(mutator)?;
+        let multipart =
+            multipart.unwrap_or_else(|| Arc::new(MultipartStoreProvider::new(|_| Ok(None))));
+        Ok(SessionRuntime {
+            runtime_env,
+            multipart,
+            file_listing_cache,
+        })
+    }
+
+    /// Creates the runtime environment, optional multipart store provider,
+    /// optional file listing cache, and [`VendedRegistryTarget`] of a session
+    /// so session extensions such as `VendedObjectStores` can register routing
+    /// stores without losing multipart upload support. If `mutator` replaces
+    /// the object store registry, the dynamic-registry multipart provider is
+    /// omitted and `VendedRegistryTarget::Generic` is bound to the final
+    /// registry instead.
+    pub(crate) fn create_with_registry<M>(&mut self, mutator: M) -> Result<RegisteredSessionRuntime>
+    where
+        M: FnOnce(RuntimeEnvBuilder) -> Result<RuntimeEnvBuilder>,
+    {
+        let registry = Arc::new(DynamicObjectStoreRegistry::new(self.runtime.clone()));
+        let dynamic_registry: Arc<dyn ObjectStoreRegistry> =
+            Arc::clone(&registry) as Arc<dyn ObjectStoreRegistry>;
+        let file_listing_cache = self.create_file_listing_cache();
         let cache_config = CacheManagerConfig::default()
             .with_file_statistics_cache(self.create_file_statistics_cache())
-            .with_list_files_cache(self.create_file_listing_cache())
+            .with_list_files_cache(
+                file_listing_cache
+                    .clone()
+                    .map(|cache| cache as Arc<ListFilesCache>),
+            )
             .with_file_metadata_cache(Some(self.create_file_metadata_cache()));
         let cache_config = match &self.config.parquet.file_statistics_cache.r#type {
             CacheType::None => cache_config.with_file_statistics_cache_limit(0),
@@ -63,12 +120,31 @@ impl RuntimeEnvFactory {
             CacheType::Global | CacheType::Session => cache_config,
         };
         let builder = RuntimeEnvBuilder::default()
-            .with_object_store_registry(Arc::new(registry))
+            .with_object_store_registry(Arc::clone(&dynamic_registry))
             .with_cache_manager(cache_config)
             .with_memory_pool(self.create_memory_pool())
             .with_disk_manager_builder(self.create_disk_manager_builder());
-        let builder = mutator(builder)?;
-        Ok(Arc::new(builder.build()?))
+        let runtime_env = Arc::new(mutator(builder)?.build()?);
+        let (multipart, registry_target) =
+            if Arc::ptr_eq(&runtime_env.object_store_registry, &dynamic_registry) {
+                let multipart = {
+                    let registry = Arc::clone(&registry);
+                    Arc::new(MultipartStoreProvider::new_for_path(move |url, path| {
+                        registry.multipart_store_for_path(url, path)
+                    }))
+                };
+                (Some(multipart), VendedRegistryTarget::Dynamic(registry))
+            } else {
+                let target =
+                    VendedRegistryTarget::Generic(Arc::clone(&runtime_env.object_store_registry));
+                (None, target)
+            };
+        Ok(RegisteredSessionRuntime {
+            runtime_env,
+            multipart,
+            file_listing_cache,
+            registry_target,
+        })
     }
 
     fn create_memory_pool(&self) -> Arc<dyn MemoryPool> {
@@ -114,7 +190,6 @@ impl RuntimeEnvFactory {
                     self.global_file_statistics_cache
                         .get_or_insert_with(|| {
                             Arc::new(MokaFileStatisticsCache::new(ttl, max_entries))
-                                as Arc<FileStatisticsCache>
                         })
                         .clone(),
                 )
@@ -126,7 +201,7 @@ impl RuntimeEnvFactory {
         }
     }
 
-    fn create_file_listing_cache(&mut self) -> Option<Arc<ListFilesCache>> {
+    fn create_file_listing_cache(&mut self) -> Option<Arc<MokaFileListingCache>> {
         let ttl = self.config.execution.file_listing_cache.ttl;
         let max_entries = self.config.execution.file_listing_cache.max_entries;
         match &self.config.execution.file_listing_cache.r#type {
@@ -140,7 +215,6 @@ impl RuntimeEnvFactory {
                     self.global_file_listing_cache
                         .get_or_insert_with(|| {
                             Arc::new(MokaFileListingCache::new(ttl, max_entries))
-                                as Arc<ListFilesCache>
                         })
                         .clone(),
                 )

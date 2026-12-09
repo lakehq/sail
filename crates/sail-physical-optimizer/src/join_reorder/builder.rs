@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{JoinType, Operator};
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{BinaryExpr, Column};
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, InListExpr, Literal};
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -55,6 +55,102 @@ pub enum ColumnMapEntry {
         /// This map describes the input schema for the expression `expr`.
         input_map: ColumnMap,
     },
+}
+
+struct PeeledFilterChain {
+    pre_filter_plan: Arc<dyn ExecutionPlan>,
+    selectivity: f64,
+    projections: Vec<Vec<usize>>,
+}
+
+#[derive(Clone, Copy)]
+enum ScalarDomainBounds {
+    Discrete(i128, i128),
+    Continuous(f64, f64),
+}
+
+#[derive(Clone, Copy)]
+struct DiscreteInterval {
+    lo: i128,
+    hi: i128,
+}
+
+impl DiscreteInterval {
+    fn new(lo: i128, hi: i128) -> Option<Self> {
+        (lo <= hi).then_some(Self { lo, hi })
+    }
+
+    fn is_singleton(self) -> bool {
+        self.lo == self.hi
+    }
+
+    fn contains(self, x: i128) -> bool {
+        self.lo <= x && x <= self.hi
+    }
+
+    fn intersect(self, other: Self) -> Option<Self> {
+        Self::new(self.lo.max(other.lo), self.hi.min(other.hi))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ContinuousInterval {
+    lo: f64,
+    hi: f64,
+    lo_inc: bool,
+    hi_inc: bool,
+}
+
+impl ContinuousInterval {
+    fn closed(lo: f64, hi: f64) -> Self {
+        Self {
+            lo,
+            hi,
+            lo_inc: true,
+            hi_inc: true,
+        }
+    }
+
+    fn is_non_empty(self) -> bool {
+        self.lo.is_finite()
+            && self.hi.is_finite()
+            && (self.lo < self.hi
+                || ((self.lo - self.hi).abs() == 0.0 && self.lo_inc && self.hi_inc))
+    }
+
+    fn is_singleton(self) -> bool {
+        self.is_non_empty() && (self.hi - self.lo).abs() == 0.0
+    }
+
+    fn contains(self, x: f64) -> bool {
+        let ge_lo = x > self.lo || ((x - self.lo).abs() == 0.0 && self.lo_inc);
+        let le_hi = x < self.hi || ((x - self.hi).abs() == 0.0 && self.hi_inc);
+        ge_lo && le_hi
+    }
+
+    fn intersect(self, other: Self) -> Option<Self> {
+        let (lo, lo_inc) = if self.lo > other.lo {
+            (self.lo, self.lo_inc)
+        } else if other.lo > self.lo {
+            (other.lo, other.lo_inc)
+        } else {
+            (self.lo, self.lo_inc && other.lo_inc)
+        };
+        let (hi, hi_inc) = if self.hi < other.hi {
+            (self.hi, self.hi_inc)
+        } else if other.hi < self.hi {
+            (other.hi, other.hi_inc)
+        } else {
+            (self.hi, self.hi_inc && other.hi_inc)
+        };
+        let res = Self {
+            lo,
+            hi,
+            lo_inc,
+            hi_inc,
+        };
+        res.is_non_empty().then_some(res)
+    }
 }
 
 /// Builder for constructing query graph from ExecutionPlan.
@@ -659,57 +755,112 @@ impl GraphBuilder {
         // statistics from its *input* (pre-filter) so we retain the most original/accurate
         // datasource stats (e.g., Parquet), and apply the filter's selectivity as a penalty
         // factor to initial cardinality.
-        let (stats, initial_cardinality, base_cardinality) = if plan.is::<FilterExec>() {
-            // NOTE: We still keep FilterExec as the boundary leaf (filter-boundary strategy), but
-            // we must avoid
-            // an inconsistent stats state where num_rows is "post-filter" while distinct_count
-            // (and thus TDom) remains "pre-filter". That mismatch can cause greedy join ordering
-            // to prefer catastrophic NLJs.
-            //
-            // We therefore:
-            // - read base (pre-filter) datasource statistics from beneath the filter chain, and
-            // - estimate a selectivity factor for the filter predicate(s), and
-            // - apply that selectivity to num_rows / total_byte_size (inexact) while preserving
-            //   base column stats as a best-effort proxy for join planning.
-            let (pre_filter_plan, selectivity) =
-                self.peel_filter_chain_and_estimate_selectivity(plan.clone())?;
-            let pre_stats = overall_statistics(pre_filter_plan.as_ref())?;
-            let base = match pre_stats.num_rows {
-                Precision::Exact(count) => count as f64,
-                Precision::Inexact(count) => count as f64,
-                Precision::Absent => 1000.0,
-            };
+        let (stats, initial_cardinality, base_cardinality) =
+            if plan.is::<FilterExec>() {
+                // NOTE: We keep FilterExec as the boundary leaf (filter-boundary strategy), but avoid
+                // an inconsistent stats state where num_rows is post-filter while distinct_count (and
+                // thus TDom) remains pre-filter.
+                let peeled = self.peel_filter_chain_and_estimate_selectivity(plan.clone())?;
+                let pre_stats = overall_statistics(peeled.pre_filter_plan.as_ref())?;
+                let base = match pre_stats.num_rows {
+                    Precision::Exact(count) => count as f64,
+                    Precision::Inexact(count) => count as f64,
+                    Precision::Absent => 1000.0,
+                };
 
-            let mut adjusted = pre_stats.to_inexact();
-            adjusted.num_rows = adjusted.num_rows.with_estimated_selectivity(selectivity);
-            adjusted.total_byte_size = adjusted
-                .total_byte_size
-                .with_estimated_selectivity(selectivity);
+                let mut adjusted = pre_stats.to_inexact();
+                adjusted.num_rows = adjusted
+                    .num_rows
+                    .with_estimated_selectivity(peeled.selectivity);
+                adjusted.total_byte_size = adjusted
+                    .total_byte_size
+                    .with_estimated_selectivity(peeled.selectivity);
+                let mut estimated_card = base * peeled.selectivity;
 
-            (adjusted, base * selectivity, base)
-        } else if plan.is::<ProjectionExec>() {
-            // Preserve ProjectionExec as a relation leaf, but prefer its input statistics
-            // (ProjectionExec may not have accurate stats of its own).
-            let mut cur = plan.clone();
-            while let Some(p) = cur.downcast_ref::<ProjectionExec>() {
-                cur = p.input().clone();
-            }
-            let stats = overall_statistics(cur.as_ref())?;
-            let initial_cardinality = match stats.num_rows {
-                Precision::Exact(count) => count as f64,
-                Precision::Inexact(count) => count as f64,
-                Precision::Absent => 1000.0, // Default estimation
+                // Also consult the full post-filter statistics so custom providers
+                // (e.g. window ranking top-K bounds) tighten row and byte estimates
+                // while retaining the pre-filter column statistics for TDom.
+                if let Ok(post_stats) = overall_statistics(plan.as_ref())
+                    && let Some(&post_rows) = post_stats.num_rows.get_value()
+                {
+                    let tighter = match adjusted.num_rows.get_value() {
+                        Some(&adj_rows) => post_rows < adj_rows,
+                        None => true,
+                    };
+                    if tighter {
+                        adjusted.num_rows = Precision::Inexact(post_rows);
+                        estimated_card = (post_rows as f64).min(estimated_card);
+                        if let Some(&post_bytes) = post_stats.total_byte_size.get_value() {
+                            adjusted.total_byte_size = Precision::Inexact(post_bytes);
+                        }
+                    }
+                }
+                for proj in peeled.projections.into_iter().rev() {
+                    adjusted.column_statistics =
+                        proj.into_iter()
+                            .map(|idx| {
+                                adjusted.column_statistics.get(idx).cloned().unwrap_or_else(
+                                    datafusion::common::ColumnStatistics::new_unknown,
+                                )
+                            })
+                            .collect();
+                }
+
+                (adjusted, estimated_card, base)
+            } else if plan.is::<ProjectionExec>() {
+                // Preserve ProjectionExec as a relation leaf, preferring row-count statistics from
+                // beneath the projection chain while remapping `column_statistics` to align 1-to-1
+                // with `plan.schema()`.
+                let mut proj_chain: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
+                let mut cur = plan.clone();
+                while let Some(p) = cur.downcast_ref::<ProjectionExec>() {
+                    proj_chain.push(cur.clone());
+                    cur = p.input().clone();
+                }
+                let mut stats = overall_statistics(cur.as_ref())?;
+                for proj_plan in proj_chain.into_iter().rev() {
+                    if let Some(p) = proj_plan.downcast_ref::<ProjectionExec>() {
+                        let own_stats = overall_statistics(proj_plan.as_ref()).ok();
+                        stats.column_statistics = p
+                            .expr()
+                            .iter()
+                            .enumerate()
+                            .map(|(out_idx, proj_expr)| {
+                                if let Some(col) = proj_expr.expr.downcast_ref::<Column>() {
+                                    stats
+                                        .column_statistics
+                                        .get(col.index())
+                                        .cloned()
+                                        .unwrap_or_else(
+                                            datafusion::common::ColumnStatistics::new_unknown,
+                                        )
+                                } else {
+                                    own_stats
+                                        .as_ref()
+                                        .and_then(|s| s.column_statistics.get(out_idx).cloned())
+                                        .unwrap_or_else(
+                                            datafusion::common::ColumnStatistics::new_unknown,
+                                        )
+                                }
+                            })
+                            .collect();
+                    }
+                }
+                let initial_cardinality = match stats.num_rows {
+                    Precision::Exact(count) => count as f64,
+                    Precision::Inexact(count) => count as f64,
+                    Precision::Absent => 1000.0, // Default estimation
+                };
+                (stats, initial_cardinality, initial_cardinality)
+            } else {
+                let stats = overall_statistics(plan.as_ref())?;
+                let initial_cardinality = match stats.num_rows {
+                    Precision::Exact(count) => count as f64,
+                    Precision::Inexact(count) => count as f64,
+                    Precision::Absent => 1000.0, // Default estimation
+                };
+                (stats, initial_cardinality, initial_cardinality)
             };
-            (stats, initial_cardinality, initial_cardinality)
-        } else {
-            let stats = overall_statistics(plan.as_ref())?;
-            let initial_cardinality = match stats.num_rows {
-                Precision::Exact(count) => count as f64,
-                Precision::Inexact(count) => count as f64,
-                Precision::Absent => 1000.0, // Default estimation
-            };
-            (stats, initial_cardinality, initial_cardinality)
-        };
 
         let relation_node = RelationNode::new(
             plan.clone(),
@@ -746,11 +897,15 @@ impl GraphBuilder {
     fn peel_filter_chain_and_estimate_selectivity(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-    ) -> Result<(Arc<dyn ExecutionPlan>, f64)> {
+    ) -> Result<PeeledFilterChain> {
         let mut cur = plan;
         let mut selectivity: f64 = 1.0;
+        let mut projections: Vec<Vec<usize>> = Vec::new();
 
         while let Some(filter) = cur.downcast_ref::<FilterExec>() {
+            if let Some(proj) = filter.projection() {
+                projections.push(proj.to_vec());
+            }
             let input = filter.input().clone();
             let input_stats = overall_statistics(input.as_ref())?;
             let input_schema = input.schema();
@@ -765,7 +920,11 @@ impl GraphBuilder {
             cur = input;
         }
 
-        Ok((cur, selectivity.clamp(0.0, 1.0)))
+        Ok(PeeledFilterChain {
+            pre_filter_plan: cur,
+            selectivity: selectivity.clamp(0.0, 1.0),
+            projections,
+        })
     }
 
     /// Estimate selectivity for a Filter predicate using DataFusion's interval analysis when
@@ -788,8 +947,10 @@ impl GraphBuilder {
         let fallback = if configured >= 0.999 { 0.2 } else { configured };
 
         // First try a small set of cheap, deterministic heuristics that work well for common
-        // predicates (e.g. col = literal, range filters, conjunctions).
-        if let Some(sel) = Self::estimate_selectivity_from_stats(predicate, schema, input_stats) {
+        // predicates (e.g. col = literal, range filters, IN-lists, conjunctions/disjunctions).
+        if let Some(sel) =
+            Self::estimate_selectivity_from_stats(predicate, schema, input_stats, fallback)
+        {
             return sel.clamp(0.0, 1.0);
         }
 
@@ -815,20 +976,52 @@ impl GraphBuilder {
         expr: &Arc<dyn PhysicalExpr>,
         schema: &datafusion::arrow::datatypes::SchemaRef,
         input_stats: &datafusion::common::Statistics,
+        fallback: f64,
     ) -> Option<f64> {
+        if let Some(sel) = Self::estimate_single_column_range_selectivity(expr, schema, input_stats)
+        {
+            return Some(sel.clamp(0.0, 1.0));
+        }
+
+        if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
+            return Self::estimate_in_list_selectivity_from_stats(in_list, schema, input_stats);
+        }
+
         let bin = expr.downcast_ref::<BinaryExpr>()?;
         match bin.op() {
             Operator::And => {
-                let l = Self::estimate_selectivity_from_stats(bin.left(), schema, input_stats)?;
-                let r = Self::estimate_selectivity_from_stats(bin.right(), schema, input_stats)?;
-                Some((l * r).clamp(0.0, 1.0))
+                let l = Self::estimate_selectivity_from_stats(
+                    bin.left(),
+                    schema,
+                    input_stats,
+                    fallback,
+                );
+                let r = Self::estimate_selectivity_from_stats(
+                    bin.right(),
+                    schema,
+                    input_stats,
+                    fallback,
+                );
+                match (l, r) {
+                    (Some(l), Some(r)) => Some((l * r).clamp(0.0, 1.0)),
+                    (Some(s), None) | (None, Some(s)) => Some((s * fallback).clamp(0.0, 1.0)),
+                    (None, None) => None,
+                }
             }
             Operator::Or => {
-                let l = Self::estimate_selectivity_from_stats(bin.left(), schema, input_stats)?;
-                let r = Self::estimate_selectivity_from_stats(bin.right(), schema, input_stats)?;
+                let l = Self::estimate_selectivity_from_stats(
+                    bin.left(),
+                    schema,
+                    input_stats,
+                    fallback,
+                )?;
+                let r = Self::estimate_selectivity_from_stats(
+                    bin.right(),
+                    schema,
+                    input_stats,
+                    fallback,
+                )?;
                 // Independence assumption: P(A ∪ B) = P(A) + P(B) - P(A)P(B).
-                // This can misestimate correlated predicates (e.g. `x > 10 OR x > 5`), but is
-                // still a reasonable fallback when we do not have correlation statistics.
                 Some((l + r - l * r).clamp(0.0, 1.0))
             }
             Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
@@ -838,26 +1031,409 @@ impl GraphBuilder {
         }
     }
 
-    fn estimate_binary_selectivity_from_stats(
-        bin: &BinaryExpr,
+    /// Evaluate exact interval union/intersection selectivity when an expression tree constrains
+    /// a single column with known scalar `[min, max]` bounds (e.g. `x BETWEEN a AND b` or
+    /// multi-branch `OR`s of `BETWEEN` ranges such as TPC-DS Q85).
+    fn estimate_single_column_range_selectivity(
+        expr: &Arc<dyn PhysicalExpr>,
         schema: &datafusion::arrow::datatypes::SchemaRef,
         input_stats: &datafusion::common::Statistics,
     ) -> Option<f64> {
-        use datafusion::common::ScalarValue;
-        use datafusion::physical_expr::expressions::Literal;
+        let cols = collect_columns(expr);
+        if cols.len() != 1 {
+            return None;
+        }
+        let col = cols.iter().next()?;
+        let col_idx = col.index();
+        if col_idx >= schema.fields().len() {
+            return None;
+        }
+        let stats = input_stats.column_statistics.get(col_idx)?;
+        let (min_val, max_val) = match (&stats.min_value, &stats.max_value) {
+            (Precision::Exact(min), Precision::Exact(max))
+            | (Precision::Inexact(min), Precision::Inexact(max))
+            | (Precision::Exact(min), Precision::Inexact(max))
+            | (Precision::Inexact(min), Precision::Exact(max)) => (min, max),
+            _ => return None,
+        };
 
-        // Normalize into (Column, Literal) if possible.
-        let (col, lit) = if let (Some(c), Some(l)) = (
+        let domain_bounds = Self::scalar_domain_bounds(min_val, max_val)?;
+
+        // Only use range-interval evaluation over compound expressions (`And`/`Or`) so single
+        // equality predicates continue preferring explicit `distinct_count` when present.
+        let bin = expr.downcast_ref::<BinaryExpr>()?;
+        if !matches!(bin.op(), Operator::And | Operator::Or) {
+            return None;
+        }
+
+        let known_ndv = match stats.distinct_count {
+            Precision::Exact(v) | Precision::Inexact(v) if v > 0 => {
+                let ndv = v as f64;
+                ndv.is_finite().then_some(ndv)
+            }
+            _ => None,
+        };
+        let has_known_ndv = known_ndv.is_some();
+
+        match domain_bounds {
+            ScalarDomainBounds::Discrete(domain_min, domain_max) => {
+                let intervals = Self::eval_discrete_intervals(
+                    expr,
+                    col_idx,
+                    domain_min,
+                    domain_max,
+                    has_known_ndv,
+                )?;
+                if has_known_ndv && intervals.iter().any(|iv| iv.is_singleton()) {
+                    return None;
+                }
+
+                let width = domain_max.abs_diff(domain_min).checked_add(1)? as f64;
+                let mut covered_u128: u128 = 0;
+                for iv in &intervals {
+                    covered_u128 =
+                        covered_u128.checked_add(iv.hi.abs_diff(iv.lo).checked_add(1)?)?;
+                }
+                let raw = covered_u128 as f64 / width;
+                if !raw.is_finite() {
+                    return None;
+                }
+
+                let endpoint_floor = if let Some(ndv) = known_ndv {
+                    let contains_min = intervals.iter().any(|iv| iv.contains(domain_min));
+                    let contains_max = intervals.iter().any(|iv| iv.contains(domain_max));
+                    let witnessed = if domain_min == domain_max {
+                        usize::from(contains_min || contains_max)
+                    } else {
+                        usize::from(contains_min) + usize::from(contains_max)
+                    };
+                    (witnessed as f64 / ndv).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+
+                Some(raw.max(endpoint_floor).clamp(0.0, 1.0))
+            }
+            ScalarDomainBounds::Continuous(domain_min, domain_max) => {
+                let intervals =
+                    Self::eval_continuous_intervals(expr, col_idx, domain_min, domain_max)?;
+                // Defer singleton point intervals (including those formed by intersecting
+                // inequalities like `f >= 1.0 AND f <= 1.0`) so point matches are not
+                // underestimated to 0.
+                if intervals.iter().any(|iv| iv.is_singleton()) {
+                    return None;
+                }
+
+                let span = domain_max - domain_min;
+                if !span.is_finite() || span <= 0.0 {
+                    return None;
+                }
+
+                let covered: f64 = intervals
+                    .iter()
+                    .map(|iv| {
+                        if iv.is_non_empty() {
+                            (iv.hi - iv.lo).max(0.0)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .sum();
+                let raw = covered / span;
+                if !raw.is_finite() {
+                    return None;
+                }
+
+                let endpoint_floor = if let Some(ndv) = known_ndv {
+                    let contains_min = intervals.iter().any(|iv| iv.contains(domain_min));
+                    let contains_max = intervals.iter().any(|iv| iv.contains(domain_max));
+                    let witnessed = if (domain_max - domain_min).abs() == 0.0 {
+                        usize::from(contains_min || contains_max)
+                    } else {
+                        usize::from(contains_min) + usize::from(contains_max)
+                    };
+                    (witnessed as f64 / ndv).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+
+                Some(raw.max(endpoint_floor).clamp(0.0, 1.0))
+            }
+        }
+    }
+
+    fn eval_discrete_intervals(
+        expr: &Arc<dyn PhysicalExpr>,
+        col_idx: usize,
+        domain_min: i128,
+        domain_max: i128,
+        has_known_ndv: bool,
+    ) -> Option<Vec<DiscreteInterval>> {
+        const MAX_INTERVALS: usize = 64;
+
+        if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
+            if in_list.negated() || has_known_ndv {
+                return None;
+            }
+            let col = in_list.expr().downcast_ref::<Column>()?;
+            if col.index() != col_idx {
+                return None;
+            }
+            let mut raw = Vec::new();
+            for item in in_list.list() {
+                let lit = item.downcast_ref::<Literal>()?;
+                if lit.value().is_null() {
+                    continue;
+                }
+                let v = Self::scalar_to_discrete_i128(lit.value())?;
+                if v >= domain_min
+                    && v <= domain_max
+                    && let Some(iv) = DiscreteInterval::new(v, v)
+                {
+                    raw.push(iv);
+                }
+            }
+            let merged = Self::normalize_discrete_intervals(raw);
+            return (merged.len() <= MAX_INTERVALS).then_some(merged);
+        }
+
+        let bin = expr.downcast_ref::<BinaryExpr>()?;
+        match bin.op() {
+            Operator::And => {
+                let left = Self::eval_discrete_intervals(
+                    bin.left(),
+                    col_idx,
+                    domain_min,
+                    domain_max,
+                    has_known_ndv,
+                )?;
+                let right = Self::eval_discrete_intervals(
+                    bin.right(),
+                    col_idx,
+                    domain_min,
+                    domain_max,
+                    has_known_ndv,
+                )?;
+                let mut intersected = Vec::new();
+                for &l_iv in &left {
+                    for &r_iv in &right {
+                        if let Some(iv) = l_iv.intersect(r_iv) {
+                            intersected.push(iv);
+                        }
+                    }
+                }
+                let merged = Self::normalize_discrete_intervals(intersected);
+                (merged.len() <= MAX_INTERVALS).then_some(merged)
+            }
+            Operator::Or => {
+                let mut combined = Self::eval_discrete_intervals(
+                    bin.left(),
+                    col_idx,
+                    domain_min,
+                    domain_max,
+                    has_known_ndv,
+                )?;
+                let right = Self::eval_discrete_intervals(
+                    bin.right(),
+                    col_idx,
+                    domain_min,
+                    domain_max,
+                    has_known_ndv,
+                )?;
+                combined.extend(right);
+                let merged = Self::normalize_discrete_intervals(combined);
+                (merged.len() <= MAX_INTERVALS).then_some(merged)
+            }
+            Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
+                let (col, op, lit) = Self::extract_col_op_lit(bin)?;
+                if col.index() != col_idx {
+                    return None;
+                }
+                let v = Self::scalar_to_discrete_i128(lit.value())?;
+                match op {
+                    Operator::Eq if !has_known_ndv => {
+                        if v >= domain_min && v <= domain_max {
+                            Some(DiscreteInterval::new(v, v).into_iter().collect())
+                        } else {
+                            Some(vec![])
+                        }
+                    }
+                    Operator::Eq => None,
+                    Operator::Lt => {
+                        if v <= domain_min {
+                            Some(vec![])
+                        } else {
+                            let hi = v.checked_sub(1)?.min(domain_max);
+                            Some(DiscreteInterval::new(domain_min, hi).into_iter().collect())
+                        }
+                    }
+                    Operator::LtEq => {
+                        if v < domain_min {
+                            Some(vec![])
+                        } else {
+                            let hi = v.min(domain_max);
+                            Some(DiscreteInterval::new(domain_min, hi).into_iter().collect())
+                        }
+                    }
+                    Operator::Gt => {
+                        if v >= domain_max {
+                            Some(vec![])
+                        } else {
+                            let lo = v.checked_add(1)?.max(domain_min);
+                            Some(DiscreteInterval::new(lo, domain_max).into_iter().collect())
+                        }
+                    }
+                    Operator::GtEq => {
+                        if v > domain_max {
+                            Some(vec![])
+                        } else {
+                            let lo = v.max(domain_min);
+                            Some(DiscreteInterval::new(lo, domain_max).into_iter().collect())
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn normalize_discrete_intervals(mut intervals: Vec<DiscreteInterval>) -> Vec<DiscreteInterval> {
+        intervals.retain(|iv| iv.lo <= iv.hi);
+        intervals.sort_unstable_by(|a, b| a.lo.cmp(&b.lo).then_with(|| a.hi.cmp(&b.hi)));
+        let mut merged: Vec<DiscreteInterval> = Vec::with_capacity(intervals.len());
+        for iv in intervals {
+            if let Some(last) = merged.last_mut()
+                && iv.lo <= last.hi.saturating_add(1)
+            {
+                last.hi = last.hi.max(iv.hi);
+            } else {
+                merged.push(iv);
+            }
+        }
+        merged
+    }
+
+    fn eval_continuous_intervals(
+        expr: &Arc<dyn PhysicalExpr>,
+        col_idx: usize,
+        domain_min: f64,
+        domain_max: f64,
+    ) -> Option<Vec<ContinuousInterval>> {
+        const MAX_INTERVALS: usize = 64;
+
+        let bin = expr.downcast_ref::<BinaryExpr>()?;
+        match bin.op() {
+            Operator::And => {
+                let left =
+                    Self::eval_continuous_intervals(bin.left(), col_idx, domain_min, domain_max)?;
+                let right =
+                    Self::eval_continuous_intervals(bin.right(), col_idx, domain_min, domain_max)?;
+                let mut intersected = Vec::new();
+                for &l_iv in &left {
+                    for &r_iv in &right {
+                        if let Some(iv) = l_iv.intersect(r_iv) {
+                            intersected.push(iv);
+                        }
+                    }
+                }
+                let merged = Self::normalize_continuous_intervals(intersected);
+                (merged.len() <= MAX_INTERVALS).then_some(merged)
+            }
+            Operator::Or => {
+                let mut combined =
+                    Self::eval_continuous_intervals(bin.left(), col_idx, domain_min, domain_max)?;
+                let right =
+                    Self::eval_continuous_intervals(bin.right(), col_idx, domain_min, domain_max)?;
+                combined.extend(right);
+                let merged = Self::normalize_continuous_intervals(combined);
+                (merged.len() <= MAX_INTERVALS).then_some(merged)
+            }
+            Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
+                let (col, op, lit) = Self::extract_col_op_lit(bin)?;
+                if col.index() != col_idx {
+                    return None;
+                }
+                let v = Self::scalar_to_continuous_f64(lit.value())?;
+                let domain = ContinuousInterval::closed(domain_min, domain_max);
+                let unclipped = match op {
+                    // Defer continuous equality leaves so they retain distinct-count / fallback
+                    // estimation instead of zero-width span division.
+                    Operator::Eq => return None,
+                    Operator::Lt => ContinuousInterval {
+                        lo: f64::NEG_INFINITY,
+                        hi: v,
+                        lo_inc: false,
+                        hi_inc: false,
+                    },
+                    Operator::LtEq => ContinuousInterval {
+                        lo: f64::NEG_INFINITY,
+                        hi: v,
+                        lo_inc: false,
+                        hi_inc: true,
+                    },
+                    Operator::Gt => ContinuousInterval {
+                        lo: v,
+                        hi: f64::INFINITY,
+                        lo_inc: false,
+                        hi_inc: false,
+                    },
+                    Operator::GtEq => ContinuousInterval {
+                        lo: v,
+                        hi: f64::INFINITY,
+                        lo_inc: true,
+                        hi_inc: false,
+                    },
+                    _ => return None,
+                };
+                Some(unclipped.intersect(domain).into_iter().collect())
+            }
+            _ => None,
+        }
+    }
+
+    fn normalize_continuous_intervals(
+        mut intervals: Vec<ContinuousInterval>,
+    ) -> Vec<ContinuousInterval> {
+        intervals.retain(|iv| iv.is_non_empty());
+        intervals.sort_by(|a, b| {
+            a.lo.total_cmp(&b.lo)
+                .then_with(|| b.lo_inc.cmp(&a.lo_inc))
+                .then_with(|| a.hi.total_cmp(&b.hi))
+                .then_with(|| b.hi_inc.cmp(&a.hi_inc))
+        });
+        let mut merged: Vec<ContinuousInterval> = Vec::with_capacity(intervals.len());
+        for iv in intervals {
+            if let Some(last) = merged.last_mut()
+                && (iv.lo < last.hi
+                    || ((iv.lo - last.hi).abs() == 0.0 && (last.hi_inc || iv.lo_inc)))
+            {
+                if (iv.lo - last.lo).abs() == 0.0 {
+                    last.lo_inc |= iv.lo_inc;
+                }
+                if iv.hi > last.hi {
+                    last.hi = iv.hi;
+                    last.hi_inc = iv.hi_inc;
+                } else if (iv.hi - last.hi).abs() == 0.0 {
+                    last.hi_inc |= iv.hi_inc;
+                }
+                continue;
+            }
+            merged.push(iv);
+        }
+        merged
+    }
+
+    fn extract_col_op_lit(bin: &BinaryExpr) -> Option<(&Column, Operator, &Literal)> {
+        if let (Some(c), Some(l)) = (
             bin.left().downcast_ref::<Column>(),
             bin.right().downcast_ref::<Literal>(),
         ) {
-            (c, l)
+            Some((c, *bin.op(), l))
         } else if let (Some(l), Some(c)) = (
             bin.left().downcast_ref::<Literal>(),
             bin.right().downcast_ref::<Column>(),
         ) {
-            // Flip operator direction if needed.
-            // For Eq it's symmetric; for inequalities we can invert.
             let flipped_op = match bin.op() {
                 Operator::Lt => Operator::Gt,
                 Operator::LtEq => Operator::GtEq,
@@ -866,86 +1442,397 @@ impl GraphBuilder {
                 Operator::Eq => Operator::Eq,
                 _ => return None,
             };
-            let tmp = BinaryExpr::new(
-                Arc::new(Column::new(c.name(), c.index())),
-                flipped_op,
-                Arc::new(Literal::new(l.value().clone())),
-            );
-            return Self::estimate_binary_selectivity_from_stats(&tmp, schema, input_stats);
+            Some((c, flipped_op, l))
         } else {
-            return None;
-        };
+            None
+        }
+    }
 
-        let col_idx = schema.index_of(col.name()).ok()?;
+    fn scalar_to_discrete_i128(val: &datafusion::common::ScalarValue) -> Option<i128> {
+        use datafusion::common::ScalarValue;
+        match val {
+            ScalarValue::Int8(Some(v)) => Some(i128::from(*v)),
+            ScalarValue::Int16(Some(v)) => Some(i128::from(*v)),
+            ScalarValue::Int32(Some(v)) => Some(i128::from(*v)),
+            ScalarValue::Int64(Some(v)) => Some(i128::from(*v)),
+            ScalarValue::UInt8(Some(v)) => Some(i128::from(*v)),
+            ScalarValue::UInt16(Some(v)) => Some(i128::from(*v)),
+            ScalarValue::UInt32(Some(v)) => Some(i128::from(*v)),
+            ScalarValue::UInt64(Some(v)) => Some(i128::from(*v)),
+            ScalarValue::Date32(Some(v)) => Some(i128::from(*v)),
+            ScalarValue::Decimal128(Some(v), _, 0) => Some(*v),
+            _ => None,
+        }
+    }
+
+    fn scalar_to_continuous_f64(val: &datafusion::common::ScalarValue) -> Option<f64> {
+        use datafusion::common::ScalarValue;
+        // Reject unscaled decimal ticks whose magnitude exceeds `2^53`, where `i128 -> f64`
+        // rounding can collapse distinct bounds into an empty/zero-span interval.
+        const MAX_EXACT_F64_INT: i128 = 1_i128 << 53;
+        match val {
+            ScalarValue::Decimal128(Some(v), _, scale) if *scale != 0 => {
+                if v.abs() > MAX_EXACT_F64_INT {
+                    return None;
+                }
+                Some(*v as f64)
+            }
+            ScalarValue::Float32(Some(v)) => {
+                let f = f64::from(*v);
+                f.is_finite().then_some(f)
+            }
+            ScalarValue::Float64(Some(v)) => v.is_finite().then_some(*v),
+            _ => None,
+        }
+    }
+
+    fn scalar_domain_bounds(
+        min: &datafusion::common::ScalarValue,
+        max: &datafusion::common::ScalarValue,
+    ) -> Option<ScalarDomainBounds> {
+        use datafusion::common::ScalarValue;
+        if let (ScalarValue::Decimal128(_, p1, s1), ScalarValue::Decimal128(_, p2, s2)) = (min, max)
+            && (p1 != p2 || s1 != s2)
+        {
+            return None;
+        }
+        if min.data_type() != max.data_type() {
+            return None;
+        }
+        if let (Some(lo), Some(hi)) = (
+            Self::scalar_to_discrete_i128(min),
+            Self::scalar_to_discrete_i128(max),
+        ) {
+            if lo > hi {
+                return None;
+            }
+            let _ = hi.abs_diff(lo).checked_add(1)?;
+            return Some(ScalarDomainBounds::Discrete(lo, hi));
+        }
+        if let (Some(lo), Some(hi)) = (
+            Self::scalar_to_continuous_f64(min),
+            Self::scalar_to_continuous_f64(max),
+        ) {
+            if lo > hi || !(hi - lo).is_finite() {
+                return None;
+            }
+            return Some(ScalarDomainBounds::Continuous(lo, hi));
+        }
+        None
+    }
+
+    fn estimate_in_list_selectivity_from_stats(
+        in_list: &InListExpr,
+        schema: &datafusion::arrow::datatypes::SchemaRef,
+        input_stats: &datafusion::common::Statistics,
+    ) -> Option<f64> {
+        let col = in_list.expr().downcast_ref::<Column>()?;
+        let col_idx = col.index();
+        if col_idx >= schema.fields().len() {
+            return None;
+        }
         let stats = input_stats.column_statistics.get(col_idx)?;
 
-        // Prefer distinct_count for equality predicates.
-        if bin.op() == &Operator::Eq {
-            let ndv = match stats.distinct_count {
-                Precision::Exact(v) => v as f64,
-                Precision::Inexact(v) => v as f64,
-                Precision::Absent => 0.0,
-            };
-            if ndv.is_finite() && ndv > 0.0 {
-                return Some((1.0 / ndv).clamp(0.0, 1.0));
+        if in_list.negated() {
+            let mut has_null = false;
+            for expr in in_list.list() {
+                let lit = expr.downcast_ref::<Literal>()?;
+                if lit.value().is_null() {
+                    has_null = true;
+                }
+            }
+            if has_null {
+                // SQL three-valued logic: `x NOT IN (..., NULL)` never evaluates to TRUE.
+                return Some(0.0);
             }
         }
 
-        // Best-effort range reasoning from min/max for numeric scalars.
-        let (min, max) = match (&stats.min_value, &stats.max_value) {
+        let bounds = match (&stats.min_value, &stats.max_value) {
+            (Precision::Exact(min), Precision::Exact(max))
+            | (Precision::Inexact(min), Precision::Inexact(max))
+            | (Precision::Exact(min), Precision::Inexact(max))
+            | (Precision::Inexact(min), Precision::Exact(max))
+                if !min.is_null() && !max.is_null() && min <= max =>
+            {
+                Some((min, max))
+            }
+            _ => None,
+        };
+
+        let ndv = match stats.distinct_count {
+            Precision::Exact(v) | Precision::Inexact(v) => v as f64,
+            Precision::Absent => 0.0,
+        };
+        let has_ndv = ndv.is_finite() && ndv > 0.0;
+        let discrete_width = if has_ndv {
+            None
+        } else {
+            let (min_val, max_val) = bounds?;
+            let ScalarDomainBounds::Discrete(min_i, max_i) =
+                Self::scalar_domain_bounds(min_val, max_val)?
+            else {
+                return None;
+            };
+            let width_u128 = max_i.abs_diff(min_i).checked_add(1)?;
+            Some(width_u128 as f64)
+        };
+
+        let mut non_null_literals = HashSet::with_capacity(in_list.list().len());
+        for expr in in_list.list() {
+            let lit = expr.downcast_ref::<Literal>()?;
+            let val = lit.value();
+            if !val.is_null() {
+                if let Some((min_val, max_val)) = bounds {
+                    if val.data_type() != min_val.data_type() {
+                        return None;
+                    }
+                    if val < min_val || val > max_val {
+                        continue;
+                    }
+                }
+                non_null_literals.insert(val);
+            }
+        }
+
+        if has_ndv {
+            let match_frac = (non_null_literals.len() as f64 / ndv).clamp(0.0, 1.0);
+            let sel = if in_list.negated() {
+                1.0 - match_frac
+            } else {
+                match_frac
+            };
+            return Some(sel.clamp(0.0, 1.0));
+        }
+
+        let width = discrete_width?;
+        if !width.is_finite() || width <= 0.0 {
+            return None;
+        }
+        let match_frac = (non_null_literals.len() as f64 / width).clamp(0.0, 1.0);
+        let sel = if in_list.negated() {
+            1.0 - match_frac
+        } else {
+            match_frac
+        };
+        Some(sel.clamp(0.0, 1.0))
+    }
+
+    fn estimate_binary_selectivity_from_stats(
+        bin: &BinaryExpr,
+        schema: &datafusion::arrow::datatypes::SchemaRef,
+        input_stats: &datafusion::common::Statistics,
+    ) -> Option<f64> {
+        let (col, op, lit) = Self::extract_col_op_lit(bin)?;
+        let col_idx = col.index();
+        if col_idx >= schema.fields().len() {
+            return None;
+        }
+        let stats = input_stats.column_statistics.get(col_idx)?;
+
+        let ndv_sel = match stats.distinct_count {
+            Precision::Exact(v) | Precision::Inexact(v) if v > 0 => {
+                let ndv = v as f64;
+                ndv.is_finite().then(|| (1.0 / ndv).clamp(0.0, 1.0))
+            }
+            _ => None,
+        };
+
+        // Best-effort range reasoning from min/max for numeric/decimal/date scalars.
+        let (min_val, max_val) = match (&stats.min_value, &stats.max_value) {
             (Precision::Exact(min), Precision::Exact(max))
             | (Precision::Inexact(min), Precision::Inexact(max))
             | (Precision::Exact(min), Precision::Inexact(max))
             | (Precision::Inexact(min), Precision::Exact(max)) => (min, max),
-            _ => return None,
-        };
-
-        // Only implement a small int range model.
-        let (min, max, v) = match (min, max, lit.value()) {
-            (
-                ScalarValue::Int32(Some(min)),
-                ScalarValue::Int32(Some(max)),
-                ScalarValue::Int32(Some(v)),
-            ) => (*min as f64, *max as f64, *v as f64),
-            (
-                ScalarValue::Int64(Some(min)),
-                ScalarValue::Int64(Some(max)),
-                ScalarValue::Int64(Some(v)),
-            ) => (*min as f64, *max as f64, *v as f64),
-            (
-                ScalarValue::UInt32(Some(min)),
-                ScalarValue::UInt32(Some(max)),
-                ScalarValue::UInt32(Some(v)),
-            ) => (*min as f64, *max as f64, *v as f64),
-            (
-                ScalarValue::UInt64(Some(min)),
-                ScalarValue::UInt64(Some(max)),
-                ScalarValue::UInt64(Some(v)),
-            ) => (*min as f64, *max as f64, *v as f64),
-            _ => return None,
-        };
-
-        if !(min.is_finite() && max.is_finite() && v.is_finite()) || max < min {
-            return None;
-        }
-
-        let width = (max - min + 1.0).max(1.0);
-        let frac = match bin.op() {
-            Operator::Eq => {
-                if v < min || v > max {
-                    0.0
-                } else {
-                    1.0 / width
-                }
+            _ => {
+                return if op == Operator::Eq { ndv_sel } else { None };
             }
-            Operator::Lt => ((v - min) / width).clamp(0.0, 1.0),
-            Operator::LtEq => (((v - min) + 1.0) / width).clamp(0.0, 1.0),
-            Operator::Gt => ((max - v) / width).clamp(0.0, 1.0),
-            Operator::GtEq => (((max - v) + 1.0) / width).clamp(0.0, 1.0),
-            _ => return None,
+        };
+        if lit.value().data_type() != min_val.data_type() {
+            return if op == Operator::Eq { ndv_sel } else { None };
+        }
+        let Some(domain_bounds) = Self::scalar_domain_bounds(min_val, max_val) else {
+            // Non-numeric types or extreme non-finite spans still check out-of-bounds equality
+            // before using `distinct_count`.
+            if op == Operator::Eq {
+                if !min_val.is_null()
+                    && !max_val.is_null()
+                    && min_val <= max_val
+                    && (lit.value() < min_val || lit.value() > max_val)
+                {
+                    return Some(0.0);
+                }
+                return ndv_sel;
+            }
+            return None;
         };
 
-        Some(frac.clamp(0.0, 1.0))
+        match domain_bounds {
+            ScalarDomainBounds::Discrete(min_i, max_i) => {
+                let v = Self::scalar_to_discrete_i128(lit.value())?;
+                if op == Operator::Eq {
+                    if v < min_i || v > max_i {
+                        return Some(0.0);
+                    }
+                    if let Some(sel) = ndv_sel {
+                        return Some(sel);
+                    }
+                }
+                let width = max_i.abs_diff(min_i).checked_add(1)? as f64;
+                if !width.is_finite() || width <= 0.0 {
+                    return None;
+                }
+                let frac = match op {
+                    Operator::Eq => 1.0 / width,
+                    Operator::Lt => {
+                        if v <= min_i {
+                            0.0
+                        } else if v > max_i {
+                            1.0
+                        } else {
+                            let raw = (v.abs_diff(min_i) as f64 / width).clamp(0.0, 1.0);
+                            if let Some(sel) = ndv_sel {
+                                raw.max(sel)
+                            } else {
+                                raw
+                            }
+                        }
+                    }
+                    Operator::LtEq => {
+                        if v < min_i {
+                            0.0
+                        } else if v >= max_i {
+                            1.0
+                        } else {
+                            let count = v.abs_diff(min_i).checked_add(1)? as f64;
+                            let raw = (count / width).clamp(0.0, 1.0);
+                            if let Some(sel) = ndv_sel {
+                                raw.max(sel)
+                            } else {
+                                raw
+                            }
+                        }
+                    }
+                    Operator::Gt => {
+                        if v >= max_i {
+                            0.0
+                        } else if v < min_i {
+                            1.0
+                        } else {
+                            let raw = (max_i.abs_diff(v) as f64 / width).clamp(0.0, 1.0);
+                            if let Some(sel) = ndv_sel {
+                                raw.max(sel)
+                            } else {
+                                raw
+                            }
+                        }
+                    }
+                    Operator::GtEq => {
+                        if v > max_i {
+                            0.0
+                        } else if v <= min_i {
+                            1.0
+                        } else {
+                            let count = max_i.abs_diff(v).checked_add(1)? as f64;
+                            let raw = (count / width).clamp(0.0, 1.0);
+                            if let Some(sel) = ndv_sel {
+                                raw.max(sel)
+                            } else {
+                                raw
+                            }
+                        }
+                    }
+                    _ => return None,
+                };
+                frac.is_finite().then(|| frac.clamp(0.0, 1.0))
+            }
+            ScalarDomainBounds::Continuous(min, max) => {
+                let v = Self::scalar_to_continuous_f64(lit.value())?;
+                if op == Operator::Eq {
+                    if v < min || v > max {
+                        return Some(0.0);
+                    }
+                    return ndv_sel;
+                }
+                let span = max - min;
+                if !span.is_finite() {
+                    return None;
+                }
+                if span <= 0.0 {
+                    return match op {
+                        Operator::LtEq | Operator::GtEq if (v - min).abs() == 0.0 => Some(1.0),
+                        Operator::Lt => Some(if min < v { 1.0 } else { 0.0 }),
+                        Operator::LtEq => Some(if min <= v { 1.0 } else { 0.0 }),
+                        Operator::Gt => Some(if min > v { 1.0 } else { 0.0 }),
+                        Operator::GtEq => Some(if min >= v { 1.0 } else { 0.0 }),
+                        _ => None,
+                    };
+                }
+                let frac = match op {
+                    Operator::Lt => {
+                        if v <= min {
+                            0.0
+                        } else if v >= max {
+                            1.0
+                        } else {
+                            let raw = ((v - min) / span).clamp(0.0, 1.0);
+                            if let Some(sel) = ndv_sel {
+                                raw.max(sel)
+                            } else {
+                                raw
+                            }
+                        }
+                    }
+                    Operator::LtEq => {
+                        if v < min {
+                            0.0
+                        } else if (v - min).abs() == 0.0 {
+                            return ndv_sel;
+                        } else if v >= max {
+                            1.0
+                        } else {
+                            let raw = ((v - min) / span).clamp(0.0, 1.0);
+                            if let Some(sel) = ndv_sel {
+                                raw.max(sel)
+                            } else {
+                                raw
+                            }
+                        }
+                    }
+                    Operator::Gt => {
+                        if v >= max {
+                            0.0
+                        } else if v <= min {
+                            1.0
+                        } else {
+                            let raw = ((max - v) / span).clamp(0.0, 1.0);
+                            if let Some(sel) = ndv_sel {
+                                raw.max(sel)
+                            } else {
+                                raw
+                            }
+                        }
+                    }
+                    Operator::GtEq => {
+                        if v > max {
+                            0.0
+                        } else if (v - max).abs() == 0.0 {
+                            return ndv_sel;
+                        } else if v <= min {
+                            1.0
+                        } else {
+                            let raw = ((max - v) / span).clamp(0.0, 1.0);
+                            if let Some(sel) = ndv_sel {
+                                raw.max(sel)
+                            } else {
+                                raw
+                            }
+                        }
+                    }
+                    _ => return None,
+                };
+                frac.is_finite().then(|| frac.clamp(0.0, 1.0))
+            }
+        }
     }
 
     /// Helper function to resolve an expression to the set of relation IDs it references.
@@ -985,7 +1872,8 @@ impl GraphBuilder {
 }
 
 fn overall_statistics(plan: &dyn ExecutionPlan) -> Result<datafusion::common::Statistics> {
-    let stats = StatisticsContext::new().compute(plan, &StatisticsArgs::new())?;
+    let stats = StatisticsContext::new_with_registry(crate::sail_statistics_registry())
+        .compute(plan, &StatisticsArgs::new())?;
     Ok(Arc::unwrap_or_clone(stats))
 }
 
@@ -2123,6 +3011,702 @@ mod tests {
 
         // Silence unused-import warning from LexOrdering/PhysicalSortExpr in newer datafusion
         let _ = std::marker::PhantomData::<(LexOrdering, PhysicalSortExpr)>;
+        Ok(())
+    }
+
+    #[test]
+    fn test_filter_selectivity_decimal_compound_ranges_and_in_list() -> Result<()> {
+        let builder = GraphBuilder::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("profit", DataType::Decimal128(7, 2), true),
+            Field::new("price", DataType::Decimal128(7, 2), true),
+            Field::new("year", DataType::Int32, true),
+            Field::new("state", DataType::Utf8View, true),
+        ]));
+
+        let mut stats = datafusion::common::Statistics::new_unknown(&schema);
+        // profit in [-10000.00, 10000.00] -> unscaled [-1_000_000, 1_000_000] (width = 2_000_001)
+        stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Decimal128(Some(-1_000_000), 7, 2));
+        stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Decimal128(Some(1_000_000), 7, 2));
+        // price in [0.00, 300.00] -> unscaled [0, 30_000] (width = 30_001)
+        stats.column_statistics[1].min_value =
+            Precision::Exact(ScalarValue::Decimal128(Some(0), 7, 2));
+        stats.column_statistics[1].max_value =
+            Precision::Exact(ScalarValue::Decimal128(Some(30_000), 7, 2));
+        // year in [1900, 2100] (width = 201)
+        stats.column_statistics[2].min_value = Precision::Exact(ScalarValue::Int32(Some(1900)));
+        stats.column_statistics[2].max_value = Precision::Exact(ScalarValue::Int32(Some(2100)));
+        // state NDV = 50
+        stats.column_statistics[3].distinct_count = Precision::Exact(50);
+
+        let dec_between = |col_name: &str, col_idx: usize, lo: i128, hi: i128| {
+            let c: Arc<dyn PhysicalExpr> = Arc::new(Column::new(col_name, col_idx));
+            let ge: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                Arc::clone(&c),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Decimal128(Some(lo), 7, 2))),
+            ));
+            let le: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                c,
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Decimal128(Some(hi), 7, 2))),
+            ));
+            Arc::new(BinaryExpr::new(ge, Operator::And, le)) as Arc<dyn PhysicalExpr>
+        };
+
+        // Q85 profit filter: [100, 200] OR [150, 300] OR [50, 250] => merged [50.00, 300.00]
+        // (25,001 / 2,000,001 ~= 0.0125, NOT 0.20 fallback and NOT ~0.58 naive independent AND/OR).
+        let profit_or: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                dec_between("profit", 0, 10_000, 20_000),
+                Operator::Or,
+                dec_between("profit", 0, 15_000, 30_000),
+            )),
+            Operator::Or,
+            dec_between("profit", 0, 5_000, 25_000),
+        ));
+        let profit_sel = builder.estimate_filter_selectivity(&profit_or, &schema, &stats, 20);
+        let expected_profit = 25_000.0 / 2_000_000.0;
+        assert!(
+            (profit_sel - expected_profit).abs() < 1e-6,
+            "profit_sel={profit_sel}, expected={expected_profit}"
+        );
+
+        // Combined with price ([100, 150] OR [50, 100] OR [150, 200] => [50.00, 200.00] => 15,000 / 30,000)
+        let price_or: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                dec_between("price", 1, 10_000, 15_000),
+                Operator::Or,
+                dec_between("price", 1, 5_000, 10_000),
+            )),
+            Operator::Or,
+            dec_between("price", 1, 15_000, 20_000),
+        ));
+        let ws_pred: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(profit_or, Operator::And, price_or));
+        let ws_sel = builder.estimate_filter_selectivity(&ws_pred, &schema, &stats, 20);
+        let expected_ws = expected_profit * (15_000.0 / 30_000.0);
+        assert!(
+            (ws_sel - expected_ws).abs() < 1e-6,
+            "ws_sel={ws_sel}, expected={expected_ws}"
+        );
+
+        // InListExpr with distinct_count (9 states out of 50 => 0.18)
+        let states = ["SC", "IN", "VA", "WA", "KS", "KY", "SD", "WI", "NE"]
+            .into_iter()
+            .map(|s| {
+                Arc::new(Literal::new(ScalarValue::Utf8View(Some(s.to_string()))))
+                    as Arc<dyn PhysicalExpr>
+            })
+            .collect();
+        let in_list = datafusion::physical_expr::expressions::in_list(
+            Arc::new(Column::new("state", 3)),
+            states,
+            &false,
+            &schema,
+        )?;
+        let in_sel = builder.estimate_filter_selectivity(&in_list, &schema, &stats, 20);
+        assert!((in_sel - 0.18).abs() < 1e-9, "in_sel={in_sel}");
+
+        // Partial conjunction: `year = 2001` (1/201) AND unknown `state` (when NDV is cleared)
+        // preserves `1/201 * 0.20` instead of discarding `1/201`.
+        stats.column_statistics[3].distinct_count = Precision::Absent;
+        let year_eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("year", 2)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(2001)))),
+        ));
+        let partial_and: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(year_eq, Operator::And, in_list));
+        let partial_sel = builder.estimate_filter_selectivity(&partial_and, &schema, &stats, 20);
+        let expected_partial = (1.0 / 201.0) * 0.20;
+        assert!(
+            (partial_sel - expected_partial).abs() < 1e-9,
+            "partial_sel={partial_sel}, expected={expected_partial}"
+        );
+
+        // Floating-point compound equality (`f = 1.0 AND f >= 0.0`) must NOT collapse to 0.0
+        // zero-width interval; it must use distinct_count (or fallback when absent).
+        let float_schema = Arc::new(Schema::new(vec![
+            Field::new("f", DataType::Float64, true),
+            Field::new("k", DataType::Int32, true),
+        ]));
+        let mut float_stats = datafusion::common::Statistics::new_unknown(&float_schema);
+        float_stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Float64(Some(0.0)));
+        float_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Float64(Some(10.0)));
+        float_stats.column_statistics[0].distinct_count = Precision::Exact(5);
+        float_stats.column_statistics[1].distinct_count = Precision::Exact(10);
+
+        let float_compound: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::Eq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(0.0)))),
+            )),
+        ));
+        let float_sel =
+            builder.estimate_filter_selectivity(&float_compound, &float_schema, &float_stats, 20);
+        assert!(
+            (float_sel - 0.2).abs() < 1e-9,
+            "float_sel={float_sel}, expected=0.2"
+        );
+
+        // `k NOT IN (1, NULL)` must evaluate to 0.0 selectivity under SQL three-valued logic.
+        let not_in_with_null = datafusion::physical_expr::expressions::in_list(
+            Arc::new(Column::new("k", 1)),
+            vec![
+                Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+                Arc::new(Literal::new(ScalarValue::Int32(None))),
+            ],
+            &true,
+            &float_schema,
+        )?;
+        let not_in_null_sel =
+            builder.estimate_filter_selectivity(&not_in_with_null, &float_schema, &float_stats, 20);
+        assert_eq!(not_in_null_sel, 0.0);
+
+        // Duplicate non-null literals in `k NOT IN (1, 1, 2)` deduplicate to 2 out of NDV=10 => 0.8.
+        let not_in_dups = datafusion::physical_expr::expressions::in_list(
+            Arc::new(Column::new("k", 1)),
+            vec![
+                Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+                Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+                Arc::new(Literal::new(ScalarValue::Int32(Some(2)))),
+            ],
+            &true,
+            &float_schema,
+        )?;
+        let not_in_dups_sel =
+            builder.estimate_filter_selectivity(&not_in_dups, &float_schema, &float_stats, 20);
+        assert!(
+            (not_in_dups_sel - 0.8).abs() < 1e-9,
+            "not_in_dups_sel={not_in_dups_sel}"
+        );
+
+        // Sparse discrete column (`min = 0, max = 1_000_000_000, distinct_count = 2`):
+        // `k = 0 AND k >= 0` must preserve `1 / NDV = 0.5` rather than `1 / 1_000_000_001`.
+        float_stats.column_statistics[1].min_value = Precision::Exact(ScalarValue::Int32(Some(0)));
+        float_stats.column_statistics[1].max_value =
+            Precision::Exact(ScalarValue::Int32(Some(1_000_000_000)));
+        float_stats.column_statistics[1].distinct_count = Precision::Exact(2);
+        let sparse_compound: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("k", 1)),
+                Operator::Eq,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(0)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("k", 1)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(0)))),
+            )),
+        ));
+        let sparse_sel =
+            builder.estimate_filter_selectivity(&sparse_compound, &float_schema, &float_stats, 20);
+        assert!(
+            (sparse_sel - 0.5).abs() < 1e-9,
+            "sparse_sel={sparse_sel}, expected=0.5"
+        );
+
+        // Intersected inequalities forming a singleton (`f >= 1.0 AND f <= 1.0` on [0, 10]) and
+        // inclusive endpoint predicates (`f <= 0.0`, `f >= 10.0`) must not collapse to 0.0.
+        let float_singleton_and: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+        ));
+        let singleton_sel = builder.estimate_filter_selectivity(
+            &float_singleton_and,
+            &float_schema,
+            &float_stats,
+            20,
+        );
+        assert!(singleton_sel > 0.0, "singleton_sel={singleton_sel}");
+
+        let float_le_min: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("f", 0)),
+            Operator::LtEq,
+            Arc::new(Literal::new(ScalarValue::Float64(Some(0.0)))),
+        ));
+        let float_ge_max: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("f", 0)),
+            Operator::GtEq,
+            Arc::new(Literal::new(ScalarValue::Float64(Some(10.0)))),
+        ));
+        assert!(
+            (builder.estimate_filter_selectivity(&float_le_min, &float_schema, &float_stats, 20)
+                - 0.2)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (builder.estimate_filter_selectivity(&float_ge_max, &float_schema, &float_stats, 20)
+                - 0.2)
+                .abs()
+                < 1e-9
+        );
+
+        // Out-of-bounds literals in `NOT IN` (`k NOT IN (101..110)` when `k` is in [1, 10], NDV=10)
+        // must be excluded before computing match fraction, yielding selectivity 1.0 instead of 0.0.
+        float_stats.column_statistics[1].min_value = Precision::Exact(ScalarValue::Int32(Some(1)));
+        float_stats.column_statistics[1].max_value = Precision::Exact(ScalarValue::Int32(Some(10)));
+        float_stats.column_statistics[1].distinct_count = Precision::Exact(10);
+        let out_of_range_not_in = datafusion::physical_expr::expressions::in_list(
+            Arc::new(Column::new("k", 1)),
+            (101..=110)
+                .map(|v| {
+                    Arc::new(Literal::new(ScalarValue::Int32(Some(v)))) as Arc<dyn PhysicalExpr>
+                })
+                .collect(),
+            &true,
+            &float_schema,
+        )?;
+        let oor_sel = builder.estimate_filter_selectivity(
+            &out_of_range_not_in,
+            &float_schema,
+            &float_stats,
+            20,
+        );
+        assert!((oor_sel - 1.0).abs() < 1e-9, "oor_sel={oor_sel}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_projection_and_projected_filter_leaves_remap_column_statistics() -> Result<()> {
+        use datafusion::common::NullEquality;
+        use datafusion::physical_plan::Partitioning;
+        use datafusion::physical_plan::joins::PartitionMode;
+        use sail_physical_plan::shared_cte::SharedCte;
+
+        use crate::join_reorder::cardinality_estimator::CardinalityEstimator;
+        use crate::join_reorder::join_set::JoinSet;
+
+        // Base table schema: (year [1900..2100], id [1..1_000_000]), 1,000,000 rows, absent NDV.
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new("year", DataType::Int32, false),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        let mut base_stats = datafusion::common::Statistics::new_unknown(&base_schema);
+        base_stats.num_rows = Precision::Exact(1_000_000);
+        base_stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Int32(Some(1900)));
+        base_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Int32(Some(2100)));
+        base_stats.column_statistics[1].min_value = Precision::Exact(ScalarValue::Int32(Some(1)));
+        base_stats.column_statistics[1].max_value =
+            Precision::Exact(ScalarValue::Int32(Some(1_000_000)));
+
+        let make_base = |cte_id: usize| -> Arc<dyn ExecutionPlan> {
+            let cte = SharedCte::new(
+                cte_id,
+                format!("base_{cte_id}"),
+                Partitioning::UnknownPartitioning(1),
+            );
+            Arc::new(SharedCteScanExec::new(
+                Arc::new(cte),
+                Arc::clone(&base_schema),
+                &base_stats,
+                None,
+            ))
+        };
+
+        // Right-hand join table: (id [1..1_000_000]), 1,000,000 rows, absent NDV.
+        let right_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let mut right_stats = datafusion::common::Statistics::new_unknown(&right_schema);
+        right_stats.num_rows = Precision::Exact(1_000_000);
+        right_stats.column_statistics[0].min_value = Precision::Exact(ScalarValue::Int32(Some(1)));
+        right_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Int32(Some(1_000_000)));
+        let make_right = |cte_id: usize| -> Arc<dyn ExecutionPlan> {
+            let cte = SharedCte::new(
+                cte_id,
+                format!("right_{cte_id}"),
+                Partitioning::UnknownPartitioning(1),
+            );
+            Arc::new(SharedCteScanExec::new(
+                Arc::new(cte),
+                Arc::clone(&right_schema),
+                &right_stats,
+                None,
+            ))
+        };
+
+        // Case 1: Non-trivial ProjectionExec projecting `(id@1, year@0 + 1)`.
+        // Output column 0 is `id` ([1..1_000_000]), NOT `year` ([1900..2100]).
+        let year_plus_one: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("year", 0)),
+            Operator::Plus,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+        ));
+        let proj_leaf: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            vec![
+                ProjectionExpr::new(Arc::new(Column::new("id", 1)), "id".to_string()),
+                ProjectionExpr::new(year_plus_one, "next_year".to_string()),
+            ],
+            make_base(1),
+        )?);
+        let join1: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            proj_leaf,
+            make_right(2),
+            vec![(
+                Arc::new(Column::new("id", 0)),
+                Arc::new(Column::new("id", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Auto,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let (graph1, _) = GraphBuilder::default()
+            .build(join1)?
+            .ok_or_else(|| DataFusionError::Internal("expected reorderable graph".to_string()))?;
+        let mut est1 = CardinalityEstimator::new(graph1);
+        let card1 = est1.estimate_cardinality(JoinSet::from_iter([0, 1])?)?;
+        // TDom(id) = 1,000,000 => 1e12 / 1e6 = 1,000,000 (would be ~4.975e9 if year's 201 leaked).
+        assert!((card1 - 1_000_000.0).abs() < 1e-3, "card1={card1}");
+
+        // Case 2: FilterExec (`year@0 = 2000`) with embedded projection `Some(vec![1])` outputting `[id]`.
+        let year_eq_2000: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("year", 0)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(2000)))),
+        ));
+        let filter_leaf: Arc<dyn ExecutionPlan> = Arc::new(
+            datafusion::physical_plan::filter::FilterExecBuilder::new(year_eq_2000, make_base(3))
+                .apply_projection(Some(vec![1]))?
+                .build()?,
+        );
+        let join2: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            filter_leaf,
+            make_right(4),
+            vec![(
+                Arc::new(Column::new("id", 0)),
+                Arc::new(Column::new("id", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Auto,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let (graph2, _) = GraphBuilder::default()
+            .build(join2)?
+            .ok_or_else(|| DataFusionError::Internal("expected reorderable graph".to_string()))?;
+        let mut est2 = CardinalityEstimator::new(graph2);
+        let card2 = est2.estimate_cardinality(JoinSet::from_iter([0, 1])?)?;
+        let expected_filtered = 1_000_000.0 / 201.0;
+        assert!(
+            (card2 - expected_filtered).abs() < 1e-3,
+            "card2={card2}, expected={expected_filtered}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_duplicate_field_names_and_sparse_endpoint_ranges_in_filter_selectivity() -> Result<()> {
+        let builder = GraphBuilder::default();
+
+        // Physical schema with duplicate field names `"k"` (e.g. post-join boundary leaf):
+        // - slot 0: k in [1, 10], NDV = 10
+        // - slot 1: k in [100, 199], NDV = 100
+        let dup_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("k", DataType::Int32, false),
+        ]));
+        let mut dup_stats = datafusion::common::Statistics::new_unknown(&dup_schema);
+        dup_stats.column_statistics[0].min_value = Precision::Exact(ScalarValue::Int32(Some(1)));
+        dup_stats.column_statistics[0].max_value = Precision::Exact(ScalarValue::Int32(Some(10)));
+        dup_stats.column_statistics[0].distinct_count = Precision::Exact(10);
+        dup_stats.column_statistics[1].min_value = Precision::Exact(ScalarValue::Int32(Some(100)));
+        dup_stats.column_statistics[1].max_value = Precision::Exact(ScalarValue::Int32(Some(199)));
+        dup_stats.column_statistics[1].distinct_count = Precision::Exact(100);
+
+        // Compound range on slot 1 (`k@1 >= 120 AND k@1 <= 139` => 20 / 100 = 0.20, NOT 0.0 from slot 0).
+        let range_slot1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("k", 1)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(120)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("k", 1)),
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(139)))),
+            )),
+        ));
+        let range_sel =
+            builder.estimate_filter_selectivity(&range_slot1, &dup_schema, &dup_stats, 20);
+        assert!((range_sel - 0.20).abs() < 1e-9, "range_sel={range_sel}");
+
+        // IN-list on slot 1 (`k@1 IN (120, 130)` => 2 / 100 = 0.02, NOT 0.0 from slot 0).
+        let in_slot1 = datafusion::physical_expr::expressions::in_list(
+            Arc::new(Column::new("k", 1)),
+            vec![
+                Arc::new(Literal::new(ScalarValue::Int32(Some(120)))),
+                Arc::new(Literal::new(ScalarValue::Int32(Some(130)))),
+            ],
+            &false,
+            &dup_schema,
+        )?;
+        let in_sel = builder.estimate_filter_selectivity(&in_slot1, &dup_schema, &dup_stats, 20);
+        assert!((in_sel - 0.02).abs() < 1e-9, "in_sel={in_sel}");
+
+        // Binary equality on slot 1 (`k@1 = 120` => 1 / 100 = 0.01, NOT 0.0 from slot 0).
+        let eq_slot1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 1)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(120)))),
+        ));
+        let eq_sel = builder.estimate_filter_selectivity(&eq_slot1, &dup_schema, &dup_stats, 20);
+        assert!((eq_sel - 0.01).abs() < 1e-9, "eq_sel={eq_sel}");
+
+        // Sparse range regression: values {0, 1_000_000_000} with NDV = 2.
+        // Both `k <= 1` and `k >= 0 AND k <= 1` cover the known endpoint 0 and must estimate 0.5
+        // rather than collapsing to ~2e-9.
+        let sparse_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let mut sparse_stats = datafusion::common::Statistics::new_unknown(&sparse_schema);
+        sparse_stats.column_statistics[0].min_value = Precision::Exact(ScalarValue::Int32(Some(0)));
+        sparse_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Int32(Some(1_000_000_000)));
+        sparse_stats.column_statistics[0].distinct_count = Precision::Exact(2);
+
+        let k_le_1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 0)),
+            Operator::LtEq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+        ));
+        let k_ge_0: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 0)),
+            Operator::GtEq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(0)))),
+        ));
+        let k_between_0_1: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(k_ge_0, Operator::And, Arc::clone(&k_le_1)));
+
+        let sel_single =
+            builder.estimate_filter_selectivity(&k_le_1, &sparse_schema, &sparse_stats, 20);
+        let sel_compound =
+            builder.estimate_filter_selectivity(&k_between_0_1, &sparse_schema, &sparse_stats, 20);
+        assert!((sel_single - 0.5).abs() < 1e-9, "sel_single={sel_single}");
+        assert!(
+            (sel_compound - 0.5).abs() < 1e-9,
+            "sel_compound={sel_compound}"
+        );
+
+        // Continuous strict-inequality endpoint regression: Float64 bounds [0.0, 1e9], NDV = 2.
+        // `f > 0.0 AND f <= 1.0` excludes `0.0` (open lower bound), so it must NOT trigger the
+        // `1 / NDV = 0.5` endpoint floor (`~1e-9`), whereas `f >= 0.0 AND f <= 1.0` includes `0.0`
+        // (`0.5`), and `f > 1.0 AND f <= 1.0` is empty (`0.0`).
+        let sparse_f_schema =
+            Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, false)]));
+        let mut sparse_f_stats = datafusion::common::Statistics::new_unknown(&sparse_f_schema);
+        sparse_f_stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Float64(Some(0.0)));
+        sparse_f_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Float64(Some(1_000_000_000.0)));
+        sparse_f_stats.column_statistics[0].distinct_count = Precision::Exact(2);
+
+        let f_gt_0_le_1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::Gt,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(0.0)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+        ));
+        let f_ge_0_le_1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(0.0)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+        ));
+        let f_empty: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::Gt,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1.0)))),
+            )),
+        ));
+
+        let sel_open = builder.estimate_filter_selectivity(
+            &f_gt_0_le_1,
+            &sparse_f_schema,
+            &sparse_f_stats,
+            20,
+        );
+        let sel_closed = builder.estimate_filter_selectivity(
+            &f_ge_0_le_1,
+            &sparse_f_schema,
+            &sparse_f_stats,
+            20,
+        );
+        let sel_empty =
+            builder.estimate_filter_selectivity(&f_empty, &sparse_f_schema, &sparse_f_stats, 20);
+        assert!(
+            (sel_open - 1e-9).abs() < 1e-12,
+            "sel_open={sel_open}, expected=1e-9"
+        );
+        assert!(
+            (sel_closed - 0.5).abs() < 1e-9,
+            "sel_closed={sel_closed}, expected=0.5"
+        );
+        assert_eq!(sel_empty, 0.0);
+
+        // Large 64-bit discrete precision regression (>= 2^53 where f64 loses unit precision):
+        // Int64 min = max = 9007199254740992 (2^53), absent NDV:
+        // `k > 2^53 AND k <= 2^53` must evaluate to exact 0.0 (not 1.0), and `k < 2^53 + 1` to 1.0.
+        let big_int: i64 = 1_i64 << 53;
+        let i64_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let mut i64_stats = datafusion::common::Statistics::new_unknown(&i64_schema);
+        i64_stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Int64(Some(big_int)));
+        i64_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Int64(Some(big_int)));
+
+        let big_empty: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("k", 0)),
+                Operator::Gt,
+                Arc::new(Literal::new(ScalarValue::Int64(Some(big_int)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("k", 0)),
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Int64(Some(big_int)))),
+            )),
+        ));
+        let big_lt_next: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 0)),
+            Operator::Lt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(big_int + 1)))),
+        ));
+        assert_eq!(
+            builder.estimate_filter_selectivity(&big_empty, &i64_schema, &i64_stats, 20),
+            0.0
+        );
+        assert_eq!(
+            builder.estimate_filter_selectivity(&big_lt_next, &i64_schema, &i64_stats, 20),
+            1.0
+        );
+
+        // Extreme finite Float64 span overflow regression (`[-1e308, 1e308]` overflows `max - min`
+        // to `+inf`): full-domain `f >= -1e308 AND f <= 1e308` and single comparisons must stay
+        // finite and positive rather than producing `0.0` or `NaN`.
+        let mut huge_f_stats = datafusion::common::Statistics::new_unknown(&sparse_f_schema);
+        huge_f_stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Float64(Some(-1e308)));
+        huge_f_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Float64(Some(1e308)));
+        let huge_full_range: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(-1e308)))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("f", 0)),
+                Operator::LtEq,
+                Arc::new(Literal::new(ScalarValue::Float64(Some(1e308)))),
+            )),
+        ));
+        let huge_single_cmp: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("f", 0)),
+            Operator::LtEq,
+            Arc::new(Literal::new(ScalarValue::Float64(Some(0.0)))),
+        ));
+        let huge_full_sel = builder.estimate_filter_selectivity(
+            &huge_full_range,
+            &sparse_f_schema,
+            &huge_f_stats,
+            20,
+        );
+        let huge_single_sel = builder.estimate_filter_selectivity(
+            &huge_single_cmp,
+            &sparse_f_schema,
+            &huge_f_stats,
+            20,
+        );
+        assert!(
+            huge_full_sel.is_finite() && huge_full_sel > 0.0,
+            "huge_full_sel={huge_full_sel}"
+        );
+        assert!(
+            huge_single_sel.is_finite() && huge_single_sel > 0.0,
+            "huge_single_sel={huge_single_sel}"
+        );
+
+        // Lossy fractional Decimal128 (> 2^53 unscaled ticks) regression:
+        // Decimal128(18, 2) bounds 90071992547409.92..90071992547409.93 must not collapse to the
+        // same f64 and turn `x > 90071992547409.92` into selectivity 0.0.
+        let dec_big_schema = Arc::new(Schema::new(vec![Field::new(
+            "d",
+            DataType::Decimal128(18, 2),
+            false,
+        )]));
+        let mut dec_big_stats = datafusion::common::Statistics::new_unknown(&dec_big_schema);
+        let dec_lo: i128 = 1_i128 << 53;
+        let dec_hi: i128 = dec_lo + 1;
+        dec_big_stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Decimal128(Some(dec_lo), 18, 2));
+        dec_big_stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Decimal128(Some(dec_hi), 18, 2));
+        let dec_gt_lo: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("d", 0)),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Decimal128(Some(dec_lo), 18, 2))),
+        ));
+        let dec_big_sel =
+            builder.estimate_filter_selectivity(&dec_gt_lo, &dec_big_schema, &dec_big_stats, 20);
+        assert!(
+            dec_big_sel.is_finite() && dec_big_sel > 0.0,
+            "dec_big_sel={dec_big_sel}"
+        );
+
         Ok(())
     }
 }

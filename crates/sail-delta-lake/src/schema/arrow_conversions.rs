@@ -13,10 +13,14 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::error::ArrowError;
 use itertools::Itertools;
 use parquet_variant_compute::VariantType;
+use sail_common::spec::{
+    SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY, SPARK_METADATA_JSON_KEY,
+};
 use sail_common_datafusion::variant::{is_marked_variant_storage_type, variant_metadata_field};
 
 use crate::spec::schema::{
-    ArrayType, DataType, MapType, MetadataValue, PrimitiveType, StructField, StructType,
+    ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, PrimitiveType, StructField,
+    StructType,
 };
 
 // ── Delta → Arrow ────────────────────────────────────────────────────────────
@@ -32,15 +36,25 @@ impl TryFrom<&StructType> for ArrowSchema {
 impl TryFrom<&StructField> for ArrowField {
     type Error = ArrowError;
     fn try_from(f: &StructField) -> Result<Self, ArrowError> {
-        let mut metadata = f
-            .metadata()
-            .iter()
-            .map(|(key, val)| match val {
-                MetadataValue::String(val) => Ok((key.clone(), val.clone())),
-                _ => Ok((key.clone(), serde_json::to_string(val)?)),
-            })
-            .collect::<Result<HashMap<_, _>, serde_json::Error>>()
-            .map_err(|err| ArrowError::JsonError(err.to_string()))?;
+        let mut metadata = HashMap::new();
+        let mut spark_metadata = serde_json::Map::new();
+        for (key, val) in f.metadata() {
+            let string_val = match val {
+                MetadataValue::String(s) => s.clone(),
+                _ => serde_json::to_string(val)
+                    .map_err(|err| ArrowError::JsonError(err.to_string()))?,
+            };
+            metadata.insert(key.clone(), string_val);
+            if !is_delta_internal_field_metadata_key(key) {
+                spark_metadata.insert(key.clone(), metadata_value_to_json(val));
+            }
+        }
+        if !spark_metadata.is_empty() && !metadata.contains_key(SPARK_METADATA_JSON_KEY) {
+            metadata.insert(
+                SPARK_METADATA_JSON_KEY.to_string(),
+                serde_json::Value::Object(spark_metadata).to_string(),
+            );
+        }
         if matches!(f.data_type(), DataType::Variant(_)) {
             metadata.insert(
                 EXTENSION_TYPE_NAME_KEY.to_string(),
@@ -54,6 +68,32 @@ impl TryFrom<&StructField> for ArrowField {
             f.is_nullable(),
         )
         .with_metadata(metadata))
+    }
+}
+
+fn is_delta_internal_field_metadata_key(key: &str) -> bool {
+    key == SPARK_METADATA_JSON_KEY
+        || key == SAIL_SPARK_UDT_METADATA_KEY
+        || key == SAIL_SPARK_INTERVAL_METADATA_KEY
+        || key == ColumnMetadataKey::ColumnMappingId.as_ref()
+        || key == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref()
+        || key == ColumnMetadataKey::GenerationExpression.as_ref()
+        || key == ColumnMetadataKey::CurrentDefault.as_ref()
+        || key == ColumnMetadataKey::IdentityStart.as_ref()
+        || key == ColumnMetadataKey::IdentityStep.as_ref()
+        || key == ColumnMetadataKey::IdentityHighWaterMark.as_ref()
+        || key == ColumnMetadataKey::IdentityAllowExplicitInsert.as_ref()
+        || key == ColumnMetadataKey::TypeChanges.as_ref()
+        || key == ColumnMetadataKey::Invariants.as_ref()
+        || key == ColumnMetadataKey::ParquetFieldId.as_ref()
+}
+
+fn metadata_value_to_json(value: &MetadataValue) -> serde_json::Value {
+    match value {
+        MetadataValue::Number(n) => serde_json::Value::Number((*n).into()),
+        MetadataValue::String(s) => serde_json::Value::String(s.clone()),
+        MetadataValue::Boolean(b) => serde_json::Value::Bool(*b),
+        MetadataValue::Other(v) => v.clone(),
     }
 }
 
@@ -177,21 +217,62 @@ impl TryFrom<&ArrowField> for StructField {
         } else {
             DataType::try_from(arrow_field.data_type())?
         };
+        let mut metadata = HashMap::new();
+        if let Some(spark_json) = arrow_field.metadata().get(SPARK_METADATA_JSON_KEY) {
+            let parsed = serde_json::from_str::<serde_json::Value>(spark_json).map_err(|e| {
+                ArrowError::JsonError(format!(
+                    "{SPARK_METADATA_JSON_KEY} contains invalid JSON: {e}"
+                ))
+            })?;
+            let serde_json::Value::Object(entries) = parsed else {
+                return Err(ArrowError::SchemaError(format!(
+                    "{SPARK_METADATA_JSON_KEY} must contain a JSON object, got {parsed:?}"
+                )));
+            };
+            for (k, v) in entries {
+                let value = if k == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref() {
+                    match v {
+                        serde_json::Value::String(s) => MetadataValue::String(s),
+                        other => MetadataValue::String(other.to_string()),
+                    }
+                } else {
+                    json_to_metadata_value(v)
+                };
+                metadata.insert(k, value);
+            }
+        }
+        for (k, v) in arrow_field.metadata() {
+            if k == SPARK_METADATA_JSON_KEY
+                || (is_variant
+                    && (k == EXTENSION_TYPE_NAME_KEY || k == EXTENSION_TYPE_METADATA_KEY))
+            {
+                continue;
+            }
+            let value = if k == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref() {
+                MetadataValue::String(v.clone())
+            } else {
+                parse_metadata_value(v)
+            };
+            metadata.entry(k.clone()).or_insert(value);
+        }
         Ok(StructField::new(
             arrow_field.name().clone(),
             data_type,
             arrow_field.is_nullable(),
         )
-        .with_metadata(
-            arrow_field
-                .metadata()
-                .iter()
-                .filter(|(k, _)| {
-                    !(is_variant
-                        && (*k == EXTENSION_TYPE_NAME_KEY || *k == EXTENSION_TYPE_METADATA_KEY))
-                })
-                .map(|(k, v)| (k.clone(), parse_metadata_value(v))),
-        ))
+        .with_metadata(metadata))
+    }
+}
+
+fn json_to_metadata_value(value: serde_json::Value) -> MetadataValue {
+    match value {
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .map(MetadataValue::Number)
+            .unwrap_or_else(|| MetadataValue::Other(serde_json::Value::Number(n))),
+        serde_json::Value::Bool(b) => MetadataValue::Boolean(b),
+        serde_json::Value::String(s) => MetadataValue::String(s),
+        other => MetadataValue::Other(other),
     }
 }
 
@@ -249,13 +330,16 @@ impl TryFrom<&ArrowDataType> for DataType {
             | ArrowDataType::FixedSizeBinary(_)
             | ArrowDataType::LargeBinary
             | ArrowDataType::BinaryView => Ok(DataType::BINARY),
-            ArrowDataType::Decimal128(p, s) => {
-                if *s < 0 {
-                    return Err(ArrowError::SchemaError(
+            ArrowDataType::Decimal32(p, s)
+            | ArrowDataType::Decimal64(p, s)
+            | ArrowDataType::Decimal128(p, s)
+            | ArrowDataType::Decimal256(p, s) => {
+                let scale = u8::try_from(*s).map_err(|_| {
+                    ArrowError::SchemaError(
                         "Negative scales are not supported in Delta".to_string(),
-                    ));
-                }
-                DataType::decimal(*p, *s as u8)
+                    )
+                })?;
+                DataType::decimal(*p, scale)
                     .map_err(|e| ArrowError::from_external_error(Box::new(e)))
             }
             ArrowDataType::Date32 | ArrowDataType::Date64 => Ok(DataType::DATE),
@@ -279,15 +363,20 @@ impl TryFrom<&ArrowDataType> for DataType {
             )
             .into()),
             ArrowDataType::Map(field, _) => {
-                if let ArrowDataType::Struct(struct_fields) = field.data_type() {
-                    let key_type = StructField::try_from(struct_fields[0].as_ref())?.data_type;
-                    let value_type = StructField::try_from(struct_fields[1].as_ref())?.data_type;
-                    Ok(MapType::new(key_type, value_type, struct_fields[1].is_nullable()).into())
-                } else {
-                    Err(ArrowError::SchemaError(
+                let ArrowDataType::Struct(struct_fields) = field.data_type() else {
+                    return Err(ArrowError::SchemaError(
                         "DataType::Map should contain a struct field child".to_string(),
-                    ))
-                }
+                    ));
+                };
+                let [key_field, value_field] = struct_fields.as_ref() else {
+                    return Err(ArrowError::SchemaError(format!(
+                        "DataType::Map struct field child should contain exactly 2 fields, got {}",
+                        struct_fields.len()
+                    )));
+                };
+                let key_type = StructField::try_from(key_field.as_ref())?.data_type;
+                let value_type = StructField::try_from(value_field.as_ref())?.data_type;
+                Ok(MapType::new(key_type, value_type, value_field.is_nullable()).into())
             }
             ArrowDataType::Dictionary(_, value_type) => {
                 Ok(DataType::try_from(value_type.as_ref())?)
@@ -488,6 +577,92 @@ mod tests {
             ));
         };
         assert_eq!(value.extension_type_name(), Some(VariantType::NAME));
+        Ok(())
+    }
+
+    #[test]
+    fn test_invalid_arrow_decimals_unreachable_in_pyarrow() {
+        // PyArrow refuses to construct precision-0 decimals and Decimal128 with precision > 38.
+        for arrow_type in [
+            ArrowDataType::Decimal32(0, 0),
+            ArrowDataType::Decimal128(0, 0),
+            ArrowDataType::Decimal128(39, 2),
+        ] {
+            assert!(
+                DataType::try_from(&arrow_type).is_err(),
+                "expected error for {arrow_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_arrow_field_flattens_spark_metadata_json() -> Result<(), ArrowError> {
+        let empty_meta_field = ArrowField::new("extra", ArrowDataType::Utf8, true).with_metadata(
+            HashMap::from([(SPARK_METADATA_JSON_KEY.to_string(), "{}".to_string())]),
+        );
+        let delta_field = StructField::try_from(&empty_meta_field)?;
+        assert!(delta_field.metadata().is_empty());
+
+        let rich_meta_field =
+            ArrowField::new("v", ArrowDataType::Utf8, true).with_metadata(HashMap::from([
+                (
+                    SPARK_METADATA_JSON_KEY.to_string(),
+                    r#"{"comment":"note","num":7,"flag":true}"#.to_string(),
+                ),
+                (SAIL_SPARK_UDT_METADATA_KEY.to_string(), "udt".to_string()),
+                (
+                    SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                    "interval".to_string(),
+                ),
+                (
+                    ColumnMetadataKey::ColumnMappingPhysicalName
+                        .as_ref()
+                        .to_string(),
+                    "col-1".to_string(),
+                ),
+            ]));
+        let delta_field = StructField::try_from(&rich_meta_field)?;
+        assert!(!delta_field.metadata().contains_key(SPARK_METADATA_JSON_KEY));
+        assert_eq!(
+            delta_field.metadata().get(SAIL_SPARK_UDT_METADATA_KEY),
+            Some(&MetadataValue::String("udt".to_string()))
+        );
+        assert_eq!(
+            delta_field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY),
+            Some(&MetadataValue::String("interval".to_string()))
+        );
+        assert_eq!(
+            delta_field.metadata().get("comment"),
+            Some(&MetadataValue::String("note".to_string()))
+        );
+        assert_eq!(
+            delta_field.metadata().get("num"),
+            Some(&MetadataValue::Number(7))
+        );
+        assert_eq!(
+            delta_field.metadata().get("flag"),
+            Some(&MetadataValue::Boolean(true))
+        );
+        assert_eq!(
+            delta_field
+                .metadata()
+                .get(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref()),
+            Some(&MetadataValue::String("col-1".to_string()))
+        );
+
+        // Round-trip back to Arrow reconstructs SPARK::metadata::json for user metadata
+        // while excluding internal Delta column-mapping keys.
+        let roundtrip_arrow = ArrowField::try_from(&delta_field)?;
+        let spark_json = roundtrip_arrow
+            .metadata()
+            .get(SPARK_METADATA_JSON_KEY)
+            .ok_or_else(|| ArrowError::SchemaError("missing SPARK::metadata::json".to_string()))?;
+        let parsed: serde_json::Value =
+            serde_json::from_str(spark_json).map_err(|e| ArrowError::JsonError(e.to_string()))?;
+        assert_eq!(
+            parsed,
+            serde_json::json!({"comment": "note", "num": 7, "flag": true})
+        );
         Ok(())
     }
 }

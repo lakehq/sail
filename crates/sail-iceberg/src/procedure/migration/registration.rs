@@ -23,7 +23,7 @@ pub(super) struct Import {
     pub output_schema: SchemaRef,
 }
 
-pub(super) async fn import(ctx: &TaskContext, mut request: Import) -> Result<RecordBatch> {
+pub(super) async fn import(ctx: &Arc<TaskContext>, mut request: Import) -> Result<RecordBatch> {
     let manager = ctx.extension::<CatalogManager>()?;
     request.options.mode = CreateTableMode::Create;
     manager
@@ -114,7 +114,7 @@ pub(super) async fn import(ctx: &TaskContext, mut request: Import) -> Result<Rec
 }
 
 async fn register(
-    ctx: &TaskContext,
+    ctx: &Arc<TaskContext>,
     manager: &CatalogManager,
     source: &[String],
     request: &mut Import,
@@ -129,16 +129,31 @@ async fn register(
         Err(CatalogError::NotFound(_, _)) => {}
         Err(error) => return Err(catalog_error(error)),
     }
-    let (store, prepared) = prepare_import(
-        ctx,
-        &request.url,
-        &request.metadata,
-        source,
-        request.parallelism,
-        request.ignore_missing,
-        request.output_schema.clone(),
-    )
-    .await?;
+    let (store, prepared) = {
+        let ctx = Arc::clone(ctx);
+        let url = request.url.clone();
+        let metadata = request.metadata.clone();
+        let source = source.to_vec();
+        let parallelism = request.parallelism;
+        let ignore_missing = request.ignore_missing;
+        let output_schema = request.output_schema.clone();
+        ctx.runtime_handle()
+            .compute()
+            .run(async move {
+                prepare_import(
+                    &ctx,
+                    &url,
+                    &metadata,
+                    &source,
+                    parallelism,
+                    ignore_missing,
+                    output_schema,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))??
+    };
     apply_snapshot_actions(&mut request.metadata, &prepared.updates)?;
     let batch = prepared.output;
     ensure_new_table_location(&store, &request.url).await?;
@@ -148,7 +163,7 @@ async fn register(
         0,
         MetadataFileStyle::Unique,
     )?;
-    let mut cleanup = stage_import_metadata(&store, &publication, &prepared.manifests).await?;
+    let mut cleanup = stage_import_metadata(&store, &publication, &prepared.staged_files).await?;
     let mut options = request.options.clone();
     options.properties = request
         .metadata

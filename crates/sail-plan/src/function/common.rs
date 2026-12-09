@@ -363,7 +363,7 @@ impl WinFunctionBuilder {
 
     pub fn unknown(name: &str) -> WinFunction {
         let name = name.to_string();
-        Arc::new(move |_| Err(PlanError::todo(format!("unknown window function: {name}"))))
+        Arc::new(move |_| Err(PlanError::todo(format!("window function: {name}"))))
     }
 }
 

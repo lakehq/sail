@@ -300,6 +300,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after restore_predicate_subquery_cast_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_predicate_subquery:
     SAME TEXT AS ABOVE
 
@@ -588,6 +591,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -1555,6 +1561,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       DeltaCommitExec(table_path=file://<tmp>/merge_explain_codegen/)
@@ -1922,6 +1931,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -2483,14 +2495,6 @@ data:
     placement=Driver
     DeltaCommitExec(table_path=file://<tmp>/merge_explain_codegen/)
       StageInputExec: input=0, partitioning=UnknownPartitioning(1)
-
-    === stage 24 ===
-    inputs=[StageInput(stage=23, mode=Forward)]
-    mode=Pipelined
-    partitions=1
-    distribution=RoundRobinBatch(channels=1)
-    placement=Worker
-    StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_explain_extended_does_not_include_mergecardinalitycheck_when_source_is_grouped_by_join_keys"
 data:
@@ -2690,44 +2694,44 @@ data:
                                 AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[]
                                   ProjectionExec: expr=[column1@0 as #2]
                                     DataSourceExec: partitions=1, partition_sizes=[1]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__sail_file_path@0, __sail_file_path@2)], projection=[id@1, value@2, __sail_operation_type@4, __sail_merge_source_metric@5]
+              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(__sail_file_path@2, __sail_file_path@0)], projection=[id@0, value@1, __sail_operation_type@3, __sail_merge_source_metric@4]
                 CoalescePartitionsExec
-                  AggregateExec: mode=FinalPartitioned, gby=[__sail_file_path@0 as __sail_file_path], aggr=[]
-                    RepartitionExec: partitioning=Hash([__sail_file_path@0], 4), input_partitions=4
-                      AggregateExec: mode=Partial, gby=[__sail_file_path@0 as __sail_file_path], aggr=[]
-                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                          HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__sail_src_id@0, id@0), (__sail_src_id@0, id@0)], projection=[__sail_file_path@1]
-                            CoalescePartitionsExec
-                              ProjectionExec: expr=[#2@0 as __sail_src_id]
-                                AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[]
+                  UnionExec
+                    ProjectionExec: expr=[CASE WHEN __common_expr_1@0 THEN __sail_src_id@6 ELSE id@3 END as id, CASE WHEN __common_expr_2@1 THEN __sail_src_value@7 WHEN __common_expr_1@0 THEN __sail_src_value@7 ELSE value@4 END as value, __sail_file_path@5 as __sail_file_path, CASE WHEN __common_expr_2@1 THEN 6 WHEN __common_expr_1@0 THEN 3 WHEN __common_expr_3@2 THEN 4 ELSE 0 END as __sail_operation_type, NULL as __sail_merge_source_metric]
+                      ProjectionExec: expr=[(__common_expr_4@0 AND __sail_merge_source_row_present@7 IS NOT NULL) IS NOT DISTINCT FROM true as __common_expr_1, (__sail_merge_target_row_present@4 IS NOT NULL AND __sail_merge_source_row_present@7 IS NOT NULL) IS NOT DISTINCT FROM true as __common_expr_2, __common_expr_4@0 as __common_expr_3, id@1 as id, value@2 as value, __sail_file_path@3 as __sail_file_path, __sail_src_id@5 as __sail_src_id, __sail_src_value@6 as __sail_src_value]
+                        ProjectionExec: expr=[__sail_merge_target_row_present@3 IS NULL as __common_expr_4, id@0 as id, value@1 as value, __sail_file_path@2 as __sail_file_path, __sail_merge_target_row_present@3 as __sail_merge_target_row_present, __sail_src_id@4 as __sail_src_id, __sail_src_value@5 as __sail_src_value, __sail_merge_source_row_present@6 as __sail_merge_source_row_present]
+                          FilterExec: __sail_merge_target_row_present@3 IS NOT NULL OR __sail_merge_target_row_present@3 IS NULL AND __sail_merge_source_row_present@6 IS NOT NULL
+                            HashJoinExec: mode=CollectLeft, join_type=Full, on=[(id@0, __sail_src_id@0)]
+                              DataSourceExec: file_groups={1 group: [[<tmp>/merge_cardinality_skip/part-<id>.snappy.parquet]]}, projection=[id, value, __sail_file_path, true as __sail_merge_target_row_present], file_type=parquet
+                              ProjectionExec: expr=[#2@0 as __sail_src_id, max(src.#3)@1 as __sail_src_value, true as __sail_merge_source_row_present]
+                                AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[max(src.#3)]
                                   RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
-                                    AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[]
-                                      ProjectionExec: expr=[column1@0 as #2]
+                                    AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[max(src.#3)]
+                                      ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
                                         DataSourceExec: partitions=1, partition_sizes=[1]
-                            DataSourceExec: file_groups={1 group: [[<tmp>/merge_cardinality_skip/part-<id>.snappy.parquet]]}, projection=[id, __sail_file_path], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                UnionExec
-                  ProjectionExec: expr=[CASE WHEN __common_expr_1@0 THEN __sail_src_id@6 ELSE id@3 END as id, CASE WHEN __common_expr_2@1 THEN __sail_src_value@7 WHEN __common_expr_1@0 THEN __sail_src_value@7 ELSE value@4 END as value, __sail_file_path@5 as __sail_file_path, CASE WHEN __common_expr_2@1 THEN 6 WHEN __common_expr_1@0 THEN 3 WHEN __common_expr_3@2 THEN 4 ELSE 0 END as __sail_operation_type, NULL as __sail_merge_source_metric]
-                    ProjectionExec: expr=[(__common_expr_4@0 AND __sail_merge_source_row_present@7 IS NOT NULL) IS NOT DISTINCT FROM true as __common_expr_1, (__sail_merge_target_row_present@4 IS NOT NULL AND __sail_merge_source_row_present@7 IS NOT NULL) IS NOT DISTINCT FROM true as __common_expr_2, __common_expr_4@0 as __common_expr_3, id@1 as id, value@2 as value, __sail_file_path@3 as __sail_file_path, __sail_src_id@5 as __sail_src_id, __sail_src_value@6 as __sail_src_value]
-                      ProjectionExec: expr=[__sail_merge_target_row_present@3 IS NULL as __common_expr_4, id@0 as id, value@1 as value, __sail_file_path@2 as __sail_file_path, __sail_merge_target_row_present@3 as __sail_merge_target_row_present, __sail_src_id@4 as __sail_src_id, __sail_src_value@5 as __sail_src_value, __sail_merge_source_row_present@6 as __sail_merge_source_row_present]
-                        FilterExec: __sail_merge_target_row_present@3 IS NOT NULL OR __sail_merge_target_row_present@3 IS NULL AND __sail_merge_source_row_present@6 IS NOT NULL
-                          HashJoinExec: mode=CollectLeft, join_type=Full, on=[(id@0, __sail_src_id@0)]
-                            DataSourceExec: file_groups={1 group: [[<tmp>/merge_cardinality_skip/part-<id>.snappy.parquet]]}, projection=[id, value, __sail_file_path, true as __sail_merge_target_row_present], file_type=parquet
-                            ProjectionExec: expr=[#2@0 as __sail_src_id, max(src.#3)@1 as __sail_src_value, true as __sail_merge_source_row_present]
-                              AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[max(src.#3)]
+                    ProjectionExec: expr=[NULL as id, NULL as value, NULL as __sail_file_path, 9 as __sail_operation_type, CAST(__sail_merge_source_metric@0 AS Int64;N) as __sail_merge_source_metric]
+                      AggregateExec: mode=Final, gby=[], aggr=[count(1) as __sail_merge_source_metric]
+                        CoalescePartitionsExec
+                          AggregateExec: mode=Partial, gby=[], aggr=[count(1) as __sail_merge_source_metric]
+                            ProjectionExec: expr=[]
+                              AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[]
                                 RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
-                                  AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[max(src.#3)]
-                                    ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+                                  AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[]
+                                    ProjectionExec: expr=[column1@0 as #2]
                                       DataSourceExec: partitions=1, partition_sizes=[1]
-                  ProjectionExec: expr=[NULL as id, NULL as value, NULL as __sail_file_path, 9 as __sail_operation_type, CAST(__sail_merge_source_metric@0 AS Int64;N) as __sail_merge_source_metric]
-                    AggregateExec: mode=Final, gby=[], aggr=[count(1) as __sail_merge_source_metric]
-                      CoalescePartitionsExec
-                        AggregateExec: mode=Partial, gby=[], aggr=[count(1) as __sail_merge_source_metric]
-                          ProjectionExec: expr=[]
-                            AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[]
-                              RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
-                                AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[]
-                                  ProjectionExec: expr=[column1@0 as #2]
-                                    DataSourceExec: partitions=1, partition_sizes=[1]
+                AggregateExec: mode=FinalPartitioned, gby=[__sail_file_path@0 as __sail_file_path], aggr=[]
+                  RepartitionExec: partitioning=Hash([__sail_file_path@0], 4), input_partitions=4
+                    AggregateExec: mode=Partial, gby=[__sail_file_path@0 as __sail_file_path], aggr=[]
+                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                        HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__sail_src_id@0, id@0), (__sail_src_id@0, id@0)], projection=[__sail_file_path@1]
+                          CoalescePartitionsExec
+                            ProjectionExec: expr=[#2@0 as __sail_src_id]
+                              AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[]
+                                RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
+                                  AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[]
+                                    ProjectionExec: expr=[column1@0 as #2]
+                                      DataSourceExec: partitions=1, partition_sizes=[1]
+                          DataSourceExec: file_groups={1 group: [[<tmp>/merge_cardinality_skip/part-<id>.snappy.parquet]]}, projection=[id, __sail_file_path], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
           DeltaRemoveActionsExec
             CoalescePartitionsExec
               DeltaDiscoveryExec(table_path=file://<tmp>/merge_cardinality_skip/)

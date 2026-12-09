@@ -130,3 +130,44 @@ pub async fn create_spark_session_manager_with_factory(
     )
     .await?)
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::{Arc, OnceLock};
+
+    use sail_common::config::AppConfig;
+    use sail_common::runtime::{RuntimeHandle, RuntimeManager};
+    use sail_telemetry::telemetry::init_telemetry;
+    use sail_telemetry::{ResourceKind, ResourceOptions};
+
+    /// Returns the configuration and the runtime for a test that creates sessions with a session
+    /// manager. The session manager needs telemetry, which a process can only initialize once, so
+    /// every such test in the process shares them.
+    pub(crate) fn test_runtime() -> Result<(Arc<AppConfig>, RuntimeHandle), String> {
+        static RUNTIME: OnceLock<Result<(Arc<AppConfig>, RuntimeManager), String>> =
+            OnceLock::new();
+        let (config, runtime) = RUNTIME
+            .get_or_init(|| {
+                let config = Arc::new(AppConfig::load().map_err(|e| e.to_string())?);
+                let runtime =
+                    RuntimeManager::try_new(&config.runtime).map_err(|e| e.to_string())?;
+                runtime
+                    .handle()
+                    .primary()
+                    .block_on(async {
+                        init_telemetry(
+                            &config.telemetry,
+                            &config.catalog.system,
+                            ResourceOptions {
+                                kind: ResourceKind::Server,
+                            },
+                        )
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok((config, runtime))
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok((config.clone(), runtime.handle()))
+    }
+}

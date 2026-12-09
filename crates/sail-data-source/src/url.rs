@@ -440,12 +440,15 @@ struct ParsedInputPath {
 }
 
 impl ParsedInputPath {
-    fn new(path: &str, urls: Vec<GlobUrl>) -> Self {
+    fn new(path: &str, urls: Vec<GlobUrl>, syntax: ReadPathSyntax) -> Self {
         // Spark classifies the qualified path before globStatus expands it. A brace
         // expression can expand entirely into literals, including just one literal.
         Self {
             urls,
-            is_glob: path.contains(HADOOP_GLOB_CHARS),
+            is_glob: !matches!(
+                syntax,
+                ReadPathSyntax::UrlLiteral | ReadPathSyntax::HadoopLiteral
+            ) && path.contains(HADOOP_GLOB_CHARS),
         }
     }
 }
@@ -453,6 +456,7 @@ impl ParsedInputPath {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadPathSyntax {
     UrlGlob,
+    UrlLiteral,
     HadoopGlob,
     HadoopLiteral,
 }
@@ -478,11 +482,23 @@ impl GlobUrl {
             return Self::parse_file_path(s, syntax);
         }
         // Hadoop also accepts file:/absolute/path without an authority.
-        if syntax != ReadPathSyntax::UrlGlob
-            && let Some(path) = hadoop_local_uri_path(s)
-        {
-            return Self::parse_file_path(path, syntax);
-        }
+        let rewritten;
+        let s = match syntax {
+            ReadPathSyntax::HadoopGlob | ReadPathSyntax::HadoopLiteral => {
+                if let Some(path) = hadoop_local_uri_path(s) {
+                    return Self::parse_file_path(path, syntax);
+                }
+                s
+            }
+            ReadPathSyntax::UrlLiteral => match hadoop_local_uri_path(s) {
+                Some(path) => {
+                    rewritten = format!("file://{path}");
+                    rewritten.as_str()
+                }
+                None => s,
+            },
+            ReadPathSyntax::UrlGlob => s,
+        };
         let url = RawGlobUrl::parser()
             .parse(s)
             .into_result()
@@ -512,12 +528,17 @@ impl GlobUrl {
                     return plan_err!("base URL: {s}");
                 };
                 // Hadoop Path(String) treats percent signs as literal path characters.
-                // HTTP URLs continue to use URL escapes, queries, and fragments.
+                // HTTP URLs and normalized catalog URLs continue to use URL escapes.
                 let uri_escapes =
-                    syntax == ReadPathSyntax::UrlGlob || matches!(url.scheme(), "http" | "https");
+                    matches!(syntax, ReadPathSyntax::UrlGlob | ReadPathSyntax::UrlLiteral)
+                        || matches!(url.scheme(), "http" | "https");
                 // Hadoop Path collapses consecutive separators in the path component.
                 let mut collapsed;
-                let path = if syntax != ReadPathSyntax::UrlGlob && path.contains("//") {
+                let path = if matches!(
+                    syntax,
+                    ReadPathSyntax::HadoopGlob | ReadPathSyntax::HadoopLiteral
+                ) && path.contains("//")
+                {
                     collapsed = String::with_capacity(path.len());
                     for c in path.chars() {
                         if c != '/' || !collapsed.ends_with('/') {
@@ -548,7 +569,7 @@ impl GlobUrl {
                         Self::new(url, suffix)
                     })
                     .collect();
-                Ok(ParsedInputPath::new(path, urls))
+                Ok(ParsedInputPath::new(path, urls, syntax))
             }
             RawGlobUrl::RelativePath(x) => Self::parse_file_path(x, syntax),
         }
@@ -583,7 +604,7 @@ impl GlobUrl {
                 Ok(Self::new(url, suffix))
             })
             .collect::<Result<_>>()?;
-        Ok(ParsedInputPath::new(path, urls))
+        Ok(ParsedInputPath::new(path, urls, syntax))
     }
 
     fn parse_glob_path(
@@ -591,7 +612,10 @@ impl GlobUrl {
         syntax: ReadPathSyntax,
         uri: bool,
     ) -> Result<Vec<(String, Option<Pattern>)>> {
-        if syntax == ReadPathSyntax::HadoopLiteral {
+        if matches!(
+            syntax,
+            ReadPathSyntax::HadoopLiteral | ReadPathSyntax::UrlLiteral
+        ) {
             return Ok(vec![(path.to_owned(), None)]);
         }
         let patterns = parse_glob_pattern(path, syntax)?;
@@ -786,14 +810,31 @@ pub(crate) async fn resolve_read_urls(
     paths: Vec<String>,
     expand_input_globs: bool,
 ) -> Result<Vec<Vec<ListingTableUrl>>> {
+    let syntax = if expand_input_globs {
+        ReadPathSyntax::HadoopGlob
+    } else {
+        ReadPathSyntax::UrlGlob
+    };
+    resolve_read_urls_with_syntax(ctx, paths, expand_input_globs, syntax).await
+}
+
+pub(crate) async fn resolve_catalog_read_urls(
+    ctx: &dyn Session,
+    paths: Vec<String>,
+    expand_input_globs: bool,
+) -> Result<Vec<Vec<ListingTableUrl>>> {
+    resolve_read_urls_with_syntax(ctx, paths, expand_input_globs, ReadPathSyntax::UrlLiteral).await
+}
+
+async fn resolve_read_urls_with_syntax(
+    ctx: &dyn Session,
+    paths: Vec<String>,
+    expand_input_globs: bool,
+    syntax: ReadPathSyntax,
+) -> Result<Vec<Vec<ListingTableUrl>>> {
     let mut urls = vec![];
     let mut literal_inputs = vec![];
     for path in paths {
-        let syntax = if expand_input_globs {
-            ReadPathSyntax::HadoopGlob
-        } else {
-            ReadPathSyntax::UrlGlob
-        };
         let mut matches = vec![];
         let input = GlobUrl::parse_with_syntax(&path, syntax)?;
         for url in input.urls {
@@ -970,8 +1011,21 @@ fn fill_directory_root_path(mut path: String) -> Result<String> {
 }
 
 pub fn resolve_listing_writer_url(path: String) -> Result<Url> {
+    resolve_listing_writer_url_with_syntax(path, ReadPathSyntax::UrlGlob)
+}
+
+pub fn resolve_catalog_writer_url(path: String) -> Result<Url> {
+    resolve_listing_writer_url_with_syntax(path, ReadPathSyntax::UrlLiteral)
+}
+
+fn resolve_listing_writer_url_with_syntax(path: String, syntax: ReadPathSyntax) -> Result<Url> {
+    let path = match hadoop_local_uri_path(&path) {
+        Some(local) => format!("file://{local}"),
+        None => path,
+    };
     let path = fill_directory_root_path(path)?;
-    let Ok(GlobUrl { mut base, glob }) = GlobUrl::parse(&path)?.one() else {
+    let Ok(GlobUrl { mut base, glob }) = GlobUrl::parse_with_syntax(&path, syntax)?.urls.one()
+    else {
         return plan_err!("exactly one URL should be provided for writing: {path}");
     };
     if glob.is_some() {
@@ -1052,7 +1106,12 @@ pub fn canonical_local_path(url: &Url) -> Result<PathBuf> {
                     canonical.join(suffix)
                 });
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
                 // A dangling link has no physical location to validate.
                 if ancestor.symlink_metadata().is_ok() {
                     return Err(DataFusionError::External(Box::new(error)));
@@ -1507,6 +1566,49 @@ mod tests {
         let url = resolve_table_url("file:/tmp/table%20name".into())?;
         assert_eq!(url, resolve_table_url("file:///tmp/table%20name".into())?);
         assert_eq!(url.as_str(), "file:///tmp/table%20name/");
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_listing_writer_url_matches_normalized_catalog_url() -> Result<()> {
+        let escaped = "file:/tmp/glue%2520dataset";
+        let url = resolve_listing_writer_url(escaped.into())?;
+        assert_eq!(url.as_str(), "file:///tmp/glue%2520dataset/");
+        assert_eq!(url, resolve_table_url(escaped.into())?);
+        assert_eq!(
+            GlobUrl::parse_with_syntax(escaped, ReadPathSyntax::UrlLiteral)?
+                .urls
+                .one()?
+                .base
+                .as_str(),
+            "file:///tmp/glue%2520dataset"
+        );
+
+        let hash_escaped = "file:/tmp/glue%23dataset";
+        let hash_url = resolve_listing_writer_url(hash_escaped.into())?;
+        assert_eq!(hash_url.as_str(), "file:///tmp/glue%23dataset/");
+        assert_eq!(hash_url, resolve_table_url(hash_escaped.into())?);
+        assert_eq!(
+            GlobUrl::parse_with_syntax(hash_escaped, ReadPathSyntax::UrlLiteral)?
+                .urls
+                .one()?
+                .base
+                .as_str(),
+            "file:///tmp/glue%23dataset"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_catalog_writer_url_preserves_literal_braces() -> Result<()> {
+        let path_url = resolve_catalog_writer_url("/tmp/{literal}".into())?;
+        assert_eq!(path_url.as_str(), "file:///tmp/%7Bliteral%7D/");
+
+        let file_url = resolve_catalog_writer_url("file:///tmp/{literal}".into())?;
+        assert_eq!(file_url.as_str(), "file:///tmp/%7Bliteral%7D/");
+
+        let s3_url = resolve_catalog_writer_url("s3://bucket/{literal}".into())?;
+        assert_eq!(s3_url.as_str(), "s3://bucket/%7Bliteral%7D/");
         Ok(())
     }
 

@@ -8,6 +8,7 @@ use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion_expr::LogicalPlan;
 use fancy_regex::Regex;
+use sail_catalog::lakehouse::ResolveLakehouseTableRequest;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
 use sail_common_datafusion::catalog::{LakehouseOperation, TableKind};
@@ -55,16 +56,31 @@ impl PlanResolver<'_> {
                         sort_order: vec![],
                         options: vec![],
                         read_case_sensitive: self.config.case_sensitive,
+                        snapshot_pins: None,
                     },
                 )
                 .await?;
             (properties, false)
         } else {
-            let status = self
-                .ctx
-                .extension::<CatalogManager>()?
-                .get_table_or_view(table.parts())
-                .await?;
+            let table_name: Vec<String> = table.clone().into();
+            let manager = self.ctx.extension::<CatalogManager>()?;
+            // Resolve temporary views first, then load catalog table + lakehouse resolution once.
+            let (status, resolved) = match manager.find_temporary_view(&table_name).await? {
+                Some(view) => (view, None),
+                None => {
+                    manager
+                        .get_catalog_lakehouse_table_or_view(
+                            &table_name,
+                            ResolveLakehouseTableRequest {
+                                catalog_table: table_name.clone(),
+                                operation: LakehouseOperation::Read,
+                                requested_format: None,
+                                options: vec![],
+                            },
+                        )
+                        .await?
+                }
+            };
             let temporary = status.kind.is_temporary();
             let properties = match &status.kind {
                 TableKind::Table {
@@ -76,14 +92,11 @@ impl PlanResolver<'_> {
                     let location = location
                         .clone()
                         .ok_or_else(|| PlanError::invalid("table does not have a location"))?;
-                    let table_name: Vec<String> = table.clone().into();
+                    let resolved = resolved.ok_or_else(|| {
+                        PlanError::internal("catalog table without lakehouse resolution")
+                    })?;
                     let context = self
-                        .resolve_lakehouse_table_context(
-                            &table_name,
-                            LakehouseOperation::Read,
-                            Some(format),
-                            vec![],
-                        )
+                        .begin_resolved_table_access(&resolved, LakehouseOperation::Read)
                         .await?;
                     registry
                         .get_lake_source(format)?
@@ -101,6 +114,7 @@ impl PlanResolver<'_> {
                                     items: properties.clone(),
                                 }],
                                 read_case_sensitive: self.config.case_sensitive,
+                                snapshot_pins: None,
                             },
                         )
                         .await?

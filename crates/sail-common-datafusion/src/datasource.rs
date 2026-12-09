@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -18,10 +20,11 @@ use datafusion_common::{
 use datafusion_expr::expr::Sort;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, TableSource};
+use serde::{Deserialize, Serialize};
 
-use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
+use crate::catalog::{CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext};
 use crate::extension::SessionExtension;
-use crate::lakesource::LakeSource;
+use crate::lakesource::{LakeSource, LakeSourceCreateTableColumn};
 use crate::logical_expr::ExprWithSource;
 
 /// File path metadata column for row-level modifications (MERGE, UPDATE, DELETE).
@@ -187,14 +190,36 @@ pub trait MergeCapableSource: Send + Sync {
     fn with_row_index_column(&self, name: &str) -> Result<Arc<dyn TableSource>>;
 }
 
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct TableDefinitionReplace {
+    pub columns: Vec<LakeSourceCreateTableColumn>,
+    pub comment: Option<String>,
+    pub properties: Vec<(String, String)>,
+    pub partition_by: Vec<CatalogPartitionField>,
+    pub replace_metadata: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_catalog_schema: Option<ExistingCatalogSchema>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd)]
 pub enum SinkMode {
     ReplaceTable(Box<crate::catalog::TableReplacement>),
+    /// Creates a catalog-staged table with the first commit of the write and registers
+    /// it in the catalog after the commit succeeds.
+    CreateStagedTable {
+        info: Box<crate::lakesource::LakeSourceCreateTableInfo>,
+        /// When true (e.g. `SaveMode::Ignore`), concurrent table creation before
+        /// registration is ignored rather than failing with `AlreadyExists`.
+        ignore_if_exists: bool,
+    },
+    ReplaceTableDefinition(Box<TableDefinitionReplace>),
     ErrorIfExists,
     IgnoreIfExists,
     Append,
     Overwrite,
-    OverwriteIf { condition: Box<ExprWithSource> },
+    OverwriteIf {
+        condition: Box<ExprWithSource>,
+    },
     OverwritePartitions,
 }
 
@@ -247,6 +272,56 @@ pub struct SourceInfo {
     /// reconcile a requested schema against files on read (e.g. Parquet); it is
     /// inert for formats that resolve their schema from metadata.
     pub read_case_sensitive: bool,
+    /// The table snapshots that the reads of the statement share, for a read of the data
+    /// of a table.
+    pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
+}
+
+/// Per-statement table snapshot pins, keyed by format-specific key and snapshot types,
+/// so that all reads (and self-reading writes) of a table in one statement share one snapshot.
+#[derive(Debug, Default)]
+pub struct LakeSnapshotPins {
+    snapshots: Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
+}
+
+impl LakeSnapshotPins {
+    /// Returns the pinned snapshot for `key`, if one was recorded in this statement.
+    pub fn get<K, V>(&self, key: &K) -> Result<Option<Arc<V>>>
+    where
+        K: Eq + Hash + Send + Sync + 'static,
+        V: Send + Sync + 'static,
+    {
+        let snapshots = self
+            .snapshots
+            .lock()
+            .map_err(|_| plan_datafusion_err!("lake snapshot pins poisoned"))?;
+        let Some(map) = snapshots.get(&TypeId::of::<(K, V)>()) else {
+            return Ok(None);
+        };
+        let Some(map) = map.downcast_ref::<HashMap<K, Arc<V>>>() else {
+            return Ok(None);
+        };
+        Ok(map.get(key).cloned())
+    }
+
+    /// Records the pinned snapshot for `key` in this statement.
+    pub fn insert<K, V>(&self, key: K, snapshot: Arc<V>) -> Result<()>
+    where
+        K: Eq + Hash + Send + Sync + 'static,
+        V: Send + Sync + 'static,
+    {
+        let mut snapshots = self
+            .snapshots
+            .lock()
+            .map_err(|_| plan_datafusion_err!("lake snapshot pins poisoned"))?;
+        let map = snapshots
+            .entry(TypeId::of::<(K, V)>())
+            .or_insert_with(|| Box::new(HashMap::<K, Arc<V>>::new()));
+        if let Some(map) = map.downcast_mut::<HashMap<K, Arc<V>>>() {
+            map.insert(key, snapshot);
+        }
+        Ok(())
+    }
 }
 
 impl SourceInfo {
@@ -255,6 +330,30 @@ impl SourceInfo {
             .as_ref()
             .map(|context| context.catalog_table())
     }
+}
+
+/// Configuration for synchronizing external catalog table and partition metadata
+/// during a listing file write commit.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct CatalogFileCommit {
+    pub catalog_table: Vec<String>,
+    pub table_url: String,
+    /// Canonical data source format being written (e.g., `"parquet"`, `"csv"`, `"json"`, `"text"`).
+    pub write_format: String,
+    /// Effective format write options used to validate compatibility with existing partition SerDes.
+    pub write_options: Vec<(String, String)>,
+    /// Effective table-level format read options inherited by partitions without explicit SerDe overrides.
+    pub table_options: Vec<(String, String)>,
+    /// Whether this write targets an existing catalog table rather than creating or replacing one.
+    pub is_existing_table: bool,
+    /// Partition column names in table partition key order.
+    pub partition_columns: Vec<String>,
+    /// Static partition values in table partition key order (`None` for dynamic columns).
+    pub static_partition: Vec<Option<String>>,
+    /// JSON-serialized `CreateTableOptions` when replacing a Hive-style table on commit.
+    pub replace_table_json: Option<String>,
+    /// Optional table-level `pathGlobFilter` applied when inspecting existing partition files.
+    pub path_glob_filter: Option<String>,
 }
 
 /// Information required to create a data writer.
@@ -275,6 +374,13 @@ pub struct SinkInfo {
     pub options: Vec<OptionLayer>,
     /// Unified lakehouse catalog context for catalog-coordinated writes.
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    /// The table snapshots that the reads of the statement read, so that a write that reads
+    /// its own table writes on the snapshot that it read.
+    pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
+    /// Static partition `(column, formatted_value)` prefix for listing static partition overwrite.
+    pub overwrite_static_partition: Vec<(String, String)>,
+    /// External catalog table and partition commit metadata for listing file writes.
+    pub catalog_commit: Option<CatalogFileCommit>,
 }
 
 impl SinkInfo {
@@ -440,32 +546,27 @@ pub enum DeltaConstraintViolation {
     ReplaceWhere,
 }
 
-/// Returns the path from options, or `None` if not set.
-/// Checks the `"path"` key first, then `"location"`.
-/// Key comparison is case-insensitive.
+/// Returns a case-insensitive write option from the highest-precedence matching layer.
+pub fn find_write_option<'a>(options: &'a [OptionLayer], key: &str) -> Option<&'a str> {
+    options.iter().rev().find_map(|layer| {
+        let OptionLayer::OptionList { items } = layer else {
+            return None;
+        };
+        items
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
+    })
+}
+
+/// Returns the destination accepted by a data source sink.
 pub fn find_path_in_options(options: &[OptionLayer]) -> Option<String> {
-    let find = |key: &str| -> Option<String> {
-        for layer in options.iter().rev() {
-            let items = match layer {
-                OptionLayer::OptionList { items } => items,
-                OptionLayer::TablePropertyList { items } => items,
-                _ => continue,
-            };
-            if let Some(v) = items.iter().find_map(|(k, v)| {
-                if k.eq_ignore_ascii_case(key) {
-                    Some(v.clone())
-                } else {
-                    None
-                }
-            }) {
-                return Some(v);
-            }
-        }
-        None
-    };
-    find("path")
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| find("location").filter(|v| !v.trim().is_empty()))
+    ["path", "location"].into_iter().find_map(|key| {
+        find_write_option(options, key)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// The kind of row-level DML command being executed.
@@ -521,6 +622,16 @@ pub trait DataSource: Send + Sync {
         Ok(self.create_source(ctx, info).await?.schema())
     }
 
+    /// Validates write options before catalog table creation or replacement staging.
+    fn validate_write_options(
+        &self,
+        _ctx: &dyn Session,
+        _options: &[OptionLayer],
+        _is_replace: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Creates a logical plan for write.
     async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan>;
 }
@@ -566,6 +677,24 @@ impl DataSourceRegistry {
             | "org.apache.spark.sql.execution.datasources.json"
             | "org.apache.spark.sql.execution.datasources.json.defaultsource"
             | "org.apache.spark.sql.execution.datasources.json.jsonfileformat" => "json",
+            "org.apache.spark.sql.parquet"
+            | "org.apache.spark.sql.parquet.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.parquet"
+            | "org.apache.spark.sql.execution.datasources.parquet.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.parquet.parquetfileformat" => "parquet",
+            "org.apache.spark.sql.csv"
+            | "org.apache.spark.sql.csv.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.csv"
+            | "org.apache.spark.sql.execution.datasources.csv.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.csv.csvfileformat" => "csv",
+            "org.apache.spark.sql.text"
+            | "org.apache.spark.sql.text.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.text"
+            | "org.apache.spark.sql.execution.datasources.text.defaultsource"
+            | "org.apache.spark.sql.execution.datasources.text.textfileformat" => "text",
+            "org.apache.spark.sql.avro"
+            | "org.apache.spark.sql.avro.defaultsource"
+            | "org.apache.spark.sql.avro.avrofileformat" => "avro",
             _ => &normalized,
         };
         Ok(sources.get(canonical).cloned())
@@ -619,16 +748,17 @@ impl DataSourceRegistry {
 }
 
 fn missing_data_source_error(name: &str) -> datafusion::common::DataFusionError {
-    if name.eq_ignore_ascii_case("jdbc") {
-        plan_datafusion_err!(
-            "No data source found for: {name}. \
-             The JDBC data source is provided by pysail and must be registered before use: \
-             `from pysail.spark.datasource.jdbc import JdbcDataSource`; \
-             `spark.dataSource.register(JdbcDataSource)`"
-        )
-    } else {
-        plan_datafusion_err!("No data source found for: {name}")
-    }
+    let (module, class_name, label) = match name.to_ascii_lowercase().as_str() {
+        "jdbc" => ("jdbc", "JdbcDataSource", "JDBC"),
+        "kafka" => ("kafka", "KafkaDataSource", "Kafka"),
+        _ => return plan_datafusion_err!("No data source found for: {name}"),
+    };
+    plan_datafusion_err!(
+        "No data source found for: {name}. \
+         The {label} data source is provided by pysail and must be registered before use: \
+         `from pysail.spark.datasource.{module} import {class_name}`; \
+         `spark.dataSource.register({class_name})`"
+    )
 }
 
 fn missing_lake_source_error(name: &str) -> datafusion::common::DataFusionError {
@@ -784,6 +914,38 @@ mod tests {
     impl LakeSource for TestLakeSource {}
 
     #[test]
+    fn lake_snapshot_pins_separate_keys_and_value_types() -> Result<()> {
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct TestKey(&'static str, bool);
+
+        let pins = LakeSnapshotPins::default();
+        let location = "memory:///d/";
+        pins.insert(TestKey(location, false), Arc::new(1_i64))?;
+        pins.insert(TestKey(location, true), Arc::new(2_i64))?;
+        pins.insert(TestKey(location, false), Arc::new("other".to_string()))?;
+        assert_eq!(
+            pins.get::<_, i64>(&TestKey(location, false))?.as_deref(),
+            Some(&1)
+        );
+        assert_eq!(
+            pins.get::<_, i64>(&TestKey(location, true))?.as_deref(),
+            Some(&2)
+        );
+        assert_eq!(
+            pins.get::<_, String>(&TestKey(location, false))?
+                .as_deref()
+                .map(String::as_str),
+            Some("other")
+        );
+        assert!(pins.get::<_, String>(&TestKey(location, true))?.is_none());
+        assert!(
+            pins.get::<_, i64>(&TestKey("memory:///e/", false))?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn lake_source_registration_replaces_an_ordinary_source() -> Result<()> {
         let registry = DataSourceRegistry::new();
 
@@ -824,17 +986,24 @@ mod tests {
     }
 
     #[test]
-    fn missing_jdbc_data_source_error_includes_registration_hint() -> std::result::Result<(), String>
-    {
+    fn missing_python_data_source_error_includes_registration_hint()
+    -> std::result::Result<(), String> {
         let registry = DataSourceRegistry::new();
-        let error = match registry.get_data_source("jdbc") {
-            Ok(_) => return Err("expected missing jdbc data source error".to_string()),
-            Err(error) => error.to_string(),
-        };
-
-        assert!(error.contains("No data source found for: jdbc"));
-        assert!(error.contains("from pysail.spark.datasource.jdbc import JdbcDataSource"));
-        assert!(error.contains("spark.dataSource.register(JdbcDataSource)"));
+        for (name, module, class_name) in [
+            ("jdbc", "jdbc", "JdbcDataSource"),
+            ("kafka", "kafka", "KafkaDataSource"),
+            ("KAFKA", "kafka", "KafkaDataSource"),
+        ] {
+            let error = match registry.get_data_source(name) {
+                Ok(_) => return Err(format!("expected missing {name} data source error")),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains(&format!("No data source found for: {name}")));
+            assert!(error.contains(&format!(
+                "from pysail.spark.datasource.{module} import {class_name}"
+            )));
+            assert!(error.contains(&format!("spark.dataSource.register({class_name})")));
+        }
         Ok(())
     }
 
@@ -866,5 +1035,39 @@ mod tests {
             "Error during planning: No lake source found for: unknown"
         );
         Ok(())
+    }
+
+    #[test]
+    fn find_write_option_prefers_last_entry_within_and_across_layers() {
+        let options = vec![
+            OptionLayer::OptionList {
+                items: vec![
+                    ("path".to_string(), "/layer0-first".to_string()),
+                    ("PATH".to_string(), "/layer0-last".to_string()),
+                ],
+            },
+            OptionLayer::TablePropertyList {
+                items: vec![("path".to_string(), "/table-prop".to_string())],
+            },
+        ];
+        assert_eq!(find_write_option(&options, "path"), Some("/layer0-last"));
+        assert_eq!(
+            find_path_in_options(&options).as_deref(),
+            Some("/layer0-last")
+        );
+
+        let layered = vec![
+            OptionLayer::OptionList {
+                items: vec![("path".to_string(), "/first".to_string())],
+            },
+            OptionLayer::OptionList {
+                items: vec![
+                    ("PATH".to_string(), "/second".to_string()),
+                    ("path".to_string(), "/third".to_string()),
+                ],
+            },
+        ];
+        assert_eq!(find_write_option(&layered, "path"), Some("/third"));
+        assert_eq!(find_path_in_options(&layered).as_deref(), Some("/third"));
     }
 }

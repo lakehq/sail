@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use chrono::Utc;
 use datafusion::prelude::SessionContext;
 use fastrace::Span;
@@ -11,10 +13,12 @@ use sail_common::actor::{ActorAction, ActorContext};
 use sail_common::telemetry::SpanAttribute;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::activity::ActivityTracker;
+use sail_common_datafusion::session::config::InitialConfigOptions;
 use sail_common_datafusion::session::job::JobService;
 use sail_execution::DriverId;
 use sail_execution::driver::DriverHandle;
 use sail_execution::error::ExecutionResult;
+use sail_object_store::VendedObjectStores;
 use sail_system_store::SystemEvent;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -167,11 +171,22 @@ impl SessionManagerActor {
                 return ActorAction::Continue;
             }
         };
-        context
-            .state_ref()
-            .write()
-            .config_mut()
-            .set_extension(self.shutdown.clone());
+        {
+            let state_ref = context.state_ref();
+            let mut state = state_ref.write();
+            // Intentionally re-capture after `session_factory.create` returns so options set by
+            // outer `SessionFactory` wrappers or custom factories are included, overwriting any
+            // snapshot set by an inner `ServerSessionFactory`.
+            let initial = Arc::clone(state.config_options());
+            let config = state.config_mut();
+            config.set_extension(self.shutdown.clone());
+            config.set_extension(Arc::new(InitialConfigOptions::new(initial)));
+        }
+        if let Some(driver) = &driver
+            && let Ok(stores) = context.extension::<VendedObjectStores>()
+        {
+            driver.bind_vended_object_stores(stores);
+        }
         self.insert_session(
             session_id.clone(),
             ServerSession {

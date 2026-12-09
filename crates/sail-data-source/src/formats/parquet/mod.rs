@@ -15,6 +15,7 @@ mod options;
 mod read;
 mod reader;
 mod write;
+pub mod writer;
 
 pub use options::parse_parquet_compression;
 pub use read::ParquetReadFormat;

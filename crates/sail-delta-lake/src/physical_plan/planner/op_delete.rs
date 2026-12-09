@@ -29,7 +29,7 @@ use crate::datasource::{
 use crate::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
     DeltaCommitContext, DeltaDecodePath, DeltaDiscoveryExec, DeltaScanByAddsExec,
-    DeltaWriterExecOptions, prepare_delta_write_context,
+    DeltaWriteContext, DeltaWriterExecOptions, prepare_delta_write_context,
 };
 use crate::spec::{ColumnMappingMode, DeltaOperation};
 
@@ -41,6 +41,12 @@ pub async fn build_delete_plan(
     let snapshot_state = table
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    DeltaWriteContext::validate_snapshot_write_target(
+        snapshot_state,
+        &DeltaOperation::Delete {
+            predicate: condition.source.clone(),
+        },
+    )?;
     let version = snapshot_state.version();
 
     let table_schema = snapshot_state
@@ -120,6 +126,7 @@ pub async fn build_delete_plan(
     let scan_exec = Arc::new(DeltaScanByAddsExec::new(
         find_files_writer,
         ctx.table_url().clone(),
+        snapshot_state.metadata().id().to_string(),
         version,
         table_schema.clone(),
         table_schema.clone(),
@@ -127,7 +134,6 @@ pub async fn build_delete_plan(
         None,
         None,
         None,
-        ctx.lakehouse_table().cloned(),
         snapshot_state.load_config().catalog_managed_commits.clone(),
     ));
 
@@ -204,14 +210,16 @@ pub async fn build_delete_plan(
     let writer_options = DeltaWriterExecOptions::from(ctx.options().clone());
     let write_context = prepare_delta_write_context(
         ctx.table_url(),
-        Some(snapshot_state.as_ref()),
+        Some(snapshot_state),
         &writer_options,
         ctx.metadata_configuration(),
         &partition_columns,
         &sail_common_datafusion::datasource::PhysicalSinkMode::Append,
         ctx.table_exists(),
         &writer_input.schema(),
+        None,
         operation,
+        None,
     )?;
 
     let change_data_writer = change_data
@@ -258,6 +266,12 @@ pub async fn build_delete_plan_mor(
     let snapshot_state = table
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    DeltaWriteContext::validate_snapshot_write_target(
+        snapshot_state,
+        &DeltaOperation::Delete {
+            predicate: condition.source.clone(),
+        },
+    )?;
     let version = snapshot_state.version();
 
     // Verify that deletion vectors are enabled on this table
@@ -363,6 +377,7 @@ pub async fn build_delete_plan_mor(
     let scan: Arc<dyn ExecutionPlan> = Arc::new(DeltaScanByAddsExec::new(
         find_files,
         ctx.table_url().clone(),
+        snapshot_state.metadata().id().to_string(),
         version,
         Arc::clone(&table_schema),
         Arc::clone(&scan_schema),
@@ -370,7 +385,6 @@ pub async fn build_delete_plan_mor(
         Some(projection),
         None,
         pushdown_filter,
-        ctx.lakehouse_table().cloned(),
         snapshot_state.load_config().catalog_managed_commits.clone(),
     ));
     let physical_condition = SchemaEvolutionPhysicalExprAdapterFactory {}
@@ -383,13 +397,15 @@ pub async fn build_delete_plan_mor(
         let options = DeltaWriterExecOptions::from(ctx.options().clone());
         let write_context = prepare_delta_write_context(
             ctx.table_url(),
-            Some(snapshot_state.as_ref()),
+            Some(snapshot_state),
             &options,
             ctx.metadata_configuration(),
             &partition_columns,
             &sail_common_datafusion::datasource::PhysicalSinkMode::Append,
             true,
             &table_schema,
+            None,
+            None,
             None,
         )?;
         Some(super::change_data::build_change_data_writer(

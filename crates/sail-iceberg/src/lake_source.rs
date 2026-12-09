@@ -29,7 +29,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureProvider;
 use sail_common_datafusion::lakerelation::{
     LakeRelation, LakeRelationAccess, LakeRelationProvider, LakeRelationResolution,
-    LakeRelationTimeTravel,
+    LakeRelationTimeTravel, LakeRelationWrite,
 };
 use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
@@ -109,6 +109,34 @@ impl DataSource for IcebergLakeSource {
         Ok(self.create_source(ctx, info).await?.schema())
     }
 
+    fn validate_write_options(
+        &self,
+        ctx: &dyn Session,
+        options: &[OptionLayer],
+        is_replace: bool,
+    ) -> Result<()> {
+        let (clean_options, table_properties) =
+            split_iceberg_write_options_and_table_properties(options.to_vec())?;
+        let variant_shredding_option_presence =
+            IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
+        let iceberg_options = IcebergWriteOptions::resolve(ctx, clean_options)?;
+        validate_overwrite_mode(iceberg_options.overwrite_mode.as_deref())?;
+        let (_, properties) =
+            crate::properties::metadata_properties_from_table_properties(&table_properties)?;
+        let operation = if is_replace { "replacement" } else { "write" };
+        crate::operations::replacement::validate_write_file_format_properties(
+            &properties,
+            operation,
+        )?;
+        crate::table::metadata_loader::MetadataFileCodec::from_properties(&properties)?;
+        let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
+        writer_options.apply_variant_shredding_option_presence(variant_shredding_option_presence);
+        writer_options.target_file_size(&properties)?;
+        writer_options.parquet_properties(&properties)?;
+        writer_options.variant_shredding_config(&properties)?;
+        Ok(())
+    }
+
     async fn create_writer(&self, _ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
         crate::options::snapshot_properties_from_options(&info.options)?;
         let Some(path) = find_path_in_options(&info.options) else {
@@ -124,6 +152,9 @@ impl DataSource for IcebergLakeSource {
             sort_order,
             options,
             lakehouse_table,
+            snapshot_pins: _,
+            overwrite_static_partition: _,
+            catalog_commit: _,
         } = info;
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Iceberg format");
@@ -156,31 +187,127 @@ impl DataSource for IcebergLakeSource {
     }
 }
 
+enum IcebergTableSelector<'a> {
+    Branch(&'a str),
+    Tag(&'a str),
+    SnapshotId(&'a str),
+    AtTimestamp(&'a str),
+}
+
+fn parse_iceberg_table_selector(name: &str) -> Option<IcebergTableSelector<'_>> {
+    if let Some(branch) = name.strip_prefix("branch_")
+        && !branch.is_empty()
+    {
+        return Some(IcebergTableSelector::Branch(branch));
+    }
+    if let Some(tag) = name.strip_prefix("tag_")
+        && !tag.is_empty()
+    {
+        return Some(IcebergTableSelector::Tag(tag));
+    }
+    if let Some(snapshot_id) = name.strip_prefix("snapshot_id_")
+        && !snapshot_id.is_empty()
+        && snapshot_id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(IcebergTableSelector::SnapshotId(snapshot_id));
+    }
+    if let Some(timestamp_ms) = name.strip_prefix("at_timestamp_")
+        && !timestamp_ms.is_empty()
+        && timestamp_ms.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(IcebergTableSelector::AtTimestamp(timestamp_ms));
+    }
+    None
+}
+
 #[async_trait]
 impl LakeRelationProvider for IcebergLakeSource {
     fn resolve_relation(&self, name: &str) -> LakeRelationResolution {
-        let Some(relation_type) = IcebergMetadataRelationType::parse(name) else {
-            return LakeRelationResolution::Unrecognized;
-        };
-        if relation_type.is_supported() {
-            LakeRelationResolution::Supported(LakeRelation::new(
-                relation_type.name(),
-                LakeRelationAccess::MetadataRead,
-                LakeRelationTimeTravel::Unsupported,
-            ))
-        } else {
-            LakeRelationResolution::Unsupported {
-                reason: relation_type.unsupported_reason(),
-            }
+        if let Some(relation_type) = IcebergMetadataRelationType::parse(name) {
+            return if relation_type.is_supported() {
+                LakeRelationResolution::Supported(LakeRelation::new(
+                    relation_type.name(),
+                    LakeRelationAccess::MetadataRead,
+                    LakeRelationTimeTravel::Unsupported,
+                ))
+            } else {
+                LakeRelationResolution::Unsupported {
+                    reason: relation_type.unsupported_reason(),
+                }
+            };
+        }
+        match parse_iceberg_table_selector(name) {
+            Some(IcebergTableSelector::Branch(branch)) => LakeRelationResolution::Supported(
+                LakeRelation::new(
+                    name,
+                    LakeRelationAccess::DataRead,
+                    LakeRelationTimeTravel::Unsupported,
+                )
+                .with_time_travel_error("Can't time travel in branch")
+                .with_write(LakeRelationWrite::Options(vec![(
+                    "branch".to_string(),
+                    branch.to_string(),
+                )])),
+            ),
+            Some(
+                IcebergTableSelector::Tag(_)
+                | IcebergTableSelector::SnapshotId(_)
+                | IcebergTableSelector::AtTimestamp(_),
+            ) => LakeRelationResolution::Supported(
+                LakeRelation::new(
+                    name,
+                    LakeRelationAccess::DataRead,
+                    LakeRelationTimeTravel::Unsupported,
+                )
+                .with_time_travel_error(
+                    "Can't time travel using selector and Spark time travel spec at the same time",
+                )
+                .with_selects_table_version(true)
+                .with_write(LakeRelationWrite::Disallowed {
+                    reason: "Cannot write to table with time travel".to_string(),
+                }),
+            ),
+            None => LakeRelationResolution::Unrecognized,
         }
     }
 
     async fn create_relation(
         &self,
         ctx: &dyn Session,
-        info: SourceInfo,
+        mut info: SourceInfo,
         relation: LakeRelation,
     ) -> Result<Arc<dyn TableSource>> {
+        if let Some(selector) = parse_iceberg_table_selector(relation.name()) {
+            let selector_option = match selector {
+                IcebergTableSelector::Branch(branch) => ("branch".to_string(), branch.to_string()),
+                IcebergTableSelector::Tag(tag) => ("tag".to_string(), tag.to_string()),
+                IcebergTableSelector::SnapshotId(snapshot_id) => {
+                    ("snapshotId".to_string(), snapshot_id.to_string())
+                }
+                IcebergTableSelector::AtTimestamp(timestamp_ms) => {
+                    let millis = timestamp_ms.parse::<i64>().map_err(|_| {
+                        DataFusionError::Plan(format!(
+                            "Invalid Iceberg timestamp selector: {}",
+                            relation.name()
+                        ))
+                    })?;
+                    let dt = chrono::DateTime::from_timestamp_millis(millis).ok_or_else(|| {
+                        DataFusionError::Plan(format!(
+                            "Invalid Iceberg timestamp selector: {}",
+                            relation.name()
+                        ))
+                    })?;
+                    (
+                        "timestampAsOf".to_string(),
+                        dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    )
+                }
+            };
+            info.options.push(OptionLayer::OptionList {
+                items: vec![selector_option],
+            });
+            return self.create_source(ctx, info).await;
+        }
         let relation_type =
             IcebergMetadataRelationType::parse(relation.name()).ok_or_else(|| {
                 DataFusionError::Plan(format!(
@@ -205,8 +332,45 @@ impl LakeSource for IcebergLakeSource {
         Some(self)
     }
 
+    /// A branch read follows the branch. A ref can name a tag, which is a version.
+    fn selects_table_version(&self, options: &[(String, String)]) -> bool {
+        IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+            items: options.to_vec(),
+        }])
+        .is_ok_and(|resolved| iceberg_options_select_table_version(&resolved))
+    }
+
+    fn pins_snapshot(&self, options: &[(String, String)]) -> bool {
+        IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+            items: options.to_vec(),
+        }])
+        .is_ok_and(|resolved| !iceberg_options_select_table_version(&resolved))
+    }
+
+    fn supports_staged_ctas(&self, ctx: &dyn Session, options: &[OptionLayer]) -> Result<bool> {
+        let has_explicit_branch = options.iter().any(|layer| match layer {
+            OptionLayer::OptionList { items } => items
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("branch")),
+            _ => false,
+        });
+        if has_explicit_branch {
+            return Ok(false);
+        }
+        let wap = crate::wap::SessionWapConfig::from_session(ctx)?;
+        Ok(wap.wap_branch.is_none() && wap.wap_id.is_none())
+    }
+
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
         Some(self)
+    }
+
+    async fn replace_empty_table(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+        replacement: sail_common_datafusion::catalog::TableReplacement,
+    ) -> Result<()> {
+        crate::operations::replacement::commit_empty_replacement(ctx, replacement).await
     }
 
     async fn table_properties(
@@ -283,10 +447,19 @@ impl LakeSource for IcebergLakeSource {
     async fn infer_metadata(
         &self,
         ctx: &dyn Session,
-        info: SourceInfo,
+        mut info: SourceInfo,
     ) -> Result<LakeSourceMetadata> {
+        // Iceberg writes bypass read snapshot pins in `plan_iceberg_write` (using the cached
+        // catalog metadata pointer for catalog-pointer tables or the latest storage metadata for
+        // storage-discovered tables) and always write against the table's current schema
+        // regardless of session `spark.wap.branch`.
+        info.snapshot_pins = None;
+        let (table, _) = load_iceberg_read_table(ctx, info, IcebergReadPurpose::DataScan).await?;
+        let current_schema = table.metadata().current_schema().ok_or_else(|| {
+            DataFusionError::Plan("No current schema found in table metadata".to_string())
+        })?;
         Ok(LakeSourceMetadata {
-            schema: self.infer_schema(ctx, info).await?,
+            schema: Arc::new(iceberg_schema_to_arrow(current_schema)?),
             properties: vec![],
             partition_by: None,
         })
@@ -324,8 +497,7 @@ impl LakeSource for IcebergLakeSource {
 
     async fn create_table_metadata(
         &self,
-        runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
-        _config: &datafusion::prelude::SessionConfig,
+        ctx: &datafusion::execution::TaskContext,
         info: LakeSourceCreateTableInfo,
     ) -> Result<LakeSourceCreateTableResult> {
         let LakeSourceCreateTableInfo {
@@ -336,13 +508,15 @@ impl LakeSource for IcebergLakeSource {
             properties,
             replace,
             lakehouse_table,
+            delta_create: _,
         } = info;
         let catalog_table = lakehouse_table
             .as_ref()
             .map(|context| context.catalog_table().to_vec());
 
         let table_url = Self::parse_table_url(vec![path]).await?;
-        let object_store = runtime_env
+        let object_store = ctx
+            .runtime_env()
             .object_store_registry
             .get_store(&table_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -365,6 +539,7 @@ impl LakeSource for IcebergLakeSource {
                             .to_string(),
                         metadata_location,
                     )],
+                    ..Default::default()
                 });
             }
             Ok(metadata_file) => {
@@ -405,7 +580,8 @@ impl LakeSource for IcebergLakeSource {
                 .map_err(DataFusionError::Plan)?;
         }
         let table_properties = iceberg_table_properties_from_catalog_create(properties)?;
-        let store_ctx = StoreContext::new(object_store, &table_url)?;
+        let store_ctx =
+            StoreContext::new(object_store, &table_url)?.with_runtime(ctx.try_runtime_handle());
         let metadata_style = if catalog_table.is_some() {
             NewTableMetadataStyle::Uuid
         } else {
@@ -827,6 +1003,12 @@ pub(crate) async fn plan_iceberg_write(
     };
     let mut mode = match mode {
         SinkMode::ReplaceTable(_) => PhysicalSinkMode::Overwrite,
+        SinkMode::CreateStagedTable { .. } => {
+            return not_impl_err!("staged table creation is not supported for Iceberg");
+        }
+        SinkMode::ReplaceTableDefinition(_) => {
+            return plan_err!("Iceberg table replacement requires staged table replacement");
+        }
         SinkMode::ErrorIfExists => PhysicalSinkMode::ErrorIfExists,
         SinkMode::IgnoreIfExists => PhysicalSinkMode::IgnoreIfExists,
         SinkMode::Append => PhysicalSinkMode::Append,
@@ -845,20 +1027,15 @@ pub(crate) async fn plan_iceberg_write(
     let variant_shredding_option_presence =
         IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
     let iceberg_options = IcebergWriteOptions::resolve(ctx, clean_options)?;
+    validate_overwrite_mode(iceberg_options.overwrite_mode.as_deref())?;
     if let Some(overwrite_mode) = iceberg_options.overwrite_mode.as_deref()
         && replacement.is_none()
+        && overwrite_mode.eq_ignore_ascii_case("dynamic")
+        && (matches!(mode, PhysicalSinkMode::Overwrite)
+            || matches!(&mode, PhysicalSinkMode::OverwriteIf { condition: Some(condition), .. }
+                if matches!(condition.expr, Expr::Literal(datafusion_common::ScalarValue::Boolean(Some(true)), _))))
     {
-        match overwrite_mode.to_ascii_lowercase().as_str() {
-            "dynamic"
-                if matches!(mode, PhysicalSinkMode::Overwrite)
-                    || matches!(&mode, PhysicalSinkMode::OverwriteIf { condition: Some(condition), .. }
-                    if matches!(condition.expr, Expr::Literal(datafusion_common::ScalarValue::Boolean(Some(true)), _))) =>
-            {
-                mode = PhysicalSinkMode::OverwritePartitions;
-            }
-            "dynamic" | "static" => {}
-            _ => return plan_err!("Invalid Iceberg overwrite-mode: {overwrite_mode}"),
-        }
+        mode = PhysicalSinkMode::OverwritePartitions;
     }
 
     let sort_order = create_sort_order(ctx, sort_order, logical_input.schema())?;
@@ -886,12 +1063,27 @@ pub(crate) async fn plan_iceberg_write(
                 .map_err(|error| DataFusionError::External(Box::new(error)))
         })
         .transpose()?;
+    let replacement_cas_metadata_location = replacement
+        .as_ref()
+        .filter(|replacement| replacement.authority.is_metadata_location_cas())
+        .and_then(|replacement| replacement.authority.metadata_location())
+        .map(ToOwned::to_owned);
+    let is_replacement_cas = replacement
+        .as_ref()
+        .is_some_and(|replacement| replacement.authority.is_metadata_location_cas());
     // Authorize storage access through actual reads/writes, not a missing-object HEAD:
     // S3 can return 403 without ListBucket even with valid GetObject/PutObject access.
     // Failed writer/manifest writes stop publication; REST session credentials remain unused.
     let metadata_path = if captured_metadata.is_some() {
         // REST metadata is authoritative; no path discovery or metadata-file read is needed.
         None
+    } else if is_replacement_cas {
+        // Catalog metadata_location is authoritative; never discover storage files for a
+        // staged create or override the captured catalog pointer on replacement.
+        match replacement_cas_metadata_location.as_deref() {
+            Some(location) => Some(metadata_location_to_object_path_string(location)?),
+            None => None,
+        }
     } else {
         let resolved = match planned_metadata_location
             .as_deref()
@@ -910,7 +1102,7 @@ pub(crate) async fn plan_iceberg_write(
     };
     let table_exists = replacement
         .as_ref()
-        .filter(|_| captured_metadata.is_some())
+        .filter(|_| captured_metadata.is_some() || is_replacement_cas)
         .map_or(metadata_path.is_some(), |replacement| replacement.existing);
 
     match mode {
@@ -930,25 +1122,52 @@ pub(crate) async fn plan_iceberg_write(
             Table::load_with_metadata_location(
                 ctx.runtime_env().as_ref(),
                 table_url.clone(),
-                Some(metadata_path.clone()),
+                Some(
+                    replacement_cas_metadata_location
+                        .as_ref()
+                        .or(planned_metadata_location.as_ref())
+                        .or(metadata_location.as_ref().filter(|_| catalog_managed_table))
+                        .unwrap_or(metadata_path)
+                        .clone(),
+                ),
             )
             .await?,
         )
     } else {
         None
     };
+    // The loaded table may be rooted at its metadata location rather than the given path.
+    let table_url = table
+        .as_ref()
+        .map_or(table_url, |table| table.table_url().clone());
     let existing_partition_columns = table
         .as_ref()
         .map(IcebergLakeSource::partition_columns_from_metadata)
         .transpose()?;
-    let expected_snapshot_id = table.as_ref().map(|table| {
-        table
-            .metadata()
-            .current_snapshot()
-            .map(Snapshot::snapshot_id)
-    });
+    let resolved_write_target = if replacement.is_some() {
+        if iceberg_options.branch.is_some() {
+            return plan_err!("Cannot replace a table with an explicit branch target");
+        }
+        crate::wap::ResolvedWriteTarget {
+            commit_target: crate::wap::SnapshotCommitTarget::default(),
+            wap_id: None,
+        }
+    } else if defer_commit {
+        // Deferred maintenance writers (e.g. rewrite_data_files) commit through their procedure.
+        crate::wap::ResolvedWriteTarget {
+            commit_target: crate::wap::SnapshotCommitTarget::default(),
+            wap_id: None,
+        }
+    } else {
+        crate::wap::resolve_write_target(
+            ctx,
+            table.as_ref().map(Table::metadata),
+            &table_properties,
+            iceberg_options.branch.as_deref(),
+        )?
+    };
     validate_scoped_overwrite_table(&mode, table.is_some())?;
-    let removed_data_file_paths = if let PhysicalSinkMode::OverwriteIf {
+    let (removed_data_file_paths, overwrite_filter) = if let PhysicalSinkMode::OverwriteIf {
         condition: Some(condition),
         ..
     } = &mode
@@ -958,13 +1177,40 @@ pub(crate) async fn plan_iceberg_write(
                 "Iceberg predicate overwrite requires an existing table".to_string(),
             )
         })?;
-        let read_options = IcebergReadOptions::resolve(ctx, vec![])?;
-        table
+        let mut read_options = IcebergReadOptions::resolve(ctx, vec![])?;
+        if let Some(branch) = resolved_write_target.commit_target.branch_name()
+            && (branch == crate::spec::snapshots::MAIN_BRANCH
+                || table.metadata().refs.contains_key(branch))
+        {
+            read_options.branch = Some(branch.to_string());
+        }
+        let (paths, filter) = table
             .new_scan(&read_options)?
             .predicate_overwrite_paths(ctx, &condition.expr)
-            .await?
+            .await?;
+        (paths, Some(filter))
     } else {
-        Vec::new()
+        (Vec::new(), None)
+    };
+
+    let expected_snapshot_id = if overwrite_filter.is_some()
+        || matches!(mode, PhysicalSinkMode::OverwritePartitions)
+    {
+        // A new WAP branch inherits main's snapshot as its overwrite validation base.
+        table
+            .as_ref()
+            .map(|table| {
+                crate::wap::target_snapshot(table.metadata(), &resolved_write_target.commit_target)
+                    .map(|snapshot| snapshot.map(Snapshot::snapshot_id))
+            })
+            .transpose()?
+    } else {
+        table.as_ref().map(|table| {
+            crate::wap::planned_expected_snapshot_id(
+                table.metadata(),
+                &resolved_write_target.commit_target,
+            )
+        })
     };
 
     if let Some(existing_partitions) = &existing_partition_columns
@@ -1006,6 +1252,11 @@ pub(crate) async fn plan_iceberg_write(
     let mut options = IcebergWriterExecOptions::from(iceberg_options);
     options.apply_variant_shredding_option_presence(variant_shredding_option_presence);
     options.table_properties = table_properties;
+    if let Some(wap_id) = resolved_write_target.wap_id {
+        options
+            .snapshot_properties
+            .insert(crate::wap::STAGED_WAP_ID_PROP.to_string(), wap_id);
+    }
     // A deferred coordinator commit must use the execution-time access session rather than the
     // planning session serialized into worker commit metadata.
     options.lakehouse_table = if defer_commit { None } else { lakehouse_table };
@@ -1092,6 +1343,32 @@ pub(crate) async fn plan_iceberg_write(
         writer_input_schema.as_ref(),
     )?;
     write_context.rewrite_lineage = rewrite_lineage;
+    if replacement.is_none()
+        && matches!(
+            mode,
+            PhysicalSinkMode::Overwrite
+                | PhysicalSinkMode::OverwriteIf { .. }
+                | PhysicalSinkMode::OverwritePartitions
+        )
+        && let Some(table) = table.as_ref()
+        && let crate::wap::SnapshotCommitTarget::Branch {
+            name: branch,
+            create_if_missing: true,
+        } = &resolved_write_target.commit_target
+        && branch != crate::spec::snapshots::MAIN_BRANCH
+        && !table.metadata().refs.contains_key(branch)
+    {
+        let main_req = crate::spec::TableRequirement::RefSnapshotIdMatch {
+            r#ref: crate::spec::snapshots::MAIN_BRANCH.to_string(),
+            snapshot_id: table
+                .metadata()
+                .current_snapshot()
+                .map(Snapshot::snapshot_id),
+        };
+        if !write_context.requirements.contains(&main_req) {
+            write_context.requirements.push(main_req);
+        }
+    }
     if replacement.is_some() {
         if !table_exists {
             write_context.base_table = None;
@@ -1119,6 +1396,7 @@ pub(crate) async fn plan_iceberg_write(
         ctx,
     )
     .with_output(output)
+    .with_commit_target(resolved_write_target.commit_target)
     .with_table_replacement(replacement);
     if preserve_input_partitions {
         builder = builder.preserve_input_partitions();
@@ -1129,7 +1407,8 @@ pub(crate) async fn plan_iceberg_write(
     } else if matches!(mode, PhysicalSinkMode::OverwriteIf { .. }) {
         builder = builder
             .with_expected_snapshot_id(expected_snapshot_id)
-            .with_removed_data_file_paths(removed_data_file_paths);
+            .with_removed_data_file_paths(removed_data_file_paths)
+            .with_overwrite_filter(overwrite_filter);
     } else if matches!(mode, PhysicalSinkMode::OverwritePartitions) {
         builder = builder
             .with_expected_snapshot_id(expected_snapshot_id)
@@ -1244,8 +1523,9 @@ impl IcebergLakeSource {
 }
 
 async fn build_iceberg_scan(ctx: &dyn Session, info: SourceInfo) -> Result<Arc<IcebergScan>> {
-    let (table, iceberg_options) =
+    let (table, mut iceberg_options) =
         load_iceberg_read_table(ctx, info, IcebergReadPurpose::DataScan).await?;
+    crate::wap::apply_wap_read_branch(ctx, table.metadata(), &mut iceberg_options)?;
     Ok(Arc::new(table.new_scan(&iceberg_options)?))
 }
 
@@ -1255,18 +1535,70 @@ pub(crate) enum IcebergReadPurpose {
     MetadataRelation,
 }
 
+fn iceberg_options_select_table_version(options: &IcebergReadOptions) -> bool {
+    options.version_as_of.is_some()
+        || options.timestamp_as_of.is_some()
+        || options.snapshot_id.is_some()
+        || options.tag.is_some()
+        || options.use_ref.is_some()
+}
+
 pub(crate) async fn load_iceberg_read_table(
     ctx: &dyn Session,
-    info: SourceInfo,
+    mut info: SourceInfo,
     read_purpose: IcebergReadPurpose,
-) -> Result<(Table, IcebergReadOptions)> {
+) -> Result<(Arc<Table>, IcebergReadOptions)> {
+    // Live reads (plain reads and mutable branch reads) of a table in one statement share one
+    // metadata version, while explicit time-travel, tag, ref, and snapshot-id reads stay unpinned
+    // so they neither hijack plain reads nor miss newly created tags/snapshots. A read with an
+    // explicit metadata location pins by the exact store origin and object path that
+    // `Table::load_with_metadata_location` reads.
+    let pins = info.snapshot_pins.take();
     let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
-    let table = Table::load_with_metadata_location(
-        ctx.runtime_env().as_ref(),
-        read.table_url,
-        read.metadata_location,
-    )
-    .await?;
+    let pins = pins.filter(|_| !iceberg_options_select_table_version(&read.options));
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum IcebergPinKey {
+        TableRoot(Url),
+        MetadataFile {
+            table_url: Url,
+            store_scheme: String,
+            store_authority: String,
+            object_path: String,
+        },
+    }
+
+    let pin_key = match &pins {
+        Some(_) => Some(match &read.metadata_location {
+            Some(location) => {
+                let parsed_url = crate::utils::parse_absolute_url(location);
+                let store_url = parsed_url.as_ref().unwrap_or(&read.table_url);
+                IcebergPinKey::MetadataFile {
+                    table_url: read.table_url.clone(),
+                    store_scheme: store_url.scheme().to_string(),
+                    store_authority: store_url.authority().to_string(),
+                    object_path: metadata_location_to_object_path_string(location)?,
+                }
+            }
+            None => IcebergPinKey::TableRoot(read.table_url.clone()),
+        }),
+        None => None,
+    };
+    if let (Some(pins), Some(pin_key)) = (&pins, &pin_key)
+        && let Some(table) = pins.get::<IcebergPinKey, Table>(pin_key)?
+    {
+        return Ok((table, read.options));
+    }
+    let table = Arc::new(
+        Table::load_with_metadata_location(
+            ctx.runtime_env().as_ref(),
+            read.table_url,
+            read.metadata_location,
+        )
+        .await?,
+    );
+    if let (Some(pins), Some(pin_key)) = (&pins, pin_key) {
+        pins.insert(pin_key, Arc::clone(&table))?;
+    }
     Ok((table, read.options))
 }
 
@@ -1291,6 +1623,7 @@ async fn resolve_iceberg_read(
         sort_order: _,
         options,
         read_case_sensitive: _,
+        snapshot_pins: _,
     } = info;
 
     match read_purpose {
@@ -1352,17 +1685,6 @@ pub(crate) fn validate_iceberg_lakehouse_storage_access(
             context.catalog_table().join(".")
         );
     }
-    if context
-        .rest_session
-        .as_ref()
-        .is_some_and(|session| session.storage_credential_count > 0)
-    {
-        // TODO: Apply REST vended credentials to operation-scoped storage access.
-        warn!(
-            "Iceberg REST catalog table {} advertises vended storage credentials, which is not implemented yet",
-            context.catalog_table().join(".")
-        );
-    }
     Ok(())
 }
 
@@ -1406,7 +1728,7 @@ impl IcebergLakeSource {
     }
 }
 
-fn partition_columns_from_table_metadata(
+pub(crate) fn partition_columns_from_table_metadata(
     metadata: &TableMetadata,
 ) -> Result<Vec<CatalogPartitionField>> {
     let spec = match metadata.default_partition_spec() {
@@ -1646,6 +1968,16 @@ fn alter_table_properties_conflict_error() -> DataFusionError {
     ))
 }
 
+fn validate_overwrite_mode(overwrite_mode: Option<&str>) -> Result<()> {
+    if let Some(overwrite_mode) = overwrite_mode
+        && !overwrite_mode.eq_ignore_ascii_case("dynamic")
+        && !overwrite_mode.eq_ignore_ascii_case("static")
+    {
+        return plan_err!("Invalid Iceberg overwrite-mode: {overwrite_mode}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use sail_common_datafusion::catalog::{
@@ -1724,6 +2056,61 @@ mod tests {
         );
         assert_eq!(
             relation_provider.resolve_relation("unknown_relation"),
+            LakeRelationResolution::Unrecognized
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn table_selector_relations_resolve_branches_tags_and_time_travel() -> Result<()> {
+        let relation_provider = IcebergLakeSource;
+
+        assert_eq!(
+            relation_provider.resolve_relation("branch_audit"),
+            LakeRelationResolution::Supported(
+                LakeRelation::new(
+                    "branch_audit",
+                    LakeRelationAccess::DataRead,
+                    LakeRelationTimeTravel::Unsupported,
+                )
+                .with_time_travel_error("Can't time travel in branch")
+                .with_write(LakeRelationWrite::Options(vec![(
+                    "branch".to_string(),
+                    "audit".to_string(),
+                )])),
+            )
+        );
+        assert_eq!(
+            relation_provider.resolve_relation("tag_v1"),
+            LakeRelationResolution::Supported(
+                LakeRelation::new(
+                    "tag_v1",
+                    LakeRelationAccess::DataRead,
+                    LakeRelationTimeTravel::Unsupported,
+                )
+                .with_time_travel_error(
+                    "Can't time travel using selector and Spark time travel spec at the same time",
+                )
+                .with_selects_table_version(true)
+                .with_write(LakeRelationWrite::Disallowed {
+                    reason: "Cannot write to table with time travel".to_string(),
+                }),
+            )
+        );
+        assert!(matches!(
+            relation_provider.resolve_relation("snapshot_id_12345"),
+            LakeRelationResolution::Supported(_)
+        ));
+        assert!(matches!(
+            relation_provider.resolve_relation("at_timestamp_1700000000000"),
+            LakeRelationResolution::Supported(_)
+        ));
+        assert_eq!(
+            relation_provider.resolve_relation("branch_"),
+            LakeRelationResolution::Unrecognized
+        );
+        assert_eq!(
+            relation_provider.resolve_relation("snapshot_id_not_numeric"),
             LakeRelationResolution::Unrecognized
         );
         Ok(())
@@ -1977,5 +2364,25 @@ mod tests {
 
         let result = validate_iceberg_lakehouse_storage_access(Some(&context));
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn iceberg_pins_snapshot_matches_read_options() {
+        let source = IcebergLakeSource;
+        let opts = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert!(source.pins_snapshot(&opts(&[])));
+        assert!(source.pins_snapshot(&opts(&[("branch", "main")])));
+        assert!(source.pins_snapshot(&opts(&[("metadataAsDataRead", "true")])));
+        assert!(!source.pins_snapshot(&opts(&[("tag", "t1")])));
+        assert!(!source.pins_snapshot(&opts(&[("ref", "t1")])));
+        assert!(!source.pins_snapshot(&opts(&[("snapshot-id", "101")])));
+        assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "101")])));
+        assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
+        assert!(!source.pins_snapshot(&opts(&[("tag", "")])));
     }
 }

@@ -10,7 +10,10 @@ use futures::TryStreamExt;
 use log::{debug, error, info, warn};
 use sail_celeborn::lifecycle::{LifecycleManagerActor, LocalLifecycleManager};
 use sail_common::actor::{ActorAction, ActorContext, ActorHandle};
+use sail_common_datafusion::catalog::TableAccessCleanup;
 use sail_common_datafusion::error::CommonErrorCause;
+use sail_data_source::listing::commit::AbortedWriteCleanup;
+use sail_object_store::{StorageRoutes, VendedObjectStores};
 use sail_physical_plan::range_split::range_split_from_batches;
 use sail_python_udf::error::PyErrExtractor;
 use tokio::sync::oneshot;
@@ -29,7 +32,16 @@ use crate::id::{
 use crate::stream::error::TaskStreamError;
 use crate::stream::reader::TaskStreamSource;
 use crate::task::scheduling::{TaskAssignment, TaskAssignmentGetter, TaskStreamAssignment};
-use crate::task_runner::TaskRunnerMessage;
+use crate::task_runner::{TaskBatchContext, TaskRunnerMessage};
+use crate::worker::WorkerTaskBatch;
+
+pub(super) struct TaskStatusUpdate {
+    pub(super) key: TaskKey,
+    pub(super) status: TaskStatus,
+    pub(super) message: Option<String>,
+    pub(super) cause: Option<CommonErrorCause>,
+    pub(super) sequence: Option<u64>,
+}
 
 impl DriverActor {
     pub(super) fn handle_celeborn_get_lifecycle_manager(
@@ -109,6 +121,17 @@ impl DriverActor {
     ) -> ActorAction {
         self.worker_pool
             .update_worker_known_peers(worker_id, peer_worker_ids);
+        ActorAction::Continue
+    }
+
+    pub(super) fn handle_worker_known_storage_routes(
+        &mut self,
+        _ctx: &mut ActorContext<Self>,
+        worker_id: WorkerId,
+        version: u64,
+    ) -> ActorAction {
+        self.worker_pool
+            .update_worker_known_storage_routes(worker_id, version);
         ActorAction::Continue
     }
 
@@ -215,9 +238,19 @@ impl DriverActor {
         ctx: &mut ActorContext<Self>,
         plan: Arc<dyn ExecutionPlan>,
         context: Arc<TaskContext>,
+        access_cleanups: Vec<TableAccessCleanup>,
         result: oneshot::Sender<ExecutionResult<SendableRecordBatchStream>>,
     ) -> ActorAction {
-        let out = self.job_scheduler.accept_job(ctx, plan, context);
+        if self.vended_object_stores.get().is_none()
+            && let Some(stores) = context
+                .session_config()
+                .get_extension::<VendedObjectStores>()
+        {
+            let _ = self.vended_object_stores.set(stores);
+        }
+        let out = self
+            .job_scheduler
+            .accept_job(ctx, plan, context, access_cleanups);
         if let Ok((job_id, _)) = &out {
             self.refresh_job(ctx, *job_id);
             self.run_tasks(ctx);
@@ -242,12 +275,15 @@ impl DriverActor {
     pub(super) fn handle_update_task(
         &mut self,
         ctx: &mut ActorContext<Self>,
-        key: TaskKey,
-        status: TaskStatus,
-        message: Option<String>,
-        cause: Option<CommonErrorCause>,
-        sequence: Option<u64>,
+        update: TaskStatusUpdate,
     ) -> ActorAction {
+        let TaskStatusUpdate {
+            key,
+            status,
+            message,
+            cause,
+            sequence,
+        } = update;
         if let Some(sequence) = sequence {
             if self
                 .task_sequences
@@ -291,6 +327,14 @@ impl DriverActor {
                     .update_task(&key, TaskState::Canceled, message, cause);
                 // Task cancellation must have been initiated by the driver itself,
                 // so it is a no-op to handle canceled tasks here.
+            }
+        }
+        if !matches!(status, TaskStatus::Running) {
+            for cleanup in self
+                .job_scheduler
+                .late_abort_cleanups(key.job_id, key.stage)
+            {
+                cleanup.schedule();
             }
         }
         ActorAction::Continue
@@ -524,7 +568,7 @@ impl DriverActor {
                     receiver
                         .await
                         .map_err(|error| TaskStreamError::External(Arc::new(error)))?
-                        .map_err(|error| TaskStreamError::External(Arc::new(error)))
+                        .map_err(TaskStreamError::from)
                 })
                 .try_flatten();
                 ctx.spawn(async move {
@@ -590,19 +634,49 @@ impl DriverActor {
                 job_id,
                 stage,
                 context,
+                abort_cleanups,
             } => {
                 // Job closure is a lifecycle operation, independent of shuffle ownership.
                 // Keep a closed-job record even on workers whose streams were cleaned earlier.
                 if stage.is_none() {
-                    if let Some(task_runner) = self.task_runner.clone() {
+                    let driver_closed = self.task_runner.clone().map(|task_runner| {
+                        let (tx, rx) = oneshot::channel();
                         ctx.spawn(async move {
                             let _ = task_runner
                                 .send(TaskRunnerMessage::CloseJob { job_id })
                                 .await;
+                            let _ = tx.send(());
                         });
-                    }
+                        rx
+                    });
+                    let mut worker_closed = Vec::new();
                     for worker_id in self.task_assigner.active_worker_ids() {
-                        self.worker_pool.clean_up_job(ctx, worker_id, job_id, None);
+                        if let Some(rx) =
+                            self.worker_pool.clean_up_job(ctx, worker_id, job_id, None)
+                        {
+                            worker_closed.push(rx);
+                        }
+                    }
+                    if !abort_cleanups.is_empty() {
+                        tokio::spawn(async move {
+                            let wait_closed = async move {
+                                if let Some(rx) = driver_closed {
+                                    let _ = rx.await;
+                                }
+                                for rx in worker_closed {
+                                    let _ = rx.await;
+                                }
+                            };
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                wait_closed,
+                            )
+                            .await;
+                            futures::future::join_all(
+                                abort_cleanups.iter().map(AbortedWriteCleanup::run),
+                            )
+                            .await;
+                        });
                     }
                 }
                 if self.task_assigner.untrack_storage_streams(job_id, stage)
@@ -702,6 +776,13 @@ impl DriverActor {
             }
         }
         let mut definitions = std::collections::HashMap::new();
+        // Only snapshot and transmit storage routes when at least one worker is behind the
+        // session's current route version.
+        let routes_version = self
+            .vended_object_stores
+            .get()
+            .map_or(0, |stores| stores.routes_version());
+        let mut storage_routes_snapshot: Option<Arc<StorageRoutes>> = None;
         for ((job_id, _, stage, worker_id), keys) in batches {
             let Some(first) = keys.first() else { continue };
             let definition = definitions.entry((job_id, stage)).or_insert_with(|| {
@@ -709,7 +790,7 @@ impl DriverActor {
                 let result = self
                     .job_scheduler
                     .get_task_definition(first, &self.task_assigner)
-                    .map(|(definition, context)| (Arc::new(definition), context))
+                    .map(|(definition, context, session)| (Arc::new(definition), context, session))
                     .map_err(|error| {
                         (
                             error.to_string(),
@@ -722,8 +803,8 @@ impl DriverActor {
                 );
                 result
             });
-            let (definition, context) = match definition {
-                Ok((definition, context)) => (definition.clone(), context.clone()),
+            let (definition, context, session) = match &*definition {
+                Ok((definition, context, session)) => (definition.clone(), context, session),
                 Err((message, cause)) => {
                     for key in keys {
                         ctx.send(DriverMessage::UpdateTask {
@@ -749,9 +830,35 @@ impl DriverActor {
                 })
                 .collect::<Vec<_>>();
             if let Some(worker_id) = worker_id {
-                self.worker_pool
-                    .run_task_batch(ctx, worker_id, job_id, stage, tasks, definition);
+                let storage_routes = if routes_version > 0
+                    && self
+                        .worker_pool
+                        .needs_storage_routes(worker_id, routes_version)
+                {
+                    if storage_routes_snapshot.is_none() {
+                        storage_routes_snapshot = self
+                            .vended_object_stores
+                            .get()
+                            .and_then(|stores| stores.routes());
+                    }
+                    storage_routes_snapshot.clone()
+                } else {
+                    None
+                };
+                self.worker_pool.run_task_batch(
+                    ctx,
+                    worker_id,
+                    WorkerTaskBatch {
+                        job_id,
+                        stage,
+                        tasks,
+                        definition,
+                        session: session.clone(),
+                        storage_routes,
+                    },
+                );
             } else {
+                let context = context.clone();
                 let task_runner = self.task_runner.clone();
                 let driver = ctx.handle().clone();
                 ctx.spawn(async move {
@@ -766,7 +873,7 @@ impl DriverActor {
                                 stage,
                                 tasks: tasks.clone(),
                                 definition,
-                                context,
+                                context: TaskBatchContext::Driver(context),
                                 peers: vec![],
                                 result,
                             })
@@ -847,5 +954,509 @@ impl DriverActor {
             ctx.send_with_delay(DriverMessage::RetryWorkerDemand { request }, request.delay);
         }
         self.reconcile_worker_demands(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::datasource::object_store::ObjectStoreUrl;
+    use datafusion::prelude::SessionContext;
+    use futures::TryStreamExt;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+    use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+    use sail_common::actor::{Actor, ActorContext, ActorSystem};
+    use sail_data_source::listing::commit::FileWriteCommitExec;
+    use url::Url;
+    use uuid::Uuid;
+
+    use crate::driver::job_scheduler::test_driver_args;
+    use crate::driver::output::JobOutputOutcome;
+    use crate::driver::{DriverActor, TaskStatus};
+    use crate::id::TaskKey;
+
+    #[tokio::test]
+    async fn clean_up_job_and_late_terminal_tasks_sweep_staged_files_of_aborted_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut system = ActorSystem::new();
+        let other = system.spawn::<DriverActor>(test_driver_args("driver-abort-cleanup-sink")?);
+        let mut ctx = ActorContext::new(&other);
+        let mut actor = DriverActor::new(test_driver_args("driver-abort-cleanup")?);
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session = SessionContext::new();
+        session.register_object_store(&Url::parse("memory://test/")?, Arc::clone(&store));
+        let store_url = ObjectStoreUrl::parse("memory://test/")?;
+        let table_path = ObjectPath::from("tbl");
+        let keep = ObjectPath::from("tbl/keep.parquet");
+        store.put(&keep, PutPayload::from_static(b"keep")).await?;
+
+        let write_id = Uuid::new_v4();
+        let input = MemorySourceConfig::try_new_exec(&[vec![]], Arc::new(Schema::empty()), None)?;
+        let plan = Arc::new(FileWriteCommitExec::new(
+            input,
+            store_url,
+            table_path.clone(),
+            write_id,
+        ));
+        let (job_id, _output) =
+            actor
+                .job_scheduler
+                .accept_job(&mut ctx, plan, session.task_ctx(), Vec::new())?;
+        actor.refresh_job(&mut ctx, job_id);
+        assert!(
+            actor
+                .job_scheduler
+                .late_abort_cleanups(job_id, 0)
+                .is_empty()
+        );
+
+        let stage_object = || {
+            let store = Arc::clone(&store);
+            let path = ObjectPath::from(format!(
+                "tbl/_staged-{}-{}",
+                write_id.as_hyphenated(),
+                Uuid::new_v4().as_hyphenated()
+            ));
+            async move {
+                store.put(&path, PutPayload::from_static(b"x")).await?;
+                Ok::<_, Box<dyn std::error::Error>>(path)
+            }
+        };
+        let wait_until_only_keep = || {
+            let store = Arc::clone(&store);
+            let prefix = table_path.clone();
+            let expected = vec![keep.to_string()];
+            async move {
+                for _ in 0..100 {
+                    let mut paths: Vec<String> = store
+                        .list(Some(&prefix))
+                        .map_ok(|meta| meta.location.to_string())
+                        .try_collect()
+                        .await?;
+                    paths.sort();
+                    if paths == expected {
+                        return Ok::<_, Box<dyn std::error::Error>>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let paths: Vec<String> = store
+                    .list(Some(&prefix))
+                    .map_ok(|meta| meta.location.to_string())
+                    .try_collect()
+                    .await?;
+                Err(format!("expected only {expected:?}, found {paths:?}").into())
+            }
+        };
+
+        let _staged_before_cancel = stage_object().await?;
+        let _ = actor.handle_clean_up_job(&mut ctx, job_id, JobOutputOutcome::Canceled);
+        wait_until_only_keep().await?;
+
+        // Any slow worker task finishing after the initial `CleanUpJob` sweep — whether with
+        // `Succeeded`, `Failed`, or `Canceled` — triggers a re-sweep of newly staged objects.
+        for (seq, status) in [
+            (1, TaskStatus::Succeeded),
+            (2, TaskStatus::Failed),
+            (3, TaskStatus::Canceled),
+        ] {
+            let _staged_late = stage_object().await?;
+            let _ = actor.handle_update_task(
+                &mut ctx,
+                super::TaskStatusUpdate {
+                    key: TaskKey {
+                        job_id,
+                        stage: 0,
+                        partition: 0,
+                        attempt: 0,
+                    },
+                    status,
+                    message: None,
+                    cause: None,
+                    sequence: Some(seq),
+                },
+            );
+            wait_until_only_keep().await?;
+        }
+        Ok(())
+    }
+
+    struct ListOpGuard {
+        active: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for ListOpGuard {
+        fn drop(&mut self) {
+            self.active
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingListStore {
+        inner: Arc<InMemory>,
+        list_count: Arc<std::sync::atomic::AtomicUsize>,
+        active_lists: Arc<std::sync::atomic::AtomicUsize>,
+        max_concurrent_lists: Arc<std::sync::atomic::AtomicUsize>,
+        list_waiting: Arc<std::sync::atomic::AtomicUsize>,
+        list_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    }
+
+    impl std::fmt::Display for CountingListStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CountingListStore")
+        }
+    }
+
+    impl CountingListStore {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(InMemory::new()),
+                list_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                active_lists: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_concurrent_lists: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                list_waiting: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                list_gate: std::sync::Mutex::new(None),
+            })
+        }
+
+        fn set_list_gate(&self, gate: Option<Arc<tokio::sync::Semaphore>>) {
+            *self
+                .list_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = gate;
+        }
+
+        fn list_gate(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+            self.list_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+
+        fn list_count(&self) -> usize {
+            self.list_count.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn max_concurrent_lists(&self) -> usize {
+            self.max_concurrent_lists
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn wait_for_list_waiting(
+            &self,
+            expected: usize,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            for _ in 0..500 {
+                if self.list_waiting.load(std::sync::atomic::Ordering::SeqCst) >= expected {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            Err(format!(
+                "timed out waiting for list_waiting >= {expected} (got {})",
+                self.list_waiting.load(std::sync::atomic::Ordering::SeqCst)
+            )
+            .into())
+        }
+    }
+
+    #[tonic::async_trait]
+    impl ObjectStore for CountingListStore {
+        async fn put_opts(
+            &self,
+            location: &ObjectPath,
+            payload: PutPayload,
+            options: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, options).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjectPath,
+            options: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, options).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &ObjectPath,
+            ranges: &[std::ops::Range<u64>],
+        ) -> object_store::Result<Vec<bytes::Bytes>> {
+            self.inner.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            let active = self
+                .active_lists
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.max_concurrent_lists
+                .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+            let _guard = ListOpGuard {
+                active: Arc::clone(&self.active_lists),
+            };
+            self.list_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(gate) = self.list_gate() {
+                self.list_waiting
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(permit) = gate.acquire().await {
+                    permit.forget();
+                }
+            }
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            options: object_store::RenameOptions,
+        ) -> object_store::Result<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn late_terminal_tasks_coalesce_sweeps_and_ignore_non_writer_stages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::num::NonZeroUsize;
+
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::common::config::TableParquetOptions;
+        use datafusion::physical_expr::Partitioning;
+        use datafusion::physical_plan::ExecutionPlan;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::repartition::RepartitionExec;
+        use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
+
+        let mut system = ActorSystem::new();
+        let other = system.spawn::<DriverActor>(test_driver_args("driver-coalesce-sink")?);
+        let mut ctx = ActorContext::new(&other);
+        let mut actor = DriverActor::new(test_driver_args("driver-coalesce")?);
+
+        let store = CountingListStore::new();
+        let session = SessionContext::new();
+        session.register_object_store(
+            &Url::parse("memory://test/")?,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let store_url = ObjectStoreUrl::parse("memory://test/")?;
+        let table_path = ObjectPath::from("tbl");
+        let keep = ObjectPath::from("tbl/keep.parquet");
+        store.put(&keep, PutPayload::from_static(b"keep")).await?;
+
+        let write_id = Uuid::new_v4();
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let source = MemorySourceConfig::try_new_exec(&[vec![], vec![]], schema, None)?;
+        let repartition = Arc::new(RepartitionExec::try_new(
+            source,
+            Partitioning::RoundRobinBatch(2),
+        )?);
+        let writer: Arc<dyn ExecutionPlan> = Arc::new(ParquetWriteExec::try_new(
+            repartition,
+            store_url.clone(),
+            table_path.clone(),
+            write_id,
+            vec![],
+            TableParquetOptions::default(),
+            ".parquet".to_string(),
+            None,
+            false,
+            NonZeroUsize::MIN,
+        )?);
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(FileWriteCommitExec::new(
+            Arc::new(CoalescePartitionsExec::new(writer)),
+            store_url,
+            table_path.clone(),
+            write_id,
+        ));
+        let (job_id, _output) =
+            actor
+                .job_scheduler
+                .accept_job(&mut ctx, plan, session.task_ctx(), Vec::new())?;
+        actor.refresh_job(&mut ctx, job_id);
+
+        let stage_object = |suffix: &str| {
+            let store = Arc::clone(&store);
+            let path =
+                ObjectPath::from(format!("tbl/_staged-{}-{suffix}", write_id.as_hyphenated()));
+            async move {
+                store.put(&path, PutPayload::from_static(b"x")).await?;
+                Ok::<_, Box<dyn std::error::Error>>(path)
+            }
+        };
+        let wait_until_only_keep = || {
+            let store = Arc::clone(&store);
+            let prefix = table_path.clone();
+            let expected = vec![keep.to_string()];
+            async move {
+                for _ in 0..200 {
+                    let mut paths: Vec<String> = store
+                        .list(Some(&prefix))
+                        .map_ok(|meta| meta.location.to_string())
+                        .try_collect()
+                        .await?;
+                    paths.sort();
+                    if paths == expected {
+                        return Ok::<_, Box<dyn std::error::Error>>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let paths: Vec<String> = store
+                    .list(Some(&prefix))
+                    .map_ok(|meta| meta.location.to_string())
+                    .try_collect()
+                    .await?;
+                Err(format!("expected only {expected:?}, found {paths:?}").into())
+            }
+        };
+
+        // Initial post-`CleanUpJob` sweep removes `initial` with exactly 1 LIST.
+        stage_object("initial").await?;
+        let _ = actor.handle_clean_up_job(&mut ctx, job_id, JobOutputOutcome::Canceled);
+        wait_until_only_keep().await?;
+        assert_eq!(store.list_count(), 1);
+
+        // Identify the writer stage vs. non-writer stages (scan + commit).
+        let writer_stages: Vec<usize> = (0..3)
+            .filter(|&s| {
+                !actor
+                    .job_scheduler
+                    .late_abort_cleanups(job_id, s)
+                    .is_empty()
+            })
+            .collect();
+        assert_eq!(writer_stages, vec![1]);
+        let writer_stage = writer_stages[0];
+
+        // 20 late terminal task updates from non-writer stages (scan=0, commit=2) trigger 0 sweeps.
+        let statuses = [
+            TaskStatus::Succeeded,
+            TaskStatus::Failed,
+            TaskStatus::Canceled,
+        ];
+        for i in 0..20usize {
+            let non_writer_stage = if i % 2 == 0 { 0 } else { 2 };
+            let _ = actor.handle_update_task(
+                &mut ctx,
+                super::TaskStatusUpdate {
+                    key: TaskKey {
+                        job_id,
+                        stage: non_writer_stage,
+                        partition: 0,
+                        attempt: 0,
+                    },
+                    status: statuses[i % statuses.len()],
+                    message: None,
+                    cause: None,
+                    sequence: None,
+                },
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(store.list_count(), 1);
+
+        // Gate LIST so Sweep 2 stays in-flight while 100 late writer-stage updates arrive.
+        let list_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        store.set_list_gate(Some(Arc::clone(&list_gate)));
+
+        stage_object("late1").await?;
+        for i in 0..50usize {
+            let _ = actor.handle_update_task(
+                &mut ctx,
+                super::TaskStatusUpdate {
+                    key: TaskKey {
+                        job_id,
+                        stage: writer_stage,
+                        partition: i % 2,
+                        attempt: 0,
+                    },
+                    status: statuses[i % statuses.len()],
+                    message: None,
+                    cause: None,
+                    sequence: None,
+                },
+            );
+        }
+        store.wait_for_list_waiting(1).await?;
+
+        // Stage `late2` while Sweep 2 is blocked and fire 50 more writer-stage updates.
+        stage_object("late2").await?;
+        for i in 0..50usize {
+            let _ = actor.handle_update_task(
+                &mut ctx,
+                super::TaskStatusUpdate {
+                    key: TaskKey {
+                        job_id,
+                        stage: writer_stage,
+                        partition: i % 2,
+                        attempt: 0,
+                    },
+                    status: statuses[i % statuses.len()],
+                    message: None,
+                    cause: None,
+                    sequence: None,
+                },
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(store.list_count(), 2);
+        assert_eq!(store.max_concurrent_lists(), 1);
+
+        // Release gate: both `late1` and `late2` are deleted with single-flight concurrency <= 1.
+        store.set_list_gate(None);
+        list_gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+        wait_until_only_keep().await?;
+        assert_eq!(store.max_concurrent_lists(), 1);
+        assert!(
+            store.list_count() <= 3,
+            "expected at most 3 LISTs, got {}",
+            store.list_count()
+        );
+        Ok(())
     }
 }

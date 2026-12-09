@@ -20,6 +20,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 use crate::shared_cte::inline_deterministic_references;
+
 impl PlanResolver<'_> {
     pub(in super::super) async fn resolve_catalog_create_view(
         &self,
@@ -118,7 +119,10 @@ impl PlanResolver<'_> {
                 }),
             _ => None,
         };
-        let input = self.resolve_query_plan(*input, state).await?;
+        state.begin_view_definition(is_global);
+        let input = self.resolve_query_plan(*input, state).await;
+        let reads = state.end_view_definition();
+        let input = input?;
         // The view outlives the query, so its CTEs are not shared with other plans, except
         // that the references to a volatile CTE read one evaluation for each read of the view.
         let input = inline_deterministic_references(input)?;
@@ -144,8 +148,14 @@ impl PlanResolver<'_> {
             None => (Self::get_field_names(input.schema(), state)?, vec![]),
         };
         let input = rename_logical_plan(input, &fields)?;
-        let manager = self.ctx.extension::<CatalogManager>()?;
-        let input: CatalogLogicalPlanId = manager.track_logical_plan(Arc::new(input))?;
+        // Replace live catalog and lakehouse path scans with lightweight table references
+        // so that each read of the view reloads current snapshots through the reading
+        // statement's shared lookup cache and snapshot pins.
+        let input = Self::store_view_plan(input, &reads)?;
+        let input: CatalogLogicalPlanId = self
+            .ctx
+            .extension::<CatalogManager>()?
+            .track_logical_plan(Arc::new(input))?;
         let command = CatalogCommand::CreateTemporaryView {
             view: view.into(),
             is_global,

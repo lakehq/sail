@@ -51,6 +51,9 @@ impl DataSource for ConsoleDataSource {
             lakehouse_table: _,
             sql_insert: _,
             identity_columns_to_track: _,
+            snapshot_pins: _,
+            overwrite_static_partition: _,
+            catalog_commit: _,
         } = info;
         if !matches!(mode, SinkMode::Append) {
             return not_impl_err!("the console data source only supports append mode");

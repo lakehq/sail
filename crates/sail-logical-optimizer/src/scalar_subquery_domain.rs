@@ -10,6 +10,7 @@ use datafusion_common::{Column, Result};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator};
+use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
 use crate::scalar_subquery_keys::normalize_user_window_keys;
@@ -48,6 +49,12 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
                 };
                 if query.outer_ref_columns.is_empty() {
                     return Ok(Transformed::no(Expr::ScalarSubquery(query)));
+                }
+                if let Some(rewritten) =
+                    crate::grouped_scalar_subquery::grouped_domain(&query.subquery, &input, config)?
+                {
+                    query.subquery = Arc::new(rewritten);
+                    return Ok(Transformed::yes(Expr::ScalarSubquery(query)));
                 }
                 let has_window = query
                     .subquery
@@ -579,10 +586,7 @@ pub(crate) fn correlated_equality_key(expr: &Expr, cast: bool) -> Option<&Column
     fn key(expr: &Expr, cast: bool) -> Option<&Column> {
         match expr {
             Expr::Column(column) => Some(column),
-            Expr::Cast(c) if cast => match c.expr.as_ref() {
-                Expr::Column(column) => Some(column),
-                _ => None,
-            },
+            _ if cast => cast_column(expr),
             _ => None,
         }
     }
@@ -590,6 +594,29 @@ pub(crate) fn correlated_equality_key(expr: &Expr, cast: bool) -> Option<&Column
     match (key(&binary.left, cast), key(&binary.right, cast)) {
         (Some(column), _) if outer(&binary.right) => Some(column),
         (_, Some(column)) if outer(&binary.left) => Some(column),
+        _ => None,
+    }
+}
+
+/// The column that a key casts. Sail plans a strict FLOAT or DOUBLE to DECIMAL cast
+/// as a function that rounds like Spark, so key it like the cast it replaces; its
+/// null-on-overflow form, like TRY_CAST, is not a key.
+pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
+    let input = match expression {
+        Expr::Cast(cast) => cast.expr.as_ref(),
+        Expr::ScalarFunction(function)
+            if function
+                .func
+                .inner()
+                .downcast_ref::<FloatToDecimal>()
+                .is_some_and(|function| !function.null_on_overflow()) =>
+        {
+            function.args.first()?
+        }
+        _ => return None,
+    };
+    match input {
+        Expr::Column(column) => Some(column),
         _ => None,
     }
 }
@@ -629,7 +656,7 @@ mod tests {
     use datafusion::datasource::provider_as_source;
     use datafusion::functions_aggregate::expr_fn::sum;
     use datafusion::optimizer::OptimizerContext;
-    use datafusion_expr::{JoinType, col, scalar_subquery};
+    use datafusion_expr::{JoinType, ScalarUDF, binary_expr, col, out_ref_col, scalar_subquery};
 
     use super::*;
 
@@ -672,5 +699,20 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn strict_float_to_decimal_cast_is_a_correlation_key() {
+        let equality = |null_on_overflow| {
+            binary_expr(
+                ScalarUDF::from(FloatToDecimal::new(10, 2, null_on_overflow)).call(vec![col("d")]),
+                Operator::Eq,
+                out_ref_col(DataType::Decimal128(10, 2), "k"),
+            )
+        };
+        let d = Column::from_name("d");
+        assert_eq!(correlated_equality_key(&equality(false), true), Some(&d));
+        assert_eq!(correlated_equality_key(&equality(true), true), None);
+        assert_eq!(correlated_equality_key(&equality(false), false), None);
     }
 }

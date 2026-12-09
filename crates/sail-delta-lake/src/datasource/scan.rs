@@ -17,7 +17,6 @@ use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::config::TableParquetOptions;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource, wrap_partition_type_in_dict,
     wrap_partition_value_in_dict,
@@ -26,9 +25,9 @@ use datafusion::datasource::table_schema::TableSchema;
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
 use object_store::path::Path;
 use parquet::arrow::RowNumber;
-use sail_cache::scope::scoped_file_metadata_cache;
+use sail_cache::scope::{ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher};
 use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
-use sail_common_datafusion::scan::load_parquet_scan_metadata;
+use sail_common_datafusion::scan::{load_parquet_scan_metadata, with_parquet_options};
 use sail_common_datafusion::schema_evolution::{
     FIELD_ALIASES_METADATA_KEY, SchemaEvolutionPhysicalExprAdapterFactoryWithMatching,
     StructFieldMatching,
@@ -378,7 +377,7 @@ pub async fn build_file_scan_config(
 
     // Configure Parquet source with pushdown filter
     let parquet_options = TableParquetOptions {
-        global: session.config().options().execution.parquet.clone(),
+        global: session.config_options().execution.parquet.clone(),
         ..Default::default()
     };
 
@@ -460,21 +459,21 @@ pub async fn build_file_scan_config(
     let object_store_url = create_object_store_url(&log_store.config().location)?;
     let metadata_size_hint = parquet_options.global.metadata_size_hint;
     let store = session.runtime_env().object_store(&object_store_url)?;
-    let metadata_cache = scoped_file_metadata_cache(
-        session
-            .runtime_env()
-            .cache_manager
-            .get_file_metadata_cache(),
-        &object_store_url,
-        session.session_id(),
-    );
-    let reader_factory = Arc::new(CachedParquetFileReaderFactory::new(
+    let metadata_cache = session
+        .runtime_env()
+        .cache_manager
+        .get_file_metadata_cache();
+    let metadata_fetcher =
+        ScopedParquetMetadataFetcher::new(&object_store_url, session, Arc::clone(&metadata_cache));
+    let reader_factory = Arc::new(ScopedParquetFileReaderFactory::new(
         Arc::clone(&store),
-        Arc::clone(&metadata_cache),
+        &object_store_url,
+        session,
+        metadata_cache,
     ));
-    let mut parquet_source = ParquetSource::new(table_schema)
-        .with_table_parquet_options(parquet_options)
-        .with_parquet_file_reader_factory(reader_factory);
+    let mut parquet_source =
+        with_parquet_options(ParquetSource::new(table_schema), parquet_options)
+            .with_parquet_file_reader_factory(reader_factory);
 
     if let Some(predicate) = params.pushdown_filter
         && config.enable_parquet_pushdown
@@ -515,7 +514,7 @@ pub async fn build_file_scan_config(
     file_groups = load_parquet_scan_metadata(
         file_groups,
         &store,
-        &metadata_cache,
+        &metadata_fetcher,
         metadata_size_hint,
         session
             .config_options()

@@ -47,7 +47,7 @@ pub(crate) fn snapshot_properties_from_options(
 }
 
 /// Snapshot properties set for the session, with the keys lowercased like the write options.
-fn session_snapshot_properties(
+pub(crate) fn session_snapshot_properties(
     config: &SessionConfig,
 ) -> DataSourceResult<BTreeMap<String, String>> {
     let options = match config.get_extension::<SessionConfigService>() {
@@ -73,14 +73,20 @@ pub mod r#gen {
     include!(concat!(env!("OUT_DIR"), "/options/iceberg.rs"));
 }
 
-impl ResolveOptions for r#gen::IcebergReadOptions {
-    fn resolve(_ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
+impl r#gen::IcebergReadOptions {
+    pub(crate) fn resolve_option_layers(options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         validate_snapshot_selectors(&options)?;
         let mut partial = r#gen::IcebergReadPartialOptions::initialize();
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }
         partial.finalize()
+    }
+}
+
+impl ResolveOptions for r#gen::IcebergReadOptions {
+    fn resolve(_ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
+        Self::resolve_option_layers(options)
     }
 }
 
@@ -133,17 +139,42 @@ impl ResolveOptions for r#gen::IcebergWriteOptions {
         let mut snapshot_properties = session_snapshot_properties(ctx.config())?;
         snapshot_properties.extend(snapshot_properties_from_options(&options)?);
         partial.snapshot_properties = Some(snapshot_properties);
+        let mut selected_branch: Option<String> = None;
         for layer in options {
-            if let OptionLayer::OptionList { items } = &layer
-                && let Some((key, value)) = items.iter().find(|(key, _)| {
-                    key.eq_ignore_ascii_case("branch") || key.eq_ignore_ascii_case("wap-id")
-                })
-            {
-                return Err(crate::error::DataSourceError::InvalidOption {
-                    key: key.clone(),
-                    value: value.clone(),
-                    cause: Some("Iceberg branch and WAP writes are not supported".to_string()),
-                });
+            if let OptionLayer::OptionList { items } = &layer {
+                for (key, value) in items {
+                    if key.eq_ignore_ascii_case("wap-id") {
+                        return Err(crate::error::DataSourceError::InvalidOption {
+                            key: key.clone(),
+                            value: value.clone(),
+                            cause: Some(
+                                "Iceberg 'wap-id' write option is not supported; use session config 'spark.wap.id' instead"
+                                    .to_string(),
+                            ),
+                        });
+                    }
+                    if key.eq_ignore_ascii_case("branch") {
+                        if value.trim().is_empty() {
+                            return Err(crate::error::DataSourceError::InvalidOption {
+                                key: key.clone(),
+                                value: value.clone(),
+                                cause: Some("Iceberg branch name must not be empty".to_string()),
+                            });
+                        }
+                        if let Some(previous) = &selected_branch
+                            && previous != value
+                        {
+                            return Err(crate::error::DataSourceError::InvalidOption {
+                                key: key.clone(),
+                                value: value.clone(),
+                                cause: Some(format!(
+                                    "Explicitly configured branch [{value}] and write option [{previous}] are in conflict"
+                                )),
+                            });
+                        }
+                        selected_branch = Some(value.clone());
+                    }
+                }
             }
             partial.merge(layer.build_partial_options()?);
         }

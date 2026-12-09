@@ -285,6 +285,29 @@ where
         Ok(())
     }
 
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let arr = as_primitive_array::<T>(&values[0])?;
+
+        for value in arr.iter().flatten() {
+            if let Some(count) = self.value_counts.get_mut(&value) {
+                *count -= 1;
+                // Remove values with a zero count so that they are never returned as the mode.
+                if *count <= 0 {
+                    self.value_counts.remove(&value);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
     fn evaluate(&mut self) -> Result<ScalarValue> {
         let mut max_value: Option<T::Native> = None;
         let mut max_count: i64 = 0;
@@ -419,6 +442,31 @@ where
         Ok(())
     }
 
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+
+        let arr = as_primitive_array::<T>(&values[0])?;
+
+        for value in arr.iter().flatten() {
+            let key = Hashable(value);
+            if let Some(count) = self.value_counts.get_mut(&key) {
+                *count -= 1;
+                // Remove values with a zero count so that they are never returned as the mode.
+                if *count <= 0 {
+                    self.value_counts.remove(&key);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
     fn evaluate(&mut self) -> Result<ScalarValue> {
         let mut max_value: Option<T::Native> = None;
         let mut max_count: i64 = 0;
@@ -548,6 +596,21 @@ impl BytesModeAccumulator {
             }
         }
     }
+
+    fn retract_counts<'a, V>(&mut self, array: V)
+    where
+        V: ArrayAccessor<Item = &'a str>,
+    {
+        for value in ArrayIter::new(array).flatten() {
+            if let Some(count) = self.value_counts.get_mut(value) {
+                *count -= 1;
+                // Remove values with a zero count so that they are never returned as the mode.
+                if *count <= 0 {
+                    self.value_counts.remove(value);
+                }
+            }
+        }
+    }
 }
 
 impl Accumulator for BytesModeAccumulator {
@@ -568,6 +631,29 @@ impl Accumulator for BytesModeAccumulator {
         };
 
         Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+
+        match &self.data_type {
+            DataType::Utf8View => {
+                let array = values[0].as_string_view();
+                self.retract_counts(array);
+            }
+            _ => {
+                let array = values[0].as_string::<i32>();
+                self.retract_counts(array);
+            }
+        };
+
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {

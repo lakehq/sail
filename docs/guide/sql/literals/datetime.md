@@ -18,8 +18,8 @@ Datetime literals capture specific dates or timestamps.
 
 <code><SyntaxText raw="<y>" /></code>, <code><SyntaxText raw="<m>" /></code>,
 and <code><SyntaxText raw="<d>" /></code> represent a digit (`0`-`9`) for the
-year, month, and day, respectively. The month or day defaults to `01` if not
-specified.
+year, month, and day, respectively. The month and day each default to `01` if
+omitted.
 
 ## Date Examples
 
@@ -77,7 +77,7 @@ microsecond precision. If fewer than 6 digits are provided, the value is
 padded on the right with zeros to reach microsecond precision.
 
 <code><SyntaxText raw="<zone>" /></code> represents the time zone and should
-have one of the forms:
+have one of the following forms.
 
 - `Z` (Zulu time zone UTC+0)
 - <code><SyntaxText raw="('+'|'-')<H>[<H>]':'<M>[<M>]" /></code>
@@ -88,7 +88,7 @@ have one of the forms:
   - <code><SyntaxText raw="('+'|'-')<H><H><M><M><S><S>" /></code>
 - A time zone name in the form <code><SyntaxText raw="<area>'/'<city>" /></code>, such as `Europe/Paris`
 
-The time zone defaults to the session local timezone (set via `spark.sql.session.timeZone`) if not specified.
+If you omit the time zone, the timestamp uses the session time zone set by `spark.sql.session.timeZone`.
 
 ## Timestamp Examples
 

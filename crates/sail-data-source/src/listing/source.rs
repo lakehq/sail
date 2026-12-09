@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::FileSinkConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -20,21 +20,30 @@ use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
 use futures::TryStreamExt;
 use object_store::{ObjectMeta, ObjectStore};
+use sail_common::utils::hive_partition::escape_path_name;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::{
-    DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode, SourceInfo,
-    find_path_in_options, get_partition_columns_and_file_schema,
+    CatalogFileCommit, DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode,
+    SourceInfo, find_path_in_options, get_partition_columns_and_file_schema,
 };
+use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
 use sail_common_datafusion::schema_evolution::StructFieldMatching;
 use url::Url;
+use uuid::Uuid;
 
+use crate::listing::catalog_commit::validate_format_partition_options;
+use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::partition::{
     boolean_option, read_option, resolve_base_path, schema_names_match, split_discovered_partitions,
 };
+use crate::listing::partition_write::append_partition_directory;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, RegisteredReadOptions};
 use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
-use crate::url::{PathGlobFilter, resolve_listing_writer_url, resolve_read_urls};
+use crate::url::{
+    PathGlobFilter, resolve_catalog_read_urls, resolve_catalog_writer_url,
+    resolve_listing_writer_url, resolve_read_urls,
+};
 
 /// A trait for creating format instances when reading and writing listing files.
 pub trait FormatFactory: Debug + Send + Sync + 'static {
@@ -49,6 +58,14 @@ pub trait FormatFactory: Debug + Send + Sync + 'static {
 
     /// Creates the write format.
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write>;
+
+    /// Resolves table-level options used for catalog write compatibility validation.
+    fn catalog_table_options(
+        ctx: &dyn Session,
+        options: Vec<OptionLayer>,
+    ) -> Result<Vec<(String, String)>> {
+        Ok(Self::write(ctx, options)?.catalog_write_options())
+    }
 }
 
 /// A trait for format-specific logic for reading listing files.
@@ -148,6 +165,15 @@ pub struct ListingSinkInput {
     pub input: Arc<dyn ExecutionPlan>,
     pub sink: FileSinkConfig,
     pub sort_order: Option<LexRequirement>,
+    pub partition_time_zone: Option<String>,
+    pub partition_ansi_mode: bool,
+    /// The identifier of the write, shared by all files that the write produces.
+    pub write_id: Uuid,
+    /// How the write replaces existing content in the table directory.
+    /// This is for the formats that replace the content themselves.
+    pub overwrite: FileWriteOverwriteMode,
+    /// External catalog table and partition commit configuration, if tracked.
+    pub catalog_commit: Option<CatalogFileCommit>,
 }
 
 /// A trait for format-specific logic for writing listing files.
@@ -158,6 +184,21 @@ pub trait WriteFormat: Debug + Send + Sync + 'static {
         ctx: &dyn Session,
         input: ListingSinkInput,
     ) -> Result<Arc<dyn ExecutionPlan>>;
+
+    /// Whether the plan of the sink writes the table directory itself: naming
+    /// partition directories from the values of the partition columns and
+    /// replacing existing files when the write overwrites. Formats that use
+    /// DataFusion's file sink return `false`, so the planner formats partition
+    /// values as strings beforehand and deletes existing files before the sink runs.
+    fn writes_table_directory(&self) -> bool {
+        false
+    }
+
+    /// Effective format write options used to check compatibility against existing
+    /// catalog partition storage descriptors before publishing files.
+    fn catalog_write_options(&self) -> Vec<(String, String)> {
+        vec![]
+    }
 }
 
 #[derive(Debug, Default)]
@@ -178,7 +219,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
     ) -> Result<Arc<dyn TableSource>> {
         let SourceInfo {
             paths,
-            lakehouse_table: _,
+            lakehouse_table,
             schema,
             constraints,
             partition_by,
@@ -186,6 +227,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             sort_order,
             options,
             read_case_sensitive,
+            snapshot_pins: _,
         } = info;
 
         let recursive = boolean_option(
@@ -198,6 +240,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         }
         let partition_directories_only = options.iter().any(|layer| matches!(layer, OptionLayer::TablePropertyList {items} if items.iter().any(|(key,value)|key == sail_common_datafusion::catalog::iceberg::MIGRATION_BACKUP_PROPERTY && value == "true")));
         let path = read_option(&options, "basePath");
+        let partition_time_zone = read_option(&options, "timeZone").map(str::to_owned);
         let mut read_format = T::read(ctx, options.clone())?;
         let hadoop_paths = path.is_some() || recursive;
         let sampling =
@@ -207,7 +250,11 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 sampling,
                 SchemaSampling::SingleParquet | SchemaSampling::MergeParquet { .. }
             );
-        let urls = resolve_read_urls(ctx, paths, hadoop_paths).await?;
+        let urls = if lakehouse_table.is_some() {
+            resolve_catalog_read_urls(ctx, paths, hadoop_paths).await?
+        } else {
+            resolve_read_urls(ctx, paths, hadoop_paths).await?
+        };
         let base_path = (hadoop_paths && !recursive)
             .then(|| resolve_base_path(ctx, read_case_sensitive, &options, &urls, path))
             .transpose()?;
@@ -236,16 +283,18 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         let has_explicit_schema = explicit_schema.is_some();
         let (schema, physical) = match explicit_schema {
             Some(schema) => {
-                // Parquet resolves requested fields per file, including case-insensitive matches.
-                let physical =
-                    if T::name() == "parquet" || (read_case_sensitive && !positional_partitions) {
-                        None
-                    } else {
-                        read_format
-                            .infer_schema(ctx, &sampled_files, compression)
-                            .await
-                            .ok()
-                    };
+                // Parquet, Arrow, and Avro resolve requested fields per file,
+                // including case-insensitive matches.
+                let physical = if matches!(T::name(), "parquet" | "arrow" | "avro")
+                    || (read_case_sensitive && !positional_partitions)
+                {
+                    None
+                } else {
+                    read_format
+                        .infer_schema(ctx, &sampled_files, compression)
+                        .await
+                        .ok()
+                };
                 // Spark matches a user-specified schema against the physical file
                 // columns case-insensitively by default (`spark.sql.caseSensitive=false`).
                 // Reconcile the user column names to the physical names up front so that both
@@ -353,22 +402,16 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             }
         }
 
-        // A Hive partition directory can supply NULL even when the files or the
-        // requested schema declare the partition column as non-nullable.
-        let partition_fields: Vec<_> = partition_fields
-            .into_iter()
-            .map(|field| Arc::new(field.as_ref().clone().with_nullable(true)))
-            .collect();
+        // File-backed listing reads treat data and partition columns as nullable
+        // recursively, matching Spark's `asNullable` semantics on file sources.
+        let schema = nullable_listing_table_schema(schema.as_ref(), partition_fields);
         let base_path = base_path
             .map(|options| {
                 discovery
-                    .resolve_values(&options, &partition_fields)
+                    .resolve_values(&options, schema.table_partition_cols())
                     .map(Arc::new)
             })
             .transpose()?;
-        let schema = TableSchema::builder(schema)
-            .with_table_partition_cols(partition_fields)
-            .build();
         let output_projection = output_columns
             .map(|names| {
                 names
@@ -390,6 +433,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             read_format: Arc::new(read_format),
             path_glob_filter,
             partition_directories_only,
+            partition_time_zone,
             compression,
         })?;
         Ok(Arc::new(source))
@@ -445,9 +489,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             recursive_file_lookup: false,
             base_path: None,
             output_projection: None,
-            schema: TableSchema::builder(Arc::new(file_schema))
-                .with_table_partition_cols(fields)
-                .build(),
+            schema: nullable_listing_table_schema(&file_schema, fields),
             constraints: info.constraints,
             file_sort_order: vec![info.sort_order],
             collect_stat: ctx.config().collect_statistics(),
@@ -455,6 +497,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             read_format: Arc::new(read_format),
             path_glob_filter,
             partition_directories_only: false,
+            partition_time_zone: None,
             compression: CompressionTypeVariant::UNCOMPRESSED,
         })?
         .with_registered_read(RegisteredReadOptions {
@@ -479,6 +522,9 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             lakehouse_table,
             sql_insert: _,
             identity_columns_to_track: _,
+            snapshot_pins: _,
+            overwrite_static_partition,
+            catalog_commit,
         } = info;
         let catalog_managed = lakehouse_table.is_some();
         if bucket_by.is_some() {
@@ -487,40 +533,153 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         if partition_by.iter().any(|field| field.transform.is_some()) {
             return not_impl_err!("partition transforms for writing listing data source");
         }
-        let url = resolve_listing_writer_url(path.clone())?;
-        let overwrite = match mode {
+        let url = if catalog_managed || catalog_commit.is_some() {
+            resolve_catalog_writer_url(path.clone())?
+        } else {
+            resolve_listing_writer_url(path.clone())?
+        };
+        match mode {
             SinkMode::ErrorIfExists => {
                 if (!catalog_managed && listing_target_exists(ctx, &url).await?)
                     || (catalog_managed && listing_target_nonempty(ctx, &url).await?)
                 {
                     return plan_err!("listing table path already exists: {path}");
                 }
-                false
             }
             SinkMode::IgnoreIfExists => {
                 if listing_target_exists(ctx, &url).await? {
                     return LogicalPlanBuilder::empty(false).build();
                 }
-                false
             }
-            SinkMode::Append => false,
-            SinkMode::Overwrite => true,
+            SinkMode::Append
+            | SinkMode::Overwrite
+            | SinkMode::OverwritePartitions
+            | SinkMode::ReplaceTableDefinition(_) => {}
+            mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
+        }
+        let catalog_table_layers = catalog_commit.as_ref().map(|commit| {
+            if commit.is_existing_table {
+                options
+                    .iter()
+                    .filter(|layer| matches!(layer, OptionLayer::TablePropertyList { .. }))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                // When creating or replacing a table, write options are persisted as
+                // table properties, so validate the proposed table options before publish.
+                options.clone()
+            }
+        });
+        let proposed_table_layers =
+            (catalog_commit.is_none() && catalog_managed).then(|| options.clone());
+        let partition_time_zone = read_option(&options, "timeZone").map(str::to_owned);
+        if !partition_by.is_empty()
+            && let Some(zone) = &partition_time_zone
+        {
+            sail_common_datafusion::utils::datetime::SparkZone::parse(zone)?;
+        }
+        let write_format = T::write(ctx, options)?;
+        let overwrite = match mode {
+            SinkMode::ErrorIfExists | SinkMode::IgnoreIfExists | SinkMode::Append => {
+                FileWriteOverwriteMode::None
+            }
+            SinkMode::Overwrite => {
+                if overwrite_static_partition.is_empty() {
+                    FileWriteOverwriteMode::Full
+                } else {
+                    let prefix = overwrite_static_partition.into_iter().try_fold(
+                        object_store::path::Path::default(),
+                        |acc, (col, val)| {
+                            let escaped = escape_path_name(&val);
+                            append_partition_directory(acc, &col, &escaped)
+                        },
+                    )?;
+                    FileWriteOverwriteMode::Static { prefix }
+                }
+            }
+            SinkMode::OverwritePartitions => {
+                if partition_by.is_empty() {
+                    FileWriteOverwriteMode::Full
+                } else {
+                    FileWriteOverwriteMode::Dynamic
+                }
+            }
+            SinkMode::ReplaceTableDefinition(_) => FileWriteOverwriteMode::Full,
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         };
-        let write_format = T::write(ctx, options)?;
+        let mut catalog_commit = catalog_commit;
+        let write_options = write_format.catalog_write_options();
+        if let Some(commit) = catalog_commit.as_mut() {
+            if let Some(table_layers) = catalog_table_layers {
+                commit.path_glob_filter = extract_table_path_glob_filter(&table_layers);
+                if !write_options.is_empty() {
+                    let has_explicit_compression = table_layers.iter().any(|layer| match layer {
+                        OptionLayer::TablePropertyList { items } => items.iter().any(|(k, _)| {
+                            k.eq_ignore_ascii_case("option.compression")
+                                || k.eq_ignore_ascii_case("option.codec")
+                        }),
+                        OptionLayer::OptionList { items } if !commit.is_existing_table => {
+                            items.iter().any(|(k, _)| {
+                                k.eq_ignore_ascii_case("compression")
+                                    || k.eq_ignore_ascii_case("codec")
+                            })
+                        }
+                        _ => false,
+                    });
+                    let mut table_options = T::catalog_table_options(ctx, table_layers)?;
+                    if !has_explicit_compression {
+                        table_options.retain(|(k, _)| !k.eq_ignore_ascii_case("compression"));
+                    }
+                    if !commit.is_existing_table {
+                        validate_format_partition_options(
+                            T::name(),
+                            &[],
+                            &table_options,
+                            &write_options,
+                        )?;
+                    }
+                    commit.table_options = table_options;
+                }
+            }
+            commit.write_options = write_options;
+        } else if let Some(proposed_layers) = proposed_table_layers
+            && !write_options.is_empty()
+        {
+            let table_options = T::catalog_table_options(ctx, proposed_layers)?;
+            validate_format_partition_options(T::name(), &[], &table_options, &write_options)?;
+        }
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(FileWriteNode::new(
                 Arc::new(input),
                 FileWriteOptions {
                     format: Arc::new(write_format),
+                    partition_time_zone,
                     url,
                     overwrite,
+                    catalog_commit,
                     partition_by,
                     sort_by: sort_order,
                 },
             )),
         }))
     }
+}
+
+fn extract_table_path_glob_filter(layers: &[OptionLayer]) -> Option<String> {
+    let mut filter = None;
+    for layer in layers {
+        let OptionLayer::TablePropertyList { items } = layer else {
+            continue;
+        };
+        for (key, value) in items {
+            if key.eq_ignore_ascii_case("option.pathGlobFilter")
+                || key.eq_ignore_ascii_case("option.path_glob_filter")
+            {
+                filter = (!value.is_empty()).then(|| value.clone());
+            }
+        }
+    }
+    filter
 }
 
 async fn listing_target_exists(ctx: &dyn Session, url: &Url) -> Result<bool> {
@@ -538,6 +697,22 @@ async fn listing_target_nonempty(ctx: &dyn Session, url: &Url) -> Result<bool> {
     let path = ListingTableUrl::try_new(url.clone(), None)?;
     let store = ctx.runtime_env().object_store(&path)?;
     Ok(store.list(Some(path.prefix())).try_next().await?.is_some())
+}
+
+/// Builds a listing [`TableSchema`] whose file columns and partition columns
+/// are recursively nullable, preserving schema metadata and Arrow container invariants.
+pub(super) fn nullable_listing_table_schema(
+    file_schema: &Schema,
+    partition_fields: Vec<FieldRef>,
+) -> TableSchema {
+    let file_schema = Arc::new(nullable_query_schema(file_schema));
+    let partition_fields: Vec<_> = partition_fields
+        .into_iter()
+        .map(|field| Arc::new(nullable_query_field(field.as_ref())))
+        .collect();
+    TableSchema::builder(file_schema)
+        .with_table_partition_cols(partition_fields)
+        .build()
 }
 
 // Reconciles a user-specified schema's field names with the physical file schema

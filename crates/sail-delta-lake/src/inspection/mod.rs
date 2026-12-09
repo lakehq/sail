@@ -21,7 +21,7 @@ use crate::options::r#gen::DeltaReadOptions;
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::inspection::DeltaInspectionType;
 use crate::spec::{DeltaError, DeltaResult};
-use crate::table::load_delta_read_state;
+use crate::table::{DeltaPinAccess, load_delta_read_state};
 
 pub(crate) struct InspectionState {
     snapshot: Arc<DeltaSnapshot>,
@@ -60,7 +60,9 @@ pub(crate) async fn load_state(
         None,
         options,
         metadata_only,
+        false,
         info.lakehouse_table,
+        DeltaPinAccess::None,
     )
     .await?;
     Ok(InspectionState {

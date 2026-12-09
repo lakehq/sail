@@ -17,7 +17,8 @@ pub(crate) mod parsers {
     pub(crate) use sail_data_source::options::parsers::*;
 
     pub(crate) use super::{
-        parse_delta_log_replay_strategy, parse_explicit_string, parse_txn_version,
+        parse_delta_log_replay_strategy, parse_explicit_bool, parse_explicit_string,
+        parse_txn_version,
     };
 }
 
@@ -51,6 +52,10 @@ pub(crate) fn session_user_metadata(
         Some(service) => service.get_option(USER_METADATA_CONFIG),
         None => Ok(None),
     }
+}
+
+pub(crate) fn parse_explicit_bool(key: &str, value: &str) -> DataSourceResult<Option<bool>> {
+    sail_data_source::options::parsers::parse_bool(key, value).map(Some)
 }
 
 pub(crate) fn parse_explicit_string(_key: &str, value: &str) -> DataSourceResult<Option<String>> {
@@ -96,13 +101,25 @@ pub fn parse_delta_log_replay_strategy(
     }
 }
 
-impl ResolveOptions for r#gen::DeltaReadOptions {
-    fn resolve(_ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
+impl r#gen::DeltaReadOptions {
+    pub(crate) fn resolve_option_layers(options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         let mut partial = r#gen::DeltaReadPartialOptions::initialize();
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }
         partial.finalize()
+    }
+}
+
+impl ResolveOptions for r#gen::DeltaReadOptions {
+    fn resolve(_ctx: &dyn Session, options: Vec<OptionLayer>) -> DataSourceResult<Self> {
+        Self::resolve_option_layers(options)
+    }
+}
+
+impl r#gen::DeltaWriteOptions {
+    pub fn overwrite_schema_enabled(&self) -> bool {
+        self.overwrite_schema.unwrap_or(false)
     }
 }
 
@@ -255,6 +272,9 @@ mod tests {
                 ],
             }],
             lakehouse_table: None,
+            snapshot_pins: None,
+            overwrite_static_partition: vec![],
+            catalog_commit: None,
         };
         let checked = DeltaLakeSource.create_writer(&state, info.clone()).await?;
         *provider.value.lock().unwrap() = Some("false".to_string());

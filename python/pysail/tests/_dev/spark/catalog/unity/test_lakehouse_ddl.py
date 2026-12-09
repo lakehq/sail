@@ -10,13 +10,14 @@ from pysail.testing._dev.spark.ddl import exercise_lakehouse_alter
 from pysail.tests._dev.spark.catalog.unity.conftest import (
     _location_to_path,
     _table_location,
+    _unique_database,
     _unity_delta_commit_info,
     _unity_table_info,
 )
 
 
 def test_unity_managed_delta_ddl(spark, unity_rest_url):
-    database = "managed_ddl"
+    database = _unique_database("managed_ddl")
     table = f"{database}.t"
     spark.sql(f"CREATE SCHEMA {database}")
     try:
@@ -54,7 +55,7 @@ def test_unity_managed_delta_ddl(spark, unity_rest_url):
 
 @pytest.mark.parametrize("fmt", ["delta"])
 def test_unity_external_lakehouse_ddl(spark, unity_storage_root, fmt):
-    database = f"external_ddl_{fmt}"
+    database = _unique_database(f"external_ddl_{fmt}")
     table = f"{database}.t"
     location = (unity_storage_root / database).as_uri()
     properties = "'format-version'='3'" if fmt == "iceberg" else "'delta.enableTypeWidening'='true'"
@@ -74,12 +75,42 @@ def test_unity_external_lakehouse_ddl(spark, unity_storage_root, fmt):
 
 
 def test_unity_native_iceberg_create_rejected_before_storage(spark, unity_storage_root):
-    database = "unsupported_iceberg_ddl"
+    database = _unique_database("unsupported_iceberg_ddl")
     location = unity_storage_root / database
     spark.sql(f"CREATE SCHEMA {database}")
     try:
         with pytest.raises(Exception, match="Iceberg REST"):
             spark.sql(f"CREATE TABLE {database}.t (id INT) USING iceberg LOCATION '{location.as_uri()}'")
         assert not location.exists()
+    finally:
+        spark.sql(f"DROP SCHEMA {database} CASCADE")
+
+
+def test_iceberg_stats_on_unity_delta(spark, unity_rest_url):
+    database = "stats_catalog"
+    table = f"{database}.items"
+    spark.sql(f"CREATE SCHEMA {database}")
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING delta")
+        before = _unity_table_info(unity_rest_url, table)
+        for procedure in ("compute_table_stats", "compute_partition_stats"):
+            with pytest.raises(Exception, match=r"(?i)(iceberg|procedure|format)"):
+                spark.sql(f"CALL system.{procedure}('{table}')").collect()
+        assert _unity_table_info(unity_rest_url, table) == before
+    finally:
+        spark.sql(f"DROP SCHEMA IF EXISTS {database} CASCADE")
+
+
+def test_snapshot_procedures_reject_delta_table(spark, unity_rest_url):
+    database = "unity_snapshot_procedures"
+    table = f"{database}.items"
+    spark.sql(f"CREATE SCHEMA {database}")
+    try:
+        spark.sql(f"CREATE TABLE {table} (id BIGINT) USING delta")
+        before = _unity_table_info(unity_rest_url, table)
+        for name, argument in [("cherrypick_snapshot", "1"), ("publish_changes", "'audit'")]:
+            with pytest.raises(Exception, match=r"cannot target table.*format 'delta'"):
+                spark.sql(f"CALL system.{name}('{table}', {argument})").collect()
+        assert _unity_table_info(unity_rest_url, table) == before
     finally:
         spark.sql(f"DROP SCHEMA {database} CASCADE")

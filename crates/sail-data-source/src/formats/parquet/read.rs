@@ -7,7 +7,6 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::ParquetSource;
-use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::parquet::metadata::{
     DFParquetMetadata, ordering_from_parquet_metadata,
 };
@@ -28,7 +27,9 @@ use datafusion_common::{
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{ObjectMeta, ObjectStore};
-use sail_cache::scope::scoped_file_metadata_cache;
+use sail_cache::scope::{
+    ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher, fetch_scoped_parquet_metadata,
+};
 use sail_common::geoarrow::extension::{GeoArrowEdges, GeoArrowWkbType};
 use sail_common::spec::{self, SAIL_SPARK_INTERVAL_METADATA_KEY};
 use sail_common_datafusion::data_type::DataTypeResolver;
@@ -38,7 +39,9 @@ use sail_common_datafusion::parquet_schema::{
     SAIL_PARQUET_STORAGE_METADATA_KEY, is_parquet_integer_target, normalize_parquet_field,
     parquet_integer_cast_wraps, parquet_temporal_storage_cast, validate_parquet_field,
 };
-use sail_common_datafusion::scan::load_parquet_scan_metadata_with_validation;
+use sail_common_datafusion::scan::{
+    ParquetMetadataFetcher, load_parquet_scan_metadata_with_validation, with_parquet_options,
+};
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionCastMode, SchemaEvolutionPhysicalExprAdapterFactoryWithMatching,
@@ -448,24 +451,23 @@ impl ReadFormat for ParquetReadFormat {
             ctx.config_options().execution.meta_fetch_concurrency.into();
 
         let objects = files.iter().flat_map(|group| {
-            let metadata_cache = scoped_file_metadata_cache(
-                Arc::clone(&metadata_cache),
+            let metadata_fetcher = ScopedParquetMetadataFetcher::new(
                 &group.url.object_store(),
-                ctx.session_id(),
+                ctx,
+                Arc::clone(&metadata_cache),
             );
             group
                 .objects
                 .iter()
-                .map(move |object| (group.url, &group.store, Arc::clone(&metadata_cache), object))
+                .map(move |object| (group.url, &group.store, metadata_fetcher.clone(), object))
         });
 
         let int96_type = int96_type.as_ref();
         let mut schemas: Vec<_> = futures::stream::iter(objects)
-            .map(|(url, store, metadata_cache, object)| async move {
-                let reader = DFParquetMetadata::new(store.as_ref(), object)
-                    .with_metadata_size_hint(metadata_size_hint)
-                    .with_file_metadata_cache(Some(metadata_cache));
-                let metadata = reader.fetch_metadata().await?;
+            .map(|(url, store, metadata_fetcher, object)| async move {
+                let metadata = metadata_fetcher
+                    .fetch_metadata(store, object, metadata_size_hint, None)
+                    .await?;
                 let schema = parquet_file_schema(
                     metadata.file_metadata(),
                     int96_type,
@@ -562,16 +564,18 @@ impl ReadFormat for ParquetReadFormat {
         _compression: CompressionTypeVariant,
     ) -> Result<ListingFileMeta> {
         let options = self.options.clone().into_table_options()?;
-        let metadata_cache = scoped_file_metadata_cache(
-            ctx.runtime_env().cache_manager.get_file_metadata_cache(),
+        let metadata_cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
+        let metadata = fetch_scoped_parquet_metadata(
+            store.as_ref(),
             object_store_url,
-            ctx.session_id(),
-        );
-        let metadata = DFParquetMetadata::new(store, object)
-            .with_metadata_size_hint(options.global.metadata_size_hint)
-            .with_file_metadata_cache(Some(metadata_cache))
-            .fetch_metadata()
-            .await?;
+            ctx,
+            metadata_cache.as_ref(),
+            object,
+            options.global.metadata_size_hint,
+            None,
+            None,
+        )
+        .await?;
         // Read integer statistics with their physical signedness before converting
         // bounds to the scan type. UINT32 and UINT64 can exceed the signed range.
         let file_metadata = metadata.file_metadata();
@@ -710,21 +714,22 @@ impl ReadFormat for ParquetReadFormat {
                 .collect(),
             None => file_schema.fields().clone(),
         };
-        let mut source =
-            ParquetSource::new(input.schema).with_table_parquet_options(options.clone());
+        let metadata_size_hint = options.global.metadata_size_hint;
+        let mut source = with_parquet_options(ParquetSource::new(input.schema), options);
 
-        let metadata_cache = scoped_file_metadata_cache(
-            ctx.runtime_env().cache_manager.get_file_metadata_cache(),
+        let metadata_cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
+        let metadata_fetcher = ScopedParquetMetadataFetcher::new(
             &input.object_store_url,
-            ctx.session_id(),
+            ctx,
+            Arc::clone(&metadata_cache),
         );
         let store = ctx.runtime_env().object_store(&input.object_store_url)?;
 
         input.file_groups = load_parquet_scan_metadata_with_validation(
             input.file_groups,
             &store,
-            &metadata_cache,
-            options.global.metadata_size_hint,
+            &metadata_fetcher,
+            metadata_size_hint,
             ctx.config_options().execution.meta_fetch_concurrency.into(),
             |file, metadata| {
                 // Physical projection pushdown selects nested leaves after this pass.
@@ -761,14 +766,15 @@ impl ReadFormat for ParquetReadFormat {
             },
         )
         .await?;
-        let cached_parquet_read_factory = Arc::new(super::ListingParquetReaderFactory(
-            CachedParquetFileReaderFactory::new(store, metadata_cache),
-        ));
+        let cached_parquet_read_factory = Arc::new(super::ListingParquetReaderFactory(Arc::new(
+            ScopedParquetFileReaderFactory::new(
+                store,
+                &input.object_store_url,
+                ctx,
+                metadata_cache,
+            ),
+        )));
         source = source.with_parquet_file_reader_factory(cached_parquet_read_factory);
-
-        if let Some(metadata_size_hint) = options.global.metadata_size_hint {
-            source = source.with_metadata_size_hint(metadata_size_hint)
-        }
 
         let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))
             .with_file_groups(input.file_groups)
