@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::TaskContext;
@@ -484,7 +486,7 @@ impl CatalogCommand {
                             .collect(),
                         comment: options.comment,
                         partition_by: options.partition_by,
-                        properties: options.properties,
+                        properties: plan.properties,
                         replace: true,
                         lakehouse_table: Some(plan.execution),
                         delta_create: Some(DeltaCreateOptions {
@@ -727,7 +729,15 @@ impl CatalogCommand {
                     }
                     table_name.extend(row.database.iter().cloned());
                     table_name.push(row.name.clone());
-                    hydrate_missing_lakehouse_columns(ctx, manager, &table_name, &mut row).await?;
+                    hydrate_lakehouse_table_metadata(
+                        ctx,
+                        manager,
+                        &table_name,
+                        &mut row,
+                        true,
+                        false,
+                    )
+                    .await?;
                     out.push(ShowTableExtendedRow {
                         database: quote_names_if_needed(&row.database),
                         table_name: row.name.clone(),
@@ -1196,13 +1206,29 @@ impl CatalogCommand {
             }
             CatalogCommand::ListColumns { table } => {
                 let mut table_status = manager.get_table_or_view(&table).await?;
-                hydrate_missing_lakehouse_columns(ctx, manager, &table, &mut table_status).await?;
+                hydrate_lakehouse_table_metadata(
+                    ctx,
+                    manager,
+                    &table,
+                    &mut table_status,
+                    false,
+                    false,
+                )
+                .await?;
                 let rows = table_status.kind.columns();
                 display.table_columns().to_record_batch(rows)?
             }
             CatalogCommand::DescribeTable { table, extended } => {
                 let mut table_status = manager.get_table_or_view(&table).await?;
-                hydrate_missing_lakehouse_columns(ctx, manager, &table, &mut table_status).await?;
+                hydrate_lakehouse_table_metadata(
+                    ctx,
+                    manager,
+                    &table,
+                    &mut table_status,
+                    false,
+                    extended,
+                )
+                .await?;
                 let formatter = service.plan_formatter();
                 let serializer = ArrowSerializer::default();
 
@@ -1639,19 +1665,60 @@ async fn prepare_create_table_storage_metadata(
     )?;
     let metadata = materialize_lake_source_create_metadata(ctx, &options.format, info).await?;
     let created_metadata = metadata.created_metadata;
-    if options.columns.is_empty() {
-        if let Some(schema) = metadata.schema {
-            options.columns = schema
-                .fields()
-                .iter()
-                .map(|field| CreateTableColumnOptions::from(field.as_ref()))
-                .collect();
+    if let Some(schema) = metadata.schema {
+        let declared_columns = std::mem::take(&mut options.columns);
+        let mut declared_by_lower: std::collections::HashMap<String, &CreateTableColumnOptions> =
+            std::collections::HashMap::with_capacity(declared_columns.len());
+        for col in &declared_columns {
+            declared_by_lower
+                .entry(col.name.to_lowercase())
+                .or_insert(col);
         }
-        if let Some(partition_by) = metadata.partition_by {
-            options.partition_by = partition_by;
-        }
+        options.columns = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let mut col = CreateTableColumnOptions::from(field.as_ref());
+                if !sail_common_datafusion::variant::is_variant_storage_field(field.as_ref()) {
+                    let declared = declared_columns
+                        .iter()
+                        .find(|c| c.name == *field.name())
+                        .or_else(|| declared_by_lower.get(&field.name().to_lowercase()).copied());
+                    if let Some(declared) = declared {
+                        col.data_type = preserve_create_column_timestamp_timezone(
+                            &declared.data_type,
+                            &col.data_type,
+                        );
+                    }
+                }
+                col
+            })
+            .collect();
     }
-    options.properties.extend(metadata.properties);
+    if let Some(partition_by) = metadata.partition_by {
+        options.partition_by = partition_by;
+    }
+    if let Some(authoritative_comment) = metadata.comment {
+        options.comment = authoritative_comment;
+    }
+    if !metadata.properties.is_empty() {
+        let authoritative_lower: std::collections::HashSet<String> = metadata
+            .properties
+            .iter()
+            .map(|(k, _)| k.to_lowercase())
+            .collect();
+        let mut retained = Vec::new();
+        let mut seen_retained_lower = std::collections::HashSet::new();
+        for (k, v) in std::mem::take(&mut options.properties).into_iter().rev() {
+            let lower = k.to_lowercase();
+            if !authoritative_lower.contains(&lower) && seen_retained_lower.insert(lower) {
+                retained.push((k, v));
+            }
+        }
+        retained.reverse();
+        retained.extend(metadata.properties);
+        options.properties = retained;
+    }
     Ok(Some(PreparedTableCreate {
         options,
         create_plan,
@@ -1744,11 +1811,131 @@ async fn prepare_created_table_storage_metadata(
     .map(|_| ())
 }
 
-async fn hydrate_missing_lakehouse_columns(
+fn preserve_create_column_timestamp_timezone(
+    declared: &datafusion::arrow::datatypes::DataType,
+    inferred: &datafusion::arrow::datatypes::DataType,
+) -> datafusion::arrow::datatypes::DataType {
+    use datafusion::arrow::datatypes::DataType;
+    if sail_common_datafusion::variant::is_marked_variant_storage_type(declared)
+        || sail_common_datafusion::variant::is_marked_variant_storage_type(inferred)
+    {
+        return inferred.clone();
+    }
+    match (declared, inferred) {
+        (DataType::Timestamp(u1, Some(declared_tz)), DataType::Timestamp(u2, Some(_)))
+            if u1 == u2 =>
+        {
+            DataType::Timestamp(*u2, Some(Arc::clone(declared_tz)))
+        }
+        (DataType::Struct(old_fields), DataType::Struct(new_fields)) => {
+            let fields = new_fields
+                .iter()
+                .map(|nf| {
+                    if sail_common_datafusion::variant::is_variant_storage_field(nf) {
+                        return Arc::clone(nf);
+                    }
+                    let old_match =
+                        old_fields
+                            .iter()
+                            .find(|of| of.name() == nf.name())
+                            .or_else(|| {
+                                let lower = nf.name().to_lowercase();
+                                old_fields
+                                    .iter()
+                                    .find(|of| of.name().to_lowercase() == lower)
+                            });
+                    if let Some(of) = old_match {
+                        let dt = preserve_create_column_timestamp_timezone(
+                            of.data_type(),
+                            nf.data_type(),
+                        );
+                        Arc::new(nf.as_ref().clone().with_data_type(dt))
+                    } else {
+                        Arc::clone(nf)
+                    }
+                })
+                .collect::<Vec<_>>();
+            DataType::Struct(fields.into())
+        }
+        (
+            DataType::List(old_e)
+            | DataType::LargeList(old_e)
+            | DataType::FixedSizeList(old_e, _)
+            | DataType::ListView(old_e)
+            | DataType::LargeListView(old_e),
+            DataType::List(new_e),
+        ) if !sail_common_datafusion::variant::is_variant_storage_field(new_e) => {
+            let dt =
+                preserve_create_column_timestamp_timezone(old_e.data_type(), new_e.data_type());
+            DataType::List(Arc::new(new_e.as_ref().clone().with_data_type(dt)))
+        }
+        (
+            DataType::List(old_e)
+            | DataType::LargeList(old_e)
+            | DataType::FixedSizeList(old_e, _)
+            | DataType::ListView(old_e)
+            | DataType::LargeListView(old_e),
+            DataType::LargeList(new_e),
+        ) if !sail_common_datafusion::variant::is_variant_storage_field(new_e) => {
+            let dt =
+                preserve_create_column_timestamp_timezone(old_e.data_type(), new_e.data_type());
+            DataType::LargeList(Arc::new(new_e.as_ref().clone().with_data_type(dt)))
+        }
+        (
+            DataType::List(old_e)
+            | DataType::LargeList(old_e)
+            | DataType::FixedSizeList(old_e, _)
+            | DataType::ListView(old_e)
+            | DataType::LargeListView(old_e),
+            DataType::FixedSizeList(new_e, size),
+        ) if !sail_common_datafusion::variant::is_variant_storage_field(new_e) => {
+            let dt =
+                preserve_create_column_timestamp_timezone(old_e.data_type(), new_e.data_type());
+            DataType::FixedSizeList(Arc::new(new_e.as_ref().clone().with_data_type(dt)), *size)
+        }
+        (DataType::Map(old_entries, _), DataType::Map(new_entries, sorted)) => {
+            if let (DataType::Struct(old_kv), DataType::Struct(new_kv)) =
+                (old_entries.data_type(), new_entries.data_type())
+                && let ([ok, ov], [nk, nv]) = (old_kv.as_ref(), new_kv.as_ref())
+            {
+                let k_dt = if sail_common_datafusion::variant::is_variant_storage_field(nk) {
+                    nk.data_type().clone()
+                } else {
+                    preserve_create_column_timestamp_timezone(ok.data_type(), nk.data_type())
+                };
+                let v_dt = if sail_common_datafusion::variant::is_variant_storage_field(nv) {
+                    nv.data_type().clone()
+                } else {
+                    preserve_create_column_timestamp_timezone(ov.data_type(), nv.data_type())
+                };
+                let updated_kv = vec![
+                    Arc::new(nk.as_ref().clone().with_data_type(k_dt)),
+                    Arc::new(nv.as_ref().clone().with_data_type(v_dt)),
+                ];
+                DataType::Map(
+                    Arc::new(
+                        new_entries
+                            .as_ref()
+                            .clone()
+                            .with_data_type(DataType::Struct(updated_kv.into())),
+                    ),
+                    *sorted,
+                )
+            } else {
+                inferred.clone()
+            }
+        }
+        _ => inferred.clone(),
+    }
+}
+
+async fn hydrate_lakehouse_table_metadata(
     ctx: &TaskContext,
     manager: &CatalogManager,
     table: &[String],
     table_status: &mut sail_common_datafusion::catalog::TableStatus,
+    only_if_columns_empty: bool,
+    refresh_properties: bool,
 ) -> CatalogResult<()> {
     let (location, format) = match &table_status.kind {
         TableKind::Table {
@@ -1756,7 +1943,7 @@ async fn hydrate_missing_lakehouse_columns(
             location: Some(location),
             format,
             ..
-        } if columns.is_empty() && is_lakehouse_format(format) => {
+        } if (!only_if_columns_empty || columns.is_empty()) && is_lakehouse_format(format) => {
             (location.clone(), format.clone())
         }
         _ => return Ok(()),
@@ -1771,16 +1958,19 @@ async fn hydrate_missing_lakehouse_columns(
         return Ok(());
     };
     let resolved = manager
-        .resolve_lakehouse_table(
+        .resolve_lakehouse_table_status(
             table,
-            crate::lakehouse::ResolveLakehouseTableRequest {
-                catalog_table: table.to_vec(),
-                operation: sail_common_datafusion::catalog::LakehouseOperation::Read,
-                requested_format: None,
-                options: vec![],
-            },
+            table_status,
+            sail_common_datafusion::catalog::LakehouseOperation::Read,
         )
         .await?;
+    if !matches!(
+        resolved.execution.pointer,
+        sail_common_datafusion::catalog::MetadataPointerAuthority::StorageDiscovery
+            | sail_common_datafusion::catalog::MetadataPointerAuthority::DeltaRatifiedCommits
+    ) {
+        return Ok(());
+    }
     install_table_storage_credentials(ctx, table, &resolved, resolved.initial_credentials.clone())
         .await?;
     let Some(metadata) = lake_source
@@ -1790,40 +1980,12 @@ async fn hydrate_missing_lakehouse_columns(
     else {
         return Ok(());
     };
-    let TableKind::Table {
-        columns,
-        partition_by,
-        ..
-    } = &mut table_status.kind
-    else {
-        return Ok(());
-    };
-    let inferred_partitions = metadata.partition_by.unwrap_or_default();
-    if partition_by.is_empty() {
-        *partition_by = inferred_partitions.clone();
-    }
-    let partition_names: std::collections::HashSet<&str> = partition_by
-        .iter()
-        .map(|field| field.column.as_str())
-        .collect();
-    *columns = metadata
-        .schema
-        .fields()
-        .iter()
-        .map(|field| sail_common_datafusion::catalog::TableColumnStatus {
-            metadata: field.metadata().clone().into(),
-            name: field.name().clone(),
-            data_type: field.data_type().clone(),
-            nullable: field.is_nullable(),
-            comment: field.metadata().get("comment").cloned(),
-            default: None,
-            generated_always_as: None,
-            identity: None,
-            is_partition: partition_names.contains(field.name().as_str()),
-            is_bucket: false,
-            is_cluster: false,
-        })
-        .collect();
+    sail_common_datafusion::lakesource::apply_lake_source_metadata_to_table_status(
+        table_status,
+        metadata,
+        refresh_properties && format.eq_ignore_ascii_case("delta"),
+        false,
+    );
     Ok(())
 }
 
@@ -3672,6 +3834,7 @@ mod tests {
                         column: "dt".to_string(),
                         transform: None,
                     }]),
+                    comment: None,
                 }))
             }
         }
@@ -3889,23 +4052,30 @@ mod tests {
         })?;
         let task_ctx = ctx.task_ctx();
 
-        // Populated catalog columns must bypass storage inference.
-        let _ = CatalogCommand::DescribeTable {
+        let str_val = |col: &datafusion::arrow::array::ArrayRef, row: usize| -> String {
+            datafusion::arrow::util::display::array_value_to_string(col, row).unwrap_or_default()
+        };
+
+        // DESCRIBE TABLE and LIST COLUMNS refresh authoritative LakeSource columns even when
+        // the catalog entry carries stale populated columns.
+        let pop_desc = CatalogCommand::DescribeTable {
             table: vec!["dbo".to_string(), "populated_cols".to_string()],
             extended: false,
         }
         .execute(task_ctx.as_ref(), &manager)
         .await?;
-        let _ = CatalogCommand::ListColumns {
+        let pop_desc_names: Vec<String> = (0..pop_desc.num_rows())
+            .map(|i| str_val(pop_desc.column(0), i))
+            .collect();
+        assert_eq!(pop_desc_names, vec!["id", "payload", "dt"]);
+
+        let pop_listed = CatalogCommand::ListColumns {
             table: vec!["dbo".to_string(), "populated_cols".to_string()],
         }
         .execute(task_ctx.as_ref(), &manager)
         .await?;
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-
-        let str_val = |col: &datafusion::arrow::array::ArrayRef, row: usize| -> String {
-            datafusion::arrow::util::display::array_value_to_string(col, row).unwrap_or_default()
-        };
+        assert_eq!(pop_listed.num_rows(), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         // DESCRIBE TABLE recovers nested types, comments, and partition columns.
         let desc = CatalogCommand::DescribeTable {
@@ -3954,6 +4124,10 @@ mod tests {
             .find(|&i| str_val(extended.column(1), i) == "empty_cols")
             .ok_or("missing empty_cols in SHOW TABLE EXTENDED")?;
         assert!(str_val(extended.column(3), empty_idx).contains("payload"));
+        let pop_idx = (0..extended.num_rows())
+            .find(|&i| str_val(extended.column(1), i) == "populated_cols")
+            .ok_or("missing populated_cols in SHOW TABLE EXTENDED")?;
+        assert!(str_val(extended.column(3), pop_idx).contains("existing"));
 
         Ok(())
     }

@@ -78,6 +78,32 @@ pub(crate) fn is_spark_v2_reserved_table_property(key: &str) -> bool {
         .any(|reserved| key.eq_ignore_ascii_case(reserved))
 }
 
+pub(crate) fn is_user_forbidden_reserved_property(key: &str) -> bool {
+    key.eq_ignore_ascii_case("is_managed_location")
+        || key.eq_ignore_ascii_case("option.is_managed_location")
+}
+
+/// Unity Catalog OSS `/delta/v1` required Delta table properties (`DeltaRestService.java:70-76`).
+pub(crate) const UC_MANAGED_DELTA_REQUIRED_PROPERTIES: [(&str, &str); 5] = [
+    ("delta.enableInCommitTimestamps", "true"),
+    ("delta.enableDeletionVectors", "true"),
+    ("delta.checkpointPolicy", "v2"),
+    ("delta.checkpoint.writeStatsAsStruct", "true"),
+    ("delta.checkpoint.writeStatsAsJson", "true"),
+];
+
+pub(crate) fn uc_managed_required_property_value(
+    canonical_key: &str,
+    iceberg_compat_v2_enabled: bool,
+) -> Option<&'static str> {
+    if canonical_key == "delta.enableDeletionVectors" && iceberg_compat_v2_enabled {
+        return None;
+    }
+    UC_MANAGED_DELTA_REQUIRED_PROPERTIES
+        .iter()
+        .find_map(|&(key, required)| (key == canonical_key).then_some(required))
+}
+
 pub(crate) fn protocol_with_catalog_managed(protocol: &Protocol) -> Protocol {
     protocol.merge_upgrade_requirements(&Protocol::new(
         3,

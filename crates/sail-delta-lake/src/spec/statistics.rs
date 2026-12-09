@@ -10,10 +10,9 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, NullBufferBuilder, StringArray, StructArray};
-use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use datafusion::arrow::datatypes::{DataType as ArrowDataType, SchemaRef as ArrowSchemaRef};
 use datafusion::arrow::json::ReaderBuilder as JsonReaderBuilder;
 use datafusion::arrow::record_batch::RecordBatch;
-use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::error::DeltaError as DeltaTableError;
@@ -630,7 +629,7 @@ fn physical_path_eq_ref(left: &[&str], right: &[String]) -> bool {
         && left
             .iter()
             .zip(right)
-            .all(|(a, b)| spark_case_insensitive_name_eq(a, b))
+            .all(|(a, b)| a.to_lowercase() == b.to_lowercase())
 }
 
 fn should_include_column(column_path: &[&str], column_names: &[ColumnName]) -> bool {
@@ -651,11 +650,28 @@ pub fn column_path_starts_with<A: AsRef<str>>(
             .zip(prefix)
             .all(|(column_part, prefix_part)| {
                 if case_insensitive {
-                    spark_case_insensitive_name_eq(column_part.as_ref(), prefix_part)
+                    column_part.as_ref().to_lowercase() == prefix_part.to_lowercase()
                 } else {
                     column_part.as_ref() == prefix_part
                 }
             })
+}
+
+/// Returns `true` if `dt` is an Arrow binary-like leaf type (`Binary`, `LargeBinary`,
+/// `BinaryView`, `FixedSizeBinary`, or `Dictionary` / `RunEndEncoded` wrapping a binary-like
+/// type). Binary columns do not emit `minValues`/`maxValues` in Delta file statistics.
+pub(crate) fn is_binary_like_arrow_type(dt: &ArrowDataType) -> bool {
+    match dt {
+        ArrowDataType::Binary
+        | ArrowDataType::LargeBinary
+        | ArrowDataType::BinaryView
+        | ArrowDataType::FixedSizeBinary(_) => true,
+        ArrowDataType::Dictionary(_, value_type) => is_binary_like_arrow_type(value_type),
+        ArrowDataType::RunEndEncoded(_, values_field) => {
+            is_binary_like_arrow_type(values_field.data_type())
+        }
+        _ => false,
+    }
 }
 
 /// Returns `true` if `data_type` is eligible for Delta `minValues`/`maxValues` data-skipping
@@ -663,7 +679,7 @@ pub fn column_path_starts_with<A: AsRef<str>>(
 ///
 /// Eligible types: Numeric (`Byte`, `Short`, `Integer`, `Long`, `Float`, `Double`, `Decimal`),
 /// `Date`, `Timestamp`, `TimestampNtz`, `String`, and `Variant` when `include_variant` is `true`.
-/// `Boolean`, `Binary`, `Array`, `Map`, and `Struct` are not eligible.
+/// `Boolean`, `Binary`, `Void`, `Array`, `Map`, and `Struct` are not eligible.
 pub fn is_skipping_eligible_datatype(data_type: &DataType, include_variant: bool) -> bool {
     match data_type {
         DataType::Primitive(
@@ -680,7 +696,9 @@ pub fn is_skipping_eligible_datatype(data_type: &DataType, include_variant: bool
             | PrimitiveType::String,
         ) => true,
         DataType::Variant(_) => include_variant,
-        DataType::Primitive(PrimitiveType::Boolean | PrimitiveType::Binary)
+        DataType::Primitive(
+            PrimitiveType::Boolean | PrimitiveType::Binary | PrimitiveType::Void,
+        )
         | DataType::Array(_)
         | DataType::Map(_)
         | DataType::Struct(_) => false,

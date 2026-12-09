@@ -9,6 +9,7 @@ use sail_common_datafusion::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA
 use sail_common_datafusion::datasource::{
     MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode, TableDefinitionReplace,
 };
+use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -17,17 +18,22 @@ use crate::delta_log::LogStore;
 use crate::lake_source::{DeltaTableDefinitionInput, build_delta_table_definition};
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::schema::{
-    add_type_widening_metadata, collect_type_changes, column_mapping_mode, evolve_schema,
+    DependentMutation, add_type_widening_metadata, collect_type_changes, column_mapping_mode,
+    delta_col_eq, delta_col_key, evolve_schema, find_arrow_field_ignore_case,
     format_type_change_path, get_physical_schema, inject_default_expressions,
     inject_generation_expressions, inject_identity_columns,
-    is_supported_type_change_for_schema_evolution, normalize_delta_schema,
-    protocol_can_write_type_widening, resolve_physical_partition_columns,
-    schema_contains_type_widening_metadata, strip_column_mapping_metadata,
+    is_supported_type_change_for_schema_evolution, normalize_delta_schema, overwrite_table_schema,
+    protocol_can_write_type_widening, protocol_for_implicit_metadata_update,
+    resolve_physical_partition_columns, schema_contains_type_widening_metadata,
+    strip_column_mapping_metadata, strip_implicit_write_column_feature_metadata,
+    validate_no_dependent_expressions, validate_no_duplicate_fields_arrow,
+    validate_no_duplicate_fields_delta, validate_unmapped_delta_names,
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
     Action, ColumnMappingMode, DeltaOperation, DomainMetadata, Metadata, MetadataValue, Protocol,
     SaveMode, StructField, StructType, Transaction, WriteOverwriteScope,
+    validate_non_empty_physical_write_schema, validate_void_placement,
 };
 use crate::table::DeltaSnapshot;
 
@@ -246,17 +252,13 @@ pub fn prepare_delta_write_context(
     operation_override: Option<DeltaOperation>,
     table_definition_replace: Option<&TableDefinitionReplace>,
 ) -> Result<DeltaWriteContext> {
-    let input_schema =
-        strip_column_mapping_metadata(&normalize_delta_schema(&apply_target_nullability(
-            &schema_without_writer_metric_columns(
-                input_schema,
-                options.merge_change_data_preimage.as_deref(),
-            ),
-            &options.target_nullability,
-        )));
-    let mut initial_actions: Vec<Action> = Vec::new();
-    let mut schema_actions: Vec<Action> = Vec::new();
-    let planned_operation = operation_for_sink_mode(table_url, partition_columns, sink_mode);
+    let raw_without_metrics = schema_without_writer_metric_columns(
+        input_schema,
+        options.merge_change_data_preimage.as_deref(),
+    );
+    validate_no_duplicate_fields_arrow(raw_without_metrics.as_ref())
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
     let is_table_replace = table_definition_replace.is_some();
     let replaces_metadata = table_definition_replace.is_some_and(|r| r.replace_metadata);
     if is_table_replace && options.overwrite_schema == Some(false) {
@@ -264,6 +266,22 @@ pub fn prepare_delta_write_context(
             "The option 'overwriteSchema' cannot be set to 'false' when replacing a Delta table"
         );
     }
+    let base_for_nullability = if (!table_exists || replaces_metadata) && create_actions.is_none() {
+        Arc::new(nullable_query_schema(raw_without_metrics.as_ref()))
+    } else {
+        raw_without_metrics
+    };
+    let input_schema = strip_column_mapping_metadata(&normalize_delta_schema(
+        &apply_target_nullability(&base_for_nullability, &options.target_nullability),
+    ));
+    let mut initial_actions: Vec<Action> = Vec::new();
+    let mut schema_actions: Vec<Action> = Vec::new();
+    let planned_operation = operation_for_sink_mode(table_url, partition_columns, sink_mode);
+    let create_save_mode = if is_table_replace {
+        SaveMode::Overwrite
+    } else {
+        create_save_mode_for_sink_mode(sink_mode)
+    };
 
     let (final_schema, effective_mode, operation, annotated_schema_opt) =
         if !table_exists && let Some((protocol, metadata)) = create_actions {
@@ -281,7 +299,7 @@ pub fn prepare_delta_write_context(
             initial_actions.push(Action::Protocol(protocol.clone()));
             initial_actions.push(Action::Metadata(metadata.clone()));
             let op = Some(DeltaOperation::Create {
-                mode: SaveMode::ErrorIfExists,
+                mode: create_save_mode,
                 location: table_url.to_string(),
                 protocol: Box::new(protocol.clone()),
                 metadata: Box::new(metadata.clone()),
@@ -301,6 +319,9 @@ pub fn prepare_delta_write_context(
             let final_schema = normalize_delta_schema(&input_schema);
             let mut kernel_schema = StructType::try_from(final_schema.as_ref())
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if !table_exists && create_actions.is_none() {
+                kernel_schema = strip_implicit_write_column_feature_metadata(&kernel_schema);
+            }
             kernel_schema =
                 apply_column_features_for_create(kernel_schema, options, table_definition_replace)?;
             let built = build_delta_table_definition(DeltaTableDefinitionInput {
@@ -323,11 +344,7 @@ pub fn prepare_delta_write_context(
                 initial_actions.push(Action::Metadata(metadata.clone()));
             }
             let op = Some(DeltaOperation::Create {
-                mode: if is_table_replace {
-                    SaveMode::Overwrite
-                } else {
-                    SaveMode::ErrorIfExists
-                },
+                mode: create_save_mode,
                 location: table_url.to_string(),
                 protocol: Box::new(built.protocol),
                 metadata: Box::new(metadata),
@@ -351,7 +368,7 @@ pub fn prepare_delta_write_context(
                 _ => SaveMode::Append,
             };
             let schema_mode = get_schema_mode(options, save_mode, sink_mode)?;
-            let (schema, mut metadata) = handle_schema_evolution(
+            let (schema, evolved_protocol, mut metadata) = handle_schema_evolution(
                 snapshot.as_ref(),
                 &input_schema,
                 schema_mode,
@@ -367,7 +384,12 @@ pub fn prepare_delta_write_context(
                         .with_description(Some(comment.clone())),
                 );
             }
-            schema_actions = metadata.into_iter().map(Action::Metadata).collect();
+            if let Some(proto) = evolved_protocol {
+                schema_actions.push(Action::Protocol(proto));
+            }
+            if let Some(meta) = metadata {
+                schema_actions.push(Action::Metadata(meta));
+            }
             (
                 normalize_delta_schema(&schema),
                 snapshot.effective_column_mapping_mode(),
@@ -429,6 +451,17 @@ pub fn prepare_delta_write_context(
         physical_partition_columns,
     };
 
+    validate_no_duplicate_fields_delta(&context.final_schema)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    validate_void_placement(&context.final_schema)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    validate_non_empty_physical_write_schema(&context.final_schema, partition_columns)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    if matches!(effective_mode, ColumnMappingMode::None) {
+        validate_unmapped_delta_names(&context.final_schema)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    }
+
     let (effective_protocol, effective_metadata) = context.effective_protocol_and_metadata();
     if let (Some(protocol), Some(metadata), Some(operation)) = (
         effective_protocol,
@@ -438,6 +471,16 @@ pub fn prepare_delta_write_context(
         let effective_schema = metadata
             .parse_schema()
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        validate_no_duplicate_fields_delta(&effective_schema)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        validate_void_placement(&effective_schema)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        validate_non_empty_physical_write_schema(&effective_schema, metadata.partition_columns())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if matches!(effective_mode, ColumnMappingMode::None) {
+            validate_unmapped_delta_names(&effective_schema)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
         DeltaWriteContext::validate_write_target(
             table_snapshot,
             protocol,
@@ -487,7 +530,9 @@ fn apply_column_features_for_create(
         let fields = kernel_schema
             .into_fields()
             .map(|field| {
-                if let Some(comment) = column_comments.get(field.name())
+                if let Some((_, comment)) = column_comments
+                    .iter()
+                    .find(|(k, _)| delta_col_eq(k, field.name()))
                     && !field.metadata().contains_key("comment")
                 {
                     let StructField {
@@ -569,8 +614,14 @@ fn apply_target_nullability(
             .iter()
             .map(|field| {
                 let nullable = target_nullability
-                    .get(field.name())
-                    .copied()
+                    .iter()
+                    .find_map(|(k, v)| delta_col_eq(k, field.name()).then_some(*v))
+                    .or_else(|| {
+                        field
+                            .metadata()
+                            .get(SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY)
+                            .and_then(|v| v.parse::<bool>().ok())
+                    })
                     .unwrap_or_else(|| field.is_nullable());
                 let mut metadata = field.metadata().clone();
                 metadata.remove(SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY);
@@ -580,6 +631,17 @@ fn apply_target_nullability(
             .collect::<Vec<_>>(),
         schema.metadata().clone(),
     ))
+}
+
+fn create_save_mode_for_sink_mode(sink_mode: &PhysicalSinkMode) -> SaveMode {
+    match sink_mode {
+        PhysicalSinkMode::Append => SaveMode::Append,
+        PhysicalSinkMode::IgnoreIfExists => SaveMode::Ignore,
+        PhysicalSinkMode::Overwrite
+        | PhysicalSinkMode::OverwriteIf { .. }
+        | PhysicalSinkMode::OverwritePartitions => SaveMode::Overwrite,
+        PhysicalSinkMode::ErrorIfExists => SaveMode::ErrorIfExists,
+    }
 }
 
 fn operation_for_sink_mode(
@@ -645,7 +707,7 @@ fn handle_schema_evolution(
     input_schema: &SchemaRef,
     schema_mode: Option<SchemaMode>,
     partition_columns: &[String],
-) -> Result<(SchemaRef, Option<Metadata>)> {
+) -> Result<(SchemaRef, Option<Protocol>, Option<Metadata>)> {
     let table_arrow_schema = Arc::new(
         snapshot
             .metadata()
@@ -659,13 +721,33 @@ fn handle_schema_evolution(
             if merged_schema.fields() != table_arrow_schema.fields() {
                 let mut candidate_kernel = StructType::try_from(merged_schema.as_ref())
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                validate_no_duplicate_fields_delta(&candidate_kernel)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                validate_void_placement(&candidate_kernel)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 let current_metadata = snapshot.metadata();
                 let current_kernel = StructType::try_from(snapshot.schema())
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 let mode = snapshot.effective_column_mapping_mode();
+                if matches!(mode, ColumnMappingMode::None) {
+                    validate_unmapped_delta_names(&candidate_kernel)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                }
                 let type_changes = collect_type_changes(&current_kernel, &candidate_kernel)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 if !type_changes.is_empty() {
+                    for (struct_path, change) in &type_changes {
+                        let full_path =
+                            [struct_path.as_slice(), change.field_path.as_slice()].concat();
+                        validate_no_dependent_expressions(
+                            &current_kernel,
+                            current_metadata.configuration(),
+                            &full_path,
+                            DependentMutation::WriteTypeEvolution,
+                            &[],
+                        )
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    }
                     if !snapshot.table_properties().enable_type_widening() {
                         return Err(DataFusionError::Plan(
                             "Delta type widening schema evolution requires table property \
@@ -703,31 +785,66 @@ fn handle_schema_evolution(
                         add_type_widening_metadata(&current_kernel, &candidate_kernel)
                             .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 }
-                let (_final_kernel, updated_metadata) =
+                let (final_kernel, updated_metadata) =
                     evolve_schema(&current_kernel, &candidate_kernel, current_metadata, mode)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                Ok((merged_schema, Some(updated_metadata)))
+                let (new_proto, proto_upgraded) =
+                    protocol_for_implicit_metadata_update(snapshot.protocol(), &updated_metadata)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let final_arrow = Arc::new(
+                    Schema::try_from(&final_kernel)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                );
+                Ok((
+                    final_arrow,
+                    proto_upgraded.then_some(new_proto),
+                    Some(updated_metadata),
+                ))
             } else {
-                Ok((table_arrow_schema, None))
+                Ok((table_arrow_schema, None, None))
             }
         }
         Some(SchemaMode::Overwrite) => {
-            let candidate_kernel = StructType::try_from(input_schema.as_ref())
+            let nullable_input = nullable_query_schema(input_schema.as_ref());
+            let candidate_kernel = StructType::try_from(&nullable_input)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            validate_no_duplicate_fields_delta(&candidate_kernel)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            validate_void_placement(&candidate_kernel)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let current_metadata = snapshot.metadata();
             let current_kernel = StructType::try_from(snapshot.schema())
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let mode = snapshot.effective_column_mapping_mode();
-            let (_final_kernel, updated_metadata) =
-                evolve_schema(&current_kernel, &candidate_kernel, current_metadata, mode)
+            if matches!(mode, ColumnMappingMode::None) {
+                validate_unmapped_delta_names(&candidate_kernel)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let updated_metadata =
-                updated_metadata.with_partition_columns(partition_columns.to_vec());
-            Ok((input_schema.clone(), Some(updated_metadata)))
+            }
+            let resolved_partitions = crate::schema::manager::canonicalize_partition_columns(
+                &candidate_kernel,
+                partition_columns.to_vec(),
+            )
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let (final_kernel, updated_metadata) =
+                overwrite_table_schema(&current_kernel, &candidate_kernel, current_metadata, mode)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let updated_metadata = updated_metadata.with_partition_columns(resolved_partitions);
+            let (new_proto, proto_upgraded) =
+                protocol_for_implicit_metadata_update(snapshot.protocol(), &updated_metadata)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let final_arrow = Arc::new(
+                Schema::try_from(&final_kernel)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            );
+            Ok((
+                final_arrow,
+                proto_upgraded.then_some(new_proto),
+                Some(updated_metadata),
+            ))
         }
         None => {
             validate_schema_compatibility(&table_arrow_schema, input_schema)?;
-            Ok((table_arrow_schema, None))
+            Ok((table_arrow_schema, None, None))
         }
     }
 }
@@ -737,29 +854,31 @@ fn merge_schemas(table_schema: &Schema, input_schema: &Schema) -> Result<SchemaR
     let mut field_order: Vec<String> = Vec::new();
 
     for field in table_schema.fields() {
-        let field_name = field.name().clone();
-        field_map.insert(field_name.clone(), field.as_ref().clone());
-        field_order.push(field_name);
+        let key = delta_col_key(field.name());
+        field_map.insert(key.clone(), field.as_ref().clone());
+        field_order.push(key);
     }
 
     for input_field in input_schema.fields() {
-        let field_name = input_field.name().clone();
-        if let Some(existing_field) = field_map.get(&field_name) {
+        let key = delta_col_key(input_field.name());
+        if let Some(existing_field) = field_map.get(&key) {
             let promoted_field =
                 DeltaTypeConverter::promote_field_types(existing_field, input_field)?;
-            field_map.insert(field_name, promoted_field);
+            field_map.insert(key, promoted_field);
         } else {
-            field_map.insert(field_name.clone(), input_field.as_ref().clone());
-            field_order.push(field_name);
+            let new_field =
+                strip_implicit_column_features_arrow(&nullable_query_field(input_field.as_ref()));
+            field_map.insert(key.clone(), new_field);
+            field_order.push(key);
         }
     }
 
     let merged_fields = field_order
         .into_iter()
-        .map(|name| {
-            field_map.remove(&name).ok_or_else(|| {
+        .map(|key| {
+            field_map.remove(&key).ok_or_else(|| {
                 DataFusionError::Internal(format!(
-                    "Field '{name}' missing during schema merge construction",
+                    "Field '{key}' missing during schema merge construction",
                 ))
             })
         })
@@ -768,17 +887,40 @@ fn merge_schemas(table_schema: &Schema, input_schema: &Schema) -> Result<SchemaR
     Ok(Arc::new(Schema::new(merged_fields)))
 }
 
+fn strip_implicit_column_features_arrow(field: &Field) -> Field {
+    let mut cleaned = field.clone();
+    if !cleaned.metadata().is_empty() {
+        let mut meta = cleaned.metadata().clone();
+        meta.retain(|k, _| {
+            !matches!(
+                k.as_str(),
+                "delta.generationExpression"
+                    | "CURRENT_DEFAULT"
+                    | "EXISTS_DEFAULT"
+                    | "delta.invariants"
+                    | "delta.typeChanges"
+            ) && !k.starts_with("delta.identity.")
+        });
+        cleaned = Field::new(
+            cleaned.name().clone(),
+            cleaned.data_type().clone(),
+            cleaned.is_nullable(),
+        )
+        .with_metadata(meta);
+    }
+    cleaned
+}
+
 fn validate_schema_compatibility(table_schema: &Schema, input_schema: &Schema) -> Result<()> {
     for input_field in input_schema.fields() {
-        match table_schema.field_with_name(input_field.name()) {
-            Ok(table_field) => {
-                if table_field.data_type() != input_field.data_type()
-                    && DeltaTypeConverter::validate_cast_safety(
-                        input_field.data_type(),
-                        table_field.data_type(),
-                        input_field.name(),
-                    )
-                    .is_err()
+        match find_arrow_field_ignore_case(table_schema.fields(), input_field.name()) {
+            Some((_, table_field)) => {
+                if DeltaTypeConverter::validate_field_cast_safety(
+                    input_field.as_ref(),
+                    table_field.as_ref(),
+                    input_field.name(),
+                )
+                .is_err()
                 {
                     return Err(DataFusionError::Plan(format!(
                         "Schema mismatch for field '{}': table has type {:?}, input has type {:?}. Use mergeSchema=true to allow schema evolution.",
@@ -788,7 +930,7 @@ fn validate_schema_compatibility(table_schema: &Schema, input_schema: &Schema) -
                     )));
                 }
             }
-            Err(_) => {
+            None => {
                 return Err(DataFusionError::Plan(format!(
                     "Field '{}' not found in table schema. Use mergeSchema=true to allow schema evolution.",
                     input_field.name()

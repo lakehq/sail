@@ -6,11 +6,15 @@ use indexmap::IndexSet;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::CatalogTableColumnIdentity;
 
-use super::mapping::{annotate_new_fields_for_column_mapping, compute_max_column_id};
+use super::delta_col_eq;
+use super::mapping::{
+    annotate_new_fields_for_column_mapping, annotate_schema_for_overwrite, compute_max_column_id,
+};
 use crate::spec::{
-    CheckpointPolicy, ColumnMappingMode, ColumnMetadataKey, DataType,
-    DeltaError as DeltaTableError, DeltaResult, Metadata, MetadataValue, Protocol, StructField,
-    StructType, TableFeature, TableProperties, contains_timestampntz, contains_variant,
+    ArrayType, CheckpointPolicy, ColumnMappingMode, ColumnMetadataKey, DataType,
+    DeltaError as DeltaTableError, DeltaResult, MapType, Metadata, MetadataValue, PrimitiveType,
+    Protocol, StructField, StructType, TableFeature, TableProperties, contains_timestampntz,
+    contains_variant,
 };
 
 /// Check if a Delta StructType schema contains any columns with generation expressions.
@@ -62,7 +66,10 @@ fn inject_string_column_metadata(
 ) -> StructType {
     let metadata_key = key.as_ref();
     let fields = schema.into_fields().map(|field| {
-        let Some(expr) = expressions.get(&field.name) else {
+        let Some((_, expr)) = expressions
+            .iter()
+            .find(|(k, _)| delta_col_eq(k, &field.name))
+        else {
             return field;
         };
         if matches!(
@@ -118,7 +125,10 @@ pub(crate) fn inject_identity_columns(
     identity_columns: &HashMap<String, CatalogTableColumnIdentity>,
 ) -> StructType {
     let fields = schema.into_fields().map(|field| {
-        if let Some(identity) = identity_columns.get(&field.name) {
+        if let Some((_, identity)) = identity_columns
+            .iter()
+            .find(|(k, _)| delta_col_eq(k, &field.name))
+        {
             let StructField {
                 name,
                 data_type,
@@ -190,6 +200,146 @@ pub fn evolve_schema(
     Ok(updated)
 }
 
+fn is_implicit_write_column_feature_key(key: &str) -> bool {
+    key == ColumnMetadataKey::GenerationExpression.as_ref()
+        || key == ColumnMetadataKey::CurrentDefault.as_ref()
+        || key == ColumnMetadataKey::ExistsDefault.as_ref()
+        || key == ColumnMetadataKey::Invariants.as_ref()
+        || key == ColumnMetadataKey::TypeChanges.as_ref()
+        || key == ColumnMetadataKey::IdentityStart.as_ref()
+        || key == ColumnMetadataKey::IdentityStep.as_ref()
+        || key == ColumnMetadataKey::IdentityHighWaterMark.as_ref()
+        || key == ColumnMetadataKey::IdentityAllowExplicitInsert.as_ref()
+        || key.starts_with("delta.identity.")
+}
+
+/// Strip DDL-only column feature metadata (`delta.generationExpression`, `CURRENT_DEFAULT`,
+/// `EXISTS_DEFAULT`, `delta.identity.*`, `delta.invariants`, `delta.typeChanges`) from an
+/// implicit query-derived write or `overwriteSchema = true` schema while preserving `"comment"`
+/// and `DataType::Variant`.
+pub fn strip_implicit_write_column_feature_metadata(schema: &StructType) -> StructType {
+    fn strip_field(field: &StructField) -> StructField {
+        let data_type = strip_type(field.data_type());
+        let mut metadata = field.metadata().clone();
+        metadata.retain(|k, _| !is_implicit_write_column_feature_key(k));
+        StructField {
+            name: field.name().clone(),
+            data_type,
+            nullable: field.is_nullable(),
+            metadata,
+        }
+    }
+
+    fn strip_type(data_type: &DataType) -> DataType {
+        match data_type {
+            DataType::Struct(st) => DataType::Struct(Box::new(StructType::new_unchecked(
+                st.fields().map(strip_field),
+            ))),
+            DataType::Array(arr) => DataType::Array(Box::new(ArrayType::new(
+                strip_type(arr.element_type()),
+                arr.contains_null(),
+            ))),
+            DataType::Map(map) => DataType::Map(Box::new(MapType::new(
+                strip_type(map.key_type()),
+                strip_type(map.value_type()),
+                map.value_contains_null(),
+            ))),
+            other => other.clone(),
+        }
+    }
+
+    StructType::new_unchecked(schema.fields().map(strip_field))
+}
+
+/// Replace table schema for `overwriteSchema = true`, stripping implicit DDL column features,
+/// reusing column-mapping `(id, physicalName)` only for unchanged-type fields while keeping
+/// `maxColumnId` monotonic and `metadata.configuration()` (`delta.constraints.*`) intact.
+pub fn overwrite_table_schema(
+    existing: &StructType,
+    candidate: &StructType,
+    metadata: &Metadata,
+    mode: ColumnMappingMode,
+) -> DeltaResult<(StructType, Metadata)> {
+    let cleaned = strip_implicit_write_column_feature_metadata(candidate);
+    if matches!(mode, ColumnMappingMode::Name | ColumnMappingMode::Id) {
+        let base_max = metadata
+            .configuration()
+            .get("delta.columnMapping.maxColumnId")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(compute_max_column_id(existing));
+        let (annotated, last_id) = annotate_schema_for_overwrite(existing, &cleaned, base_max + 1);
+        let new_max = base_max.max(last_id);
+        let meta_with_schema = metadata.clone().with_schema(&annotated)?;
+        let meta_with_max = meta_with_schema.add_config_key(
+            "delta.columnMapping.maxColumnId".to_string(),
+            new_max.to_string(),
+        );
+        Ok((annotated, meta_with_max))
+    } else {
+        let meta = metadata.clone().with_schema(&cleaned)?;
+        Ok((cleaned, meta))
+    }
+}
+
+/// Auto-upgrade protocol during implicit write metadata updates (`mergeSchema = true` /
+/// `overwriteSchema = true`) strictly for `VariantType` / `VariantShreddingPreview` (or stable
+/// `VariantShredding` when explicitly requested), never auto-enabling `timestampNtz`.
+pub fn protocol_for_implicit_metadata_update(
+    existing: &Protocol,
+    metadata: &Metadata,
+) -> DeltaResult<(Protocol, bool)> {
+    let schema = metadata.parse_schema()?;
+    let has_variant = contains_variant(schema.fields());
+    if !has_variant {
+        return Ok((existing.clone(), false));
+    }
+    let needs_variant = !crate::transaction::PROTOCOL.supports_variant_schema(existing);
+    let table_properties = TableProperties::from(metadata.configuration().iter());
+    let needs_shredding = table_properties.enable_variant_shredding()
+        && !crate::transaction::PROTOCOL.supports_variant_shredding(existing);
+    if !needs_variant && !needs_shredding {
+        return Ok((existing.clone(), false));
+    }
+
+    let explicit = explicit_table_features(metadata.configuration())?;
+    let mut reader_features = IndexSet::new();
+    let mut writer_features = IndexSet::new();
+    if needs_variant {
+        enable_variant_type_features_for_schema(
+            &mut reader_features,
+            &mut writer_features,
+            &explicit,
+        );
+    }
+    if needs_shredding {
+        if explicit.contains(&TableFeature::VariantShredding) {
+            enable_variant_shredding_feature(
+                &mut reader_features,
+                &mut writer_features,
+                TableFeature::VariantShredding,
+            );
+        } else {
+            enable_variant_shredding_feature(
+                &mut reader_features,
+                &mut writer_features,
+                TableFeature::VariantShreddingPreview,
+            );
+        }
+    }
+    let desired = Protocol::new(
+        3,
+        7,
+        Some(reader_features.into_iter().collect()),
+        Some(writer_features.into_iter().collect()),
+    );
+    let merged = existing
+        .merge_upgrade_requirements(&desired)
+        .normalize_for_alter();
+    let upgraded = merged != *existing;
+    Ok((merged, upgraded))
+}
+
 pub(crate) fn canonicalize_partition_columns(
     schema: &StructType,
     partition_columns: Vec<String>,
@@ -212,6 +362,12 @@ pub(crate) fn canonicalize_partition_columns(
         if matches!(field.data_type(), DataType::Variant(_)) {
             return Err(DeltaTableError::schema(format!(
                 "VARIANT column `{}` cannot be used as a partition column",
+                field.name()
+            )));
+        }
+        if matches!(field.data_type(), DataType::Primitive(PrimitiveType::Void)) {
+            return Err(DeltaTableError::schema(format!(
+                "[DELTA_CANNOT_WRITE_EMPTY_SCHEMA] VOID column `{}` cannot be used as a partition column",
                 field.name()
             )));
         }

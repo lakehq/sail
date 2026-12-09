@@ -8,6 +8,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use datafusion::functions_aggregate::count::count_udaf;
+use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::utils::expr::COUNT_STAR_EXPANSION;
 use datafusion_common::{
@@ -28,6 +29,7 @@ use educe::Educe;
 use log::trace;
 use sail_common_datafusion::column_features::ColumnFeaturesBuilder;
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::utils::datetime::arrow_timezone_label;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::misc::raise_error::RaiseError;
@@ -36,7 +38,8 @@ use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use crate::check_constraints::apply_delta_check_constraint_filter;
 use crate::monotonic_id::MonotonicIdNode;
 use crate::row_level::{
-    RowLevelEffectRequirements, StructFieldAlignment, align_row_level_value, evolve_row_level_field,
+    RowLevelEffectRequirements, StructFieldAlignment, align_row_level_field_value,
+    evolve_row_level_field, is_nested_or_variant_row_level_field, row_level_carrier_field,
 };
 
 pub const SOURCE_PRESENT_COLUMN: &str = "__sail_merge_source_row_present";
@@ -170,7 +173,7 @@ fn merge_name_key(name: &str, case_sensitive: bool) -> String {
     if case_sensitive {
         name.to_string()
     } else {
-        name.to_ascii_lowercase()
+        name.to_lowercase()
     }
 }
 
@@ -178,7 +181,7 @@ fn merge_names_equal(left: &str, right: &str, case_sensitive: bool) -> bool {
     if case_sensitive {
         left == right
     } else {
-        left.eq_ignore_ascii_case(right)
+        left.to_lowercase() == right.to_lowercase()
     }
 }
 
@@ -349,20 +352,32 @@ pub fn expand_merge(
             } else {
                 None
             };
-            let target_type = evolved_target
-                .as_ref()
-                .map(|field| field.data_type())
-                .unwrap_or_else(|| field.data_type());
+            let base_target = evolved_target.as_ref().unwrap_or(target_field.as_ref());
+            let carrier_target = row_level_carrier_field(base_target);
             // Use unqualified column to avoid alias-mismatch when upstream qualifiers differ.
-            Ok(align_row_level_value(
-                Expr::Column(Column::from_name(field.name().clone())),
-                field.data_type(),
-                target_type,
+            let col_expr = Expr::Column(Column::from_name(field.name().clone()));
+            if evolved_target.is_none()
+                && field.data_type() == carrier_target.data_type()
+                && !is_nested_or_variant_row_level_field(&carrier_target)
+            {
+                return Ok(col_expr.alias(desired.clone()));
+            }
+            let aligned = align_row_level_field_value(
+                col_expr,
+                Some(field.as_ref()),
+                &carrier_target,
                 options.case_sensitive,
                 StructFieldAlignment::FillMissingWithNull,
                 &arrow_timezone_label(&options.session_timezone),
-            )?
-            .alias(desired.clone()))
+            )?;
+            if carrier_target.metadata().is_empty() {
+                Ok(aligned.alias(desired.clone()))
+            } else {
+                Ok(aligned.alias_with_metadata(
+                    desired.clone(),
+                    Some(FieldMetadata::from(carrier_target.metadata().clone())),
+                ))
+            }
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -389,8 +404,17 @@ pub fn expand_merge(
                     "MERGE schema evolution cannot add reserved internal column '{source_name}'"
                 );
             }
-            let null_value = ScalarValue::try_new_null(source_field.data_type())?;
-            target_proj_exprs.push(lit(null_value).alias(source_name.clone()));
+            let carrier_source = nullable_query_field(source_field.as_ref());
+            let null_value = ScalarValue::try_new_null(carrier_source.data_type())?;
+            let expr = if carrier_source.metadata().is_empty() {
+                lit(null_value).alias(source_name.clone())
+            } else {
+                lit(null_value).alias_with_metadata(
+                    source_name.clone(),
+                    Some(FieldMetadata::from(carrier_source.metadata().clone())),
+                )
+            };
+            target_proj_exprs.push(expr);
         }
     }
 
@@ -653,8 +677,12 @@ pub fn expand_merge(
         )?;
         let insert_projected =
             project_merge_with_identity(insert_rows, insert_projection_exprs, &options, lit(true))?;
-        let insert_projected =
-            apply_generation_projection(insert_projected, &options.generated_column_exprs, &[])?;
+        let insert_projected = apply_generation_projection(
+            insert_projected,
+            &options.generated_column_exprs,
+            &[],
+            options.case_sensitive,
+        )?;
 
         let projected = if requirements.source_metrics {
             let noop_rows = Join::try_new(
@@ -677,8 +705,12 @@ pub fn expand_merge(
             let noop_projected = LogicalPlanBuilder::from(noop_rows)
                 .project(noop_projection_exprs)?
                 .build()?;
-            let noop_projected =
-                apply_generation_projection(noop_projected, &options.generated_column_exprs, &[])?;
+            let noop_projected = apply_generation_projection(
+                noop_projected,
+                &options.generated_column_exprs,
+                &[],
+                options.case_sensitive,
+            )?;
 
             LogicalPlanBuilder::from(insert_projected)
                 .union(noop_projected)?
@@ -945,6 +977,7 @@ fn build_default_merge_expansion(
         projected,
         &options.generated_column_exprs,
         &generated_assignment_markers,
+        options.case_sensitive,
     )?;
     let change_data_plan = if let Some(before_input) = change_data_input {
         let operation = projection_exprs
@@ -1472,6 +1505,7 @@ fn apply_generation_projection(
     plan: LogicalPlan,
     generated_column_exprs: &[(String, Expr)],
     generated_assignment_markers: &[GeneratedAssignmentMarker],
+    case_sensitive: bool,
 ) -> Result<LogicalPlan> {
     if generated_column_exprs.is_empty() {
         return Ok(plan);
@@ -1501,7 +1535,19 @@ fn apply_generation_projection(
         .map(|f| {
             let name = f.name();
             if let Some(gen_expr) = gen_map.get(name.as_str()) {
-                let gen_expr = (*gen_expr).clone();
+                let (_, gen_field) = gen_expr.to_field(&schema)?;
+                let gen_expr = if gen_field.data_type() == f.data_type() {
+                    (*gen_expr).clone()
+                } else {
+                    align_row_level_field_value(
+                        (*gen_expr).clone(),
+                        Some(gen_field.as_ref()),
+                        f.as_ref(),
+                        case_sensitive,
+                        StructFieldAlignment::Exact,
+                        "",
+                    )?
+                };
                 let current_value = Expr::Column(Column::from_name(name));
                 // For INSERT rows, enforce Delta protocol: if the user explicitly provided a
                 // non-NULL value for the generated column that doesn't match the expression,
@@ -1636,14 +1682,24 @@ fn align_merge_value(
     value_schema: &DFSchemaRef,
     options: &MergeIntoOptions,
 ) -> Result<Expr> {
-    let source_type = value.get_type(value_schema)?;
-    if &source_type == target_field.data_type() {
-        return Ok(cast(value, target_field.data_type().clone()));
+    let (_, source_field) = value.to_field(value_schema)?;
+    let carrier_target = row_level_carrier_field(target_field);
+    if !is_nested_or_variant_row_level_field(&carrier_target)
+        && !is_nested_or_variant_row_level_field(source_field.as_ref())
+        && !matches!(
+            (source_field.data_type(), carrier_target.data_type()),
+            (
+                DataType::Timestamp(_, Some(_)),
+                DataType::Timestamp(_, None)
+            )
+        )
+    {
+        return Ok(cast(value, carrier_target.data_type().clone()));
     }
-    align_row_level_value(
+    align_row_level_field_value(
         value,
-        &source_type,
-        target_field.data_type(),
+        Some(source_field.as_ref()),
+        &carrier_target,
         options.case_sensitive,
         StructFieldAlignment::FillMissingWithNull,
         &arrow_timezone_label(&options.session_timezone),
@@ -1707,10 +1763,16 @@ fn build_insert_only_projection(
             .collect::<Vec<_>>();
 
         // Rows not selected by any insert clause become `Noop`, so keep NULL as the data value.
+        let carrier_target = row_level_carrier_field(field.as_ref());
+        let null_else = if is_nested_or_variant_row_level_field(&carrier_target) {
+            lit(ScalarValue::try_new_null(carrier_target.data_type())?)
+        } else {
+            lit(ScalarValue::Null)
+        };
         let expr = Expr::Case(Case {
             expr: None,
             when_then_expr,
-            else_expr: Some(Box::new(lit(ScalarValue::Null))),
+            else_expr: Some(Box::new(null_else)),
         });
         projections.push(expr.alias(name));
     }
@@ -1822,11 +1884,11 @@ fn should_check_cardinality(matched_clauses: &[MergeMatchedClause]) -> bool {
     if matched_clauses.is_empty() {
         return false;
     }
-    if matched_clauses.len() == 1 {
-        let clause = &matched_clauses[0];
-        if matches!(clause.action, MergeMatchedAction::Delete) && clause.condition.is_none() {
-            return false;
-        }
+    if let [clause] = matched_clauses
+        && matches!(clause.action, MergeMatchedAction::Delete)
+        && clause.condition.is_none()
+    {
+        return false;
     }
     true
 }
@@ -1885,7 +1947,7 @@ fn schema_implies_unique_for_columns(schema: &DFSchema, key_cols: &[String]) -> 
     use std::collections::{HashMap, HashSet};
 
     fn norm_ident(s: &str) -> String {
-        s.to_ascii_lowercase()
+        s.to_lowercase()
     }
 
     let mut index_by_name: HashMap<String, usize> = HashMap::new();
@@ -1958,7 +2020,7 @@ fn same_column_set_case_insensitive(a: &[String], b: &[String]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let norm = |s: &String| s.to_ascii_lowercase();
+    let norm = |s: &String| s.to_lowercase();
     let sa: HashSet<String> = a.iter().map(norm).collect();
     let sb: HashSet<String> = b.iter().map(norm).collect();
     sa.len() == a.len() && sb.len() == b.len() && sa == sb
@@ -2234,10 +2296,17 @@ fn build_merge_projection(
             continue;
         }
         let name = field.name();
-        let default_expr = target_exprs_by_name
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| lit(ScalarValue::Null));
+        let default_expr = match target_exprs_by_name.get(name) {
+            Some(expr) => expr.clone(),
+            None => {
+                let carrier_target = row_level_carrier_field(field.as_ref());
+                if is_nested_or_variant_row_level_field(&carrier_target) {
+                    lit(ScalarValue::try_new_null(carrier_target.data_type())?)
+                } else {
+                    lit(ScalarValue::Null)
+                }
+            }
+        };
         let case_branches = cases.remove(name).unwrap_or_default();
 
         let expr = if case_branches.is_empty() {
@@ -2458,10 +2527,10 @@ fn resolve_target_column(
         .iter()
         .filter(|field| merge_names_equal(field.name(), column, case_sensitive))
         .collect::<Vec<_>>();
-    if matches.len() != 1 {
+    let [matched] = matches.as_slice() else {
         return plan_err!("unable to resolve column {column} in MERGE target projection");
-    }
-    Ok(matches[0].name().to_string())
+    };
+    Ok(matched.name().to_string())
 }
 
 fn rewrite_merge_columns(

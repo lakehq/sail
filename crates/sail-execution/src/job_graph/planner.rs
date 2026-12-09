@@ -59,7 +59,7 @@ use sail_physical_plan::shared_cte::{SharedCte, SharedCteExec, SharedCteScanExec
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::job_graph::{
     InputMode, JobGraph, JobGraphOptions, OutputDistribution, OutputMode, RangeShuffle, Stage,
-    StageInput, TaskPlacement,
+    StageBarrier, StageInput, TaskPlacement,
 };
 use crate::plan::{ShuffleConsumption, StageInputExec};
 use crate::shuffle::ShuffleBackendKind;
@@ -79,6 +79,7 @@ impl JobGraph {
             schema: plan.schema(),
             options,
             range_shuffles: vec![],
+            stage_barriers: vec![],
         };
         let root_on_driver = is_root_driver_stage_plan(&plan);
         let driver_stage_handling = if root_on_driver {
@@ -109,6 +110,10 @@ impl JobGraph {
         for shuffle in &mut graph.range_shuffles {
             shuffle.find_stages(&graph.stages);
         }
+        for barrier in &mut graph.stage_barriers {
+            barrier.find_stages(&graph.stages);
+        }
+        graph.close_stage_barriers();
         Ok(graph)
     }
 }
@@ -308,7 +313,9 @@ fn ensure_worker_input_for_driver_commit(
         if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
             return has_exchange(cooperative.input());
         }
-        plan.is::<CoalescePartitionsExec>() || plan.is::<SortPreservingMergeExec>()
+        plan.is::<CoalescePartitionsExec>()
+            || plan.is::<SortPreservingMergeExec>()
+            || is_plain_exchange(plan.as_ref())
     }
 
     Ok(plan
@@ -319,6 +326,10 @@ fn ensure_worker_input_for_driver_commit(
                 plan.downcast_ref::<sail_delta_lake::physical_plan::DeltaMaintenanceExec>()
             {
                 procedure.input()
+            } else if let Some(commit) = plan.downcast_ref::<DeltaCommitExec>() {
+                Some(commit.input())
+            } else if let Some(commit) = plan.downcast_ref::<IcebergCommitExec>() {
+                Some(commit.input())
             } else if let Some(commit) = plan.downcast_ref::<FileWriteCommitExec>() {
                 Some(commit.input())
             } else {
@@ -1304,6 +1315,110 @@ fn create_shared_cte_input(
     )
 }
 
+fn will_spawn_child_stages(
+    plan: &Arc<dyn ExecutionPlan>,
+    usage: PartitionUsage,
+    preserve_root_driver: bool,
+    graph: &JobGraph,
+) -> bool {
+    if plan.is::<SharedCteExec>()
+        || plan.is::<ScalarSubqueryExec>()
+        || plan.is::<RepartitionExec>()
+        || plan.is::<ExplicitRepartitionExec>()
+        || plan.is::<KeyDistributionExec>()
+        || plan.is::<RangeShuffleExec>()
+        || plan.is::<RangeResampleExec>()
+        || plan.is::<CoalescePartitionsExec>()
+        || plan.is::<SortPreservingMergeExec>()
+        || plan.is::<CoalesceExec>()
+    {
+        return true;
+    }
+    if let Some(reference) = plan.downcast_ref::<StageInputExec<SharedCteStage>>() {
+        let SharedCteStage { stage, projection } = reference.input();
+        let Some(cte_stage) = graph.stages.get(*stage) else {
+            return false;
+        };
+        let partitioning = reference.properties().output_partitioning();
+        let schema = cte_stage.plan.schema();
+        let stage_partitioning = cte_stage.plan.output_partitioning();
+        let preserved = match partitioning {
+            Partitioning::Hash(keys, partitions) => keys
+                .iter()
+                .map(|key| {
+                    let position = key.downcast_ref::<Column>()?.index();
+                    let index = match projection {
+                        Some(projection) => *projection.get(position)?,
+                        None => position,
+                    };
+                    let name = schema.fields().get(index)?.name();
+                    Some(Arc::new(Column::new(name, index)) as Arc<dyn PhysicalExpr>)
+                })
+                .collect::<Option<Vec<_>>>()
+                .is_some_and(|keys| &Partitioning::Hash(keys, *partitions) == stage_partitioning),
+            _ => partitioning.partition_count() == stage_partitioning.partition_count(),
+        };
+        return !preserved;
+    }
+    if matches!(usage, PartitionUsage::Shared)
+        && plan.output_partitioning().partition_count() == 1
+        && !is_plain_exchange(plan.as_ref())
+        && (!is_reproducible_build(plan).unwrap_or(false)
+            || contains_file_scan(plan).unwrap_or(true))
+    {
+        return true;
+    }
+    if let Some(barrier) = plan.downcast_ref::<BarrierExec>() {
+        let inner_root_driver = is_root_driver_stage_plan(barrier.plan());
+        let inner_spawns = will_spawn_child_stages(barrier.plan(), usage, inner_root_driver, graph);
+        if inner_spawns || (inner_root_driver && !preserve_root_driver) {
+            return true;
+        }
+        return barrier
+            .preconditions()
+            .iter()
+            .any(|pre| will_spawn_child_stages(pre, usage, false, graph));
+    }
+    if is_driver_stage_node(plan) && !preserve_root_driver {
+        return true;
+    }
+    if preserve_root_driver && plan.is::<CooperativeExec>() && is_root_driver_stage_plan(plan) {
+        return plan
+            .children()
+            .into_iter()
+            .any(|child| will_spawn_child_stages(child, usage, true, graph));
+    }
+    if let Some(join) = plan.downcast_ref::<HashJoinExec>()
+        && let [left, right] = join.children().as_slice()
+    {
+        let left_usage = if matches!(join.mode, PartitionMode::CollectLeft)
+            && right.output_partitioning().partition_count() > 1
+        {
+            PartitionUsage::Shared
+        } else {
+            usage
+        };
+        return will_spawn_child_stages(left, left_usage, false, graph)
+            || will_spawn_child_stages(right, usage, false, graph);
+    }
+    if (plan.is::<NestedLoopJoinExec>()
+        || plan.is::<CrossJoinExec>()
+        || plan.is::<PiecewiseMergeJoinExec>())
+        && let [left, right] = plan.children().as_slice()
+    {
+        let left_usage = if right.output_partitioning().partition_count() > 1 {
+            PartitionUsage::Shared
+        } else {
+            usage
+        };
+        return will_spawn_child_stages(left, left_usage, false, graph)
+            || will_spawn_child_stages(right, usage, false, graph);
+    }
+    plan.children()
+        .into_iter()
+        .any(|child| will_spawn_child_stages(child, usage, false, graph))
+}
+
 fn build_barrier_job_graph(
     barrier: &BarrierExec,
     usage: PartitionUsage,
@@ -1311,32 +1426,89 @@ fn build_barrier_job_graph(
     driver_stage_handling: DriverStageHandling,
     scalar_context: Option<ScalarSubqueryContext<'_>>,
 ) -> ExecutionResult<PlannedSubtree> {
-    let preconditions = barrier
-        .preconditions()
-        .iter()
-        .map(|precondition| {
-            plan_job_graph_stages(
-                precondition.clone(),
-                usage,
-                graph,
-                DriverStageHandling::CreateStage,
-                scalar_context,
-            )
-        })
-        .collect::<ExecutionResult<Vec<_>>>()?;
-    let preconditions_have_pending_scalar_subquery_expr = preconditions
-        .iter()
-        .any(|precondition| precondition.has_pending_scalar_subquery_expr);
-    let preconditions = preconditions
-        .into_iter()
-        .map(|precondition| precondition.plan)
-        .collect::<Vec<_>>();
     let plan_is_driver_stage = is_root_driver_stage_plan(barrier.plan());
+    let dependent_spawns_stages =
+        will_spawn_child_stages(barrier.plan(), usage, plan_is_driver_stage, graph);
+    let target_partitions = barrier.plan().output_partitioning().partition_count();
+
+    let mut preconditions = Vec::with_capacity(barrier.preconditions().len());
+    let mut precondition_stages = Vec::new();
+    let mut barrier_input_stages = Vec::new();
+    let mut preconditions_have_pending_scalar_subquery_expr = false;
+
+    for precondition in barrier.preconditions() {
+        let pre_start = graph.stages.len();
+        let planned = plan_job_graph_stages(
+            precondition.clone(),
+            usage,
+            graph,
+            DriverStageHandling::CreateStage,
+            scalar_context,
+        )?;
+        let pre_end = graph.stages.len();
+        for stage_idx in pre_start..pre_end {
+            if !precondition_stages.contains(&stage_idx) {
+                precondition_stages.push(stage_idx);
+            }
+        }
+        let planned = if dependent_spawns_stages && !planned.plan.is::<StageInputExec<StageInput>>()
+        {
+            let pre_partitions = planned.plan.output_partitioning().partition_count();
+            let plan = wrap_pending_scalar_subqueries(planned, scalar_context);
+            let stage_idx = push_stage(
+                plan,
+                graph,
+                OutputDistribution::RoundRobinBatch { channels: 1 },
+                TaskPlacement::Worker,
+                OutputMode::Pipelined,
+            )?;
+            if !precondition_stages.contains(&stage_idx) {
+                precondition_stages.push(stage_idx);
+            }
+            let (mode, properties) = if pre_partitions == 1 && target_partitions > 1 {
+                (
+                    InputMode::Broadcast,
+                    stage_properties_with_unknown_partitioning(graph, stage_idx, target_partitions),
+                )
+            } else {
+                let properties = graph
+                    .stages
+                    .get(stage_idx)
+                    .ok_or_else(|| {
+                        ExecutionError::InternalError(format!(
+                            "precondition stage {stage_idx} not found"
+                        ))
+                    })?
+                    .plan
+                    .properties()
+                    .clone();
+                (InputMode::Forward, properties)
+            };
+            PlannedSubtree::without_pending_scalar_subquery_expr(stage_input_exec(
+                stage_idx, mode, properties,
+            ))
+        } else {
+            planned
+        };
+        if let Some(stage_input) = planned.plan.downcast_ref::<StageInputExec<StageInput>>() {
+            let stage_idx = stage_input.input().stage;
+            if !precondition_stages.contains(&stage_idx) {
+                precondition_stages.push(stage_idx);
+            }
+            if !barrier_input_stages.contains(&stage_idx) {
+                barrier_input_stages.push(stage_idx);
+            }
+        }
+        preconditions_have_pending_scalar_subquery_expr |= planned.has_pending_scalar_subquery_expr;
+        preconditions.push(planned.plan);
+    }
+
     let plan_driver_stage_handling = if plan_is_driver_stage {
         DriverStageHandling::PreserveRoot
     } else {
         DriverStageHandling::CreateStage
     };
+    let plan_start = graph.stages.len();
     let plan = plan_job_graph_stages(
         barrier.plan().clone(),
         usage,
@@ -1344,6 +1516,16 @@ fn build_barrier_job_graph(
         plan_driver_stage_handling,
         scalar_context,
     )?;
+    let plan_end = graph.stages.len();
+    if !precondition_stages.is_empty() && plan_start < plan_end {
+        graph.stage_barriers.push(StageBarrier::new(
+            precondition_stages,
+            barrier_input_stages,
+            (plan_start..plan_end).collect(),
+            plan_end,
+        ));
+    }
+
     let barrier_has_pending_scalar_subquery_expr =
         preconditions_have_pending_scalar_subquery_expr || plan.has_pending_scalar_subquery_expr;
     let barrier = Arc::new(BarrierExec::new(preconditions, plan.plan)) as Arc<dyn ExecutionPlan>;
@@ -3525,6 +3707,7 @@ mod tests {
                 schema: schema(),
                 options,
                 range_shuffles: vec![],
+                stage_barriers: vec![],
             };
             let input = create_scalar_subquery_input(&empty_plan(), &mut graph).unwrap();
 
@@ -4271,6 +4454,7 @@ mod tests {
             schema: schema(),
             options: flight_shuffle_options(),
             range_shuffles: vec![],
+            stage_barriers: vec![],
         };
         // The stages with a single reader that takes the data as it comes.
         assert!(graph.bounded_output(0));

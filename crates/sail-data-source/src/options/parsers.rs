@@ -28,9 +28,9 @@ pub fn parse_usize(key: &str, value: &str) -> DataSourceResult<usize> {
 }
 
 pub fn parse_bool(key: &str, value: &str) -> DataSourceResult<bool> {
-    match value.to_lowercase().as_str() {
-        "true" | "1" => Ok(true),
-        "false" | "0" => Ok(false),
+    match value.to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
         _ => Err(DataSourceError::InvalidOption {
             key: key.to_string(),
             value: value.to_string(),

@@ -363,3 +363,126 @@ Feature: Delta Lake Variant support
       | path                    | value                                                           |
       | protocol.readerFeatures | ["variantType", "variantShredding"]                              |
       | protocol.writerFeatures | ["appendOnly", "invariants", "variantType", "variantShredding"] |
+
+  Scenario: Variant columns do not collide with user sibling METADATA/VALUE columns and support ADD COLUMN
+    Given variable location for temporary directory delta_variant_atomic_ddl
+    Given final statement
+      """
+      DROP TABLE IF EXISTS delta_variant_atomic_ddl
+      """
+    Given statement template
+      """
+      CREATE TABLE delta_variant_atomic_ddl (
+        id INT,
+        `METADATA` STRING,
+        `VALUE` STRING,
+        v VARIANT
+      )
+      USING DELTA
+      LOCATION {{ location.sql }}
+      TBLPROPERTIES ('delta.columnMapping.mode' = 'name')
+      """
+    Given statement
+      """
+      ALTER TABLE delta_variant_atomic_ddl ADD COLUMN extra_v VARIANT
+      """
+    Given statement
+      """
+      ALTER TABLE delta_variant_atomic_ddl ADD COLUMN nested_v STRUCT<inner_v: VARIANT, `METADATA`: INT>
+      """
+    Given statement with error (?i)(cannot change the structure of column|cannot.*replace|incompatible|variant|data type)
+      """
+      ALTER TABLE delta_variant_atomic_ddl
+      REPLACE COLUMNS (
+        id INT,
+        `METADATA` STRING,
+        `VALUE` STRING,
+        v STRUCT<metadata: BINARY, value: BINARY>,
+        extra_v VARIANT,
+        nested_v STRUCT<inner_v: VARIANT, `METADATA`: INT>
+      )
+      """
+    Given statement
+      """
+      INSERT INTO delta_variant_atomic_ddl VALUES (
+        1,
+        'm',
+        'val',
+        parse_json('{"k":1}'),
+        parse_json('{"e":2}'),
+        named_struct('inner_v', parse_json('{"n":3}'), 'METADATA', 7)
+      )
+      """
+    When query
+      """
+      SELECT
+        id,
+        `METADATA`,
+        `VALUE`,
+        to_json(v) AS v_json,
+        to_json(extra_v) AS extra_json,
+        to_json(nested_v.inner_v) AS nested_json,
+        nested_v.`METADATA` AS nested_meta
+      FROM delta_variant_atomic_ddl
+      """
+    Then query result ordered
+      | id | METADATA | VALUE | v_json  | extra_json | nested_json | nested_meta |
+      | 1  | m        | val   | {"k":1} | {"e":2}    | {"n":3}     | 7           |
+
+  Scenario: VOID column evolves to VARIANT and auto-upgrades VariantType and VariantShreddingPreview on mergeSchema
+    Given variable location for temporary directory delta_void_to_variant_merge
+    Given final statement
+      """
+      DROP TABLE IF EXISTS delta_void_to_variant_merge
+      """
+    Given statement template
+      """
+      CREATE TABLE delta_void_to_variant_merge (
+        id INT,
+        payload VOID
+      )
+      USING DELTA
+      LOCATION {{ location.sql }}
+      TBLPROPERTIES ('delta.enableVariantShredding' = 'true')
+      """
+    Given append query to delta table in location with mergeSchema
+      """
+      SELECT 1 AS id, parse_json('{"from_void":42}') AS payload, parse_json('[1,2]') AS added_v
+      """
+    Then delta log latest effective protocol and metadata contains
+      | path                                 | value                             |
+      | protocol.minReaderVersion            | 3                                 |
+      | protocol.minWriterVersion            | 7                                 |
+      | protocol.readerFeatures              | ["variantShredding-preview", "variantType"] |
+      | metaData.schemaString.fields[1].type | "variant"                         |
+      | metaData.schemaString.fields[2].type | "variant"                         |
+    When query template
+      """
+      SELECT id, to_json(payload) AS p, to_json(added_v) AS a
+      FROM delta.`{{ location.string }}`
+      """
+    Then query result ordered
+      | id | p                | a     |
+      | 1  | {"from_void":42} | [1,2] |
+
+  Scenario: INSERT INTO rejects writing STRUCT<metadata, value> into VARIANT or VARIANT into STRUCT
+    Given variable location for temporary directory delta_variant_incompatible_merge
+    Given final statement
+      """
+      DROP TABLE IF EXISTS delta_variant_incompatible_merge
+      """
+    Given statement template
+      """
+      CREATE TABLE delta_variant_incompatible_merge (
+        id INT,
+        v VARIANT,
+        s STRUCT<metadata: BINARY, value: BINARY>
+      )
+      USING DELTA
+      LOCATION {{ location.sql }}
+      """
+    Given statement with error (?i)(incompatible|cannot|variant|schema)
+      """
+      INSERT INTO delta_variant_incompatible_merge
+      SELECT 1 AS id, named_struct('metadata', X'01', 'value', X'00') AS v, named_struct('metadata', X'01', 'value', X'00') AS s
+      """

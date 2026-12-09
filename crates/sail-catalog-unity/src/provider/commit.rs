@@ -433,7 +433,7 @@ fn legacy_delta_commit(commit: DeltaCatalogCommit) -> CatalogResult<r#gen::Delta
     let metadata = delta_log
         .metadata
         .as_ref()
-        .map(legacy_commit_metadata)
+        .map(|meta| legacy_commit_metadata(meta, delta_log.base_metadata.as_ref()))
         .transpose()?
         .map(Box::new);
     Ok(r#gen::DeltaCommit {

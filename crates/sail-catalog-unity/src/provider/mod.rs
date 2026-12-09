@@ -8,10 +8,11 @@ mod staging;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arrow::datatypes::DataType;
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{
@@ -23,21 +24,27 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::openapi::{ApiError, REDACTED, sanitize_url};
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
-    CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    LakeSourceCreateMetadataMode, Namespace, PartitionTransform,
+    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
+    CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, Namespace, PartitionTransform,
 };
 use sail_catalog::utils::{get_property, quote_names_if_needed, quote_namespace_if_needed};
-use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogManaged};
+use sail_common::spec::SPARK_METADATA_JSON_KEY;
+use sail_common_datafusion::catalog::delta::{
+    DELTA_UNITY_TABLE_ID_KEY, DeltaCatalogCommit, DeltaCatalogManaged,
+};
 use sail_common_datafusion::catalog::{
     CommitAuthority, DatabaseStatus, LakehouseAuthority, MetadataPointerAuthority,
     TableColumnStatus, TableKind, TableStatus, TableStorageCredentials, identity_partition_fields,
 };
+use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeatures};
 use tokio::sync::OnceCell;
 
 use self::delta_api::{DeltaCommitApi, ResolvedDeltaCommitApi};
+use self::staging::validate_user_supplied_unity_delta_properties;
 use crate::data_type::{
-    contains_variant_type, field_to_unity_column_type, unity_type_to_data_type_with_metadata,
+    contains_variant_type, field_to_unity_column_type, normalize_unity_delta_column_type,
+    unity_type_to_data_type_with_metadata, validate_unity_delta_schema,
 };
 use crate::r#gen::ApiClient;
 use crate::{delta_gen, r#gen};
@@ -109,6 +116,7 @@ pub struct UnityCatalogOptions {
     /// or `None` for [`crate::config::UNITY_USER_AGENT`].
     pub user_agent: Option<String>,
     pub vended_credentials: bool,
+    pub allow_http_url: bool,
 }
 
 impl std::fmt::Debug for UnityCatalogOptions {
@@ -119,12 +127,35 @@ impl std::fmt::Debug for UnityCatalogOptions {
             .field("credentials", &REDACTED)
             .field("user_agent", &self.user_agent)
             .field("vended_credentials", &self.vended_credentials)
+            .field("allow_http_url", &self.allow_http_url)
             .finish()
     }
 }
 
 impl UnityCatalogProvider {
     pub fn new(name: String, options: UnityCatalogOptions) -> CatalogResult<Self> {
+        let parsed_uri = reqwest::Url::parse(&options.uri).map_err(|e| {
+            CatalogError::InvalidArgument(format!(
+                "Invalid Unity Catalog URI `{}`: {e}",
+                sanitize_url(&options.uri)
+            ))
+        })?;
+        match parsed_uri.scheme() {
+            "https" => {}
+            "http" if options.allow_http_url => {}
+            "http" => {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "HTTP Unity Catalog URI `{}` is not allowed unless `allow_http_url` is enabled",
+                    sanitize_url(&options.uri)
+                )));
+            }
+            other => {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "Unsupported Unity Catalog URI scheme `{other}` in `{}`",
+                    sanitize_url(&options.uri)
+                )));
+            }
+        }
         let http_client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
@@ -375,16 +406,22 @@ impl UnityCatalogProvider {
                     type_scale,
                     type_interval_type,
                 )?;
+                let metadata: BTreeMap<String, String> = resolved.metadata.into_iter().collect();
+                let features = ColumnFeatures::from_metadata_map(&metadata);
+                let comment = comment.or_else(|| features.comment());
+                let default = features.current_default();
+                let generated_always_as = features.generation_expression();
+                let identity = features.identity();
                 let nullable = nullable.unwrap_or(true);
                 Ok(TableColumnStatus {
-                    metadata: resolved.metadata.into_iter().collect(),
+                    metadata,
                     name,
                     data_type: resolved.data_type,
                     nullable,
                     comment,
-                    default: None,
-                    generated_always_as: None,
-                    identity: None,
+                    default,
+                    generated_always_as,
+                    identity,
                     is_partition: partition_index.is_some(),
                     is_bucket: false,
                     is_cluster: false,
@@ -418,7 +455,9 @@ impl UnityCatalogProvider {
         let user_properties: HashMap<String, String> = properties
             .map(|p| p.0.into_iter().collect())
             .unwrap_or_default();
-        let comment = comment.or_else(|| get_property(&user_properties, "comment"));
+        let comment = comment
+            .filter(|c| !c.is_empty())
+            .or_else(|| get_property(&user_properties, "comment").filter(|c| !c.is_empty()));
 
         let mut catalog_metadata = Vec::new();
         if let Some(table_id) = table_id {
@@ -509,6 +548,16 @@ impl CatalogProvider for UnityCatalogProvider {
         }
     }
 
+    fn canonical_list_databases_prefix(&self, prefix: Option<&Namespace>) -> Option<Namespace> {
+        match prefix {
+            None => Some(Namespace {
+                head: Arc::from(self.options.default_catalog.as_str()),
+                tail: vec![],
+            }),
+            Some(ns) => Some(ns.clone()),
+        }
+    }
+
     fn case_insensitive_identifiers(&self) -> bool {
         true
     }
@@ -592,7 +641,7 @@ impl CatalogProvider for UnityCatalogProvider {
         let full_name = Self::full_name(&[&catalog_name, &schema_name]);
 
         let result = self
-            .send_legacy_with_auth_refresh(|client| {
+            .send_legacy_with_resends(|client| {
                 let full_name = full_name.clone();
                 async move { client.get_schema(full_name).await }
             })
@@ -640,7 +689,7 @@ impl CatalogProvider for UnityCatalogProvider {
         let mut page_token = None;
         loop {
             let response = self
-                .send_legacy_with_auth_refresh(|client| {
+                .send_legacy_with_resends(|client| {
                     let catalog_name = catalog_name.clone();
                     let page_token = page_token.clone();
                     async move { client.list_schemas(catalog_name, None, page_token).await }
@@ -732,15 +781,36 @@ impl CatalogProvider for UnityCatalogProvider {
         }
 
         let data_source_format = parse_data_source_format(&format)?;
+        let is_delta = format.eq_ignore_ascii_case("delta");
+        if !is_external {
+            validate_user_supplied_unity_delta_properties(&properties, true)?;
+        }
+        if is_delta {
+            validate_unity_delta_schema(&columns, &partition_by, is_write_precondition)?;
+        }
+
+        let effective_column_types: Vec<DataType> = columns
+            .iter()
+            .map(|col| {
+                if is_delta {
+                    normalize_unity_delta_column_type(&col.data_type, &col.metadata)
+                } else {
+                    col.data_type.clone()
+                }
+            })
+            .collect();
 
         // The servers with the Delta REST API have the variant type, while the variant
         // type is a struct of its storage fields for the other servers.
-        let has_variant = columns.iter().any(|col| {
-            contains_variant_type(
-                &col.data_type,
-                col.metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-            )
-        });
+        let has_variant = columns
+            .iter()
+            .zip(&effective_column_types)
+            .any(|(col, effective_dt)| {
+                contains_variant_type(
+                    effective_dt,
+                    col.metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                )
+            });
         let variant_type = has_variant
             && matches!(
                 self.resolve_delta_commit_api(&catalog_name, None).await?,
@@ -749,16 +819,13 @@ impl CatalogProvider for UnityCatalogProvider {
 
         let unity_columns: Vec<r#gen::ColumnInfo> = columns
             .iter()
+            .zip(&effective_column_types)
             .enumerate()
-            .map(|(idx, col)| {
-                let col_metadata: Vec<(String, String)> = col
-                    .metadata
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
+            .map(|(idx, (col, effective_dt))| {
+                let col_metadata = enrich_unity_column_metadata(col);
                 let unity_type = field_to_unity_column_type(
                     &col.name,
-                    &col.data_type,
+                    effective_dt,
                     col.nullable,
                     &col_metadata,
                     variant_type,
@@ -770,7 +837,7 @@ impl CatalogProvider for UnityCatalogProvider {
                 })?;
                 let partition_index = partition_by
                     .iter()
-                    .position(|p| p.column.trim().eq_ignore_ascii_case(col.name.trim()))
+                    .position(|p| p.column.trim().to_lowercase() == col.name.trim().to_lowercase())
                     .map(|i| {
                         i32::try_from(i).map_err(|_| {
                             CatalogError::InvalidArgument(format!(
@@ -795,7 +862,7 @@ impl CatalogProvider for UnityCatalogProvider {
             })
             .collect::<CatalogResult<Vec<_>>>()?;
 
-        let props: HashMap<String, String> = properties.into_iter().collect();
+        let mut props: HashMap<String, String> = properties.into_iter().collect();
 
         let table_type = if is_external {
             r#gen::TableType::External
@@ -825,7 +892,10 @@ impl CatalogProvider for UnityCatalogProvider {
                 .create_managed_staging_table(&catalog_name, &schema_name, table)
                 .await
             {
-                Ok((_, location)) => location,
+                Ok((table_id, location)) => {
+                    props.insert(DELTA_UNITY_TABLE_ID_KEY.to_string(), table_id);
+                    location
+                }
                 Err(CatalogError::AlreadyExists(_, _)) if mode.ignore_if_exists() => {
                     return self.get_table(database, table).await;
                 }
@@ -908,7 +978,7 @@ impl CatalogProvider for UnityCatalogProvider {
         let full_name = Self::full_name(&[&catalog_name, &schema_name, table]);
 
         let result = self
-            .send_legacy_with_auth_refresh(|client| {
+            .send_legacy_with_resends(|client| {
                 let full_name = full_name.clone();
                 async move { client.get_table(full_name, None, None).await }
             })
@@ -941,7 +1011,7 @@ impl CatalogProvider for UnityCatalogProvider {
         let mut page_token = None;
         loop {
             let response = self
-                .send_legacy_with_auth_refresh(|client| {
+                .send_legacy_with_resends(|client| {
                     let catalog_name = catalog_name.clone();
                     let schema_name = schema_name.clone();
                     let page_token = page_token.clone();
@@ -1089,10 +1159,32 @@ impl CatalogProvider for UnityCatalogProvider {
         &self,
         options: &CreateTableOptions,
     ) -> CatalogResult<CreateTableMetadataRequirement> {
+        if options.format.eq_ignore_ascii_case("iceberg") {
+            return Err(CatalogError::NotSupported(
+                "Native Iceberg table DDL requires an Iceberg REST catalog; the Unity Catalog table API does not support it".to_string(),
+            ));
+        }
+
         if options.mode.is_replace() && !options.format.eq_ignore_ascii_case("delta") {
             return Err(CatalogError::NotSupported(
                 "Unity Catalog supports REPLACE for Delta tables only".to_string(),
             ));
+        }
+
+        if !options.is_external && !options.format.eq_ignore_ascii_case("delta") {
+            return Err(CatalogError::NotSupported(format!(
+                "Unity Catalog supports managed tables only for Delta format, got `{}`",
+                options.format
+            )));
+        }
+
+        for (key, _) in &options.properties {
+            let bare = key.strip_prefix("option.").unwrap_or(key.as_str());
+            if bare.eq_ignore_ascii_case("is_managed_location") {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "Table property `{key}` is reserved by Unity Catalog and cannot be specified"
+                )));
+            }
         }
 
         if !options.sort_by.is_empty() {
@@ -1123,11 +1215,6 @@ impl CatalogProvider for UnityCatalogProvider {
             ));
         }
 
-        if options.format.eq_ignore_ascii_case("iceberg") {
-            return Err(CatalogError::NotSupported(
-                "Native Iceberg table DDL requires an Iceberg REST catalog; the Unity Catalog table API does not support it".to_string(),
-            ));
-        }
         if options.is_external
             && !options.is_write_precondition
             && options.format.eq_ignore_ascii_case("delta")
@@ -1202,6 +1289,57 @@ impl CatalogProvider for UnityCatalogProvider {
             "Open source Unity Catalog does not support dropping views".to_string(),
         ))
     }
+}
+
+/// Enriches top-level column metadata with `comment`, `CURRENT_DEFAULT`,
+/// `delta.generationExpression`, and `delta.identity.*` from [`CreateTableColumnOptions`]
+/// so Unity Catalog `ColumnInfo.type_json` preserves full column features (`CB-04`, `CB-31(2)`).
+fn enrich_unity_column_metadata(col: &CreateTableColumnOptions) -> Vec<(String, String)> {
+    let mut col_metadata = col.metadata.clone();
+    if let Some(comment) = &col.comment {
+        col_metadata
+            .entry("comment".to_string())
+            .or_insert_with(|| comment.clone());
+    }
+    if let Some(default) = &col.default {
+        col_metadata
+            .entry(ColumnFeatureKey::CurrentDefault.as_str().to_string())
+            .or_insert_with(|| default.clone());
+    }
+    if let Some(gen_expr) = &col.generated_always_as {
+        col_metadata
+            .entry(ColumnFeatureKey::GenerationExpression.as_str().to_string())
+            .or_insert_with(|| gen_expr.clone());
+    }
+    if let Some(identity) = &col.identity {
+        let mut spark_json: serde_json::Map<String, serde_json::Value> = col_metadata
+            .get(SPARK_METADATA_JSON_KEY)
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        spark_json
+            .entry(ColumnFeatureKey::IdentityStart.as_str().to_string())
+            .or_insert_with(|| serde_json::Value::Number(identity.start.into()));
+        spark_json
+            .entry(ColumnFeatureKey::IdentityStep.as_str().to_string())
+            .or_insert_with(|| serde_json::Value::Number(identity.step.into()));
+        spark_json
+            .entry(
+                ColumnFeatureKey::IdentityAllowExplicitInsert
+                    .as_str()
+                    .to_string(),
+            )
+            .or_insert_with(|| serde_json::Value::Bool(identity.allow_explicit_insert));
+        if let Some(hwm) = identity.high_water_mark {
+            spark_json
+                .entry(ColumnFeatureKey::IdentityHighWaterMark.as_str().to_string())
+                .or_insert_with(|| serde_json::Value::Number(hwm.into()));
+        }
+        col_metadata.insert(
+            SPARK_METADATA_JSON_KEY.to_string(),
+            serde_json::Value::Object(spark_json).to_string(),
+        );
+    }
+    col_metadata.into_iter().collect()
 }
 
 /// Returns the error of a request that the server refuses or fails, by the status of the

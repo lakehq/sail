@@ -3,13 +3,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, TimeUnit};
+use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::expr::{FieldMetadata, Sort};
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Extension, LogicalPlan, LogicalPlanBuilder, Operator,
-    Projection, ScalarUDF, col, lit, when,
+    Projection, ScalarUDF, cast, col, lit, when,
 };
 use sail_catalog::command::{CatalogCommand, staged_lake_source_create_table_info};
 use sail_catalog::error::{CatalogError, CatalogObject};
@@ -23,10 +24,11 @@ use sail_catalog::provider::{
     PartitionTransform,
 };
 use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
-use sail_common::utils::string::{spark_case_insensitive_name_eq, spark_case_insensitive_name_key};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common_datafusion::array::record_batch::{StructFieldMatchMode, WriteContainerAlignUdf};
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableSort, LakehouseExecutionContext, LakehouseOperation,
-    TableAccessCleanupGuard, TableColumnStatus, TableKind, TableStatus,
+    TableAccessCleanupGuard, TableColumnStatus, TableKind, TableStatus, same_storage_location,
 };
 use sail_common_datafusion::column_features::{
     ColumnFeatures, ColumnFeaturesBuilder, SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY,
@@ -36,24 +38,35 @@ use sail_common_datafusion::datasource::{
     TableDefinitionReplace, find_path_in_options, find_write_option, is_lakehouse_format,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::lakesource::LakeSourceCreateTableColumn;
+use sail_common_datafusion::lakesource::{
+    LakeSourceCreateTableColumn, apply_lake_source_metadata_to_table_status,
+};
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
+use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::session::job::AccessCleanupNode;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_field};
 use sail_data_source::listing::catalog_commit::same_catalog_write_location;
 use sail_data_source::listing::format_partition_scalar_value;
+use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
+use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_plan::barrier::BarrierNode;
 
-use super::delta::parse_delta_generation_expr;
+use super::delta::{parse_delta_generation_expr, same_generated_column_field};
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::state::{PlanResolverState, ident_eq, ident_eq_ci};
 use crate::shared_cte::exists_in_plan_or_cte_definitions;
+
+struct ClassifiedTableInputColumns {
+    provided: Vec<Option<Expr>>,
+    extra_merge_columns: Vec<(FieldRef, Expr)>,
+}
 
 struct ExistingTableWrite<'a> {
     existing: &'a TableInfo,
@@ -88,7 +101,39 @@ enum ConcurrentAlreadyExistsOutcome {
 struct ResolvedTableInfo {
     info: TableInfo,
     status: TableStatus,
-    execution: LakehouseExecutionContext,
+    execution: Option<LakehouseExecutionContext>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WriteCastPolicy {
+    pub(super) struct_match_by_name: bool,
+    pub(super) allow_missing_struct_fields: bool,
+    pub(super) allow_extra_struct_fields: bool,
+    pub(super) allow_type_widening: bool,
+    pub(super) is_delta_merge_schema: bool,
+    pub(super) is_delta_data_source_write: bool,
+    pub(super) uniform_iceberg: bool,
+    pub(super) case_sensitive: bool,
+}
+
+impl WriteCastPolicy {
+    fn container_match_mode(self) -> StructFieldMatchMode {
+        if self.struct_match_by_name {
+            match (
+                self.case_sensitive,
+                self.allow_missing_struct_fields || self.allow_extra_struct_fields,
+            ) {
+                (true, true) => StructFieldMatchMode::ExactName,
+                (true, false) => StructFieldMatchMode::ExactNameStrict,
+                (false, true) => StructFieldMatchMode::CaseInsensitiveName,
+                (false, false) => StructFieldMatchMode::CaseInsensitiveNameStrict,
+            }
+        } else if self.allow_extra_struct_fields {
+            StructFieldMatchMode::PositionalPrefix
+        } else {
+            StructFieldMatchMode::Positional
+        }
+    }
 }
 
 fn apply_existing_table_to_sink(
@@ -97,7 +142,10 @@ fn apply_existing_table_to_sink(
     sink_info: &mut SinkInfo,
     write_format: &mut String,
 ) -> PlanResult<()> {
-    if sink_info.partition_by.is_empty() || !existing.format.eq_ignore_ascii_case("iceberg") {
+    if sink_info.partition_by.is_empty()
+        || (!existing.format.eq_ignore_ascii_case("iceberg")
+            && !existing.format.eq_ignore_ascii_case("delta"))
+    {
         sink_info.partition_by = existing.partition_by.clone();
     }
     sink_info.sort_order = existing.sort_by.iter().cloned().map(|x| x.into()).collect();
@@ -456,25 +504,22 @@ impl PlanResolver<'_> {
                     input_schema.as_ref(),
                     self.config.case_sensitive,
                 )?;
-                let should_rewrite_existing_delta_table_features =
-                    !(matches!(&mode, WriteMode::ErrorIfExists | WriteMode::IgnoreIfExists)
-                        || matches!(&mode, WriteMode::Replace { .. })
-                            && Self::has_truthy_option(
-                                &sink_info.options,
-                                &["overwriteSchema", "overwrite_schema"],
-                            ));
-                if should_rewrite_existing_delta_table_features {
-                    input = self
+                let mut ds_cond_schema = None;
+                if !matches!(&mode, WriteMode::ErrorIfExists | WriteMode::IgnoreIfExists) {
+                    let (rewritten_input, inferred_cond_schema) = self
                         .rewrite_data_source_delta_table_features(
                             input,
                             &write_format,
+                            &mode,
                             &mut sink_info,
                             state,
                         )
                         .await?;
+                    input = rewritten_input;
+                    ds_cond_schema = inferred_cond_schema;
                 }
-                let schema_for_cond =
-                    matches!(mode, WriteMode::TruncateIf { .. }).then_some(input_schema.as_ref());
+                let schema_for_cond = matches!(mode, WriteMode::TruncateIf { .. })
+                    .then(|| ds_cond_schema.as_ref().unwrap_or(input_schema.as_ref()));
                 sink_info.mode = self
                     .resolve_write_mode(mode, schema_for_cond, state)
                     .await?;
@@ -597,18 +642,125 @@ impl PlanResolver<'_> {
                 // replaces only the data.
                 let is_table_replace = matches!(mode, WriteMode::Replace { .. });
                 let replace_table_metadata = info.is_some() && is_table_replace;
+                let mut v1_delta_in_place_overwrite = false;
+                let mut v1_delta_overwrite_schema = false;
+                let mut v1_delta_dynamic_partition_overwrite = false;
                 let mode = match mode {
                     WriteMode::SaveAsTableOverwrite { replace_where } => {
-                        let conditional_delta = info.as_ref().is_some_and(|info| {
-                            info.format.eq_ignore_ascii_case("delta")
+                        let matching_delta = resolved_info.as_ref().filter(|resolved| {
+                            resolved.info.format.eq_ignore_ascii_case("delta")
                                 && (write_format.is_empty()
-                                    || write_format.eq_ignore_ascii_case(&info.format))
+                                    || write_format.eq_ignore_ascii_case("delta"))
                         });
-                        match replace_where.filter(|_| conditional_delta) {
-                            Some(predicate) => WriteMode::truncate_where(predicate)?,
-                            None => WriteMode::Replace {
+                        if let Some(resolved) = matching_delta {
+                            let requested_location =
+                                find_write_option(&sink_info.options, "path").map(str::to_string);
+                            if requested_location
+                                .as_ref()
+                                .is_some_and(|path| path.trim().is_empty())
+                            {
+                                return Err(PlanError::invalid("table path cannot be empty"));
+                            }
+                            let manager = self.ctx.extension::<CatalogManager>()?;
+                            let catalog_table = match resolved.info.catalog_table.clone() {
+                                Some(ct) => ct,
+                                None => {
+                                    manager.resolve_fully_qualified_object_name(table.parts())?
+                                }
+                            };
+                            let has_ratified_commits = manager.has_lakehouse_capability(
+                                &catalog_table,
+                                LakehouseCapability::DeltaRatifiedCommits,
+                            )?;
+                            if let Some(requested) = requested_location.as_deref() {
+                                if has_ratified_commits {
+                                    if let TableKind::Table {
+                                        is_external,
+                                        location: existing_loc,
+                                        ..
+                                    } = &resolved.status.kind
+                                    {
+                                        if !is_external {
+                                            return Err(PlanError::invalid(
+                                                "Cannot specify a custom location when overwriting a managed table",
+                                            ));
+                                        }
+                                        if let Some(existing_loc) = existing_loc.as_deref()
+                                            && !same_storage_location(requested, existing_loc)
+                                        {
+                                            return Err(PlanError::unsupported(
+                                                "relocating an existing table during replacement",
+                                            ));
+                                        }
+                                    }
+                                } else if let Some(existing_loc) = resolved.info.location.as_deref()
+                                    && !same_write_location("delta", requested, existing_loc)?
+                                {
+                                    return Err(PlanError::unsupported(
+                                        "relocating an existing table during replacement",
+                                    ));
+                                }
+                            }
+                            let overwrite_schema = Self::resolve_boolean_write_option(
+                                &sink_info.options,
+                                &["overwriteSchema", "overwrite_schema"],
+                            )?
+                            .unwrap_or(false);
+                            let merge_schema = Self::resolve_boolean_write_option(
+                                &sink_info.options,
+                                &["mergeSchema", "merge_schema"],
+                            )?
+                            .unwrap_or(false);
+                            if merge_schema && overwrite_schema && replace_where.is_none() {
+                                return Err(PlanError::invalid(
+                                    "Cannot specify both mergeSchema and overwriteSchema options",
+                                ));
+                            }
+                            let mut combined_options = vec![OptionLayer::TablePropertyList {
+                                items: resolved.info.properties.clone(),
+                            }];
+                            combined_options.extend(sink_info.options.clone());
+                            let dynamic_partition_overwrite =
+                                Self::resolve_delta_partition_overwrite_mode(
+                                    &combined_options,
+                                    self.config.dynamic_partition_overwrite,
+                                )?;
+                            if dynamic_partition_overwrite
+                                && overwrite_schema
+                                && replace_where.is_none()
+                                && !partition_by.is_empty()
+                            {
+                                return Err(PlanError::invalid(
+                                    "[DELTA_OVERWRITE_SCHEMA_WITH_DYNAMIC_PARTITION_OVERWRITE] Cannot use overwriteSchema with dynamic partition overwrite mode",
+                                ));
+                            }
+                            match replace_where {
+                                Some(predicate) => WriteMode::truncate_where(predicate)?,
+                                None if !resolved.info.has_committed_storage_metadata => {
+                                    v1_delta_in_place_overwrite = true;
+                                    WriteMode::Truncate
+                                }
+                                None if !overwrite_schema => {
+                                    v1_delta_in_place_overwrite = true;
+                                    v1_delta_dynamic_partition_overwrite =
+                                        dynamic_partition_overwrite
+                                            && !resolved.info.partition_by.is_empty();
+                                    if v1_delta_dynamic_partition_overwrite {
+                                        WriteMode::TruncatePartitions
+                                    } else {
+                                        WriteMode::Truncate
+                                    }
+                                }
+                                None => {
+                                    v1_delta_in_place_overwrite = true;
+                                    v1_delta_overwrite_schema = true;
+                                    WriteMode::Truncate
+                                }
+                            }
+                        } else {
+                            WriteMode::Replace {
                                 error_if_absent: false,
-                            },
+                            }
                         }
                     }
                     mode => mode,
@@ -645,7 +797,24 @@ impl PlanResolver<'_> {
 
                 // Compute the schema for conditional truncation before potentially consuming info
                 let schema_for_cond = if matches!(mode, WriteMode::TruncateIf { .. }) {
-                    info.as_ref().map(|i| i.schema())
+                    if let Some(info) = info.as_ref() {
+                        if info.format.eq_ignore_ascii_case("delta") {
+                            let merge_schema = Self::resolve_boolean_write_option(
+                                &sink_info.options,
+                                &["mergeSchema", "merge_schema"],
+                            )?
+                            .unwrap_or(false);
+                            Some(Self::build_delta_replace_where_schema(
+                                info,
+                                input_schema.as_ref(),
+                                merge_schema,
+                            ))
+                        } else {
+                            Some(info.schema())
+                        }
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -664,15 +833,80 @@ impl PlanResolver<'_> {
                         "Cannot create or replace a branch or table selector",
                     ));
                 }
-                if let Some(info) = info.as_ref().filter(|_| use_existing) {
-                    is_existing_catalog_table = true;
-                    target_catalog_table = Some(info.catalog_table.clone().unwrap_or_else(|| {
-                        table
-                            .parts()
-                            .iter()
-                            .map(|part| part.as_ref().to_string())
-                            .collect()
-                    }));
+                if let Some(resolved) = resolved_info.as_ref().filter(|_| {
+                    v1_delta_in_place_overwrite
+                        && (!resolved_info
+                            .as_ref()
+                            .is_some_and(|r| r.info.has_committed_storage_metadata)
+                            || v1_delta_overwrite_schema)
+                }) {
+                    if !table_properties.is_empty() {
+                        return Err(PlanError::invalid(
+                            "cannot specify table properties when writing to an existing table",
+                        ));
+                    }
+                    is_existing_catalog_table = resolved.info.catalog_table.is_some();
+                    target_catalog_table = resolved.info.catalog_table.clone();
+                    write_format = resolved.info.format.clone();
+                    let resolved_partitions = Self::resolve_partition_columns_against_schema(
+                        partition_by,
+                        input.schema().inner().as_ref(),
+                        self.config.case_sensitive,
+                    )?;
+                    sink_info.partition_by = resolved_partitions;
+                    if v1_delta_overwrite_schema {
+                        input = self
+                            .apply_retained_delta_check_constraints(
+                                input,
+                                &resolved.info.properties,
+                                state,
+                            )
+                            .await?;
+                    }
+                    let requested_location =
+                        find_write_option(&sink_info.options, "path").map(str::to_string);
+                    let existing_location = resolved.info.location.clone().ok_or_else(|| {
+                        PlanError::invalid(format!("table does not have a location: {table:?}"))
+                    })?;
+                    sink_info.options.insert(
+                        0,
+                        OptionLayer::TablePropertyList {
+                            items: resolved.info.properties.clone(),
+                        },
+                    );
+                    sink_info.options.push(OptionLayer::OptionList {
+                        items: vec![("path".to_string(), existing_location.clone())],
+                    });
+                    if let Some(catalog_table) = resolved.info.catalog_table.as_ref() {
+                        let manager = self.ctx.extension::<CatalogManager>()?;
+                        if manager.has_lakehouse_capability(
+                            catalog_table,
+                            LakehouseCapability::DeltaRatifiedCommits,
+                        )? {
+                            self.populate_v1_delta_table_definition_replace(
+                                &manager,
+                                catalog_table,
+                                resolved,
+                                input.schema().inner().as_ref(),
+                                requested_location.as_deref(),
+                                &mut sink_info,
+                                &mut table_definition_replace,
+                            )
+                            .await?;
+                        }
+                    }
+                } else if let Some(info) = info.as_ref().filter(|_| use_existing) {
+                    is_existing_catalog_table = info.catalog_table.is_some();
+                    target_catalog_table = info.catalog_table.clone();
+                    if !sink_info.partition_by.is_empty()
+                        && info.format.eq_ignore_ascii_case("delta")
+                    {
+                        sink_info.partition_by = Self::resolve_partition_columns_against_schema(
+                            sink_info.partition_by,
+                            input.schema().inner().as_ref(),
+                            self.config.case_sensitive,
+                        )?;
+                    }
                     let registry = self.ctx.extension::<DataSourceRegistry>()?;
                     let is_listing_table = registry
                         .get_data_source_if_registered(&info.format)?
@@ -686,15 +920,24 @@ impl PlanResolver<'_> {
                             column_match,
                             info,
                             &static_values,
+                            self.config.case_sensitive,
                         )?;
                         if is_listing_table {
                             static_overwrite = matches!(mode, WriteMode::Truncate);
                             for field in &info.partition_by {
-                                if let Some(value) = static_values.get(&field.column) {
+                                if let Some((_, value)) = static_values.iter().find(|(k, _)| {
+                                    ident_eq(k, &field.column, self.config.case_sensitive)
+                                }) {
                                     let column = info
                                         .columns
                                         .iter()
-                                        .find(|col| col.name == field.column)
+                                        .find(|col| {
+                                            ident_eq(
+                                                &col.name,
+                                                &field.column,
+                                                self.config.case_sensitive,
+                                            )
+                                        })
                                         .ok_or_else(|| {
                                             PlanError::internal(format!(
                                                 "partition column missing from table schema: {}",
@@ -727,6 +970,37 @@ impl PlanResolver<'_> {
                             state,
                         )
                         .await?;
+                    if v1_delta_in_place_overwrite
+                        && let Some(resolved) = resolved_info.as_ref()
+                        && let Some(catalog_table) = resolved.info.catalog_table.as_ref()
+                    {
+                        let manager = self.ctx.extension::<CatalogManager>()?;
+                        if manager.has_lakehouse_capability(
+                            catalog_table,
+                            LakehouseCapability::DeltaRatifiedCommits,
+                        )? {
+                            let requested_location =
+                                find_write_option(&sink_info.options, "path").map(str::to_string);
+                            self.populate_v1_delta_table_definition_replace(
+                                &manager,
+                                catalog_table,
+                                resolved,
+                                input.schema().inner().as_ref(),
+                                requested_location.as_deref(),
+                                &mut sink_info,
+                                &mut table_definition_replace,
+                            )
+                            .await?;
+                            if v1_delta_dynamic_partition_overwrite {
+                                sink_info.options.push(OptionLayer::OptionList {
+                                    items: vec![(
+                                        "partitionOverwriteMode".to_string(),
+                                        "dynamic".to_string(),
+                                    )],
+                                });
+                            }
+                        }
+                    }
                 } else {
                     // Create or replace the table
                     let mut original_sink_options = matches!(
@@ -838,14 +1112,15 @@ impl PlanResolver<'_> {
                         _ => CreateTableMode::Create,
                     };
                     let is_iceberg = write_format.eq_ignore_ascii_case("iceberg");
+                    let is_delta = write_format.eq_ignore_ascii_case("delta");
                     let columns: Vec<CreateTableColumnOptions> = input
                         .schema()
                         .inner()
                         .fields()
                         .iter()
                         .map(|f| {
-                            if is_iceberg {
-                                sail_common_datafusion::schema::nullable_query_field(f)
+                            if is_iceberg || is_delta {
+                                nullable_query_field(f)
                             } else {
                                 f.as_ref().clone()
                             }
@@ -933,7 +1208,10 @@ impl PlanResolver<'_> {
                         )?;
                     }
                     let mut in_place_delta_replace = false;
-                    if uses_delta_in_place_replace && let Some(existing) = resolved_info.as_ref() {
+                    if uses_delta_in_place_replace
+                        && let Some(existing) = resolved_info.as_ref()
+                        && let Some(existing_exec) = existing.execution.as_ref()
+                    {
                         let mut replace_definition = create_options.clone();
                         if let Some(requested) = &requested_location {
                             replace_definition.location = Some(requested.clone());
@@ -946,7 +1224,7 @@ impl PlanResolver<'_> {
                                     options: replace_definition,
                                     existing: Some(ExistingDeltaReplaceTarget {
                                         status: Box::new(existing.status.clone()),
-                                        execution: Box::new(existing.execution.clone()),
+                                        execution: Box::new(existing_exec.clone()),
                                     }),
                                 },
                             )
@@ -1547,29 +1825,62 @@ impl PlanResolver<'_> {
             &registry,
             self.config.case_sensitive,
         )?;
-        let lake_source_merge_schema = (existing.format.eq_ignore_ascii_case("delta")
-            || existing.format.eq_ignore_ascii_case("iceberg"))
-            && Self::has_truthy_option(&sink_info.options, &["mergeSchema", "merge_schema"]);
-        let conditional_delta_by_name = existing.format.eq_ignore_ascii_case("delta")
+        let is_delta = existing.format.eq_ignore_ascii_case("delta");
+        let is_iceberg = existing.format.eq_ignore_ascii_case("iceberg");
+        let delta_merge_schema = is_delta
+            && Self::resolve_boolean_write_option(
+                &sink_info.options,
+                &["mergeSchema", "merge_schema"],
+            )?
+            .unwrap_or(false);
+        let delta_overwrite_schema = is_delta
+            && Self::resolve_boolean_write_option(
+                &sink_info.options,
+                &["overwriteSchema", "overwrite_schema"],
+            )?
+            .unwrap_or(false)
+            && !matches!(mode, WriteMode::TruncateIf { .. });
+        if delta_merge_schema && delta_overwrite_schema {
+            return Err(PlanError::invalid(
+                "Cannot specify both mergeSchema and overwriteSchema options",
+            ));
+        }
+        if delta_overwrite_schema
+            && !matches!(
+                mode,
+                WriteMode::Replace { .. } | WriteMode::Truncate | WriteMode::TruncatePartitions
+            )
+        {
+            return Err(PlanError::invalid(
+                "overwriteSchema option can only be used with overwrite save mode",
+            ));
+        }
+        let iceberg_merge_schema = is_iceberg
+            && Self::resolve_boolean_write_option(
+                &sink_info.options,
+                &["mergeSchema", "merge_schema", "merge-schema"],
+            )?
+            .unwrap_or(false);
+        let conditional_delta_by_name = is_delta
             && matches!(mode, WriteMode::TruncateIf { .. })
             && matches!(&column_match, WriteColumnMatch::ByName);
-        if !lake_source_merge_schema {
+        if !iceberg_merge_schema {
             sink_info
                 .identity_columns_to_track
                 .extend(Self::omitted_identity_columns(
                     &input,
                     &column_match,
                     existing,
+                    delta_merge_schema,
+                    self.config.case_sensitive,
                 )?);
-            if conditional_delta_by_name {
+            if conditional_delta_by_name && !delta_merge_schema {
                 // Name alignment can fill omitted columns, but must not discard
                 // unknown columns before Delta validates a conditional overwrite.
                 for field in input.schema().fields() {
-                    if !existing
-                        .columns
-                        .iter()
-                        .any(|column| column.name.eq_ignore_ascii_case(field.name()))
-                    {
+                    if !existing.columns.iter().any(|column| {
+                        ident_eq(&column.name, field.name(), self.config.case_sensitive)
+                    }) {
                         return Err(PlanError::invalid(format!(
                             "column not found in target table: {}",
                             field.name()
@@ -1578,6 +1889,7 @@ impl PlanResolver<'_> {
                 }
             }
             input = if conditional_delta_by_name
+                && !delta_merge_schema
                 && input.schema().fields().len() < existing.columns.len()
             {
                 // Conditional Delta writes complete omitted columns by name even
@@ -1586,29 +1898,25 @@ impl PlanResolver<'_> {
                     input,
                     column_match,
                     existing,
+                    sink_info.sql_insert,
+                    &sink_info.options,
+                    false,
+                    false,
                     state,
                 )
                 .await?
             } else {
-                self.rewrite_write_input(input, column_match, existing, state)
-                    .await?
-            };
-        } else if conditional_delta_by_name
-            && Self::can_rewrite_without_schema_changes(input.schema(), existing)
-        {
-            // Normalize compatible inputs, including full-width generated values.
-            // Do not discard new fields or coerce supplied types before Delta
-            // validates schema evolution.
-            sink_info
-                .identity_columns_to_track
-                .extend(Self::omitted_identity_columns(
-                    &input,
-                    &column_match,
+                self.rewrite_write_input(
+                    input,
+                    column_match,
                     existing,
-                )?);
-            input = self
-                .rewrite_write_input_with_column_expressions(input, column_match, existing, state)
-                .await?;
+                    sink_info.sql_insert,
+                    &sink_info.options,
+                    delta_merge_schema,
+                    state,
+                )
+                .await?
+            };
         }
         input = self
             .apply_delta_table_constraints(input, existing, state)
@@ -1686,6 +1994,116 @@ impl PlanResolver<'_> {
             .map(|resolved| resolved.info))
     }
 
+    async fn populate_v1_delta_table_definition_replace(
+        &self,
+        manager: &CatalogManager,
+        catalog_table: &[String],
+        resolved: &ResolvedTableInfo,
+        schema: &Schema,
+        requested_location: Option<&str>,
+        sink_info: &mut SinkInfo,
+        table_definition_replace: &mut Option<TableDefinitionReplace>,
+    ) -> PlanResult<()> {
+        let Some(existing_exec) = resolved.execution.as_ref() else {
+            return Ok(());
+        };
+        let (existing_comment, existing_is_external) = match &resolved.status.kind {
+            TableKind::Table {
+                comment,
+                is_external,
+                ..
+            } => (comment.clone(), *is_external),
+            _ => (None, false),
+        };
+        let columns: Vec<CreateTableColumnOptions> = schema
+            .fields()
+            .iter()
+            .map(|f| nullable_query_field(f))
+            .map(|f| CreateTableColumnOptions {
+                metadata: f
+                    .metadata()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                name: f.name().clone(),
+                data_type: f.data_type().clone(),
+                nullable: f.is_nullable(),
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                identity: None,
+            })
+            .collect();
+        let option_properties: Vec<(String, String)> = sink_info
+            .options
+            .iter()
+            .flat_map(|layer| match layer {
+                OptionLayer::OptionList { items } => items
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        if !k.eq_ignore_ascii_case("path")
+                            && !k.eq_ignore_ascii_case("location")
+                            && !k.eq_ignore_ascii_case("partitionOverwriteMode")
+                            && !k.eq_ignore_ascii_case("partition_overwrite_mode")
+                        {
+                            Some((format!("option.{k}"), v.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+                _ => vec![],
+            })
+            .collect();
+        let replace_definition = CreateTableOptions {
+            columns: columns.clone(),
+            comment: existing_comment.clone(),
+            constraints: vec![],
+            location: requested_location
+                .map(str::to_string)
+                .or_else(|| resolved.info.location.clone()),
+            format: "delta".to_string(),
+            partition_by: sink_info.partition_by.clone(),
+            sort_by: resolved.info.sort_by.clone(),
+            bucket_by: resolved.info.bucket_by.clone(),
+            mode: CreateTableMode::CreateOrReplace,
+            properties: option_properties,
+            is_external: existing_is_external,
+            is_write_precondition: true,
+        };
+        if let Some(plan) = manager
+            .prepare_delta_in_place_replace(
+                catalog_table,
+                DeltaInPlaceReplaceRequest {
+                    catalog_table: catalog_table.to_vec(),
+                    options: replace_definition,
+                    existing: Some(ExistingDeltaReplaceTarget {
+                        status: Box::new(resolved.status.clone()),
+                        execution: Box::new(existing_exec.clone()),
+                    }),
+                },
+            )
+            .await?
+        {
+            sink_info.options.push(OptionLayer::OptionList {
+                items: vec![("path".to_string(), plan.location)],
+            });
+            sink_info.lakehouse_table = Some(plan.execution);
+            *table_definition_replace = Some(TableDefinitionReplace {
+                columns: columns
+                    .iter()
+                    .map(LakeSourceCreateTableColumn::from)
+                    .collect(),
+                comment: existing_comment,
+                properties: vec![],
+                partition_by: sink_info.partition_by.clone(),
+                replace_metadata: false,
+                existing_catalog_schema: plan.existing_catalog_schema,
+            });
+        }
+        Ok(())
+    }
+
     async fn resolve_table_info_with_relation(
         &self,
         table: &spec::ObjectName,
@@ -1693,6 +2111,95 @@ impl PlanResolver<'_> {
         operation: LakehouseOperation,
         state: &mut PlanResolverState,
     ) -> PlanResult<Option<ResolvedTableInfo>> {
+        if allow_lake_relation
+            && let [format_part, path_part] = table.parts()
+            && super::row_level::is_sql_path_identifier(path_part.as_ref())
+        {
+            let registry = self.ctx.extension::<DataSourceRegistry>()?;
+            if let Some(lake_source) =
+                registry.get_lake_source_if_supported(format_part.as_ref())?
+            {
+                let raw_path = path_part.as_ref();
+                let format = format_part.as_ref().to_ascii_lowercase();
+                let source_info = SourceInfo {
+                    paths: vec![raw_path.to_string()],
+                    lakehouse_table: None,
+                    schema: None,
+                    constraints: Default::default(),
+                    partition_by: vec![],
+                    bucket_by: None,
+                    sort_order: vec![],
+                    options: vec![],
+                    read_case_sensitive: self.config.case_sensitive,
+                    snapshot_pins: state.existing_lake_snapshot_pins(),
+                };
+                let metadata = lake_source
+                    .infer_metadata(&self.ctx.state(), source_info)
+                    .await
+                    .map_err(|err| super::row_level::map_missing_lake_path_error(err, raw_path))?;
+                let mut default_values = HashMap::new();
+                for field in metadata.schema.fields() {
+                    if let Some(value) =
+                        ColumnFeatures::from_field(field).current_default_value()?
+                    {
+                        default_values.insert(field.name().clone(), value);
+                    }
+                }
+                let mut status = TableStatus {
+                    catalog: None,
+                    database: vec![],
+                    name: raw_path.to_string(),
+                    kind: TableKind::Table {
+                        columns: vec![],
+                        comment: None,
+                        constraints: vec![],
+                        location: Some(raw_path.to_string()),
+                        format: format.clone(),
+                        partition_by: vec![],
+                        sort_by: vec![],
+                        bucket_by: None,
+                        properties: vec![],
+                        is_external: true,
+                    },
+                    catalog_metadata: vec![],
+                };
+                apply_lake_source_metadata_to_table_status(
+                    &mut status,
+                    metadata,
+                    format.eq_ignore_ascii_case("delta"),
+                    self.config.case_sensitive,
+                );
+                let TableKind::Table {
+                    columns,
+                    partition_by,
+                    properties,
+                    ..
+                } = &status.kind
+                else {
+                    return Err(PlanError::internal(
+                        "unexpected table kind after lake path metadata refresh",
+                    ));
+                };
+                return Ok(Some(ResolvedTableInfo {
+                    info: TableInfo {
+                        catalog_table: None,
+                        lakehouse_table: None,
+                        has_committed_storage_metadata: true,
+                        columns: columns.clone(),
+                        default_values,
+                        location: Some(raw_path.to_string()),
+                        format,
+                        partition_by: partition_by.clone(),
+                        sort_by: vec![],
+                        bucket_by: None,
+                        properties: properties.clone(),
+                        write_options: vec![],
+                    },
+                    status,
+                    execution: None,
+                }));
+            }
+        }
         let catalog_table: Vec<String> = table.clone().into();
         let manager = self.ctx.extension::<CatalogManager>()?;
         // The table shares the catalog lookup of the reads in the query, so that the query
@@ -1757,23 +2264,15 @@ impl PlanResolver<'_> {
         match &status.kind {
             TableKind::Table {
                 columns,
-                comment: _,
-                constraints: _,
                 location,
                 format,
-                partition_by,
-                sort_by,
-                bucket_by,
                 properties,
-                is_external: _,
+                ..
             } => {
-                let mut columns = columns.clone();
                 let location = location.clone();
                 let format = format.clone();
-                let mut partition_by = partition_by.clone();
-                let sort_by = sort_by.clone();
-                let bucket_by = bucket_by.clone();
-                let mut properties = properties.clone();
+                let properties = properties.clone();
+                let initial_columns_empty = columns.is_empty();
                 let resolved = resolved.as_ref().ok_or_else(|| {
                     PlanError::internal("catalog table without lakehouse resolution")
                 })?;
@@ -1782,97 +2281,20 @@ impl PlanResolver<'_> {
                     .await?;
                 let write_precondition_lakehouse_table =
                     Some(lakehouse_table.for_operation(LakehouseOperation::WritePrecondition));
+                let mut refreshed_status = status.clone();
                 let mut default_values = HashMap::new();
-                // When a table is created without column definitions
-                // (e.g. `CREATE TABLE t USING fmt`), the catalog stores an empty column list.
-                // Discover the schema from the data source so that write operations
-                // (INSERT INTO) can validate the input schema correctly.
-                if columns.is_empty() || format.eq_ignore_ascii_case("iceberg") {
+                let mut has_committed_storage_metadata = true;
+
+                if initial_columns_empty
+                    || format.eq_ignore_ascii_case("iceberg")
+                    || format.eq_ignore_ascii_case("delta")
+                {
                     let registry = self.ctx.extension::<DataSourceRegistry>().map_err(|e| {
                         PlanError::invalid(format!(
                             "failed to access source registry for table `{table:?}`: {e}",
                         ))
                     })?;
-                    let data_source = registry.get_data_source(&format).map_err(|e| {
-                        PlanError::invalid(format!(
-                            "failed to resolve data source `{format}` for table `{table:?}`: {e}",
-                        ))
-                    })?;
-                    let info = SourceInfo {
-                        paths: location.iter().cloned().collect(),
-                        lakehouse_table: write_precondition_lakehouse_table.clone(),
-                        schema: None,
-                        constraints: Default::default(),
-                        partition_by: vec![],
-                        bucket_by: None,
-                        sort_order: vec![],
-                        options: vec![OptionLayer::TablePropertyList {
-                            items: properties.to_vec(),
-                        }],
-                        read_case_sensitive: self.config.case_sensitive,
-                        snapshot_pins: state.existing_lake_snapshot_pins(),
-                    };
-                    if let Some(lake_source) = registry
-                        .get_lake_source_if_supported(&format)
-                        .map_err(PlanError::from)?
-                    {
-                        let metadata = lake_source
-                            .infer_metadata(&self.ctx.state(), info)
-                            .await
-                            .map_err(|e| {
-                                PlanError::invalid(format!(
-                                    "failed to infer metadata for table `{table:?}` from format `{format}`: {e}",
-                                ))
-                            })?;
-                        if columns.is_empty() {
-                            columns =
-                                Self::table_columns_from_format_schema(metadata.schema.as_ref());
-                        } else {
-                            columns.retain(|column| {
-                                metadata.schema.field_with_name(&column.name).is_ok()
-                            });
-                            self.merge_format_columns(&mut columns, metadata.schema.as_ref());
-                        }
-                        if format.eq_ignore_ascii_case("delta")
-                            && let Some(fields) = metadata.partition_by
-                        {
-                            partition_by = fields;
-                        }
-                        for field in metadata.schema.fields() {
-                            if let Some(value) =
-                                ColumnFeatures::from_field(field).current_default_value()?
-                            {
-                                default_values.insert(field.name().clone(), value);
-                            }
-                        }
-                        if !metadata.properties.is_empty() {
-                            let mut merged_properties = metadata.properties;
-                            merged_properties.extend(properties);
-                            properties = merged_properties;
-                        }
-                    } else {
-                        let schema = data_source
-                            .infer_schema(&self.ctx.state(), info)
-                            .await
-                            .map_err(|e| {
-                                PlanError::invalid(format!(
-                                    "failed to infer schema for table `{table:?}` from data source `{format}`: {e}",
-                                ))
-                            })?;
-                        columns = Self::table_columns_from_format_schema(schema.as_ref());
-                    }
-                } else if format.eq_ignore_ascii_case("delta") && location.is_some() {
-                    let registry = self.ctx.extension::<DataSourceRegistry>().map_err(|e| {
-                        PlanError::invalid(format!(
-                            "failed to access lake source registry for table `{table:?}`: {e}",
-                        ))
-                    })?;
-                    let lake_source = registry.get_lake_source(&format).map_err(|e| {
-                        PlanError::invalid(format!(
-                            "failed to resolve lake source `{format}` for table `{table:?}`: {e}",
-                        ))
-                    })?;
-                    let info = SourceInfo {
+                    let source_info = SourceInfo {
                         paths: location.iter().cloned().collect(),
                         lakehouse_table: write_precondition_lakehouse_table,
                         schema: None,
@@ -1881,121 +2303,98 @@ impl PlanResolver<'_> {
                         bucket_by: None,
                         sort_order: vec![],
                         options: vec![OptionLayer::TablePropertyList {
-                            items: properties.to_vec(),
+                            items: properties.clone(),
                         }],
                         read_case_sensitive: self.config.case_sensitive,
                         snapshot_pins: state.existing_lake_snapshot_pins(),
                     };
-                    match lake_source.infer_metadata(&self.ctx.state(), info).await {
-                        Ok(metadata) => {
-                            let schema = metadata.schema.as_ref();
-                            let mut exact_fields: HashSet<&str> =
-                                HashSet::with_capacity(schema.fields().len());
-                            let mut ci_fields: HashSet<String> = if self.config.case_sensitive {
-                                HashSet::new()
-                            } else {
-                                HashSet::with_capacity(schema.fields().len())
-                            };
-                            for field in schema.fields() {
-                                exact_fields.insert(field.name().as_str());
-                                if !self.config.case_sensitive {
-                                    ci_fields.insert(spark_case_insensitive_name_key(field.name()));
-                                }
-                            }
-                            let original_len = columns.len();
-                            columns.retain(|column| {
-                                exact_fields.contains(column.name.as_str())
-                                    || (!self.config.case_sensitive
-                                        && ci_fields.contains(&spark_case_insensitive_name_key(
-                                            &column.name,
-                                        )))
-                            });
-                            let pruned = columns.len() != original_len;
-                            let retained_len = columns.len();
-                            self.merge_format_columns(&mut columns, schema);
-                            let added = columns.len() != retained_len;
-                            if pruned || added {
-                                let mut remaining: Vec<Option<TableColumnStatus>> =
-                                    columns.drain(..).map(Some).collect();
-                                let mut exact_cols: HashMap<String, Vec<usize>> =
-                                    HashMap::with_capacity(remaining.len());
-                                let mut ci_cols: HashMap<String, Vec<usize>> =
-                                    if self.config.case_sensitive {
-                                        HashMap::new()
-                                    } else {
-                                        HashMap::with_capacity(remaining.len())
-                                    };
-                                for (idx, col) in remaining.iter().enumerate() {
-                                    if let Some(col) = col {
-                                        exact_cols.entry(col.name.clone()).or_default().push(idx);
-                                        if !self.config.case_sensitive {
-                                            ci_cols
-                                                .entry(spark_case_insensitive_name_key(&col.name))
-                                                .or_default()
-                                                .push(idx);
+                    if let Some(lake_source) = registry
+                        .get_lake_source_if_supported(&format)
+                        .map_err(PlanError::from)?
+                    {
+                        if format.eq_ignore_ascii_case("delta") && location.is_none() {
+                            has_committed_storage_metadata = false;
+                        } else {
+                            match lake_source
+                                .infer_metadata(&self.ctx.state(), source_info)
+                                .await
+                            {
+                                Ok(metadata) => {
+                                    for field in metadata.schema.fields() {
+                                        if let Some(value) = ColumnFeatures::from_field(field)
+                                            .current_default_value()?
+                                        {
+                                            default_values.insert(field.name().clone(), value);
                                         }
                                     }
+                                    apply_lake_source_metadata_to_table_status(
+                                        &mut refreshed_status,
+                                        metadata,
+                                        format.eq_ignore_ascii_case("delta"),
+                                        self.config.case_sensitive,
+                                    );
                                 }
-                                for field in schema.fields() {
-                                    let pos = exact_cols
-                                        .get(field.name().as_str())
-                                        .and_then(|indices| {
-                                            indices
-                                                .iter()
-                                                .copied()
-                                                .find(|&i| remaining[i].is_some())
-                                        })
-                                        .or_else(|| {
-                                            if self.config.case_sensitive {
-                                                None
-                                            } else {
-                                                ci_cols
-                                                    .get(&spark_case_insensitive_name_key(
-                                                        field.name(),
-                                                    ))
-                                                    .and_then(|indices| {
-                                                        indices
-                                                            .iter()
-                                                            .copied()
-                                                            .find(|&i| remaining[i].is_some())
-                                                    })
-                                            }
-                                        });
-                                    if let Some(pos) = pos
-                                        && let Some(col) = remaining[pos].take()
+                                Err(e) if format.eq_ignore_ascii_case("delta") => {
+                                    if initial_columns_empty
+                                        && !super::row_level::is_missing_lake_path_datafusion_error(
+                                            &e,
+                                        )
                                     {
-                                        columns.push(col);
+                                        return Err(PlanError::invalid(format!(
+                                            "failed to infer metadata for table `{table:?}` from format `{format}`: {e}",
+                                        )));
                                     }
+                                    has_committed_storage_metadata = false;
+                                    log::debug!(
+                                        "using catalog metadata for Delta table `{table:?}` because the Delta log metadata could not be loaded yet: {e}"
+                                    );
                                 }
-                                columns.extend(remaining.into_iter().flatten());
-                            }
-                            for field in metadata.schema.fields() {
-                                if let Some(value) =
-                                    ColumnFeatures::from_field(field).current_default_value()?
-                                {
-                                    default_values.insert(field.name().clone(), value);
+                                Err(e) => {
+                                    return Err(PlanError::invalid(format!(
+                                        "failed to infer metadata for table `{table:?}` from format `{format}`: {e}",
+                                    )));
                                 }
-                            }
-                            if let Some(fields) = metadata.partition_by {
-                                partition_by = fields;
-                            }
-                            if !metadata.properties.is_empty() {
-                                let mut merged_properties = metadata.properties;
-                                merged_properties.extend(properties);
-                                properties = merged_properties;
                             }
                         }
-                        Err(e) => {
-                            log::debug!(
-                                "using catalog metadata for Delta table `{table:?}` because the Delta log metadata could not be loaded yet: {e}"
-                            );
+                    } else if initial_columns_empty {
+                        let data_source = registry.get_data_source(&format).map_err(|e| {
+                            PlanError::invalid(format!(
+                                "failed to resolve data source `{format}` for table `{table:?}`: {e}",
+                            ))
+                        })?;
+                        let schema = data_source
+                            .infer_schema(&self.ctx.state(), source_info)
+                            .await
+                            .map_err(|e| {
+                                PlanError::invalid(format!(
+                                    "failed to infer schema for table `{table:?}` from data source `{format}`: {e}",
+                                ))
+                            })?;
+                        if let TableKind::Table { columns, .. } = &mut refreshed_status.kind {
+                            *columns = Self::table_columns_from_format_schema(schema.as_ref());
                         }
                     }
                 }
+                let TableKind::Table {
+                    columns,
+                    location,
+                    format,
+                    partition_by,
+                    sort_by,
+                    bucket_by,
+                    properties,
+                    ..
+                } = refreshed_status.kind
+                else {
+                    return Err(PlanError::internal(
+                        "unexpected table kind after table metadata refresh",
+                    ));
+                };
                 Ok(Some(ResolvedTableInfo {
                     info: TableInfo {
                         catalog_table: Some(resolved.execution.catalog_table.clone()),
                         lakehouse_table: Some(lakehouse_table.clone()),
+                        has_committed_storage_metadata,
                         columns,
                         default_values,
                         location,
@@ -2007,7 +2406,7 @@ impl PlanResolver<'_> {
                         write_options,
                     },
                     status: status.clone(),
-                    execution: lakehouse_table,
+                    execution: Some(lakehouse_table),
                 }))
             }
             _ => Ok(None),
@@ -2046,75 +2445,12 @@ impl PlanResolver<'_> {
         }
     }
 
-    fn merge_format_columns(&self, columns: &mut Vec<TableColumnStatus>, schema: &Schema) {
-        let mut exact_index: HashMap<&str, Vec<usize>> =
-            HashMap::with_capacity(schema.fields().len());
-        let mut ci_index: HashMap<String, Vec<usize>> = if self.config.case_sensitive {
-            HashMap::new()
-        } else {
-            HashMap::with_capacity(schema.fields().len())
-        };
-        for (idx, field) in schema.fields().iter().enumerate() {
-            exact_index
-                .entry(field.name().as_str())
-                .or_default()
-                .push(idx);
-            if !self.config.case_sensitive {
-                ci_index
-                    .entry(spark_case_insensitive_name_key(field.name()))
-                    .or_default()
-                    .push(idx);
-            }
-        }
-        let mut matched_fields = vec![false; schema.fields().len()];
-
-        for column in columns.iter_mut() {
-            let matched_index = exact_index
-                .get(column.name.as_str())
-                .and_then(|indices| indices.iter().copied().find(|&idx| !matched_fields[idx]))
-                .or_else(|| {
-                    if self.config.case_sensitive {
-                        None
-                    } else {
-                        ci_index
-                            .get(&spark_case_insensitive_name_key(&column.name))
-                            .and_then(|indices| {
-                                indices.iter().copied().find(|&idx| !matched_fields[idx])
-                            })
-                    }
-                });
-            let Some(idx) = matched_index else {
-                continue;
-            };
-            matched_fields[idx] = true;
-            let field = schema.field(idx);
-            let features = ColumnFeatures::from_field(field);
-            column.metadata = field
-                .metadata()
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            column.data_type = field.data_type().clone();
-            column.nullable = field.is_nullable();
-            column.default = features.current_default();
-            column.generated_always_as = features.generation_expression();
-            column.identity = features.identity();
-        }
-
-        columns.extend(
-            schema
-                .fields()
-                .iter()
-                .enumerate()
-                .filter(|&(idx, _)| !matched_fields[idx])
-                .map(|(_, field)| Self::table_column_from_format_field(field.as_ref())),
-        );
-    }
-
     pub(super) fn omitted_identity_columns(
         input: &LogicalPlan,
         column_match: &WriteColumnMatch,
         info: &TableInfo,
+        merge_schema: bool,
+        case_sensitive: bool,
     ) -> PlanResult<Vec<String>> {
         if !info.columns.iter().any(|column| column.identity.is_some()) {
             return Ok(Vec::new());
@@ -2124,18 +2460,20 @@ impl PlanResolver<'_> {
             .iter()
             .filter(|column| !info.column_is_omittable(column, column_match))
             .count();
-        let provided = Self::classify_input_to_table_columns(
+        let classified = Self::classify_input_to_table_columns(
             input,
             column_match,
             info,
             input.schema().fields().len(),
             info.columns.len(),
             required_count,
+            merge_schema,
+            case_sensitive,
         )?;
         Ok(info
             .columns
             .iter()
-            .zip(provided)
+            .zip(classified.provided)
             .filter(|(column, value)| column.identity.is_some() && value.is_none())
             .map(|(column, _)| column.name.clone())
             .collect())
@@ -2146,6 +2484,9 @@ impl PlanResolver<'_> {
         input: LogicalPlan,
         column_match: WriteColumnMatch,
         info: &TableInfo,
+        sql_insert: bool,
+        options: &[OptionLayer],
+        merge_schema: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let has_column_expressions = info.columns.iter().any(|c| {
@@ -2163,15 +2504,810 @@ impl PlanResolver<'_> {
                 }
                 WriteColumnMatch::ByPosition => false,
             };
-        if has_column_expressions
+        if merge_schema
+            || has_column_expressions
             || has_default_values
             || requires_delta_not_null_metadata
             || missing_lakehouse_columns
         {
-            self.rewrite_write_input_with_column_expressions(input, column_match, info, state)
-                .await
+            self.rewrite_write_input_with_column_expressions(
+                input,
+                column_match,
+                info,
+                sql_insert,
+                options,
+                merge_schema,
+                false,
+                state,
+            )
+            .await
         } else {
-            self.rewrite_standard_write_input(input, column_match, info)
+            self.rewrite_standard_write_input(input, column_match, info, sql_insert, options, false)
+        }
+    }
+
+    pub(super) async fn rewrite_data_source_delta_write_input(
+        &self,
+        input: LogicalPlan,
+        info: &TableInfo,
+        sql_insert: bool,
+        options: &[OptionLayer],
+        merge_schema: bool,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let has_column_expressions = info.columns.iter().any(|c| {
+            c.generated_always_as.is_some() || info.has_column_default(c) || c.identity.is_some()
+        });
+        let has_default_values = Self::plan_has_default_column_value(&input)?;
+        let requires_delta_not_null_metadata = info.columns.iter().any(|c| !c.nullable);
+        let missing_columns = input.schema().fields().len() < info.columns.len();
+        if merge_schema
+            || has_column_expressions
+            || has_default_values
+            || requires_delta_not_null_metadata
+            || missing_columns
+        {
+            self.rewrite_write_input_with_column_expressions(
+                input,
+                WriteColumnMatch::ByName,
+                info,
+                sql_insert,
+                options,
+                merge_schema,
+                true,
+                state,
+            )
+            .await
+        } else {
+            self.rewrite_standard_write_input(
+                input,
+                WriteColumnMatch::ByName,
+                info,
+                sql_insert,
+                options,
+                true,
+            )
+        }
+    }
+
+    fn build_write_cast_policy(
+        &self,
+        info: &TableInfo,
+        column_match: &WriteColumnMatch,
+        sql_insert: bool,
+        options: &[OptionLayer],
+        merge_schema: bool,
+        is_data_source_target: bool,
+    ) -> WriteCastPolicy {
+        let is_delta = info.format.eq_ignore_ascii_case("delta");
+        let enable_type_widening =
+            is_delta && delta_table_enables_type_widening(&info.properties, options);
+        let uniform_iceberg =
+            is_delta && delta_table_has_uniform_iceberg(&info.properties, options);
+        let struct_match_by_name = matches!(column_match, WriteColumnMatch::ByName);
+        WriteCastPolicy {
+            struct_match_by_name,
+            allow_missing_struct_fields: (struct_match_by_name && !sql_insert) || merge_schema,
+            allow_extra_struct_fields: merge_schema,
+            allow_type_widening: merge_schema && enable_type_widening,
+            is_delta_merge_schema: is_delta && merge_schema,
+            is_delta_data_source_write: is_delta
+                && is_data_source_target
+                && !sql_insert
+                && !merge_schema,
+            uniform_iceberg,
+            case_sensitive: self.config.case_sensitive,
+        }
+    }
+
+    pub(super) fn cast_to_field(
+        &self,
+        expr: Expr,
+        target_field: &Field,
+        schema: &DFSchema,
+        policy: WriteCastPolicy,
+    ) -> PlanResult<(Expr, Field)> {
+        let (_, source_field) = expr.to_field(schema)?;
+        self.cast_to_field_with_source(expr, source_field.as_ref(), target_field, schema, policy)
+    }
+
+    fn cast_to_field_with_source(
+        &self,
+        expr: Expr,
+        source_field: &Field,
+        target_field: &Field,
+        schema: &DFSchema,
+        policy: WriteCastPolicy,
+    ) -> PlanResult<(Expr, Field)> {
+        let src_is_variant = is_variant_storage_field(source_field)
+            || is_marked_variant_storage_type(source_field.data_type());
+        let dst_is_variant = is_variant_storage_field(target_field)
+            || is_marked_variant_storage_type(target_field.data_type());
+
+        match (src_is_variant, dst_is_variant) {
+            (true, true) => {
+                let carrier = nullable_query_field(target_field);
+                if source_field.data_type() == carrier.data_type() {
+                    return Ok((expr, carrier));
+                }
+                let tz = Some(self.config.session_timezone_label());
+                let aligned = ScalarUDF::from(WriteContainerAlignUdf::new(
+                    Arc::new(carrier.clone()),
+                    policy.container_match_mode(),
+                    tz,
+                ))
+                .call(vec![expr]);
+                return Ok((aligned, carrier));
+            }
+            (false, true) if matches!(source_field.data_type(), DataType::Null) => {
+                let carrier = nullable_query_field(target_field);
+                return Ok((
+                    lit(ScalarValue::try_new_null(carrier.data_type())?),
+                    carrier,
+                ));
+            }
+            (true, false) if matches!(target_field.data_type(), DataType::Null) => {
+                if policy.allow_extra_struct_fields {
+                    let evolved = nullable_query_field(source_field).with_name(target_field.name());
+                    if source_field.data_type() == evolved.data_type() {
+                        return Ok((expr, evolved));
+                    }
+                    let tz = Some(self.config.session_timezone_label());
+                    let aligned = ScalarUDF::from(WriteContainerAlignUdf::new(
+                        Arc::new(evolved.clone()),
+                        policy.container_match_mode(),
+                        tz,
+                    ))
+                    .call(vec![expr]);
+                    return Ok((aligned, evolved));
+                }
+                return Err(PlanError::invalid(format!(
+                    "[DELTA_FAILED_TO_MERGE_FIELDS] Failed to merge incompatible data types 'VOID' and 'VARIANT' for field '{}'",
+                    target_field.name()
+                )));
+            }
+            (true, false) | (false, true) => {
+                return Err(PlanError::invalid(format!(
+                    "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for the table: Cannot safely cast `{}` \"{}\" to \"{}\".",
+                    target_field.name(),
+                    source_field.data_type(),
+                    target_field.data_type()
+                )));
+            }
+            (false, false) => {}
+        }
+
+        if matches!(source_field.data_type(), DataType::Null) {
+            let carrier = nullable_query_field(target_field);
+            return Ok((
+                lit(ScalarValue::try_new_null(carrier.data_type())?),
+                carrier,
+            ));
+        }
+
+        if matches!(target_field.data_type(), DataType::Null) {
+            if policy.allow_extra_struct_fields {
+                let carrier = nullable_query_field(source_field).with_name(target_field.name());
+                if source_field.data_type() == carrier.data_type() {
+                    return Ok((expr, carrier));
+                }
+                let tz = Some(self.config.session_timezone_label());
+                let aligned = ScalarUDF::from(WriteContainerAlignUdf::new(
+                    Arc::new(carrier.clone()),
+                    StructFieldMatchMode::Positional,
+                    tz,
+                ))
+                .call(vec![expr]);
+                return Ok((aligned, carrier));
+            }
+            return Err(PlanError::invalid(format!(
+                "[DELTA_FAILED_TO_MERGE_FIELDS] Failed to merge incompatible data types 'VOID' and '{}' for field '{}'",
+                source_field.data_type(),
+                target_field.name()
+            )));
+        }
+
+        if let Some(unwrapped_source) = unwrap_write_encoded_field(source_field)
+            && !matches!(
+                target_field.data_type(),
+                DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+            )
+        {
+            let evolved_carrier =
+                self.validate_and_evolve_nested_field(&unwrapped_source, target_field, policy)?;
+            let tz = Some(self.config.session_timezone_label());
+            let aligned = ScalarUDF::from(WriteContainerAlignUdf::new(
+                Arc::new(evolved_carrier.clone()),
+                policy.container_match_mode(),
+                tz,
+            ))
+            .call(vec![expr]);
+            return Ok((aligned, evolved_carrier));
+        }
+
+        if let DataType::Struct(target_fields) = target_field.data_type() {
+            let DataType::Struct(source_fields) = source_field.data_type() else {
+                return Err(PlanError::invalid(format!(
+                    "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for the table: Cannot safely cast `{}` \"{}\" to \"{}\".",
+                    target_field.name(),
+                    source_field.data_type(),
+                    target_field.data_type()
+                )));
+            };
+            if target_fields.is_empty()
+                && (!policy.allow_extra_struct_fields || source_fields.is_empty())
+            {
+                if !policy.allow_extra_struct_fields && !source_fields.is_empty() {
+                    return Err(PlanError::invalid(format!(
+                        "Cannot write extra struct fields to `{}`",
+                        target_field.name()
+                    )));
+                }
+                let carrier = nullable_query_field(target_field);
+                let tz = Some(self.config.session_timezone_label());
+                let aligned = ScalarUDF::from(WriteContainerAlignUdf::new(
+                    Arc::new(carrier.clone()),
+                    policy.container_match_mode(),
+                    tz,
+                ))
+                .call(vec![expr]);
+                return Ok((aligned, carrier));
+            }
+
+            if (!policy.struct_match_by_name && has_duplicate_field_names(source_fields))
+                || sail_common_datafusion::uuid::contains_uuid(source_field)
+            {
+                let evolved_carrier =
+                    self.validate_and_evolve_nested_field(source_field, target_field, policy)?;
+                let tz = Some(self.config.session_timezone_label());
+                let aligned = ScalarUDF::from(WriteContainerAlignUdf::new(
+                    Arc::new(evolved_carrier.clone()),
+                    policy.container_match_mode(),
+                    tz,
+                ))
+                .call(vec![expr]);
+                return Ok((aligned, evolved_carrier));
+            }
+
+            let mut child_exprs = Vec::new();
+            let mut child_names = Vec::new();
+            let mut evolved_children = Vec::new();
+
+            if policy.struct_match_by_name {
+                if !policy.allow_extra_struct_fields {
+                    for src_child in source_fields {
+                        if !target_fields
+                            .iter()
+                            .any(|t| ident_eq(src_child.name(), t.name(), policy.case_sensitive))
+                        {
+                            return Err(PlanError::invalid(format!(
+                                "Cannot find struct field `{}` in target struct `{}`",
+                                src_child.name(),
+                                target_field.name()
+                            )));
+                        }
+                    }
+                }
+                for target_child in target_fields {
+                    let mut matches = source_fields.iter().filter(|src_child| {
+                        ident_eq(src_child.name(), target_child.name(), policy.case_sensitive)
+                    });
+                    let first = matches.next();
+                    if matches.next().is_some() {
+                        return Err(PlanError::invalid(format!(
+                            "Ambiguous struct field `{}` in `{}`",
+                            target_child.name(),
+                            target_field.name()
+                        )));
+                    }
+                    if let Some(src_child) = first {
+                        let raw_child = expr.clone().field(src_child.name().clone());
+                        let (aligned_child, evolved_child) = self.cast_to_field_with_source(
+                            raw_child,
+                            src_child.as_ref(),
+                            target_child.as_ref(),
+                            schema,
+                            policy,
+                        )?;
+                        child_exprs.push(aligned_child);
+                        child_names.push(target_child.name().clone());
+                        evolved_children.push(Arc::new(
+                            evolved_child
+                                .with_name(target_child.name())
+                                .with_nullable(true),
+                        ));
+                    } else if policy.allow_missing_struct_fields {
+                        let carrier_child = nullable_query_field(target_child.as_ref());
+                        child_exprs
+                            .push(lit(ScalarValue::try_new_null(carrier_child.data_type())?));
+                        child_names.push(target_child.name().clone());
+                        evolved_children.push(Arc::new(carrier_child));
+                    } else {
+                        return Err(PlanError::invalid(format!(
+                            "Cannot find data for output struct field `{}.{}`",
+                            target_field.name(),
+                            target_child.name()
+                        )));
+                    }
+                }
+                if policy.allow_extra_struct_fields {
+                    for src_child in source_fields {
+                        if !target_fields
+                            .iter()
+                            .any(|t| ident_eq(src_child.name(), t.name(), policy.case_sensitive))
+                        {
+                            if evolved_children.iter().any(|existing: &FieldRef| {
+                                ident_eq(existing.name(), src_child.name(), policy.case_sensitive)
+                            }) {
+                                return Err(PlanError::invalid(format!(
+                                    "Ambiguous extra struct field `{}` in `{}`",
+                                    src_child.name(),
+                                    target_field.name()
+                                )));
+                            }
+                            let carrier_extra = nullable_query_field(src_child.as_ref());
+                            let raw_child = expr.clone().field(src_child.name().clone());
+                            let (aligned_extra, evolved_extra) = self.cast_to_field_with_source(
+                                raw_child,
+                                src_child.as_ref(),
+                                &carrier_extra,
+                                schema,
+                                policy,
+                            )?;
+                            child_exprs.push(aligned_extra);
+                            child_names.push(src_child.name().clone());
+                            evolved_children.push(Arc::new(evolved_extra.with_nullable(true)));
+                        }
+                    }
+                }
+            } else {
+                if !policy.allow_extra_struct_fields && source_fields.len() != target_fields.len() {
+                    return Err(PlanError::invalid(format!(
+                        "Cannot cast struct `{}` with {} fields to target struct with {} fields",
+                        target_field.name(),
+                        source_fields.len(),
+                        target_fields.len()
+                    )));
+                }
+                let common_len = source_fields.len().min(target_fields.len());
+                for (src_child, target_child) in source_fields
+                    .iter()
+                    .take(common_len)
+                    .zip(target_fields.iter().take(common_len))
+                {
+                    let raw_child = expr.clone().field(src_child.name().clone());
+                    let (aligned_child, evolved_child) = self.cast_to_field_with_source(
+                        raw_child,
+                        src_child.as_ref(),
+                        target_child.as_ref(),
+                        schema,
+                        policy,
+                    )?;
+                    child_exprs.push(aligned_child);
+                    child_names.push(target_child.name().clone());
+                    evolved_children.push(Arc::new(
+                        evolved_child
+                            .with_name(target_child.name())
+                            .with_nullable(true),
+                    ));
+                }
+                if source_fields.len() < target_fields.len() {
+                    for target_child in target_fields.iter().skip(common_len) {
+                        let carrier_child = nullable_query_field(target_child.as_ref());
+                        child_exprs
+                            .push(lit(ScalarValue::try_new_null(carrier_child.data_type())?));
+                        child_names.push(target_child.name().clone());
+                        evolved_children.push(Arc::new(carrier_child));
+                    }
+                } else if source_fields.len() > target_fields.len() {
+                    for src_child in source_fields.iter().skip(common_len) {
+                        if evolved_children.iter().any(|existing: &FieldRef| {
+                            ident_eq(existing.name(), src_child.name(), policy.case_sensitive)
+                        }) {
+                            return Err(PlanError::invalid(format!(
+                                "Ambiguous extra struct field `{}` in `{}`",
+                                src_child.name(),
+                                target_field.name()
+                            )));
+                        }
+                        let carrier_extra = nullable_query_field(src_child.as_ref());
+                        let raw_child = expr.clone().field(src_child.name().clone());
+                        let (aligned_extra, evolved_extra) = self.cast_to_field_with_source(
+                            raw_child,
+                            src_child.as_ref(),
+                            &carrier_extra,
+                            schema,
+                            policy,
+                        )?;
+                        child_exprs.push(aligned_extra);
+                        child_names.push(src_child.name().clone());
+                        evolved_children.push(Arc::new(evolved_extra.with_nullable(true)));
+                    }
+                }
+            }
+
+            let carrier_struct_type = DataType::Struct(evolved_children.into());
+            let carrier_field = target_field
+                .clone()
+                .with_data_type(carrier_struct_type.clone())
+                .with_nullable(true);
+            let struct_expr = ScalarUDF::from(StructFromFields::new(child_names)).call(child_exprs);
+            let struct_expr = cast(struct_expr, carrier_struct_type.clone());
+            let wrapped = when(
+                expr.is_null(),
+                lit(ScalarValue::try_new_null(&carrier_struct_type)?),
+            )
+            .otherwise(struct_expr)?;
+            return Ok((wrapped, carrier_field));
+        }
+
+        if is_write_container_type(target_field.data_type())
+            || is_write_container_type(source_field.data_type())
+        {
+            let evolved_carrier =
+                self.validate_and_evolve_nested_field(source_field, target_field, policy)?;
+            let tz = Some(self.config.session_timezone_label());
+            let aligned = ScalarUDF::from(WriteContainerAlignUdf::new(
+                Arc::new(evolved_carrier.clone()),
+                policy.container_match_mode(),
+                tz,
+            ))
+            .call(vec![expr]);
+            return Ok((aligned, evolved_carrier));
+        }
+
+        match classify_delta_leaf_type_decision(source_field, target_field, policy)? {
+            DeltaLeafTypeDecision::PreserveSource => {
+                let widened = target_field
+                    .clone()
+                    .with_data_type(source_field.data_type().clone())
+                    .with_nullable(true);
+                Ok((expr, widened))
+            }
+            DeltaLeafTypeDecision::CastToTarget => {
+                if sail_common_datafusion::uuid::is_uuid_field(source_field)
+                    && !sail_common_datafusion::uuid::contains_uuid(target_field)
+                {
+                    let carrier = nullable_query_field(target_field);
+                    let aligned = ScalarUDF::from(WriteContainerAlignUdf::new(
+                        Arc::new(carrier.clone()),
+                        policy.container_match_mode(),
+                        None,
+                    ))
+                    .call(vec![expr]);
+                    return Ok((aligned, carrier));
+                }
+                let casted = self.cast_to_column(expr, target_field, schema)?;
+                Ok((casted, target_field.clone()))
+            }
+        }
+    }
+
+    fn validate_and_evolve_nested_field(
+        &self,
+        source_field: &Field,
+        target_field: &Field,
+        policy: WriteCastPolicy,
+    ) -> PlanResult<Field> {
+        let src_is_variant = is_variant_storage_field(source_field)
+            || is_marked_variant_storage_type(source_field.data_type());
+        let dst_is_variant = is_variant_storage_field(target_field)
+            || is_marked_variant_storage_type(target_field.data_type());
+
+        match (src_is_variant, dst_is_variant) {
+            (true, true) => {
+                return Ok(
+                    nullable_query_field(target_field).with_nullable(target_field.is_nullable())
+                );
+            }
+            (false, true) if matches!(source_field.data_type(), DataType::Null) => {
+                return Ok(
+                    nullable_query_field(target_field).with_nullable(target_field.is_nullable())
+                );
+            }
+            (true, false) if matches!(target_field.data_type(), DataType::Null) => {
+                if policy.allow_extra_struct_fields {
+                    return Ok(nullable_query_field(source_field).with_name(target_field.name()));
+                }
+                return Err(PlanError::invalid(format!(
+                    "[DELTA_FAILED_TO_MERGE_FIELDS] Failed to merge incompatible data types 'VOID' and 'VARIANT' for field '{}'",
+                    target_field.name()
+                )));
+            }
+            (true, false) | (false, true) => {
+                return Err(PlanError::invalid(format!(
+                    "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for the table: Cannot safely cast `{}` \"{}\" to \"{}\".",
+                    target_field.name(),
+                    source_field.data_type(),
+                    target_field.data_type()
+                )));
+            }
+            (false, false) => {}
+        }
+
+        if matches!(source_field.data_type(), DataType::Null) {
+            return Ok(nullable_query_field(target_field).with_nullable(target_field.is_nullable()));
+        }
+
+        if matches!(target_field.data_type(), DataType::Null) {
+            if policy.allow_extra_struct_fields {
+                return Ok(nullable_query_field(source_field).with_name(target_field.name()));
+            }
+            return Err(PlanError::invalid(format!(
+                "[DELTA_FAILED_TO_MERGE_FIELDS] Failed to merge incompatible data types 'VOID' and '{}' for field '{}'",
+                source_field.data_type(),
+                target_field.name()
+            )));
+        }
+
+        if let Some(unwrapped_source) = unwrap_write_encoded_field(source_field)
+            && !matches!(
+                target_field.data_type(),
+                DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+            )
+        {
+            return self.validate_and_evolve_nested_field(&unwrapped_source, target_field, policy);
+        }
+
+        if let (Some(src_elem), Some(dst_elem)) = (
+            write_list_element_field(source_field.data_type()),
+            write_list_element_field(target_field.data_type()),
+        ) {
+            if !policy.is_delta_merge_schema
+                && policy.is_delta_data_source_write
+                && let DataType::FixedSizeList(_, dst_size) = target_field.data_type()
+                && !matches!(
+                    source_field.data_type(),
+                    DataType::FixedSizeList(_, src_size) if src_size == dst_size
+                )
+            {
+                return Err(PlanError::invalid(format!(
+                    "Schema mismatch for field '{}': unsafe cast from {:?} to {:?}; incompatible types. Use mergeSchema=true to allow schema evolution.",
+                    target_field.name(),
+                    source_field.data_type(),
+                    target_field.data_type()
+                )));
+            }
+            let evolved_elem = Arc::new(
+                self.validate_and_evolve_nested_field(src_elem, dst_elem, policy)?
+                    .with_nullable(true),
+            );
+            let evolved_dt = if policy.is_delta_merge_schema {
+                match (target_field.data_type(), source_field.data_type()) {
+                    (DataType::LargeList(_), DataType::LargeList(_)) => {
+                        DataType::LargeList(evolved_elem)
+                    }
+                    (DataType::ListView(_), DataType::ListView(_)) => {
+                        DataType::ListView(evolved_elem)
+                    }
+                    (DataType::LargeListView(_), DataType::LargeListView(_)) => {
+                        DataType::LargeListView(evolved_elem)
+                    }
+                    (DataType::FixedSizeList(_, t_len), DataType::FixedSizeList(_, i_len))
+                        if t_len == i_len =>
+                    {
+                        DataType::FixedSizeList(evolved_elem, *t_len)
+                    }
+                    _ => DataType::List(evolved_elem),
+                }
+            } else {
+                match target_field.data_type() {
+                    DataType::List(_) => DataType::List(evolved_elem),
+                    DataType::LargeList(_) => DataType::LargeList(evolved_elem),
+                    DataType::FixedSizeList(_, size) => {
+                        DataType::FixedSizeList(evolved_elem, *size)
+                    }
+                    DataType::ListView(_) => DataType::ListView(evolved_elem),
+                    DataType::LargeListView(_) => DataType::LargeListView(evolved_elem),
+                    other => other.clone(),
+                }
+            };
+            return Ok(target_field.clone().with_data_type(evolved_dt));
+        }
+
+        if let (DataType::Map(src_entries, _), DataType::Map(dst_entries, sorted)) =
+            (source_field.data_type(), target_field.data_type())
+        {
+            let (DataType::Struct(src_kv), DataType::Struct(dst_kv)) =
+                (src_entries.data_type(), dst_entries.data_type())
+            else {
+                return Err(PlanError::invalid(format!(
+                    "Invalid Map entries type on `{}`",
+                    target_field.name()
+                )));
+            };
+            let ([src_k, src_v], [dst_k, dst_v]) = (src_kv.as_ref(), dst_kv.as_ref()) else {
+                return Err(PlanError::invalid(format!(
+                    "Invalid Map entries arity on `{}`",
+                    target_field.name()
+                )));
+            };
+            let evolved_k = Arc::new(
+                self.validate_and_evolve_nested_field(src_k.as_ref(), dst_k.as_ref(), policy)?
+                    .with_name(dst_k.name())
+                    .with_nullable(false),
+            );
+            let evolved_v = Arc::new(
+                self.validate_and_evolve_nested_field(src_v.as_ref(), dst_v.as_ref(), policy)?
+                    .with_name(dst_v.name())
+                    .with_nullable(true),
+            );
+            let entries_field = Arc::new(
+                dst_entries
+                    .as_ref()
+                    .clone()
+                    .with_data_type(DataType::Struct(vec![evolved_k, evolved_v].into()))
+                    .with_nullable(false),
+            );
+            return Ok(target_field
+                .clone()
+                .with_data_type(DataType::Map(entries_field, *sorted)));
+        }
+
+        if let DataType::Dictionary(key_dt, val_dt) = target_field.data_type() {
+            let synthetic_target = Field::new(target_field.name(), val_dt.as_ref().clone(), true)
+                .with_metadata(target_field.metadata().clone());
+            let evolved_val =
+                self.validate_and_evolve_nested_field(source_field, &synthetic_target, policy)?;
+            return Ok(target_field.clone().with_data_type(DataType::Dictionary(
+                key_dt.clone(),
+                Box::new(evolved_val.data_type().clone()),
+            )));
+        }
+
+        if let DataType::RunEndEncoded(run_ends, values_field) = target_field.data_type() {
+            let evolved_val =
+                self.validate_and_evolve_nested_field(source_field, values_field.as_ref(), policy)?;
+            return Ok(target_field.clone().with_data_type(DataType::RunEndEncoded(
+                Arc::new(run_ends.as_ref().clone().with_nullable(false)),
+                Arc::new(evolved_val.with_nullable(true)),
+            )));
+        }
+
+        if let DataType::Struct(target_fields) = target_field.data_type() {
+            let DataType::Struct(source_fields) = source_field.data_type() else {
+                return Err(PlanError::invalid(format!(
+                    "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for the table: Cannot safely cast `{}` \"{}\" to \"{}\".",
+                    target_field.name(),
+                    source_field.data_type(),
+                    target_field.data_type()
+                )));
+            };
+            let mut evolved_children = Vec::new();
+            if policy.struct_match_by_name {
+                if !policy.allow_extra_struct_fields {
+                    for src_child in source_fields {
+                        if !target_fields
+                            .iter()
+                            .any(|t| ident_eq(src_child.name(), t.name(), policy.case_sensitive))
+                        {
+                            return Err(PlanError::invalid(format!(
+                                "Cannot find struct field `{}` in target struct `{}`",
+                                src_child.name(),
+                                target_field.name()
+                            )));
+                        }
+                    }
+                }
+                for target_child in target_fields {
+                    let mut matches = source_fields.iter().filter(|src_child| {
+                        ident_eq(src_child.name(), target_child.name(), policy.case_sensitive)
+                    });
+                    let first = matches.next();
+                    if matches.next().is_some() {
+                        return Err(PlanError::invalid(format!(
+                            "Ambiguous struct field `{}` in `{}`",
+                            target_child.name(),
+                            target_field.name()
+                        )));
+                    }
+                    if let Some(src_child) = first {
+                        let evolved = self.validate_and_evolve_nested_field(
+                            src_child.as_ref(),
+                            target_child.as_ref(),
+                            policy,
+                        )?;
+                        evolved_children.push(Arc::new(
+                            evolved.with_name(target_child.name()).with_nullable(true),
+                        ));
+                    } else if policy.allow_missing_struct_fields {
+                        evolved_children
+                            .push(Arc::new(nullable_query_field(target_child.as_ref())));
+                    } else {
+                        return Err(PlanError::invalid(format!(
+                            "Cannot find data for output struct field `{}.{}`",
+                            target_field.name(),
+                            target_child.name()
+                        )));
+                    }
+                }
+                if policy.allow_extra_struct_fields {
+                    for src_child in source_fields {
+                        if !target_fields
+                            .iter()
+                            .any(|t| ident_eq(src_child.name(), t.name(), policy.case_sensitive))
+                        {
+                            if evolved_children.iter().any(|existing: &FieldRef| {
+                                ident_eq(existing.name(), src_child.name(), policy.case_sensitive)
+                            }) {
+                                return Err(PlanError::invalid(format!(
+                                    "Ambiguous extra struct field `{}` in `{}`",
+                                    src_child.name(),
+                                    target_field.name()
+                                )));
+                            }
+                            evolved_children
+                                .push(Arc::new(nullable_query_field(src_child.as_ref())));
+                        }
+                    }
+                }
+            } else {
+                if !policy.allow_extra_struct_fields && source_fields.len() != target_fields.len() {
+                    return Err(PlanError::invalid(format!(
+                        "Cannot cast struct `{}` with {} fields to target struct with {} fields",
+                        target_field.name(),
+                        source_fields.len(),
+                        target_fields.len()
+                    )));
+                }
+                let common_len = source_fields.len().min(target_fields.len());
+                for (src_child, target_child) in source_fields
+                    .iter()
+                    .take(common_len)
+                    .zip(target_fields.iter().take(common_len))
+                {
+                    let evolved = self.validate_and_evolve_nested_field(
+                        src_child.as_ref(),
+                        target_child.as_ref(),
+                        policy,
+                    )?;
+                    evolved_children.push(Arc::new(
+                        evolved.with_name(target_child.name()).with_nullable(true),
+                    ));
+                }
+                if source_fields.len() < target_fields.len() {
+                    for target_child in target_fields.iter().skip(common_len) {
+                        evolved_children
+                            .push(Arc::new(nullable_query_field(target_child.as_ref())));
+                    }
+                } else if source_fields.len() > target_fields.len() {
+                    for src_child in source_fields.iter().skip(common_len) {
+                        if evolved_children.iter().any(|existing: &FieldRef| {
+                            ident_eq(existing.name(), src_child.name(), policy.case_sensitive)
+                        }) {
+                            return Err(PlanError::invalid(format!(
+                                "Ambiguous extra struct field `{}` in `{}`",
+                                src_child.name(),
+                                target_field.name()
+                            )));
+                        }
+                        evolved_children.push(Arc::new(nullable_query_field(src_child.as_ref())));
+                    }
+                }
+            }
+            return Ok(target_field
+                .clone()
+                .with_data_type(DataType::Struct(evolved_children.into())));
+        }
+
+        if is_write_container_type(source_field.data_type())
+            || is_write_container_type(target_field.data_type())
+        {
+            return Err(PlanError::invalid(format!(
+                "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for the table: Cannot safely cast `{}` \"{}\" to \"{}\".",
+                target_field.name(),
+                source_field.data_type(),
+                target_field.data_type()
+            )));
+        }
+
+        match classify_delta_leaf_type_decision(source_field, target_field, policy)? {
+            DeltaLeafTypeDecision::PreserveSource => Ok(target_field
+                .clone()
+                .with_data_type(source_field.data_type().clone())),
+            DeltaLeafTypeDecision::CastToTarget => {
+                Ok(nullable_query_field(target_field).with_nullable(target_field.is_nullable()))
+            }
         }
     }
 
@@ -2203,25 +3339,6 @@ impl PlanResolver<'_> {
         })
     }
 
-    fn can_rewrite_without_schema_changes(schema: &DFSchema, info: &TableInfo) -> bool {
-        let mut supplied = HashSet::new();
-        for field in schema.fields() {
-            let matches = info
-                .columns
-                .iter()
-                .enumerate()
-                .filter(|(_, column)| column.name.eq_ignore_ascii_case(field.name()))
-                .collect::<Vec<_>>();
-            let Ok((index, column)) = matches.one() else {
-                return false;
-            };
-            if !supplied.insert(index) || field.data_type() != column.field().data_type() {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Fast path for tables without column-level expressions (no generated columns,
     /// no defaults, no identity). Pure schema coercion with alias/cast.
     fn rewrite_standard_write_input(
@@ -2229,7 +3346,18 @@ impl PlanResolver<'_> {
         input: LogicalPlan,
         column_match: WriteColumnMatch,
         info: &TableInfo,
+        sql_insert: bool,
+        options: &[OptionLayer],
+        is_data_source_target: bool,
     ) -> PlanResult<LogicalPlan> {
+        let policy = self.build_write_cast_policy(
+            info,
+            &column_match,
+            sql_insert,
+            options,
+            false,
+            is_data_source_target,
+        );
         let table_schema = Schema::new(info.columns.iter().map(|x| x.field()).collect::<Vec<_>>());
         if input.schema().fields().len() != table_schema.fields().len() {
             return Err(PlanError::invalid(format!(
@@ -2246,9 +3374,18 @@ impl PlanResolver<'_> {
                     .into_iter()
                     .zip(table_schema.fields().iter())
                     .map(|(column, field)| {
-                        let expr = self.cast_to_column(col(column), field, input.schema())?;
-                        Ok(Self::make_nullable_if_needed(expr, field, input.schema())?
-                            .alias(field.name()))
+                        let (expr, evolved) =
+                            self.cast_to_field(col(column), field, input.schema(), policy)?;
+                        let expr = if field.is_nullable() || evolved.is_nullable() {
+                            Self::make_nullable_if_needed(expr, input.schema())?
+                        } else {
+                            expr
+                        };
+                        Ok(alias_preserving_field_metadata(
+                            expr,
+                            field.name(),
+                            &evolved,
+                        ))
                     })
                     .collect::<PlanResult<Vec<_>>>()?;
                 Ok(LogicalPlanBuilder::new(input).project(expr)?.build()?)
@@ -2263,14 +3400,20 @@ impl PlanResolver<'_> {
                             .schema()
                             .fields()
                             .iter()
-                            .filter(|f| f.name().eq_ignore_ascii_case(name))
+                            .filter(|f| ident_eq(f.name(), name, self.config.case_sensitive))
                             .map(|f| {
-                                let expr = self.cast_to_column(
+                                let (expr, evolved) = self.cast_to_field(
                                     col(Column::from_name(f.name())),
                                     field,
                                     input.schema(),
+                                    policy,
                                 )?;
-                                Self::make_nullable_if_needed(expr, field, input.schema())
+                                let expr = if field.is_nullable() || evolved.is_nullable() {
+                                    Self::make_nullable_if_needed(expr, input.schema())?
+                                } else {
+                                    expr
+                                };
+                                Ok((expr, evolved))
                             })
                             .collect::<PlanResult<Vec<_>>>()?;
                         if matches.is_empty() {
@@ -2283,7 +3426,9 @@ impl PlanResolver<'_> {
                                 .map_err(|_| {
                                     PlanError::invalid(format!("ambiguous column: {name}"))
                                 })
-                                .map(|expr| expr.alias(name))
+                                .map(|(expr, evolved)| {
+                                    alias_preserving_field_metadata(expr, name, &evolved)
+                                })
                         }
                     })
                     .collect::<PlanResult<Vec<_>>>()?;
@@ -2297,15 +3442,46 @@ impl PlanResolver<'_> {
                         columns.len()
                     )));
                 }
-                let expr = input
-                    .schema()
-                    .columns()
-                    .into_iter()
-                    .zip(columns)
-                    .map(|(column, name)| col(column).alias(name))
-                    .collect::<Vec<_>>();
-                let plan = LogicalPlanBuilder::new(input).project(expr)?.build()?;
-                self.rewrite_standard_write_input(plan, WriteColumnMatch::ByName, info)
+                let mut name_to_input = Vec::with_capacity(columns.len());
+                for (column, user_col) in input.schema().columns().into_iter().zip(columns.iter()) {
+                    if name_to_input.iter().any(|(prev, _): &(&str, Column)| {
+                        ident_eq(prev, user_col.as_ref(), self.config.case_sensitive)
+                    }) {
+                        return Err(PlanError::invalid(format!(
+                            "column `{}` specified more than once in INSERT column list",
+                            user_col.as_ref()
+                        )));
+                    }
+                    name_to_input.push((user_col.as_ref(), column));
+                }
+                let expr = table_schema
+                    .fields()
+                    .iter()
+                    .map(|field| {
+                        let name = field.name();
+                        let Some((_, input_col)) = name_to_input
+                            .iter()
+                            .find(|(u, _)| ident_eq(u, name, self.config.case_sensitive))
+                        else {
+                            return Err(PlanError::invalid(format!(
+                                "column not found for INSERT: {name}"
+                            )));
+                        };
+                        let (expr, evolved) = self.cast_to_field(
+                            col(input_col.clone()),
+                            field,
+                            input.schema(),
+                            policy,
+                        )?;
+                        let expr = if field.is_nullable() || evolved.is_nullable() {
+                            Self::make_nullable_if_needed(expr, input.schema())?
+                        } else {
+                            expr
+                        };
+                        Ok(alias_preserving_field_metadata(expr, name, &evolved))
+                    })
+                    .collect::<PlanResult<Vec<_>>>()?;
+                Ok(LogicalPlanBuilder::new(input).project(expr)?.build()?)
             }
         }
     }
@@ -2329,13 +3505,26 @@ impl PlanResolver<'_> {
     ///
     /// This helper is structured so that identity columns and default columns
     /// can be introduced here using the same column-expression plumbing.
+    #[expect(clippy::too_many_arguments)]
     async fn rewrite_write_input_with_column_expressions(
         &self,
         input: LogicalPlan,
         column_match: WriteColumnMatch,
         info: &TableInfo,
+        sql_insert: bool,
+        options: &[OptionLayer],
+        merge_schema: bool,
+        is_data_source_target: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        let policy = self.build_write_cast_policy(
+            info,
+            &column_match,
+            sql_insert,
+            options,
+            merge_schema,
+            is_data_source_target,
+        );
         let table_field_count = info.columns.len();
         let optional_count = info
             .columns
@@ -2349,13 +3538,18 @@ impl PlanResolver<'_> {
         // Determine, for each table column, whether the user provided a value (`Some(expr)`
         // where `expr` is taken from the input plan) or not (`None`, generated cols only).
         // This produces a deterministic mapping regardless of the column-match strategy.
-        let provided_by_input = Self::classify_input_to_table_columns(
+        let ClassifiedTableInputColumns {
+            provided: provided_by_input,
+            extra_merge_columns,
+        } = Self::classify_input_to_table_columns(
             &input,
             &column_match,
             info,
             input_field_count,
             table_field_count,
             required_count,
+            merge_schema,
+            self.config.case_sensitive,
         )?;
         let default_input_exprs = self.resolve_default_input_expressions(info, state).await?;
         let input = self.rewrite_default_column_values_in_input(
@@ -2372,11 +3566,14 @@ impl PlanResolver<'_> {
             .iter()
             .map(|c| state.register_field_name(c.name.clone()))
             .collect();
+        let mut extra_field_ids: Vec<(FieldRef, String)> =
+            Vec::with_capacity(extra_merge_columns.len());
 
         // Field IDs for user-provided values of generated columns — only used when the
         // user explicitly supplied a value, so the final projection can reach the value
         // via the intermediate plan to enforce the CHECK.
         let mut gen_check_field_ids: Vec<Option<String>> = vec![None; table_field_count];
+        let mut evolved_col_fields: Vec<Field> = info.columns.iter().map(|c| c.field()).collect();
 
         // Build intermediate plan: one alias expression per non-generated/non-identity table column,
         // plus one extra alias per user-provided generated-column value.
@@ -2385,14 +3582,39 @@ impl PlanResolver<'_> {
         // timestamp) and the mismatch check compares type-compatible values.
         let mut intermediate_aliases: Vec<Expr> = Vec::new();
         for (idx, provided) in provided_by_input.iter().enumerate() {
-            let col = &info.columns[idx];
+            let col = info.columns.get(idx).ok_or_else(|| {
+                PlanError::internal(format!("missing table column at index {idx}"))
+            })?;
+            let field_id = field_ids
+                .get(idx)
+                .ok_or_else(|| PlanError::internal(format!("missing field id at index {idx}")))?;
             if col.generated_always_as.is_some() {
                 if let Some(user_expr) = provided {
+                    let (_, user_field) = user_expr.to_field(input.schema())?;
+                    if (policy.allow_type_widening || policy.is_delta_merge_schema)
+                        && !matches!(user_field.data_type(), DataType::Null)
+                        && !same_generated_column_field(&col.field(), user_field.as_ref())
+                        && field_would_widen_delta_type(&col.field(), user_field.as_ref())
+                    {
+                        return Err(PlanError::invalid(format!(
+                            "[DELTA_GENERATED_COLUMNS_EXPR_TYPE_MISMATCH] Column `{}` is a generated column whose data type cannot diverge from its generation expression",
+                            col.name
+                        )));
+                    }
                     let check_id = state.register_hidden_field_name(format!("{}__user", col.name));
-                    let cast_expr =
-                        self.cast_to_column(user_expr.clone(), &col.field(), input.schema())?;
+                    let (cast_expr, evolved_field) = self.cast_to_field(
+                        user_expr.clone(),
+                        &col.field(),
+                        input.schema(),
+                        policy,
+                    )?;
+                    if let Some(slot) = evolved_col_fields.get_mut(idx) {
+                        *slot = evolved_field;
+                    }
                     intermediate_aliases.push(cast_expr.alias(check_id.clone()));
-                    gen_check_field_ids[idx] = Some(check_id);
+                    if let Some(slot) = gen_check_field_ids.get_mut(idx) {
+                        *slot = Some(check_id);
+                    }
                 }
                 continue;
             }
@@ -2406,22 +3628,41 @@ impl PlanResolver<'_> {
                     }
                     let cast_expr =
                         self.cast_to_column(user_expr.clone(), &col.field(), input.schema())?;
-                    intermediate_aliases.push(cast_expr.alias(field_ids[idx].clone()));
+                    intermediate_aliases.push(cast_expr.alias(field_id.clone()));
                 }
                 continue;
             }
             let input_expr = if let Some(input_expr) = provided {
                 input_expr.clone()
-            } else if info.column_is_omittable(col, &column_match) {
-                default_input_exprs[idx].clone()
+            } else if info.column_is_omittable(col, &column_match) || (merge_schema && col.nullable)
+            {
+                default_input_exprs.get(idx).cloned().ok_or_else(|| {
+                    PlanError::internal(format!("missing default expression at index {idx}"))
+                })?
             } else {
                 return Err(PlanError::invalid(format!(
                     "INSERT is missing value for non-generated column `{}`",
                     col.name
                 )));
             };
-            let cast_expr = self.cast_to_column(input_expr, &col.field(), input.schema())?;
-            intermediate_aliases.push(cast_expr.alias(field_ids[idx].clone()));
+            let (cast_expr, evolved_field) =
+                self.cast_to_field(input_expr, &col.field(), input.schema(), policy)?;
+            if let Some(slot) = evolved_col_fields.get_mut(idx) {
+                *slot = evolved_field;
+            }
+            intermediate_aliases.push(cast_expr.alias(field_id.clone()));
+        }
+        for (extra_field, extra_expr) in &extra_merge_columns {
+            let extra_id =
+                state.register_hidden_field_name(format!("{}__extra", extra_field.name()));
+            let (aligned_extra, evolved_extra) = self.cast_to_field(
+                extra_expr.clone(),
+                extra_field.as_ref(),
+                input.schema(),
+                policy,
+            )?;
+            intermediate_aliases.push(aligned_extra.alias(extra_id.clone()));
+            extra_field_ids.push((Arc::new(evolved_extra), extra_id));
         }
         let intermediate = LogicalPlanBuilder::new(input)
             .project(intermediate_aliases)?
@@ -2429,15 +3670,16 @@ impl PlanResolver<'_> {
         let identities = info
             .columns
             .iter()
-            .enumerate()
-            .filter_map(|(index, column)| {
+            .zip(provided_by_input.iter())
+            .zip(field_ids.iter())
+            .filter_map(|((column, provided), field_id)| {
                 column
                     .identity
                     .as_ref()
-                    .filter(|_| provided_by_input[index].is_none())
+                    .filter(|_| provided.is_none())
                     .map(
                         |identity| sail_logical_plan::identity_generate::IdentityGenerateColumn {
-                            output: field_ids[index].clone(),
+                            output: field_id.clone(),
                             column_name: column.name.clone(),
                             mask: None,
                             start: identity.start,
@@ -2477,10 +3719,15 @@ impl PlanResolver<'_> {
         // Build the final projection (one expression per table column, in table order).
         // The output alias is the human-readable column name so the arrow schema reaching
         // the writer matches the catalog's table schema by name.
-        let mut final_exprs: Vec<Expr> = Vec::with_capacity(info.columns.len());
+        let mut final_exprs: Vec<Expr> =
+            Vec::with_capacity(info.columns.len() + extra_field_ids.len());
         for (idx, table_col) in info.columns.iter().enumerate() {
             let out_name = table_col.name.clone();
             let field = table_col.field();
+            let field_id = field_ids
+                .get(idx)
+                .ok_or_else(|| PlanError::internal(format!("missing field id at index {idx}")))?;
+            let carrier_gen_field = nullable_query_field(&field);
             let expr = if let Some(gen_expr_str) = table_col.generated_always_as.as_deref() {
                 let gen_expr = gen_exprs.get(&table_col.name).cloned().ok_or_else(|| {
                     PlanError::internal(format!(
@@ -2488,22 +3735,32 @@ impl PlanResolver<'_> {
                         table_col.name
                     ))
                 })?;
-                let final_expr = if let Some(check_id) = &gen_check_field_ids[idx] {
+                let gen_policy = WriteCastPolicy {
+                    allow_type_widening: false,
+                    is_delta_merge_schema: false,
+                    is_delta_data_source_write: false,
+                    ..policy
+                };
+                let (gen_expr_aligned, _) = self.cast_to_field(
+                    gen_expr,
+                    &carrier_gen_field,
+                    &intermediate_schema,
+                    gen_policy,
+                )?;
+                if let Some(check_id) = gen_check_field_ids.get(idx).and_then(Option::as_ref) {
                     // Explicit NULL is a supplied value, not an omitted column.
                     // Delta requires null-safe equality with the generation expression.
-                    // Cast both sides to the target column type so that type-compatible
-                    // values (e.g. INT 2024 vs BIGINT 2024) are not treated as mismatches.
                     let user_value = col(Column::from_name(check_id));
-                    let user_value_cast = user_value
-                        .clone()
-                        .cast_to(field.data_type(), &intermediate_schema)?;
-                    let gen_expr_cast = gen_expr
-                        .clone()
-                        .cast_to(field.data_type(), &intermediate_schema)?;
+                    let (user_value_cast, _) = self.cast_to_field(
+                        user_value,
+                        &carrier_gen_field,
+                        &intermediate_schema,
+                        gen_policy,
+                    )?;
                     let check = Expr::BinaryExpr(BinaryExpr::new(
                         Box::new(user_value_cast),
                         Operator::IsNotDistinctFrom,
-                        Box::new(gen_expr_cast),
+                        Box::new(gen_expr_aligned.clone()),
                     ));
                     let err_msg = format!(
                         "[DELTA_GENERATED_COLUMNS_VALUE_MISMATCH] \
@@ -2512,22 +3769,27 @@ impl PlanResolver<'_> {
                         table_col.name, gen_expr_str
                     );
                     let raise = ScalarUDF::from(RaiseError::new()).call(vec![lit(err_msg)]);
-                    when(check, gen_expr).otherwise(raise)?
+                    when(check, gen_expr_aligned).otherwise(raise)?
                 } else {
-                    gen_expr
-                };
-                final_expr.cast_to(field.data_type(), &intermediate_schema)?
+                    gen_expr_aligned
+                }
             } else if table_col.identity.is_some() {
-                col(Column::from_name(&field_ids[idx]))
-                    .cast_to(field.data_type(), &intermediate_schema)?
+                col(Column::from_name(field_id)).cast_to(field.data_type(), &intermediate_schema)?
             } else {
-                // Regular column: reference the aliased field in intermediate plan.
-                col(Column::from_name(&field_ids[idx]))
-                    .cast_to(field.data_type(), &intermediate_schema)?
+                // Regular column: already aligned/evolved in `intermediate_aliases` via `cast_to_field`.
+                col(Column::from_name(field_id))
             };
-            let expr = Self::make_nullable_if_needed(expr, &field, &intermediate_schema)?;
+            let evolved_field = evolved_col_fields.get(idx).ok_or_else(|| {
+                PlanError::internal(format!("missing evolved column field at index {idx}"))
+            })?;
+            let expr = if field.is_nullable() || evolved_field.is_nullable() {
+                Self::make_nullable_if_needed(expr, &intermediate_schema)?
+            } else {
+                expr
+            };
             let field_meta = Self::make_column_field_metadata(
                 table_col,
+                evolved_field,
                 info.format.eq_ignore_ascii_case("delta") && !table_col.nullable,
             );
             let alias = if let Some(meta) = field_meta {
@@ -2536,6 +3798,15 @@ impl PlanResolver<'_> {
                 expr.alias(out_name)
             };
             final_exprs.push(alias);
+        }
+        for (extra_field, extra_id) in &extra_field_ids {
+            let expr = col(Column::from_name(extra_id));
+            let expr = Self::make_nullable_if_needed(expr, &intermediate_schema)?;
+            final_exprs.push(alias_preserving_field_metadata(
+                expr,
+                extra_field.name(),
+                extra_field.as_ref(),
+            ));
         }
         Ok(LogicalPlanBuilder::new(plan_for_final_projection)
             .project(final_exprs)?
@@ -2566,9 +3837,12 @@ impl PlanResolver<'_> {
         input_field_count: usize,
         table_field_count: usize,
         required_count: usize,
-    ) -> PlanResult<Vec<Option<Expr>>> {
+        merge_schema: bool,
+        case_sensitive: bool,
+    ) -> PlanResult<ClassifiedTableInputColumns> {
         let input_cols = input.schema().columns();
         let mut out: Vec<Option<Expr>> = vec![None; table_field_count];
+        let mut extras: Vec<(FieldRef, Expr)> = Vec::new();
         match column_match {
             WriteColumnMatch::ByPosition => {
                 if input_field_count == table_field_count {
@@ -2582,19 +3856,80 @@ impl PlanResolver<'_> {
                             column.name
                         )));
                     }
-                    for (i, input_col) in input_cols.iter().enumerate() {
-                        out[i] = Some(col(input_col.clone()));
+                    for (slot, input_col) in out.iter_mut().zip(input_cols.iter()) {
+                        *slot = Some(col(input_col.clone()));
+                    }
+                } else if merge_schema && input_field_count > table_field_count {
+                    if let Some(column) = info.columns.iter().find(|c| {
+                        c.identity
+                            .as_ref()
+                            .is_some_and(|i| !i.allow_explicit_insert)
+                    }) {
+                        return Err(PlanError::invalid(format!(
+                            "Providing values for GENERATED ALWAYS AS IDENTITY column `{}` is not supported",
+                            column.name
+                        )));
+                    }
+                    for (slot, input_col) in out
+                        .iter_mut()
+                        .zip(input_cols.iter().take(table_field_count))
+                    {
+                        *slot = Some(col(input_col.clone()));
+                    }
+                    for (field, input_col) in input
+                        .schema()
+                        .fields()
+                        .iter()
+                        .skip(table_field_count)
+                        .zip(input_cols.iter().skip(table_field_count))
+                    {
+                        if info
+                            .columns
+                            .iter()
+                            .any(|c| ident_eq(&c.name, field.name(), case_sensitive))
+                            || extras
+                                .iter()
+                                .any(|(e, _)| ident_eq(e.name(), field.name(), case_sensitive))
+                        {
+                            return Err(PlanError::invalid(format!(
+                                "duplicate column in schema evolution: {}",
+                                field.name()
+                            )));
+                        }
+                        extras.push((
+                            Arc::new(nullable_query_field(field.as_ref())),
+                            col(input_col.clone()),
+                        ));
                     }
                 } else if input_field_count == required_count
                     && !info.format.eq_ignore_ascii_case("iceberg")
                 {
                     let mut required_idx = 0usize;
-                    for (i, table_col) in info.columns.iter().enumerate() {
+                    for (slot, table_col) in out.iter_mut().zip(info.columns.iter()) {
                         if info.column_is_omittable(table_col, column_match) {
                             continue;
                         }
-                        out[i] = Some(col(input_cols[required_idx].clone()));
+                        if let Some(input_col) = input_cols.get(required_idx) {
+                            *slot = Some(col(input_col.clone()));
+                        }
                         required_idx += 1;
+                    }
+                } else if merge_schema && input_field_count < table_field_count {
+                    for (i, input_col) in input_cols.iter().enumerate() {
+                        if let Some(table_col) = info.columns.get(i)
+                            && table_col
+                                .identity
+                                .as_ref()
+                                .is_some_and(|id| !id.allow_explicit_insert)
+                        {
+                            return Err(PlanError::invalid(format!(
+                                "Providing values for GENERATED ALWAYS AS IDENTITY column `{}` is not supported",
+                                table_col.name
+                            )));
+                        }
+                        if let Some(slot) = out.get_mut(i) {
+                            *slot = Some(col(input_col.clone()));
+                        }
                     }
                 } else {
                     return Err(PlanError::invalid(format!(
@@ -2604,24 +3939,40 @@ impl PlanResolver<'_> {
                 }
             }
             WriteColumnMatch::ByName => {
-                for field in input.schema().fields() {
+                for (field, input_col) in input.schema().fields().iter().zip(input_cols.iter()) {
                     if !info
                         .columns
                         .iter()
-                        .any(|column| column.name.eq_ignore_ascii_case(field.name()))
+                        .any(|column| ident_eq(&column.name, field.name(), case_sensitive))
                     {
-                        return Err(PlanError::invalid(format!(
-                            "column not found in target table: {}",
-                            field.name()
-                        )));
+                        if merge_schema {
+                            if extras
+                                .iter()
+                                .any(|(e, _)| ident_eq(e.name(), field.name(), case_sensitive))
+                            {
+                                return Err(PlanError::invalid(format!(
+                                    "ambiguous column for INSERT by name: {}",
+                                    field.name()
+                                )));
+                            }
+                            extras.push((
+                                Arc::new(nullable_query_field(field.as_ref())),
+                                col(input_col.clone()),
+                            ));
+                        } else {
+                            return Err(PlanError::invalid(format!(
+                                "column not found in target table: {}",
+                                field.name()
+                            )));
+                        }
                     }
                 }
-                for (i, table_col) in info.columns.iter().enumerate() {
+                for (slot, table_col) in out.iter_mut().zip(info.columns.iter()) {
                     let mut matches = input
                         .schema()
                         .fields()
                         .iter()
-                        .filter(|f| f.name().eq_ignore_ascii_case(&table_col.name));
+                        .filter(|f| ident_eq(f.name(), &table_col.name, case_sensitive));
                     let first = matches.next();
                     if matches.next().is_some() {
                         return Err(PlanError::invalid(format!(
@@ -2630,7 +3981,7 @@ impl PlanResolver<'_> {
                         )));
                     }
                     if let Some(f) = first {
-                        out[i] = Some(col(Column::from_name(f.name())));
+                        *slot = Some(col(Column::from_name(f.name())));
                         if table_col
                             .identity
                             .as_ref()
@@ -2656,43 +4007,44 @@ impl PlanResolver<'_> {
                         columns.len()
                     )));
                 }
-                let name_to_pos: HashMap<String, usize> = info
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| (c.name.to_lowercase(), i))
-                    .collect();
                 for (input_col, user_col) in input_cols.iter().zip(columns.iter()) {
-                    let key = user_col.as_ref().to_lowercase();
-                    let Some(&pos) = name_to_pos.get(&key) else {
+                    let Some((pos, table_col)) = info
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| ident_eq(&c.name, user_col.as_ref(), case_sensitive))
+                    else {
                         return Err(PlanError::invalid(format!(
                             "column not found in target table: {}",
                             user_col.as_ref()
                         )));
                     };
-                    if out[pos].is_some() {
+                    let slot = out.get_mut(pos).ok_or_else(|| {
+                        PlanError::internal(format!("missing output slot at index {pos}"))
+                    })?;
+                    if slot.is_some() {
                         return Err(PlanError::invalid(format!(
                             "column `{}` specified more than once in INSERT column list",
                             user_col.as_ref()
                         )));
                     }
-                    if info.columns[pos]
+                    if table_col
                         .identity
                         .as_ref()
                         .is_some_and(|identity| !identity.allow_explicit_insert)
                     {
                         return Err(PlanError::invalid(format!(
                             "Providing values for GENERATED ALWAYS AS IDENTITY column `{}` is not supported",
-                            info.columns[pos].name
+                            table_col.name
                         )));
                     }
-                    out[pos] = Some(col(input_col.clone()));
+                    *slot = Some(col(input_col.clone()));
                 }
                 for table_col in &info.columns {
                     if !info.column_is_omittable(table_col, column_match)
                         && !columns
                             .iter()
-                            .any(|name| name.as_ref().eq_ignore_ascii_case(&table_col.name))
+                            .any(|name| ident_eq(name.as_ref(), &table_col.name, case_sensitive))
                     {
                         return Err(PlanError::invalid(format!(
                             "INSERT is missing value for non-generated column `{}`",
@@ -2702,7 +4054,10 @@ impl PlanResolver<'_> {
                 }
             }
         }
-        Ok(out)
+        Ok(ClassifiedTableInputColumns {
+            provided: out,
+            extra_merge_columns: extras,
+        })
     }
 
     async fn resolve_default_input_expressions(
@@ -2713,13 +4068,19 @@ impl PlanResolver<'_> {
         let empty_schema = Arc::new(DFSchema::empty());
         let mut out = Vec::with_capacity(info.columns.len());
         for column in &info.columns {
-            let expr = if let Some(value) = info.default_values.get(&column.name) {
+            let expr = if let Some((_, value)) = info
+                .default_values
+                .iter()
+                .find(|(k, _)| ident_eq(k, &column.name, self.config.case_sensitive))
+            {
                 lit(value.clone())
             } else if let Some(default) = column.default.as_deref() {
                 self.resolve_column_default_expression(default, &empty_schema, state)
                     .await?
             } else {
-                lit(ScalarValue::try_from(column.field().data_type())?)
+                lit(ScalarValue::try_new_null(
+                    nullable_query_field(&column.field()).data_type(),
+                )?)
             };
             out.push(expr);
         }
@@ -2814,7 +4175,13 @@ impl PlanResolver<'_> {
                                             "DEFAULT could not be matched to a target column",
                                         ));
                                     };
-                                    Ok(default_input_exprs[target_idx].clone())
+                                    let Some(default_expr) = default_input_exprs.get(target_idx)
+                                    else {
+                                        return Err(PlanError::invalid(
+                                            "DEFAULT could not be matched to a target column",
+                                        ));
+                                    };
+                                    Ok(default_expr.clone())
                                 } else if Self::expr_contains_default_column_value(&expr)? {
                                     Err(PlanError::invalid(
                                         "DEFAULT must be a standalone INSERT value",
@@ -2885,9 +4252,10 @@ impl PlanResolver<'_> {
         })?)
     }
 
-    fn make_nullable_if_needed(expr: Expr, field: &Field, schema: &DFSchema) -> PlanResult<Expr> {
-        if field.is_nullable() && !expr.nullable(schema)? {
-            let null = lit(ScalarValue::try_from(field.data_type())?);
+    fn make_nullable_if_needed(expr: Expr, schema: &DFSchema) -> PlanResult<Expr> {
+        if !expr.nullable(schema)? {
+            let data_type = expr.get_type(schema)?;
+            let null = lit(ScalarValue::try_new_null(&data_type)?);
             Ok(when(lit(true), expr).otherwise(null)?)
         } else {
             Ok(expr)
@@ -2930,6 +4298,7 @@ impl PlanResolver<'_> {
 
     fn make_column_field_metadata(
         column: &TableColumnStatus,
+        evolved_field: &Field,
         preserve_delta_not_null: bool,
     ) -> Option<FieldMetadata> {
         let mut builder = ColumnFeaturesBuilder::new();
@@ -2945,7 +4314,8 @@ impl PlanResolver<'_> {
         if preserve_delta_not_null {
             builder = builder.with_not_null_constraint();
         }
-        let mut metadata = builder.build();
+        let mut metadata = evolved_field.metadata().clone();
+        metadata.extend(builder.build());
         metadata.insert(
             SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY.to_string(),
             column.nullable.to_string(),
@@ -3003,16 +4373,83 @@ impl PlanResolver<'_> {
         }))
     }
 
-    fn has_truthy_option(options: &[OptionLayer], keys: &[&str]) -> bool {
-        options.iter().rev().any(|layer| match layer {
-            OptionLayer::OptionList { items } | OptionLayer::TablePropertyList { items } => {
-                items.iter().any(|(key, value)| {
-                    keys.iter().any(|k| key.eq_ignore_ascii_case(k))
-                        && value.eq_ignore_ascii_case("true")
-                })
+    pub(super) fn resolve_boolean_write_option(
+        options: &[OptionLayer],
+        keys: &[&str],
+    ) -> PlanResult<Option<bool>> {
+        for layer in options.iter().rev() {
+            if let OptionLayer::OptionList { items } = layer {
+                for (key, value) in items.iter().rev() {
+                    if keys.iter().any(|candidate| ident_eq_ci(key, candidate)) {
+                        return parse_bool(key, value)
+                            .map(Some)
+                            .map_err(|err| PlanError::invalid(err.to_string()));
+                    }
+                }
             }
-            _ => false,
-        })
+        }
+        for layer in options.iter().rev() {
+            if let OptionLayer::TablePropertyList { items } = layer {
+                for (key, value) in items.iter().rev() {
+                    if key
+                        .get(..7)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("option."))
+                        && let Some(rest) = key.get(7..)
+                        && keys.iter().any(|candidate| ident_eq_ci(rest, candidate))
+                    {
+                        return parse_bool(rest, value)
+                            .map(Some)
+                            .map_err(|err| PlanError::invalid(err.to_string()));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn resolve_delta_partition_overwrite_mode(
+        options: &[OptionLayer],
+        session_default: bool,
+    ) -> PlanResult<bool> {
+        let parse_mode = |raw: &str| -> PlanResult<bool> {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("dynamic") {
+                Ok(true)
+            } else if trimmed.eq_ignore_ascii_case("static") {
+                Ok(false)
+            } else {
+                Err(PlanError::invalid(format!(
+                    "Invalid partitionOverwriteMode: {trimmed}"
+                )))
+            }
+        };
+        for layer in options.iter().rev() {
+            if let OptionLayer::OptionList { items } = layer {
+                for (key, value) in items.iter().rev() {
+                    if ident_eq_ci(key, "partitionOverwriteMode")
+                        || ident_eq_ci(key, "partition_overwrite_mode")
+                    {
+                        return parse_mode(value);
+                    }
+                }
+            }
+        }
+        for layer in options.iter().rev() {
+            if let OptionLayer::TablePropertyList { items } = layer {
+                for (key, value) in items.iter().rev() {
+                    if key
+                        .get(..7)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("option."))
+                        && let Some(rest) = key.get(7..)
+                        && (ident_eq_ci(rest, "partitionOverwriteMode")
+                            || ident_eq_ci(rest, "partition_overwrite_mode"))
+                    {
+                        return parse_mode(value);
+                    }
+                }
+            }
+        }
+        Ok(session_default)
     }
 
     fn resolve_partition_columns_against_schema(
@@ -3120,18 +4557,32 @@ fn resolve_partition_transform_function(
     let function_name_lower = function_name.to_lowercase();
 
     match function_name_lower.as_str() {
-        "years" | "months" | "days" | "hours" => {
-            let transform = match function_name_lower.as_str() {
-                "years" => PartitionTransform::Year,
-                "months" => PartitionTransform::Month,
-                "days" => PartitionTransform::Day,
-                "hours" => PartitionTransform::Hour,
-                _ => unreachable!(),
-            };
+        "years" => {
             let column = extract_partition_column_from_args(&func.arguments, 0)?;
             Ok(CatalogPartitionField {
                 column,
-                transform: Some(transform),
+                transform: Some(PartitionTransform::Year),
+            })
+        }
+        "months" => {
+            let column = extract_partition_column_from_args(&func.arguments, 0)?;
+            Ok(CatalogPartitionField {
+                column,
+                transform: Some(PartitionTransform::Month),
+            })
+        }
+        "days" => {
+            let column = extract_partition_column_from_args(&func.arguments, 0)?;
+            Ok(CatalogPartitionField {
+                column,
+                transform: Some(PartitionTransform::Day),
+            })
+        }
+        "hours" => {
+            let column = extract_partition_column_from_args(&func.arguments, 0)?;
+            Ok(CatalogPartitionField {
+                column,
+                transform: Some(PartitionTransform::Hour),
             })
         }
         "bucket" => {
@@ -3237,6 +4688,7 @@ fn extract_partition_int_arg(
 pub(super) struct TableInfo {
     pub(super) catalog_table: Option<Vec<String>>,
     pub(super) lakehouse_table: Option<LakehouseExecutionContext>,
+    pub(super) has_committed_storage_metadata: bool,
     pub(super) columns: Vec<TableColumnStatus>,
     pub(super) default_values: HashMap<String, ScalarValue>,
     pub(super) location: Option<String>,
@@ -3250,7 +4702,11 @@ pub(super) struct TableInfo {
 
 impl TableInfo {
     fn has_column_default(&self, column: &TableColumnStatus) -> bool {
-        column.default.is_some() || self.default_values.contains_key(&column.name)
+        column.default.is_some()
+            || self
+                .default_values
+                .keys()
+                .any(|k| ident_eq_ci(k, &column.name))
     }
 
     pub(super) fn column_is_omittable(
@@ -3284,6 +4740,7 @@ impl TableInfo {
         case_sensitive: bool,
     ) -> PlanResult<()> {
         if !self.format.eq_ignore_ascii_case("iceberg")
+            && !self.format.eq_ignore_ascii_case("delta")
             && !self.is_empty_or_equivalent_partitioning(&info.partition_by, case_sensitive)
         {
             return Err(PlanError::invalid(
@@ -3361,7 +4818,7 @@ impl TableInfo {
                         .columns
                         .iter()
                         .zip(&b2.columns)
-                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                        .all(|(a, b)| ident_eq_ci(a, b))
             }
             (Some(_), None) => false,
         };
@@ -3384,12 +4841,434 @@ impl TableInfo {
                         else {
                             return false;
                         };
-                        name.eq_ignore_ascii_case(&b.column) && *asc == b.ascending
+                        ident_eq_ci(name, &b.column) && *asc == b.ascending
                     })
             }
         };
         bucket_by_match && sort_by_match
     }
+}
+
+fn alias_preserving_field_metadata(expr: Expr, name: &str, field: &Field) -> Expr {
+    if field.metadata().is_empty() {
+        expr.alias(name)
+    } else {
+        expr.alias_with_metadata(name, Some(FieldMetadata::from(field.metadata().clone())))
+    }
+}
+
+fn unwrap_write_encoded_field(field: &Field) -> Option<Field> {
+    match field.data_type() {
+        DataType::Dictionary(_, value_type) => Some(
+            Field::new(
+                field.name(),
+                value_type.as_ref().clone(),
+                field.is_nullable(),
+            )
+            .with_metadata(field.metadata().clone()),
+        ),
+        DataType::RunEndEncoded(_, values_field) => {
+            let mut inner = values_field.as_ref().clone();
+            if inner.metadata().is_empty() && !field.metadata().is_empty() {
+                inner = inner.with_metadata(field.metadata().clone());
+            }
+            Some(inner)
+        }
+        _ => None,
+    }
+}
+
+fn write_list_element_field(data_type: &DataType) -> Option<&Field> {
+    match data_type {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field) => Some(field.as_ref()),
+        _ => None,
+    }
+}
+
+fn is_write_container_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(_, _)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_)
+            | DataType::Map(_, _)
+            | DataType::Dictionary(_, _)
+            | DataType::RunEndEncoded(_, _)
+    )
+}
+
+fn has_duplicate_field_names(fields: &datafusion::arrow::datatypes::Fields) -> bool {
+    let mut seen = HashSet::with_capacity(fields.len());
+    for field in fields {
+        if !seen.insert(field.name().to_lowercase()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_last_delta_property<'a>(
+    properties: &'a [(String, String)],
+    options: &'a [OptionLayer],
+    key: &str,
+) -> Option<&'a str> {
+    for layer in options.iter().rev() {
+        if let OptionLayer::TablePropertyList { items } = layer {
+            for (k, v) in items.iter().rev() {
+                if k.eq_ignore_ascii_case(key) {
+                    return Some(v.as_str());
+                }
+            }
+        }
+    }
+    for (k, v) in properties.iter().rev() {
+        if k.eq_ignore_ascii_case(key) {
+            return Some(v.as_str());
+        }
+    }
+    None
+}
+
+fn delta_table_enables_type_widening(
+    properties: &[(String, String)],
+    options: &[OptionLayer],
+) -> bool {
+    find_last_delta_property(properties, options, "delta.enableTypeWidening")
+        .is_some_and(|val| val.trim().eq_ignore_ascii_case("true"))
+}
+
+fn delta_table_has_uniform_iceberg(
+    properties: &[(String, String)],
+    options: &[OptionLayer],
+) -> bool {
+    let uniform_enabled =
+        find_last_delta_property(properties, options, "delta.universalFormat.enabledFormats")
+            .is_some_and(|val| {
+                val.split(',')
+                    .any(|fmt| fmt.trim().eq_ignore_ascii_case("iceberg"))
+            });
+    let compat_v1 = find_last_delta_property(properties, options, "delta.enableIcebergCompatV1")
+        .is_some_and(|val| val.trim().eq_ignore_ascii_case("true"));
+    let compat_v2 = find_last_delta_property(properties, options, "delta.enableIcebergCompatV2")
+        .is_some_and(|val| val.trim().eq_ignore_ascii_case("true"));
+    uniform_enabled || compat_v1 || compat_v2
+}
+
+fn normalize_delta_widening_atomic(data_type: &DataType) -> DataType {
+    match data_type {
+        DataType::UInt8 => DataType::Int16,
+        DataType::UInt16 => DataType::Int32,
+        DataType::UInt32 => DataType::Int64,
+        DataType::UInt64 => DataType::Decimal128(20, 0),
+        DataType::Date64 => DataType::Date32,
+        DataType::Decimal32(p, s)
+        | DataType::Decimal64(p, s)
+        | DataType::Decimal128(p, s)
+        | DataType::Decimal256(p, s) => DataType::Decimal128(*p, *s),
+        DataType::Timestamp(_, None) => DataType::Timestamp(TimeUnit::Microsecond, None),
+        other => other.clone(),
+    }
+}
+
+fn integral_widening_rank(data_type: &DataType) -> Option<u8> {
+    match data_type {
+        DataType::Int8 => Some(1),
+        DataType::Int16 => Some(2),
+        DataType::Int32 => Some(3),
+        DataType::Int64 => Some(4),
+        _ => None,
+    }
+}
+
+fn should_preserve_widened_delta_type(
+    table_type: &DataType,
+    input_type: &DataType,
+    uniform_iceberg: bool,
+) -> bool {
+    let from = normalize_delta_widening_atomic(table_type);
+    let to = normalize_delta_widening_atomic(input_type);
+    if from == to {
+        return false;
+    }
+    match (&from, &to) {
+        (f, t)
+            if integral_widening_rank(f)
+                .zip(integral_widening_rank(t))
+                .is_some_and(|(a, b)| a < b) =>
+        {
+            if uniform_iceberg {
+                matches!((f, t), (DataType::Int32, DataType::Int64))
+            } else {
+                true
+            }
+        }
+        (DataType::Float32, DataType::Float64) => true,
+        (DataType::Int8 | DataType::Int16 | DataType::Int32, DataType::Float64) => !uniform_iceberg,
+        (DataType::Date32, DataType::Timestamp(TimeUnit::Microsecond, None)) => !uniform_iceberg,
+        (DataType::Decimal128(fp, fs), DataType::Decimal128(tp, ts)) => {
+            let p_diff = i16::from(*tp) - i16::from(*fp);
+            let s_diff = i16::from(*ts) - i16::from(*fs);
+            if uniform_iceberg {
+                s_diff == 0 && p_diff > 0
+            } else {
+                p_diff >= s_diff && s_diff >= 0 && (*tp > *fp || *ts > *fs)
+            }
+        }
+        (DataType::Int8 | DataType::Int16 | DataType::Int32, DataType::Decimal128(tp, ts)) => {
+            !uniform_iceberg && *ts >= 0 && (i16::from(*tp) - i16::from(*ts)) >= 10
+        }
+        (DataType::Int64, DataType::Decimal128(tp, ts)) => {
+            !uniform_iceberg && *ts >= 0 && (i16::from(*tp) - i16::from(*ts)) >= 20
+        }
+        _ => false,
+    }
+}
+
+fn field_would_widen_delta_type(table_field: &Field, input_field: &Field) -> bool {
+    if let Some(unwrapped) = unwrap_write_encoded_field(table_field) {
+        return field_would_widen_delta_type(&unwrapped, input_field);
+    }
+    if let Some(unwrapped) = unwrap_write_encoded_field(input_field) {
+        return field_would_widen_delta_type(table_field, &unwrapped);
+    }
+    if is_variant_storage_field(table_field) || is_variant_storage_field(input_field) {
+        return is_variant_storage_field(table_field) != is_variant_storage_field(input_field);
+    }
+    if let (Some(tf), Some(inf)) = (
+        write_list_element_field(table_field.data_type()),
+        write_list_element_field(input_field.data_type()),
+    ) {
+        return field_would_widen_delta_type(tf, inf);
+    }
+    match (table_field.data_type(), input_field.data_type()) {
+        (DataType::Struct(tf), DataType::Struct(inf)) => {
+            tf.len() != inf.len()
+                || tf.iter().any(|t_child| {
+                    inf.iter()
+                        .find(|i_child| ident_eq_ci(i_child.name(), t_child.name()))
+                        .is_none_or(|i_child| {
+                            field_would_widen_delta_type(t_child.as_ref(), i_child.as_ref())
+                        })
+                })
+        }
+        (DataType::Map(te, _), DataType::Map(ie, _)) => {
+            let (DataType::Struct(tkv), DataType::Struct(ikv)) = (te.data_type(), ie.data_type())
+            else {
+                return true;
+            };
+            let ([tk, tv], [ik, iv]) = (tkv.as_ref(), ikv.as_ref()) else {
+                return true;
+            };
+            field_would_widen_delta_type(tk.as_ref(), ik.as_ref())
+                || field_would_widen_delta_type(tv.as_ref(), iv.as_ref())
+        }
+        (t_dt, i_dt) => should_preserve_widened_delta_type(t_dt, i_dt, false),
+    }
+}
+
+enum DeltaLeafTypeDecision {
+    CastToTarget,
+    PreserveSource,
+}
+
+fn delta_decimal_precision_scale(dt: &DataType) -> Option<(u8, i8)> {
+    match dt {
+        DataType::Decimal32(precision, scale)
+        | DataType::Decimal64(precision, scale)
+        | DataType::Decimal128(precision, scale)
+        | DataType::Decimal256(precision, scale) => Some((*precision, *scale)),
+        _ => None,
+    }
+}
+
+fn delta_decimal_widening_supported(
+    from_precision: u8,
+    from_scale: i8,
+    to_precision: u8,
+    to_scale: i8,
+) -> bool {
+    let precision_diff = i16::from(to_precision) - i16::from(from_precision);
+    let scale_diff = i16::from(to_scale) - i16::from(from_scale);
+    precision_diff >= scale_diff && scale_diff >= 0
+}
+
+fn is_safe_delta_merge_to_target(source_field: &Field, target_field: &Field) -> bool {
+    let from_dt = source_field.data_type();
+    let to_dt = target_field.data_type();
+    if from_dt == to_dt {
+        return true;
+    }
+    if sail_common_datafusion::uuid::is_uuid_field(source_field)
+        && matches!(
+            to_dt,
+            DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+                | DataType::FixedSizeBinary(16)
+        )
+    {
+        return true;
+    }
+    if sail_common_datafusion::uuid::contains_uuid(target_field)
+        && matches!(
+            from_dt,
+            DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+                | DataType::FixedSizeBinary(16)
+        )
+    {
+        return true;
+    }
+    if let (Some((fp, fs)), Some((tp, ts))) = (
+        delta_decimal_precision_scale(from_dt),
+        delta_decimal_precision_scale(to_dt),
+    ) {
+        return delta_decimal_widening_supported(fp, fs, tp, ts);
+    }
+    match (from_dt, to_dt) {
+        (DataType::Int8, DataType::Int16 | DataType::Int32 | DataType::Int64)
+        | (DataType::Int16, DataType::Int32 | DataType::Int64)
+        | (DataType::Int32, DataType::Int64) => true,
+        (
+            DataType::UInt8,
+            DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64,
+        )
+        | (
+            DataType::UInt16,
+            DataType::UInt32 | DataType::UInt64 | DataType::Int32 | DataType::Int64,
+        )
+        | (DataType::UInt32, DataType::UInt64 | DataType::Int64) => true,
+        (
+            DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16,
+            DataType::Float32 | DataType::Float64,
+        )
+        | (DataType::Int32 | DataType::UInt32, DataType::Float64)
+        | (DataType::Float16, DataType::Float32 | DataType::Float64)
+        | (DataType::Float32, DataType::Float64) => true,
+        (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        ) => true,
+        (
+            DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_),
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+        ) => true,
+        (DataType::Date32 | DataType::Date64, DataType::Date32 | DataType::Date64)
+        | (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, None)) => true,
+        (DataType::Timestamp(_, from_tz), DataType::Timestamp(_, to_tz)) => {
+            from_tz.is_some() == to_tz.is_some()
+        }
+        (from_dt, to_dt) => {
+            let Some((to_precision, to_scale)) = delta_decimal_precision_scale(to_dt) else {
+                return false;
+            };
+            let max_digits = match from_dt {
+                DataType::Int8 | DataType::UInt8 => Some(3i16),
+                DataType::Int16 | DataType::UInt16 => Some(5i16),
+                DataType::Int32 | DataType::UInt32 => Some(10i16),
+                DataType::Int64 => Some(19i16),
+                DataType::UInt64 => Some(20i16),
+                _ => None,
+            };
+            max_digits.is_some_and(|digits| {
+                to_scale >= 0 && i16::from(to_precision) - i16::from(to_scale) >= digits
+            })
+        }
+    }
+}
+
+fn classify_delta_leaf_type_decision(
+    source_field: &Field,
+    target_field: &Field,
+    policy: WriteCastPolicy,
+) -> PlanResult<DeltaLeafTypeDecision> {
+    if policy.is_delta_merge_schema {
+        if is_safe_delta_merge_to_target(source_field, target_field) {
+            return Ok(DeltaLeafTypeDecision::CastToTarget);
+        }
+        if should_preserve_widened_delta_type(
+            target_field.data_type(),
+            source_field.data_type(),
+            false,
+        ) || is_safe_delta_merge_to_target(target_field, source_field)
+        {
+            return Ok(DeltaLeafTypeDecision::PreserveSource);
+        }
+        if delta_decimal_precision_scale(source_field.data_type()).is_some()
+            && delta_decimal_precision_scale(target_field.data_type()).is_some()
+        {
+            return Err(PlanError::invalid(format!(
+                "Schema evolution failed: cannot merge field '{}' from {} to {} due to decimal precision/scale mismatch.",
+                target_field.name(),
+                source_field.data_type(),
+                target_field.data_type()
+            )));
+        }
+        return Err(PlanError::invalid(format!(
+            "Schema evolution failed: incompatible types for field '{}'. Cannot merge from {:?} to {:?}.",
+            target_field.name(),
+            target_field.data_type(),
+            source_field.data_type()
+        )));
+    }
+    if policy.is_delta_data_source_write {
+        let is_cross_timestamp_direct_cast = matches!(
+            (source_field.data_type(), target_field.data_type()),
+            (DataType::Timestamp(_, _), DataType::Timestamp(_, _))
+        );
+        if is_safe_delta_merge_to_target(source_field, target_field)
+            || is_cross_timestamp_direct_cast
+        {
+            return Ok(DeltaLeafTypeDecision::CastToTarget);
+        }
+        if delta_decimal_precision_scale(source_field.data_type()).is_some()
+            && delta_decimal_precision_scale(target_field.data_type()).is_some()
+        {
+            return Err(PlanError::invalid(format!(
+                "Schema mismatch for field '{}': unsafe decimal precision/scale cast from {} to {}. Use mergeSchema=true to allow schema evolution.",
+                target_field.name(),
+                source_field.data_type(),
+                target_field.data_type()
+            )));
+        }
+        return Err(PlanError::invalid(format!(
+            "Schema mismatch for field '{}': unsafe cast from {:?} to {:?}; incompatible types. Use mergeSchema=true to allow schema evolution.",
+            target_field.name(),
+            source_field.data_type(),
+            target_field.data_type()
+        )));
+    }
+    if policy.allow_type_widening
+        && should_preserve_widened_delta_type(
+            target_field.data_type(),
+            source_field.data_type(),
+            policy.uniform_iceberg,
+        )
+    {
+        return Ok(DeltaLeafTypeDecision::PreserveSource);
+    }
+    Ok(DeltaLeafTypeDecision::CastToTarget)
 }
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]

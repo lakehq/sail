@@ -96,6 +96,10 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.inner.canonical_namespace(database)
     }
 
+    fn canonical_list_databases_prefix(&self, prefix: Option<&Namespace>) -> Option<Namespace> {
+        self.inner.canonical_list_databases_prefix(prefix)
+    }
+
     fn is_session_local(&self) -> bool {
         self.inner.is_session_local()
     }

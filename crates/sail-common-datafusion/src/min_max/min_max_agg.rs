@@ -103,11 +103,36 @@ pub fn is_exact_float_minimum(value: &ScalarValue) -> bool {
 //  example by trusting the maximum when a NaN count shows that there is no NaN. Iceberg records a
 //  NaN count, Parquet's optional `nan_count` can be revisited when we upgrade to DataFusion 56,
 //  and Delta file statistics do not include one yet, so Sail could add one for the files it writes.
+fn canonicalize_float_nan_scalar(value: ScalarValue) -> ScalarValue {
+    match value {
+        ScalarValue::Float16(Some(v)) if v.is_nan() => {
+            ScalarValue::Float16(Some(half::f16::from_bits(0x7e00)))
+        }
+        ScalarValue::Float32(Some(v)) if v.is_nan() => {
+            ScalarValue::Float32(Some(f32::from_bits(0x7fc0_0000)))
+        }
+        ScalarValue::Float64(Some(v)) if v.is_nan() => {
+            ScalarValue::Float64(Some(f64::from_bits(0x7ff8_0000_0000_0000)))
+        }
+        other => other,
+    }
+}
+
+fn canonicalize_float_nan_precision(bound: Precision<ScalarValue>) -> Precision<ScalarValue> {
+    match bound {
+        Precision::Exact(v) => Precision::Exact(canonicalize_float_nan_scalar(v)),
+        Precision::Inexact(v) => Precision::Inexact(canonicalize_float_nan_scalar(v)),
+        Precision::Absent => Precision::Absent,
+    }
+}
+
 pub fn float_file_statistics_bounds(
     min: Precision<ScalarValue>,
     max: Precision<ScalarValue>,
     non_null_count: Option<usize>,
 ) -> (Precision<ScalarValue>, Precision<ScalarValue>) {
+    let min = canonicalize_float_nan_precision(min);
+    let max = canonicalize_float_nan_precision(max);
     let equal = non_null_count != Some(1)
         && matches!(
             (min.get_value(), max.get_value()),

@@ -119,3 +119,89 @@ Feature: Delta Lake SQL time travel
       Then query result ordered
         | id | value |
         | 1  | v0    |
+
+  Rule: SQL time travel on catalog Delta tables returns exact historical snapshot schemas after schema DDL
+
+    Scenario: VERSION AS OF and TIMESTAMP AS OF return historical schemas across ADD, RENAME, ALTER TYPE, and DROP COLUMN
+      Given variable location for temporary directory delta_time_travel_schema_ddl
+      Given variable delta_log for delta log of location
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_time_travel_schema_ddl
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_time_travel_schema_ddl (
+          id INT,
+          old_name STRING,
+          drop_col INT
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.columnMapping.mode' = 'name',
+          'delta.enableTypeWidening' = 'true'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_time_travel_schema_ddl VALUES (1, 'alpha', 100)
+        """
+      Given statement
+        """
+        ALTER TABLE delta_time_travel_schema_ddl ADD COLUMN added_col STRING
+        """
+      Given statement
+        """
+        ALTER TABLE delta_time_travel_schema_ddl RENAME COLUMN old_name TO new_name
+        """
+      Given statement
+        """
+        ALTER TABLE delta_time_travel_schema_ddl ALTER COLUMN id TYPE BIGINT
+        """
+      Given statement
+        """
+        ALTER TABLE delta_time_travel_schema_ddl DROP COLUMN drop_col
+        """
+      Given statement
+        """
+        INSERT INTO delta_time_travel_schema_ddl VALUES (3000000000, 'beta', 'extra')
+        """
+      Given delta log JSON files for versions 0, 1 in delta_log are backdated by 10 seconds
+      When query
+        """
+        SELECT * FROM delta_time_travel_schema_ddl VERSION AS OF 1
+        """
+      Then query column types
+        | column   | type   |
+        | id       | int    |
+        | old_name | string |
+        | drop_col | int    |
+      Then query result ordered
+        | id | old_name | drop_col |
+        | 1  | alpha    | 100      |
+      When query
+        """
+        SELECT * FROM delta_time_travel_schema_ddl TIMESTAMP AS OF current_timestamp() - INTERVAL 5 seconds
+        """
+      Then query column types
+        | column   | type   |
+        | id       | int    |
+        | old_name | string |
+        | drop_col | int    |
+      Then query result ordered
+        | id | old_name | drop_col |
+        | 1  | alpha    | 100      |
+      When query
+        """
+        SELECT * FROM delta_time_travel_schema_ddl ORDER BY id
+        """
+      Then query column types
+        | column    | type   |
+        | id        | bigint |
+        | new_name  | string |
+        | added_col | string |
+      Then query result ordered
+        | id         | new_name | added_col |
+        | 1          | alpha    | NULL      |
+        | 3000000000 | beta     | extra     |

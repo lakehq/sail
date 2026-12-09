@@ -30,7 +30,13 @@ pub fn contains_uuid(field: &Field) -> bool {
             DataType::List(field)
             | DataType::LargeList(field)
             | DataType::FixedSizeList(field, _)
-            | DataType::Map(field, _) => contains_uuid(field),
+            | DataType::ListView(field)
+            | DataType::LargeListView(field)
+            | DataType::Map(field, _)
+            | DataType::RunEndEncoded(_, field) => contains_uuid(field),
+            DataType::Dictionary(_, value_type) => {
+                contains_uuid(&field.clone().with_data_type(value_type.as_ref().clone()))
+            }
             _ => false,
         }
 }
@@ -237,7 +243,7 @@ fn parse_values<'a>(values: impl Iterator<Item = Option<&'a str>>, safe: bool) -
     Ok(Arc::new(builder.finish()))
 }
 
-fn convert_uuid_leaf(array: &ArrayRef, safe: bool) -> Result<ArrayRef> {
+pub(crate) fn convert_uuid_leaf(array: &ArrayRef, safe: bool) -> Result<ArrayRef> {
     if array.data_type() == &DataType::Null || array.null_count() == array.len() {
         return Ok(new_null_array(&DataType::FixedSizeBinary(16), array.len()));
     }
@@ -260,7 +266,7 @@ fn convert_uuid_leaf(array: &ArrayRef, safe: bool) -> Result<ArrayRef> {
     }
 }
 
-fn convert_uuid_array(array: &ArrayRef, target: &Field, safe: bool) -> Result<ArrayRef> {
+pub(crate) fn convert_uuid_array(array: &ArrayRef, target: &Field, safe: bool) -> Result<ArrayRef> {
     let source = Field::new("", array.data_type().clone(), true);
     let output = uuid_cast_field(&source, target, safe)?;
     convert_visible_uuid_array(array, &output, safe, &vec![true; array.len()])

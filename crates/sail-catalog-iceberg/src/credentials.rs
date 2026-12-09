@@ -6,9 +6,9 @@ use std::collections::HashMap;
 
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_common_datafusion::catalog::{
-    S3Endpoint, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
+    CloudBackendKind, S3Endpoint, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
     StorageLocationPrefix, TableStorageCredentials, canonical_storage_scheme,
-    is_valid_storage_scheme,
+    classify_cloud_storage_url, is_valid_storage_scheme, normalize_public_azure_endpoint_host,
 };
 
 const S3_ACCESS_KEY_ID_KEY: &str = "s3.access-key-id";
@@ -132,12 +132,23 @@ impl IcebergCredentialPrefix {
 fn is_supported_cloud_scheme(scheme: &str) -> bool {
     matches!(
         canonical_storage_scheme(scheme).as_ref(),
+        "s3" | "abfs" | "wasb" | "gs" | "http" | "https"
+    )
+}
+
+fn is_supported_scheme_only_prefix(scheme: &str) -> bool {
+    matches!(
+        canonical_storage_scheme(scheme).as_ref(),
         "s3" | "abfs" | "wasb" | "gs"
     )
 }
 
 fn is_routable_cloud_location(prefix: &StorageLocationPrefix) -> bool {
-    is_supported_cloud_scheme(prefix.scheme()) && prefix.host().is_some()
+    match canonical_storage_scheme(prefix.scheme()).as_ref() {
+        "s3" | "abfs" | "wasb" | "gs" => prefix.host().is_some(),
+        "http" | "https" => prefix.to_logical_cloud_location().is_some(),
+        _ => false,
+    }
 }
 
 /// Returns whether a parsed location prefix is safe to install as a disjoint/unclamped route:
@@ -433,10 +444,16 @@ fn extract_adls_credential(
     }
 
     let host = host?;
-    let short_account = host.split('.').next().unwrap_or(host);
+    let normalized_host = normalize_public_azure_endpoint_host(&host.to_ascii_lowercase());
+    let short_account = normalized_host
+        .split('.')
+        .next()
+        .unwrap_or(normalized_host.as_str());
     let (suffix, token) = sas_entries
         .iter()
-        .find(|(suffix, _)| suffix.eq_ignore_ascii_case(host))
+        .find(|(suffix, _)| {
+            normalize_public_azure_endpoint_host(&suffix.to_ascii_lowercase()) == normalized_host
+        })
         .or_else(|| {
             sas_entries
                 .iter()
@@ -474,6 +491,24 @@ fn extract_gcs_credential(
     })
 }
 
+fn resolve_cloud_backend_and_host<'a>(
+    scheme: &str,
+    host: Option<&'a str>,
+) -> Option<(CloudBackendKind, Option<&'a str>)> {
+    match canonical_storage_scheme(scheme).as_ref() {
+        "s3" => Some((CloudBackendKind::S3, host)),
+        "abfs" | "wasb" => Some((CloudBackendKind::Azure, host)),
+        "gs" => Some((CloudBackendKind::Gcs, host)),
+        "http" | "https" => {
+            let h = host?;
+            let probe = url::Url::parse(&format!("{scheme}://{h}/dummy")).ok()?;
+            let backend = classify_cloud_storage_url(&probe)?;
+            Some((backend, Some(h)))
+        }
+        _ => None,
+    }
+}
+
 fn extract_credential(
     scheme: &str,
     host: Option<&str>,
@@ -483,19 +518,21 @@ fn extract_credential(
     credential_config: Option<&HashMap<String, String>>,
     s3_defaults: Option<&S3Endpoint>,
 ) -> CatalogResult<ExtractedCredential> {
-    match canonical_storage_scheme(scheme).as_ref() {
-        "s3" => extract_s3_credential(
+    match resolve_cloud_backend_and_host(scheme, host) {
+        Some((CloudBackendKind::S3, _)) => extract_s3_credential(
             secret_config,
             catalog_props,
             table_config,
             credential_config,
             s3_defaults,
         ),
-        "abfs" | "wasb" => Ok(extract_adls_credential(secret_config, host)
+        Some((CloudBackendKind::Azure, resolved_host)) => {
+            Ok(extract_adls_credential(secret_config, resolved_host)
+                .map_or(ExtractedCredential::None, ExtractedCredential::Vended))
+        }
+        Some((CloudBackendKind::Gcs, _)) => Ok(extract_gcs_credential(secret_config)
             .map_or(ExtractedCredential::None, ExtractedCredential::Vended)),
-        "gs" => Ok(extract_gcs_credential(secret_config)
-            .map_or(ExtractedCredential::None, ExtractedCredential::Vended)),
-        _ => Ok(ExtractedCredential::None),
+        None => Ok(ExtractedCredential::None),
     }
 }
 
@@ -577,7 +614,7 @@ fn parse_storage_credentials<'a>(
                 Some(extracted)
             }
             IcebergCredentialPrefix::SchemeOnly(scheme) => {
-                if !covers_any_root {
+                if !is_supported_scheme_only_prefix(scheme) || !covers_any_root {
                     continue;
                 }
                 if matches!(scheme.as_str(), "abfs" | "wasb") {

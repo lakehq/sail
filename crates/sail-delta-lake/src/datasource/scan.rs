@@ -36,7 +36,9 @@ use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
 
 use crate::conversion::ScalarConverter;
 use crate::datasource::deletion_vector::{DeltaFileDeletionVector, DeltaParquetSource};
-use crate::datasource::pruning::{arrow_type_contains_timestamp, widen_timestamp_max_scalar};
+use crate::datasource::pruning::{
+    arrow_type_contains_timestamp, canonicalize_float_scalar, widen_timestamp_max_scalar,
+};
 use crate::datasource::{DeltaScanConfig, create_object_store_url, partitioned_file_from_action};
 use crate::delta_log::LogStoreRef;
 use crate::schema::arrow_field_physical_name;
@@ -375,11 +377,18 @@ pub async fn build_file_scan_config(
         )));
     }
 
-    // Configure Parquet source with pushdown filter
-    let parquet_options = TableParquetOptions {
+    // Configure Parquet source with pushdown filter.
+    // Parquet file/page statistics and bloom filters omit NaNs and distinguish -0.0/+0.0,
+    // so disable Parquet-level pruning whenever the file schema contains any float field.
+    let mut parquet_options = TableParquetOptions {
         global: session.config_options().execution.parquet.clone(),
         ..Default::default()
     };
+    if schema_contains_float(&logical_file_schema) {
+        parquet_options.global.pruning = false;
+        parquet_options.global.enable_page_index = false;
+        parquet_options.global.bloom_filter_on_read = false;
+    }
 
     let has_deletion_vectors = files.iter().any(|add| add.deletion_vector.is_some());
     let mut table_schema = TableSchema::builder(logical_file_schema)
@@ -723,6 +732,34 @@ fn rewrite_data_file_location(table_root: &url::Url, location: &str) -> Result<P
     Ok(Path::from_url_path(url.path())?)
 }
 
+fn data_type_contains_float(data_type: &ArrowDataType) -> bool {
+    match data_type {
+        ArrowDataType::Float16 | ArrowDataType::Float32 | ArrowDataType::Float64 => true,
+        ArrowDataType::Struct(fields) => fields
+            .iter()
+            .any(|field| data_type_contains_float(field.data_type())),
+        ArrowDataType::List(field)
+        | ArrowDataType::LargeList(field)
+        | ArrowDataType::ListView(field)
+        | ArrowDataType::LargeListView(field)
+        | ArrowDataType::FixedSizeList(field, _)
+        | ArrowDataType::Map(field, _)
+        | ArrowDataType::RunEndEncoded(_, field) => data_type_contains_float(field.data_type()),
+        ArrowDataType::Dictionary(_, value_type) => data_type_contains_float(value_type),
+        ArrowDataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| data_type_contains_float(field.data_type())),
+        _ => false,
+    }
+}
+
+fn schema_contains_float(schema: &ArrowSchema) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|field| data_type_contains_float(field.data_type()))
+}
+
 fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Statistics>>> {
     let stats = action
         .get_stats()
@@ -750,6 +787,7 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
                     .flatten()
             })
             .filter(|value| !value.is_null())
+            .map(canonicalize_float_scalar)
             .map(bound)
             .unwrap_or(Precision::Absent);
         let mut max_value = stats
@@ -761,6 +799,7 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
                     .flatten()
             })
             .filter(|value| !value.is_null())
+            .map(canonicalize_float_scalar)
             .map(bound)
             .unwrap_or(Precision::Absent);
         let null_count = stats

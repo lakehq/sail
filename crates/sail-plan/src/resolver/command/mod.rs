@@ -23,7 +23,7 @@ mod function;
 mod insert;
 mod merge;
 mod procedure;
-mod row_level;
+pub(super) mod row_level;
 mod show;
 mod table_properties;
 mod truncate;

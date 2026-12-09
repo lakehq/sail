@@ -101,23 +101,17 @@ pub fn create_catalog_manager(
                             .unwrap_or_else(|| "execute-api".to_string()),
                     });
 
-                    wrap_remote_catalog_provider(
-                        name,
-                        cache,
-                        &cache_manager,
-                        &runtime,
-                        || {
-                            IcebergRestCatalogProvider::new(
-                                name.to_string(),
-                                IcebergRestCatalogOptions {
-                                    credentials,
-                                    properties,
-                                    sigv4,
-                                    vended_credentials: *vended_credentials,
-                                },
-                            )
-                        },
-                    )
+                    wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
+                        IcebergRestCatalogProvider::new(
+                            name.to_string(),
+                            IcebergRestCatalogOptions {
+                                credentials,
+                                properties,
+                                sigv4,
+                                vended_credentials: *vended_credentials,
+                            },
+                        )
+                    })
                 }
                 CatalogType::Unity {
                     name,
@@ -127,37 +121,30 @@ pub fn create_catalog_manager(
                     user_agent,
                     vended_credentials,
                     cache,
-                } => wrap_remote_catalog_provider(
-                    name,
-                    cache,
-                    &cache_manager,
-                    &runtime,
-                    || {
-                        let options = user_agent.as_ref().map(|user_agent| {
-                            HashMap::from([("user_agent".to_string(), user_agent.clone())])
-                        });
-                        let config = UnityCatalogConfig::new(uri.clone(), token, options)?;
-                        let credentials = config
-                            .get_credential_provider()
-                            .map(|credentials| {
-                                Arc::new(credentials) as Arc<dyn CatalogCredentials>
-                            })
-                            .unwrap_or_else(|| Arc::new(EmptyCatalogCredentials));
-                        let default_catalog = default_catalog
-                            .clone()
-                            .unwrap_or_else(|| "unity".to_string());
-                        UnityCatalogProvider::new(
-                            name.to_string(),
-                            UnityCatalogOptions {
-                                default_catalog,
-                                uri: config.uri,
-                                credentials,
-                                user_agent: config.user_agent,
-                                vended_credentials: *vended_credentials,
-                            },
-                        )
-                    },
-                ),
+                } => wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
+                    let options = user_agent.as_ref().map(|user_agent| {
+                        HashMap::from([("user_agent".to_string(), user_agent.clone())])
+                    });
+                    let config = UnityCatalogConfig::new(uri.clone(), token, options)?;
+                    let credentials = config
+                        .get_credential_provider()
+                        .map(|credentials| Arc::new(credentials) as Arc<dyn CatalogCredentials>)
+                        .unwrap_or_else(|| Arc::new(EmptyCatalogCredentials));
+                    let default_catalog = default_catalog
+                        .clone()
+                        .unwrap_or_else(|| "unity".to_string());
+                    UnityCatalogProvider::new(
+                        name.to_string(),
+                        UnityCatalogOptions {
+                            default_catalog,
+                            uri: config.uri,
+                            credentials,
+                            user_agent: config.user_agent,
+                            vended_credentials: *vended_credentials,
+                            allow_http_url: config.allow_http_url,
+                        },
+                    )
+                }),
                 CatalogType::OneLake {
                     name,
                     url,
@@ -168,20 +155,16 @@ pub fn create_catalog_manager(
                 } => {
                     // Parse URL format:
                     //   - `workspace/item.type`: friendly names (e.g. "duckrun/data.lakehouse")
-                    //   - `workspaceId/itemId`: GUIDs (e.g. "8f.../3a...").
-                    // GUID form is required when the workspace has friendly-name support disabled,
-                    // because the data/metadata paths are then GUID-addressed at the storage layer.
-                    let (workspace, item) = url.split_once('/').ok_or_else(|| {
-                        plan_datafusion_err!(
-                            "Invalid OneLake URL format: expected 'workspace/item.type' or 'workspaceId/itemId', got '{}'",
-                            url
-                        )
-                    })?;
+                    //   - `workspaceId/itemId`: GUIDs (e.g. "8f.../3a...")
+                    //   - `http[s]://<host>[:<port>][/<prefix>]/<workspace>/<item>`: explicit
+                    //     OneLake endpoint override (used for integration testing and custom
+                    //     gateways).
+                    let (endpoint_override, workspace, item) = parse_onelake_catalog_url(url)?;
 
                     // Friendly form: ("data.Lakehouse" -> name="data", type=Some("Lakehouse"))
                     // GUID form: ("data" -> name="data", type=None)
                     let (item_name, item_type) = match item.split_once('.') {
-                        Some((name, item_type)) => (name, Some(item_type.to_string())),
+                        Some((name, item_type)) => (name.to_string(), Some(item_type.to_string())),
                         None => (item, None),
                     };
 
@@ -190,23 +173,29 @@ pub fn create_catalog_manager(
                         OneLakeApi::Delta => OneLakeApiKind::Delta,
                         OneLakeApi::Iceberg => OneLakeApiKind::Iceberg,
                     };
-                    wrap_remote_catalog_provider(
-                        name,
-                        cache,
-                        &cache_manager,
-                        &runtime,
-                        || {
-                            OneLakeCatalogProvider::new(
+                    wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
+                        match endpoint_override {
+                            Some(endpoint) => OneLakeCatalogProvider::new_with_endpoint(
                                 name.clone(),
-                                workspace.to_string(),
-                                item_name.to_string(),
+                                workspace,
+                                item_name,
                                 item_type,
                                 api,
                                 token.clone(),
                                 *vended_credentials,
-                            )
-                        },
-                    )
+                                Some(endpoint),
+                            ),
+                            None => OneLakeCatalogProvider::new(
+                                name.clone(),
+                                workspace,
+                                item_name,
+                                item_type,
+                                api,
+                                token.clone(),
+                                *vended_credentials,
+                            ),
+                        }
+                    })
                 }
                 CatalogType::Glue {
                     name,
@@ -288,6 +277,48 @@ pub fn create_catalog_manager(
     };
     CatalogManager::try_new(options)
         .map_err(|e| plan_datafusion_err!("failed to create catalog manager: {e}"))
+}
+
+fn parse_onelake_catalog_url(raw: &str) -> CatalogResult<(Option<String>, String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = url::Url::parse(trimmed).map_err(|e| {
+            CatalogError::InvalidArgument(format!("Invalid OneLake URL `{trimmed}`: {e}"))
+        })?;
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|it| it.filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        let Some((&item, rest)) = segments.split_last() else {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Invalid OneLake URL `{trimmed}`: expected `<base>/<workspace>/<item>`"
+            )));
+        };
+        let Some((&workspace, prefix_segments)) = rest.split_last() else {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Invalid OneLake URL `{trimmed}`: expected `<base>/<workspace>/<item>`"
+            )));
+        };
+        let origin = parsed.origin().ascii_serialization();
+        let base_endpoint = if prefix_segments.is_empty() {
+            origin
+        } else {
+            format!("{origin}/{}", prefix_segments.join("/"))
+        };
+        return Ok((Some(base_endpoint), workspace.to_string(), item.to_string()));
+    }
+    let trimmed = trimmed.trim_end_matches('/');
+    let Some((workspace, item)) = trimmed.split_once('/') else {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Invalid OneLake URL format: expected 'workspace/item.type' or 'workspaceId/itemId', got '{raw}'"
+        )));
+    };
+    if workspace.is_empty() || item.is_empty() || item.contains('/') {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Invalid OneLake URL format: expected 'workspace/item.type' or 'workspaceId/itemId', got '{raw}'"
+        )));
+    }
+    Ok((None, workspace.to_string(), item.to_string()))
 }
 
 fn wrap_remote_catalog_provider<P, F>(

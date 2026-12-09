@@ -74,13 +74,22 @@ impl DeltaSnapshot {
         let columns = group_columns
             .iter()
             .map(|name| {
-                let field = self.schema().field_with_name(name).ok()?;
-                let partition = partition_columns.contains(name);
+                let name_lower = name.to_lowercase();
+                let field = self.schema().field_with_name(name).ok().or_else(|| {
+                    self.schema()
+                        .fields()
+                        .iter()
+                        .find(|f| f.name().to_lowercase() == name_lower)
+                        .map(AsRef::as_ref)
+                })?;
+                let partition = partition_columns
+                    .iter()
+                    .any(|p| p.to_lowercase() == name_lower);
                 if !partition && !supports_data_column(field.data_type()) {
                     return None;
                 }
                 Some(GroupColumn {
-                    logical_name: name,
+                    logical_name: field.name().as_str(),
                     physical_name: arrow_field_physical_name(field, mapping_mode),
                     field,
                     partition,

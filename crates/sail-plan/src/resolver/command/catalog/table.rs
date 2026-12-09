@@ -244,13 +244,20 @@ impl PlanResolver<'_> {
                     if let Some(comment) = &col.comment {
                         metadata.insert("comment".to_string(), comment.clone());
                     }
+                    let mut feature_builder =
+                        sail_common_datafusion::column_features::ColumnFeaturesBuilder::new();
                     if let Some(identity) = &col.identity {
-                        let identity_meta =
-                            sail_common_datafusion::column_features::ColumnFeaturesBuilder::new()
-                                .with_identity(identity)
-                                .build();
-                        metadata.extend(identity_meta);
+                        feature_builder = feature_builder.with_identity(identity);
                     }
+                    if !col.nullable {
+                        feature_builder = feature_builder.with_not_null_constraint();
+                    }
+                    metadata.extend(feature_builder.build());
+                    metadata.insert(
+                        sail_common_datafusion::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY
+                            .to_string(),
+                        col.nullable.to_string(),
+                    );
                     datafusion::arrow::datatypes::Field::new(
                         col.name.clone(),
                         col.data_type.clone(),
@@ -823,7 +830,10 @@ impl PlanResolver<'_> {
                     .into_iter()
                     .map(|column| self.resolve_column_change(column, state))
                     .collect::<PlanResult<Vec<_>>>()?;
-                let schema = sail_common_datafusion::column_change::replacement_schema(&columns)?;
+                let schema = sail_common_datafusion::column_change::replacement_schema_with_case_sensitivity(
+                    &columns,
+                    self.config.case_sensitive,
+                )?;
                 self.validate_delta_replacement_generated_columns(&table, &schema, state)
                     .await?;
                 AlterTableOptions::ReplaceColumns {

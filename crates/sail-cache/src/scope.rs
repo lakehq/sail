@@ -1926,7 +1926,7 @@ mod tests {
             ),
             (
                 "wasbs://Cont@Acct.blob.core.windows.net",
-                "wasb://Cont@Acct.blob.core.windows.net/",
+                "abfs://Cont@Acct.blob.core.windows.net/",
             ),
             ("gcs://Mixed-GCS-Bucket", "gs://Mixed-GCS-Bucket/"),
             ("file:///", "file:///"),

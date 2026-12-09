@@ -7,6 +7,12 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::Result;
 use datafusion_common::DataFusionError;
 use indexmap::IndexMap;
+use parquet_variant_compute::VariantType;
+use sail_common_datafusion::schema::nullable_query_field;
+use sail_common_datafusion::variant::is_variant_storage_field;
+
+use crate::schema::arrow_conversions::unshredded_variant_arrow_type;
+use crate::schema::{delta_col_eq, delta_col_key};
 
 /// Shared type conversion utilities for Delta Lake operations.
 #[derive(Debug)]
@@ -17,31 +23,89 @@ impl DeltaTypeConverter {
         let table_type = table_field.data_type();
         let input_type = input_field.data_type();
 
+        if let DataType::Dictionary(_, table_value) = table_type {
+            let unwrapped_table = table_field.clone().with_data_type((**table_value).clone());
+            return Self::promote_field_types(&unwrapped_table, input_field);
+        }
+        if let DataType::Dictionary(_, input_value) = input_type {
+            let unwrapped_input = input_field.clone().with_data_type((**input_value).clone());
+            return Self::promote_field_types(table_field, &unwrapped_input);
+        }
+        if let DataType::RunEndEncoded(_, table_values) = table_type {
+            let mut unwrapped_table = table_field
+                .clone()
+                .with_data_type(table_values.data_type().clone());
+            if !unwrapped_table
+                .metadata()
+                .contains_key("ARROW:extension:name")
+                && let Some(ext) = table_values.metadata().get("ARROW:extension:name")
+            {
+                let mut meta = unwrapped_table.metadata().clone();
+                meta.insert("ARROW:extension:name".to_string(), ext.clone());
+                unwrapped_table = unwrapped_table.with_metadata(meta);
+            }
+            return Self::promote_field_types(&unwrapped_table, input_field);
+        }
+        if let DataType::RunEndEncoded(_, input_values) = input_type {
+            let mut unwrapped_input = input_field
+                .clone()
+                .with_data_type(input_values.data_type().clone());
+            if !unwrapped_input
+                .metadata()
+                .contains_key("ARROW:extension:name")
+                && let Some(ext) = input_values.metadata().get("ARROW:extension:name")
+            {
+                let mut meta = unwrapped_input.metadata().clone();
+                meta.insert("ARROW:extension:name".to_string(), ext.clone());
+                unwrapped_input = unwrapped_input.with_metadata(meta);
+            }
+            return Self::promote_field_types(table_field, &unwrapped_input);
+        }
+
+        match (
+            is_variant_storage_field(table_field),
+            is_variant_storage_field(input_field),
+        ) {
+            (true, true) => return Ok(table_field.clone()),
+            (true, false) if matches!(input_type, DataType::Null) => {
+                return Ok(table_field.clone());
+            }
+            (false, true) if matches!(table_type, DataType::Null) => {
+                return Ok(table_field
+                    .clone()
+                    .with_data_type(unshredded_variant_arrow_type())
+                    .with_extension_type(VariantType));
+            }
+            (true, false) | (false, true) => {
+                return Err(DataFusionError::Plan(format!(
+                    "[DELTA_MERGE_INCOMPATIBLE_DATATYPE] Failed to merge incompatible data types {:?} and {:?} for field '{}'",
+                    table_type,
+                    input_type,
+                    table_field.name()
+                )));
+            }
+            (false, false) => {}
+        }
+
         if table_type == input_type {
             return Ok(table_field.clone());
         }
 
         let merged_type = match (table_type, input_type) {
-            (DataType::Dictionary(_, table_value), _) => {
-                let unwrapped_table = table_field.clone().with_data_type((**table_value).clone());
-                return Self::promote_field_types(&unwrapped_table, input_field);
-            }
-            (_, DataType::Dictionary(_, input_value)) => {
-                let unwrapped_input = input_field.clone().with_data_type((**input_value).clone());
-                return Self::promote_field_types(table_field, &unwrapped_input);
-            }
+            (DataType::Null, _) => Some(nullable_query_field(input_field).data_type().clone()),
+            (_, DataType::Null) => Some(table_type.clone()),
             (DataType::Struct(table_fields), DataType::Struct(input_fields)) => {
-                let mut merged_fields: IndexMap<&str, Field> = table_fields
+                let mut merged_fields: IndexMap<String, Field> = table_fields
                     .iter()
-                    .map(|f| (f.name().as_str(), f.as_ref().clone()))
+                    .map(|f| (delta_col_key(f.name()), f.as_ref().clone()))
                     .collect();
                 for inf in input_fields {
-                    let name = inf.name().as_str();
-                    if let Some(existing) = merged_fields.get(name).cloned() {
+                    let key = delta_col_key(inf.name());
+                    if let Some(existing) = merged_fields.get(&key).cloned() {
                         let merged_child = Self::promote_field_types(&existing, inf.as_ref())?;
-                        merged_fields.insert(name, merged_child);
+                        merged_fields.insert(key, merged_child);
                     } else {
-                        merged_fields.insert(name, inf.as_ref().clone());
+                        merged_fields.insert(key, nullable_query_field(inf.as_ref()));
                     }
                 }
                 let merged_children: Vec<Field> = merged_fields.into_values().collect();
@@ -181,12 +245,149 @@ impl DeltaTypeConverter {
         }
     }
 
+    pub fn validate_field_cast_safety(
+        from_field: &Field,
+        to_field: &Field,
+        field_name: &str,
+    ) -> Result<()> {
+        if let DataType::Dictionary(_, source_value) = from_field.data_type() {
+            let unwrapped = from_field.clone().with_data_type((**source_value).clone());
+            return Self::validate_field_cast_safety(&unwrapped, to_field, field_name);
+        }
+        if let DataType::Dictionary(_, target_value) = to_field.data_type() {
+            let unwrapped = to_field.clone().with_data_type((**target_value).clone());
+            return Self::validate_field_cast_safety(from_field, &unwrapped, field_name);
+        }
+        if let DataType::RunEndEncoded(_, source_values) = from_field.data_type() {
+            let mut unwrapped = from_field
+                .clone()
+                .with_data_type(source_values.data_type().clone());
+            if !unwrapped.metadata().contains_key("ARROW:extension:name")
+                && let Some(ext) = source_values.metadata().get("ARROW:extension:name")
+            {
+                let mut meta = unwrapped.metadata().clone();
+                meta.insert("ARROW:extension:name".to_string(), ext.clone());
+                unwrapped = unwrapped.with_metadata(meta);
+            }
+            return Self::validate_field_cast_safety(&unwrapped, to_field, field_name);
+        }
+        if let DataType::RunEndEncoded(_, target_values) = to_field.data_type() {
+            let mut unwrapped = to_field
+                .clone()
+                .with_data_type(target_values.data_type().clone());
+            if !unwrapped.metadata().contains_key("ARROW:extension:name")
+                && let Some(ext) = target_values.metadata().get("ARROW:extension:name")
+            {
+                let mut meta = unwrapped.metadata().clone();
+                meta.insert("ARROW:extension:name".to_string(), ext.clone());
+                unwrapped = unwrapped.with_metadata(meta);
+            }
+            return Self::validate_field_cast_safety(from_field, &unwrapped, field_name);
+        }
+
+        match (
+            is_variant_storage_field(from_field),
+            is_variant_storage_field(to_field),
+        ) {
+            (true, true) => return Ok(()),
+            (false, true) if matches!(from_field.data_type(), DataType::Null) => return Ok(()),
+            (true, false) | (false, true) => {
+                return Err(DataFusionError::Plan(format!(
+                    "[DELTA_MERGE_INCOMPATIBLE_DATATYPE] Unsafe cast for field '{field_name}': cannot cast between Variant and non-Variant ({} -> {})",
+                    from_field.data_type(),
+                    to_field.data_type()
+                )));
+            }
+            (false, false) => {}
+        }
+
+        let from_type = from_field.data_type();
+        let to_type = to_field.data_type();
+        if from_type == to_type {
+            return Ok(());
+        }
+        if matches!(from_type, DataType::Null) {
+            return Ok(());
+        }
+
+        match (from_type, to_type) {
+            (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
+                for source_child in source_fields {
+                    let Some(target_child) = target_fields
+                        .iter()
+                        .find(|field| delta_col_eq(field.name(), source_child.name()))
+                    else {
+                        return Err(DataFusionError::Plan(format!(
+                            "Unsafe cast for field '{field_name}': source field '{}' is not present in target struct",
+                            source_child.name()
+                        )));
+                    };
+                    Self::validate_field_cast_safety(
+                        source_child.as_ref(),
+                        target_child.as_ref(),
+                        &format!("{field_name}.{}", target_child.name()),
+                    )?;
+                }
+                return Ok(());
+            }
+            (DataType::Map(source_kv, _), DataType::Map(target_kv, _)) => {
+                let (DataType::Struct(source_entries), DataType::Struct(target_entries)) =
+                    (source_kv.data_type(), target_kv.data_type())
+                else {
+                    return Err(DataFusionError::Plan(format!(
+                        "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
+                    )));
+                };
+                let ([source_key, source_val], [target_key, target_val]) =
+                    (source_entries.as_ref(), target_entries.as_ref())
+                else {
+                    return Err(DataFusionError::Plan(format!(
+                        "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
+                    )));
+                };
+                Self::validate_field_cast_safety(
+                    source_key.as_ref(),
+                    target_key.as_ref(),
+                    &format!("{field_name}{{}}.key"),
+                )?;
+                return Self::validate_field_cast_safety(
+                    source_val.as_ref(),
+                    target_val.as_ref(),
+                    &format!("{field_name}{{}}.value"),
+                );
+            }
+            _ => {}
+        }
+
+        if let (Some(from_elem), Some(to_elem)) =
+            (arrow_list_element(from_type), arrow_list_element(to_type))
+        {
+            if let DataType::FixedSizeList(_, to_len) = to_type
+                && !matches!(from_type, DataType::FixedSizeList(_, from_len) if from_len == to_len)
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
+                )));
+            }
+            return Self::validate_field_cast_safety(
+                from_elem.as_ref(),
+                to_elem.as_ref(),
+                &format!("{field_name}[]"),
+            );
+        }
+
+        Self::validate_cast_safety(from_type, to_type, field_name)
+    }
+
     pub fn validate_cast_safety(
         from_type: &DataType,
         to_type: &DataType,
         field_name: &str,
     ) -> Result<()> {
         if from_type == to_type {
+            return Ok(());
+        }
+        if matches!(from_type, DataType::Null) {
             return Ok(());
         }
 
@@ -200,20 +401,26 @@ impl DeltaTypeConverter {
             (_, DataType::Dictionary(_, target_value)) => {
                 return Self::validate_cast_safety(from_type, target_value, field_name);
             }
+            (DataType::RunEndEncoded(_, source_val), _) => {
+                return Self::validate_cast_safety(source_val.data_type(), to_type, field_name);
+            }
+            (_, DataType::RunEndEncoded(_, target_val)) => {
+                return Self::validate_cast_safety(from_type, target_val.data_type(), field_name);
+            }
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
                 for source_field in source_fields {
                     let Some(target_field) = target_fields
                         .iter()
-                        .find(|field| field.name() == source_field.name())
+                        .find(|field| delta_col_eq(field.name(), source_field.name()))
                     else {
                         return Err(DataFusionError::Plan(format!(
                             "Unsafe cast for field '{field_name}': source field '{}' is not present in target struct",
                             source_field.name()
                         )));
                     };
-                    Self::validate_cast_safety(
-                        source_field.data_type(),
-                        target_field.data_type(),
+                    Self::validate_field_cast_safety(
+                        source_field.as_ref(),
+                        target_field.as_ref(),
                         &format!("{field_name}.{}", target_field.name()),
                     )?;
                 }
@@ -234,14 +441,14 @@ impl DeltaTypeConverter {
                         "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
                     )));
                 };
-                Self::validate_cast_safety(
-                    source_key.data_type(),
-                    target_key.data_type(),
+                Self::validate_field_cast_safety(
+                    source_key.as_ref(),
+                    target_key.as_ref(),
                     &format!("{field_name}{{}}.key"),
                 )?;
-                return Self::validate_cast_safety(
-                    source_val.data_type(),
-                    target_val.data_type(),
+                return Self::validate_field_cast_safety(
+                    source_val.as_ref(),
+                    target_val.as_ref(),
                     &format!("{field_name}{{}}.value"),
                 );
             }
@@ -258,9 +465,9 @@ impl DeltaTypeConverter {
                     "Unsafe cast for field '{field_name}': cannot cast from '{from_type}' to '{to_type}'"
                 )));
             }
-            return Self::validate_cast_safety(
-                from_elem.data_type(),
-                to_elem.data_type(),
+            return Self::validate_field_cast_safety(
+                from_elem.as_ref(),
+                to_elem.as_ref(),
                 &format!("{field_name}[]"),
             );
         }
@@ -305,28 +512,21 @@ fn is_safe_primitive_cast(from_type: &DataType, to_type: &DataType) -> bool {
         (DataType::Int8, DataType::Int16 | DataType::Int32 | DataType::Int64)
         | (DataType::Int16, DataType::Int32 | DataType::Int64)
         | (DataType::Int32, DataType::Int64) => true,
-        // Unsigned integer widening and mapping to same-width or wider signed integers
-        // (matching Delta's Arrow unsigned-to-signed logical type mapping).
+        // Lossless unsigned integer widening to wider unsigned or strictly wider signed integers.
         (
             DataType::UInt8,
             DataType::UInt16
             | DataType::UInt32
             | DataType::UInt64
-            | DataType::Int8
             | DataType::Int16
             | DataType::Int32
             | DataType::Int64,
         )
         | (
             DataType::UInt16,
-            DataType::UInt32
-            | DataType::UInt64
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64,
+            DataType::UInt32 | DataType::UInt64 | DataType::Int32 | DataType::Int64,
         )
-        | (DataType::UInt32, DataType::UInt64 | DataType::Int32 | DataType::Int64)
-        | (DataType::UInt64, DataType::Int64) => true,
+        | (DataType::UInt32, DataType::UInt64 | DataType::Int64) => true,
         // Exact integer-to-float and float widening.
         (
             DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16,

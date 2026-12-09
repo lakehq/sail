@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
@@ -18,7 +19,10 @@ use object_store::multipart::MultipartStore;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreScheme};
 use sail_common::runtime::RuntimeHandle;
-use sail_common_datafusion::catalog::{canonical_storage_key, canonical_storage_scheme};
+use sail_common_datafusion::catalog::{
+    canonical_azure_authority, canonical_storage_key, canonical_storage_scheme,
+    is_path_style_https_cloud_host, normalize_public_azure_endpoint_host,
+};
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use tokio::runtime::Handle;
 use url::Url;
@@ -28,6 +32,7 @@ use crate::layers::lazy::LazyObjectStore;
 use crate::layers::logging::LoggingObjectStore;
 use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
+use crate::path_style_https::PathStyleCloudObjectStore;
 use crate::s3::get_s3_object_store;
 use crate::vended::{PrefixRoutingObjectStore, VendedObjectStores};
 
@@ -443,16 +448,26 @@ pub(crate) fn rewrite_url_scheme(url: &Url, target_scheme: &str) -> Option<Url> 
     Url::parse(&format!("{target_scheme}{rest}")).ok()
 }
 
-/// Rewrites storage URL scheme aliases into a scheme understood by `object_store`
-/// builders (`s3a`/`s3n` -> `s3`, `gcs` -> `gs`, `abfss` -> `abfs`,
-/// `wasb`/`wasbs` -> `abfs`). Returns `None` when the URL scheme already matches.
+/// Rewrites storage URL scheme aliases and Azure authorities into forms understood by
+/// `object_store` builders (`s3a`/`s3n` -> `s3`, `gcs` -> `gs`, `abfss`/`wasb`/`wasbs`/`az` ->
+/// `abfs` with canonicalized Azure `@<host>` authority). Returns `None` when `url` is already
+/// in canonical builder form.
 pub(crate) fn canonical_object_store_url(url: &Url) -> Option<Url> {
     let canonical = canonical_storage_scheme(url.scheme());
-    let target = match canonical.as_ref() {
-        "wasb" => "abfs",
-        other => other,
-    };
-    rewrite_url_scheme(url, target)
+    if canonical == "abfs" {
+        let canonical_auth = canonical_azure_authority(url);
+        let rest_after_authority = url
+            .as_str()
+            .strip_prefix(url.scheme())?
+            .strip_prefix("://")?
+            .strip_prefix(url.authority())?;
+        let rewritten = format!("abfs://{canonical_auth}{rest_after_authority}");
+        if rewritten == url.as_str() {
+            return None;
+        }
+        return Url::parse(&rewritten).ok();
+    }
+    rewrite_url_scheme(url, canonical.as_ref())
 }
 
 fn without_multipart(store: impl ObjectStore) -> StoreWithMultipart {
@@ -464,7 +479,7 @@ pub(crate) fn with_multipart(store: impl ObjectStore + MultipartStore) -> StoreW
     (store.clone(), Some(store))
 }
 
-fn lazy_s3_store(url: Url) -> StoreWithMultipart {
+pub(crate) fn lazy_s3_store(url: Url) -> StoreWithMultipart {
     let store = LazyObjectStore::new(move || {
         let url = url.clone();
         async move { get_s3_object_store(&url).await }
@@ -472,7 +487,7 @@ fn lazy_s3_store(url: Url) -> StoreWithMultipart {
     with_multipart(store)
 }
 
-fn lazy_azure_store(url: Url) -> StoreWithMultipart {
+pub(crate) fn lazy_azure_store(url: Url) -> StoreWithMultipart {
     let store = LazyObjectStore::new(move || {
         let url = url.clone();
         async move { get_azure_object_store(&url).await }
@@ -480,30 +495,12 @@ fn lazy_azure_store(url: Url) -> StoreWithMultipart {
     with_multipart(store)
 }
 
-fn lazy_gcs_store(url: Url) -> StoreWithMultipart {
+pub(crate) fn lazy_gcs_store(url: Url) -> StoreWithMultipart {
     let store = LazyObjectStore::new(move || {
         let url = url.clone();
         async move { get_gcs_object_store(&url).await }
     });
     with_multipart(store)
-}
-
-pub(crate) fn is_path_style_https_cloud_host(host: &str) -> bool {
-    host.ends_with("dfs.core.windows.net")
-        || host.ends_with("blob.core.windows.net")
-        || host.ends_with("dfs.fabric.microsoft.com")
-        || host.ends_with("blob.fabric.microsoft.com")
-        || host.ends_with("r2.cloudflarestorage.com")
-        || (host.ends_with("amazonaws.com")
-            && matches!(
-                host.split('.').collect::<Vec<_>>().as_slice(),
-                ["s3", "amazonaws", "com"] | ["s3", _, "amazonaws", "com"]
-            ))
-        || (host.ends_with("aliyuncs.com")
-            && matches!(
-                host.split('.').collect::<Vec<_>>().as_slice(),
-                ["s3", region, "aliyuncs", "com"] if region.starts_with("oss-")
-            ))
 }
 
 /// Strips query, fragment, and object-key path segments before calling
@@ -554,6 +551,16 @@ fn get_dynamic_object_store(url: &Url) -> object_store::Result<StoreWithMultipar
             without_multipart(HuggingFaceObjectStore::try_new()?)
         }
         "oss" => lazy_s3_store(url.clone()),
+        scheme
+            if matches!(scheme, "http" | "https")
+                && url.host_str().is_some_and(is_path_style_https_cloud_host) =>
+        {
+            let mut base_host_url = url.clone();
+            base_host_url.set_query(None);
+            base_host_url.set_fragment(None);
+            base_host_url.set_path("/");
+            with_multipart(PathStyleCloudObjectStore::new(base_host_url))
+        }
         _ if is_aliyun_oss_url(url) => lazy_s3_store(url.clone()),
         _ => {
             let normalized = canonical_object_store_url(url).unwrap_or_else(|| url.clone());
@@ -602,16 +609,80 @@ fn is_aliyun_oss_url(url: &Url) -> bool {
     )
 }
 
+/// Normalizes 4-label `http[s]://onelake.fabric.microsoft.com/...` and 5-label
+/// `http[s]://<acct>.onelake.fabric.microsoft.com/...` URLs into their `.dfs.fabric.microsoft.com`
+/// form expected by `object_store`'s [`MicrosoftAzureBuilder::with_url`], while leaving 6-label
+/// `{ws}.z??.onelake.fabric.microsoft.com` private-link and `.blob.core.windows.net` hosts
+/// untouched.
+pub(crate) fn normalize_azure_builder_url(url: &Url) -> Cow<'_, Url> {
+    if let Some(canonical) = canonical_object_store_url(url) {
+        return Cow::Owned(canonical);
+    }
+    if matches!(url.scheme(), "http" | "https")
+        && let Some(host) = url.host_str()
+    {
+        let lower = host.to_ascii_lowercase();
+        if lower == "onelake.fabric.microsoft.com"
+            || lower.ends_with(".onelake.fabric.microsoft.com")
+        {
+            let normalized = normalize_public_azure_endpoint_host(&lower);
+            if normalized != lower {
+                let mut rewritten = url.clone();
+                if rewritten.set_host(Some(&normalized)).is_ok() {
+                    return Cow::Owned(rewritten);
+                }
+            }
+        }
+    }
+    Cow::Borrowed(url)
+}
+
+/// Normalizes `gs://`, `gcs://`, `http[s]://storage.googleapis.com/<bucket>/...`, and
+/// `http[s]://<bucket>.storage.googleapis.com/...` URLs into `gs://<bucket>` form accepted
+/// by [`GoogleCloudStorageBuilder::with_url`].
+pub(crate) fn normalize_gcs_builder_url(url: &Url) -> object_store::Result<String> {
+    if matches!(url.scheme(), "http" | "https")
+        && let Some(host) = url.host_str()
+    {
+        let lower = host.to_ascii_lowercase();
+        if lower == "storage.googleapis.com" {
+            let bucket = url
+                .path_segments()
+                .into_iter()
+                .flatten()
+                .find(|s| !s.is_empty())
+                .ok_or_else(|| object_store::Error::Generic {
+                    store: "GCS",
+                    source: "storage.googleapis.com URL must include a bucket path segment".into(),
+                })?;
+            return Ok(format!("gs://{bucket}"));
+        }
+        if let Some(bucket) = host
+            .get(..host.len().saturating_sub(".storage.googleapis.com".len()))
+            .filter(|b| {
+                lower.ends_with(".storage.googleapis.com") && !b.is_empty() && !b.contains('.')
+            })
+        {
+            return Ok(format!("gs://{bucket}"));
+        }
+    }
+    Ok(canonical_object_store_url(url)
+        .unwrap_or_else(|| url.clone())
+        .to_string())
+}
+
 // The following implementations are basic for now just to get preliminary functionality.
 pub async fn get_azure_object_store(url: &Url) -> object_store::Result<MicrosoftAzure> {
+    let normalized = normalize_azure_builder_url(url);
     MicrosoftAzureBuilder::from_env()
-        .with_url(url.to_string())
+        .with_url(normalized.as_str())
         .build()
 }
 
 pub async fn get_gcs_object_store(url: &Url) -> object_store::Result<GoogleCloudStorage> {
+    let normalized = normalize_gcs_builder_url(url)?;
     GoogleCloudStorageBuilder::from_env()
-        .with_url(url.to_string())
+        .with_url(normalized)
         .build()
 }
 

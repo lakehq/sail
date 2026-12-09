@@ -140,6 +140,7 @@ pub(crate) async fn prepare(
                     partition_by: Some(identity_partition_fields(
                         old.metadata().partition_columns(),
                     )),
+                    comment: None,
                 },
                 publish: Box::pin(async { Ok(()) }),
                 post_commit: Box::pin(async {}),
@@ -205,6 +206,7 @@ pub(crate) async fn prepare(
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
         partition_by: Some(identity_partition_fields(metadata.partition_columns())),
+        comment: None,
     };
     let mut actions = vec![
         CommitAction::Protocol(protocol),

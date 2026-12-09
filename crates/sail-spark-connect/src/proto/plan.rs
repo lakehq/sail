@@ -193,9 +193,14 @@ impl TryFrom<RelType> for RelationNode {
                             unparsed_identifier,
                             options,
                         } = x;
-                        // The options come from a map, so sort them for a deterministic order.
-                        let mut options = options.into_iter().collect::<Vec<_>>();
-                        options.sort();
+                        // The options come from a protobuf map, so sort stably by key for a
+                        // deterministic order across distinct keys while preserving wire arrival
+                        // order for duplicate entries of the same key.
+                        let mut options = options
+                            .into_iter()
+                            .map(|e| (e.key, e.value))
+                            .collect::<Vec<_>>();
+                        options.sort_by(|a, b| a.0.cmp(&b.0));
                         spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
                             name: from_ast_object_name(parse_object_name(
                                 unparsed_identifier.as_str(),
@@ -231,9 +236,14 @@ impl TryFrom<RelType> for RelationNode {
                             .into_iter()
                             .map(|x| Ok(from_ast_expression(parse_expression(x.as_str())?)?))
                             .collect::<SparkResult<Vec<_>>>()?;
-                        // The options come from a map, so sort them for a deterministic order.
-                        let mut options = options.into_iter().collect::<Vec<_>>();
-                        options.sort();
+                        // The options come from a protobuf map, so sort stably by key for a
+                        // deterministic order across distinct keys while preserving wire arrival
+                        // order for duplicate entries of the same key.
+                        let mut options = options
+                            .into_iter()
+                            .map(|e| (e.key, e.value))
+                            .collect::<Vec<_>>();
+                        options.sort_by(|a, b| a.0.cmp(&b.0));
                         spec::ReadType::DataSource(Box::new(spec::ReadDataSource {
                             format,
                             schema,
@@ -1513,7 +1523,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                         bucket_by: None,
                         cluster_by: vec![],
                         mode: spec::CreateTableMode::Create,
-                        options: options.into_iter().collect(),
+                        options: options.into_iter().map(|e| (e.key, e.value)).collect(),
                         properties: vec![],
                     },
                 })
@@ -1527,7 +1537,8 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     schema,
                     options,
                 } = x;
-                let options: Vec<(String, String)> = options.into_iter().collect();
+                let options: Vec<(String, String)> =
+                    options.into_iter().map(|e| (e.key, e.value)).collect();
                 let schema = schema.required("create external table schema")?;
                 let schema: spec::DataType = schema.try_into()?;
                 let schema = schema.into_schema(DEFAULT_FIELD_NAME, true);
@@ -1738,7 +1749,7 @@ impl TryFrom<WriteOperation> for spec::Write {
             }
             None => None,
         };
-        let options = options.into_iter().collect();
+        let options = options.into_iter().map(|e| (e.key, e.value)).collect();
         // Spark Connect 4.1 may omit `save_type` for DataFrameWriter.save() with no path.
         // Represent this as an explicit sink destination instead of an implicit empty path.
         let save_type = match save_type {
@@ -1803,8 +1814,11 @@ impl TryFrom<WriteOperationV2> for spec::WriteTo {
             .map(|x| x.try_into())
             .collect::<SparkResult<_>>()?;
         let clustering_columns = clustering_columns.into_iter().map(|x| x.into()).collect();
-        let options = options.into_iter().collect();
-        let table_properties = table_properties.into_iter().collect();
+        let options = options.into_iter().map(|e| (e.key, e.value)).collect();
+        let table_properties = table_properties
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect();
         let mode = Mode::try_from(mode).required("write operation v2 mode")?;
         let overwrite_condition = overwrite_condition.map(|x| x.try_into()).transpose()?;
         let mode = match (mode, overwrite_condition) {
@@ -2096,7 +2110,7 @@ impl TryFrom<WriteStreamOperationStart> for spec::CommandNode {
             sink_destination,
         } = start;
         let input = input.required("input relation")?.try_into()?;
-        let options = options.into_iter().collect();
+        let options = options.into_iter().map(|e| (e.key, e.value)).collect();
         let partitioning_column_names = partitioning_column_names
             .into_iter()
             .map(|x| x.into())
@@ -2173,7 +2187,7 @@ mod tests {
 
     #[test]
     fn test_named_table_read_options_are_sorted() -> SparkResult<()> {
-        use sc::read::{NamedTable, ReadType};
+        use sc::read::{NamedTable, ReadType, named_table};
         use sc::relation;
 
         let pairs = |items: &[(&str, &str)]| {
@@ -2190,6 +2204,7 @@ mod tests {
                     unparsed_identifier: "t".to_string(),
                     options: pairs(&[("c", "3"), ("a", "1"), ("b", "2")])
                         .into_iter()
+                        .map(|(key, value)| named_table::OptionsEntry { key, value })
                         .collect(),
                 })),
             })),
@@ -2203,7 +2218,8 @@ mod tests {
         else {
             return Err(SparkError::internal("expected a named table read"));
         };
-        // The options come from a map, so their order must not depend on its iteration order.
+        // The options come from a map, so distinct keys sort deterministically by key while
+        // duplicate keys preserve wire arrival order.
         assert_eq!(table.options, pairs(&[("a", "1"), ("b", "2"), ("c", "3")]));
         Ok(())
     }

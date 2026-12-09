@@ -297,25 +297,27 @@ impl ProtocolChecker {
             || protocol.supports_reader_writer_feature(&TableFeature::VariantTypePreview)
     }
 
+    pub fn supports_variant_shredding(&self, protocol: &Protocol) -> bool {
+        protocol.min_reader_version() >= 3
+            && protocol.min_writer_version() >= 7
+            && protocol
+                .reader_features()
+                .unwrap_or(&[])
+                .iter()
+                .any(TableFeature::is_variant_shredding_feature)
+            && protocol
+                .writer_features()
+                .unwrap_or(&[])
+                .iter()
+                .any(TableFeature::is_variant_shredding_feature)
+    }
+
     pub fn check_can_write_variant_shredding_to_protocol(
         &self,
         protocol: &Protocol,
         variant_shredding_enabled: bool,
     ) -> Result<(), TransactionError> {
-        if variant_shredding_enabled
-            && !(protocol.min_reader_version() >= 3
-                && protocol.min_writer_version() >= 7
-                && protocol
-                    .reader_features()
-                    .unwrap_or(&[])
-                    .iter()
-                    .any(TableFeature::is_variant_shredding_feature)
-                && protocol
-                    .writer_features()
-                    .unwrap_or(&[])
-                    .iter()
-                    .any(TableFeature::is_variant_shredding_feature))
-        {
+        if variant_shredding_enabled && !self.supports_variant_shredding(protocol) {
             return Err(TransactionError::TableFeaturesRequired(
                 TableFeature::VariantShredding,
             ));

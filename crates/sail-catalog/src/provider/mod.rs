@@ -65,6 +65,15 @@ pub trait CatalogProvider: Send + Sync {
         database.clone()
     }
 
+    /// Returns the canonical namespace prefix for [`Self::list_databases`].
+    ///
+    /// Providers where `list_databases(None)` and `list_databases(Some(&[default_catalog]))`
+    /// inspect the same underlying catalog namespace override this so database-list caches
+    /// share a single canonical key.
+    fn canonical_list_databases_prefix(&self, prefix: Option<&Namespace>) -> Option<Namespace> {
+        prefix.cloned()
+    }
+
     /// Whether each session has its own catalog of this name, with its own tables, as
     /// for a catalog that keeps its tables in the memory of the session. A catalog of
     /// the same name in another session is otherwise the same catalog.

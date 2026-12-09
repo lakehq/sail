@@ -114,6 +114,12 @@ pub enum TransactionError {
     #[error("Table features must be specified, please specify: {}", .0.as_str())]
     TableFeaturesRequired(TableFeature),
 
+    #[error("[DELTA_TABLE_ALREADY_EXISTS] Table or path already exists at {0}")]
+    TableAlreadyExists(String),
+
+    #[error("Table creation ignored because target table already exists")]
+    CreationIgnored,
+
     #[error("Transaction failed: {msg}")]
     LogStoreError {
         msg: String,

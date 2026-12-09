@@ -191,12 +191,14 @@ impl ScalarUDFImpl for ArrayFromValues {
             .iter()
             .map(|source| {
                 if source.is_null()
-                    && matches!(
+                    && (matches!(
                         new_type,
                         DataType::FixedSizeBinary(16)
                             | DataType::Interval(arrow::datatypes::IntervalUnit::YearMonth)
                             | DataType::Duration(arrow::datatypes::TimeUnit::Microsecond)
-                    )
+                    ) || sail_common_datafusion::variant::is_marked_variant_storage_type(
+                        &new_type,
+                    ))
                 {
                     DataType::Null
                 } else {

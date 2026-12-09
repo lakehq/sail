@@ -53,7 +53,12 @@ def unity_container(
 ) -> Generator[DockerContainer, None, None]:
     """Start a Unity Catalog container with its embedded H2 backend."""
     tmp_dir = tmp_path_factory.mktemp(f"unity_{unity_server.id}")
-    server_config = "server.env=dev\nserver.authorization=disable\nserver.managed-table.enabled=true\n"
+    server_config = (
+        "server.env=dev\n"
+        "server.authorization=disable\n"
+        "server.managed-table.enabled=true\n"
+        "server.managed-table.uniform-iceberg-v2.allow-missing-dv=true\n"
+    )
     server_path = tmp_dir / "server.properties"
     server_path.write_text(server_config)
 

@@ -10,7 +10,7 @@ use datafusion_common::{Result as DataFusionResult, plan_datafusion_err};
 use object_store::ObjectStore;
 use object_store::multipart::MultipartStore;
 use sail_common_datafusion::catalog::{
-    StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_scheme,
+    StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_key,
 };
 use url::Url;
 
@@ -37,9 +37,8 @@ pub(super) struct StoreMap {
 
 impl StoreMap {
     pub(super) fn get_by_url(&self, location: &Url) -> Option<&Arc<PrefixRoutingObjectStore>> {
-        let scheme = canonical_storage_scheme(location.scheme());
-        let authority = location.authority();
-        self.by_scheme.get(scheme.as_ref())?.get(authority)
+        let (scheme, authority) = canonical_storage_key(location);
+        self.by_scheme.get(scheme.as_str())?.get(authority.as_str())
     }
 
     pub(super) fn get(&self, key: &StoreKey) -> Option<&Arc<PrefixRoutingObjectStore>> {

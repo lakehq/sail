@@ -6,7 +6,7 @@ use sail_common::spec;
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
 use crate::resolver::command::write::{WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget};
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::state::{PlanResolverState, ident_eq_ci};
 
 impl PlanResolver<'_> {
     /// Resolves the write operation for the Spark DataFrameWriter v1 API.
@@ -29,8 +29,8 @@ impl PlanResolver<'_> {
             options,
         } = write;
 
-        let replace_where = options.iter().find_map(|(k, v)| {
-            if k.eq_ignore_ascii_case("replaceWhere") || k.eq_ignore_ascii_case("replace_where") {
+        let replace_where = options.iter().rev().find_map(|(k, v)| {
+            if ident_eq_ci(k, "replaceWhere") || ident_eq_ci(k, "replace_where") {
                 Some(v.clone())
             } else {
                 None

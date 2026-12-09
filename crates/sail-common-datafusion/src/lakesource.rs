@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,7 +12,11 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion_common::{Result, not_impl_err};
 
 use crate::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
-use crate::catalog::{CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext};
+use crate::catalog::{
+    CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext, TableColumnStatus,
+    TableKind, TableStatus,
+};
+use crate::column_features::ColumnFeatures;
 use crate::datasource::{
     DataSource, DeleteInfo, MergeInfo, OptionLayer, RowLevelTarget, SourceInfo, UpdateInfo,
 };
@@ -26,6 +30,9 @@ pub struct LakeSourceMetadata {
     pub properties: Vec<(String, String)>,
     /// Authoritative partitioning when available, including `Some(vec![])` for unpartitioned tables.
     pub partition_by: Option<Vec<CatalogPartitionField>>,
+    /// `None` = keep existing catalog comment; `Some(None)` = table has no comment;
+    /// `Some(Some(s))` = authoritative table comment from storage log (including `Some(Some(""))`).
+    pub comment: Option<Option<String>>,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -132,8 +139,342 @@ pub struct LakeSourceCreateTableResult {
     /// Authoritative schema and partitioning when registering an existing table.
     pub schema: Option<SchemaRef>,
     pub partition_by: Option<Vec<CatalogPartitionField>>,
+    pub comment: Option<Option<String>>,
     /// The first version of the Delta log created for a table that the catalog staged.
     pub created_metadata: Option<DeltaCreatedVersion>,
+}
+
+fn is_internal_storage_column_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "delta.columnMapping.id"
+            | "delta.columnMapping.physicalName"
+            | "delta.columnMapping.nested.ids"
+            | "parquet.field.id"
+            | "parquet.field.nested.ids"
+            | "PARQUET:field_id"
+    )
+}
+
+fn preserve_declared_timestamp_timezone(
+    existing: &DataType,
+    inferred: &DataType,
+    case_sensitive: bool,
+) -> DataType {
+    use sail_common::utils::string::spark_case_insensitive_name_key;
+
+    if crate::variant::is_marked_variant_storage_type(existing)
+        || crate::variant::is_marked_variant_storage_type(inferred)
+    {
+        return inferred.clone();
+    }
+    match (existing, inferred) {
+        (DataType::Timestamp(u1, Some(declared_tz)), DataType::Timestamp(u2, Some(_)))
+            if u1 == u2 =>
+        {
+            DataType::Timestamp(*u2, Some(Arc::clone(declared_tz)))
+        }
+        (DataType::Struct(old_fields), DataType::Struct(new_fields)) => {
+            let mut exact_old: HashMap<&str, Vec<usize>> = HashMap::with_capacity(old_fields.len());
+            let mut ci_old: HashMap<String, Vec<usize>> = if case_sensitive {
+                HashMap::new()
+            } else {
+                HashMap::with_capacity(old_fields.len())
+            };
+            for (idx, of) in old_fields.iter().enumerate() {
+                exact_old.entry(of.name().as_str()).or_default().push(idx);
+                if !case_sensitive {
+                    ci_old
+                        .entry(spark_case_insensitive_name_key(of.name()))
+                        .or_default()
+                        .push(idx);
+                }
+            }
+            let mut matched_old: HashSet<usize> = HashSet::with_capacity(old_fields.len());
+            let fields = new_fields
+                .iter()
+                .map(|nf| {
+                    if crate::variant::is_variant_storage_field(nf) {
+                        return Arc::clone(nf);
+                    }
+                    let matched_idx = exact_old
+                        .get(nf.name().as_str())
+                        .and_then(|indices| {
+                            indices
+                                .iter()
+                                .copied()
+                                .find(|idx| !matched_old.contains(idx))
+                        })
+                        .or_else(|| {
+                            if case_sensitive {
+                                None
+                            } else {
+                                ci_old
+                                    .get(&spark_case_insensitive_name_key(nf.name()))
+                                    .and_then(|indices| {
+                                        indices
+                                            .iter()
+                                            .copied()
+                                            .find(|idx| !matched_old.contains(idx))
+                                    })
+                            }
+                        });
+                    if let Some(idx) = matched_idx
+                        && let Some(of) = old_fields.get(idx)
+                    {
+                        matched_old.insert(idx);
+                        let dt = preserve_declared_timestamp_timezone(
+                            of.data_type(),
+                            nf.data_type(),
+                            case_sensitive,
+                        );
+                        Arc::new(nf.as_ref().clone().with_data_type(dt))
+                    } else {
+                        Arc::clone(nf)
+                    }
+                })
+                .collect::<Vec<_>>();
+            DataType::Struct(fields.into())
+        }
+        (
+            DataType::List(old_e)
+            | DataType::LargeList(old_e)
+            | DataType::FixedSizeList(old_e, _)
+            | DataType::ListView(old_e)
+            | DataType::LargeListView(old_e),
+            DataType::List(new_e),
+        ) if !crate::variant::is_variant_storage_field(new_e) => {
+            let dt = preserve_declared_timestamp_timezone(
+                old_e.data_type(),
+                new_e.data_type(),
+                case_sensitive,
+            );
+            DataType::List(Arc::new(new_e.as_ref().clone().with_data_type(dt)))
+        }
+        (
+            DataType::List(old_e)
+            | DataType::LargeList(old_e)
+            | DataType::FixedSizeList(old_e, _)
+            | DataType::ListView(old_e)
+            | DataType::LargeListView(old_e),
+            DataType::LargeList(new_e),
+        ) if !crate::variant::is_variant_storage_field(new_e) => {
+            let dt = preserve_declared_timestamp_timezone(
+                old_e.data_type(),
+                new_e.data_type(),
+                case_sensitive,
+            );
+            DataType::LargeList(Arc::new(new_e.as_ref().clone().with_data_type(dt)))
+        }
+        (
+            DataType::List(old_e)
+            | DataType::LargeList(old_e)
+            | DataType::FixedSizeList(old_e, _)
+            | DataType::ListView(old_e)
+            | DataType::LargeListView(old_e),
+            DataType::FixedSizeList(new_e, size),
+        ) if !crate::variant::is_variant_storage_field(new_e) => {
+            let dt = preserve_declared_timestamp_timezone(
+                old_e.data_type(),
+                new_e.data_type(),
+                case_sensitive,
+            );
+            DataType::FixedSizeList(Arc::new(new_e.as_ref().clone().with_data_type(dt)), *size)
+        }
+        (DataType::Map(old_entries, _), DataType::Map(new_entries, sorted)) => {
+            if let (DataType::Struct(old_kv), DataType::Struct(new_kv)) =
+                (old_entries.data_type(), new_entries.data_type())
+                && let ([ok, ov], [nk, nv]) = (old_kv.as_ref(), new_kv.as_ref())
+            {
+                let k_dt = if crate::variant::is_variant_storage_field(nk) {
+                    nk.data_type().clone()
+                } else {
+                    preserve_declared_timestamp_timezone(
+                        ok.data_type(),
+                        nk.data_type(),
+                        case_sensitive,
+                    )
+                };
+                let v_dt = if crate::variant::is_variant_storage_field(nv) {
+                    nv.data_type().clone()
+                } else {
+                    preserve_declared_timestamp_timezone(
+                        ov.data_type(),
+                        nv.data_type(),
+                        case_sensitive,
+                    )
+                };
+                let updated_kv = vec![
+                    Arc::new(nk.as_ref().clone().with_data_type(k_dt)),
+                    Arc::new(nv.as_ref().clone().with_data_type(v_dt)),
+                ];
+                DataType::Map(
+                    Arc::new(
+                        new_entries
+                            .as_ref()
+                            .clone()
+                            .with_data_type(DataType::Struct(updated_kv.into())),
+                    ),
+                    *sorted,
+                )
+            } else {
+                inferred.clone()
+            }
+        }
+        _ => inferred.clone(),
+    }
+}
+
+pub fn apply_lake_source_metadata_to_table_status(
+    status: &mut TableStatus,
+    metadata: LakeSourceMetadata,
+    refresh_properties: bool,
+    case_sensitive: bool,
+) {
+    use sail_common::utils::string::spark_case_insensitive_name_key;
+
+    let TableKind::Table {
+        columns,
+        comment,
+        partition_by,
+        properties,
+        ..
+    } = &mut status.kind
+    else {
+        return;
+    };
+
+    if let Some(inferred_partitions) = metadata.partition_by {
+        *partition_by = inferred_partitions;
+    }
+
+    let partition_exact: HashSet<&str> = partition_by.iter().map(|p| p.column.as_str()).collect();
+    let partition_ci: HashSet<String> = if case_sensitive {
+        HashSet::new()
+    } else {
+        partition_by
+            .iter()
+            .map(|p| spark_case_insensitive_name_key(&p.column))
+            .collect()
+    };
+    let old_columns = std::mem::take(columns);
+    let mut exact_old: HashMap<&str, Vec<usize>> = HashMap::with_capacity(old_columns.len());
+    let mut ci_old: HashMap<String, Vec<usize>> = if case_sensitive {
+        HashMap::new()
+    } else {
+        HashMap::with_capacity(old_columns.len())
+    };
+    for (idx, col) in old_columns.iter().enumerate() {
+        exact_old.entry(col.name.as_str()).or_default().push(idx);
+        if !case_sensitive {
+            ci_old
+                .entry(spark_case_insensitive_name_key(&col.name))
+                .or_default()
+                .push(idx);
+        }
+    }
+    let mut matched_old: HashSet<usize> = HashSet::with_capacity(old_columns.len());
+
+    let has_authoritative_table_comment = metadata.comment.is_some();
+    *columns = metadata
+        .schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let matched_idx = exact_old
+                .get(field.name().as_str())
+                .and_then(|indices| {
+                    indices
+                        .iter()
+                        .copied()
+                        .find(|idx| !matched_old.contains(idx))
+                })
+                .or_else(|| {
+                    if case_sensitive {
+                        None
+                    } else {
+                        ci_old
+                            .get(&spark_case_insensitive_name_key(field.name()))
+                            .and_then(|indices| {
+                                indices
+                                    .iter()
+                                    .copied()
+                                    .find(|idx| !matched_old.contains(idx))
+                            })
+                    }
+                });
+            let existing = matched_idx.and_then(|idx| {
+                let col = old_columns.get(idx)?;
+                matched_old.insert(idx);
+                Some(col)
+            });
+            let features = ColumnFeatures::from_field(field.as_ref());
+            let filtered_metadata: BTreeMap<String, String> = field
+                .metadata()
+                .iter()
+                .filter(|(k, _)| !is_internal_storage_column_metadata_key(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let data_type = match existing {
+                Some(prev) if !crate::variant::is_variant_storage_field(field.as_ref()) => {
+                    preserve_declared_timestamp_timezone(
+                        &prev.data_type,
+                        field.data_type(),
+                        case_sensitive,
+                    )
+                }
+                _ => field.data_type().clone(),
+            };
+            let col_comment = features
+                .comment()
+                .or_else(|| field.metadata().get("doc").cloned())
+                .or_else(|| {
+                    if !has_authoritative_table_comment {
+                        existing.and_then(|c| c.comment.clone())
+                    } else {
+                        None
+                    }
+                });
+            let is_partition = partition_exact.contains(field.name().as_str())
+                || (!case_sensitive
+                    && partition_ci.contains(&spark_case_insensitive_name_key(field.name())));
+            TableColumnStatus {
+                metadata: filtered_metadata,
+                name: field.name().clone(),
+                data_type,
+                nullable: field.is_nullable(),
+                comment: col_comment,
+                default: features.current_default(),
+                generated_always_as: features.generation_expression(),
+                identity: features.identity(),
+                is_partition,
+                is_bucket: existing.is_some_and(|c| c.is_bucket),
+                is_cluster: existing.is_some_and(|c| c.is_cluster),
+            }
+        })
+        .collect();
+
+    if let Some(authoritative_comment) = metadata.comment {
+        *comment = authoritative_comment;
+    }
+
+    if refresh_properties {
+        let authoritative_lower: HashSet<String> = metadata
+            .properties
+            .iter()
+            .map(|(k, _)| k.to_lowercase())
+            .collect();
+        let retained_options: Vec<(String, String)> = properties
+            .iter()
+            .filter(|(k, _)| {
+                k.starts_with("option.") && !authoritative_lower.contains(&k.to_lowercase())
+            })
+            .cloned()
+            .collect();
+        let mut updated_properties = metadata.properties;
+        updated_properties.extend(retained_options);
+        *properties = updated_properties;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -265,6 +606,7 @@ pub trait LakeSource: DataSource {
             schema: self.infer_schema(ctx, info).await?,
             properties: vec![],
             partition_by: None,
+            comment: None,
         })
     }
 

@@ -4,21 +4,28 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, StringArray, StructArray, UInt32Array, new_null_array,
+    Array, ArrayRef, Float16Array, Float32Array, Float64Array, StringArray, StructArray,
+    UInt32Array, new_null_array,
 };
 use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{
     DataType as ArrowDataType, Field, FieldRef, Fields, Schema as ArrowSchema,
     SchemaRef as ArrowSchemaRef,
 };
-use datafusion::arrow::json::LineDelimitedWriter;
+use datafusion::arrow::error::ArrowError;
+use datafusion::arrow::json::writer::{Encoder, EncoderFactory, LineDelimited, NullableEncoder};
+use datafusion::arrow::json::{EncoderOptions, WriterBuilder};
 use datafusion::arrow::record_batch::RecordBatch;
 
 use crate::schema::effective_column_mapping_mode;
 use crate::snapshot::materialize::{
     parse_partition_values_array, partition_struct_type, stats_arrow_schema,
 };
-use crate::spec::fields::{FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_STATS_PARSED};
+use crate::spec::fields::{
+    FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_STATS_PARSED, STATS_FIELD_MAX_VALUES,
+    STATS_FIELD_MIN_VALUES,
+};
+use crate::spec::statistics::is_binary_like_arrow_type;
 use crate::spec::{
     ColumnMappingMode, DeltaError as DeltaTableError, DeltaResult, DomainMetadata, Metadata,
     Protocol, StructType, TableProperties, add_struct_type, clustering_columns,
@@ -398,7 +405,207 @@ pub(crate) fn coalesce_stats_json_from_stats_parsed(
     }
 }
 
+fn strip_binary_fields_from_struct(struct_array: &StructArray) -> DeltaResult<Option<StructArray>> {
+    let mut kept_fields = Vec::with_capacity(struct_array.fields().len());
+    let mut kept_cols = Vec::with_capacity(struct_array.columns().len());
+    for (field, column) in struct_array.fields().iter().zip(struct_array.columns()) {
+        if is_binary_like_arrow_type(field.data_type()) {
+            continue;
+        }
+        if matches!(field.data_type(), ArrowDataType::Struct(_)) {
+            let nested = column
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| {
+                    DeltaTableError::schema(format!(
+                        "stats_parsed nested field '{}' must be a StructArray",
+                        field.name()
+                    ))
+                })?;
+            if let Some(stripped) = strip_binary_fields_from_struct(nested)? {
+                let updated_field = Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(stripped.data_type().clone()),
+                );
+                kept_fields.push(updated_field);
+                kept_cols.push(Arc::new(stripped) as ArrayRef);
+            }
+        } else {
+            kept_fields.push(Arc::clone(field));
+            kept_cols.push(Arc::clone(column));
+        }
+    }
+    if kept_fields.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(StructArray::try_new_with_length(
+        Fields::from(kept_fields),
+        kept_cols,
+        struct_array.nulls().cloned(),
+        struct_array.len(),
+    )?))
+}
+
+fn strip_binary_value_bounds_from_stats_parsed(
+    stats_parsed: &StructArray,
+) -> DeltaResult<StructArray> {
+    let mut top_fields = Vec::with_capacity(stats_parsed.fields().len());
+    let mut top_cols = Vec::with_capacity(stats_parsed.columns().len());
+    for (field, column) in stats_parsed.fields().iter().zip(stats_parsed.columns()) {
+        if (field.name() == STATS_FIELD_MIN_VALUES || field.name() == STATS_FIELD_MAX_VALUES)
+            && matches!(field.data_type(), ArrowDataType::Struct(_))
+        {
+            let bounds_struct = column
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| {
+                    DeltaTableError::schema(format!(
+                        "stats_parsed.{} must be a StructArray",
+                        field.name()
+                    ))
+                })?;
+            if let Some(stripped) = strip_binary_fields_from_struct(bounds_struct)? {
+                let updated_field = Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(stripped.data_type().clone()),
+                );
+                top_fields.push(updated_field);
+                top_cols.push(Arc::new(stripped) as ArrayRef);
+            }
+        } else {
+            top_fields.push(Arc::clone(field));
+            top_cols.push(Arc::clone(column));
+        }
+    }
+    Ok(StructArray::try_new_with_length(
+        Fields::from(top_fields),
+        top_cols,
+        stats_parsed.nulls().cloned(),
+        stats_parsed.len(),
+    )?)
+}
+
+fn encode_delta_f32(value: f32, out: &mut Vec<u8>) {
+    if value.is_nan() {
+        out.extend_from_slice(b"\"NaN\"");
+    } else if value.is_infinite() {
+        if value.is_sign_positive() {
+            out.extend_from_slice(b"\"Infinity\"");
+        } else {
+            out.extend_from_slice(b"\"-Infinity\"");
+        }
+    } else {
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        let _ = serde_json::to_writer(out, &normalized);
+    }
+}
+
+fn encode_delta_f64(value: f64, out: &mut Vec<u8>) {
+    if value.is_nan() {
+        out.extend_from_slice(b"\"NaN\"");
+    } else if value.is_infinite() {
+        if value.is_sign_positive() {
+            out.extend_from_slice(b"\"Infinity\"");
+        } else {
+            out.extend_from_slice(b"\"-Infinity\"");
+        }
+    } else {
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        let _ = serde_json::to_writer(out, &normalized);
+    }
+}
+
+struct DeltaFloat16Encoder<'a> {
+    array: &'a Float16Array,
+}
+
+impl Encoder for DeltaFloat16Encoder<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        if idx < self.array.len() {
+            encode_delta_f32(self.array.value(idx).to_f32(), out);
+        }
+    }
+}
+
+struct DeltaFloat32Encoder<'a> {
+    array: &'a Float32Array,
+}
+
+impl Encoder for DeltaFloat32Encoder<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        if idx < self.array.len() {
+            encode_delta_f32(self.array.value(idx), out);
+        }
+    }
+}
+
+struct DeltaFloat64Encoder<'a> {
+    array: &'a Float64Array,
+}
+
+impl Encoder for DeltaFloat64Encoder<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        if idx < self.array.len() {
+            encode_delta_f64(self.array.value(idx), out);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DeltaStatsFloatEncoderFactory;
+
+impl EncoderFactory for DeltaStatsFloatEncoderFactory {
+    fn make_default_encoder<'a>(
+        &self,
+        _field: &'a FieldRef,
+        array: &'a dyn Array,
+        _options: &'a EncoderOptions,
+    ) -> Result<Option<NullableEncoder<'a>>, ArrowError> {
+        match array.data_type() {
+            ArrowDataType::Float16 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Float16Array>()
+                    .ok_or_else(|| ArrowError::JsonError("expected Float16Array".to_string()))?;
+                let nulls = arr.nulls().cloned();
+                Ok(Some(NullableEncoder::new(
+                    Box::new(DeltaFloat16Encoder { array: arr }),
+                    nulls,
+                )))
+            }
+            ArrowDataType::Float32 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .ok_or_else(|| ArrowError::JsonError("expected Float32Array".to_string()))?;
+                let nulls = arr.nulls().cloned();
+                Ok(Some(NullableEncoder::new(
+                    Box::new(DeltaFloat32Encoder { array: arr }),
+                    nulls,
+                )))
+            }
+            ArrowDataType::Float64 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| ArrowError::JsonError("expected Float64Array".to_string()))?;
+                let nulls = arr.nulls().cloned();
+                Ok(Some(NullableEncoder::new(
+                    Box::new(DeltaFloat64Encoder { array: arr }),
+                    nulls,
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 fn stats_parsed_to_json_array(stats_parsed: &StructArray) -> DeltaResult<ArrayRef> {
+    let stats_parsed = strip_binary_value_bounds_from_stats_parsed(stats_parsed)?;
     if stats_parsed.fields().is_empty() {
         return Ok(Arc::new(StringArray::from(
             (0..stats_parsed.len())
@@ -412,7 +619,9 @@ fn stats_parsed_to_json_array(stats_parsed: &StructArray) -> DeltaResult<ArrayRe
     )?;
     let mut buffer = Vec::new();
     {
-        let mut writer = LineDelimitedWriter::new(&mut buffer);
+        let mut writer = WriterBuilder::new()
+            .with_encoder_factory(Arc::new(DeltaStatsFloatEncoderFactory))
+            .build::<_, LineDelimited>(&mut buffer);
         writer.write(&batch).map_err(DeltaTableError::generic_err)?;
         writer.finish().map_err(DeltaTableError::generic_err)?;
     }

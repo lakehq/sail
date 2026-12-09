@@ -17,7 +17,7 @@ use sail_catalog::provider::{
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, DatabaseStatus, TableColumnStatus, TableKind, TableReplacement,
-    TableStatus, alter_column_default, alter_column_type,
+    TableStatus, alter_column_default, alter_column_type_with_case_sensitivity,
 };
 use sail_common_datafusion::column_features::ColumnFeatures;
 use tokio::sync::RwLock;
@@ -247,8 +247,10 @@ impl MemoryCatalogProvider {
                     } => {
                         *partition_by = updated;
                         for column in columns.iter_mut() {
-                            column.is_partition =
-                                partition_by.iter().any(|field| field.column == column.name);
+                            let col_lower = column.name.to_lowercase();
+                            column.is_partition = partition_by
+                                .iter()
+                                .any(|field| field.column.to_lowercase() == col_lower);
                         }
                         Ok(())
                     }
@@ -285,7 +287,12 @@ impl MemoryCatalogProvider {
                                 && let [old] = path.as_slice()
                             {
                                 for partition in partition_by.iter_mut() {
-                                    if partition.column.eq_ignore_ascii_case(old) {
+                                    let matches_old = if case_sensitive {
+                                        partition.column == *old
+                                    } else {
+                                        partition.column.to_lowercase() == old.to_lowercase()
+                                    };
+                                    if matches_old {
                                         partition.column = name.clone();
                                     }
                                 }
@@ -300,9 +307,10 @@ impl MemoryCatalogProvider {
                             .map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
                         }
                         for column in columns.iter_mut() {
-                            column.is_partition = partition_by.iter().any(|partition| {
-                                partition.column.eq_ignore_ascii_case(&column.name)
-                            });
+                            let col_lower = column.name.to_lowercase();
+                            column.is_partition = partition_by
+                                .iter()
+                                .any(|partition| partition.column.to_lowercase() == col_lower);
                         }
                         Ok(())
                     }
@@ -345,8 +353,15 @@ impl MemoryCatalogProvider {
                         name,
                         data_type,
                         metadata,
-                        ..
-                    } => alter_column_type(columns, &name, data_type, metadata).map_err(|e| {
+                        case_sensitive,
+                    } => alter_column_type_with_case_sensitivity(
+                        columns,
+                        &name,
+                        data_type,
+                        metadata,
+                        case_sensitive,
+                    )
+                    .map_err(|e| {
                         CatalogError::InvalidArgument(format!(
                             "failed to alter column type for '{}': {e}",
                             name.join(".")
@@ -577,12 +592,13 @@ impl CatalogProvider for MemoryCatalogProvider {
                     generated_always_as,
                     identity,
                 } = x;
+                let name_lower = name.to_lowercase();
                 let is_partition = partition_by
                     .iter()
-                    .any(|x| x.column.eq_ignore_ascii_case(&name));
+                    .any(|x| x.column.to_lowercase() == name_lower);
                 let is_bucket = bucket_by
                     .as_ref()
-                    .is_some_and(|b| b.columns.iter().any(|x| x.eq_ignore_ascii_case(&name)));
+                    .is_some_and(|b| b.columns.iter().any(|x| x.to_lowercase() == name_lower));
                 TableColumnStatus {
                     metadata,
                     name,

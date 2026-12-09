@@ -534,3 +534,403 @@ Feature: Delta Lake Checkpoint stats_parsed and partitionValues_parsed
         | stats_parsed.nullCount.mp   | 1     |
         | stats_parsed.nullCount.var  | 1     |
         | stats_parsed.nullCount.missing | null |
+
+  Rule: Binary data columns omit minValues and maxValues while preserving nullCount and exact filtering
+
+    Scenario: Top-level and nested struct BINARY columns omit value bounds across struct-only checkpoints
+      Given variable location for temporary directory delta_cp_stats_binary_bounds
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_binary_bounds_struct
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_binary_bounds_meta
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_binary_bounds_struct (
+          id INT,
+          bin BINARY,
+          nested STRUCT<a: INT, b: BINARY>
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.checkpointInterval' = '1',
+          'delta.checkpoint.writeStatsAsStruct' = 'true',
+          'delta.checkpoint.writeStatsAsJson' = 'false'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_binary_bounds_struct VALUES
+          (1, X'0102', named_struct('a', 10, 'b', X'AABB')),
+          (2, CAST(NULL AS BINARY), named_struct('a', 20, 'b', X'CCDD'))
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_binary_bounds_struct VALUES
+          (3, X'FFFF', named_struct('a', 30, 'b', CAST(NULL AS BINARY)))
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_binary_bounds_meta
+        USING DELTA
+        LOCATION {{ location.sql }}
+        OPTIONS (metadataAsDataRead 'true')
+        """
+      Then checkpoint parquet file 00000000000000000001.checkpoint.parquet in location contains add fields
+        | path                              | value |
+        | stats_parsed.numRecords           | 2     |
+        | stats_parsed.minValues.id         | 1     |
+        | stats_parsed.maxValues.id         | 2     |
+        | stats_parsed.minValues.bin        | null  |
+        | stats_parsed.maxValues.bin        | null  |
+        | stats_parsed.nullCount.bin        | 1     |
+        | stats_parsed.minValues.nested.a   | 10    |
+        | stats_parsed.maxValues.nested.a   | 20    |
+        | stats_parsed.minValues.nested.b   | null  |
+        | stats_parsed.maxValues.nested.b   | null  |
+        | stats_parsed.nullCount.nested.b   | 0     |
+      When query
+        """
+        SELECT id, hex(bin) AS hbin, nested.a AS na, COALESCE(hex(nested.b), 'NULL_HEX') AS nb
+        FROM delta_cp_stats_binary_bounds_struct
+        WHERE bin IS NOT NULL
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | hbin | na | nb       |
+        | 1  | 0102 | 10 | AABB     |
+        | 3  | FFFF | 30 | NULL_HEX |
+      When query
+        """
+        SELECT id, hex(bin) AS hbin
+        FROM delta_cp_stats_binary_bounds_struct
+        WHERE bin > X'0102'
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | hbin |
+        | 3  | FFFF |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_binary_bounds_meta
+        WHERE bin IS NULL
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 2  |
+      When query
+        """
+        SELECT id, hex(nested.b) AS nb
+        FROM delta_cp_stats_binary_bounds_struct
+        WHERE nested = named_struct('a', 10, 'b', X'AABB')
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | nb   |
+        | 1  | AABB |
+      When query
+        """
+        SELECT COUNT(*) AS total_rows, COUNT(bin) AS non_null_bin
+        FROM delta_cp_stats_binary_bounds_meta
+        """
+      Then query result
+        | total_rows | non_null_bin |
+        | 3          | 2            |
+
+  Rule: Floating-point NaN, Infinity, -Infinity, and -0.0 bounds survive checkpoints, pruning, and metadata aggregates
+
+    Scenario: Mixed finite and NaN files, non-finite extremes, -0.0, and all-null float files return exact results on both read paths
+      Given variable location for temporary directory delta_cp_stats_floats
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_floats_default
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_floats_meta
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_floats_default (
+          id INT,
+          d DOUBLE,
+          f FLOAT
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.checkpointInterval' = '1',
+          'delta.checkpoint.writeStatsAsStruct' = 'true',
+          'delta.checkpoint.writeStatsAsJson' = 'false'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_floats_default VALUES
+          (1, CAST(1.0 AS DOUBLE), CAST(1.0 AS FLOAT)),
+          (2, CAST(2.0 AS DOUBLE), CAST(2.0 AS FLOAT)),
+          (3, CAST('NaN' AS DOUBLE), CAST('NaN' AS FLOAT))
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_floats_default VALUES
+          (4, CAST('-Infinity' AS DOUBLE), CAST('-Infinity' AS FLOAT)),
+          (5, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+          (6, CAST('Infinity' AS DOUBLE), CAST('Infinity' AS FLOAT))
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_floats_default VALUES
+          (7, CAST(NULL AS DOUBLE), CAST(NULL AS FLOAT))
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_floats_default VALUES
+          (8, CAST(10.0 AS DOUBLE), CAST(10.0 AS FLOAT)),
+          (9, CAST(20.0 AS DOUBLE), CAST(20.0 AS FLOAT))
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_floats_meta
+        USING DELTA
+        LOCATION {{ location.sql }}
+        OPTIONS (metadataAsDataRead 'true')
+        """
+      Then checkpoint parquet file 00000000000000000001.checkpoint.parquet in location contains add fields
+        | path                      | value |
+        | stats_parsed.numRecords   | 3     |
+        | stats_parsed.minValues.d  | 1.0   |
+        | stats_parsed.nullCount.d  | 0     |
+      When query
+        """
+        SELECT
+          id,
+          CASE
+            WHEN isnan(d) THEN 'NaN'
+            WHEN d = CAST('Infinity' AS DOUBLE) THEN 'Infinity'
+            WHEN d = CAST('-Infinity' AS DOUBLE) THEN '-Infinity'
+            ELSE CAST(d AS STRING)
+          END AS ds
+        FROM delta_cp_stats_floats_default
+        WHERE d > CAST(100.0 AS DOUBLE)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | ds       |
+        | 3  | NaN      |
+        | 6  | Infinity |
+      When query
+        """
+        SELECT
+          id,
+          CASE
+            WHEN isnan(d) THEN 'NaN'
+            WHEN d = CAST('Infinity' AS DOUBLE) THEN 'Infinity'
+            WHEN d = CAST('-Infinity' AS DOUBLE) THEN '-Infinity'
+            ELSE CAST(d AS STRING)
+          END AS ds
+        FROM delta_cp_stats_floats_meta
+        WHERE d > CAST(100.0 AS DOUBLE)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | ds       |
+        | 3  | NaN      |
+        | 6  | Infinity |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_floats_default
+        WHERE d = CAST('NaN' AS DOUBLE)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 3  |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_floats_meta
+        WHERE f = CAST('NaN' AS FLOAT)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 3  |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_floats_default
+        WHERE d = CAST(0.0 AS DOUBLE)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 5  |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_floats_meta
+        WHERE d = CAST('-0.0' AS DOUBLE)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 5  |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_floats_meta
+        WHERE d = CAST('-Infinity' AS DOUBLE)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 4  |
+      When query
+        """
+        SELECT
+          CASE
+            WHEN MIN(d) = CAST('-Infinity' AS DOUBLE) THEN '-Infinity'
+            ELSE CAST(MIN(d) AS STRING)
+          END AS min_d,
+          CASE
+            WHEN isnan(MAX(d)) THEN 'NaN'
+            ELSE CAST(MAX(d) AS STRING)
+          END AS max_d,
+          COUNT(d) AS cnt_d
+        FROM delta_cp_stats_floats_default
+        """
+      Then query result
+        | min_d     | max_d | cnt_d |
+        | -Infinity | NaN   | 8     |
+
+    Scenario: All-null float files omit minValues and maxValues without fabricating NaN
+      Given variable location for temporary directory delta_cp_stats_all_null_floats
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_all_null_floats_test
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_all_null_floats_test (
+          id INT,
+          d DOUBLE
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.checkpointInterval' = '1',
+          'delta.checkpoint.writeStatsAsStruct' = 'true',
+          'delta.checkpoint.writeStatsAsJson' = 'false'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_all_null_floats_test VALUES
+          (1, CAST(NULL AS DOUBLE)),
+          (2, CAST(NULL AS DOUBLE))
+        """
+      Then checkpoint parquet file 00000000000000000001.checkpoint.parquet in location contains add fields
+        | path                     | value |
+        | stats_parsed.numRecords  | 2     |
+        | stats_parsed.minValues.d | null  |
+        | stats_parsed.maxValues.d | null  |
+        | stats_parsed.nullCount.d | 2     |
+      When query
+        """
+        SELECT MIN(d) AS min_d, MAX(d) AS max_d, COUNT(d) AS cnt_d
+        FROM delta_cp_stats_all_null_floats_test
+        """
+      Then query result
+        | min_d | max_d | cnt_d |
+        | NULL  | NULL  | 0     |
+
+  Rule: Special-character partition column names and empty-string partition values round-trip cleanly
+
+    Scenario: Special characters in partition column names and empty, null, and default-marker values remain distinct
+      Given variable location for temporary directory delta_cp_stats_part_escape
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_cp_stats_part_escape_test
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_cp_stats_part_escape_test (
+          id INT,
+          `p#1/2:3` STRING
+        )
+        USING DELTA
+        PARTITIONED BY (`p#1/2:3`)
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.checkpointInterval' = '1',
+          'delta.checkpoint.writeStatsAsStruct' = 'true'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_cp_stats_part_escape_test VALUES
+          (1, ''),
+          (2, CAST(NULL AS STRING)),
+          (3, '__HIVE_DEFAULT_PARTITION__'),
+          (4, 'a/b=c%20#1')
+        """
+      When query
+        """
+        SELECT id, CONCAT('[', COALESCE(`p#1/2:3`, '<NULL>'), ']') AS p_display
+        FROM delta_cp_stats_part_escape_test
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | p_display                    |
+        | 1  | [<NULL>]                     |
+        | 2  | [<NULL>]                     |
+        | 3  | [__HIVE_DEFAULT_PARTITION__] |
+        | 4  | [a/b=c%20#1]                 |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_part_escape_test
+        WHERE `p#1/2:3` = ''
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_part_escape_test
+        WHERE `p#1/2:3` IS NULL
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 1  |
+        | 2  |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_part_escape_test
+        WHERE `p#1/2:3` = '__HIVE_DEFAULT_PARTITION__'
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 3  |
+      When query
+        """
+        SELECT id
+        FROM delta_cp_stats_part_escape_test
+        WHERE `p#1/2:3` = 'a/b=c%20#1'
+        ORDER BY id
+        """
+      Then query result ordered
+        | id |
+        | 4  |

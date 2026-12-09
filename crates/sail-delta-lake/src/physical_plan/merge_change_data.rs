@@ -9,9 +9,11 @@ use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result};
+use sail_common_datafusion::array::record_batch::{StructFieldMatchMode, cast_field_recursively};
 use sail_common_datafusion::datasource::{OPERATION_COLUMN, RowLevelOperationType};
 
 use super::writer_exec::change_data_schema;
+use crate::schema::find_arrow_field_ignore_case;
 
 /// Expand accepted postimages once. The same arrays feed both main data and CDC output.
 /// Preimages were packed before postimage expressions and identity allocation were evaluated.
@@ -82,20 +84,29 @@ pub(super) fn split_merge_change_data(
         } else {
             None
         };
+        let selected_schema = selected.schema();
         let mut arrays = table_schema
             .fields()
             .iter()
             .map(|field| {
-                let column = match preimage {
-                    Some(preimage) => preimage.column_by_name(field.name()),
-                    None => selected.column_by_name(field.name()),
-                };
-                column.cloned().ok_or_else(|| {
+                let (column, source_field) = match preimage {
+                    Some(preimage) => find_arrow_field_ignore_case(preimage.fields(), field.name())
+                        .map(|(idx, f)| (preimage.column(idx), f.as_ref())),
+                    None => find_arrow_field_ignore_case(selected_schema.fields(), field.name())
+                        .map(|(idx, f)| (selected.column(idx), f.as_ref())),
+                }
+                .ok_or_else(|| {
                     DataFusionError::Internal(format!(
                         "missing MERGE change column {}",
                         field.name()
                     ))
-                })
+                })?;
+                cast_field_recursively(
+                    column,
+                    Some(source_field),
+                    field.as_ref(),
+                    StructFieldMatchMode::CaseInsensitiveName,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         arrays.push(Arc::new(StringArray::from_iter_values(

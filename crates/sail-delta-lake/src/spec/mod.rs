@@ -64,6 +64,7 @@ pub use protocol::{Protocol, TableFeature};
 pub use schema::{
     ArrayType, ColumnMappingMode, ColumnMetadataKey, ColumnName, DataType, DecimalType, MapType,
     MetadataValue, PrimitiveType, Schema, StructField, StructType,
+    validate_non_empty_physical_write_schema, validate_void_placement,
 };
 pub(crate) use statistics::parse_stats_json_array;
 pub use statistics::{

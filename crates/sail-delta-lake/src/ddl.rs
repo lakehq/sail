@@ -9,8 +9,13 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
 use crate::delta_log::{LogStoreRef, StorageConfig};
+use crate::schema::{
+    DependentMutation, delta_col_eq, validate_no_dependent_expressions,
+    validate_no_duplicate_fields_arrow, validate_no_duplicate_fields_delta,
+    validate_unmapped_delta_names,
+};
 use crate::snapshot::{DeltaSnapshot, DeltaSnapshotConfig};
-use crate::spec::{CommitAction, DeltaOperation};
+use crate::spec::{CommitAction, DeltaOperation, validate_void_placement};
 use crate::table::{
     DeltaTable, create_logstore_with_object_store, is_catalog_managed_commit, open_catalog_table,
     open_table_error, resolved_delta_catalog_context,
@@ -137,6 +142,8 @@ pub(crate) async fn replace_columns(
     {
         return plan_err!("REPLACE COLUMNS is not supported for Delta identity columns");
     }
+    validate_no_duplicate_fields_arrow(requested)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
     let current = StructType::try_from(snapshot.schema())?;
     let arrow = Schema::try_from(&current)?;
     let mut drops = Vec::new();
@@ -151,35 +158,48 @@ pub(crate) async fn replace_columns(
     else {
         return plan_err!("Invalid replacement schema");
     };
-    if snapshot.effective_column_mapping_mode() == ColumnMappingMode::None {
-        validate_unmapped_names(&fields)?;
-    }
-    for partition in snapshot.metadata().partition_columns() {
-        if !fields.iter().any(|f| f.name() == partition) {
+    let mut updated_partitions = snapshot.metadata().partition_columns().clone();
+    for partition in &mut updated_partitions {
+        let Some(matched) = fields.iter().find(|f| {
+            f.name() == partition || (!case_sensitive && delta_col_eq(f.name(), partition))
+        }) else {
             return plan_err!("Cannot drop a partition column");
-        }
+        };
+        *partition = matched.name().clone();
     }
-    if !drops.is_empty()
-        && (snapshot
-            .metadata()
-            .configuration()
-            .keys()
-            .any(|key| key.starts_with("delta.constraints."))
-            || arrow.fields().iter().any(|f| {
-                ColumnFeatures::from_field(f)
-                    .generation_expression()
-                    .is_some()
-            }))
-    {
-        return plan_err!(
-            "Cannot drop columns while CHECK constraints or generated columns depend on the schema"
-        );
+    for drop_path in &drops {
+        validate_no_dependent_expressions(
+            &current,
+            snapshot.metadata().configuration(),
+            drop_path,
+            DependentMutation::Drop,
+            &drops,
+        )
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
     }
     let updated = Schema::new(fields);
-    let candidate =
-        preserve_schema_metadata(&current, &StructType::try_from(&updated)?, updated.fields())?;
+    let updated_struct = StructType::try_from(&updated)?;
+    validate_no_duplicate_fields_delta(&updated_struct)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    validate_void_placement(&updated_struct).map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    if snapshot.effective_column_mapping_mode() == ColumnMappingMode::None {
+        validate_unmapped_delta_names(&updated_struct)
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    }
+    let candidate = preserve_schema_metadata(&current, &updated_struct, updated.fields())?;
     let type_changes = collect_type_changes(&current, &candidate)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    for (struct_path, change) in &type_changes {
+        let full_path = [struct_path.as_slice(), change.field_path.as_slice()].concat();
+        validate_no_dependent_expressions(
+            &current,
+            snapshot.metadata().configuration(),
+            &full_path,
+            DependentMutation::DdlTypeChange,
+            &drops,
+        )
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    }
     if !type_changes.is_empty() {
         if !snapshot.table_properties().enable_type_widening()
             || !protocol_can_write_type_widening(snapshot.protocol())
@@ -211,6 +231,7 @@ pub(crate) async fn replace_columns(
         snapshot.effective_column_mapping_mode(),
     )
     .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    metadata = metadata.with_partition_columns(updated_partitions);
     let mut properties = Vec::new();
     const STATS: &str = "delta.dataSkippingStatsColumns";
     let changes = drops
@@ -278,6 +299,8 @@ fn replace_delta_type(
     drops: &mut Vec<Vec<String>>,
 ) -> Result<datafusion::arrow::datatypes::DataType> {
     use datafusion::arrow::datatypes::{DataType, FieldRef};
+    use sail_common_datafusion::variant::is_variant_storage_field;
+
     fn field(
         old: &FieldRef,
         new: &FieldRef,
@@ -290,14 +313,23 @@ fn replace_delta_type(
         if old.is_nullable() && !new.is_nullable() {
             return plan_err!("Cannot tighten nullability of '{}'", path.join("."));
         }
-        let ty = replace_delta_type(
-            old.data_type(),
-            new.data_type(),
-            path,
-            mapping,
-            case_sensitive,
-            drops,
-        )?;
+        let old_var = is_variant_storage_field(old.as_ref());
+        let new_var = is_variant_storage_field(new.as_ref());
+        if old_var != new_var {
+            return plan_err!("Cannot change the structure of column '{}'", path.join("."));
+        }
+        let ty = if old_var {
+            old.data_type().clone()
+        } else {
+            replace_delta_type(
+                old.data_type(),
+                new.data_type(),
+                path,
+                mapping,
+                case_sensitive,
+                drops,
+            )?
+        };
         let mut updated = old.as_ref().clone().with_data_type(ty);
         if !collection {
             updated = updated.with_nullable(new.is_nullable());
@@ -308,9 +340,15 @@ fn replace_delta_type(
         Ok(Arc::new(updated))
     }
     match (current, target) {
+        (DataType::Dictionary(_, old_val), _) => {
+            replace_delta_type(old_val, target, path, mapping, case_sensitive, drops)
+        }
+        (_, DataType::Dictionary(_, new_val)) => {
+            replace_delta_type(current, new_val, path, mapping, case_sensitive, drops)
+        }
         (DataType::Struct(old), DataType::Struct(new)) => {
             let matches = |left: &str, right: &str| {
-                left == right || (!case_sensitive && left.eq_ignore_ascii_case(right))
+                left == right || (!case_sensitive && delta_col_eq(left, right))
             };
             let removed = old
                 .iter()
@@ -342,19 +380,28 @@ fn replace_delta_type(
                     if let Some(old) = old.iter().find(|old| matches(old.name(), new.name())) {
                         field(old, new, &nested, mapping, case_sensitive, drops, false)
                     } else {
-                        if !new.is_nullable() {
-                            return plan_err!(
-                                "Cannot add a required column to an existing Delta table"
-                            );
-                        }
-                        reject_nested_required_fields(new.data_type())?;
-                        Ok(new.clone())
+                        let candidate_new = sail_common_datafusion::variant::with_variant_extension_if_marked_storage(
+                            new.as_ref().clone(),
+                        );
+                        reject_required_added_field(&candidate_new)?;
+                        Ok(Arc::new(candidate_new))
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(DataType::Struct(fields.into()))
         }
-        (DataType::List(old), DataType::List(new)) => {
+        (
+            DataType::List(old)
+            | DataType::LargeList(old)
+            | DataType::FixedSizeList(old, _)
+            | DataType::ListView(old)
+            | DataType::LargeListView(old),
+            DataType::List(new)
+            | DataType::LargeList(new)
+            | DataType::FixedSizeList(new, _)
+            | DataType::ListView(new)
+            | DataType::LargeListView(new),
+        ) => {
             let mut nested = path.to_vec();
             nested.push("element".into());
             Ok(DataType::List(field(
@@ -373,13 +420,24 @@ fn replace_delta_type(
             else {
                 return plan_err!("Invalid map schema");
             };
-            let fields = old_fields
-                .iter()
-                .zip(new_fields)
-                .map(|(old, new)| {
+            let ([old_k, old_v], [new_k, new_v]) = (old_fields.as_ref(), new_fields.as_ref())
+            else {
+                return plan_err!("Invalid map schema");
+            };
+            let fields = [(0usize, old_k, new_k), (1usize, old_v, new_v)]
+                .into_iter()
+                .map(|(idx, old_entry, new_entry)| {
                     let mut nested = path.to_vec();
-                    nested.push(if old.name() == "keys" { "key" } else { "value" }.into());
-                    field(old, new, &nested, mapping, case_sensitive, drops, true)
+                    nested.push(if idx == 0 { "key" } else { "value" }.into());
+                    field(
+                        old_entry,
+                        new_entry,
+                        &nested,
+                        mapping,
+                        case_sensitive,
+                        drops,
+                        true,
+                    )
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(DataType::Map(
@@ -418,6 +476,13 @@ pub(crate) async fn alter_columns(
     }
     let current = StructType::try_from(snapshot.schema())?;
     let mut partitions = snapshot.metadata().partition_columns().clone();
+    let co_dropped_paths: Vec<Vec<String>> = changes
+        .iter()
+        .filter_map(|c| match c {
+            ColumnChange::Drop { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
     for change in changes {
         if matches!(
             change,
@@ -428,8 +493,32 @@ pub(crate) async fn alter_columns(
                 "Delta does not support changing comments or nullability of collection elements"
             );
         }
-        if let ColumnChange::Add { data_type, .. } = change {
-            reject_nested_required_fields(data_type)?;
+        if let ColumnChange::Add {
+            path,
+            data_type,
+            nullable,
+            metadata,
+            ..
+        } = change
+        {
+            let raw_field = datafusion::arrow::datatypes::Field::new(
+                path.last().map(String::as_str).unwrap_or(""),
+                data_type.clone(),
+                *nullable,
+            )
+            .with_metadata(
+                metadata
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<std::collections::HashMap<_, _>>(),
+            );
+            let added_field =
+                sail_common_datafusion::variant::with_variant_extension_if_marked_storage(
+                    raw_field,
+                );
+            validate_no_duplicate_fields_arrow(&Schema::new(vec![added_field.clone()]))
+                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+            reject_required_added_field(&added_field)?;
         }
         if matches!(
             change,
@@ -438,26 +527,22 @@ pub(crate) async fn alter_columns(
             if snapshot.effective_column_mapping_mode() == ColumnMappingMode::None {
                 return plan_err!("Delta RENAME/DROP COLUMN requires column mapping");
             }
-            // Dependencies must be rewritten or removed before their columns can change.
-            if snapshot
-                .metadata()
-                .configuration()
-                .keys()
-                .any(|key| key.starts_with("delta.constraints."))
-                || snapshot.schema().fields().iter().any(|field| {
-                    sail_common_datafusion::column_features::ColumnFeatures::from_field(field)
-                        .generation_expression()
-                        .is_some()
-                })
-            {
-                return plan_err!(
-                    "Cannot rename or drop columns while CHECK constraints or generated columns depend on the schema"
-                );
-            }
+            let mutation = match change {
+                ColumnChange::Drop { .. } => DependentMutation::Drop,
+                _ => DependentMutation::Rename,
+            };
+            validate_no_dependent_expressions(
+                &current,
+                snapshot.metadata().configuration(),
+                change.path(),
+                mutation,
+                &co_dropped_paths,
+            )
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
             if let [name] = change.path()
                 && let Some(index) = partitions
                     .iter()
-                    .position(|p| p == name || (!case_sensitive && p.eq_ignore_ascii_case(name)))
+                    .position(|p| p == name || (!case_sensitive && delta_col_eq(p, name)))
             {
                 match change {
                     ColumnChange::Rename { name, .. } => partitions[index] = name.clone(),
@@ -473,13 +558,19 @@ pub(crate) async fn alter_columns(
     let updated =
         sail_common_datafusion::column_change::alter_schema(&arrow, changes, case_sensitive)?;
     // Delta requires case-insensitively unique names regardless of session resolution.
-    sail_common_datafusion::column_change::validate_field_names(updated.fields(), false)?;
+    validate_no_duplicate_fields_arrow(&updated)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    let updated_struct = StructType::try_from(&updated)?;
+    validate_no_duplicate_fields_delta(&updated_struct)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    validate_void_placement(&updated_struct).map_err(|e| DataFusionError::Plan(e.to_string()))?;
     if snapshot.effective_column_mapping_mode() == ColumnMappingMode::None {
-        validate_unmapped_names(updated.fields())?;
+        validate_unmapped_delta_names(&updated_struct)
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
     }
     let (candidate, metadata) = crate::schema::manager::evolve_schema(
         &current,
-        &StructType::try_from(&updated)?,
+        &updated_struct,
         snapshot.metadata(),
         snapshot.effective_column_mapping_mode(),
     )
@@ -607,14 +698,16 @@ fn update_statistics_columns(
                 || !column
                     .iter()
                     .zip(path)
-                    .all(|(a, b)| a == b || (!case_sensitive && a.eq_ignore_ascii_case(b)))
+                    .all(|(a, b)| a == b || (!case_sensitive && delta_col_eq(a, b)))
             {
                 return true;
             }
             match change {
                 ColumnChange::Rename { name, .. } => {
-                    column[path.len() - 1] = name.clone();
-                    changed = true;
+                    if let Some(slot) = column.get_mut(path.len().saturating_sub(1)) {
+                        *slot = name.clone();
+                        changed = true;
+                    }
                     true
                 }
                 ColumnChange::Drop { .. } => {
@@ -641,21 +734,35 @@ fn update_statistics_columns(
 
 fn is_collection_slot(fields: &datafusion::arrow::datatypes::Fields, path: &[String]) -> bool {
     use datafusion::arrow::datatypes::DataType;
+    use sail_common_datafusion::variant::is_variant_storage_field;
+
     let mut ty = DataType::Struct(fields.clone());
     for (i, name) in path.iter().enumerate() {
+        while let DataType::Dictionary(_, inner) = ty {
+            ty = (*inner).clone();
+        }
         ty = match ty {
             DataType::Struct(fields) => {
-                let Some(field) = fields.iter().find(|f| f.name().eq_ignore_ascii_case(name))
-                else {
+                let Some(field) = fields.iter().find(|f| delta_col_eq(f.name(), name)) else {
                     return false;
                 };
+                if is_variant_storage_field(field.as_ref()) {
+                    return false;
+                }
                 field.data_type().clone()
             }
-            DataType::List(field) | DataType::LargeList(field)
-                if name.eq_ignore_ascii_case("element") =>
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _)
+            | DataType::ListView(field)
+            | DataType::LargeListView(field)
+                if delta_col_eq(name, "element") =>
             {
                 if i + 1 == path.len() {
                     return true;
+                }
+                if is_variant_storage_field(field.as_ref()) {
+                    return false;
                 }
                 field.data_type().clone()
             }
@@ -663,17 +770,23 @@ fn is_collection_slot(fields: &datafusion::arrow::datatypes::Fields, path: &[Str
                 let DataType::Struct(fields) = entries.data_type() else {
                     return false;
                 };
-                let index = if name.eq_ignore_ascii_case("key") {
-                    0
-                } else if name.eq_ignore_ascii_case("value") {
-                    1
+                let [k_field, v_field] = fields.as_ref() else {
+                    return false;
+                };
+                let target_entry = if delta_col_eq(name, "key") {
+                    k_field
+                } else if delta_col_eq(name, "value") {
+                    v_field
                 } else {
                     return false;
                 };
                 if i + 1 == path.len() {
                     return true;
                 }
-                fields[index].data_type().clone()
+                if is_variant_storage_field(target_entry.as_ref()) {
+                    return false;
+                }
+                target_entry.data_type().clone()
             }
             _ => return false,
         };
@@ -681,54 +794,54 @@ fn is_collection_slot(fields: &datafusion::arrow::datatypes::Fields, path: &[Str
     false
 }
 
-fn reject_nested_required_fields(ty: &datafusion::arrow::datatypes::DataType) -> Result<()> {
-    use datafusion::arrow::datatypes::DataType;
-    match ty {
-        DataType::Struct(fields) => {
-            for field in fields {
-                if !field.is_nullable() {
-                    return plan_err!("Cannot add a required column to an existing Delta table");
-                }
-                reject_nested_required_fields(field.data_type())?;
-            }
-        }
-        DataType::List(field) | DataType::LargeList(field) => {
-            reject_nested_required_fields(field.data_type())?
-        }
-        DataType::Map(field, _) => {
-            if let DataType::Struct(fields) = field.data_type() {
-                for field in fields {
-                    reject_nested_required_fields(field.data_type())?;
-                }
-            }
-        }
-        _ => {}
+fn reject_required_added_field(field: &datafusion::arrow::datatypes::Field) -> Result<()> {
+    if !field.is_nullable() {
+        return plan_err!("Cannot add a required column to an existing Delta table");
     }
-    Ok(())
+    reject_required_children_of_field(field)
 }
 
-fn validate_unmapped_names(fields: &datafusion::arrow::datatypes::Fields) -> Result<()> {
+fn reject_required_children_of_field(field: &datafusion::arrow::datatypes::Field) -> Result<()> {
     use datafusion::arrow::datatypes::DataType;
-    fn nested(ty: &DataType) -> Result<()> {
-        match ty {
-            DataType::Struct(fields) => validate_unmapped_names(fields),
-            DataType::List(field) | DataType::LargeList(field) | DataType::Map(field, _) => {
-                nested(field.data_type())
-            }
-            _ => Ok(()),
-        }
+    use sail_common_datafusion::variant::is_variant_storage_field;
+
+    if is_variant_storage_field(field) {
+        return Ok(());
     }
-    for field in fields {
-        if field
-            .name()
-            .contains([' ', ',', ';', '{', '}', '(', ')', '\n', '\t', '='])
-        {
-            return plan_err!(
-                "Invalid Delta column name '{}'; enable column mapping to use special characters",
-                field.name()
-            );
+    match field.data_type() {
+        DataType::Struct(fields) => {
+            for child in fields {
+                reject_required_added_field(child.as_ref())?;
+            }
         }
-        nested(field.data_type())?;
+        DataType::List(elem)
+        | DataType::LargeList(elem)
+        | DataType::FixedSizeList(elem, _)
+        | DataType::ListView(elem)
+        | DataType::LargeListView(elem) => {
+            reject_required_added_field(elem.as_ref())?;
+        }
+        DataType::Map(entries, _) => {
+            let DataType::Struct(kv) = entries.data_type() else {
+                return plan_err!("Invalid map schema");
+            };
+            let [key_field, val_field] = kv.as_ref() else {
+                return plan_err!("Invalid map schema");
+            };
+            reject_required_children_of_field(key_field.as_ref())?;
+            reject_required_added_field(val_field.as_ref())?;
+        }
+        DataType::Dictionary(_, val) => {
+            let synth = field.clone().with_data_type((**val).clone());
+            reject_required_children_of_field(&synth)?;
+        }
+        DataType::RunEndEncoded(_, val) => {
+            reject_required_children_of_field(val.as_ref())?;
+        }
+        DataType::Union(_, _) => {
+            return plan_err!("Invalid data type for Delta Lake: {}", field.data_type());
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -825,7 +938,7 @@ fn preserve_schema_metadata(
                 if let Some(id) = id {
                     old.get_config_value(&ColumnMetadataKey::ColumnMappingId) == Some(id)
                 } else {
-                    old.name() == field.name()
+                    delta_col_eq(old.name(), field.name())
                 }
             });
             let mut field = field.clone();
@@ -839,11 +952,13 @@ fn preserve_schema_metadata(
             } else {
                 field.metadata.remove("comment");
             }
-            preserve_type_metadata(
-                old.map(|f| f.data_type()),
-                &mut field.data_type,
-                arrow.data_type(),
-            )?;
+            if !sail_common_datafusion::variant::is_variant_storage_field(arrow.as_ref()) {
+                preserve_type_metadata(
+                    old.map(|f| f.data_type()),
+                    &mut field.data_type,
+                    arrow.data_type(),
+                )?;
+            }
             Ok(field)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -859,6 +974,10 @@ fn preserve_type_metadata(
 
     use crate::spec::{DataType, StructType};
     match (target, arrow) {
+        (DataType::Variant(_), _) => {}
+        (target, ArrowType::Dictionary(_, val)) => {
+            preserve_type_metadata(current, target, val)?;
+        }
         (DataType::Struct(target), ArrowType::Struct(fields)) => {
             let empty =
                 StructType::try_new(vec![]).map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -868,23 +987,39 @@ fn preserve_type_metadata(
             };
             **target = preserve_schema_metadata(current, target, fields)?;
         }
-        (DataType::Array(target), ArrowType::List(element) | ArrowType::LargeList(element)) => {
-            let current = match current {
-                Some(DataType::Array(value)) => Some(value.element_type()),
-                _ => None,
-            };
-            preserve_type_metadata(current, &mut target.element_type, element.data_type())?;
+        (
+            DataType::Array(target),
+            ArrowType::List(element)
+            | ArrowType::LargeList(element)
+            | ArrowType::FixedSizeList(element, _)
+            | ArrowType::ListView(element)
+            | ArrowType::LargeListView(element),
+        ) => {
+            if !sail_common_datafusion::variant::is_variant_storage_field(element.as_ref()) {
+                let current = match current {
+                    Some(DataType::Array(value)) => Some(value.element_type()),
+                    _ => None,
+                };
+                preserve_type_metadata(current, &mut target.element_type, element.data_type())?;
+            }
         }
         (DataType::Map(target), ArrowType::Map(entries, _)) => {
             let ArrowType::Struct(fields) = entries.data_type() else {
+                return plan_err!("Invalid map schema");
+            };
+            let [k_field, v_field] = fields.as_ref() else {
                 return plan_err!("Invalid map schema");
             };
             let (key, value) = match current {
                 Some(DataType::Map(value)) => (Some(value.key_type()), Some(value.value_type())),
                 _ => (None, None),
             };
-            preserve_type_metadata(key, &mut target.key_type, fields[0].data_type())?;
-            preserve_type_metadata(value, &mut target.value_type, fields[1].data_type())?;
+            if !sail_common_datafusion::variant::is_variant_storage_field(k_field.as_ref()) {
+                preserve_type_metadata(key, &mut target.key_type, k_field.data_type())?;
+            }
+            if !sail_common_datafusion::variant::is_variant_storage_field(v_field.as_ref()) {
+                preserve_type_metadata(value, &mut target.value_type, v_field.data_type())?;
+            }
         }
         _ => {}
     }

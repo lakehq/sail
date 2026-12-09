@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion_common::arrow::datatypes::DataType;
+use datafusion_common::arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, ScalarUDF, lit};
 use sail_catalog::manager::CatalogManager;
@@ -13,13 +13,16 @@ use sail_common_datafusion::datasource::{DataSourceRegistry, UpdateAssignment, U
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::RowLevelOperation;
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
-use sail_logical_plan::row_level::{StructFieldAlignment, align_row_level_value};
+use sail_logical_plan::row_level::{
+    StructFieldAlignment, align_row_level_field_value, row_level_carrier_field,
+};
 
 use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::state::{PlanResolverState, ident_eq};
 
 enum UpdateAssignmentValue {
     Expression(spec::Expr),
@@ -53,8 +56,10 @@ fn rebuild_update_struct(
             };
             let child_assignments = assignments
                 .iter()
-                .filter(|(path, _)| path.first() == Some(field.name()))
-                .map(|(path, value)| (path[1..].to_vec(), value.clone()))
+                .filter_map(|(path, value)| {
+                    let (first, rest) = path.split_first()?;
+                    (first == field.name()).then(|| (rest.to_vec(), value.clone()))
+                })
                 .collect::<Vec<_>>();
             Ok((
                 field.name().clone(),
@@ -142,7 +147,7 @@ impl PlanResolver<'_> {
             let column_key = if self.config.case_sensitive {
                 column.clone()
             } else {
-                column.to_ascii_lowercase()
+                column.to_lowercase()
             };
             if !seen_columns.insert(column_key) {
                 return Err(PlanError::invalid(format!(
@@ -154,13 +159,7 @@ impl PlanResolver<'_> {
                 .await?;
             let target_index = resolved_target_field_names
                 .iter()
-                .position(|name| {
-                    if self.config.case_sensitive {
-                        name == &column
-                    } else {
-                        name.eq_ignore_ascii_case(&column)
-                    }
-                })
+                .position(|name| ident_eq(name, &column, self.config.case_sensitive))
                 .ok_or_else(|| {
                     PlanError::invalid(format!("Cannot resolve UPDATE target column `{column}`"))
                 })?;
@@ -202,15 +201,21 @@ impl PlanResolver<'_> {
                         "[NO_DEFAULT_COLUMN_VALUE_AVAILABLE] Can't determine the default value for `{column}` since it is not nullable and it has no default value."
                     )));
                 } else {
-                    lit(ScalarValue::try_from(target_field.data_type())?)
+                    lit(ScalarValue::try_new_null(
+                        row_level_carrier_field(target_field.as_ref()).data_type(),
+                    )?)
                 };
             }
-            let write_type = value.get_type(&input_schema)?;
-            self.validate_store_assignment_type(&write_type, target_field.data_type(), &column)?;
-            value = align_row_level_value(
+            let (_, write_field) = value.to_field(&input_schema)?;
+            self.validate_store_assignment_field(
+                write_field.as_ref(),
+                target_field.as_ref(),
+                &column,
+            )?;
+            value = align_row_level_field_value(
                 value,
-                &write_type,
-                target_field.data_type(),
+                Some(write_field.as_ref()),
+                target_field.as_ref(),
                 self.config.case_sensitive,
                 StructFieldAlignment::Exact,
                 &self.config.session_timezone_label(),
@@ -300,13 +305,8 @@ impl PlanResolver<'_> {
         input_schema: &DFSchemaRef,
         resolved_target_field_names: &[String],
     ) -> PlanResult<Vec<(spec::ObjectName, UpdateAssignmentValue)>> {
-        let names_equal = |left: &str, right: &str| {
-            if self.config.case_sensitive {
-                left == right
-            } else {
-                left.eq_ignore_ascii_case(right)
-            }
-        };
+        let names_equal =
+            |left: &str, right: &str| ident_eq(left, right, self.config.case_sensitive);
         let mut paths = Vec::<Vec<String>>::new();
         let mut grouped = Vec::<(String, DataType, Vec<(Vec<String>, spec::Expr)>)>::new();
 
@@ -316,25 +316,30 @@ impl PlanResolver<'_> {
                 .iter()
                 .map(|part| part.as_ref().to_string())
                 .collect::<Vec<_>>();
-            let has_alias_qualifier =
-                parts.len() > 1 && target_alias.is_some_and(|alias| names_equal(alias, &parts[0]));
+            let has_alias_qualifier = parts.len() > 1
+                && parts.first().is_some_and(|first| {
+                    target_alias.is_some_and(|alias| names_equal(alias, first))
+                });
             if has_alias_qualifier {
                 parts.remove(0);
-            } else if let Some(root_position) = parts.iter().position(|part| {
-                resolved_target_field_names
-                    .iter()
-                    .any(|name| names_equal(name, part))
-            }) && root_position > 0
+            } else if target_alias.is_none()
+                && let Some(root_position) = (1..parts.len()).rev().find(|&pos| {
+                    let qualifier = parts.get(..pos).unwrap_or_default();
+                    let root_matches = parts.get(pos).is_some_and(|part| {
+                        resolved_target_field_names
+                            .iter()
+                            .any(|name| names_equal(name, part))
+                    });
+                    root_matches
+                        && qualifier.len() <= target_identifier.len()
+                        && qualifier
+                            .iter()
+                            .rev()
+                            .zip(target_identifier.iter().rev())
+                            .all(|(left, right)| names_equal(left, right))
+                })
             {
-                let qualifier = &parts[..root_position];
-                let qualifier_matches_target = qualifier.len() <= target_identifier.len()
-                    && qualifier
-                        .iter()
-                        .zip(&target_identifier[target_identifier.len() - qualifier.len()..])
-                        .all(|(left, right)| names_equal(left, right));
-                if qualifier_matches_target {
-                    parts.drain(..root_position);
-                }
+                parts.drain(..root_position);
             }
             let Some(root_index) = parts.first().and_then(|root| {
                 resolved_target_field_names
@@ -346,11 +351,26 @@ impl PlanResolver<'_> {
                     parts.join(".")
                 )));
             };
-            let root_name = resolved_target_field_names[root_index].clone();
+            let root_name = resolved_target_field_names
+                .get(root_index)
+                .cloned()
+                .ok_or_else(|| {
+                    PlanError::invalid("UPDATE target column name is missing during resolution")
+                })?;
+            let root_field = input_schema.fields().get(root_index).ok_or_else(|| {
+                PlanError::invalid("UPDATE target field is missing during resolution")
+            })?;
             let mut canonical_path = vec![root_name.clone()];
-            let mut data_type = input_schema.fields()[root_index].data_type().clone();
-            for requested in &parts[1..] {
-                let DataType::Struct(fields) = &data_type else {
+            let mut current_field: &FieldRef = root_field;
+            for requested in parts.get(1..).unwrap_or_default() {
+                if is_variant_storage_field(current_field.as_ref()) {
+                    return Err(PlanError::invalid(format!(
+                        "Cannot update nested field `{}` because `{}` is not a struct",
+                        parts.join("."),
+                        canonical_path.join(".")
+                    )));
+                }
+                let DataType::Struct(fields) = current_field.data_type() else {
                     return Err(PlanError::invalid(format!(
                         "Cannot update nested field `{}` because `{}` is not a struct",
                         parts.join("."),
@@ -367,7 +387,7 @@ impl PlanResolver<'_> {
                     )));
                 };
                 canonical_path.push(field.name().clone());
-                data_type = field.data_type().clone();
+                current_field = field;
             }
             if paths.iter().any(|existing| existing == &canonical_path) {
                 return Err(PlanError::invalid(format!(
@@ -384,16 +404,17 @@ impl PlanResolver<'_> {
                 )));
             }
             paths.push(canonical_path.clone());
+            let sub_path = canonical_path.get(1..).unwrap_or_default().to_vec();
 
             if let Some((_, _, assignments)) =
                 grouped.iter_mut().find(|(root, _, _)| root == &root_name)
             {
-                assignments.push((canonical_path[1..].to_vec(), value));
+                assignments.push((sub_path, value));
             } else {
                 grouped.push((
                     root_name,
-                    input_schema.fields()[root_index].data_type().clone(),
-                    vec![(canonical_path[1..].to_vec(), value)],
+                    root_field.data_type().clone(),
+                    vec![(sub_path, value)],
                 ));
             }
         }

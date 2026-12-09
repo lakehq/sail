@@ -186,6 +186,7 @@ pub async fn install_create_plan_storage_credentials<C: SessionExtensionAccessor
         &create_plan.table.execution,
         None,
         staging_table_id,
+        None,
         update,
     )
     .await?;
@@ -273,10 +274,22 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
         execution,
         session_catalog,
         None,
+        None,
         update,
     )
     .await?;
     Ok(())
+}
+
+fn required_storage_access(operation: LakehouseOperation) -> StorageAccess {
+    match operation {
+        LakehouseOperation::Write
+        | LakehouseOperation::WritePrecondition
+        | LakehouseOperation::Create
+        | LakehouseOperation::Register
+        | LakehouseOperation::Alter => StorageAccess::ReadWrite,
+        LakehouseOperation::Read | LakehouseOperation::Maintenance => StorageAccess::Read,
+    }
 }
 
 async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor + ?Sized>(
@@ -286,6 +299,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
     execution: &LakehouseExecutionContext,
     session_catalog: Option<&Arc<dyn CatalogProvider>>,
     staging_table_id: Option<String>,
+    access_override: Option<StorageAccess>,
     update: TableStorageCredentialsUpdate,
 ) -> CatalogResult<Option<InstalledTableRoutes>> {
     enum InstallAction {
@@ -411,14 +425,8 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             let Some(target) = storage_route_target(location, &execution.format) else {
                 return Ok(None);
             };
-            let requested_access = match execution.operation {
-                LakehouseOperation::Write
-                | LakehouseOperation::WritePrecondition
-                | LakehouseOperation::Create
-                | LakehouseOperation::Register
-                | LakehouseOperation::Alter => StorageAccess::ReadWrite,
-                LakehouseOperation::Read | LakehouseOperation::Maintenance => StorageAccess::Read,
-            };
+            let requested_access =
+                access_override.unwrap_or_else(|| required_storage_access(execution.operation));
             if stores.contains_access(&owner, &target, requested_access)
                 || stores.is_not_issued(&owner, &target, requested_access)
             {
@@ -575,16 +583,34 @@ pub async fn begin_table_access_and_install_credentials<C: SessionExtensionAcces
             manager.begin_table_access(table, request).await
         }
     };
-    let (context, session_credentials) = match session {
-        Ok(session) => (session.context, session.initial_credentials),
+    let (context, session_credentials, fallback_access) = match session {
+        Ok(session) => (session.context, session.initial_credentials, None),
         Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-            (execution, TableStorageCredentialsUpdate::NotLoaded)
+            let fallback_access = matches!(
+                purpose,
+                TableAccessPurpose::Commit | TableAccessPurpose::DataWrite
+            )
+            .then_some(StorageAccess::ReadWrite);
+            (
+                execution,
+                TableStorageCredentialsUpdate::NotLoaded,
+                fallback_access,
+            )
         }
         Err(error) => return Err(error),
     };
     let update = initial_credentials.overlay(session_credentials);
-    install_execution_storage_credentials(ctx, table, None, &context, session_catalog, update)
-        .await?;
+    let _ = install_execution_storage_credentials_inner(
+        ctx,
+        table,
+        None,
+        &context,
+        session_catalog,
+        None,
+        fallback_access,
+        update,
+    )
+    .await?;
     Ok(context)
 }
 
@@ -613,6 +639,7 @@ pub async fn install_replacement_storage_credentials<C: SessionExtensionAccessor
         table,
         Some(&staged.replacement.location),
         execution,
+        None,
         None,
         None,
         update,

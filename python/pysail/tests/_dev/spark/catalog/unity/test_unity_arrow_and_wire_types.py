@@ -939,8 +939,24 @@ def test_unsupported_arrow_types_rejected_without_orphaned_uc_tables(
                     ).saveAsTable(tbl_name)
                 assert not spark.catalog.tableExists(tbl_name), f"orphaned JSON UC table: {tbl_name}"
 
-        # 3. External Delta (all 17 cases on both uc-0.7.0 and uc-0.4.0).
+        # 3. External Delta: cases not normalized by Delta remain rejected cleanly before registration.
+        delta_normalized_labels = {
+            "u64_top",
+            "u64_list",
+            "u64_struct",
+            "u64_map",
+            "d64_top",
+            "d64_struct",
+            "d64_list",
+            "fsl_top",
+            "fsl_nested",
+            "dict_utf8",
+            "dict_dec",
+            "nested_ts_s",
+        }
         for label, _, _ in all_cases:
+            if label in delta_normalized_labels:
+                continue
             tbl_name = f"{database}.rej_ext_delta_{label}"
             out_loc = (unity_storage_root / database / f"rej_ext_delta_{label}").as_uri()
             with pytest.raises(Exception, match=rejection_re):
@@ -949,17 +965,11 @@ def test_unsupported_arrow_types_rejected_without_orphaned_uc_tables(
                 ).saveAsTable(tbl_name)
             assert not spark.catalog.tableExists(tbl_name), f"orphaned external Delta UC table: {tbl_name}"
 
-        # 4. Managed Delta on legacy uc-0.4.0 (routes through legacy POST /tables).
+        # 4. Managed Delta on legacy uc-0.4.0: un-normalized unsupported cases remain rejected cleanly.
         if not unity_uses_delta_api:
             for label in (
-                "u64_top",
-                "d64_top",
-                "fsl_top",
-                "dict_utf8",
-                "dict_dec",
                 "dict_dur",
                 "f16",
-                "nested_ts_s",
                 "dec256_40_2",
                 "dec128_neg_scale",
                 "dec128_scale_gt_prec",
@@ -1152,5 +1162,163 @@ def test_all_17_delta_wire_types_and_alter_actions_on_delta_rest_api(
         assert row["c_str"] == "hello"
         assert row["vj"] == '{"k":42}'
         assert row["c_extra"] == 100
+    finally:
+        unity_fault_proxy.reset()
+
+
+def test_delta_v1_arrow_normalization_round_trip_and_pre_staging_rejection(
+    spark: SparkSession,
+    tmp_path: Path,
+    unity_storage_root: Path,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
+    """UC v0.7.0 managed and external Delta tables normalize UInt8..64, Date64, FixedSizeList,
+    Dictionary (including Variant), and Timestamp(s/ms/ns), while rejecting Float16, VOID,
+    Interval, Duration, RunEndEncoded, and empty physical write schemas before allocating staging tables."""
+    if not unity_uses_delta_api:
+        pytest.skip("Unity Catalog Delta REST API v0.7.0 only")
+
+    unity_fault_proxy.reset()
+    try:
+        u64_max = 2**64 - 1
+        variant_struct_type = pa.struct(
+            [
+                pa.field("metadata", pa.binary(), nullable=False, metadata={b"variant": b"true"}),
+                pa.field("value", pa.binary(), nullable=False, metadata={b"variant": b"true"}),
+            ]
+        )
+        # Variant empty metadata (version 1, 0 keys, offset[0]=0: 0x01 0x00 0x00) + primitive int8=7 (0x0c 0x07).
+        var_val = {"metadata": b"\x01\x00\x00", "value": b"\x0c\x07"}
+        var_arr = pa.array([var_val], type=variant_struct_type)
+        fsl_variant_field = pa.field(
+            "fsl_var",
+            pa.list_(
+                pa.field("item", variant_struct_type, metadata={b"ARROW:extension:name": b"arrow.parquet.variant"}),
+                1,
+            ),
+        )
+        fsl_variant_arr = pa.FixedSizeListArray.from_arrays(var_arr, type=fsl_variant_field.type)
+        dict_variant_arr = pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int32()), var_arr)
+
+        norm_schema = pa.schema(
+            [
+                pa.field("u8", pa.uint8()),
+                pa.field("u16", pa.uint16()),
+                pa.field("u32", pa.uint32()),
+                pa.field("u64", pa.uint64()),
+                pa.field("u64_list", pa.list_(pa.uint64())),
+                pa.field("u64_struct", pa.struct([pa.field("u", pa.uint64())])),
+                pa.field("u64_map", pa.map_(pa.string(), pa.uint64())),
+                pa.field("d64", pa.date64()),
+                pa.field("fsl", pa.list_(pa.float64(), 2)),
+                pa.field("dict_str", pa.dictionary(pa.int32(), pa.string())),
+                pa.field("dict_dec", pa.dictionary(pa.int32(), pa.decimal128(10, 2))),
+                pa.field("ts_s_utc", pa.timestamp("s", tz="UTC")),
+                pa.field("ts_ms_ntz", pa.timestamp("ms")),
+                pa.field("ts_ns_ntz", pa.timestamp("ns")),
+                fsl_variant_field,
+                pa.field(
+                    "dict_var",
+                    dict_variant_arr.type,
+                    metadata={b"ARROW:extension:name": b"arrow.parquet.variant"},
+                ),
+            ]
+        )
+        norm_table = pa.Table.from_arrays(
+            [
+                pa.array([255], type=pa.uint8()),
+                pa.array([65535], type=pa.uint16()),
+                pa.array([4294967295], type=pa.uint32()),
+                pa.array([u64_max], type=pa.uint64()),
+                pa.array([[1, u64_max]], type=pa.list_(pa.uint64())),
+                pa.array([{"u": u64_max}], type=pa.struct([pa.field("u", pa.uint64())])),
+                pa.array([[("k", u64_max)]], type=pa.map_(pa.string(), pa.uint64())),
+                pa.array([datetime.date(2025, 3, 4)], type=pa.date64()),
+                pa.array([[1.5, 2.5]], type=pa.list_(pa.float64(), 2)),
+                pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int32()), pa.array(["alpha"])),
+                pa.DictionaryArray.from_arrays(
+                    pa.array([0], type=pa.int32()),
+                    pa.array([Decimal("42.50")], type=pa.decimal128(10, 2)),
+                ),
+                pa.array(
+                    [datetime.datetime(2025, 3, 4, 5, 6, 7, tzinfo=datetime.timezone.utc)],
+                    type=pa.timestamp("s", tz="UTC"),
+                ),
+                pa.array([datetime.datetime(2025, 3, 4, 5, 6, 7, 123000)], type=pa.timestamp("ms")),  # noqa: DTZ001
+                pa.array([datetime.datetime(2025, 3, 4, 5, 6, 7, 456789)], type=pa.timestamp("ns")),  # noqa: DTZ001
+                fsl_variant_arr,
+                dict_variant_arr,
+            ],
+            schema=norm_schema,
+        )
+        norm_src = _write_arrow_file(tmp_path / "norm_delta_v1", norm_table)
+
+        mgr_tbl = f"{database}.norm_mgr_v1"
+        ext_tbl = f"{database}.norm_ext_v1"
+        ext_loc = (unity_storage_root / database / "norm_ext_v1").as_uri()
+        spark.read.format("arrow").load(str(norm_src)).write.format("delta").saveAsTable(mgr_tbl)
+        spark.read.format("arrow").load(str(norm_src)).write.format("delta").option("path", ext_loc).saveAsTable(
+            ext_tbl
+        )
+
+        for target in (mgr_tbl, ext_tbl):
+            row = spark.sql(
+                f"SELECT u8, u16, u32, u64, u64_list, u64_struct.u AS su, u64_map['k'] AS mu, "
+                f"d64, fsl, dict_str, dict_dec, "
+                f"to_json(fsl_var[0]) AS fv, to_json(dict_var) AS dv FROM {target}"
+            ).collect()[0]
+            assert row["u8"] == 255
+            assert row["u16"] == 65535
+            assert row["u32"] == 4294967295
+            assert row["u64"] == Decimal(u64_max)
+            assert row["u64_list"] == [Decimal(1), Decimal(u64_max)]
+            assert row["su"] == Decimal(u64_max)
+            assert row["mu"] == Decimal(u64_max)
+            assert row["d64"] == datetime.date(2025, 3, 4)
+            assert row["fsl"] == [1.5, 2.5]
+            assert row["dict_str"] == "alpha"
+            assert row["dict_dec"] == Decimal("42.50")
+            assert row["fv"] == "7"
+            assert row["dv"] == "7"
+
+        # Pre-staging rejection: Float16, Duration, Interval, RunEndEncoded, and VOID columns
+        # must fail before allocating any staging table or registering any table in UC.
+        pre_stage_rejected = [
+            ("f16", pa.table({"c": pa.array([1.5], type=pa.float16())})),
+            ("dur_us", pa.table({"c": pa.array([1000], type=pa.duration("us"))})),
+            (
+                "iv_mdn",
+                pa.table({"c": pa.array([pa.MonthDayNano([1, 2, 3])], type=pa.month_day_nano_interval())}),
+            ),
+            (
+                "ree_i32",
+                pa.table(
+                    {
+                        "c": pa.RunEndEncodedArray.from_arrays(
+                            pa.array([1], type=pa.int32()),
+                            pa.array([42], type=pa.int32()),
+                        )
+                    }
+                ),
+            ),
+            ("void_col", pa.table({"id": pa.array([1], type=pa.int32()), "v": pa.nulls(1, type=pa.null())})),
+            ("void_only", pa.table({"v": pa.nulls(1, type=pa.null())})),
+        ]
+        unity_fault_proxy.clear_records()
+        for label, bad_tbl in pre_stage_rejected:
+            bad_dir = _write_arrow_file(tmp_path / f"pre_stage_rej_{label}", bad_tbl)
+            bad_name = f"{database}.pre_stage_rej_{label}"
+            with pytest.raises(Exception, match=r"(?i)not supported|unsupported|empty schema|void|interval|duration"):
+                spark.read.format("arrow").load(str(bad_dir)).write.format("delta").saveAsTable(bad_name)
+            assert not spark.catalog.tableExists(bad_name)
+
+        post_reqs = [
+            r
+            for r in unity_fault_proxy.records("main")
+            if r.method == "POST" and (r.rel_path.endswith("/staging-tables") or r.rel_path.endswith("/tables"))
+        ]
+        assert post_reqs == [], f"pre-staging validation leaked UC POST requests: {post_reqs}"
     finally:
         unity_fault_proxy.reset()

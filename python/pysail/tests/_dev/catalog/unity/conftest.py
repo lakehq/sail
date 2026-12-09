@@ -28,6 +28,7 @@ def unity_catalog(
         "native-unity-tests",
         unity_rest_url,
         DEFAULT_CATALOG,
+        allow_http_url=True,
     )
 
 

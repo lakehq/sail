@@ -79,6 +79,20 @@ pub(super) fn arc_id<T: ?Sized>(arc: &Arc<T>) -> usize {
     Arc::as_ptr(arc) as *const () as usize
 }
 
+#[inline]
+pub(crate) fn ident_eq(l: &str, r: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        l == r
+    } else {
+        sail_common::utils::string::spark_case_insensitive_name_eq(l, r)
+    }
+}
+
+#[inline]
+pub(crate) fn ident_eq_ci(l: &str, r: &str) -> bool {
+    sail_common::utils::string::spark_case_insensitive_name_eq(l, r)
+}
+
 struct SharedTableSource(Arc<dyn TableSource>);
 
 impl std::fmt::Debug for SharedTableSource {
@@ -259,7 +273,7 @@ impl FieldInfo {
     }
 
     pub fn matches(&self, name: &str, plan_id: Option<i64>) -> bool {
-        self.name.eq_ignore_ascii_case(name)
+        ident_eq_ci(&self.name, name)
             && match plan_id {
                 Some(plan_id) => self.plan_ids.contains(&plan_id),
                 None => true,
@@ -912,7 +926,7 @@ impl PlanResolverState {
         self.lambda_param_scopes
             .iter()
             .rev()
-            .find_map(|frame| frame.iter().find(|(p, _)| p.eq_ignore_ascii_case(name)))
+            .find_map(|frame| frame.iter().find(|(p, _)| ident_eq_ci(p, name)))
             .map(|(p, f)| (p.as_str(), f.as_ref()))
     }
 

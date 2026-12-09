@@ -23,7 +23,8 @@ use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 
 use super::DeltaSnapshot;
 use crate::datasource::pruning::{
-    arrow_type_contains_timestamp, widen_timestamp_max_scalar, widen_timestamp_max_stat,
+    arrow_type_contains_timestamp, canonicalize_float_stat_array, widen_timestamp_max_scalar,
+    widen_timestamp_max_stat,
 };
 use crate::schema::arrow_field_physical_name;
 use crate::spec::fields::{
@@ -31,6 +32,7 @@ use crate::spec::fields::{
     FIELD_NAME_SIZE, FIELD_NAME_STATS_PARSED, STATS_FIELD_MAX_VALUES, STATS_FIELD_MIN_VALUES,
     STATS_FIELD_NULL_COUNT, STATS_FIELD_NUM_RECORDS, STATS_FIELD_TIGHT_BOUNDS,
 };
+use crate::spec::statistics::is_binary_like_arrow_type;
 use crate::spec::{DeltaError as DeltaTableError, DeltaResult};
 
 #[derive(Debug, Clone)]
@@ -96,18 +98,36 @@ impl<'a> SnapshotPruningStats<'a> {
         }
     }
 
+    fn is_partition_column(&self, name: &str) -> bool {
+        let lower = name.to_lowercase();
+        self.snapshot
+            .metadata()
+            .partition_columns()
+            .iter()
+            .any(|partition| partition.to_lowercase() == lower)
+    }
+
     fn resolve_logical_path(
         &self,
         logical_path: &[String],
     ) -> Option<(Vec<String>, ArrowDataType, bool)> {
         let (root, nested) = logical_path.split_first()?;
+        let root_lower = root.to_lowercase();
         let mut field = self
             .snapshot
             .schema()
             .fields()
             .iter()
             .find(|field| field.name() == root)
+            .or_else(|| {
+                self.snapshot
+                    .schema()
+                    .fields()
+                    .iter()
+                    .find(|field| field.name().to_lowercase() == root_lower)
+            })
             .cloned()?;
+        let root_logical_name = field.name().clone();
         let mut physical_path = vec![
             arrow_field_physical_name(
                 field.as_ref(),
@@ -119,9 +139,15 @@ impl<'a> SnapshotPruningStats<'a> {
             let ArrowDataType::Struct(fields) = field.data_type() else {
                 return None;
             };
+            let seg_lower = segment.to_lowercase();
             field = fields
                 .iter()
                 .find(|field| field.name() == segment)
+                .or_else(|| {
+                    fields
+                        .iter()
+                        .find(|field| field.name().to_lowercase() == seg_lower)
+                })
                 .cloned()?;
             physical_path.push(
                 arrow_field_physical_name(
@@ -131,13 +157,7 @@ impl<'a> SnapshotPruningStats<'a> {
                 .to_string(),
             );
         }
-        let is_partition = nested.is_empty()
-            && self
-                .snapshot
-                .metadata()
-                .partition_columns()
-                .iter()
-                .any(|partition| partition == root);
+        let is_partition = nested.is_empty() && self.is_partition_column(&root_logical_name);
         Some((physical_path, field.data_type().clone(), is_partition))
     }
 
@@ -267,6 +287,9 @@ impl<'a> SnapshotPruningStats<'a> {
         };
         let array_ref = array.as_ref();
 
+        if is_binary_like_arrow_type(array_ref.data_type()) {
+            return Precision::Absent;
+        }
         if !array_ref.data_type().is_primitive() {
             // Independent child extrema cannot be combined into a lexicographically valid Struct
             // extremum. Nested leaves require a separate typed path consumer.
@@ -313,7 +336,8 @@ impl<'a> SnapshotPruningStats<'a> {
             contributing_files.push(true);
         }
 
-        exact_bounds_for_files(array, BooleanArray::from(contributing_files), fun_type)
+        let canonical = canonicalize_float_stat_array(Arc::clone(array));
+        exact_bounds_for_files(&canonical, BooleanArray::from(contributing_files), fun_type)
     }
 
     fn partition_null_count(&self, physical_name: &str) -> Precision<usize> {
@@ -367,7 +391,8 @@ impl<'a> SnapshotPruningStats<'a> {
         }
         let live_files =
             BooleanArray::from_iter(file_rows.iter().map(|counts| Some(counts.logical > 0)));
-        exact_bounds_for_files(values, live_files, fun_type)
+        let canonical = canonicalize_float_stat_array(Arc::clone(values));
+        exact_bounds_for_files(&canonical, live_files, fun_type)
     }
 
     fn num_records(&self) -> Precision<usize> {
@@ -413,6 +438,8 @@ impl<'a> SnapshotPruningStats<'a> {
 
         let min_value = if is_partition {
             self.partition_bounds(physical_path.first()?, AccumulatorType::Min)
+        } else if is_binary_like_arrow_type(&data_type) {
+            Precision::Absent
         } else {
             self.column_bounds(STATS_FIELD_MIN_VALUES, &physical_path, AccumulatorType::Min)
         };
@@ -428,6 +455,8 @@ impl<'a> SnapshotPruningStats<'a> {
 
         let max_value = if is_partition {
             self.partition_bounds(physical_path.first()?, AccumulatorType::Max)
+        } else if is_binary_like_arrow_type(&data_type) {
+            Precision::Absent
         } else {
             self.column_bounds(STATS_FIELD_MAX_VALUES, &physical_path, AccumulatorType::Max)
         };
@@ -504,22 +533,17 @@ impl<'a> SnapshotPruningStats<'a> {
 
     fn pick_stats(&self, column: &Column, stats_field: &'static str) -> Option<ArrayRef> {
         let schema = self.snapshot.schema();
-        let field = schema.field_with_name(&column.name).ok()?;
+        let col_lower = column.name.to_lowercase();
+        let field = schema.field_with_name(&column.name).ok().or_else(|| {
+            schema
+                .fields()
+                .iter()
+                .find(|f| f.name().to_lowercase() == col_lower)
+                .map(AsRef::as_ref)
+        })?;
         let physical_name =
             arrow_field_physical_name(field, self.snapshot.effective_column_mapping_mode());
-        // See issue #1214. Binary type does not support natural order which is required for Datafusion to prune
-        if matches!(
-            field.data_type(),
-            ArrowDataType::Binary | ArrowDataType::LargeBinary | ArrowDataType::BinaryView
-        ) {
-            return None;
-        }
-        if self
-            .snapshot
-            .metadata()
-            .partition_columns()
-            .contains(&column.name)
-        {
+        if self.is_partition_column(field.name()) {
             let partition_values =
                 match batch_column::<StructArray>(self.data, FIELD_NAME_PARTITION_VALUES_PARSED) {
                     Ok(values) => values,
@@ -531,10 +555,25 @@ impl<'a> SnapshotPruningStats<'a> {
                         return None;
                     }
                 };
-            return partition_values.column_by_name(physical_name).cloned();
+            return partition_values
+                .column_by_name(physical_name)
+                .cloned()
+                .map(canonicalize_float_stat_array);
         }
 
-        nested_stats_column(self.stats, stats_field, &[physical_name.to_string()]).cloned()
+        if (stats_field == STATS_FIELD_MIN_VALUES || stats_field == STATS_FIELD_MAX_VALUES)
+            && is_binary_like_arrow_type(field.data_type())
+        {
+            return None;
+        }
+
+        let col =
+            nested_stats_column(self.stats, stats_field, &[physical_name.to_string()]).cloned()?;
+        if stats_field == STATS_FIELD_MIN_VALUES || stats_field == STATS_FIELD_MAX_VALUES {
+            Some(canonicalize_float_stat_array(col))
+        } else {
+            Some(col)
+        }
     }
 }
 
@@ -613,12 +652,7 @@ impl PruningStatistics for SnapshotPruningStats<'_> {
     /// Note: the returned array must contain `num_containers()` rows.
     fn max_values(&self, column: &Column) -> Option<ArrayRef> {
         let values = self.pick_stats(column, STATS_FIELD_MAX_VALUES)?;
-        if self
-            .snapshot
-            .metadata()
-            .partition_columns()
-            .contains(&column.name)
-        {
+        if self.is_partition_column(&column.name) {
             Some(values)
         } else {
             Some(widen_timestamp_max_stat(values))
@@ -636,12 +670,7 @@ impl PruningStatistics for SnapshotPruningStats<'_> {
     ///
     /// Note: the returned array must contain `num_containers()` rows.
     fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
-        if !self
-            .snapshot
-            .metadata()
-            .partition_columns()
-            .contains(&column.name)
-        {
+        if !self.is_partition_column(&column.name) {
             let counts = self.pick_stats(column, STATS_FIELD_NULL_COUNT)?;
             return ::datafusion::arrow::compute::cast(counts.as_ref(), &ArrowDataType::UInt64)
                 .ok();
@@ -672,13 +701,7 @@ impl PruningStatistics for SnapshotPruningStats<'_> {
 
     // This function is optional but will optimize partition column pruning
     fn contained(&self, column: &Column, value: &HashSet<ScalarValue>) -> Option<BooleanArray> {
-        if value.is_empty()
-            || !self
-                .snapshot
-                .metadata()
-                .partition_columns()
-                .contains(&column.name)
-        {
+        if value.is_empty() || !self.is_partition_column(&column.name) {
             return None;
         }
 

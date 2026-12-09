@@ -496,3 +496,78 @@ Feature: Delta Lake ALTER TABLE SET/UNSET TBLPROPERTIES
       Then delta log latest effective protocol and metadata contains
         | path                                       | value |
         | metaData.configuration['keep.me']          | "yes" |
+
+  Rule: Column DDL enforces per-column CHECK constraint and GENERATED column dependencies
+
+    Scenario: Independent column DDL succeeds when CHECK constraints reference sibling array, map, or dotted columns
+      Given variable location for temporary directory delta_ddl_dep_complex
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_ddl_dep_complex
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_ddl_dep_complex (
+          id INT,
+          arr ARRAY<STRUCT<checked: INT, other: INT>>,
+          mp MAP<INT, STRUCT<x: INT, other: INT>>,
+          prim_map MAP<INT, INT>,
+          `a.b` INT,
+          a STRUCT<b: INT>,
+          drop_me STRING
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.columnMapping.mode' = 'name',
+          'delta.enableTypeWidening' = 'true',
+          'delta.constraints.arr_chk' = 'arr[0].checked > 0',
+          'delta.constraints.map_chk' = 'mp[1].x > 0',
+          'delta.constraints.prim_map_chk' = 'prim_map[1] > 0',
+          'delta.constraints.dotted_chk' = '`a.b` > 0'
+        )
+        """
+      Given statement
+        """
+        ALTER TABLE delta_ddl_dep_complex ALTER COLUMN arr.element.other TYPE BIGINT
+        """
+      Given statement
+        """
+        ALTER TABLE delta_ddl_dep_complex ALTER COLUMN mp.value.other TYPE BIGINT
+        """
+      Given statement
+        """
+        ALTER TABLE delta_ddl_dep_complex ALTER COLUMN a.b TYPE BIGINT
+        """
+      Given statement
+        """
+        ALTER TABLE delta_ddl_dep_complex RENAME COLUMN drop_me TO renamed_col
+        """
+      Given statement
+        """
+        ALTER TABLE delta_ddl_dep_complex DROP COLUMN renamed_col
+        """
+      Given statement with error DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE
+        """
+        ALTER TABLE delta_ddl_dep_complex ALTER COLUMN arr.element.checked TYPE BIGINT
+        """
+      Given statement with error DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE
+        """
+        ALTER TABLE delta_ddl_dep_complex ALTER COLUMN mp.value.x TYPE BIGINT
+        """
+      Given statement with error DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE
+        """
+        ALTER TABLE delta_ddl_dep_complex ALTER COLUMN mp.key TYPE BIGINT
+        """
+      Given statement with error DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE
+        """
+        ALTER TABLE delta_ddl_dep_complex ALTER COLUMN prim_map.value TYPE BIGINT
+        """
+      Given statement with error DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE
+        """
+        ALTER TABLE delta_ddl_dep_complex ALTER COLUMN `a.b` TYPE BIGINT
+        """
+      Given statement with error DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE
+        """
+        ALTER TABLE delta_ddl_dep_complex DROP COLUMN `a.b`
+        """

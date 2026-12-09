@@ -17,6 +17,7 @@ use object_store::{
 };
 use reqwest::header::CONTENT_LENGTH;
 use reqwest::{Certificate, NoProxy, Proxy, StatusCode};
+use sail_common_datafusion::catalog::is_path_style_https_cloud_host;
 use url::Url;
 
 const AZURE_STORAGE_VERSION: &str = "2023-08-03";
@@ -393,9 +394,10 @@ fn delete_retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
 /// Resolves the Azure Blob base URL for single-blob DELETE requests from a table/store URL
 /// and optional `AZURE_ENDPOINT` / `AZURE_ACCOUNT_NAME` overrides.
 ///
-/// For scheme-with-container URLs (`abfss://`, `abfs://`, `wasbs://`, `wasb://`, `az://`, `adl://`),
+/// For scheme-with-container URLs (`abfss://`, `abfs://`, `wasbs://`, `wasb://`, `az://`, `adl://`)
+/// and path-style cloud `http`/`https` Azure URLs wrapped by `BucketPrefixObjectStore`,
 /// incoming [`Path`] values are relative to the container, so the returned base URL includes
-/// `/<container>`. For `http`/`https` Azure URLs, `PrefixRoutingObjectStore` retains the
+/// `/<container>`. For non-cloud `http`/`https` URLs, `PrefixRoutingObjectStore` retains the
 /// container as the first segment of incoming [`Path`] values, so the returned base URL omits
 /// `/<container>` to avoid duplicating it.
 pub(super) fn azure_blob_container_url(
@@ -432,7 +434,17 @@ pub(super) fn azure_blob_container_url(
             } else {
                 host.to_string()
             };
-            (None, blob_host)
+            let container = if is_path_style_https_cloud_host(host) {
+                Path::from_url_path(location.path()).ok().and_then(|path| {
+                    path.parts()
+                        .next()
+                        .filter(|part| !part.as_ref().is_empty())
+                        .map(|part| part.as_ref().to_string())
+                })
+            } else {
+                None
+            };
+            (container, blob_host)
         }
         _ => return None,
     };
@@ -489,7 +501,7 @@ mod tests {
             azure_blob_container_url(&https_dfs, None, None)
                 .as_ref()
                 .map(Url::as_str),
-            Some("https://dbstorage.blob.core.windows.net/")
+            Some("https://dbstorage.blob.core.windows.net/mycontainer")
         );
 
         let https_blob = Url::parse("https://dbstorage.blob.core.windows.net/mycontainer/table")?;
@@ -497,7 +509,7 @@ mod tests {
             azure_blob_container_url(&https_blob, None, None)
                 .as_ref()
                 .map(Url::as_str),
-            Some("https://dbstorage.blob.core.windows.net/")
+            Some("https://dbstorage.blob.core.windows.net/mycontainer")
         );
 
         let emulator = azure_blob_container_url(

@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
-use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+use arrow_schema::extension::{
+    EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
+};
 use datafusion_common::error::_plan_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{DataFusionError, ScalarValue};
@@ -116,6 +118,12 @@ pub fn type_metadata(metadata: &FieldMetadata) -> FieldMetadata {
 /// Names and nullability come from the resolved target, not from a source column.
 pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, DataFusionError> {
     use crate::uuid::{UUID_EXTENSION_NAME, is_uuid_field};
+    use crate::variant::{
+        VARIANT_METADATA_FIELD_NAME, VARIANT_METADATA_MARKER_KEY, VARIANT_METADATA_MARKER_VALUE,
+        VariantType, is_binary_variant_field, is_marked_variant_storage_type,
+        is_variant_storage_field, is_variant_storage_type,
+        with_variant_extension_if_marked_storage,
+    };
 
     let sources = sources
         .iter()
@@ -145,6 +153,20 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         metadata.remove(EXTENSION_TYPE_NAME_KEY);
         metadata.remove(EXTENSION_TYPE_METADATA_KEY);
     }
+    if metadata.get(EXTENSION_TYPE_NAME_KEY).map(String::as_str) == Some(VariantType::NAME)
+        && metadata.get(EXTENSION_TYPE_METADATA_KEY).is_none()
+        && (!is_variant_storage_type(target.data_type())
+            || sources.is_empty()
+            || !sources.iter().all(|field| is_variant_storage_field(field)))
+    {
+        metadata.remove(EXTENSION_TYPE_NAME_KEY);
+    }
+    let preserve_variant_marker = !sources.is_empty()
+        && is_variant_storage_type(target.data_type())
+        && sources.iter().all(|field| is_variant_storage_field(field))
+        && sources
+            .iter()
+            .any(|field| is_marked_variant_storage_type(field.data_type()));
     let child = |field: &Field| {
         let children = sources
             .iter()
@@ -215,19 +237,34 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
                             })
                             .map(AsRef::as_ref)
                             .collect::<Vec<_>>();
-                        coerced_type_field(field, &children).map(Arc::new)
+                        let mut resolved = coerced_type_field(field, &children)?;
+                        if preserve_variant_marker
+                            && resolved.name() == VARIANT_METADATA_FIELD_NAME
+                            && is_binary_variant_field(&resolved)
+                        {
+                            resolved.metadata_mut().insert(
+                                VARIANT_METADATA_MARKER_KEY.to_string(),
+                                VARIANT_METADATA_MARKER_VALUE.to_string(),
+                            );
+                        }
+                        Ok(Arc::new(resolved))
                     })
-                    .collect::<Result<Vec<_>, _>>()?
+                    .collect::<Result<Vec<_>, DataFusionError>>()?
                     .into(),
             )
         }
         data_type => data_type.clone(),
     };
-    Ok(FieldMetadata::from(metadata).add_to_field(Field::new(
+    let field = FieldMetadata::from(metadata).add_to_field(Field::new(
         target.name(),
         data_type,
         target.is_nullable(),
-    )))
+    ));
+    Ok(if preserve_variant_marker {
+        with_variant_extension_if_marked_storage(field)
+    } else {
+        field
+    })
 }
 
 /// The Spark interval metadata of a value that may come from any one of the fields, such as

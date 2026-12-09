@@ -272,9 +272,10 @@ impl WorkspaceOAuthProvider {
         workspace_url: impl Into<String>,
     ) -> Self {
         let workspace_url = workspace_url.into();
-        let workspace_host = match reqwest::Url::parse(&workspace_url) {
+        let trimmed = workspace_url.trim();
+        let workspace_host = match reqwest::Url::parse(trimmed) {
             Ok(url) if url.has_host() => url.origin().ascii_serialization(),
-            _ => workspace_url.trim_end_matches('/').to_string(),
+            _ => trimmed.trim_end_matches('/').to_string(),
         };
         Self {
             token_url: format!("{workspace_host}/oidc/v1/token"),
@@ -346,6 +347,7 @@ impl ClientSecretOAuthProvider {
         let authority_host = authority_host
             .map(|h| h.into())
             .unwrap_or_else(|| authority_hosts::AZURE_PUBLIC_CLOUD.to_owned());
+        let authority_host = authority_host.trim().trim_end_matches('/');
 
         Self {
             token_url: format!(
@@ -532,6 +534,7 @@ impl WorkloadIdentityOAuthProvider {
     ) -> Self {
         let authority_host =
             authority_host.unwrap_or_else(|| authority_hosts::AZURE_PUBLIC_CLOUD.to_owned());
+        let authority_host = authority_host.trim().trim_end_matches('/');
 
         Self {
             token_url: format!("{authority_host}/{}/oauth2/v2.0/token", tenant_id.as_ref()),

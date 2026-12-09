@@ -211,7 +211,8 @@ def _exercise_catalog_nullability(
         initial.write.format("delta").mode("append").saveAsTable(table_name)
     else:
         initial.write.format("delta").option("path", str(delta_path)).saveAsTable(table_name)
-    expected_type = initial_schema["payload"].dataType
+    effective_nullable = True if creation == "dataframe" else initial_nullable
+    expected_type = _catalog_nullability_schema(shape, effective_nullable)["payload"].dataType
     _assert_catalog_nullability(spark, table_name, delta_path, expected_type, initial_rows)
 
     strict = spark.createDataFrame(strict_rows, _catalog_nullability_schema(shape, False))
@@ -222,7 +223,7 @@ def _exercise_catalog_nullability(
     expected_rows = (initial_rows if mode == "append" else []) + strict_rows
     _assert_catalog_nullability(spark, table_name, delta_path, expected_type, expected_rows)
 
-    if initial_nullable:
+    if effective_nullable:
         nullable = spark.createDataFrame(nullable_rows, _catalog_nullability_schema(shape, True))
         nullable.write.format("delta").mode("append").saveAsTable(table_name)
         _assert_catalog_nullability(spark, table_name, delta_path, expected_type, expected_rows + nullable_rows)
@@ -308,8 +309,15 @@ def test_delta_schema_read_with_custom_schema(spark, tmp_path):
     assert len(result) == 2
     assert {row.name for row in result} == {"Alice", "Charlie"}
 
+    expected_schema = StructType(
+        [
+            StructField("id", IntegerType(), True),
+            StructField("name", StringType(), True),
+            StructField("score", IntegerType(), True),
+        ]
+    )
     loaded_schema = result_df.schema
-    assert loaded_schema == schema, f"Schema mismatch: expected {schema}, got {loaded_schema}"
+    assert loaded_schema == expected_schema, f"Schema mismatch: expected {expected_schema}, got {loaded_schema}"
 
 
 def test_delta_schema_evolution_with_merge_schema(spark, tmp_path):
@@ -1192,3 +1200,312 @@ def test_delta_schema_merge_same_kind_timestamps_and_date_widening(spark, tmp_pa
             ).option("mergeSchema", "true").save(str(date_no_tw_path))
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {date_no_tw_table}").collect()
+
+
+def test_delta_partition_by_case_preservation_and_locale_root(spark, tmp_path):
+    """DataFrameWriter.partitionBy matches case-insensitively, preserves canonical schema casing
+    in metaData.partitionColumns across create and append, and keeps Locale.ROOT (i/U+0130, I/U+0131, S/U+017F) distinct."""
+    delta_path = tmp_path / "delta_part_case_preserve"
+    df_init = spark.createDataFrame([(1, "north"), (2, "south")], ["Id", "ÉclairPart"])
+    df_init.write.format("delta").partitionBy("éclairpart").save(str(delta_path))
+
+    latest_meta = next(a["metaData"] for a in reversed(_delta_log_actions(delta_path)) if "metaData" in a)
+    assert latest_meta["partitionColumns"] == ["ÉclairPart"]
+
+    # Subsequent append specifying lowercase `éclairpart` preserves canonical `ÉclairPart`.
+    df_append = spark.createDataFrame([(3, "east")], ["id", "éclairpart"])
+    df_append.write.format("delta").mode("append").partitionBy("éclairpart").save(str(delta_path))
+    rows = spark.read.format("delta").load(str(delta_path)).orderBy("Id").collect()
+    assert [(r.Id, r["ÉclairPart"]) for r in rows] == [(1, "north"), (2, "south"), (3, "east")]
+
+    # Locale.ROOT distinct pairs (`i` vs U+0130) remain distinct under checkColumnNameDuplication,
+    # while DELTA_COL_RESOLVER (`equalsIgnoreCase`) detects ambiguity when both exist and rejects
+    # post-Unicode-13.0 Vithkuqi cross-case partition references on OpenJDK 17.
+    locale_path = tmp_path / "delta_part_locale_root"
+    df_locale = spark.createDataFrame([(1, 2, "a")], ["i", "\u0130", "v"])
+    with pytest.raises(Exception, match=r"(?i)ambiguous"):
+        (
+            df_locale.write.format("delta")
+            .option("delta.columnMapping.mode", "name")
+            .partitionBy("\u0130")
+            .save(str(locale_path))
+        )
+
+    vithkuqi_path = tmp_path / "delta_part_vithkuqi"
+    df_vithkuqi = spark.createDataFrame([(1, "a")], ["\U00010570", "v"])
+    with pytest.raises(Exception, match=r"(?i)(partition|not present|not found|missing)"):
+        df_vithkuqi.write.format("delta").partitionBy("\U00010597").save(str(vithkuqi_path))
+
+
+def test_delta_as_nullable_keeps_map_keys_non_null_and_overwrite_schema_hygiene(spark, tmp_path):
+    """overwriteSchema=true strips stale column-level features, retains & enforces delta.constraints.*,
+    reuses column-mapping IDs/physicalNames only for unchanged-type columns with monotonic maxColumnId,
+    does not auto-upgrade timestampNtz, and syncs non-UC catalog columns & non-trailing partition order."""
+    delta_path = tmp_path / "delta_overwrite_hygiene"
+    table_name = "delta_overwrite_hygiene_tbl"
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {table_name} (
+              p STRING NOT NULL,
+              keep_id INT NOT NULL DEFAULT 7,
+              retype_col INT,
+              gen INT GENERATED ALWAYS AS (keep_id + 1),
+              nested STRUCT<unchanged: STRING, changed: INT>
+            )
+            USING DELTA
+            PARTITIONED BY (p)
+            LOCATION '{escape_sql_string_literal(str(delta_path))}'
+            TBLPROPERTIES (
+              'delta.columnMapping.mode' = 'name',
+              'delta.feature.allowColumnDefaults' = 'supported',
+              'delta.constraints.keep_positive' = 'keep_id > 0'
+            )
+            """
+        ).collect()
+        spark.sql(
+            f"INSERT INTO {table_name} (p, keep_id, retype_col, nested) "  # noqa: S608
+            "VALUES ('a', 10, 1, named_struct('unchanged', 'u1', 'changed', 5))"
+        ).collect()
+
+        before_schema = _latest_delta_schema(delta_path)
+        before_keep = _delta_field(before_schema, "keep_id")
+        before_retype = _delta_field(before_schema, "retype_col")
+        before_nested_unchanged = _delta_field(_delta_field(before_schema, "nested")["type"], "unchanged")
+        before_nested_changed = _delta_field(_delta_field(before_schema, "nested")["type"], "changed")
+        before_meta = next(a["metaData"] for a in reversed(_delta_log_actions(delta_path)) if "metaData" in a)
+        before_max_id = int(before_meta["configuration"]["delta.columnMapping.maxColumnId"])
+
+        # Overwrite schema with non-trailing partition column `(p, keep_id, retype_col, mp, nested)`:
+        # - `keep_id` keeps INT -> reuses (id, physicalName), loses DEFAULT 7 and NOT NULL
+        # - `retype_col` changes INT -> STRING -> gets fresh (id, physicalName) > before_max_id
+        # - `nested.unchanged` keeps STRING -> reuses nested (id, physicalName) even though `nested.changed` became BIGINT
+        # - `mp` MAP<STRING, STRUCT<k: INT>> has non-null map key and nullable nested struct child
+        overwrite_schema = StructType(
+            [
+                StructField("p", StringType(), False),
+                StructField("keep_id", IntegerType(), False),
+                StructField("retype_col", StringType(), False),
+                StructField(
+                    "mp",
+                    MapType(
+                        StringType(),
+                        StructType([StructField("k", IntegerType(), False)]),
+                        valueContainsNull=False,
+                    ),
+                    False,
+                ),
+                StructField(
+                    "nested",
+                    StructType(
+                        [
+                            StructField("unchanged", StringType(), False),
+                            StructField("changed", LongType(), False),
+                        ]
+                    ),
+                    False,
+                ),
+            ]
+        )
+
+        # Retained CHECK constraint `keep_id > 0` must still reject violating rows during overwriteSchema=true!
+        bad_df = spark.createDataFrame(
+            [("b", 0, "bad", {"x": Row(k=1)}, Row(unchanged="u", changed=9))],
+            schema=overwrite_schema,
+        )
+        with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+            bad_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").partitionBy(
+                "p"
+            ).saveAsTable(table_name)
+
+        good_df = spark.createDataFrame(
+            [("b", 25, "now_str", {"x": Row(k=1)}, Row(unchanged="u2", changed=99))],
+            schema=overwrite_schema,
+        )
+        good_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").partitionBy("p").saveAsTable(
+            table_name
+        )
+
+        after_schema = _latest_delta_schema(delta_path)
+        after_keep = _delta_field(after_schema, "keep_id")
+        after_retype = _delta_field(after_schema, "retype_col")
+        after_mp = _delta_field(after_schema, "mp")
+        after_nested_unchanged = _delta_field(_delta_field(after_schema, "nested")["type"], "unchanged")
+        after_nested_changed = _delta_field(_delta_field(after_schema, "nested")["type"], "changed")
+        after_meta = next(a["metaData"] for a in reversed(_delta_log_actions(delta_path)) if "metaData" in a)
+        after_max_id = int(after_meta["configuration"]["delta.columnMapping.maxColumnId"])
+
+        assert after_keep["nullable"] is True
+        assert "CURRENT_DEFAULT" not in after_keep["metadata"]
+        assert after_keep["metadata"]["delta.columnMapping.id"] == before_keep["metadata"]["delta.columnMapping.id"]
+        assert (
+            after_keep["metadata"]["delta.columnMapping.physicalName"]
+            == before_keep["metadata"]["delta.columnMapping.physicalName"]
+        )
+
+        assert after_retype["metadata"]["delta.columnMapping.id"] > before_max_id
+        assert (
+            after_retype["metadata"]["delta.columnMapping.physicalName"]
+            != before_retype["metadata"]["delta.columnMapping.physicalName"]
+        )
+        assert (
+            after_nested_unchanged["metadata"]["delta.columnMapping.id"]
+            == before_nested_unchanged["metadata"]["delta.columnMapping.id"]
+        )
+        assert (
+            after_nested_changed["metadata"]["delta.columnMapping.id"]
+            != before_nested_changed["metadata"]["delta.columnMapping.id"]
+        )
+        assert after_max_id > before_max_id
+
+        # Map valueContainsNull and nested struct child became nullable while Map keyType remains string.
+        assert after_mp["type"]["keyType"] == "string"
+        assert after_mp["type"]["valueContainsNull"] is True
+        assert after_mp["type"]["valueType"]["fields"][0]["nullable"] is True
+
+        # Post-commit non-UC catalog sync preserves exact non-trailing partition column order `(p, keep_id, ...)`.
+        assert spark.table(table_name).columns == ["p", "keep_id", "retype_col", "mp", "nested"]
+
+        # Guardrail #3: overwriteSchema with TIMESTAMP_NTZ on a legacy (1, 2) table without timestampNtz
+        # does NOT auto-upgrade protocol to (3, 7) timestampNtz.
+        legacy_path = tmp_path / "delta_no_auto_ntz_upgrade"
+        spark.createDataFrame([(1, "a")], ["id", "name"]).write.format("delta").save(str(legacy_path))
+        ntz_df = spark.sql("SELECT 1 AS id, TIMESTAMP_NTZ '2025-01-01 00:00:00' AS ts")
+        with pytest.raises(Exception, match=r"(?i)timestampNtz"):
+            ntz_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(str(legacy_path))
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
+
+
+def test_delta_replace_where_with_merge_schema_and_type_widening(spark, tmp_path):
+    """replaceWhere + mergeSchema=true evolves widened columns and newly added columns before
+    compiling the predicate and unioning surviving rows."""
+    delta_path = tmp_path / "delta_replace_where_evolve"
+    table_name = "delta_replace_where_evolve_tbl"
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {table_name} (
+              id INT,
+              grp STRING
+            )
+            USING DELTA
+            LOCATION '{escape_sql_string_literal(str(delta_path))}'
+            TBLPROPERTIES (
+              'delta.columnMapping.mode' = 'name',
+              'delta.enableTypeWidening' = 'true',
+              'delta.enableChangeDataFeed' = 'true'
+            )
+            """
+        ).collect()
+        spark.sql(f"INSERT INTO {table_name} VALUES (1, 'keep'), (2, 'replace')").collect()  # noqa: S608
+
+        replacement = spark.sql("SELECT CAST(3000000000 AS BIGINT) AS ID, 'replace' AS GRP, 'brand_new' AS extra")
+        (
+            replacement.write.format("delta")
+            .mode("overwrite")
+            .option("replaceWhere", "grp = 'replace'")
+            .option("mergeSchema", "true")
+            .save(str(delta_path))
+        )
+
+        rows = spark.read.format("delta").load(str(delta_path)).orderBy("id").collect()
+        assert [(r.id, r.grp, r.extra) for r in rows] == [
+            (1, "keep", None),
+            (3000000000, "replace", "brand_new"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}").collect()
+
+
+def test_delta_merge_schema_rejects_dependent_expressions_and_variant_struct_aliasing(spark, tmp_path):
+    """mergeSchema=true rejects widening CHECK-referenced columns, generated-column base columns,
+    and generated columns themselves with exact Delta error classes, and rejects evolving
+    VARIANT <-> STRUCT<metadata: BINARY, value: BINARY>."""
+    dep_path = tmp_path / "delta_merge_dep_errors"
+    dep_tbl = "delta_merge_dep_errors_tbl"
+    var_path = tmp_path / "delta_merge_variant_struct_reject"
+    var_tbl = "delta_merge_variant_struct_reject_tbl"
+    spark.sql(f"DROP TABLE IF EXISTS {dep_tbl}").collect()
+    spark.sql(f"DROP TABLE IF EXISTS {var_tbl}").collect()
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {dep_tbl} (
+              checked_col INT,
+              base_col INT,
+              gen_col INT GENERATED ALWAYS AS (base_col + 1)
+            )
+            USING DELTA
+            LOCATION '{escape_sql_string_literal(str(dep_path))}'
+            TBLPROPERTIES (
+              'delta.enableTypeWidening' = 'true',
+              'delta.constraints.chk_pos' = 'checked_col > 0'
+            )
+            """
+        ).collect()
+
+        with pytest.raises(Exception, match="DELTA_CONSTRAINT_DATA_TYPE_MISMATCH"):
+            (
+                spark.sql("SELECT CAST(10 AS BIGINT) AS checked_col, 1 AS base_col")
+                .write.format("delta")
+                .mode("append")
+                .option("mergeSchema", "true")
+                .save(str(dep_path))
+            )
+
+        with pytest.raises(Exception, match="DELTA_GENERATED_COLUMNS_DATA_TYPE_MISMATCH"):
+            (
+                spark.sql("SELECT 1 AS checked_col, CAST(10 AS BIGINT) AS base_col")
+                .write.format("delta")
+                .mode("append")
+                .option("mergeSchema", "true")
+                .save(str(dep_path))
+            )
+
+        with pytest.raises(Exception, match="DELTA_GENERATED_COLUMNS_EXPR_TYPE_MISMATCH"):
+            (
+                spark.sql("SELECT 1 AS checked_col, 1 AS base_col, CAST(2 AS BIGINT) AS gen_col")
+                .write.format("delta")
+                .mode("append")
+                .option("mergeSchema", "true")
+                .save(str(dep_path))
+            )
+
+        spark.sql(
+            f"""
+            CREATE TABLE {var_tbl} (
+              id INT,
+              v VARIANT,
+              s STRUCT<metadata: BINARY, value: BINARY>
+            )
+            USING DELTA
+            LOCATION '{escape_sql_string_literal(str(var_path))}'
+            """
+        ).collect()
+
+        with pytest.raises(Exception, match=r"(?i)(variant|incompatible|cannot)"):
+            (
+                spark.sql(
+                    "SELECT 1 AS id, named_struct('metadata', X'01', 'value', X'00') AS v, "
+                    "named_struct('metadata', X'01', 'value', X'00') AS s"
+                )
+                .write.format("delta")
+                .mode("append")
+                .option("mergeSchema", "true")
+                .save(str(var_path))
+            )
+
+        with pytest.raises(Exception, match=r"(?i)(variant|incompatible|cannot)"):
+            (
+                spark.sql("SELECT 1 AS id, parse_json('1') AS v, parse_json('1') AS s")
+                .write.format("delta")
+                .mode("append")
+                .option("mergeSchema", "true")
+                .save(str(var_path))
+            )
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dep_tbl}").collect()
+        spark.sql(f"DROP TABLE IF EXISTS {var_tbl}").collect()

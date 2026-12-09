@@ -1609,8 +1609,8 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
             )
         )
         unity_fault_proxy.clear_records()
-        with pytest.raises(Exception, match=r"(?i)catalog-managed|constraint|not supported"):
-            spark.sql(f"ALTER TABLE {reuse_cat}.db.t1 ADD CONSTRAINT pos CHECK (id > 0)")
+        with pytest.raises(Exception, match=r"(?i)Snapshot references require an Iceberg table|not supported"):
+            spark.sql(f"ALTER TABLE {reuse_cat}.db.t1 CREATE BRANCH b1")
         reuse_load_reqs = [
             r
             for r in unity_fault_proxy.records("main")
@@ -1803,12 +1803,14 @@ def test_legacy_preview_api_fallback_payloads_and_retries(
         assert _rows(spark, f"SELECT count(*) AS c FROM {database}.leg_tbl") == [(1,)]
         assert not [r for r in unity_fault_proxy.records("main") if "/delta/v1/" in r.rel_path]
 
-        # 4. VARIANT / ARRAY<VARIANT> metadata commit on legacy Preview API is rejected cleanly!
+        # 4. VARIANT / ARRAY<VARIANT> metadata commit on legacy Preview API succeeds via struct encoding!
         spark.sql(f"CREATE TABLE {database}.leg_var (id INT) USING delta")
-        with pytest.raises(Exception, match=r"(?i)variant|not supported|metadata"):
-            spark.sql(f"CREATE OR REPLACE TABLE {database}.leg_var (id INT, v VARIANT) USING delta")
-        with pytest.raises(Exception, match=r"(?i)variant|not supported|metadata"):
-            spark.sql(f"CREATE OR REPLACE TABLE {database}.leg_var (id INT, va ARRAY<VARIANT>) USING delta")
+        spark.sql(f"CREATE OR REPLACE TABLE {database}.leg_var (id INT, v VARIANT) USING delta")
+        spark.sql(f"INSERT INTO {database}.leg_var SELECT 1, parse_json('{{\"a\":10}}')")
+        assert _rows(spark, f"SELECT id, to_json(v) AS vj FROM {database}.leg_var") == [(1, '{"a":10}')]
+        spark.sql(f"CREATE OR REPLACE TABLE {database}.leg_var (id INT, va ARRAY<VARIANT>) USING delta")
+        spark.sql(f"INSERT INTO {database}.leg_var SELECT 2, array(parse_json('[7,8]'))")
+        assert _rows(spark, f"SELECT id, to_json(va[0]) AS vaj FROM {database}.leg_var") == [(2, "[7,8]")]
 
         # 5. Legacy CREATE TABLE IF NOT EXISTS concurrent 409 TABLE_ALREADY_EXISTS race on /staging-tables!
         race_tbl = f"{database}.race_tbl"
@@ -2168,12 +2170,13 @@ def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
                     status=500,
                     headers={"Content-Type": "text/plain"},
                     body=plain_500_body,
-                    remaining=1,
+                    remaining=None,
                 )
             )
             with pytest.raises(Exception, match=r"500") as exc_tbl_plain:
                 bearer_spark.sql(f"SELECT id, val FROM {fqn}").collect()
             _assert_clean(str(exc_tbl_plain.value))
+            unity_fault_proxy.reset()
 
             unity_fault_proxy.add_rule(
                 FaultRule(
@@ -2183,7 +2186,7 @@ def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
                     action="respond",
                     status=500,
                     body=structured_500_body,
-                    remaining=1,
+                    remaining=None,
                 )
             )
             with pytest.raises(Exception, match=r"500") as exc_tbl_json:
@@ -2191,6 +2194,7 @@ def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
             tbl_json_msg = str(exc_tbl_json.value)
             assert "[REDACTED]" in tbl_json_msg, tbl_json_msg
             _assert_clean(tbl_json_msg)
+            unity_fault_proxy.reset()
 
             unity_fault_proxy.add_rule(
                 FaultRule(
@@ -3867,3 +3871,228 @@ def test_unlatched_staged_ctas_preserves_staging_api_mode_across_v1_latch(
             f"{unity_rest_url}/schemas/{quote(f'{DEFAULT_CATALOG}.{db}', safe='')}?force=true",
             timeout=10,
         )
+
+
+def test_preview_fallback_ddl_staging_variant_and_comment_clear_on_v070(
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_storage_root: Path,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+) -> None:
+    """Simulated Preview mode on uc-0.7.0 stages DDL CREATE TABLE via BeforeCatalogLakeSource,
+    commits VARIANT schemas, and clears table comments with `description: \"\"`."""
+    _require_v1(unity_uses_delta_api)
+    prev_cat = f"prevsim_{uuid.uuid4().hex[:6]}"
+    create_uc_catalog(unity_rest_url, prev_cat, unity_storage_root / prev_cat)
+    create_uc_schema(unity_rest_url, prev_cat, "db")
+    unity_fault_proxy.reset()
+    try:
+        # Force `/delta/v1` probe for `prev_cat` to fall back and latch onto `DeltaCommitApi::Preview`.
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="main",
+                method="GET",
+                path_predicate=lambda p: p.startswith("/delta/v1/config") and prev_cat in p,
+                action="respond",
+                status=404,
+                body=b"not found",
+                remaining=None,
+            )
+        )
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                route_tag="main",
+                method="GET",
+                path_predicate=lambda p: f"/delta/v1/catalogs/{prev_cat}/" in p,
+                action="respond",
+                status=404,
+                body=b"not found",
+                remaining=None,
+            )
+        )
+
+        unity_fault_proxy.clear_records()
+        spark.sql(
+            f"CREATE TABLE {prev_cat}.db.t_ddl (id INT, v VARIANT) USING delta "
+            "COMMENT 'preview initial' TBLPROPERTIES ('delta.columnMapping.mode' = 'name')"
+        )
+        recs = unity_fault_proxy.records("main")
+        stage_idx = next(
+            i for i, r in enumerate(recs) if r.method == "POST" and urlsplit(r.rel_path).path == "/staging-tables"
+        )
+        table_idx = next(i for i, r in enumerate(recs) if r.method == "POST" and urlsplit(r.rel_path).path == "/tables")
+        assert stage_idx < table_idx, recs
+        loc = _location_to_path(_table_location(spark, f"{prev_cat}.db.t_ddl"))
+        assert _delta_commit_file(loc, 0).is_file()
+
+        spark.sql(f"INSERT INTO {prev_cat}.db.t_ddl SELECT 1, parse_json('{{\"ok\":true}}')")
+        assert _rows(spark, f"SELECT id, to_json(v) AS vj FROM {prev_cat}.db.t_ddl") == [(1, '{"ok":true}')]
+
+        unity_fault_proxy.clear_records()
+        spark.sql(f"COMMENT ON TABLE {prev_cat}.db.t_ddl IS NULL")
+        commit_payloads = [
+            json.loads(r.body.decode("utf-8"))
+            for r in unity_fault_proxy.records("main")
+            if r.method == "POST" and urlsplit(r.rel_path).path == "/delta/preview/commits"
+        ]
+        assert commit_payloads, "expected POST /delta/preview/commits for COMMENT ON TABLE IS NULL"
+        assert commit_payloads[-1]["metadata"]["description"] == ""
+        ext_rows = spark.sql(f"DESCRIBE TABLE EXTENDED {prev_cat}.db.t_ddl").collect()
+        assert not any(str(r["col_name"]).strip() == "Comment" for r in ext_rows), ext_rows
+    finally:
+        unity_fault_proxy.reset()
+        delete_uc_catalog(unity_rest_url, prev_cat)
+
+
+def test_http_url_guard_workspace_uri_oauth_trailing_slash_legacy_get_retries_and_case_cache(
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
+    """Enforces allow_http_url=False default, normalizes host-only workspace_api_uri & trailing-slash
+    authority_host, retries transient 503s on all 4 legacy GET endpoints, and unifies mixed-case
+    namespaces & default-catalog list_databases in CachingCatalogProvider."""
+    _require_v1(unity_uses_delta_api)
+    from pysail import _native
+
+    # 1. Native UnityCatalogProvider rejects plain `http://` when `allow_http_url` is omitted/False.
+    with pytest.raises(Exception, match=r"(?i)http|https|allow_http_url"):
+        _native._catalog._unity.UnityCatalogProvider(  # noqa: SLF001
+            "reject-http",
+            unity_rest_url,
+            DEFAULT_CATALOG,
+        )
+
+    # 2. Server-level `allow_http_url` default (without `UNITY_ALLOW_HTTP_URL`) rejects `http://`.
+    proxy = UnityFaultProxy(unity_rest_url)
+    try:
+        http_cat_cfg = f'[{{name="sail", type="unity", uri="{proxy.origin_url}", default_catalog="{DEFAULT_CATALOG}"}}]'
+
+        def _query_http_blocked_catalog() -> None:
+            with (
+                isolated_spark_connect_server(
+                    mode="local",
+                    envs={
+                        "SAIL_CATALOG__LIST": http_cat_cfg,
+                        "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                    },
+                ) as http_blocked_server,
+                spark_session_factory(http_blocked_server.remote) as blocked_sessions,
+            ):
+                blocked_sessions.create().sql("SHOW SCHEMAS").collect()
+
+        with pytest.raises(Exception, match=r"(?i)http|https|allow_http_url"):
+            _query_http_blocked_catalog()
+
+        # 3. Host-only `uri` (`http://127.0.0.1:<port>/`), trailing-slash `AZURE_AUTHORITY_HOST`
+        # (`http://127.0.0.1:<port>/` -> no double `//` in `/<tenant>/oauth2/v2.0/token`),
+        # transient 503 retries on all 4 legacy GETs, and CachingCatalogProvider case-folding!
+        oauth_paths: list[str] = []
+
+        def _oauth_resp(rec: RecordedRequest) -> tuple[int, dict[str, str], bytes]:
+            oauth_paths.append(rec.rel_path)
+            body = json.dumps({"access_token": "uc-oauth-tok", "token_type": "Bearer", "expires_in": 3600}).encode(
+                "utf-8"
+            )
+            return 200, {"Content-Type": "application/json"}, body
+
+        proxy.add_rule(
+            FaultRule(
+                route_tag="",
+                method="POST",
+                path_predicate=lambda p: "oauth2/v2.0/token" in p,
+                action="respond",
+                response_factory=_oauth_resp,
+                remaining=None,
+            )
+        )
+
+        # Inject one transient 503 on each of the 4 legacy GET endpoints.
+        for pred in (
+            lambda p: urlsplit(p).path == "/schemas",
+            lambda p: urlsplit(p).path.startswith("/schemas/"),
+            lambda p: urlsplit(p).path == "/tables",
+            lambda p: urlsplit(p).path.startswith("/tables/"),
+        ):
+            proxy.add_rule(
+                FaultRule(
+                    route_tag="",
+                    method="GET",
+                    path_predicate=pred,
+                    action="respond",
+                    status=503,
+                    body=b'{"error_code":"TEMPORARILY_UNAVAILABLE","message":"transient 503"}',
+                    remaining=1,
+                )
+            )
+
+        cached_cat_cfg = (
+            f'[{{name="sail", type="unity", uri="{proxy.origin_url}/", default_catalog="{DEFAULT_CATALOG}", '
+            'database_cache_type="session", table_cache_type="session", view_cache_type="session"}]'
+        )
+        with (
+            isolated_spark_connect_server(
+                mode="local",
+                envs={
+                    "SAIL_CATALOG__LIST": cached_cat_cfg,
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                    "UNITY_ALLOW_HTTP_URL": "true",
+                    "UNITY_AUTHORITY_ID": "test-tenant",
+                    "UNITY_CLIENT_ID": "test-client",
+                    "UNITY_CLIENT_SECRET": "test-secret",
+                    "UNITY_AUTHORITY_HOST": f"{proxy.origin_url}/",
+                },
+            ) as srv,
+            spark_session_factory(srv.remote) as sessions,
+        ):
+            sess = sessions.create()
+            # `SHOW SCHEMAS` (prefix=None) and `SHOW SCHEMAS IN sail_test_catalog` share one cached `GET /schemas`.
+            expected_schema_name = f"{DEFAULT_CATALOG}.{database}"
+            schemas_unqual = {r[0] for r in sess.sql("SHOW SCHEMAS").collect()}
+            assert expected_schema_name in schemas_unqual
+            assert oauth_paths == ["/test-tenant/oauth2/v2.0/token"]
+            before_schema_gets = len(
+                [r for r in proxy.records("") if r.method == "GET" and urlsplit(r.rel_path).path == "/schemas"]
+            )
+            schemas_qual = {r[0] for r in sess.sql(f"SHOW SCHEMAS IN {DEFAULT_CATALOG}").collect()}
+            after_schema_gets = len(
+                [r for r in proxy.records("") if r.method == "GET" and urlsplit(r.rel_path).path == "/schemas"]
+            )
+            assert expected_schema_name in schemas_qual
+            assert after_schema_gets == before_schema_gets
+
+            # Create table & exercise legacy GET retries (`get_database`, `list_tables`, `get_table`) + case-folded cache.
+            sess.sql(f"CREATE TABLE {database}.cache_ci_t (id INT) USING delta")
+            sess.sql(f"INSERT INTO {database}.cache_ci_t VALUES (1)")
+            db_upper = database.upper()
+            assert [r.tableName for r in sess.sql(f"SHOW TABLES IN {database}").collect()] == ["cache_ci_t"]
+            list_tbl_gets_before = len(
+                [r for r in proxy.records("") if r.method == "GET" and urlsplit(r.rel_path).path == "/tables"]
+            )
+            # Mixed-case `SHOW TABLES IN DB_UPPER` hits the same canonical session cache entry (`0` new GET /tables).
+            assert [r.tableName for r in sess.sql(f"SHOW TABLES IN {db_upper}").collect()] == ["cache_ci_t"]
+            list_tbl_gets_after = len(
+                [r for r in proxy.records("") if r.method == "GET" and urlsplit(r.rel_path).path == "/tables"]
+            )
+            assert list_tbl_gets_after == list_tbl_gets_before
+
+            # Exercise legacy `get_table` 503 retry (`GET /tables/{full_name}`), then verify 2-part UPPERCASE
+            # `SHOW TABLES` hits the same canonical `table_cache` entry as 1-part lowercase (`0` extra `GET /tables`),
+            # mutate via 2-part namespace, and verify 1-part `SHOW TABLES` sees the cache invalidation.
+            assert [c.name for c in sess.catalog.listColumns(f"{database}.cache_ci_t")] == ["id"]
+            list_before_2part = len(
+                [r for r in proxy.records("") if r.method == "GET" and urlsplit(r.rel_path).path == "/tables"]
+            )
+            assert [
+                r.tableName for r in sess.sql(f"SHOW TABLES IN {DEFAULT_CATALOG.upper()}.{db_upper}").collect()
+            ] == ["cache_ci_t"]
+            list_after_2part = len(
+                [r for r in proxy.records("") if r.method == "GET" and urlsplit(r.rel_path).path == "/tables"]
+            )
+            assert list_after_2part == list_before_2part
+
+            sess.sql(f"DROP TABLE {DEFAULT_CATALOG}.{database}.cache_ci_t")
+            assert [r.tableName for r in sess.sql(f"SHOW TABLES IN {database}").collect()] == []
+    finally:
+        proxy.close()

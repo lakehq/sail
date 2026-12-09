@@ -144,10 +144,10 @@ def test_arrow_types_delta_log_schema_conversion(spark, tmp_path: Path) -> None:
         "i16": "short",
         "i32": "integer",
         "i64": "long",
-        "u8": "byte",
-        "u16": "short",
-        "u32": "integer",
-        "u64": "long",
+        "u8": "short",
+        "u16": "integer",
+        "u32": "long",
+        "u64": "decimal(20,0)",
         "f32": "float",
         "f64": "double",
         "utf8": "string",
@@ -198,6 +198,9 @@ def test_arrow_types_delta_log_schema_conversion(spark, tmp_path: Path) -> None:
             pa.field("list_view", pa.list_view(pa.int64())),
             pa.field("large_list_view", pa.large_list_view(pa.int64())),
             pa.field("struct_ts_variant", pa.struct([pa.field("ts", pa.timestamp("us")), variant_field])),
+            pa.field("nested_ts_s_ntz", pa.struct([pa.field("ts", pa.timestamp("s"))])),
+            pa.field("nested_ts_ms_ntz", pa.struct([pa.field("ts", pa.timestamp("ms"))])),
+            pa.field("ts_ns_ntz", pa.timestamp("ns")),
         ]
     )
     src_schema_only = _write_arrow_file(
@@ -209,22 +212,29 @@ def test_arrow_types_delta_log_schema_conversion(spark, tmp_path: Path) -> None:
         "list_view": _array_json("long"),
         "large_list_view": _array_json("long"),
         "struct_ts_variant": _struct_json([_field_json("ts", "timestamp_ntz"), _field_json("v", "variant")]),
+        "nested_ts_s_ntz": _struct_json([_field_json("ts", "timestamp_ntz")]),
+        "nested_ts_ms_ntz": _struct_json([_field_json("ts", "timestamp_ntz")]),
+        "ts_ns_ntz": "timestamp_ntz",
     }
 
-    # 3. Unsupported Arrow types (nested timestamps bypass top-level Arrow normalization).
+    # 3. Unsupported Arrow types and empty-physical-leaf write schemas.
     unsupported_tables: list[tuple[str, pa.Table]] = [
         (label, pa.Table.from_pylist([], schema=arrow_schema))
         for label, arrow_schema in [
             ("float16", pa.schema([pa.field("c", pa.float16())])),
             ("struct_float16", pa.schema([pa.field("c", pa.struct([pa.field("bad", pa.float16())]))])),
-            ("nested_ts_s_ntz", pa.schema([pa.field("c", pa.struct([pa.field("ts", pa.timestamp("s"))]))])),
-            ("nested_ts_ms_ntz", pa.schema([pa.field("c", pa.struct([pa.field("ts", pa.timestamp("ms"))]))])),
-            ("ts_ns_ntz", pa.schema([pa.field("c", pa.timestamp("ns"))])),
             ("time32_s", pa.schema([pa.field("c", pa.time32("s"))])),
             ("time64_us", pa.schema([pa.field("c", pa.time64("us"))])),
             ("duration_us", pa.schema([pa.field("c", pa.duration("us"))])),
             ("interval_mdn", pa.schema([pa.field("c", pa.month_day_nano_interval())])),
             ("null_type", pa.schema([pa.field("c", pa.null())])),
+            ("empty_struct", pa.schema([pa.field("id", pa.int32()), pa.field("s", pa.struct([]))])),
+            (
+                "void_only_struct",
+                pa.schema([pa.field("id", pa.int32()), pa.field("s", pa.struct([pa.field("v", pa.null())]))]),
+            ),
+            ("array_of_void", pa.schema([pa.field("id", pa.int32()), pa.field("a", pa.list_(pa.null()))])),
+            ("map_of_void", pa.schema([pa.field("id", pa.int32()), pa.field("m", pa.map_(pa.string(), pa.null()))])),
             ("ree", pa.schema([pa.field("c", pa.run_end_encoded(pa.int32(), pa.utf8()))])),
             ("dec32_neg_scale", pa.schema([pa.field("c", pa.decimal32(5, -1))])),
             ("dec64_neg_scale", pa.schema([pa.field("c", pa.decimal64(5, -1))])),
@@ -797,3 +807,111 @@ def test_arrow_timestamp_variants_merge_schema(spark, tmp_path: Path) -> None:
         ).save(str(ntz_path))
     assert list(_commits(ltz_path)) == ltz_commits_before
     assert list(_commits(ntz_path)) == ntz_commits_before
+
+
+def test_void_ddl_evolution_unsigned_safety_and_field_metadata_preservation(spark, tmp_path: Path) -> None:
+    """Covers VOID DDL creation & mergeSchema evolution, lossy unsigned-to-same-width-signed
+    rejection, and closed-set string vs typed column metadata preservation."""
+    # 1. Pure DDL CREATE TABLE with VOID column succeeds, while ARRAY<VOID> and data writes to
+    # all-VOID schemas fail with exact Delta error classes.
+    void_only_ddl_path = tmp_path / "delta_void_only_ddl"
+    void_only_tbl = _table_name("void_only_ddl")
+    spark.sql(
+        f"CREATE TABLE {void_only_tbl} (v VOID) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(void_only_ddl_path))}'"
+    ).collect()
+    try:
+        assert _delta_schema_fields(void_only_ddl_path) == {"v": "void"}
+        with pytest.raises(Exception, match="DELTA_CANNOT_WRITE_EMPTY_SCHEMA"):
+            spark.sql(f"INSERT INTO {void_only_tbl} VALUES (NULL)").collect()  # noqa: S608
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {void_only_tbl}").collect()
+
+    bad_void_arr_tbl = _table_name("bad_void_arr")
+    with pytest.raises(Exception, match="DELTA_COMPLEX_TYPE_COLUMN_CONTAINS_NULL_TYPE"):
+        spark.sql(
+            f"CREATE TABLE {bad_void_arr_tbl} (a ARRAY<VOID>) USING DELTA "
+            f"LOCATION '{escape_sql_string_literal(str(tmp_path / 'bad_void_arr'))}'"
+        ).collect()
+
+    # VOID alongside a physical leaf column writes cleanly and evolves to concrete types via mergeSchema
+    # without requiring delta.enableTypeWidening.
+    void_evolve_path = tmp_path / "delta_void_evolve"
+    void_evolve_tbl = _table_name("void_evolve")
+    spark.sql(
+        f"CREATE TABLE {void_evolve_tbl} (id INT, v VOID) USING DELTA "
+        f"LOCATION '{escape_sql_string_literal(str(void_evolve_path))}'"
+    ).collect()
+    try:
+        spark.sql(f"INSERT INTO {void_evolve_tbl} VALUES (1, NULL)").collect()  # noqa: S608
+        spark.sql("SELECT 2 AS id, 'promoted' AS v").write.format("delta").mode("append").option(
+            "mergeSchema", "true"
+        ).save(str(void_evolve_path))
+        assert _delta_schema_fields(void_evolve_path) == {"id": "integer", "v": "string"}
+        assert [(r.id, r.v) for r in spark.table(void_evolve_tbl).orderBy("id").collect()] == [
+            (1, None),
+            (2, "promoted"),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {void_evolve_tbl}").collect()
+
+    # 2. Appending UInt32 into an Int32 table column must NOT silently allow a lossy same-width cast.
+    int32_path = tmp_path / "delta_int32_vs_uint32"
+    int32_tbl = _table_name("int32_vs_uint32")
+    spark.sql(
+        f"CREATE TABLE {int32_tbl} (val INT) USING DELTA LOCATION '{escape_sql_string_literal(str(int32_path))}'"
+    ).collect()
+    try:
+        src_u32 = _write_arrow_file(
+            tmp_path / "src_u32_overflow",
+            pa.table({"val": pa.array([3_000_000_000], type=pa.uint32())}),
+        )
+        with pytest.raises(Exception, match=r"(?i)(schema|cast|mismatch|overflow|incompatible)"):
+            spark.read.format("arrow").load(str(src_u32)).write.format("delta").mode("append").save(str(int32_path))
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {int32_tbl}").collect()
+
+    # 3. Closed-set field metadata: string values that look like numbers/booleans/JSON in `comment`
+    # or custom string keys stay JSON strings in `schemaString`, while `SPARK::metadata::json` unpacks
+    # preserving exact JSON value types.
+    meta_arrow_schema = pa.schema(
+        [
+            pa.field(
+                "Éclair",
+                pa.int32(),
+                nullable=True,
+                metadata={
+                    b"comment": b"123",
+                    b"custom_bool_looking": b"true",
+                    b"SPARK::metadata::json": json.dumps(
+                        {"spark_num": 42, "spark_flag": True, "spark_str": "false"}
+                    ).encode("utf-8"),
+                },
+            )
+        ]
+    )
+    src_meta = _write_arrow_file(
+        tmp_path / "src_field_metadata",
+        pa.table([pa.array([7], type=pa.int32())], schema=meta_arrow_schema),
+    )
+    out_meta = tmp_path / "delta_field_metadata"
+    spark.read.format("arrow").load(str(src_meta)).write.format("delta").save(str(out_meta))
+
+    raw_schema = json.loads(_effective(out_meta, "metaData")["schemaString"])
+    field_meta = raw_schema["fields"][0]["metadata"]
+    assert field_meta["comment"] == "123"
+    assert isinstance(field_meta["comment"], str)
+    assert field_meta["custom_bool_looking"] == "true"
+    assert isinstance(field_meta["custom_bool_looking"], str)
+    assert field_meta["spark_num"] == 42
+    assert field_meta["spark_flag"] is True
+    assert field_meta["spark_str"] == "false"
+    assert "SPARK::metadata::json" not in field_meta
+
+    # Case-insensitive non-ASCII write into `Éclair` via `éclair`.
+    src_ci = _write_arrow_file(
+        tmp_path / "src_eclair_lower",
+        pa.table({"éclair": pa.array([9], type=pa.int32())}),
+    )
+    spark.read.format("arrow").load(str(src_ci)).write.format("delta").mode("append").save(str(out_meta))
+    assert [r[0] for r in spark.read.format("delta").load(str(out_meta)).orderBy("`Éclair`").collect()] == [7, 9]

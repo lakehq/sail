@@ -3,9 +3,13 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
+use parquet_variant_compute::VariantType;
 use sail_common::spec::SPARK_METADATA_JSON_KEY;
 use sail_common_datafusion::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY;
+use sail_common_datafusion::uuid::is_uuid_field;
+use sail_common_datafusion::variant::is_variant_storage_field;
 
+use crate::schema::arrow_conversions::unshredded_variant_arrow_type;
 use crate::schema::mapping::is_column_mapping_metadata_key;
 use crate::spec::ColumnMetadataKey;
 
@@ -73,7 +77,11 @@ fn fields_differ(schema: &Schema, fields: &[Field]) -> bool {
 }
 
 fn strip_column_mapping_field(field: &Field) -> Field {
-    let stripped_type = transform_nested_fields(field.data_type(), strip_column_mapping_field);
+    let stripped_type = if is_variant_storage_field(field) {
+        field.data_type().clone()
+    } else {
+        transform_nested_fields(field.data_type(), strip_column_mapping_field)
+    };
     let mut stripped_field = if &stripped_type != field.data_type() {
         field.clone().with_data_type(stripped_type)
     } else {
@@ -126,15 +134,47 @@ fn transform_nested_fields(data_type: &DataType, transform: fn(&Field) -> Field)
             DataType::LargeListView(Arc::new(transform(field.as_ref())))
         }
         DataType::Map(field, sorted) => DataType::Map(Arc::new(transform(field.as_ref())), *sorted),
+        DataType::Dictionary(key, value) => {
+            let inner = transform(&Field::new("", (**value).clone(), true));
+            DataType::Dictionary(key.clone(), Box::new(inner.data_type().clone()))
+        }
         _ => data_type.clone(),
     }
 }
 
 fn normalize_field(field: &Field) -> Field {
+    if let DataType::Dictionary(_, value_type) = field.data_type() {
+        let unwrapped = field.clone().with_data_type((**value_type).clone());
+        return normalize_field(&unwrapped);
+    }
+    if is_variant_storage_field(field) {
+        let normalized = field
+            .clone()
+            .with_data_type(unshredded_variant_arrow_type())
+            .with_extension_type(VariantType);
+        return strip_sail_write_metadata(normalized);
+    }
     let normalized_type = match field.data_type() {
         DataType::Timestamp(_, Some(_)) => {
             DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::<str>::from("UTC")))
         }
+        DataType::Timestamp(
+            TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Nanosecond,
+            None,
+        ) => DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Date64 => DataType::Date32,
+        DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
+        DataType::LargeBinary | DataType::BinaryView => DataType::Binary,
+        DataType::FixedSizeBinary(_) if !is_uuid_field(field) => DataType::Binary,
+        DataType::UInt8 => DataType::Int16,
+        DataType::UInt16 => DataType::Int32,
+        DataType::UInt32 => DataType::Int64,
+        DataType::UInt64 => DataType::Decimal128(20, 0),
+        DataType::List(elem)
+        | DataType::LargeList(elem)
+        | DataType::FixedSizeList(elem, _)
+        | DataType::ListView(elem)
+        | DataType::LargeListView(elem) => DataType::List(Arc::new(normalize_field(elem.as_ref()))),
         data_type => transform_nested_fields(data_type, normalize_field),
     };
     let normalized_field = if &normalized_type != field.data_type() {

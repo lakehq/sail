@@ -6,26 +6,132 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use prost::Message;
 use prost_build::Config;
 use quote::{format_ident, quote};
 use serde::Deserialize;
 
+fn clear_map_entry_at_path(
+    messages: &mut [prost_types::DescriptorProto],
+    path: &[&str],
+    loc_prefix: &[i32],
+    list_tag: i32,
+    missing_locations: &mut Vec<Vec<i32>>,
+) -> Result<(), String> {
+    let Some((&head, tail)) = path.split_first() else {
+        return Err("empty descriptor path".to_string());
+    };
+    let (idx, msg) = messages
+        .iter_mut()
+        .enumerate()
+        .find(|(_, m)| m.name() == head)
+        .ok_or_else(|| format!("descriptor message `{head}` not found"))?;
+    let idx = i32::try_from(idx).map_err(|e| e.to_string())?;
+    let mut loc_path = Vec::with_capacity(loc_prefix.len() + 2);
+    loc_path.extend_from_slice(loc_prefix);
+    loc_path.push(list_tag);
+    loc_path.push(idx);
+    if tail.is_empty() {
+        if let Some(opts) = msg.options.as_mut() {
+            opts.map_entry = None;
+        }
+        missing_locations.push(loc_path.clone());
+        for field_idx in 0..msg.field.len() {
+            let field_idx = i32::try_from(field_idx).map_err(|e| e.to_string())?;
+            let mut field_loc = Vec::with_capacity(loc_path.len() + 2);
+            field_loc.extend_from_slice(&loc_path);
+            field_loc.push(2);
+            field_loc.push(field_idx);
+            missing_locations.push(field_loc);
+        }
+        Ok(())
+    } else {
+        clear_map_entry_at_path(&mut msg.nested_type, tail, &loc_path, 3, missing_locations)
+    }
+}
+
+fn clear_wire_ordered_map_entries(
+    fds: &mut prost_types::FileDescriptorSet,
+) -> Result<Vec<String>, String> {
+    const TARGETS: &[(&str, &[&[&str]])] = &[
+        (
+            "spark/connect/commands.proto",
+            &[
+                &["WriteOperation", "OptionsEntry"],
+                &["WriteOperationV2", "OptionsEntry"],
+                &["WriteOperationV2", "TablePropertiesEntry"],
+                &["WriteStreamOperationStart", "OptionsEntry"],
+            ],
+        ),
+        (
+            "spark/connect/relations.proto",
+            &[
+                &["Read", "NamedTable", "OptionsEntry"],
+                &["Read", "DataSource", "OptionsEntry"],
+            ],
+        ),
+        (
+            "spark/connect/catalog.proto",
+            &[
+                &["CreateExternalTable", "OptionsEntry"],
+                &["CreateTable", "OptionsEntry"],
+            ],
+        ),
+    ];
+
+    let mut synthetic_entries = Vec::new();
+    for &(file_name, paths) in TARGETS {
+        let file = fds
+            .file
+            .iter_mut()
+            .find(|f| f.name() == file_name)
+            .ok_or_else(|| format!("FileDescriptorProto `{file_name}` not found"))?;
+        let package = file.package().to_string();
+        let mut missing_locations = Vec::new();
+        for &path in paths {
+            clear_map_entry_at_path(&mut file.message_type, path, &[], 4, &mut missing_locations)?;
+            let joined = path.join(".");
+            if package.is_empty() {
+                synthetic_entries.push(format!(".{joined}"));
+            } else {
+                synthetic_entries.push(format!(".{package}.{joined}"));
+            }
+        }
+        if let Some(sci) = file.source_code_info.as_mut() {
+            for loc_path in missing_locations {
+                if !sci.location.iter().any(|l| l.path == loc_path) {
+                    sci.location.push(prost_types::source_code_info::Location {
+                        path: loc_path,
+                        ..Default::default()
+                    });
+                }
+            }
+            sci.location.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+    }
+    Ok(synthetic_entries)
+}
+
 fn build_proto() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
     let descriptor_path = out_dir.join("spark_connect_descriptor.bin");
-    let mut config = Config::new();
-    config.skip_debug([
+    let discard_dir = out_dir.join("reflection_discard");
+    std::fs::create_dir_all(&discard_dir)?;
+
+    let mut pass1_config = Config::new();
+    pass1_config.skip_debug([
         "spark.connect.LocalRelation",
         "spark.connect.ExecutePlanResponse.ArrowBatch",
     ]);
     tonic_prost_build::configure()
         .protoc_arg("--experimental_allow_proto3_optional")
+        .out_dir(&discard_dir)
         .file_descriptor_set_path(&descriptor_path)
         .compile_well_known_types(true)
         .extern_path(".google.protobuf", "::pbjson_types")
         .build_server(true)
         .compile_with_config(
-            config,
+            pass1_config,
             &[
                 "proto/spark/connect/base.proto",
                 "proto/spark/connect/catalog.proto",
@@ -41,9 +147,25 @@ fn build_proto() -> Result<(), Box<dyn std::error::Error>> {
             &["proto"],
         )?;
 
-    let descriptors = std::fs::read(descriptor_path)?;
+    let raw_bytes = std::fs::read(&descriptor_path)?;
+    let mut fds = prost_types::FileDescriptorSet::decode(raw_bytes.as_slice())?;
+    let synthetic_entries = clear_wire_ordered_map_entries(&mut fds)?;
+
+    let mut pass2_config = Config::new();
+    pass2_config.skip_debug([
+        "spark.connect.LocalRelation",
+        "spark.connect.ExecutePlanResponse.ArrowBatch",
+    ]);
+    pass2_config.disable_comments(synthetic_entries);
+    let modified_bytes = prost::Message::encode_to_vec(&fds);
+    tonic_prost_build::configure()
+        .compile_well_known_types(true)
+        .extern_path(".google.protobuf", "::pbjson_types")
+        .build_server(true)
+        .compile_fds_with_config(fds, pass2_config)?;
+
     pbjson_build::Builder::new()
-        .register_descriptors(&descriptors)?
+        .register_descriptors(&modified_bytes)?
         .build(&[".spark.connect"])?;
     Ok(())
 }

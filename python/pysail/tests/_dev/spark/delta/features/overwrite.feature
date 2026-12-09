@@ -266,3 +266,65 @@ Feature: Delta Lake Overwrite
         | 3  | Carol |
         | 4  | Dave  |
 
+  Rule: Query-derived schemas normalize to nullable while explicit DDL preserves NOT NULL and validates unmapped names
+
+    Scenario: CTAS stores nullable top-level and nested struct fields while explicit DDL preserves NOT NULL
+      Given variable location for temporary directory delta_ctas_as_nullable
+      Given variable location_ddl for temporary directory delta_ddl_not_null
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_ctas_as_nullable
+        """
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_ddl_not_null
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_ctas_as_nullable
+        USING DELTA
+        LOCATION {{ location.sql }}
+        AS SELECT 1 AS id, named_struct('a', 2, 'b', 'hello') AS payload
+        """
+      Then delta log first commit protocol and metadata contains
+        | path                                                  | value |
+        | metaData.schemaString.fields[0].nullable              | true  |
+        | metaData.schemaString.fields[1].nullable              | true  |
+        | metaData.schemaString.fields[1].type.fields[0].nullable | true |
+        | metaData.schemaString.fields[1].type.fields[1].nullable | true |
+      Given statement template
+        """
+        CREATE TABLE delta_ddl_not_null (
+          id INT NOT NULL,
+          payload STRUCT<a: INT NOT NULL> NOT NULL
+        )
+        USING DELTA
+        LOCATION {{ location_ddl.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_ddl_not_null VALUES (1, named_struct('a', 10))
+        """
+      When query
+        """
+        SELECT id, payload.a AS a FROM delta_ddl_not_null
+        """
+      Then query result ordered
+        | id | a  |
+        | 1  | 10 |
+
+    Scenario: Unmapped Delta tables reject invalid characters in column names without column mapping
+      Given variable location for temporary directory delta_unmapped_invalid_chars
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_unmapped_invalid_chars
+        """
+      Given statement template with error DELTA_INVALID_CHARACTERS_IN_COLUMN_NAMES
+        """
+        CREATE TABLE delta_unmapped_invalid_chars (
+          `bad col` INT
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        """
+

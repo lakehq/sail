@@ -13,8 +13,14 @@ pub(crate) mod variant_shredding;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, StructArray};
-use datafusion::arrow::datatypes::{DataType, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
+use datafusion::arrow::array::{
+    Array, ArrayRef, Float16Array, Float32Array, Float64Array, RecordBatch, StructArray,
+};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{
+    DataType, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+};
+use datafusion::arrow::record_batch::RecordBatchOptions;
 use datafusion::common::scalar::ScalarValue;
 use indexmap::IndexMap;
 use object_sink::ParquetObjectSink;
@@ -27,8 +33,9 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
 use partitioning::partition_ranges;
+use sail_common::utils::hive_partition::escape_path_name;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
-use stats::{StatsSelection, create_add};
+use stats::{FloatStatBounds, StatsSelection, create_add};
 use uuid::Uuid;
 use variant_shredding::{
     VariantShreddingConfig, VariantShreddingPlan, apply_variant_shredding_plan,
@@ -54,8 +61,9 @@ impl PartitionsExt for IndexMap<String, ScalarValue> {
 
         self.iter()
             .map(|(k, v)| {
+                let key_str = escape_path_name(k);
                 let value_str = v.serialize_encoded();
-                format!("{k}={value_str}")
+                format!("{key_str}={value_str}")
             })
             .collect()
     }
@@ -381,6 +389,8 @@ pub struct PartitionWriter {
     selected_stats_columns: Option<Vec<SelectedStatsColumn>>,
     stats_excluded_columns: HashSet<String>,
     repeated_null_counts: HashMap<ColumnName, u64>,
+    float_bounds: HashMap<ColumnName, FloatStatBounds>,
+    void_null_paths: Vec<ColumnName>,
 }
 
 impl PartitionWriter {
@@ -391,7 +401,8 @@ impl PartitionWriter {
         stats_columns: Option<Vec<ColumnName>>,
         stats_excluded_columns: HashSet<String>,
     ) -> Result<Self, DeltaTableError> {
-        let physical_file_schema = config.file_schema.clone();
+        let (physical_file_schema, void_null_paths) =
+            strip_null_type_from_schema(&config.file_schema);
         let variant_shredding_initialized = !config.variant_shredding.enabled;
         let mut writer = Self {
             object_store,
@@ -411,6 +422,8 @@ impl PartitionWriter {
             selected_stats_columns: None,
             stats_excluded_columns,
             repeated_null_counts: HashMap::new(),
+            float_bounds: HashMap::new(),
+            void_null_paths,
         };
         if variant_shredding_initialized {
             writer.reset_writer()?;
@@ -461,9 +474,13 @@ impl PartitionWriter {
     }
 
     async fn write_physical_batch(&mut self, batch: &RecordBatch) -> Result<(), DeltaTableError> {
+        let (batch, void_null_paths) = strip_null_type_from_batch(batch)?;
         if self.arrow_writer.is_none() {
             self.physical_file_schema = batch.schema();
+            self.void_null_paths = void_null_paths;
             self.reset_writer()?;
+        } else {
+            self.void_null_paths = void_null_paths;
         }
 
         if batch.schema() != self.physical_file_schema {
@@ -484,6 +501,7 @@ impl PartitionWriter {
                 })?;
             }
             self.accumulate_repeated_null_counts(&slice)?;
+            self.accumulate_float_bounds(&slice)?;
 
             // Check if need to flush after writing the slice
             let estimated_size = self.arrow_writer.as_ref().map_or(0, |writer| {
@@ -495,6 +513,194 @@ impl PartitionWriter {
             }
         }
 
+        Ok(())
+    }
+
+    fn accumulate_float_bounds(&mut self, batch: &RecordBatch) -> DeltaResult<()> {
+        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+            let in_variant = self.stats_excluded_columns.contains(field.name());
+            let mut path = vec![field.name().clone()];
+            self.accumulate_column_float_bounds(
+                field.data_type(),
+                column,
+                &mut path,
+                None,
+                in_variant,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn accumulate_column_float_bounds(
+        &mut self,
+        data_type: &DataType,
+        column: &ArrayRef,
+        path: &mut Vec<String>,
+        ancestor_nulls: Option<&[bool]>,
+        in_variant: bool,
+    ) -> DeltaResult<()> {
+        match data_type {
+            DataType::Struct(fields) => {
+                let values = column
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .ok_or_else(|| {
+                        DeltaTableError::generic(format!(
+                            "expected struct data for float-bounds path {}",
+                            path.join(".")
+                        ))
+                    })?;
+                let effective_nulls = (0..values.len())
+                    .map(|index| {
+                        ancestor_nulls
+                            .and_then(|nulls| nulls.get(index))
+                            .copied()
+                            .unwrap_or(false)
+                            || values.is_null(index)
+                    })
+                    .collect::<Vec<_>>();
+                let variant_value_col = if in_variant {
+                    values.column_by_name("value")
+                } else {
+                    None
+                };
+                for (index, field) in fields.iter().enumerate() {
+                    let child_nulls_for_typed_value;
+                    let child_nulls: &[bool] = if in_variant
+                        && field.name() == "typed_value"
+                        && let Some(val_col) = variant_value_col
+                    {
+                        child_nulls_for_typed_value = (0..values.len())
+                            .map(|row| {
+                                effective_nulls.get(row).copied().unwrap_or(true)
+                                    || val_col.is_valid(row)
+                            })
+                            .collect::<Vec<_>>();
+                        &child_nulls_for_typed_value
+                    } else {
+                        &effective_nulls
+                    };
+                    path.push(field.name().clone());
+                    self.accumulate_column_float_bounds(
+                        field.data_type(),
+                        values.column(index),
+                        path,
+                        Some(child_nulls),
+                        in_variant,
+                    )?;
+                    path.pop();
+                }
+            }
+            DataType::Float16 => {
+                let arr = column
+                    .as_any()
+                    .downcast_ref::<Float16Array>()
+                    .ok_or_else(|| {
+                        DeltaTableError::generic(format!(
+                            "expected Float16Array for path {}",
+                            path.join(".")
+                        ))
+                    })?;
+                let mut slot = self
+                    .float_bounds
+                    .get(&ColumnName::new(path.iter().cloned()))
+                    .copied();
+                for row in 0..arr.len() {
+                    let masked = ancestor_nulls
+                        .and_then(|nulls| nulls.get(row))
+                        .copied()
+                        .unwrap_or(false);
+                    if !masked && arr.is_valid(row) {
+                        FloatStatBounds::observe_f32(&mut slot, arr.value(row).to_f32());
+                    }
+                }
+                if let Some(bounds) = slot {
+                    self.float_bounds
+                        .insert(ColumnName::new(path.iter().cloned()), bounds);
+                }
+            }
+            DataType::Float32 => {
+                let arr = column
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .ok_or_else(|| {
+                        DeltaTableError::generic(format!(
+                            "expected Float32Array for path {}",
+                            path.join(".")
+                        ))
+                    })?;
+                let mut slot = self
+                    .float_bounds
+                    .get(&ColumnName::new(path.iter().cloned()))
+                    .copied();
+                for row in 0..arr.len() {
+                    let masked = ancestor_nulls
+                        .and_then(|nulls| nulls.get(row))
+                        .copied()
+                        .unwrap_or(false);
+                    if !masked && arr.is_valid(row) {
+                        FloatStatBounds::observe_f32(&mut slot, arr.value(row));
+                    }
+                }
+                if let Some(bounds) = slot {
+                    self.float_bounds
+                        .insert(ColumnName::new(path.iter().cloned()), bounds);
+                }
+            }
+            DataType::Float64 => {
+                let arr = column
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| {
+                        DeltaTableError::generic(format!(
+                            "expected Float64Array for path {}",
+                            path.join(".")
+                        ))
+                    })?;
+                let mut slot = self
+                    .float_bounds
+                    .get(&ColumnName::new(path.iter().cloned()))
+                    .copied();
+                for row in 0..arr.len() {
+                    let masked = ancestor_nulls
+                        .and_then(|nulls| nulls.get(row))
+                        .copied()
+                        .unwrap_or(false);
+                    if !masked && arr.is_valid(row) {
+                        FloatStatBounds::observe_f64(&mut slot, arr.value(row));
+                    }
+                }
+                if let Some(bounds) = slot {
+                    self.float_bounds
+                        .insert(ColumnName::new(path.iter().cloned()), bounds);
+                }
+            }
+            DataType::Dictionary(_, value_type) => {
+                if let Some(target_float) = unpacked_float_leaf_type(value_type) {
+                    let unpacked = cast(column.as_ref(), &target_float)?;
+                    self.accumulate_column_float_bounds(
+                        &target_float,
+                        &unpacked,
+                        path,
+                        ancestor_nulls,
+                        in_variant,
+                    )?;
+                }
+            }
+            DataType::RunEndEncoded(_, values_field) => {
+                if let Some(target_float) = unpacked_float_leaf_type(values_field.data_type()) {
+                    let unpacked = cast(column.as_ref(), &target_float)?;
+                    self.accumulate_column_float_bounds(
+                        &target_float,
+                        &unpacked,
+                        path,
+                        ancestor_nulls,
+                        in_variant,
+                    )?;
+                }
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -609,7 +815,10 @@ impl PartitionWriter {
         self.variant_shredding_initialized = true;
 
         if self.variant_shredding_plan.is_none() {
-            self.physical_file_schema = self.config.file_schema.clone();
+            let (stripped_schema, void_null_paths) =
+                strip_null_type_from_schema(&self.config.file_schema);
+            self.physical_file_schema = stripped_schema;
+            self.void_null_paths = void_null_paths;
             self.reset_writer()?;
         }
 
@@ -684,7 +893,7 @@ impl PartitionWriter {
     }
 
     /// Generate the next data file path, returning both relative and full paths
-    fn next_data_path(&mut self) -> (String, Path) {
+    fn next_data_path(&mut self) -> Result<(String, Path), DeltaTableError> {
         self.part_counter += 1;
 
         let column_path = ColumnPath::new(Vec::new());
@@ -710,18 +919,17 @@ impl PartitionWriter {
             format!("{}/{}", self.config.partition_segments.join("/"), file_name)
         };
 
-        #[expect(clippy::expect_used)]
-        let full_path = {
-            let table_root = self.config.table_path.as_ref();
-            let full_str = if table_root.is_empty() {
-                relative_path.clone()
-            } else {
-                format!("{}/{}", table_root, relative_path)
-            };
-            Path::parse(full_str).expect("partition segments and file name form a valid path")
+        let table_root = self.config.table_path.as_ref();
+        let full_str = if table_root.is_empty() {
+            relative_path.clone()
+        } else {
+            format!("{table_root}/{relative_path}")
         };
+        let full_path = Path::parse(full_str).map_err(|e| {
+            DeltaTableError::generic(format!("Failed to construct data file path: {e}"))
+        })?;
 
-        (relative_path, full_path)
+        Ok((relative_path, full_path))
     }
 
     /// Create Add action for the written file
@@ -744,12 +952,14 @@ impl PartitionWriter {
             metadata,
             &selection,
             &self.repeated_null_counts,
+            &self.float_bounds,
+            &self.void_null_paths,
         )
     }
 
     /// Reset the writer for the next file
     fn reset_writer(&mut self) -> Result<(), DeltaTableError> {
-        let (relative_path, full_path) = self.next_data_path();
+        let (relative_path, full_path) = self.next_data_path()?;
         let output = ParquetObjectSink::new(BufWriter::new(self.object_store.clone(), full_path));
         let arrow_writer = AsyncArrowWriter::try_new(
             output,
@@ -760,6 +970,7 @@ impl PartitionWriter {
         self.current_path = Some(relative_path);
         self.arrow_writer = Some(arrow_writer);
         self.repeated_null_counts.clear();
+        self.float_bounds.clear();
         Ok(())
     }
 
@@ -781,6 +992,175 @@ fn record_batch_without_partitions_projected(
 
     RecordBatch::try_new(file_schema, projected.columns().to_vec())
         .map_err(|e| DeltaTableError::generic(format!("Failed to build record batch: {e}")))
+}
+
+fn unpacked_float_leaf_type(dt: &DataType) -> Option<DataType> {
+    match dt {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => Some(dt.clone()),
+        DataType::Dictionary(_, inner) => unpacked_float_leaf_type(inner),
+        DataType::RunEndEncoded(_, values_field) => {
+            unpacked_float_leaf_type(values_field.data_type())
+        }
+        _ => None,
+    }
+}
+
+fn data_type_has_null_leaf(dt: &DataType) -> bool {
+    match dt {
+        DataType::Null => true,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| data_type_has_null_leaf(field.data_type())),
+        _ => false,
+    }
+}
+
+fn schema_has_null_type(schema: &ArrowSchema) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|field| data_type_has_null_leaf(field.data_type()))
+}
+
+fn strip_null_type_from_field(
+    field: &FieldRef,
+    path: &mut Vec<String>,
+    void_paths: &mut Vec<ColumnName>,
+) -> Option<FieldRef> {
+    match field.data_type() {
+        DataType::Null => {
+            void_paths.push(ColumnName::new(path.iter().cloned()));
+            None
+        }
+        DataType::Struct(children) => {
+            let mut kept = Vec::with_capacity(children.len());
+            for child in children {
+                path.push(child.name().clone());
+                if let Some(stripped_child) = strip_null_type_from_field(child, path, void_paths) {
+                    kept.push(stripped_child);
+                }
+                path.pop();
+            }
+            if kept.is_empty() {
+                None
+            } else {
+                Some(Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(DataType::Struct(Fields::from(kept))),
+                ))
+            }
+        }
+        _ => Some(Arc::clone(field)),
+    }
+}
+
+fn strip_null_type_from_schema(schema: &ArrowSchemaRef) -> (ArrowSchemaRef, Vec<ColumnName>) {
+    if !schema_has_null_type(schema) {
+        return (Arc::clone(schema), Vec::new());
+    }
+    let mut kept_fields = Vec::with_capacity(schema.fields().len());
+    let mut void_paths = Vec::new();
+    for field in schema.fields() {
+        let mut path = vec![field.name().clone()];
+        if let Some(stripped) = strip_null_type_from_field(field, &mut path, &mut void_paths) {
+            kept_fields.push(stripped);
+        }
+    }
+    (
+        Arc::new(ArrowSchema::new_with_metadata(
+            kept_fields,
+            schema.metadata().clone(),
+        )),
+        void_paths,
+    )
+}
+
+fn strip_null_type_from_array(
+    field: &FieldRef,
+    column: &ArrayRef,
+    path: &mut Vec<String>,
+    void_paths: &mut Vec<ColumnName>,
+) -> DeltaResult<Option<(FieldRef, ArrayRef)>> {
+    match field.data_type() {
+        DataType::Null => {
+            void_paths.push(ColumnName::new(path.iter().cloned()));
+            Ok(None)
+        }
+        DataType::Struct(children) => {
+            if !data_type_has_null_leaf(field.data_type()) {
+                return Ok(Some((Arc::clone(field), Arc::clone(column))));
+            }
+            let struct_arr = column
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| {
+                    DeltaTableError::generic(format!(
+                        "expected StructArray when stripping VOID fields at {}",
+                        path.join(".")
+                    ))
+                })?;
+            let mut kept_fields = Vec::with_capacity(children.len());
+            let mut kept_cols = Vec::with_capacity(children.len());
+            for (index, child) in children.iter().enumerate() {
+                path.push(child.name().clone());
+                let stripped =
+                    strip_null_type_from_array(child, struct_arr.column(index), path, void_paths)?;
+                path.pop();
+                if let Some((kept_field, kept_col)) = stripped {
+                    kept_fields.push(kept_field);
+                    kept_cols.push(kept_col);
+                }
+            }
+            if kept_fields.is_empty() {
+                return Ok(None);
+            }
+            let new_struct = StructArray::try_new_with_length(
+                Fields::from(kept_fields.clone()),
+                kept_cols,
+                struct_arr.nulls().cloned(),
+                struct_arr.len(),
+            )?;
+            let updated_field = Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(DataType::Struct(Fields::from(kept_fields))),
+            );
+            Ok(Some((updated_field, Arc::new(new_struct) as ArrayRef)))
+        }
+        _ => Ok(Some((Arc::clone(field), Arc::clone(column)))),
+    }
+}
+
+fn strip_null_type_from_batch(batch: &RecordBatch) -> DeltaResult<(RecordBatch, Vec<ColumnName>)> {
+    let schema = batch.schema();
+    if !schema_has_null_type(&schema) {
+        return Ok((batch.clone(), Vec::new()));
+    }
+    let mut kept_fields = Vec::with_capacity(schema.fields().len());
+    let mut kept_cols = Vec::with_capacity(batch.num_columns());
+    let mut void_paths = Vec::new();
+    for (field, column) in schema.fields().iter().zip(batch.columns()) {
+        let mut path = vec![field.name().clone()];
+        if let Some((kept_field, kept_col)) =
+            strip_null_type_from_array(field, column, &mut path, &mut void_paths)?
+        {
+            kept_fields.push(kept_field);
+            kept_cols.push(kept_col);
+        }
+    }
+    let stripped_schema = Arc::new(ArrowSchema::new_with_metadata(
+        kept_fields,
+        schema.metadata().clone(),
+    ));
+    let stripped_batch = RecordBatch::try_new_with_options(
+        stripped_schema,
+        kept_cols,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?;
+    Ok((stripped_batch, void_paths))
 }
 
 /// Create Arrow schema without partition columns

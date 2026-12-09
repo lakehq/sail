@@ -1712,6 +1712,28 @@ impl std::future::IntoFuture for PreparedCommit {
                         }
                         read_snapshot = Some(Arc::new(snapshot));
                     }
+                    if creation_intent
+                        && let DeltaOperation::Create { mode, .. } = &this.data.operation
+                    {
+                        match mode {
+                            SaveMode::ErrorIfExists => {
+                                return Err(TransactionError::TableAlreadyExists(
+                                    this.log_store.root_uri(),
+                                )
+                                .into());
+                            }
+                            SaveMode::Ignore => {
+                                return Err(TransactionError::CreationIgnored.into());
+                            }
+                            SaveMode::Overwrite => {
+                                return Err(TransactionError::CommitConflict(
+                                    CommitConflictError::MetadataChanged,
+                                )
+                                .into());
+                            }
+                            SaveMode::Append => {}
+                        }
+                    }
 
                     if let Some(snapshot) = &read_snapshot {
                         // For creation attempts where the table now exists, ensure protocol/metadata match
@@ -3382,7 +3404,7 @@ mod tests {
                 None,
                 log_store.clone(),
                 DeltaOperation::Create {
-                    mode: SaveMode::ErrorIfExists,
+                    mode: SaveMode::Append,
                     location: "memory:///".to_string(),
                     protocol: Box::new(protocol),
                     metadata: Box::new(metadata),

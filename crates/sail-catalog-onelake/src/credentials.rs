@@ -5,7 +5,12 @@ use std::fmt::{Debug, Formatter};
 use object_store::azure::{AzureCredential, AzureCredentialProvider, MicrosoftAzureBuilder};
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogResult};
-use tokio::sync::OnceCell;
+use tokio::sync::RwLock;
+
+pub struct CachedAzureProvider {
+    pub provider: AzureCredentialProvider,
+    pub last_token: Option<String>,
+}
 
 pub enum OneLakeCredentials {
     Static {
@@ -13,7 +18,7 @@ pub enum OneLakeCredentials {
     },
     Dynamic {
         workspace: String,
-        provider: OnceCell<AzureCredentialProvider>,
+        provider: RwLock<Option<CachedAzureProvider>>,
     },
 }
 
@@ -44,40 +49,75 @@ impl CatalogCredentials for OneLakeCredentials {
                 workspace,
                 provider,
             } => {
-                let provider = provider
-                    .get_or_try_init(|| async {
-                        let mut builder = MicrosoftAzureBuilder::from_env()
-                            .with_account("onelake")
-                            .with_container_name(workspace)
-                            .with_use_fabric_endpoint(true);
+                let azure_provider = {
+                    let guard = provider.read().await;
+                    guard.as_ref().map(|cached| cached.provider.clone())
+                };
+                let azure_provider = match azure_provider {
+                    Some(existing) => existing,
+                    None => {
+                        let mut guard = provider.write().await;
+                        if let Some(existing) = guard.as_ref() {
+                            existing.provider.clone()
+                        } else {
+                            let mut builder = MicrosoftAzureBuilder::from_env()
+                                .with_account("onelake")
+                                .with_container_name(workspace)
+                                .with_use_fabric_endpoint(true);
 
-                        if std::env::var("AZURE_STORAGE_TOKEN").is_err()
-                            && let Ok(token) = std::env::var("AZURE_ACCESS_TOKEN")
-                        {
-                            builder = builder.with_bearer_token_authorization(token);
+                            if std::env::var("AZURE_STORAGE_TOKEN").is_err()
+                                && let Ok(token) = std::env::var("AZURE_ACCESS_TOKEN")
+                            {
+                                builder = builder.with_bearer_token_authorization(token);
+                            }
+
+                            let store = builder.build().map_err(|e| {
+                                CatalogError::External(format!(
+                                    "Failed to build OneLake Azure credential provider: {e}"
+                                ))
+                            })?;
+                            let built = store.credentials().clone();
+                            *guard = Some(CachedAzureProvider {
+                                provider: built.clone(),
+                                last_token: None,
+                            });
+                            built
                         }
+                    }
+                };
 
-                        let store = builder.build().map_err(|e| {
-                            CatalogError::External(format!(
-                                "Failed to build OneLake Azure credential provider: {e}"
-                            ))
-                        })?;
-                        Ok::<AzureCredentialProvider, CatalogError>(store.credentials().clone())
-                    })
-                    .await?;
-
-                let credential = provider.get_credential().await.map_err(|e| {
+                let credential = azure_provider.get_credential().await.map_err(|e| {
                     CatalogError::External(format!("Failed to get OneLake token: {e}"))
                 })?;
 
                 match credential.as_ref() {
-                    AzureCredential::BearerToken(token) => Ok(Some(token.clone())),
+                    AzureCredential::BearerToken(token) => {
+                        let mut guard = provider.write().await;
+                        if let Some(cached) = guard.as_mut() {
+                            cached.last_token = Some(token.clone());
+                        }
+                        Ok(Some(token.clone()))
+                    }
                     AzureCredential::AccessKey(_) | AzureCredential::SASToken(_) => {
                         Err(CatalogError::External(
                             "OneLake catalog requires Microsoft Entra bearer token authentication; Azure access keys and SAS tokens are not supported".to_string(),
                         ))
                     }
                 }
+            }
+        }
+    }
+
+    async fn invalidate(&self, rejected: &str) {
+        if let Self::Dynamic { provider, .. } = self {
+            let mut guard = provider.write().await;
+            if guard.as_ref().is_some_and(|cached| {
+                cached
+                    .last_token
+                    .as_deref()
+                    .is_none_or(|last| last == rejected)
+            }) {
+                *guard = None;
             }
         }
     }
@@ -110,7 +150,10 @@ mod tests {
         ));
         let credentials = OneLakeCredentials::Dynamic {
             workspace: "my-workspace".to_string(),
-            provider: OnceCell::new_with(Some(provider)),
+            provider: tokio::sync::RwLock::new(Some(CachedAzureProvider {
+                provider,
+                last_token: Some("s3cr3t-token".to_string()),
+            })),
         };
         let output = format!("{credentials:?}");
         assert!(

@@ -8,25 +8,137 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, RecordBatch, StructArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
-    new_empty_array,
+    Array, ArrayRef, BooleanArray, Float16Array, Float32Array, Float64Array, RecordBatch,
+    StructArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt64Array, new_empty_array,
 };
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatchOptions;
 use datafusion::catalog::Session;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, ToDFSchema};
 use datafusion::logical_expr::Expr;
+use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::scalar::ScalarValue;
 use datafusion_common::{Column, DataFusionError};
 
+use crate::conversion::scalar::{canonicalize_f16, canonicalize_f32, canonicalize_f64};
 use crate::conversion::{ScalarConverter, parse_optional_partition_value};
 use crate::schema::arrow_field_physical_name;
-use crate::spec::statistics::Stats;
+use crate::spec::statistics::{Stats, is_binary_like_arrow_type};
 use crate::spec::{Add, ColumnMappingMode};
 use crate::table::DeltaSnapshot;
+
+pub(crate) fn canonicalize_float_stat_array(array: ArrayRef) -> ArrayRef {
+    match array.data_type() {
+        DataType::Float16 => {
+            let Some(values) = array.as_any().downcast_ref::<Float16Array>() else {
+                return array;
+            };
+            let canonical: Float16Array = values.unary(canonicalize_f16);
+            Arc::new(canonical) as ArrayRef
+        }
+        DataType::Float32 => {
+            let Some(values) = array.as_any().downcast_ref::<Float32Array>() else {
+                return array;
+            };
+            let canonical: Float32Array = values.unary(canonicalize_f32);
+            Arc::new(canonical) as ArrayRef
+        }
+        DataType::Float64 => {
+            let Some(values) = array.as_any().downcast_ref::<Float64Array>() else {
+                return array;
+            };
+            let canonical: Float64Array = values.unary(canonicalize_f64);
+            Arc::new(canonical) as ArrayRef
+        }
+        DataType::Struct(_) => {
+            let Some(struct_arr) = array.as_any().downcast_ref::<StructArray>() else {
+                return array;
+            };
+            let columns = struct_arr
+                .columns()
+                .iter()
+                .cloned()
+                .map(canonicalize_float_stat_array)
+                .collect::<Vec<_>>();
+            StructArray::try_new_with_length(
+                struct_arr.fields().clone(),
+                columns,
+                struct_arr.nulls().cloned(),
+                struct_arr.len(),
+            )
+            .map(|s| Arc::new(s) as ArrayRef)
+            .unwrap_or(array)
+        }
+        _ => array,
+    }
+}
+
+fn scalar_contains_float(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::Float16(_) | ScalarValue::Float32(_) | ScalarValue::Float64(_) => true,
+        ScalarValue::Dictionary(_, inner) => scalar_contains_float(inner),
+        ScalarValue::Struct(struct_arr) => struct_arr
+            .fields()
+            .iter()
+            .any(|f| arrow_type_contains_float(f.data_type())),
+        _ => false,
+    }
+}
+
+fn arrow_type_contains_float(dt: &DataType) -> bool {
+    match dt {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| arrow_type_contains_float(field.data_type())),
+        DataType::Dictionary(_, value_type) => arrow_type_contains_float(value_type),
+        DataType::RunEndEncoded(_, values_field) => {
+            arrow_type_contains_float(values_field.data_type())
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn canonicalize_float_scalar(value: ScalarValue) -> ScalarValue {
+    match value {
+        ScalarValue::Float16(Some(v)) => ScalarValue::Float16(Some(canonicalize_f16(v))),
+        ScalarValue::Float32(Some(v)) => ScalarValue::Float32(Some(canonicalize_f32(v))),
+        ScalarValue::Float64(Some(v)) => ScalarValue::Float64(Some(canonicalize_f64(v))),
+        ScalarValue::Dictionary(key_type, inner) => {
+            ScalarValue::Dictionary(key_type, Box::new(canonicalize_float_scalar(*inner)))
+        }
+        ScalarValue::Struct(struct_arr) => {
+            let canonical = canonicalize_float_stat_array(Arc::clone(&struct_arr) as ArrayRef);
+            if let Some(s) = canonical.as_any().downcast_ref::<StructArray>() {
+                ScalarValue::Struct(Arc::new(s.clone()))
+            } else {
+                ScalarValue::Struct(struct_arr)
+            }
+        }
+        other => other,
+    }
+}
+
+fn canonicalize_physical_predicate_floats(
+    predicate: Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+) -> Result<Arc<dyn datafusion_physical_expr::PhysicalExpr>> {
+    predicate
+        .transform(|expr| {
+            if let Some(lit) = expr.downcast_ref::<Literal>()
+                && scalar_contains_float(lit.value())
+            {
+                let canonical = canonicalize_float_scalar(lit.value().clone());
+                return Ok(Transformed::yes(Arc::new(Literal::new(canonical))
+                    as Arc<dyn datafusion_physical_expr::PhysicalExpr>));
+            }
+            Ok(Transformed::no(expr))
+        })
+        .map(|transformed| transformed.data)
+}
 
 fn widen_timestamp_max_struct_array(array: &StructArray) -> StructArray {
     let columns = array
@@ -203,6 +315,7 @@ pub(crate) fn prune_adds_by_physical_predicate(
         return Ok(vec![]);
     }
 
+    let predicate = canonicalize_physical_predicate_floats(predicate)?;
     let referenced_columns = crate::datasource::collect_physical_columns(&predicate);
     let stats = AddStatsPruningStatistics::try_new(
         table_schema.clone(),
@@ -309,6 +422,9 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
         }
 
         let field = self.field_for(column)?;
+        if is_binary_like_arrow_type(field.data_type()) {
+            return None;
+        }
         let storage_name = self.storage_name_for(column)?;
         if self
             .adds
@@ -498,12 +614,12 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
 
     fn compute_min_values(&self, column: &Column) -> Option<ArrayRef> {
         if let Some(array) = self.build_partition_array(column) {
-            return Some(array);
+            return Some(canonicalize_float_stat_array(array));
         }
         if let Some(array) =
             self.build_json_column_stat_array(column, |stats, name| stats.min_values.get(name))
         {
-            return Some(array);
+            return Some(canonicalize_float_stat_array(array));
         }
 
         let storage_name = self.storage_name_for(column)?;
@@ -521,16 +637,19 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             }
             Self::null_scalar(dt)
         })
+        .map(canonicalize_float_stat_array)
     }
 
     fn compute_max_values(&self, column: &Column) -> Option<ArrayRef> {
         if let Some(array) = self.build_partition_array(column) {
-            return Some(array);
+            return Some(canonicalize_float_stat_array(array));
         }
         if let Some(array) =
             self.build_json_column_stat_array(column, |stats, name| stats.max_values.get(name))
         {
-            return Some(widen_timestamp_max_stat(array));
+            return Some(canonicalize_float_stat_array(widen_timestamp_max_stat(
+                array,
+            )));
         }
 
         let storage_name = self.storage_name_for(column)?;
@@ -549,6 +668,7 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             Self::null_scalar(dt)
         })
         .map(widen_timestamp_max_stat)
+        .map(canonicalize_float_stat_array)
     }
 
     fn compute_null_counts(&self, column: &Column) -> Option<ArrayRef> {

@@ -16,6 +16,7 @@ use sail_logical_plan::barrier::BarrierNode;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
+use crate::resolver::command::row_level::is_sql_path_identifier;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -25,12 +26,34 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
-        let path_format = match table.parts() {
-            [format, _] => registry
+        if let [format, path] = table.parts()
+            && is_sql_path_identifier(path.as_ref())
+            && registry
                 .get_lake_source(&format.as_ref().to_ascii_lowercase())
-                .ok(),
-            _ => None,
-        };
+                .is_ok()
+        {
+            let target = self.resolve_row_level_target(&table, state).await?;
+            let source = registry.get_lake_source(&target.format)?;
+            let target_plan = Arc::new(self.resolve_row_level_table_plan(table, state).await?);
+            let truncate = source
+                .plan_row_level_operation(
+                    &self.ctx.state(),
+                    RowLevelOperation::Truncate {
+                        target_plan,
+                        target: Box::new(target),
+                    },
+                )
+                .await?;
+            return Ok(LogicalPlan::Extension(Extension {
+                node: Arc::new(BarrierNode::new(
+                    vec![Arc::new(truncate)],
+                    Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+                        produce_one_row: false,
+                        schema: Arc::new(DFSchema::empty()),
+                    })),
+                )),
+            }));
+        }
         // Resolve views before format paths, including temporary views shadowing tables.
         let manager = self.ctx.extension::<CatalogManager>()?;
         let reference: Vec<String> = table.clone().into();
@@ -75,7 +98,6 @@ impl PlanResolver<'_> {
                     }
                 }
             }
-            Err(CatalogError::NotFound(_, _)) if path_format.is_some() => table,
             Err(error @ CatalogError::NotFound(_, _))
             | Err(error @ CatalogError::NotSupported(_)) => {
                 if let Some((candidate_name, base_reference)) = reference.split_last()

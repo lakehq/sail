@@ -3121,7 +3121,7 @@ mod tests {
             handle,
         )));
         let abfs_root = Url::parse("abfs://cont@acct.dfs.core.windows.net").unwrap();
-        let wasb_root = Url::parse("wasb://cont@acct.blob.core.windows.net").unwrap();
+        let wasb_root = Url::parse("abfss://Cont@acct.dfs.core.windows.net").unwrap();
         let abfs_base: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let wasb_base: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         reg.register_store(&abfs_root, Arc::clone(&abfs_base));
@@ -3132,7 +3132,7 @@ mod tests {
         let abfs_sub_for_factory = Arc::clone(&abfs_vended_sub);
         let wasb_sub_for_factory = Arc::clone(&wasb_vended_sub);
         let factory: VendedStoreFactory = Arc::new(move |req| {
-            if req.location.scheme().starts_with("wasb") {
+            if req.location.username() == "Cont" {
                 Ok(Arc::clone(&wasb_sub_for_factory))
             } else {
                 Ok(Arc::clone(&abfs_sub_for_factory))
@@ -3175,7 +3175,7 @@ mod tests {
 
         let abfs_url = ObjectStoreUrl::parse("abfs://cont@acct.dfs.core.windows.net").unwrap();
         let abfss_url = ObjectStoreUrl::parse("abfss://cont@acct.dfs.core.windows.net").unwrap();
-        let wasbs_url = ObjectStoreUrl::parse("wasbs://cont@acct.blob.core.windows.net").unwrap();
+        let wasbs_url = ObjectStoreUrl::parse("abfss://Cont@acct.dfs.core.windows.net").unwrap();
 
         // Install a vended route ONLY on `abfs://...`.
         vended

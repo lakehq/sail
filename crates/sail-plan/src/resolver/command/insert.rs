@@ -9,7 +9,6 @@ use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
-use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     PartitionTransform, TableColumnStatus, TableKind, TemporaryViewSource,
 };
@@ -25,7 +24,7 @@ use crate::resolver::PlanResolver;
 use crate::resolver::command::write::{
     TableInfo, WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget,
 };
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::state::{PlanResolverState, ident_eq};
 
 impl PlanResolver<'_> {
     pub(super) async fn resolve_command_insert_overwrite_directory(
@@ -178,11 +177,7 @@ impl PlanResolver<'_> {
             let name = name.as_ref();
             let resolved = info.partition_by.iter().position(|field| {
                 matches!(field.transform, None | Some(PartitionTransform::Identity))
-                    && if self.config.case_sensitive {
-                        field.column == name
-                    } else {
-                        spark_case_insensitive_name_eq(&field.column, name)
-                    }
+                    && ident_eq(&field.column, name, self.config.case_sensitive)
             });
             let Some(index) = resolved else {
                 return Err(PlanError::analysis(format!(
@@ -195,11 +190,14 @@ impl PlanResolver<'_> {
                 )));
             }
             if let Some(value) = value {
-                let name = &info.partition_by[index].column;
+                let part_field = info.partition_by.get(index).ok_or_else(|| {
+                    PlanError::internal("resolved partition column index out of bounds")
+                })?;
+                let name = &part_field.column;
                 let field = info
                     .columns
                     .iter()
-                    .find(|column| &column.name == name)
+                    .find(|column| ident_eq(&column.name, name, self.config.case_sensitive))
                     .ok_or_else(|| {
                         PlanError::internal(format!(
                             "partition column missing from table schema: {name}"
@@ -208,7 +206,7 @@ impl PlanResolver<'_> {
                 let value = self
                     .resolve_static_partition_value(value, &field.field(), is_listing, state)
                     .await?;
-                values.insert(name.clone(), value);
+                values.insert(field.name.clone(), value);
             }
         }
         if is_listing {
@@ -221,7 +219,10 @@ impl PlanResolver<'_> {
             }
             let mut saw_dynamic = false;
             for field in &info.partition_by {
-                if values.contains_key(&field.column) {
+                if values
+                    .keys()
+                    .any(|key| ident_eq(key, &field.column, self.config.case_sensitive))
+                {
                     if saw_dynamic {
                         return Err(PlanError::analysis(format!(
                             "static partition column {} cannot follow a dynamic partition column",
@@ -331,14 +332,16 @@ impl PlanResolver<'_> {
         column_match: WriteColumnMatch,
         info: &TableInfo,
         values: &BTreeMap<String, ScalarValue>,
+        case_sensitive: bool,
     ) -> PlanResult<(LogicalPlan, WriteColumnMatch)> {
         let input_columns = input.schema().columns();
         let mut columns: Vec<spec::Identifier> = match &column_match {
             WriteColumnMatch::ByPosition => {
-                let remaining = info
-                    .columns
-                    .iter()
-                    .filter(|c| !values.contains_key(&c.name));
+                let remaining = info.columns.iter().filter(|c| {
+                    !values
+                        .keys()
+                        .any(|name| ident_eq(name, &c.name, case_sensitive))
+                });
                 let full_width = input_columns.len() == remaining.clone().count();
                 remaining
                     .filter(|c| full_width || !info.column_is_omittable(c, &column_match))
@@ -361,7 +364,7 @@ impl PlanResolver<'_> {
         if let Some(name) = columns.iter().find(|c| {
             values
                 .keys()
-                .any(|name| spark_case_insensitive_name_eq(name, c.as_ref()))
+                .any(|name| ident_eq(name, c.as_ref(), case_sensitive))
         }) {
             return Err(PlanError::analysis(format!(
                 "static partition column {} also specified in INSERT input",
@@ -467,6 +470,7 @@ impl PlanResolver<'_> {
         let info = TableInfo {
             catalog_table: None,
             lakehouse_table: None,
+            has_committed_storage_metadata: true,
             columns,
             default_values: Default::default(),
             location: None,
@@ -477,9 +481,15 @@ impl PlanResolver<'_> {
             properties: vec![],
             write_options: vec![],
         };
-        let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
+        let tracked = Self::omitted_identity_columns(
+            &input,
+            &column_match,
+            &info,
+            false,
+            self.config.case_sensitive,
+        )?;
         let input = self
-            .rewrite_write_input(input, column_match, &info, state)
+            .rewrite_write_input(input, column_match, &info, true, &[], false, state)
             .await?;
         let builder = WritePlanBuilder::new()
             .with_identity_columns_to_track(tracked)
@@ -519,11 +529,7 @@ impl PlanResolver<'_> {
                 },
             )
             .await
-            .map_err(|e| {
-                PlanError::invalid(format!(
-                    "failed to infer metadata for Delta path `{path}`: {e}"
-                ))
-            })?;
+            .map_err(|e| super::row_level::map_missing_lake_path_error(e, path))?;
         let columns = Self::table_columns_from_format_schema(metadata.schema.as_ref());
         let mut default_values = std::collections::HashMap::new();
         for field in metadata.schema.fields() {
@@ -535,6 +541,7 @@ impl PlanResolver<'_> {
         let info = TableInfo {
             catalog_table: None,
             lakehouse_table: None,
+            has_committed_storage_metadata: true,
             columns,
             default_values,
             location: Some(path.to_string()),
@@ -552,7 +559,13 @@ impl PlanResolver<'_> {
                 .resolve_insert_partition(partition, &info, state)
                 .await?;
             let (input, column_match) = if !static_values.is_empty() {
-                Self::add_static_partition_columns(input, column_match, &info, &static_values)?
+                Self::add_static_partition_columns(
+                    input,
+                    column_match,
+                    &info,
+                    &static_values,
+                    self.config.case_sensitive,
+                )?
             } else {
                 (input, column_match)
             };
@@ -581,9 +594,15 @@ impl PlanResolver<'_> {
             };
             (input, mode, column_match, None)
         };
-        let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
+        let tracked = Self::omitted_identity_columns(
+            &input,
+            &column_match,
+            &info,
+            false,
+            self.config.case_sensitive,
+        )?;
         let input = self
-            .rewrite_write_input(input, column_match, &info, state)
+            .rewrite_write_input(input, column_match, &info, true, &[], false, state)
             .await?;
         let input = self
             .apply_delta_table_constraints(input, &info, state)

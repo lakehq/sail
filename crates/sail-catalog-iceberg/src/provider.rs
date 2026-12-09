@@ -426,12 +426,24 @@ impl IcebergRestCatalogProvider {
         })
     }
 
+    #[cfg(test)]
     async fn configuration(
         catalog_config: &CatalogConfig<'_>,
         credentials: &Arc<dyn CatalogCredentials>,
         http_client: reqwest::Client,
         sigv4_state: Option<&SigV4State>,
     ) -> CatalogResult<ApiClient> {
+        Self::configuration_with_token(catalog_config, credentials, http_client, sigv4_state)
+            .await
+            .map(|(client, _)| client)
+    }
+
+    async fn configuration_with_token(
+        catalog_config: &CatalogConfig<'_>,
+        credentials: &Arc<dyn CatalogCredentials>,
+        http_client: reqwest::Client,
+        sigv4_state: Option<&SigV4State>,
+    ) -> CatalogResult<(ApiClient, Option<String>)> {
         let base_path = catalog_config.uri().ok_or_else(|| {
             CatalogError::InvalidArgument(format!(
                 "Iceberg REST catalog property '{REST_CATALOG_PROP_URI}' is required"
@@ -442,7 +454,8 @@ impl IcebergRestCatalogProvider {
             reqwest::header::USER_AGENT,
             reqwest::header::HeaderValue::from_static(SAIL_USER_AGENT),
         );
-        if let Some(credential) = credentials.retrieve().await? {
+        let token = credentials.retrieve().await?;
+        if let Some(credential) = token.as_deref() {
             let scheme = credentials.scheme();
             let mut header = reqwest::header::HeaderValue::from_str(&format!(
                 "{scheme} {credential}"
@@ -455,11 +468,12 @@ impl IcebergRestCatalogProvider {
         }
         let client = ApiClient::new(base_path, http_client, headers);
 
-        if let Some(sigv4_state) = sigv4_state {
-            Ok(client.with_signer(Arc::new(sigv4_state.new_request_signer().await?)))
+        let client = if let Some(sigv4_state) = sigv4_state {
+            client.with_signer(Arc::new(sigv4_state.new_request_signer().await?))
         } else {
-            Ok(client)
-        }
+            client
+        };
+        Ok((client, token))
     }
 
     async fn sigv4_state(&self) -> CatalogResult<Option<&SigV4State>> {
@@ -474,10 +488,10 @@ impl IcebergRestCatalogProvider {
         }
     }
 
-    async fn bootstrap_client(&self) -> CatalogResult<ApiClient> {
+    async fn bootstrap_client(&self) -> CatalogResult<(ApiClient, Option<String>)> {
         let catalog_config =
             CatalogConfig::from_single_layer(Cow::Borrowed(&self.options.properties));
-        Self::configuration(
+        Self::configuration_with_token(
             &catalog_config,
             &self.options.credentials,
             self.http_client.clone(),
@@ -486,15 +500,19 @@ impl IcebergRestCatalogProvider {
         .await
     }
 
-    async fn client(&self) -> CatalogResult<ApiClient> {
+    async fn client(&self) -> CatalogResult<(ApiClient, Option<String>)> {
         let catalog_config = self.resolved_catalog_config().await?;
-        Self::configuration(
+        Self::configuration_with_token(
             catalog_config,
             &self.options.credentials,
             self.http_client.clone(),
             self.sigv4_state().await?,
         )
         .await
+    }
+
+    fn is_unauthorized<E>(error: &ApiError<E>) -> bool {
+        error.status() == Some(reqwest::StatusCode::UNAUTHORIZED)
     }
 
     /// Retry the bootstrap configuration request once on `401 Unauthorized`.
@@ -510,10 +528,13 @@ impl IcebergRestCatalogProvider {
         F: Fn(ApiClient) -> Fut,
         Fut: std::future::Future<Output = Result<T, ApiError<E>>>,
     {
-        let client = self.bootstrap_client().await?;
+        let (client, token) = self.bootstrap_client().await?;
         let result = call(client).await;
-        if matches!(&result, Err(e) if e.status() == Some(reqwest::StatusCode::UNAUTHORIZED)) {
-            let client = self.bootstrap_client().await?;
+        if matches!(&result, Err(e) if Self::is_unauthorized(e)) {
+            if let Some(rejected) = token.as_deref() {
+                self.options.credentials.invalidate(rejected).await;
+            }
+            let (client, _) = self.bootstrap_client().await?;
             return Ok(call(client).await);
         }
         Ok(result)
@@ -522,19 +543,20 @@ impl IcebergRestCatalogProvider {
     /// Run a single outbound REST request, retrying it once if the server
     /// answers `401 Unauthorized`. Each attempt builds an [`ApiClient`] from a
     /// freshly resolved credential, so a projected service account token that
-    /// rotated mid-operation is picked up on the retry. The credential is
-    /// re-read per request, so every request in a `drop_database` cascade sees
-    /// the current token. The shared `reqwest::Client` and its connection pool
-    /// are reused across attempts.
+    /// rotated mid-operation (or a cached dynamic token invalidated on `401`)
+    /// is picked up on the retry.
     async fn with_auth_retry<T, E, F, Fut>(&self, call: F) -> CatalogResult<Result<T, ApiError<E>>>
     where
         F: Fn(ApiClient) -> Fut,
         Fut: std::future::Future<Output = Result<T, ApiError<E>>>,
     {
-        let client = self.client().await?;
+        let (client, token) = self.client().await?;
         let result = call(client).await;
-        if matches!(&result, Err(e) if e.status() == Some(reqwest::StatusCode::UNAUTHORIZED)) {
-            let client = self.client().await?;
+        if matches!(&result, Err(e) if Self::is_unauthorized(e)) {
+            if let Some(rejected) = token.as_deref() {
+                self.options.credentials.invalidate(rejected).await;
+            }
+            let (client, _) = self.client().await?;
             return Ok(call(client).await);
         }
         Ok(result)

@@ -347,18 +347,15 @@ fn create_column_mapping(
             None => {
                 let default_value = if let Some(value) = field_default(logical_field)? {
                     Some(value)
-                } else if logical_field.is_nullable() {
+                } else if logical_field.is_nullable()
+                    || matches!(logical_field.data_type(), DataType::Null)
+                {
                     Some(
                         ScalarValue::try_from(logical_field.data_type())
                             .unwrap_or(ScalarValue::Null),
                     )
-                } else if matching == StructFieldMatching::FieldId {
-                    None
                 } else {
-                    Some(
-                        ScalarValue::new_zero(logical_field.data_type())
-                            .unwrap_or(ScalarValue::Null),
-                    )
+                    None
                 };
                 column_mapping.push(ColumnMapping::Missing(default_value));
             }
@@ -802,7 +799,9 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
                     Ok(Transformed::yes(Arc::new(Literal::new(
                         default_value.clone(),
                     ))))
-                } else if logical_field.is_nullable() {
+                } else if logical_field.is_nullable()
+                    || matches!(logical_field.data_type(), DataType::Null)
+                {
                     let null_value = ScalarValue::Null.cast_to(logical_field.data_type())?;
                     Ok(Transformed::yes(Arc::new(Literal::new(null_value))))
                 } else {
@@ -1554,15 +1553,11 @@ fn validate_struct_compatibility_with_variant(
 fn map_entry_index(
     source_fields: &Fields,
     target_index: usize,
-    target_field: &Field,
-    cast_mode: SchemaEvolutionCastMode,
+    _target_field: &Field,
+    _cast_mode: SchemaEvolutionCastMode,
 ) -> Option<usize> {
-    if cast_mode == SchemaEvolutionCastMode::Parquet {
-        // Legacy Parquet maps identify the key and value by their position.
-        (target_index < source_fields.len()).then_some(target_index)
-    } else {
-        source_fields.find(target_field.name()).map(|(i, _)| i)
-    }
+    // Arrow's Map logical type defines entries positionally: child 0 is key, child 1 is value.
+    (target_index < source_fields.len()).then_some(target_index)
 }
 
 fn validate_map_entries_compatibility(

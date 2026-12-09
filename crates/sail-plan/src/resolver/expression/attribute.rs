@@ -18,7 +18,7 @@ use crate::function::common::{FunctionContextInput, ScalarFunctionInput};
 use crate::function::get_built_in_function;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
-use crate::resolver::state::{FieldInfo, PlanResolverState};
+use crate::resolver::state::{FieldInfo, PlanResolverState, ident_eq};
 
 /// Distinguish an absent root from a matching root whose extraction is not yet
 /// supported. The latter must still shadow deeper attributes.
@@ -681,13 +681,7 @@ pub(in crate::resolver) fn qualifier_matches(
             .iter()
             .rev()
             .zip(target.iter().rev())
-            .all(|(left, right)| {
-                if case_sensitive {
-                    left == right
-                } else {
-                    left.eq_ignore_ascii_case(right)
-                }
-            })
+            .all(|(left, right)| ident_eq(left, right, case_sensitive))
 }
 
 /// Returns the struct field selected by Spark's configured name resolver.
@@ -697,13 +691,9 @@ pub(super) fn find_struct_field<'a>(
     name: &str,
     case_sensitive: bool,
 ) -> PlanResult<Option<&'a FieldRef>> {
-    let mut matches = fields.iter().filter(|x| {
-        if case_sensitive {
-            x.name() == name
-        } else {
-            x.name().eq_ignore_ascii_case(name)
-        }
-    });
+    let mut matches = fields
+        .iter()
+        .filter(|x| ident_eq(x.name(), name, case_sensitive));
     let field = matches.next();
     if matches.next().is_some() {
         return Err(PlanError::AnalysisError(format!(

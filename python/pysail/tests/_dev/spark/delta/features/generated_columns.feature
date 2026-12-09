@@ -800,3 +800,66 @@ Feature: Delta Lake Generated Columns
         | id | event_time          | event_date |
         | 1  | 2024-03-20 09:00:00 | 2024-03-20 |
         | 2  | 2024-06-15 18:30:00 | 2024-06-15 |
+
+  Rule: Generated column DDL dependencies, self-retype rejection, and co-drop via REPLACE COLUMNS
+
+    Scenario: Independent column DDL succeeds while retyping a generated column or its base column fails with exact error classes
+      Given variable location for temporary directory gen_col_ddl_dep
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_gen_col_ddl_dep
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_gen_col_ddl_dep (
+          base INT,
+          gen INT GENERATED ALWAYS AS (base + 1),
+          independent INT,
+          extra STRING
+        )
+        USING DELTA
+        LOCATION {{ location.sql }}
+        TBLPROPERTIES (
+          'delta.columnMapping.mode' = 'name',
+          'delta.enableTypeWidening' = 'true'
+        )
+        """
+      Given statement
+        """
+        INSERT INTO delta_gen_col_ddl_dep (base, independent, extra) VALUES (10, 5, 'ok')
+        """
+      Given statement
+        """
+        ALTER TABLE delta_gen_col_ddl_dep ALTER COLUMN independent TYPE BIGINT
+        """
+      Given statement
+        """
+        ALTER TABLE delta_gen_col_ddl_dep DROP COLUMN extra
+        """
+      Given statement with error DELTA_GENERATED_COLUMNS_DEPENDENT_COLUMN_CHANGE
+        """
+        ALTER TABLE delta_gen_col_ddl_dep ALTER COLUMN base TYPE BIGINT
+        """
+      Given statement with error DELTA_GENERATED_COLUMNS_DEPENDENT_COLUMN_CHANGE
+        """
+        ALTER TABLE delta_gen_col_ddl_dep RENAME COLUMN base TO base2
+        """
+      Given statement with error DELTA_GENERATED_COLUMNS_DEPENDENT_COLUMN_CHANGE
+        """
+        ALTER TABLE delta_gen_col_ddl_dep DROP COLUMN base
+        """
+      Given statement with error DELTA_GENERATED_COLUMNS_EXPR_TYPE_MISMATCH
+        """
+        ALTER TABLE delta_gen_col_ddl_dep ALTER COLUMN gen TYPE BIGINT
+        """
+      Given statement
+        """
+        ALTER TABLE delta_gen_col_ddl_dep REPLACE COLUMNS (independent BIGINT)
+        """
+      When query
+        """
+        SELECT independent FROM delta_gen_col_ddl_dep
+        """
+      Then query result ordered
+        | independent |
+        | 5           |

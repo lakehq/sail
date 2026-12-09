@@ -5,28 +5,30 @@
 // SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion_common::{DataFusionError, Result};
 use object_store::ObjectStore;
 use sail_catalog::lakehouse::DeltaRatifiedCommitResponse;
 use sail_catalog::manager::CatalogManager;
+use sail_common::spec::SPARK_METADATA_JSON_KEY;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaCatalogState, is_unity_table_id_key,
 };
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, LakehouseOperation, TableColumnStatus,
-    identity_partition_fields,
+    CommitAuthority, LakehouseExecutionContext, LakehouseOperation, LogicalCloudLocation,
+    StorageLocationPrefix, TableColumnStatus, canonical_storage_key, identity_partition_fields,
 };
 use sail_common_datafusion::datasource::LakeSnapshotPins;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSourceMetadata;
+use sail_common_datafusion::variant::is_variant_storage_field;
 use url::Url;
 
 use crate::catalog::coordinator::DeltaCatalogCommitCoordinator;
@@ -165,6 +167,12 @@ impl DeltaTable {
     /// get a shared reference to the log store
     pub fn log_store(&self) -> LogStoreRef {
         self.log_store.clone()
+    }
+
+    /// Returns the full table properties map (metadata configuration + protocol version/features).
+    pub fn get_properties(&self) -> DeltaResult<Vec<(String, String)>> {
+        let snapshot = self.snapshot()?;
+        Ok(snapshot_table_properties(snapshot.as_ref()))
     }
 }
 
@@ -364,41 +372,23 @@ pub async fn infer_delta_logical_metadata(
             scan_config.schema,
         )?
     };
-    let properties = snapshot
-        .metadata()
-        .configuration()
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
+    let properties = snapshot_table_properties(snapshot.as_ref());
     Ok(LakeSourceMetadata {
         schema,
         properties,
         partition_by: Some(identity_partition_fields(
             snapshot.metadata().partition_columns(),
         )),
+        comment: Some(snapshot.metadata().description().map(str::to_string)),
     })
 }
 
-pub(crate) async fn delta_table_properties(
-    ctx: &dyn Session,
-    table_url: Url,
-    options: DeltaReadOptions,
-    lakehouse_table: Option<LakehouseExecutionContext>,
-) -> Result<Vec<(String, String)>> {
-    let (snapshot, _, _) = load_delta_read_state(
-        ctx,
-        table_url,
-        None,
-        options,
-        true,
-        false,
-        lakehouse_table,
-        DeltaPinAccess::None,
-    )
-    .await?;
-    let mut properties = snapshot.metadata().configuration().clone();
+pub(crate) fn protocol_and_metadata_properties(
+    protocol: &crate::spec::Protocol,
+    metadata: &crate::spec::Metadata,
+) -> Vec<(String, String)> {
+    let mut properties = metadata.configuration().clone();
     properties.remove("path");
-    let protocol = snapshot.protocol();
     properties.insert(
         "delta.minReaderVersion".to_string(),
         protocol.min_reader_version().to_string(),
@@ -418,7 +408,31 @@ pub(crate) async fn delta_table_properties(
             "supported".to_string(),
         );
     }
-    Ok(properties.into_iter().collect())
+    properties.into_iter().collect()
+}
+
+pub(crate) fn snapshot_table_properties(snapshot: &DeltaSnapshot) -> Vec<(String, String)> {
+    protocol_and_metadata_properties(snapshot.protocol(), snapshot.metadata())
+}
+
+pub(crate) async fn delta_table_properties(
+    ctx: &dyn Session,
+    table_url: Url,
+    options: DeltaReadOptions,
+    lakehouse_table: Option<LakehouseExecutionContext>,
+) -> Result<Vec<(String, String)>> {
+    let (snapshot, _, _) = load_delta_read_state(
+        ctx,
+        table_url,
+        None,
+        options,
+        true,
+        false,
+        lakehouse_table,
+        DeltaPinAccess::None,
+    )
+    .await?;
+    Ok(snapshot_table_properties(snapshot.as_ref()))
 }
 
 fn delta_read_snapshot_config(
@@ -1130,11 +1144,53 @@ where
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum DeltaPinLocation {
+    LogicalCloud(LogicalCloudLocation),
+    Raw {
+        scheme: String,
+        authority: String,
+        path: String,
+        query: Option<String>,
+        fragment: Option<String>,
+    },
+}
+
 /// Key for pinning one Delta Lake table snapshot per statement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DeltaPinKey {
-    pub table_url: Url,
-    pub catalog_managed: bool,
+    location: DeltaPinLocation,
+    catalog_managed: bool,
+}
+
+impl DeltaPinKey {
+    pub(crate) fn new(table_url: &Url, catalog_managed: bool) -> Self {
+        let location = if table_url.query().is_none()
+            && table_url.fragment().is_none()
+            && let Some(cloud) = StorageLocationPrefix::parse_location(table_url.as_str())
+                .ok()
+                .and_then(|prefix| prefix.to_logical_cloud_location())
+        {
+            DeltaPinLocation::LogicalCloud(cloud)
+        } else {
+            let (scheme, authority) = canonical_storage_key(table_url);
+            let trimmed_path = match table_url.path() {
+                "/" => "/".to_string(),
+                p => p.trim_end_matches('/').to_string(),
+            };
+            DeltaPinLocation::Raw {
+                scheme,
+                authority,
+                path: trimmed_path,
+                query: table_url.query().map(str::to_string),
+                fragment: table_url.fragment().map(str::to_string),
+            }
+        };
+        Self {
+            location,
+            catalog_managed,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1241,10 +1297,7 @@ pub(crate) async fn load_delta_read_state(
             && options.timestamp_as_of.is_none()
             && !options.read_change_feed
     });
-    let pin_key = pins.map(|_| DeltaPinKey {
-        table_url: table_url.clone(),
-        catalog_managed,
-    });
+    let pin_key = pins.map(|_| DeltaPinKey::new(&table_url, catalog_managed));
     let pinned = match (pins, &pin_key) {
         (Some(pins), Some(pin_key)) => pins.get::<DeltaPinKey, DeltaSnapshot>(pin_key)?,
         _ => None,
@@ -1332,6 +1385,12 @@ pub(crate) async fn load_delta_read_state(
         wrap_partition_values: false,
         enable_parquet_pushdown: true,
         schema: match schema {
+            Some(_)
+                if reads_catalog_table
+                    && (options.version_as_of.is_some() || options.timestamp_as_of.is_some()) =>
+            {
+                Some(Arc::new(snapshot.schema().clone()))
+            }
             Some(ref s) if s.fields().is_empty() => None,
             Some(s) if reads_catalog_table => {
                 let refreshed = refresh_catalog_delta_schema(s, snapshot.schema(), case_sensitive);
@@ -1362,16 +1421,28 @@ fn refresh_catalog_delta_schema(
     snapshot_schema: &Schema,
     case_sensitive: bool,
 ) -> Schema {
+    let fields = refresh_catalog_delta_fields(
+        catalog_schema.fields(),
+        snapshot_schema.fields(),
+        case_sensitive,
+    );
+    Schema::new_with_metadata(fields, snapshot_schema.metadata().clone())
+}
+
+fn refresh_catalog_delta_fields(
+    catalog_fields: &Fields,
+    snapshot_fields: &Fields,
+    case_sensitive: bool,
+) -> Vec<Arc<Field>> {
     use sail_common::utils::string::spark_case_insensitive_name_key;
 
-    let mut exact_catalog: HashMap<&str, Vec<usize>> =
-        HashMap::with_capacity(catalog_schema.fields().len());
+    let mut exact_catalog: HashMap<&str, Vec<usize>> = HashMap::with_capacity(catalog_fields.len());
     let mut ci_catalog: HashMap<String, Vec<usize>> = if case_sensitive {
         HashMap::new()
     } else {
-        HashMap::with_capacity(catalog_schema.fields().len())
+        HashMap::with_capacity(catalog_fields.len())
     };
-    for (idx, field) in catalog_schema.fields().iter().enumerate() {
+    for (idx, field) in catalog_fields.iter().enumerate() {
         exact_catalog
             .entry(field.name().as_str())
             .or_default()
@@ -1384,16 +1455,18 @@ fn refresh_catalog_delta_schema(
         }
     }
 
-    let mut matched_catalog = vec![false; catalog_schema.fields().len()];
-    let mut refreshed_by_catalog: Vec<Option<Arc<Field>>> =
-        vec![None; catalog_schema.fields().len()];
-    let mut snapshot_order_fields = Vec::with_capacity(snapshot_schema.fields().len());
-    let mut added = false;
+    let mut matched_catalog: HashSet<usize> = HashSet::with_capacity(catalog_fields.len());
+    let mut refreshed_fields = Vec::with_capacity(snapshot_fields.len());
 
-    for snapshot_field in snapshot_schema.fields() {
+    for snapshot_field in snapshot_fields {
         let matched_index = exact_catalog
             .get(snapshot_field.name().as_str())
-            .and_then(|indices| indices.iter().copied().find(|&idx| !matched_catalog[idx]))
+            .and_then(|indices| {
+                indices
+                    .iter()
+                    .copied()
+                    .find(|idx| !matched_catalog.contains(idx))
+            })
             .or_else(|| {
                 if case_sensitive {
                     None
@@ -1401,114 +1474,116 @@ fn refresh_catalog_delta_schema(
                     ci_catalog
                         .get(&spark_case_insensitive_name_key(snapshot_field.name()))
                         .and_then(|indices| {
-                            indices.iter().copied().find(|&idx| !matched_catalog[idx])
+                            indices
+                                .iter()
+                                .copied()
+                                .find(|idx| !matched_catalog.contains(idx))
                         })
                 }
             });
-        let field = if let Some(idx) = matched_index {
-            matched_catalog[idx] = true;
-            let refreshed = Arc::new(refresh_catalog_delta_field(
-                catalog_schema.field(idx),
+        let field = if let Some(idx) = matched_index
+            && let Some(catalog_field) = catalog_fields.get(idx)
+        {
+            matched_catalog.insert(idx);
+            Arc::new(refresh_catalog_delta_field(
+                catalog_field.as_ref(),
                 snapshot_field.as_ref(),
-            ));
-            refreshed_by_catalog[idx] = Some(refreshed.clone());
-            refreshed
+                case_sensitive,
+            ))
         } else {
-            added = true;
-            snapshot_field.clone()
+            Arc::clone(snapshot_field)
         };
-        snapshot_order_fields.push(field);
+        refreshed_fields.push(field);
     }
 
-    let pruned = matched_catalog.iter().any(|&matched| !matched);
-    let fields = if pruned || added {
-        snapshot_order_fields
-    } else {
-        refreshed_by_catalog.into_iter().flatten().collect()
-    };
-    Schema::new_with_metadata(fields, catalog_schema.metadata().clone())
+    refreshed_fields
 }
 
-fn refresh_catalog_delta_field(catalog_field: &Field, snapshot_field: &Field) -> Field {
+fn refresh_catalog_delta_field(
+    catalog_field: &Field,
+    snapshot_field: &Field,
+    case_sensitive: bool,
+) -> Field {
+    if is_variant_storage_field(snapshot_field) {
+        return snapshot_field.clone();
+    }
     let data_type = match (catalog_field.data_type(), snapshot_field.data_type()) {
-        (DataType::Struct(catalog_fields), DataType::Struct(snapshot_fields)) => {
-            let mut fields = catalog_fields.iter().cloned().collect::<Vec<_>>();
-            for snapshot_child in snapshot_fields {
-                if let Some(index) = fields.iter().position(|catalog_child| {
-                    catalog_child
-                        .name()
-                        .eq_ignore_ascii_case(snapshot_child.name())
-                }) {
-                    fields[index] = Arc::new(refresh_catalog_delta_field(
-                        fields[index].as_ref(),
-                        snapshot_child.as_ref(),
-                    ));
-                } else {
-                    fields.push(snapshot_child.clone());
+        (DataType::Struct(catalog_fields), DataType::Struct(snapshot_fields)) => DataType::Struct(
+            refresh_catalog_delta_fields(catalog_fields, snapshot_fields, case_sensitive).into(),
+        ),
+        (DataType::List(c), DataType::List(s)) => {
+            DataType::List(Arc::new(refresh_catalog_delta_field(c, s, case_sensitive)))
+        }
+        (DataType::LargeList(c), DataType::LargeList(s)) => {
+            DataType::LargeList(Arc::new(refresh_catalog_delta_field(c, s, case_sensitive)))
+        }
+        (DataType::FixedSizeList(c, _), DataType::FixedSizeList(s, sz)) => DataType::FixedSizeList(
+            Arc::new(refresh_catalog_delta_field(c, s, case_sensitive)),
+            *sz,
+        ),
+        (DataType::ListView(c), DataType::ListView(s)) => {
+            DataType::ListView(Arc::new(refresh_catalog_delta_field(c, s, case_sensitive)))
+        }
+        (DataType::LargeListView(c), DataType::LargeListView(s)) => {
+            DataType::LargeListView(Arc::new(refresh_catalog_delta_field(c, s, case_sensitive)))
+        }
+        (DataType::Map(c_entries, _), DataType::Map(s_entries, sorted)) => {
+            let entries = match (c_entries.data_type(), s_entries.data_type()) {
+                (DataType::Struct(cf), DataType::Struct(sf))
+                    if let ([ck, cv], [sk, sv]) = (cf.as_ref(), sf.as_ref()) =>
+                {
+                    let fields = vec![
+                        Arc::new(refresh_catalog_delta_field(ck, sk, case_sensitive)),
+                        Arc::new(refresh_catalog_delta_field(cv, sv, case_sensitive)),
+                    ];
+                    s_entries
+                        .as_ref()
+                        .clone()
+                        .with_data_type(DataType::Struct(fields.into()))
                 }
-            }
-            DataType::Struct(fields.into())
+                _ => s_entries.as_ref().clone(),
+            };
+            DataType::Map(Arc::new(entries), *sorted)
         }
-        (DataType::List(catalog_child), DataType::List(snapshot_child)) => DataType::List(
-            Arc::new(refresh_catalog_delta_field(catalog_child, snapshot_child)),
-        ),
-        (DataType::LargeList(catalog_child), DataType::LargeList(snapshot_child)) => {
-            DataType::LargeList(Arc::new(refresh_catalog_delta_field(
-                catalog_child,
-                snapshot_child,
-            )))
+        (DataType::Timestamp(u1, Some(cat_tz)), DataType::Timestamp(u2, Some(_))) if u1 == u2 => {
+            DataType::Timestamp(*u2, Some(Arc::clone(cat_tz)))
         }
-        (
-            DataType::FixedSizeList(catalog_child, catalog_size),
-            DataType::FixedSizeList(snapshot_child, _),
-        ) => DataType::FixedSizeList(
-            Arc::new(refresh_catalog_delta_field(catalog_child, snapshot_child)),
-            *catalog_size,
-        ),
-        (DataType::Map(catalog_entries, sorted), DataType::Map(snapshot_entries, _)) => {
-            DataType::Map(
-                Arc::new(refresh_catalog_delta_map_entries(
-                    catalog_entries,
-                    snapshot_entries,
-                )),
-                *sorted,
-            )
-        }
-        (DataType::Timestamp(..), DataType::Timestamp(..)) => catalog_field.data_type().clone(),
         _ => snapshot_field.data_type().clone(),
     };
-    catalog_field
-        .clone()
-        .with_name(snapshot_field.name())
-        .with_data_type(data_type)
-        .with_nullable(snapshot_field.is_nullable())
-}
-
-/// Refreshes map entries by position, since the catalog and the Delta log may name
-/// the entries, key, and value fields differently. The Delta log names are kept
-/// because the Parquet files are read with them.
-fn refresh_catalog_delta_map_entries(catalog_entries: &Field, snapshot_entries: &Field) -> Field {
-    match (catalog_entries.data_type(), snapshot_entries.data_type()) {
-        (DataType::Struct(catalog_fields), DataType::Struct(snapshot_fields))
-            if catalog_fields.len() == 2 && snapshot_fields.len() == 2 =>
-        {
-            let fields = catalog_fields
-                .iter()
-                .zip(snapshot_fields.iter())
-                .map(|(catalog_child, snapshot_child)| {
-                    Arc::new(
-                        refresh_catalog_delta_field(catalog_child, snapshot_child)
-                            .with_name(snapshot_child.name())
-                            .with_nullable(snapshot_child.is_nullable()),
-                    )
-                })
-                .collect::<Vec<_>>();
-            snapshot_entries
-                .clone()
-                .with_data_type(DataType::Struct(fields.into()))
+    let mut metadata = snapshot_field.metadata().clone();
+    for (k, v) in catalog_field.metadata() {
+        if k.starts_with("SAIL::spark::") && !metadata.contains_key(k) {
+            metadata.insert(k.clone(), v.clone());
         }
-        _ => snapshot_entries.clone(),
     }
+    let mut spark_json = catalog_field
+        .metadata()
+        .get(SPARK_METADATA_JSON_KEY)
+        .and_then(|raw| {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw).ok()
+        })
+        .unwrap_or_default();
+    spark_json.retain(|k, _| !crate::schema::mapping::is_column_mapping_metadata_key(k));
+    if let Some(comment) = snapshot_field.metadata().get("comment") {
+        spark_json.insert(
+            "comment".to_string(),
+            serde_json::Value::String(comment.clone()),
+        );
+    } else {
+        spark_json.remove("comment");
+    }
+    if !spark_json.is_empty() {
+        metadata.insert(
+            SPARK_METADATA_JSON_KEY.to_string(),
+            serde_json::Value::Object(spark_json).to_string(),
+        );
+    } else {
+        metadata.remove(SPARK_METADATA_JSON_KEY);
+    }
+    snapshot_field
+        .clone()
+        .with_data_type(data_type)
+        .with_metadata(metadata)
 }
 
 /// Loads the latest version of the table that was committed at or before the timestamp.
@@ -1659,23 +1734,26 @@ mod tests {
 
     #[test]
     fn catalog_schema_refresh_appends_snapshot_fields_without_replacing_existing_types() {
-        let catalog_timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let catalog_timestamp =
+            DataType::Timestamp(TimeUnit::Microsecond, Some("America/Los_Angeles".into()));
         let snapshot_timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-        let catalog_schema = Schema::new(vec![Field::new(
-            "event_time",
-            catalog_timestamp.clone(),
-            true,
-        )]);
+        let snapshot_ntz = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let catalog_schema = Schema::new(vec![
+            Field::new("event_time", catalog_timestamp.clone(), true),
+            Field::new("ntz_time", catalog_timestamp.clone(), true),
+        ]);
         let snapshot_schema = Schema::new(vec![
             Field::new("event_time", snapshot_timestamp, true),
+            Field::new("ntz_time", snapshot_ntz.clone(), true),
             Field::new("extra", DataType::Int32, true),
         ]);
 
         let refreshed = refresh_catalog_delta_schema(catalog_schema, &snapshot_schema, false);
 
-        assert_eq!(refreshed.fields().len(), 2);
+        assert_eq!(refreshed.fields().len(), 3);
         assert_eq!(refreshed.field(0).data_type(), &catalog_timestamp);
-        assert_eq!(refreshed.field(1).name(), "extra");
+        assert_eq!(refreshed.field(1).data_type(), &snapshot_ntz);
+        assert_eq!(refreshed.field(2).name(), "extra");
     }
 
     #[test]
@@ -1719,12 +1797,13 @@ mod tests {
                 metadata,
             )
         };
-        let catalog_timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let catalog_timestamp =
+            DataType::Timestamp(TimeUnit::Microsecond, Some("America/Los_Angeles".into()));
         let snapshot_timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
         for nullable in [false, true] {
             let catalog = schema(!nullable, catalog_timestamp.clone(), "catalog");
             let snapshot = schema(nullable, snapshot_timestamp.clone(), "snapshot");
-            let expected = schema(nullable, catalog_timestamp.clone(), "catalog");
+            let expected = schema(nullable, catalog_timestamp.clone(), "snapshot");
 
             assert_eq!(
                 refresh_catalog_delta_schema(catalog, &snapshot, false),
@@ -1735,7 +1814,8 @@ mod tests {
 
     #[test]
     fn catalog_schema_refresh_appends_nested_snapshot_fields() {
-        let catalog_timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let catalog_timestamp =
+            DataType::Timestamp(TimeUnit::Microsecond, Some("America/Los_Angeles".into()));
         let snapshot_timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
         let catalog_schema = Schema::new(vec![Field::new(
             "payload",
@@ -1846,7 +1926,8 @@ mod tests {
 
     #[test]
     fn catalog_schema_refresh_keeps_catalog_map_value_types() {
-        let catalog_timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let catalog_timestamp =
+            DataType::Timestamp(TimeUnit::Microsecond, Some("America/Los_Angeles".into()));
         let snapshot_timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
         let map_type = |entries: &str, key: &str, value: &str, value_type: DataType| {
             DataType::Map(

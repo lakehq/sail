@@ -462,6 +462,7 @@ impl LakeSource for IcebergLakeSource {
             schema: Arc::new(iceberg_schema_to_arrow(current_schema)?),
             properties: vec![],
             partition_by: None,
+            comment: None,
         })
     }
 
@@ -534,6 +535,7 @@ impl LakeSource for IcebergLakeSource {
                         crate::datasource::type_converter::iceberg_schema_to_arrow(schema)?,
                     )),
                     partition_by: Some(partition_columns_from_table_metadata(&metadata)?),
+                    comment: None,
                     properties: vec![(
                         sail_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY
                             .to_string(),
@@ -622,6 +624,7 @@ impl LakeSource for IcebergLakeSource {
                     .to_string(),
                 metadata_location,
             )],
+            comment: None,
             ..Default::default()
         })
     }

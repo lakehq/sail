@@ -11,12 +11,17 @@ use datafusion::common::{
 };
 use datafusion::functions::core::expr_fn::nullif;
 use datafusion::functions::core::getfield::GetFieldFunc;
+use datafusion::functions::expr_fn::isnan;
 use datafusion::logical_expr::expr::{Between, BinaryExpr, Cast, InList};
 use datafusion::logical_expr::utils::{conjunction, disjunction, split_conjunction};
-use datafusion::logical_expr::{Expr, Operator, lit};
+use datafusion::logical_expr::{Expr, Operator, lit, when};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
 
+use crate::conversion::scalar::{
+    CANONICAL_F16_NAN_BITS, CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS, F16,
+};
+use crate::datasource::pruning::canonicalize_float_scalar;
 use crate::datasource::{predicate_uses_struct_value, simplify_expr};
 use crate::physical_plan::DeltaMetadataStatsExec;
 use crate::schema::{logical_to_physical_arrow_paths, make_physical_arrow_schema};
@@ -24,14 +29,16 @@ use crate::spec::fields::{
     FIELD_NAME_STATS_PARSED, STATS_FIELD_MAX_VALUES, STATS_FIELD_MIN_VALUES,
     STATS_FIELD_NULL_COUNT, STATS_FIELD_NUM_RECORDS,
 };
+use crate::spec::statistics::is_binary_like_arrow_type;
 use crate::spec::{ColumnMappingMode, StructType, all_columns_stats_schema};
 use crate::table::DeltaSnapshot;
 
 pub(crate) fn predicate_requires_stats(expr: &Expr, partition_columns: &[String]) -> bool {
-    let partition_columns: HashSet<&str> = partition_columns.iter().map(String::as_str).collect();
-    expr.column_refs()
-        .iter()
-        .any(|col| !partition_columns.contains(col.name.as_str()))
+    expr.column_refs().iter().any(|col| {
+        !partition_columns
+            .iter()
+            .any(|part| sail_common::utils::string::spark_case_insensitive_name_eq(part, &col.name))
+    })
 }
 
 pub(crate) fn build_metadata_filter(
@@ -64,11 +71,12 @@ pub(crate) fn build_metadata_filter(
     );
     let (input, predicate) = if needs_stats {
         let stats_schema = build_metadata_stats_schema(snapshot, &predicate)?;
-        let predicate = rewrite_predicate_for_metadata(
+        let predicate = rewrite_predicate_for_metadata_with_logical_schema(
             predicate,
             &partition_columns,
             &stats_paths,
             &stats_schema,
+            logical_schema,
         );
         if predicate
             .column_refs()
@@ -103,14 +111,28 @@ fn type_partition_columns(
             let Expr::Column(column) = &expr else {
                 return Ok(Transformed::no(expr));
             };
-            if !partition_columns.contains(&column.name) {
+            if !partition_columns.iter().any(|part| {
+                sail_common::utils::string::spark_case_insensitive_name_eq(part, &column.name)
+            }) {
                 return Ok(Transformed::no(expr));
             }
-            let data_type = logical_schema
-                .field_with_name(&column.name)?
-                .data_type()
-                .clone();
-            let value = nullif(expr, lit(""));
+            let field =
+                crate::schema::find_arrow_field_ignore_case(logical_schema.fields(), &column.name)
+                    .map(|(_, f)| f.as_ref())
+                    .ok_or_else(|| -> DataFusionError {
+                        datafusion::arrow::error::ArrowError::SchemaError(format!(
+                            "Unable to get field named \"{}\"",
+                            column.name
+                        ))
+                        .into()
+                    })?;
+            let data_type = field.data_type().clone();
+            let col_expr = if field.name() == &column.name {
+                expr
+            } else {
+                column_expr(field.name())
+            };
+            let value = nullif(col_expr, lit(""));
             Ok(Transformed::yes(Expr::Cast(Cast::new(
                 Box::new(value),
                 data_type,
@@ -123,21 +145,28 @@ pub(crate) fn build_metadata_stats_schema(
     snapshot: &DeltaSnapshot,
     predicate: &Expr,
 ) -> Result<SchemaRef> {
-    let partition_columns = snapshot.metadata().partition_columns();
+    let partition_cols = snapshot.metadata().partition_columns();
     let mode = snapshot.effective_column_mapping_mode();
-    let referenced_columns = predicate
+    let referenced_lower = predicate
         .column_refs()
         .iter()
         .filter_map(|column| {
-            if snapshot.schema().field_with_name(&column.name).is_ok() {
-                Some(column.name.clone())
+            let col_lower = column.name.to_lowercase();
+            if snapshot
+                .schema()
+                .fields()
+                .iter()
+                .any(|f| f.name().to_lowercase() == col_lower)
+            {
+                Some(col_lower)
             } else {
-                let root = column.name.split('.').next()?;
+                let root_lower = column.name.split('.').next()?.to_lowercase();
                 snapshot
                     .schema()
-                    .field_with_name(root)
-                    .is_ok()
-                    .then(|| root.to_string())
+                    .fields()
+                    .iter()
+                    .any(|f| f.name().to_lowercase() == root_lower)
+                    .then_some(root_lower)
             }
         })
         .collect::<HashSet<_>>();
@@ -145,8 +174,12 @@ pub(crate) fn build_metadata_stats_schema(
         .schema()
         .fields()
         .iter()
-        .filter(|field| !partition_columns.contains(field.name()))
-        .filter(|field| referenced_columns.contains(field.name()))
+        .filter(|field| {
+            !partition_cols.iter().any(|part| {
+                sail_common::utils::string::spark_case_insensitive_name_eq(part, field.name())
+            })
+        })
+        .filter(|field| referenced_lower.contains(&field.name().to_lowercase()))
         .map(|field| field.as_ref().clone())
         .collect::<Vec<_>>();
     let logical_non_partition = ArrowSchema::new(non_partition_fields);
@@ -160,25 +193,54 @@ pub(crate) fn build_metadata_stats_schema(
     ))
 }
 
+fn rewrite_predicate_for_metadata_with_logical_schema(
+    expr: Expr,
+    partition_columns: &[String],
+    stats_paths: &HashMap<Vec<String>, Vec<String>>,
+    stats_schema: &ArrowSchema,
+    logical_schema: &ArrowSchema,
+) -> Expr {
+    let ci_stats_paths = stats_paths
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>(),
+                v.clone(),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    MetadataPredicateRewriter {
+        partition_columns,
+        stats_paths,
+        ci_stats_paths,
+        stats_schema,
+        logical_schema,
+    }
+    .rewrite(expr)
+}
+
+#[cfg(test)]
 fn rewrite_predicate_for_metadata(
     expr: Expr,
     partition_columns: &[String],
     stats_paths: &HashMap<Vec<String>, Vec<String>>,
     stats_schema: &ArrowSchema,
 ) -> Expr {
-    let partition_columns = partition_columns.iter().cloned().collect::<HashSet<_>>();
-    MetadataPredicateRewriter {
+    rewrite_predicate_for_metadata_with_logical_schema(
+        expr,
         partition_columns,
         stats_paths,
         stats_schema,
-    }
-    .rewrite(expr)
+        stats_schema,
+    )
 }
 
 struct MetadataPredicateRewriter<'a> {
-    partition_columns: HashSet<String>,
+    partition_columns: &'a [String],
     stats_paths: &'a HashMap<Vec<String>, Vec<String>>,
+    ci_stats_paths: HashMap<Vec<String>, Vec<String>>,
     stats_schema: &'a ArrowSchema,
+    logical_schema: &'a ArrowSchema,
 }
 
 #[derive(Clone)]
@@ -189,11 +251,11 @@ struct ExprTemplate {
 
 impl MetadataPredicateRewriter<'_> {
     fn rewrite(&self, expr: Expr) -> Expr {
-        if expr
-            .column_refs()
-            .iter()
-            .all(|column| self.partition_columns.contains(&column.name))
-        {
+        if expr.column_refs().iter().all(|column| {
+            self.partition_columns.iter().any(|part| {
+                sail_common::utils::string::spark_case_insensitive_name_eq(part, &column.name)
+            })
+        }) {
             return expr;
         }
         match expr {
@@ -290,8 +352,12 @@ impl MetadataPredicateRewriter<'_> {
             return None;
         }
 
-        let min_expr = template.apply(self.stats_bound_expr(&template.logical_path, true)?);
-        let max_expr = template.apply(self.stats_bound_expr(&template.logical_path, false)?);
+        let (min_raw, leaf_type) = self.stats_bound_expr_with_type(&template.logical_path, true)?;
+        let (max_raw, _) = self.stats_bound_expr_with_type(&template.logical_path, false)?;
+        let min_expr = template.apply(min_raw);
+        let max_expr = template.apply(max_raw);
+        let low = canonicalize_float_operand_expr(low, &leaf_type)?;
+        let high = canonicalize_float_operand_expr(high, &leaf_type)?;
         let missing = any_null([min_expr.clone(), max_expr.clone()]);
         let actual = if negated {
             disjunction(vec![
@@ -390,8 +456,11 @@ impl MetadataPredicateRewriter<'_> {
             return None;
         }
 
-        let min_expr = template.apply(self.stats_bound_expr(&template.logical_path, true)?);
-        let max_expr = template.apply(self.stats_bound_expr(&template.logical_path, false)?);
+        let (min_raw, leaf_type) = self.stats_bound_expr_with_type(&template.logical_path, true)?;
+        let (max_raw, _) = self.stats_bound_expr_with_type(&template.logical_path, false)?;
+        let min_expr = template.apply(min_raw);
+        let max_expr = template.apply(max_raw);
+        let value = canonicalize_float_operand_expr(value, &leaf_type)?;
         Some(match op {
             Operator::Eq => or(
                 any_null([min_expr.clone(), max_expr.clone()]),
@@ -429,7 +498,13 @@ impl MetadataPredicateRewriter<'_> {
     }
 
     fn is_partition_column(&self, template: &ExprTemplate) -> bool {
-        template.logical_path.len() == 1 && self.partition_columns.contains(template.root_name())
+        template.logical_path.len() == 1
+            && self.partition_columns.iter().any(|part| {
+                sail_common::utils::string::spark_case_insensitive_name_eq(
+                    part,
+                    template.root_name(),
+                )
+            })
     }
 
     fn stats_num_records_expr(&self) -> Expr {
@@ -441,35 +516,101 @@ impl MetadataPredicateRewriter<'_> {
 
     fn stats_null_count_expr(&self, logical_path: &[String]) -> Option<Expr> {
         self.stats_nested_expr(STATS_FIELD_NULL_COUNT, logical_path)
+            .map(|(expr, _)| expr)
     }
 
-    fn stats_bound_expr(&self, logical_path: &[String], is_min: bool) -> Option<Expr> {
-        self.stats_nested_expr(
+    fn stats_bound_expr_with_type(
+        &self,
+        logical_path: &[String],
+        is_min: bool,
+    ) -> Option<(Expr, ArrowDataType)> {
+        let (mut bound_expr, stats_leaf_dt) = self.stats_nested_expr(
             if is_min {
                 STATS_FIELD_MIN_VALUES
             } else {
                 STATS_FIELD_MAX_VALUES
             },
             logical_path,
-        )
+        )?;
+        if is_binary_like_arrow_type(&stats_leaf_dt) {
+            return None;
+        }
+        let leaf_type = if let Some(logical_leaf_dt) = self.logical_leaf_type(logical_path) {
+            if is_binary_like_arrow_type(logical_leaf_dt) {
+                return None;
+            }
+            if logical_leaf_dt != &stats_leaf_dt {
+                bound_expr = Expr::Cast(Cast::new(Box::new(bound_expr), logical_leaf_dt.clone()));
+            }
+            logical_leaf_dt.clone()
+        } else {
+            stats_leaf_dt
+        };
+        let bound_expr = wrap_canonical_float_expr(bound_expr, &leaf_type)?;
+        Some((bound_expr, leaf_type))
     }
 
-    fn stats_nested_expr(&self, root: &str, logical_path: &[String]) -> Option<Expr> {
+    fn logical_leaf_type(&self, logical_path: &[String]) -> Option<&ArrowDataType> {
+        let (root, rest) = logical_path.split_first()?;
+        let root_lower = root.to_lowercase();
+        let mut current_type = self
+            .logical_schema
+            .field_with_name(root)
+            .ok()
+            .or_else(|| {
+                self.logical_schema
+                    .fields()
+                    .iter()
+                    .find(|f| f.name().to_lowercase() == root_lower)
+                    .map(AsRef::as_ref)
+            })?
+            .data_type();
+        for segment in rest {
+            let ArrowDataType::Struct(fields) = current_type else {
+                return None;
+            };
+            let seg_lower = segment.to_lowercase();
+            let field = fields
+                .find(segment)
+                .map(|(_, f)| f)
+                .or_else(|| fields.iter().find(|f| f.name().to_lowercase() == seg_lower))?;
+            current_type = field.data_type();
+        }
+        (!matches!(current_type, ArrowDataType::Struct(_))).then_some(current_type)
+    }
+
+    fn stats_nested_expr(
+        &self,
+        root: &str,
+        logical_path: &[String],
+    ) -> Option<(Expr, ArrowDataType)> {
         let mut current_type = self.stats_schema.field_with_name(root).ok()?.data_type();
         let mut expr = get_field(column_expr(FIELD_NAME_STATS_PARSED), root);
         let path = self
             .stats_paths
             .get(logical_path)
             .cloned()
+            .or_else(|| {
+                let lower = logical_path
+                    .iter()
+                    .map(|s| s.to_lowercase())
+                    .collect::<Vec<_>>();
+                self.ci_stats_paths.get(&lower).cloned()
+            })
             .unwrap_or_else(|| logical_path.to_vec());
         for segment in path {
             let ArrowDataType::Struct(fields) = current_type else {
                 return None;
             };
-            current_type = fields.find(&segment)?.1.data_type();
-            expr = get_field(expr, &segment);
+            let seg_lower = segment.to_lowercase();
+            let matched_field = fields
+                .find(&segment)
+                .map(|(_, f)| f)
+                .or_else(|| fields.iter().find(|f| f.name().to_lowercase() == seg_lower))?;
+            current_type = matched_field.data_type();
+            expr = get_field(expr, matched_field.name());
         }
-        (!matches!(current_type, ArrowDataType::Struct(_))).then_some(expr)
+        (!matches!(current_type, ArrowDataType::Struct(_))).then(|| (expr, current_type.clone()))
     }
 
     fn extract_template(expr: &Expr) -> Option<ExprTemplate> {
@@ -488,7 +629,7 @@ impl MetadataPredicateRewriter<'_> {
 
 impl ExprTemplate {
     fn root_name(&self) -> &str {
-        self.logical_path[0].as_str()
+        self.logical_path.first().map_or("", String::as_str)
     }
 
     fn apply(&self, expr: Expr) -> Expr {
@@ -496,6 +637,65 @@ impl ExprTemplate {
             Expr::Cast(Cast::new(Box::new(expr), data_type.clone()))
         } else {
             expr
+        }
+    }
+}
+
+fn float_nan_and_zero_literals(leaf_type: &ArrowDataType) -> Option<(Expr, Expr)> {
+    match leaf_type {
+        ArrowDataType::Float16 => Some((
+            Expr::Literal(
+                ScalarValue::Float16(Some(F16::from_bits(CANONICAL_F16_NAN_BITS))),
+                None,
+            ),
+            Expr::Literal(ScalarValue::Float16(Some(F16::ZERO)), None),
+        )),
+        ArrowDataType::Float32 => Some((
+            Expr::Literal(
+                ScalarValue::Float32(Some(f32::from_bits(CANONICAL_F32_NAN_BITS))),
+                None,
+            ),
+            Expr::Literal(ScalarValue::Float32(Some(0.0_f32)), None),
+        )),
+        ArrowDataType::Float64 => Some((
+            Expr::Literal(
+                ScalarValue::Float64(Some(f64::from_bits(CANONICAL_F64_NAN_BITS))),
+                None,
+            ),
+            Expr::Literal(ScalarValue::Float64(Some(0.0_f64)), None),
+        )),
+        _ => None,
+    }
+}
+
+fn wrap_canonical_float_expr(expr: Expr, leaf_type: &ArrowDataType) -> Option<Expr> {
+    let Some((nan_lit, zero_lit)) = float_nan_and_zero_literals(leaf_type) else {
+        return Some(expr);
+    };
+    let check_expr = if matches!(leaf_type, ArrowDataType::Float16) {
+        Expr::Cast(Cast::new(Box::new(expr.clone()), ArrowDataType::Float32))
+    } else {
+        expr.clone()
+    };
+    when(isnan(check_expr), nan_lit)
+        .otherwise(binary(expr, Operator::Plus, zero_lit))
+        .ok()
+}
+
+fn canonicalize_float_operand_expr(expr: Expr, leaf_type: &ArrowDataType) -> Option<Expr> {
+    if !matches!(
+        leaf_type,
+        ArrowDataType::Float16 | ArrowDataType::Float32 | ArrowDataType::Float64
+    ) {
+        return Some(expr);
+    }
+    match expr {
+        Expr::Literal(scalar, metadata) => {
+            Some(Expr::Literal(canonicalize_float_scalar(scalar), metadata))
+        }
+        other => {
+            let typed = Expr::Cast(Cast::new(Box::new(other), leaf_type.clone()));
+            wrap_canonical_float_expr(typed, leaf_type)
         }
     }
 }

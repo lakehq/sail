@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -96,27 +95,30 @@ fn create_projection_expressions(
     input_schema: &ArrowSchema,
     partition_columns: &[String],
 ) -> Result<Vec<(Arc<dyn PhysicalExpr>, String)>> {
-    let mut projection_exprs = Vec::new();
-    let mut partition_indices_map = std::collections::HashMap::new();
-
-    let partition_set: HashSet<&String> = partition_columns.iter().collect();
+    let mut projection_exprs = Vec::with_capacity(input_schema.fields().len());
+    let mut resolved_partitions = Vec::with_capacity(partition_columns.len());
+    for col_name in partition_columns {
+        let (idx, src_field) =
+            crate::schema::find_arrow_field_ignore_case(input_schema.fields(), col_name)
+                .ok_or_else(|| {
+                    DataFusionError::Plan(format!(
+                        "Partition column '{col_name}' not found in schema"
+                    ))
+                })?;
+        resolved_partitions.push((idx, src_field, col_name));
+    }
 
     // First, add all non-partition columns
     for (i, field) in input_schema.fields().iter().enumerate() {
-        if partition_set.contains(field.name()) {
-            partition_indices_map.insert(field.name().clone(), i);
-        } else {
+        if !resolved_partitions.iter().any(|(idx, _, _)| *idx == i) {
             let column_expr = Arc::new(Column::new(field.name(), i)) as Arc<dyn PhysicalExpr>;
             projection_exprs.push((column_expr, field.name().clone()));
         }
     }
 
-    // Then, add partition columns in the specified order
-    for col_name in partition_columns {
-        let idx = *partition_indices_map.get(col_name).ok_or_else(|| {
-            DataFusionError::Plan(format!("Partition column '{col_name}' not found in schema"))
-        })?;
-        let column_expr = Arc::new(Column::new(col_name, idx)) as Arc<dyn PhysicalExpr>;
+    // Then, add partition columns in the specified order using canonical partition column names
+    for (idx, src_field, col_name) in resolved_partitions {
+        let column_expr = Arc::new(Column::new(src_field.name(), idx)) as Arc<dyn PhysicalExpr>;
         projection_exprs.push((column_expr, col_name.clone()));
     }
 

@@ -555,10 +555,11 @@ def _s3_cred_entry(
     session_token: str | None = None,
     endpoint: str | None = None,
     region: str | None = None,
+    path_style_access: bool | str | None = None,
     operation: str = "READ",
     expiration_time_ms: int | None = None,
 ) -> dict[str, Any]:
-    config: dict[str, str] = {}
+    config: dict[str, Any] = {}
     if access_key_id is not None:
         config["s3.access-key-id"] = access_key_id
     if secret_access_key is not None:
@@ -569,6 +570,8 @@ def _s3_cred_entry(
         config["s3.endpoint"] = endpoint
     if region is not None:
         config["client.region"] = region
+    if path_style_access is not None:
+        config["s3.path-style-access"] = path_style_access
     entry: dict[str, Any] = {"prefix": prefix, "operation": operation, "config": config}
     if expiration_time_ms is not None:
         entry["expiration-time-ms"] = expiration_time_ms
@@ -1317,3 +1320,211 @@ def test_cold_shallow_clone_fetches_vended_read_credentials_for_non_cm_managed_d
             assert proxy.snapshot_credential_requests() == [], proxy.snapshot_credential_requests()
     finally:
         spark.sql(f"DROP SCHEMA IF EXISTS {db} CASCADE")
+
+
+def test_s3_path_style_https_s3a_pin_coherence_path_style_access_and_read_write_purpose(
+    sail_mode: SailMode,
+    vended_storage: VendedStorage,
+    vended_unity_url: str,
+):
+    """Verify path-style `https://s3.<region>.amazonaws.com/unity/...` vended store wrapping across
+    driver & worker (`sail_mode`), `s3://` <-> `s3a://` store/pin coherence, `s3.path-style-access`
+    bool/string parsing (including without `s3.endpoint`), and `READ_WRITE` credential purpose on writes."""
+    db = f"s3_https_{uuid.uuid4().hex[:8]}"
+    create_unity_schema(vended_unity_url, db)
+    s3_admin = vended_storage.client("s3")
+
+    def _seed_table(tname: str, initial_id: int) -> tuple[str, str]:
+        tid, stg_loc = stage_unity_table(vended_unity_url, db, tname)
+        _, rel = parse_bucket_prefix(stg_loc)
+        files = build_delta_v0_files(
+            catalog_managed=False, initial_rows={"id": [initial_id], "val": [tname]}, data_schema=SCHEMA_ID_VAL
+        )
+        upload_files(lambda k, b: s3_admin.put_object(Bucket="unity", Key=k, Body=b), rel, files)
+        finalize_unity_managed_delta_table(vended_unity_url, db, tname, tid, stg_loc)
+        return stg_loc.rstrip("/"), rel.strip("/")
+
+    _, rel_https = _seed_table("t_https", 100)
+    loc_ps_true_b, _ = _seed_table("t_ps_true_bool", 201)
+    loc_ps_true_s, _ = _seed_table("t_ps_true_str", 202)
+    loc_ps_false_b, _ = _seed_table("t_ps_false_bool", 203)
+    loc_ps_false_no_ep, _ = _seed_table("t_ps_false_no_ep", 204)
+
+    loc_https = f"https://s3.{REGION}.amazonaws.com/unity/{rel_https}"
+    sts_https = assume_silo_role(
+        vended_storage.endpoint,
+        "unity",
+        rel_https,
+        writable=True,
+        admin_user=STORE_USER,
+        admin_password=STORE_PASSWORD,
+        region=REGION,
+    )
+    sts_bucket_ro = assume_silo_role(
+        vended_storage.endpoint,
+        "unity",
+        "",
+        writable=False,
+        admin_user=STORE_USER,
+        admin_password=STORE_PASSWORD,
+        region=REGION,
+    )
+
+    def _table_tx(path: str, data: dict[str, Any]) -> dict[str, Any]:
+        if path.endswith((".t_https", "/t_https")):
+            return rewrite_table_location(data, loc_https)
+        return data
+
+    def _cred_tx(path: str, op: str, status: int, body: bytes) -> tuple[int, bytes]:
+        eff_op = op or "READ"
+        if "/t_https/" in path:
+            # Cross-scheme `s3a://unity/<rel_https>` covers `https://s3.<region>.amazonaws.com/unity/<rel_https>`
+            # and wins over shallower `s3://unity/` decoy via logical_cloud_cover_depth.
+            payload = {
+                "storage-credentials": [
+                    _s3_cred_entry(
+                        "s3://unity",
+                        access_key_id="INVALID-SHALLOW-DECOY",
+                        secret_access_key="invalid",
+                        session_token="invalid",
+                        endpoint=vended_storage.endpoint,
+                        region=REGION,
+                        operation=eff_op,
+                        expiration_time_ms=future_ms(),
+                    ),
+                    _s3_cred_entry(
+                        f"s3a://unity/{rel_https}",
+                        access_key_id=sts_https["access_key_id"],
+                        secret_access_key=sts_https["secret_access_key"],
+                        session_token=sts_https["session_token"],
+                        endpoint=vended_storage.endpoint,
+                        region=REGION,
+                        operation=eff_op,
+                        expiration_time_ms=sts_https["expiration_ms"],
+                    ),
+                ]
+            }
+            return 200, json.dumps(payload).encode("utf-8")
+        if "/t_ps_true_bool/" in path:
+            payload = {
+                "storage-credentials": [
+                    _s3_cred_entry(
+                        loc_ps_true_b,
+                        access_key_id=sts_bucket_ro["access_key_id"],
+                        secret_access_key=sts_bucket_ro["secret_access_key"],
+                        session_token=sts_bucket_ro["session_token"],
+                        endpoint=vended_storage.endpoint,
+                        region=REGION,
+                        path_style_access=True,
+                        operation=eff_op,
+                        expiration_time_ms=sts_bucket_ro["expiration_ms"],
+                    )
+                ]
+            }
+            return 200, json.dumps(payload).encode("utf-8")
+        if "/t_ps_true_str/" in path:
+            payload = {
+                "storage-credentials": [
+                    _s3_cred_entry(
+                        loc_ps_true_s,
+                        access_key_id=sts_bucket_ro["access_key_id"],
+                        secret_access_key=sts_bucket_ro["secret_access_key"],
+                        session_token=sts_bucket_ro["session_token"],
+                        endpoint=vended_storage.endpoint,
+                        region=REGION,
+                        path_style_access="true",
+                        operation=eff_op,
+                        expiration_time_ms=sts_bucket_ro["expiration_ms"],
+                    )
+                ]
+            }
+            return 200, json.dumps(payload).encode("utf-8")
+        if "/t_ps_false_bool/" in path:
+            payload = {
+                "storage-credentials": [
+                    _s3_cred_entry(
+                        loc_ps_false_b,
+                        access_key_id=sts_bucket_ro["access_key_id"],
+                        secret_access_key=sts_bucket_ro["secret_access_key"],
+                        session_token=sts_bucket_ro["session_token"],
+                        endpoint="http://s3-vh.invalid:9000",
+                        region=REGION,
+                        path_style_access=False,
+                        operation=eff_op,
+                        expiration_time_ms=sts_bucket_ro["expiration_ms"],
+                    )
+                ]
+            }
+            return 200, json.dumps(payload).encode("utf-8")
+        if "/t_ps_false_no_ep/" in path:
+            # Omit both `s3.endpoint` and `client.region`, setting ONLY `"s3.path-style-access": "false"`.
+            # `S3Endpoint` must still be constructed so virtual-hosted addressing (`unity.s3-env-vh.invalid`) is used!
+            payload = {
+                "storage-credentials": [
+                    _s3_cred_entry(
+                        loc_ps_false_no_ep,
+                        access_key_id=sts_bucket_ro["access_key_id"],
+                        secret_access_key=sts_bucket_ro["secret_access_key"],
+                        session_token=sts_bucket_ro["session_token"],
+                        endpoint=None,
+                        region=None,
+                        path_style_access="false",
+                        operation=eff_op,
+                        expiration_time_ms=sts_bucket_ro["expiration_ms"],
+                    )
+                ]
+            }
+            return 200, json.dumps(payload).encode("utf-8")
+        return status, body
+
+    with (
+        unity_rbac_proxy(
+            vended_unity_url,
+            table_response_transform=_table_tx,
+            credentials_response_transform=_cred_tx,
+        ) as proxy,
+        unity_vended_server(
+            proxy.unity_url,
+            mode=sail_mode,
+            aws_endpoint="http://s3-env-vh.invalid:9000",
+        ) as remote_s3_https,
+        spark_session_factory(remote_s3_https) as sessions,
+    ):
+        session = sessions.create()
+        proxy.clear_requests()
+
+        # 1. Cold INSERT on `t_https` requests `READ_WRITE` credentials and commits through
+        #    `BucketPrefixObjectStore` on both driver and worker (`sail_mode`).
+        session.sql(f"INSERT INTO {db}.t_https VALUES (101, 'w1')").collect()
+        cred_ops = [
+            op for path, op, status in proxy.snapshot_credential_requests() if "/t_https/" in path and status == 200
+        ]
+        assert "READ_WRITE" in cred_ops, cred_ops
+        session.sql(f"INSERT INTO {db}.t_https VALUES (102, 'w2')").collect()
+        assert session.sql(f"SELECT id, val FROM {db}.t_https ORDER BY id").collect() == [
+            (100, "t_https"),
+            (101, "w1"),
+            (102, "w2"),
+        ]
+        https_joined = session.sql(
+            f"SELECT a.id, b.val FROM delta.`{loc_https}` a JOIN {db}.t_https b ON a.id = b.id ORDER BY a.id"
+        ).collect()
+        assert [tuple(r) for r in https_joined] == [(100, "t_https"), (101, "w1"), (102, "w2")]
+
+        # 2. `s3.path-style-access` = True / "true" succeeds against path-style Silo endpoint, and
+        #    `s3://` and `s3a://` paths to that same Delta table share the vended route & snapshot pin!
+        assert session.sql(f"SELECT id, val FROM {db}.t_ps_true_bool").collect() == [(201, "t_ps_true_bool")]
+        assert session.sql(f"SELECT id, val FROM {db}.t_ps_true_str").collect() == [(202, "t_ps_true_str")]
+        s3_uri = loc_ps_true_b
+        s3a_uri = loc_ps_true_b.replace("s3://", "s3a://", 1)
+        joined = session.sql(
+            f"SELECT a.id, b.val FROM delta.`{s3_uri}` a JOIN delta.`{s3a_uri}` b ON a.id = b.id ORDER BY a.id"
+        ).collect()
+        assert [tuple(r) for r in joined] == [(201, "t_ps_true_bool")]
+
+        # 3. `s3.path-style-access` = False / "false" (with or without `s3.endpoint`) activates
+        #    virtual-hosted `{bucket}.{domain}` addressing!
+        with pytest.raises(Exception, match=r"(?i)unity\.s3-vh\.invalid"):
+            session.sql(f"SELECT id, val FROM {db}.t_ps_false_bool").collect()
+        with pytest.raises(Exception, match=r"(?i)unity\.s3-env-vh\.invalid"):
+            session.sql(f"SELECT id, val FROM {db}.t_ps_false_no_ep").collect()

@@ -203,6 +203,95 @@ def test_delta_writer_shreds_variant_physical_data(spark, tmp_path: Path):
     assert "typed_value" not in json.dumps(stats, separators=(",", ":"))
 
 
+def test_delta_shredded_variant_pre_1970_timestamp_nanos_stats(spark, tmp_path: Path):
+    table_path = tmp_path / "delta_variant_pre_1970_nanos"
+    table_name = "delta_variant_pre_1970_nanos_table"
+    spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_name} (
+          id INT,
+          v_utc VARIANT,
+          v_ntz VARIANT,
+          v_obj VARIANT
+        )
+        USING DELTA
+        LOCATION '{escape_sql_string_literal(table_path.as_posix())}'
+        TBLPROPERTIES ('delta.enableVariantShredding' = 'true')
+        """
+    )
+    try:
+        # Negative epoch nanoseconds with non-zero sub-microsecond remainders exercise
+        # Euclidean div_euclid / rem_euclid in Delta Parquet TimeUnit::NANOS statistics.
+        ns_values = [-1_876_543_211, -123_456_789]
+        pa_table = pa.Table.from_arrays(
+            [
+                pa.array([1, 2], type=pa.int32()),
+                pa.array(ns_values, type=pa.timestamp("ns", tz="UTC")),
+                pa.array(ns_values, type=pa.timestamp("ns")),
+            ],
+            schema=pa.schema(
+                [
+                    pa.field("id", pa.int32(), nullable=False),
+                    pa.field("ts_utc", pa.timestamp("ns", tz="UTC"), nullable=False),
+                    pa.field("ts_ntz", pa.timestamp("ns"), nullable=False),
+                ]
+            ),
+        )
+        ns_arrow_file = tmp_path / "ns_timestamps.arrow"
+        with pa.OSFile(str(ns_arrow_file), "wb") as sink, pa.ipc.new_file(sink, pa_table.schema) as writer:
+            writer.write_table(pa_table)
+        (
+            spark.read.format("arrow")
+            .load(str(ns_arrow_file))
+            .selectExpr(
+                "id",
+                "CAST(ts_utc AS VARIANT) AS v_utc",
+                "CAST(ts_ntz AS VARIANT) AS v_ntz",
+                "to_variant_object(named_struct('ts', ts_utc)) AS v_obj",
+            )
+            .write.format("delta")
+            .mode("append")
+            .save(str(table_path))
+        )
+
+        data_files = _data_parquet_files(table_path)
+        assert len(data_files) == 1
+        pq_schema = pq.read_schema(data_files[0])
+        assert pa.types.is_timestamp(pq_schema.field("v_utc").type.field("typed_value").type)
+        assert pq_schema.field("v_utc").type.field("typed_value").type.unit == "ns"
+        assert pa.types.is_timestamp(pq_schema.field("v_ntz").type.field("typed_value").type)
+        assert pq_schema.field("v_ntz").type.field("typed_value").type.unit == "ns"
+
+        stats = _first_add_stats(table_path)
+        for col in ("v_utc", "v_ntz", "v_obj"):
+            assert isinstance(stats.get("minValues", {}).get(col), str)
+            assert isinstance(stats.get("maxValues", {}).get(col), str)
+            assert stats.get("nullCount", {}).get(col) == 0
+
+        rows = (
+            spark.read.format("delta")
+            .load(str(table_path))
+            .selectExpr(
+                "id",
+                "to_json(v_utc) AS utc_json",
+                "to_json(v_ntz) AS ntz_json",
+                "to_json(v_obj) AS obj_json",
+            )
+            .orderBy("id")
+            .collect()
+        )
+        assert len(rows) == 2
+        assert "1969-12-31" in rows[0].utc_json
+        assert "1969-12-31" in rows[0].ntz_json
+        assert "1969-12-31" in rows[0].obj_json
+        assert "1969-12-31" in rows[1].utc_json
+        assert "1969-12-31" in rows[1].ntz_json
+        assert "1969-12-31" in rows[1].obj_json
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
 # [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/main/scala/org/apache/spark/sql/delta/TableFeature.scala#L817-L875
 @pytest.mark.spark(version=">=4", reason="Uses VARIANT SQL type")
 @pytest.mark.parametrize(

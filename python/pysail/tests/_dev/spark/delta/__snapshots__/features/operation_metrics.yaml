@@ -53,17 +53,17 @@ data:
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
-    numAddedBytes: 2067
+    numAddedBytes: 2163
     numAddedFiles: 3
     numFiles: 3
-    numOutputBytes: 2067
+    numOutputBytes: 2163
     numOutputFiles: 3
     numOutputRows: 3
-    numRemovedBytes: 723
+    numRemovedBytes: 757
     numRemovedFiles: 1
     numSourceRows: 1
-    numTargetBytesAdded: 2067
-    numTargetBytesRemoved: 723
+    numTargetBytesAdded: 2163
+    numTargetBytesRemoved: 757
     numTargetChangeFilesAdded: 0
     numTargetDeletionVectorsAdded: 0
     numTargetDeletionVectorsRemoved: 0
