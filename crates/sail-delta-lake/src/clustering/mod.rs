@@ -268,13 +268,19 @@ pub fn validate_clustering_columns_present(
     if physical_cols.is_empty() {
         return Ok(());
     }
+    let logical_cols = extract_logical_clustering_columns(snapshot).ok();
     let mode = snapshot.effective_column_mapping_mode();
-    for physical_path in &physical_cols {
+    for (idx, physical_path) in physical_cols.iter().enumerate() {
         if !physical_path_exists(updated_schema, physical_path, mode) {
+            let display_name = logical_cols
+                .as_ref()
+                .and_then(|cols| cols.get(idx))
+                .map(|logical| logical.join("."))
+                .unwrap_or_else(|| physical_path.join("."));
             return Err(DeltaError::generic(format!(
                 "Cannot drop clustering column '{}' from a liquid-clustered table. \
                  Run ALTER TABLE ... CLUSTER BY NONE or change clustering columns first.",
-                physical_path.join(".")
+                display_name
             )));
         }
     }
