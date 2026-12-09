@@ -393,11 +393,11 @@ fn split_top_level_and(sql: &str) -> Vec<&str> {
                     }
                 }
             }
-            b'(' => {
+            b'(' | b'[' | b'{' => {
                 depth += 1;
                 i += 1;
             }
-            b')' => {
+            b')' | b']' | b'}' => {
                 depth = depth.saturating_sub(1);
                 i += 1;
             }
@@ -1025,6 +1025,11 @@ mod tests {
         );
         // Digit-prefixed identifier like `1AND` must not be split as an `AND` keyword.
         assert_eq!(split_top_level_and("p = 1AND"), vec!["p = 1AND"]);
+        // Bracket/subscript nesting must prevent splitting inner ANDs.
+        assert_eq!(
+            split_top_level_and("flags[p = 1 AND p = 2 AND p = 3]"),
+            vec!["flags[p = 1 AND p = 2 AND p = 3]"]
+        );
     }
 
     #[test]
