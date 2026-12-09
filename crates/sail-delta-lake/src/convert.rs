@@ -333,6 +333,88 @@ fn reject_unsupported_data_type(name: &str, data_type: &DataType) -> Result<()> 
     }
 }
 
+fn normalize_timestamp_data_type(data_type: &DataType) -> DataType {
+    match data_type {
+        DataType::Timestamp(
+            TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond,
+            Some(_),
+        ) => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        DataType::Timestamp(
+            TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond,
+            None,
+        ) => DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Struct(fields) => DataType::Struct(Fields::from(
+            fields
+                .iter()
+                .map(|field| {
+                    Arc::new(
+                        field
+                            .as_ref()
+                            .clone()
+                            .with_data_type(normalize_timestamp_data_type(field.data_type())),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )),
+        DataType::List(item) => DataType::List(Arc::new(
+            item.as_ref()
+                .clone()
+                .with_data_type(normalize_timestamp_data_type(item.data_type())),
+        )),
+        DataType::LargeList(item) => DataType::LargeList(Arc::new(
+            item.as_ref()
+                .clone()
+                .with_data_type(normalize_timestamp_data_type(item.data_type())),
+        )),
+        DataType::FixedSizeList(item, size) => DataType::FixedSizeList(
+            Arc::new(
+                item.as_ref()
+                    .clone()
+                    .with_data_type(normalize_timestamp_data_type(item.data_type())),
+            ),
+            *size,
+        ),
+        DataType::Map(entries, sorted) => DataType::Map(
+            Arc::new(
+                entries
+                    .as_ref()
+                    .clone()
+                    .with_data_type(normalize_timestamp_data_type(entries.data_type())),
+            ),
+            *sorted,
+        ),
+        DataType::Dictionary(key, value) => {
+            DataType::Dictionary(key.clone(), Box::new(normalize_timestamp_data_type(value)))
+        }
+        DataType::RunEndEncoded(run_ends, values) => DataType::RunEndEncoded(
+            run_ends.clone(),
+            Arc::new(
+                values
+                    .as_ref()
+                    .clone()
+                    .with_data_type(normalize_timestamp_data_type(values.data_type())),
+            ),
+        ),
+        _ => data_type.clone(),
+    }
+}
+
+fn normalize_timestamp_schema(schema: &Schema) -> SchemaRef {
+    let fields: Vec<Arc<Field>> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let new_type = normalize_timestamp_data_type(field.data_type());
+            if &new_type == field.data_type() {
+                Arc::clone(field)
+            } else {
+                Arc::new(field.as_ref().clone().with_data_type(new_type))
+            }
+        })
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
 fn reject_unsupported_schema(schema: &Schema) -> Result<()> {
     for field in schema.fields() {
         reject_unsupported_data_type(field.name(), field.data_type())?;
@@ -667,6 +749,7 @@ pub(crate) async fn prepare(
                         })?;
                 let arrow_schema = reconcile_file_schema(&arrow_metadata);
                 reject_unsupported_schema(&arrow_schema)?;
+                let arrow_schema = normalize_timestamp_schema(&arrow_schema);
                 Ok::<_, DataFusionError>(LoadedParquetFile {
                     relative_path: file.relative_path,
                     meta: file.meta,

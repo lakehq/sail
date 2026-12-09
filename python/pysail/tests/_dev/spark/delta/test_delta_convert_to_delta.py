@@ -500,3 +500,24 @@ def test_convert_schema_edge_cases(spark, tmp_path):
     )
     with pytest.raises(PySparkException, match="Invalid Delta column name"):
         spark.sql(f"CONVERT TO DELTA {_parquet_identifier(invalid_name_path)}").collect()
+
+    # 7. Catalog TIMESTAMP_NTZ backed by Parquet millisecond timestamps
+    ms_table = f"convert_ms_ntz_{uuid.uuid4().hex}"
+    ms_path = tmp_path / ms_table
+    ms_path.mkdir()
+    pq.write_table(
+        pa.table({"id": pa.array([1], type=pa.int64()), "ts": pa.array([1_700_000_000_123], type=pa.timestamp("ms"))}),
+        ms_path / "part-0.parquet",
+    )
+    try:
+        spark.sql(
+            f"CREATE TABLE {ms_table} (id BIGINT, ts TIMESTAMP_NTZ) USING PARQUET "
+            f"LOCATION '{escape_sql_string_literal(str(ms_path))}'"
+        )
+        spark.sql(f"CONVERT TO DELTA {ms_table}").collect()
+        rows = spark.sql(f"SELECT id, ts FROM {ms_table}").collect()
+        assert len(rows) == 1
+        assert rows[0]["id"] == 1
+        assert rows[0]["ts"] is not None
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {ms_table}")
