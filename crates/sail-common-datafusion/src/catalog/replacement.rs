@@ -13,8 +13,8 @@ pub struct MigrationBackup {
     pub retain: bool,
 }
 
-/// A staged catalog definition, not a data-overwrite option. It contains no live reservation
-/// or credentials and may cross the physical-plan codec boundary.
+/// A staged catalog definition, not a data-overwrite option. It is pure
+/// serializable IR and may cross the physical-plan codec boundary.
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct TableReplacement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,6 +34,14 @@ pub struct TableReplacement {
     /// Only properties explicitly supplied by this replacement request.
     pub property_updates: Vec<(String, String)>,
     pub is_external: bool,
+}
+
+/// Catalog-reported columns and partition columns of an existing table, used only as
+/// a fallback when no `_delta_log` snapshot exists at the table's storage location yet.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct ExistingCatalogSchema {
+    pub columns: Vec<(String, DataType, bool, BTreeMap<String, String>)>,
+    pub partition_by: Vec<String>,
 }
 
 /// Publication authority captured on the driver before any replacement data is written.

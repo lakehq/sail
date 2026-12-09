@@ -6,6 +6,7 @@ use datafusion::prelude::SessionContext;
 use sail_common::config::AppConfig;
 use sail_common::runtime::RuntimeHandle;
 use sail_common::utils::retry::RetryStrategy;
+use tokio_util::sync::CancellationToken;
 
 use crate::id::{DriverId, WorkerId};
 use crate::shuffle::ShuffleBackendKind;
@@ -32,6 +33,7 @@ pub struct WorkerOptions {
     pub shuffle_backend: ShuffleBackendKind,
     pub runtime: RuntimeHandle,
     pub session: SessionContext,
+    pub manager_shutdown: Option<CancellationToken>,
 }
 
 impl WorkerOptions {
@@ -66,6 +68,7 @@ impl WorkerOptions {
             shuffle_backend: (&config.cluster.shuffle_backend).into(),
             runtime,
             session,
+            manager_shutdown: None,
         }
     }
 
@@ -95,6 +98,12 @@ impl WorkerOptions {
             shuffle_backend: options.shuffle_backend,
             runtime: runtime.clone(),
             session,
+            manager_shutdown: None,
         }
+    }
+
+    pub fn with_manager_shutdown(mut self, token: CancellationToken) -> Self {
+        self.manager_shutdown = Some(token);
+        self
     }
 }

@@ -19,8 +19,12 @@ sail-object-store = { path = "../sail-object-store" }
 
 thiserror = { workspace = true }
 object_store = { workspace = true }
+bytes = { workspace = true }
 datafusion = { workspace = true }
 datafusion-common = { workspace = true }
+datafusion-datasource = { workspace = true }
+futures = { workspace = true }
 chrono = { workspace = true }
 log = { workspace = true }
 moka = { workspace = true }
+url = { workspace = true }

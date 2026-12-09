@@ -35,6 +35,7 @@ use crate::offset::OffsetSafeRequirements;
 use crate::partition_sensitive::KeepPartitionSensitiveInputs;
 use crate::projection_pushdown::ContextSafeProjectionPushdown;
 use crate::select_semi_join_build_side::SelectSemiJoinBuildSide;
+pub use crate::statistics::sail_statistics_registry;
 use crate::window_topn::WindowTopN;
 use crate::writer_input::ResolveWriterInputs;
 
@@ -52,6 +53,7 @@ mod partition_sensitive;
 mod projection_pushdown;
 mod scan_partitions;
 mod select_semi_join_build_side;
+mod statistics;
 mod window_topn;
 mod writer_input;
 

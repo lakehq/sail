@@ -38,27 +38,27 @@ pip install "pyspark[connect]==3.5.9"
 ::: info
 
 - `pyspark-client` is a lightweight PySpark client introduced in Spark 4.0 while `pyspark` remains as the full PySpark package. The lightweight client does not contain the Spark JARs that are not needed for running the Sail Spark Connect server.
-- `pyspark[connect]` installs extra dependencies needed for Spark Connect. This is supported since Spark 3.4.
+- `pyspark[connect]` installs extra dependencies needed for Spark Connect. Spark has supported this since version 3.4.
 - Since Spark 4.0, there is also a wrapper package `pyspark-connect` that you can use, which is equivalent to `pyspark[connect]`.
 
 :::
 
 ::: details Migrating from Earlier Versions of Sail
 
-- Since Sail 0.2, the `sail` command-line interface (CLI) became the new way to interact with Sail.
+- Sail 0.2 introduced the `sail` command-line interface (CLI).
 - Since Sail 0.3, you can no longer run `pip install pysail[spark]` to install PySail along with PySpark (the `spark` "extra"). You must explicitly install PySpark and choose the version you want to use.
 
 :::
 
 ## Using the Sail PySpark Shell
 
-You can start a PySpark shell from Sail, using the following command.
+Use the following command to start a PySpark shell from Sail.
 
 ```bash
 sail spark shell
 ```
 
-You will see the banner and prompt similar to a regular PySpark shell.
+The banner and prompt resemble those of a regular PySpark shell.
 The `SparkSession` instance is available as the `spark` local variable.
 You can run Spark SQL queries or use the DataFrame API in the shell.
 The `SparkSession` instance communicates with the Sail server started in the same Python interpreter process. The Sail server runs in the background.

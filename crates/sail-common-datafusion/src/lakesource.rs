@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -8,12 +9,12 @@ use datafusion::catalog::Session;
 use datafusion::execution::TaskContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::prelude::SessionConfig;
 use datafusion_common::{Result, not_impl_err};
 
-use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
+use crate::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
+use crate::catalog::{CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext};
 use crate::datasource::{
-    DataSource, DeleteInfo, MergeInfo, RowLevelTarget, SourceInfo, UpdateInfo,
+    DataSource, DeleteInfo, MergeInfo, OptionLayer, RowLevelTarget, SourceInfo, UpdateInfo,
 };
 use crate::lakeprocedure::LakeProcedureProvider;
 use crate::lakerelation::LakeRelationProvider;
@@ -49,7 +50,7 @@ pub struct LakeSourceClone {
 
 /// A column definition used when catalog DDL asks a lake source to create
 /// storage metadata before registering the catalog object.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub struct LakeSourceCreateTableColumn {
     pub metadata: std::collections::BTreeMap<String, String>,
     pub name: String,
@@ -61,9 +62,50 @@ pub struct LakeSourceCreateTableColumn {
     pub identity: Option<crate::catalog::CatalogTableColumnIdentity>,
 }
 
+impl From<&crate::catalog::TableColumnStatus> for LakeSourceCreateTableColumn {
+    fn from(column: &crate::catalog::TableColumnStatus) -> Self {
+        Self {
+            metadata: column.metadata.clone(),
+            name: column.name.clone(),
+            data_type: column.data_type.clone(),
+            nullable: column.nullable,
+            comment: column.comment.clone(),
+            default: column.default.clone(),
+            generated_always_as: column.generated_always_as.clone(),
+            identity: column.identity.clone(),
+        }
+    }
+}
+
+/// Delta-specific staging and in-place replacement metadata passed to
+/// [`LakeSource::create_table_metadata`] or [`crate::datasource::SinkMode::CreateStagedTable`].
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
+pub struct DeltaCreateOptions {
+    /// The ID of the staging table allocated by the catalog, when creating a staged table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_table_id: Option<String>,
+    /// Opaque catalog-specific context identifying how the table was staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_context: Option<String>,
+    /// The Delta table properties that the catalog requires for the storage metadata of a
+    /// table it staged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub required_properties: BTreeMap<String, String>,
+    /// The Delta protocol that the catalog requires for the storage metadata of a table
+    /// it staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_protocol: Option<DeltaProtocolInfo>,
+    /// Catalog-reported columns and partition columns of an existing table being replaced
+    /// in place, used only as a fallback when no `_delta_log` snapshot exists yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_catalog_schema: Option<ExistingCatalogSchema>,
+}
+
 /// Information needed by a lake source to initialize storage metadata for a
-/// plain catalog `CREATE TABLE`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// plain catalog `CREATE TABLE` or staged table creation write.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
 pub struct LakeSourceCreateTableInfo {
     pub path: String,
     pub columns: Vec<LakeSourceCreateTableColumn>,
@@ -72,6 +114,7 @@ pub struct LakeSourceCreateTableInfo {
     pub properties: Vec<(String, String)>,
     pub replace: bool,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    pub delta_create: Option<DeltaCreateOptions>,
 }
 
 impl LakeSourceCreateTableInfo {
@@ -89,6 +132,8 @@ pub struct LakeSourceCreateTableResult {
     /// Authoritative schema and partitioning when registering an existing table.
     pub schema: Option<SchemaRef>,
     pub partition_by: Option<Vec<CatalogPartitionField>>,
+    /// The first version of the Delta log created for a table that the catalog staged.
+    pub created_metadata: Option<DeltaCreatedVersion>,
 }
 
 #[derive(Debug, Default)]
@@ -200,6 +245,12 @@ pub trait LakeSource: DataSource {
         !self.selects_table_version(options)
     }
 
+    /// Returns whether CTAS writes can be pre-staged in the catalog before physical planning
+    /// for the given session and write options.
+    fn supports_staged_ctas(&self, _ctx: &dyn Session, _options: &[OptionLayer]) -> Result<bool> {
+        Ok(false)
+    }
+
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
         None
     }
@@ -217,6 +268,17 @@ pub trait LakeSource: DataSource {
         })
     }
 
+    /// Infers table metadata from storage during catalog command execution
+    /// (for example `DESCRIBE TABLE` and `LIST COLUMNS` when catalog column metadata is absent).
+    async fn infer_table_metadata(
+        &self,
+        _ctx: &TaskContext,
+        _path: &str,
+        _lakehouse_table: Option<LakehouseExecutionContext>,
+    ) -> Result<Option<LakeSourceMetadata>> {
+        Ok(None)
+    }
+
     /// Returns public table properties from the current storage metadata.
     async fn table_properties(
         &self,
@@ -231,11 +293,10 @@ pub trait LakeSource: DataSource {
     /// at DDL time can keep the default no-op.
     async fn create_table_metadata(
         &self,
-        runtime_env: Arc<RuntimeEnv>,
-        config: &SessionConfig,
+        ctx: &TaskContext,
         info: LakeSourceCreateTableInfo,
     ) -> Result<LakeSourceCreateTableResult> {
-        let _ = (runtime_env, config, info);
+        let _ = (ctx, info);
         Ok(LakeSourceCreateTableResult::default())
     }
 

@@ -54,6 +54,9 @@ use crate::spec::{
 mod action_fields;
 mod legacy_int96;
 
+pub(crate) use action_fields::coalesce_stats_json_from_stats_parsed;
+pub(crate) use legacy_int96::{legacy_int96_stats_paths, null_legacy_int96_stats_array};
+
 #[derive(Debug, Clone, Copy)]
 struct CheckpointRetentionTimestamps {
     deleted_file_retention_timestamp: i64,
@@ -227,7 +230,8 @@ impl ReconciledCheckpointState {
 
         let add_count = i64::try_from(self.adds.len())
             .map_err(|_| DeltaTableError::generic("add action count overflow"))?;
-        let augment = AddAugmentationConfig::from_metadata(&metadata)?;
+        let augment =
+            AddAugmentationConfig::from_table_state(&protocol, &metadata, &self.domain_metadata)?;
 
         Ok((
             CheckpointBatchIter {
@@ -579,13 +583,12 @@ impl<'a> CheckpointManager<'a> {
         });
 
         if use_v2
-            && !state
-                .protocol
-                .as_ref()
-                .is_some_and(|protocol| protocol.has_writer_feature(&TableFeature::V2Checkpoint))
+            && !state.protocol.as_ref().is_some_and(|protocol| {
+                protocol.supports_reader_writer_feature(&TableFeature::V2Checkpoint)
+            })
         {
             return Err(DeltaTableError::generic(
-                "delta.checkpointPolicy=v2 requires the v2Checkpoint writer feature",
+                "delta.checkpointPolicy=v2 requires the v2Checkpoint reader and writer table features",
             ));
         }
 
@@ -636,7 +639,8 @@ impl<'a> CheckpointManager<'a> {
         let metadata = state.metadata.ok_or_else(|| {
             DeltaTableError::generic("Cannot create checkpoint without metadata action")
         })?;
-        let sidecar_augment = AddAugmentationConfig::from_metadata(&metadata)?;
+        let sidecar_augment =
+            AddAugmentationConfig::from_table_state(&protocol, &metadata, &state.domain_metadata)?;
 
         // Step 1: Write add/remove actions into a sidecar file using batched writes.
         const SIDECAR_WRITE_BATCH_SIZE: usize = 16_384;
@@ -1566,7 +1570,11 @@ mod tests {
         configuration: impl IntoIterator<Item = (&'static str, &'static str)>,
     ) -> DeltaResult<RecordBatch> {
         let metadata = test_metadata(configuration)?;
-        let augment = AddAugmentationConfig::from_metadata(&metadata)?;
+        let augment = AddAugmentationConfig::from_table_state(
+            &Protocol::new(1, 2, None, None),
+            &metadata,
+            &HashMap::new(),
+        )?;
         encode_checkpoint_rows(rows, &augment)
     }
 

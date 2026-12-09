@@ -11,6 +11,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::spec::domain_metadata::{
+    ENABLE_ROW_TRACKING_KEY, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY,
+    MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, ROW_TRACKING_SUSPENDED_KEY,
+};
 use crate::spec::schema::{ColumnMappingMode, ColumnName};
 use crate::spec::{DeltaError as DeltaTableError, DeltaResult};
 
@@ -21,6 +25,18 @@ use crate::spec::{DeltaError as DeltaTableError, DeltaResult};
 pub enum DataSkippingNumIndexedCols {
     AllColumns,
     NumColumns(u64),
+}
+
+impl DataSkippingNumIndexedCols {
+    pub const DEFAULT_NUM_COLUMNS: u64 = 32;
+
+    /// Returns `None` for [`Self::AllColumns`], or `Some(n)` for a bounded column limit.
+    pub fn limit(self) -> Option<u64> {
+        match self {
+            Self::AllColumns => None,
+            Self::NumColumns(n) => Some(n),
+        }
+    }
 }
 
 impl TryFrom<&str> for DataSkippingNumIndexedCols {
@@ -113,6 +129,10 @@ pub struct TableProperties {
     pub enable_in_commit_timestamps: Option<bool>,
     pub enable_type_widening: Option<bool>,
     pub enable_variant_shredding: Option<bool>,
+    pub enable_row_tracking: Option<bool>,
+    pub row_tracking_suspended: Option<bool>,
+    pub materialized_row_id_column_name: Option<String>,
+    pub materialized_row_commit_version_column_name: Option<String>,
     pub in_commit_timestamp_enablement_version: Option<i64>,
     pub in_commit_timestamp_enablement_timestamp: Option<i64>,
     pub column_mapping_mode: Option<ColumnMappingMode>,
@@ -193,6 +213,29 @@ impl TableProperties {
         self.enable_variant_shredding.unwrap_or(false)
     }
 
+    pub fn enable_row_tracking(&self) -> bool {
+        self.enable_row_tracking.unwrap_or(false)
+    }
+
+    pub fn row_tracking_suspended(&self) -> bool {
+        self.row_tracking_suspended.unwrap_or(false)
+    }
+
+    pub fn materialized_row_id_column_name(&self) -> Option<&str> {
+        self.materialized_row_id_column_name.as_deref()
+    }
+
+    pub fn materialized_row_commit_version_column_name(&self) -> Option<&str> {
+        self.materialized_row_commit_version_column_name.as_deref()
+    }
+
+    pub fn data_skipping_num_indexed_cols(&self) -> DataSkippingNumIndexedCols {
+        self.data_skipping_num_indexed_cols
+            .unwrap_or(DataSkippingNumIndexedCols::NumColumns(
+                DataSkippingNumIndexedCols::DEFAULT_NUM_COLUMNS,
+            ))
+    }
+
     pub fn in_commit_timestamp_enablement_version(&self) -> Option<i64> {
         self.in_commit_timestamp_enablement_version
     }
@@ -220,6 +263,12 @@ impl TableProperties {
     }
 }
 
+fn starts_with_ascii_ignore_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 pub fn canonicalize_and_validate_table_properties<K, V, I>(
     properties: I,
 ) -> DeltaResult<HashMap<String, String>>
@@ -230,11 +279,30 @@ where
 {
     let mut canonicalized = HashMap::new();
     for (key, value) in properties {
-        let key = canonicalize_table_property_key(key.as_ref()).unwrap_or_else(|| key.as_ref());
-        validate_table_property(key, value.as_ref())?;
-        canonicalized.insert(key.to_string(), value.as_ref().to_string());
+        let raw_key = key.as_ref();
+        let key = if let Some(canonical) = canonicalize_table_property_key(raw_key) {
+            canonical.to_string()
+        } else if starts_with_ascii_ignore_case(raw_key, "delta.feature.") {
+            raw_key.to_ascii_lowercase()
+        } else {
+            raw_key.to_string()
+        };
+        validate_table_property(&key, value.as_ref())?;
+        canonicalized.insert(key, value.as_ref().to_string());
     }
     Ok(canonicalized)
+}
+
+fn is_canonical_materialized_row_tracking_property(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        MATERIALIZED_ROW_ID_COLUMN_NAME_KEY | MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY
+    )
+}
+
+pub(crate) fn is_materialized_row_tracking_property(key: &str) -> bool {
+    canonicalize_table_property_key(key)
+        .is_some_and(is_canonical_materialized_row_tracking_property)
 }
 
 pub(crate) fn canonicalize_and_validate_alter_table_properties(
@@ -243,9 +311,18 @@ pub(crate) fn canonicalize_and_validate_alter_table_properties(
 ) -> DeltaResult<HashMap<String, String>> {
     let mut canonicalized = HashMap::new();
     for &(key, value) in properties {
+        let canonical = canonicalize_table_property_key(key);
+        if let Some(canonical) = canonical
+            && is_canonical_materialized_row_tracking_property(canonical)
+        {
+            return Err(DeltaTableError::generic(format!(
+                "Cannot modify table property '{canonical}'"
+            )));
+        }
         let lower = key.to_ascii_lowercase();
-        if lower.starts_with("delta.")
-            && canonicalize_table_property_key(key).is_none()
+        let is_delta_key = lower.starts_with("delta.");
+        if is_delta_key
+            && canonical.is_none()
             && !lower.starts_with("delta.feature.")
             && !allow_arbitrary_properties
         {
@@ -253,8 +330,14 @@ pub(crate) fn canonicalize_and_validate_alter_table_properties(
                 "[DELTA_UNKNOWN_CONFIGURATION] Unknown configuration was specified: {key}"
             )));
         }
-        let key = canonicalize_alter_table_property_key(key);
-        if lower.starts_with("delta.") {
+        let key = if lower.starts_with("delta.feature.") {
+            lower
+        } else if is_delta_key {
+            canonical.unwrap_or(key).to_string()
+        } else {
+            key.to_string()
+        };
+        if is_delta_key {
             validate_table_property(&key, value)?;
         }
         canonicalized.insert(key, value.to_string());
@@ -287,7 +370,7 @@ pub(crate) fn canonicalize_alter_table_property_key(key: &str) -> String {
 ///
 /// Returns `Some(canonical_key)` for recognized modeled properties and aliases, and `None`
 /// for unrecognized keys that should be preserved as-is.
-fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
+pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
     match key.to_ascii_lowercase().as_str() {
         "delta.appendonly" | "append_only" | "appendonly" => Some("delta.appendOnly"),
         "delta.minreaderversion" => Some("delta.minReaderVersion"),
@@ -296,6 +379,14 @@ fn canonicalize_table_property_key(key: &str) -> Option<&'static str> {
         "delta.randomizefileprefixes" => Some("delta.randomizeFilePrefixes"),
         "delta.enabledeletionvectors" => Some("delta.enableDeletionVectors"),
         "delta.enablechangedatafeed" => Some("delta.enableChangeDataFeed"),
+        "delta.enablerowtracking" => Some(ENABLE_ROW_TRACKING_KEY),
+        "delta.rowtrackingsuspended" => Some(ROW_TRACKING_SUSPENDED_KEY),
+        "delta.rowtracking.materializedrowidcolumnname" => {
+            Some(MATERIALIZED_ROW_ID_COLUMN_NAME_KEY)
+        }
+        "delta.rowtracking.materializedrowcommitversioncolumnname" => {
+            Some(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY)
+        }
         "delta.checkpointinterval" | "checkpoint_interval" | "checkpointinterval" => {
             Some("delta.checkpointInterval")
         }
@@ -368,11 +459,17 @@ pub fn route_table_property_key(key: &str) -> Option<String> {
         return Some(canonical.to_string());
     }
 
-    if key.len() >= 6 && key[..6].eq_ignore_ascii_case("delta.") {
+    if starts_with_ascii_ignore_case(key, "delta.feature.") {
+        return Some(key.to_ascii_lowercase());
+    }
+
+    if starts_with_ascii_ignore_case(key, "delta.") {
         if key.starts_with("delta.") {
             return Some(key.to_string());
         }
-        return Some(format!("delta.{}", &key[6..]));
+        return key
+            .get("delta.".len()..)
+            .map(|rest| format!("delta.{rest}"));
     }
 
     None
@@ -395,6 +492,8 @@ fn validate_table_property(key: &str, value: &str) -> DeltaResult<()> {
         | "delta.enableExpiredLogCleanup"
         | "delta.enableDeletionVectors"
         | "delta.enableChangeDataFeed"
+        | ENABLE_ROW_TRACKING_KEY
+        | ROW_TRACKING_SUSPENDED_KEY
         | "delta.randomizeFilePrefixes" => parse_bool(value).map(|_| ()).ok_or_else(|| {
             DeltaTableError::generic(format!("invalid boolean value for {key}: {value}"))
         }),
@@ -486,6 +585,14 @@ fn try_parse_table_property(props: &mut TableProperties, key: &str, value: &str)
         }
         "delta.enableTypeWidening" => props.enable_type_widening = Some(parse_bool(value)?),
         "delta.enableVariantShredding" => props.enable_variant_shredding = Some(parse_bool(value)?),
+        ENABLE_ROW_TRACKING_KEY => props.enable_row_tracking = Some(parse_bool(value)?),
+        ROW_TRACKING_SUSPENDED_KEY => props.row_tracking_suspended = Some(parse_bool(value)?),
+        MATERIALIZED_ROW_ID_COLUMN_NAME_KEY => {
+            props.materialized_row_id_column_name = Some(value.to_string())
+        }
+        MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_KEY => {
+            props.materialized_row_commit_version_column_name = Some(value.to_string())
+        }
         "delta.inCommitTimestampEnablementVersion" => {
             props.in_commit_timestamp_enablement_version = Some(parse_non_negative_i64(value)?)
         }

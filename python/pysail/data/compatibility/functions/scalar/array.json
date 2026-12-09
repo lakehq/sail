@@ -126,9 +126,7 @@
   {
     "module": "pyspark.sql.functions",
     "function": "shuffle",
-    "status": "partially supported",
-    "ref": "https://github.com/lakehq/sail/issues/220",
-    "note": "The optional seed argument is not supported."
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
