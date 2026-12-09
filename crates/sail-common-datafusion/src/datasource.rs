@@ -321,6 +321,9 @@ pub struct SinkInfo {
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
     pub sort_order: Vec<Sort>,
+    /// Liquid clustering columns: `None` = not specified, `Some(vec![])` = CLUSTER BY NONE,
+    /// `Some(cols)` = CLUSTER BY (cols).
+    pub cluster_by: Option<Vec<Vec<String>>>,
     /// The sets of options for the data sink.
     /// A later set of options can override earlier ones.
     /// The path for the sink is stored under the `"path"` key in options.

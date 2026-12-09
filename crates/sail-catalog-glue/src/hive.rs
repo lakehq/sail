@@ -147,6 +147,7 @@ fn validate_hive_options(options: CreateTableOptions) -> CatalogResult<Validated
         partition_by,
         sort_by: _,
         bucket_by: _,
+        cluster_by: _,
         mode,
         properties,
         is_external: _,

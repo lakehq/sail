@@ -38,6 +38,8 @@ pub struct CreateTableOptions {
     pub sort_by: Vec<CatalogTableSort>,
     pub bucket_by: Option<CatalogTableBucketBy>,
     #[serde(default)]
+    pub cluster_by: Option<Vec<Vec<String>>>,
+    #[serde(default)]
     pub mode: CreateTableMode,
     pub properties: Vec<(String, String)>,
     pub is_external: bool,
@@ -247,6 +249,11 @@ pub enum AlterTableOptions {
         name: String,
         expression: String,
     },
+    ClusterBy {
+        columns: Vec<Vec<String>>,
+        #[serde(default)]
+        case_sensitive: bool,
+    },
 }
 
 impl From<&AlterTableOptions>
@@ -351,6 +358,13 @@ impl From<&AlterTableOptions>
                     expression: expression.clone(),
                 }
             }
+            AlterTableOptions::ClusterBy {
+                columns,
+                case_sensitive,
+            } => LakeSourceAlterTableOperation::ClusterBy {
+                columns: columns.clone(),
+                case_sensitive: *case_sensitive,
+            },
         }
     }
 }

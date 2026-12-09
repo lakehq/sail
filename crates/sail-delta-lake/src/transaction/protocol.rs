@@ -405,7 +405,8 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
     writer_features.insert(TableFeature::AppendOnly);
     writer_features.insert(TableFeature::InCommitTimestamp);
     writer_features.insert(TableFeature::TimestampWithoutTimezone);
-    // writer_features.insert(TableFeature::DomainMetadata);
+    writer_features.insert(TableFeature::DomainMetadata);
+    writer_features.insert(TableFeature::Clustering);
     writer_features.insert(TableFeature::ColumnMapping);
     writer_features.insert(TableFeature::DeletionVectors);
     writer_features.insert(TableFeature::ChangeDataFeed);

@@ -53,6 +53,7 @@ pub struct DeltaPlannerConfig {
     pub identity_columns_to_track: Vec<String>,
     pub table_snapshot: Option<Arc<DeltaSnapshot>>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    pub cluster_by: Option<Vec<Vec<String>>>,
 }
 
 impl DeltaPlannerConfig {
@@ -80,11 +81,17 @@ impl DeltaPlannerConfig {
             identity_columns_to_track: Vec::new(),
             table_snapshot: None,
             lakehouse_table: None,
+            cluster_by: None,
         }
     }
 
     pub fn with_output(mut self, output: CommandOutput) -> Self {
         self.output = output;
+        self
+    }
+
+    pub fn with_cluster_by(mut self, cluster_by: Option<Vec<Vec<String>>>) -> Self {
+        self.cluster_by = cluster_by;
         self
     }
 
@@ -263,7 +270,8 @@ impl<'a> PlannerContext<'a> {
             .with_generation_expressions(self.generation_expressions().clone())
             .with_default_expressions(self.default_expressions().clone())
             .with_target_nullability(self.target_nullability().clone())
-            .with_identity_columns(self.identity_columns().clone());
+            .with_identity_columns(self.identity_columns().clone())
+            .with_cluster_by(self.config.cluster_by.clone());
         let input_schema = self.metadata_schema().unwrap_or(input_schema);
         let mut context = prepare_delta_write_context(
             self.table_url(),

@@ -6162,6 +6162,12 @@ impl RemoteExecutionCodec {
                 .map_err(|_| {
                     plan_datafusion_err!("identity writer partition count is too large")
                 })?,
+            domain_metadata_actions: context
+                .domain_metadata_actions_json
+                .as_deref()
+                .map(|s| self.try_decode_json(s, "Delta domain metadata actions"))
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 
@@ -6185,6 +6191,14 @@ impl RemoteExecutionCodec {
             identity_writer_partitions: context
                 .identity_writer_partitions
                 .map(|count| count as u64),
+            domain_metadata_actions_json: (!context.domain_metadata_actions.is_empty())
+                .then(|| {
+                    self.try_encode_json(
+                        &context.domain_metadata_actions,
+                        "Delta domain metadata actions",
+                    )
+                })
+                .transpose()?,
         })
     }
 

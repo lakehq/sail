@@ -846,6 +846,13 @@ impl CatalogCommand {
                             "Identifier, partition and write order evolution require an Iceberg table".into(),
                         ));
                     }
+                    if matches!(options, AlterTableOptions::ClusterBy { .. })
+                        && !format.eq_ignore_ascii_case("delta")
+                    {
+                        return Err(CatalogError::NotSupported(
+                            "ALTER TABLE CLUSTER BY requires a Delta table".into(),
+                        ));
+                    }
                     if !is_lakehouse_format(&format) {
                         manager.alter_table(&table, options).await?;
                         return Ok(display.bools().to_record_batch(vec![true])?);
@@ -1330,6 +1337,7 @@ async fn prepare_create_table_storage_metadata(
         &options.columns,
         options.comment.clone(),
         options.partition_by.clone(),
+        options.cluster_by.clone(),
         options.properties.clone(),
         options.mode.is_replace(),
         context.as_deref().cloned(),
@@ -1405,6 +1413,7 @@ async fn prepare_created_table_storage_metadata(
         columns,
         comment.clone(),
         partition_by.clone(),
+        None,
         properties.clone(),
         false,
         lakehouse_table,
@@ -1421,6 +1430,7 @@ async fn materialize_lake_source_create_metadata(
     columns: &[impl CreateTableColumnView],
     comment: Option<String>,
     partition_by: Vec<sail_common_datafusion::catalog::CatalogPartitionField>,
+    cluster_by: Option<Vec<Vec<String>>>,
     properties: Vec<(String, String)>,
     replace: bool,
     lakehouse_table: Option<sail_common_datafusion::catalog::LakehouseExecutionContext>,
@@ -1455,6 +1465,7 @@ async fn materialize_lake_source_create_metadata(
                     .collect(),
                 comment,
                 partition_by,
+                cluster_by,
                 properties,
                 replace,
                 lakehouse_table,

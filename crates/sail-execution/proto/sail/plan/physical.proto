@@ -968,6 +968,7 @@ message DeltaCommitContext {
   repeated string identity_columns_to_track = 2;
   optional uint64 identity_writer_partitions = 3;
   optional string transaction_json = 4;
+  optional string domain_metadata_actions_json = 5;
 }
 
 message DeltaWriteContext {

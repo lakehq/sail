@@ -1135,7 +1135,7 @@ impl DeltaWriterExec {
             if partition == 0 {
                 for ia in &initial_actions {
                     match ia {
-                        Action::Protocol(_) | Action::Metadata(_) => {
+                        Action::Protocol(_) | Action::Metadata(_) | Action::DomainMetadata(_) => {
                             output_actions.push(ia.clone())
                         }
                         _ => {}
@@ -1144,7 +1144,7 @@ impl DeltaWriterExec {
 
                 for sa in &actions {
                     match sa {
-                        Action::Metadata(_) | Action::Protocol(_) => {
+                        Action::Metadata(_) | Action::Protocol(_) | Action::DomainMetadata(_) => {
                             output_actions.push(sa.clone())
                         }
                         _ => {}
@@ -1152,7 +1152,12 @@ impl DeltaWriterExec {
                 }
             }
 
-            for action in actions {
+            for mut action in actions {
+                if let Action::Add(ref mut add) = action
+                    && let Some(provider) = &options.clustering_provider
+                {
+                    add.clustering_provider = Some(provider.clone());
+                }
                 if matches!(action, Action::Add(_) | Action::Cdc(_)) {
                     output_actions.push(action);
                 }

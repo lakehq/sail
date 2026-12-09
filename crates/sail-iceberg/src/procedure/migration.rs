@@ -208,6 +208,7 @@ pub(crate) async fn execute(
         partition_by: partition_by.clone(),
         sort_by: vec![],
         bucket_by: None,
+        cluster_by: None,
         mode: if migrate {
             CreateTableMode::Replace
         } else {

@@ -1647,6 +1647,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             partition_by,
             sort_by,
             bucket_by,
+            cluster_by: _,
             mode,
             properties,
             is_external: _,

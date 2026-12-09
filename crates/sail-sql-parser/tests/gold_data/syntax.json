@@ -527,6 +527,19 @@
                         "nonTerminal": "Keyword(Partitions)"
                       }
                     ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Cluster)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(By)"
+                      },
+                      {
+                        "nonTerminal": "ClusterBySpec"
+                      }
+                    ]
                   }
                 ]
               }
@@ -1507,6 +1520,33 @@
               }
             },
             {
+              "name": "ClusterBySpec",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(None)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Operator(LeftParenthesis)"
+                      },
+                      {
+                        "nonTerminal": "Sequence(ObjectName, Operator(Comma))"
+                      },
+                      {
+                        "nonTerminal": "Operator(RightParenthesis)"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
               "name": "ColumnAlteration",
               "node": {
                 "sequence": [
@@ -1916,13 +1956,7 @@
                         "nonTerminal": "Keyword(By)"
                       },
                       {
-                        "nonTerminal": "Operator(LeftParenthesis)"
-                      },
-                      {
-                        "nonTerminal": "Sequence(ObjectName, Operator(Comma))"
-                      },
-                      {
-                        "nonTerminal": "Operator(RightParenthesis)"
+                        "nonTerminal": "ClusterBySpec"
                       }
                     ]
                   },
@@ -5885,6 +5919,14 @@
               "node": {
                 "terminal": {
                   "keyword": "NATURAL"
+                }
+              }
+            },
+            {
+              "name": "Keyword(None)",
+              "node": {
+                "terminal": {
+                  "keyword": "NONE"
                 }
               }
             },

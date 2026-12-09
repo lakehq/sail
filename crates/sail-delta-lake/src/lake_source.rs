@@ -158,6 +158,7 @@ impl DataSource for DeltaLakeSource {
             partition_by,
             bucket_by,
             sort_order,
+            cluster_by,
             options,
             lakehouse_table,
             snapshot_pins,
@@ -197,6 +198,7 @@ impl DataSource for DeltaLakeSource {
                     partition_by,
                     bucket_by,
                     sort_order,
+                    cluster_by,
                     options,
                     lakehouse_table,
                     snapshot_pins,
@@ -333,6 +335,7 @@ impl LakeSource for DeltaLakeSource {
             columns,
             comment,
             partition_by,
+            cluster_by,
             properties,
             replace,
             lakehouse_table,
@@ -505,6 +508,23 @@ impl LakeSource for DeltaLakeSource {
             .iter()
             .map(|field| field.column.clone())
             .collect::<Vec<_>>();
+        let clustering_domain_metadata = if let Some(requested_cluster_by) = &cluster_by {
+            let physical_cols = crate::clustering::resolve_and_validate_clustering_columns(
+                &metadata_schema,
+                effective_mode,
+                &partition_columns,
+                requested_cluster_by,
+                false,
+            )
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+            Some(
+                crate::clustering::ClusteringMetadata::new(physical_cols)
+                    .to_domain_metadata()
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            )
+        } else {
+            None
+        };
         let mut metadata = metadata_for_create_with_struct_type(
             metadata_schema,
             partition_columns,
@@ -517,6 +537,9 @@ impl LakeSource for DeltaLakeSource {
         }
         let mut protocol =
             protocol_for_metadata(&metadata).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if clustering_domain_metadata.is_some() {
+            protocol = crate::clustering::protocol_with_clustering(&protocol);
+        }
         if catalog_managed_table_id.is_some() {
             protocol = protocol_with_catalog_managed(&protocol);
         }
@@ -563,6 +586,9 @@ impl LakeSource for DeltaLakeSource {
             actions.push(CommitAction::Protocol(protocol));
         }
         actions.push(CommitAction::Metadata(metadata));
+        if let Some(dm) = clustering_domain_metadata {
+            actions.push(CommitAction::DomainMetadata(dm));
+        }
         if let Some(snapshot) = replace_snapshot.as_ref() {
             actions.extend(
                 adds_to_remove_actions(snapshot.adds().to_vec())
@@ -706,6 +732,19 @@ impl LakeSource for DeltaLakeSource {
                 self.add_check_constraint(runtime_env, path, &name, &expression, commit_properties)
                     .await
             }
+            LakeSourceAlterTableOperation::ClusterBy {
+                columns,
+                case_sensitive,
+            } => {
+                crate::ddl::alter_clustering(
+                    ctx,
+                    path,
+                    lakehouse_table.as_ref(),
+                    columns,
+                    case_sensitive,
+                )
+                .await
+            }
         }?;
         Ok(
             sail_common_datafusion::lakesource::LakeSourceAlterTableResult {
@@ -760,6 +799,7 @@ fn delta_alter_operation_name(operation: &LakeSourceAlterTableOperation) -> &'st
         }
         LakeSourceAlterTableOperation::AddCheckConstraint { .. } => "ALTER TABLE ADD CONSTRAINT",
         LakeSourceAlterTableOperation::DropCheckConstraint { .. } => "ALTER TABLE DROP CONSTRAINT",
+        LakeSourceAlterTableOperation::ClusterBy { .. } => "ALTER TABLE CLUSTER BY",
     }
 }
 
@@ -773,6 +813,7 @@ pub struct DeltaWriteNodeOptions {
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
     pub sort_order: Vec<Sort>,
+    pub cluster_by: Option<Vec<Vec<String>>>,
     #[educe(PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
     pub options: Vec<OptionLayer>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
@@ -848,6 +889,7 @@ pub(crate) async fn plan_delta_write(
         partition_by,
         bucket_by: _,
         sort_order,
+        cluster_by,
         options,
         lakehouse_table,
         snapshot_pins,
@@ -1102,6 +1144,7 @@ pub(crate) async fn plan_delta_write(
         table_exists,
     )
     .with_output(output)
+    .with_cluster_by(cluster_by)
     .with_generation_expressions(extract_generation_expressions(Some(logical_schema)))
     .with_default_expressions(extract_default_expressions(Some(logical_schema)))
     .with_target_nullability(extract_target_nullability(Some(logical_schema)))
@@ -2043,7 +2086,7 @@ fn append_only_protocol_for_existing_table(
 /// version already present on the table, and adds anything additionally required by
 /// `desired`. Returns `(merged, upgraded)` where `upgraded` indicates whether the merged
 /// protocol differs from `existing` and therefore needs to be written as a new action.
-fn merge_protocol_for_upgrade(
+pub(crate) fn merge_protocol_for_upgrade(
     existing: &crate::spec::Protocol,
     desired: &crate::spec::Protocol,
 ) -> (crate::spec::Protocol, bool) {

@@ -33,6 +33,10 @@ pub struct DeltaWriterExecOptions {
     pub target_nullability: HashMap<String, bool>,
     #[serde(default)]
     pub identity_columns: HashMap<String, CatalogTableColumnIdentity>,
+    #[serde(default)]
+    pub cluster_by: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    pub clustering_provider: Option<String>,
 }
 
 impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
@@ -51,6 +55,8 @@ impl From<DeltaWriteOptions> for DeltaWriterExecOptions {
             default_expressions: HashMap::new(),
             target_nullability: HashMap::new(),
             identity_columns: HashMap::new(),
+            cluster_by: None,
+            clustering_provider: None,
         }
     }
 }
@@ -86,6 +92,16 @@ impl DeltaWriterExecOptions {
         identity_columns: HashMap<String, CatalogTableColumnIdentity>,
     ) -> Self {
         self.identity_columns = identity_columns;
+        self
+    }
+
+    pub fn with_cluster_by(mut self, cluster_by: Option<Vec<Vec<String>>>) -> Self {
+        self.cluster_by = cluster_by;
+        self
+    }
+
+    pub fn with_clustering_provider(mut self, clustering_provider: Option<String>) -> Self {
+        self.clustering_provider = clustering_provider;
         self
     }
 }

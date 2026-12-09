@@ -20,6 +20,77 @@ use crate::table::{
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 
+pub(crate) async fn alter_clustering(
+    ctx: &TaskContext,
+    path: &str,
+    lakehouse: Option<&LakehouseExecutionContext>,
+    columns: Vec<Vec<String>>,
+    case_sensitive: bool,
+) -> Result<()> {
+    use crate::clustering::{
+        ClusteringMetadata, extract_logical_clustering_columns, format_logical_column_path,
+        protocol_with_clustering, resolve_and_validate_clustering_columns,
+    };
+    use crate::lake_source::merge_protocol_for_upgrade;
+    use crate::spec::StructType;
+
+    let table = open_table(ctx, path, lakehouse).await?;
+    let snapshot = table
+        .snapshot()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .clone();
+    if catalog_managed_commit_context(lakehouse).is_none() {
+        crate::lake_source::ensure_not_catalog_managed_delta(&snapshot, "ALTER TABLE CLUSTER BY")?;
+    }
+
+    let current_schema = StructType::try_from(snapshot.schema())
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let effective_mode = snapshot.effective_column_mapping_mode();
+    let physical_cols = resolve_and_validate_clustering_columns(
+        &current_schema,
+        effective_mode,
+        snapshot.metadata().partition_columns(),
+        &columns,
+        case_sensitive,
+    )
+    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+
+    let old_clustering_columns = extract_logical_clustering_columns(&snapshot)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .iter()
+        .map(|p| format_logical_column_path(p))
+        .collect::<Vec<_>>();
+    let new_clustering_columns = columns
+        .iter()
+        .map(|p| format_logical_column_path(p))
+        .collect::<Vec<_>>();
+
+    let mut actions = Vec::new();
+    let desired_protocol = protocol_with_clustering(snapshot.protocol());
+    let (merged_protocol, protocol_upgraded) =
+        merge_protocol_for_upgrade(snapshot.protocol(), &desired_protocol);
+    if protocol_upgraded {
+        actions.push(CommitAction::Protocol(merged_protocol));
+    }
+    let domain_metadata = ClusteringMetadata::new(physical_cols)
+        .to_domain_metadata()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    actions.push(CommitAction::DomainMetadata(domain_metadata));
+
+    commit(
+        ctx,
+        lakehouse,
+        snapshot,
+        table.log_store(),
+        actions,
+        DeltaOperation::ClusterBy {
+            old_clustering_columns,
+            new_clustering_columns,
+        },
+    )
+    .await
+}
+
 pub(crate) async fn drop_check_constraint(
     ctx: &TaskContext,
     path: &str,
@@ -181,6 +252,8 @@ pub(crate) async fn replace_columns(
     let updated = Schema::new(fields);
     let candidate =
         preserve_schema_metadata(&current, &StructType::try_from(&updated)?, updated.fields())?;
+    crate::clustering::validate_clustering_columns_present(&snapshot, &candidate)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
     let type_changes = collect_type_changes(&current, &candidate)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     if !type_changes.is_empty() {
@@ -494,6 +567,8 @@ pub(crate) async fn alter_columns(
     .map_err(|e| DataFusionError::External(Box::new(e)))?;
     // Apply comment removals after column mapping has inherited existing metadata.
     let candidate = preserve_schema_metadata(&current, &candidate, updated.fields())?;
+    crate::clustering::validate_clustering_columns_present(&snapshot, &candidate)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
     let mut metadata = metadata
         .with_schema(&candidate)?
         .with_partition_columns(partitions);

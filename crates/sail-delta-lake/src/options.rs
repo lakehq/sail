@@ -254,6 +254,7 @@ mod tests {
             partition_by: vec![],
             bucket_by: None,
             sort_order: vec![],
+            cluster_by: None,
             options: vec![OptionLayer::OptionList {
                 items: vec![
                     ("path".to_string(), "/unused".to_string()),
