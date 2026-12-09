@@ -423,17 +423,7 @@ impl DeltaOperation {
             Self::Write { predicate, .. } => predicate.clone(),
             Self::Delete { predicate, .. } => predicate.clone(),
             Self::Update { predicate, .. } => predicate.clone(),
-            Self::Merge {
-                predicate,
-                merge_predicate,
-                not_matched_by_source_predicates,
-                ..
-            } => predicate.clone().or_else(|| {
-                not_matched_by_source_predicates
-                    .is_empty()
-                    .then(|| merge_predicate.clone())
-                    .flatten()
-            }),
+            Self::Merge { predicate, .. } => predicate.clone(),
             _ => None,
         }
     }
@@ -444,7 +434,11 @@ impl DeltaOperation {
             | Self::Truncate {}
             | Self::Restore { .. }
             | Self::DynamicPartitionOverwrite { .. }
-            | Self::AddConstraint { .. } => true,
+            | Self::AddConstraint { .. }
+            | Self::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            } => true,
             Self::Write {
                 mode: SaveMode::Overwrite,
                 predicate,
@@ -452,16 +446,7 @@ impl DeltaOperation {
             } if predicate.is_none() => true,
             Self::Update { predicate } if predicate.is_none() => true,
             Self::Delete { predicate } if predicate.is_none() => true,
-            Self::Merge {
-                predicate,
-                merge_predicate,
-                not_matched_by_source_predicates,
-                ..
-            } if predicate.is_none()
-                && (merge_predicate.is_none() || !not_matched_by_source_predicates.is_empty()) =>
-            {
-                true
-            }
+            Self::Merge { predicate, .. } if predicate.is_none() => true,
             _ => false,
         }
     }

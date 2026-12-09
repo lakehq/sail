@@ -58,6 +58,10 @@ impl CommitReadScope {
             return Self::None;
         }
         match operation {
+            DeltaOperation::Create {
+                mode: SaveMode::Overwrite,
+                ..
+            } => Self::WholeTable,
             DeltaOperation::Create { .. }
             | DeltaOperation::SetTableProperties { .. }
             | DeltaOperation::UnsetTableProperties { .. }
@@ -83,17 +87,12 @@ impl CommitReadScope {
                     .collect();
                 Self::Files(files)
             }
+            DeltaOperation::Write { .. } if reads_target_table => Self::WholeTable,
             DeltaOperation::Write {
                 mode: SaveMode::Append | SaveMode::Ignore | SaveMode::ErrorIfExists,
                 predicate: None,
                 ..
-            } => {
-                if reads_target_table {
-                    Self::WholeTable
-                } else {
-                    Self::None
-                }
-            }
+            } => Self::None,
             _ if operation.read_whole_table() => Self::WholeTable,
             _ => match operation.read_predicate() {
                 Some(predicate) => Self::Predicate(predicate),
@@ -1062,6 +1061,45 @@ mod tests {
         assert!(matches!(
             checker.check_winning_commit(&win_p1),
             Err(CommitConflictError::ConcurrentAppend)
+        ));
+    }
+
+    #[test]
+    fn infer_read_scope_treats_replace_create_and_self_read_writes_as_whole_table() {
+        let replace_op = DeltaOperation::Create {
+            mode: SaveMode::Overwrite,
+            location: "memory:///".to_string(),
+            protocol: Box::new(Protocol::new(1, 2, None, None)),
+            metadata: Box::new(
+                crate::spec::Metadata::try_new(
+                    None,
+                    None,
+                    StructType::try_new([StructField::nullable("id", DataType::LONG)]).unwrap(),
+                    vec![],
+                    0,
+                    HashMap::new(),
+                )
+                .unwrap(),
+            ),
+        };
+        assert!(matches!(
+            CommitReadScope::infer(&[], &replace_op, false),
+            CommitReadScope::WholeTable
+        ));
+
+        let replace_where_op = DeltaOperation::Write {
+            mode: SaveMode::Overwrite,
+            partition_by: Some(vec!["p".to_string()]),
+            predicate: Some("p = 1".to_string()),
+            overwrite_scope: None,
+        };
+        assert!(matches!(
+            CommitReadScope::infer(&[], &replace_where_op, true),
+            CommitReadScope::WholeTable
+        ));
+        assert!(matches!(
+            CommitReadScope::infer(&[], &replace_where_op, false),
+            CommitReadScope::Predicate(ref pred) if pred == "p = 1"
         ));
     }
 }
