@@ -1831,7 +1831,7 @@ impl PlanResolver<'_> {
                             columns.retain(|column| {
                                 metadata.schema.field_with_name(&column.name).is_ok()
                             });
-                            Self::merge_format_columns(&mut columns, metadata.schema.as_ref());
+                            self.merge_format_columns(&mut columns, metadata.schema.as_ref());
                         }
                         if format.eq_ignore_ascii_case("delta")
                             && let Some(fields) = metadata.partition_by
@@ -1888,24 +1888,49 @@ impl PlanResolver<'_> {
                     };
                     match lake_source.infer_metadata(&self.ctx.state(), info).await {
                         Ok(metadata) => {
+                            let name_matches = |left: &str, right: &str| {
+                                if self.config.case_sensitive {
+                                    left == right
+                                } else {
+                                    spark_case_insensitive_name_eq(left, right)
+                                }
+                            };
+                            let original_len = columns.len();
                             columns.retain(|column| {
                                 metadata
                                     .schema
                                     .fields()
                                     .iter()
-                                    .any(|field| field.name().eq_ignore_ascii_case(&column.name))
+                                    .any(|field| name_matches(field.name(), &column.name))
                             });
-                            Self::merge_format_columns(&mut columns, metadata.schema.as_ref());
-                            let mut by_name: HashMap<String, TableColumnStatus> = columns
-                                .drain(..)
-                                .map(|col| (col.name.to_lowercase(), col))
-                                .collect();
-                            columns = metadata
-                                .schema
-                                .fields()
-                                .iter()
-                                .filter_map(|field| by_name.remove(&field.name().to_lowercase()))
-                                .collect();
+                            let pruned = columns.len() != original_len;
+                            let retained_len = columns.len();
+                            self.merge_format_columns(&mut columns, metadata.schema.as_ref());
+                            let added = columns.len() != retained_len;
+                            if pruned || added {
+                                let mut remaining = std::mem::take(&mut columns);
+                                for field in metadata.schema.fields() {
+                                    if let Some(pos) = remaining
+                                        .iter()
+                                        .position(|col| col.name == *field.name())
+                                        .or_else(|| {
+                                            if self.config.case_sensitive {
+                                                None
+                                            } else {
+                                                remaining.iter().position(|col| {
+                                                    spark_case_insensitive_name_eq(
+                                                        &col.name,
+                                                        field.name(),
+                                                    )
+                                                })
+                                            }
+                                        })
+                                    {
+                                        columns.push(remaining.remove(pos));
+                                    }
+                                }
+                                columns.extend(remaining);
+                            }
                             for field in metadata.schema.fields() {
                                 if let Some(value) =
                                     ColumnFeatures::from_field(field).current_default_value()?
@@ -1983,21 +2008,31 @@ impl PlanResolver<'_> {
         }
     }
 
-    fn merge_format_columns(columns: &mut Vec<TableColumnStatus>, schema: &Schema) {
-        let fields_by_name = schema
-            .fields()
-            .iter()
-            .map(|field| (field.name().to_lowercase(), field.as_ref()))
-            .collect::<HashMap<_, _>>();
-        let existing_names = columns
-            .iter()
-            .map(|column| column.name.to_lowercase())
-            .collect::<HashSet<_>>();
+    fn merge_format_columns(&self, columns: &mut Vec<TableColumnStatus>, schema: &Schema) {
+        let mut matched_fields = vec![false; schema.fields().len()];
 
         for column in columns.iter_mut() {
-            let Some(field) = fields_by_name.get(&column.name.to_lowercase()) else {
+            let matched_index = schema
+                .fields()
+                .iter()
+                .enumerate()
+                .find(|&(idx, field)| !matched_fields[idx] && field.name() == &column.name)
+                .or_else(|| {
+                    if self.config.case_sensitive {
+                        None
+                    } else {
+                        schema.fields().iter().enumerate().find(|&(idx, field)| {
+                            !matched_fields[idx]
+                                && spark_case_insensitive_name_eq(field.name(), &column.name)
+                        })
+                    }
+                })
+                .map(|(idx, _)| idx);
+            let Some(idx) = matched_index else {
                 continue;
             };
+            matched_fields[idx] = true;
+            let field = schema.field(idx);
             let features = ColumnFeatures::from_field(field);
             column.metadata = field
                 .metadata()
@@ -2015,8 +2050,9 @@ impl PlanResolver<'_> {
             schema
                 .fields()
                 .iter()
-                .filter(|field| !existing_names.contains(&field.name().to_lowercase()))
-                .map(|field| Self::table_column_from_format_field(field.as_ref())),
+                .enumerate()
+                .filter(|&(idx, _)| !matched_fields[idx])
+                .map(|(_, field)| Self::table_column_from_format_field(field.as_ref())),
         );
     }
 
