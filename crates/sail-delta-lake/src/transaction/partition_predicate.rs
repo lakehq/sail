@@ -82,6 +82,11 @@ pub(crate) fn extract_partition_predicate(
     snapshot: &DeltaSnapshot,
     predicate_sql: &str,
 ) -> Option<Expr> {
+    // Conservatively reject predicates containing backslash escapes (e.g. `\u0041` or `\'`)
+    // so string literal escaping differences can never bypass conflict detection.
+    if predicate_sql.contains('\\') {
+        return None;
+    }
     let partition_columns = snapshot.metadata().partition_columns();
     if partition_columns.is_empty() {
         return None;
@@ -373,6 +378,7 @@ enum SqlToken {
     Gt,
     GtEq,
     Ident(String),
+    QuotedIdent(String),
     QualifiedIdent(Vec<String>),
     StringLit(String),
     NumberLit(String),
@@ -495,7 +501,7 @@ fn tokenize_sql_expr(input: &str) -> Option<Vec<SqlToken>> {
                     }
                 }
                 if segments.len() == 1 {
-                    tokens.push(SqlToken::Ident(segments.pop().unwrap_or_default()));
+                    tokens.push(SqlToken::QuotedIdent(segments.pop().unwrap_or_default()));
                 } else {
                     tokens.push(SqlToken::QualifiedIdent(segments));
                 }
@@ -692,30 +698,33 @@ impl<'a> PartitionExprParser<'a> {
             self.parse_typed_literal_for(&lhs)?
         } else {
             let rhs = self.parse_atom()?;
-            // Conservatively reject reversed `numeric_literal <op> string_partition_col`
-            // (e.g. `1 = region`), since Spark/Sail numeric/string coercion matches `'01'`.
+            // Conservatively reject reversed comparisons whose coercion or timezone semantics
+            // may differ from execution (`numeric <op> string`, `numeric <op> float`,
+            // `string <op> tz-timestamp`).
             if let (Expr::Literal(scalar, _), Expr::Column(Column { name, .. })) = (&lhs, &rhs)
-                && !matches!(
-                    scalar,
-                    ScalarValue::Utf8(_)
-                        | ScalarValue::LargeUtf8(_)
-                        | ScalarValue::Utf8View(_)
-                        | ScalarValue::Null
-                )
-                && self
-                    .logical_schema
-                    .field_with_name(name)
-                    .ok()
-                    .is_some_and(|f| {
-                        matches!(
-                            f.data_type(),
-                            ArrowDataType::Utf8
-                                | ArrowDataType::LargeUtf8
-                                | ArrowDataType::Utf8View
-                        )
-                    })
+                && let Ok(field) = self.logical_schema.field_with_name(name)
             {
-                return None;
+                let dt = field.data_type();
+                let is_string_lit = matches!(
+                    scalar,
+                    ScalarValue::Utf8(_) | ScalarValue::LargeUtf8(_) | ScalarValue::Utf8View(_)
+                );
+                let is_null_lit = matches!(scalar, ScalarValue::Null);
+                if (!is_string_lit && !is_null_lit)
+                    && matches!(
+                        dt,
+                        ArrowDataType::Utf8
+                            | ArrowDataType::LargeUtf8
+                            | ArrowDataType::Utf8View
+                            | ArrowDataType::Float16
+                            | ArrowDataType::Float32
+                    )
+                {
+                    return None;
+                }
+                if is_string_lit && matches!(dt, ArrowDataType::Timestamp(_, Some(_))) {
+                    return None;
+                }
             }
             rhs
         };
@@ -743,6 +752,14 @@ impl<'a> PartitionExprParser<'a> {
         }
     }
 
+    fn resolve_quoted_ident(&self, name: &str) -> Option<Expr> {
+        let canonical = self
+            .partition_columns
+            .iter()
+            .find(|p| p.eq_ignore_ascii_case(name))?;
+        Some(col(canonical.as_str()))
+    }
+
     fn resolve_qualified_ident(&self, segments: &[String]) -> Option<Expr> {
         let first = segments.first()?;
         // If the leading segment matches any top-level column in the table schema (e.g. a
@@ -767,6 +784,7 @@ impl<'a> PartitionExprParser<'a> {
     fn parse_atom(&mut self) -> Option<Expr> {
         match self.next()?.clone() {
             SqlToken::Ident(name) => self.resolve_ident(&name),
+            SqlToken::QuotedIdent(name) => self.resolve_quoted_ident(&name),
             SqlToken::QualifiedIdent(segments) => self.resolve_qualified_ident(&segments),
             SqlToken::StringLit(s) => Some(lit(s)),
             SqlToken::NumberLit(n) => {
@@ -798,6 +816,9 @@ impl<'a> PartitionExprParser<'a> {
                 Some(ArrowDataType::Utf8) => Some(lit(ScalarValue::Utf8(Some(s)))),
                 Some(ArrowDataType::LargeUtf8) => Some(lit(ScalarValue::LargeUtf8(Some(s)))),
                 Some(ArrowDataType::Utf8View) => Some(lit(ScalarValue::Utf8View(Some(s)))),
+                // Timezone-aware timestamp string literals depend on the query's session timezone;
+                // conservatively reject them instead of assuming UTC.
+                Some(ArrowDataType::Timestamp(_, Some(_))) => None,
                 Some(dt) => {
                     if s.is_empty() {
                         return None;
@@ -809,18 +830,24 @@ impl<'a> PartitionExprParser<'a> {
                 None => Some(lit(s)),
             },
             SqlToken::NumberLit(n) => {
-                // Conservatively reject numeric literals compared with string partition columns
-                // (e.g. `region = 1`), since Spark/Sail numeric/string coercion matches `'01'`.
+                // Conservatively reject numeric literals compared with string or narrow-float
+                // partition columns (where execution widens to DOUBLE / coerces strings).
                 if matches!(
                     data_type,
-                    Some(ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View)
+                    Some(
+                        ArrowDataType::Utf8
+                            | ArrowDataType::LargeUtf8
+                            | ArrowDataType::Utf8View
+                            | ArrowDataType::Float16
+                            | ArrowDataType::Float32
+                    )
                 ) {
                     return None;
                 }
-                if let Some(dt) = data_type
-                    && let Ok(scalar) = parse_optional_partition_value(Some(n.as_str()), &dt)
-                {
-                    return Some(lit(scalar));
+                if let Some(dt) = data_type {
+                    return parse_optional_partition_value(Some(n.as_str()), &dt)
+                        .ok()
+                        .map(lit);
                 }
                 if let Ok(i) = n.parse::<i64>() {
                     Some(lit(i))
@@ -831,6 +858,7 @@ impl<'a> PartitionExprParser<'a> {
                 }
             }
             SqlToken::Ident(name) => self.resolve_ident(&name),
+            SqlToken::QuotedIdent(name) => self.resolve_quoted_ident(&name),
             SqlToken::QualifiedIdent(segments) => self.resolve_qualified_ident(&segments),
             _ => None,
         }
@@ -842,6 +870,9 @@ fn parse_simple_sql_expr(
     partition_columns: &[String],
     logical_schema: &ArrowSchema,
 ) -> Option<Expr> {
+    if sql.contains('\\') {
+        return None;
+    }
     let tokens = tokenize_sql_expr(sql)?;
     if tokens.is_empty() {
         return None;
@@ -863,10 +894,18 @@ mod tests {
     use super::*;
 
     fn test_schema() -> ArrowSchema {
+        use datafusion::arrow::datatypes::TimeUnit;
         ArrowSchema::new(vec![
             Field::new("id", ArrowDataType::Int64, false),
             Field::new("p", ArrowDataType::Int32, true),
             Field::new("region", ArrowDataType::Utf8, true),
+            Field::new("f32_col", ArrowDataType::Float32, true),
+            Field::new(
+                "ts_utc",
+                ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("NULL", ArrowDataType::Int32, true),
             Field::new(
                 "payload",
                 ArrowDataType::Struct(vec![Field::new("p", ArrowDataType::Int32, true)].into()),
@@ -897,7 +936,13 @@ mod tests {
     #[test]
     fn parse_simple_sql_expr_supports_in_between_null_and_qualified_idents() {
         let schema = test_schema();
-        let parts = vec!["p".to_string(), "region".to_string()];
+        let parts = vec![
+            "p".to_string(),
+            "region".to_string(),
+            "f32_col".to_string(),
+            "ts_utc".to_string(),
+            "NULL".to_string(),
+        ];
 
         assert!(parse_simple_sql_expr("t.p = 1", &parts, &schema).is_some());
         assert!(parse_simple_sql_expr("t . p = 1", &parts, &schema).is_some());
@@ -918,9 +963,25 @@ mod tests {
                 Box::new(lit(ScalarValue::Utf8(Some(String::new())))),
             )))
         );
-        // Numeric literal compared to a string partition column must be rejected conservatively.
+        // Numeric literal compared to a string or FLOAT partition column must be rejected conservatively.
         assert!(parse_simple_sql_expr("region = 1", &parts, &schema).is_none());
         assert!(parse_simple_sql_expr("1 = region", &parts, &schema).is_none());
+        assert!(parse_simple_sql_expr("f32_col < 16777217", &parts, &schema).is_none());
+        assert!(parse_simple_sql_expr("16777217 > f32_col", &parts, &schema).is_none());
+        // Timezone-aware timestamp string literals depend on session timezone; reject conservatively.
+        assert!(parse_simple_sql_expr("ts_utc = '2026-01-01 02:00:00'", &parts, &schema).is_none());
+        assert!(parse_simple_sql_expr("'2026-01-01 02:00:00' = ts_utc", &parts, &schema).is_none());
+        // Backslash escapes must be rejected conservatively.
+        assert!(parse_simple_sql_expr(r"region = '\u0041'", &parts, &schema).is_none());
+        // Quoted keyword identifier must resolve as column, NOT as SQL NULL literal.
+        assert_eq!(
+            parse_simple_sql_expr("p = `NULL`", &parts, &schema),
+            Some(Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(col("p")),
+                Operator::Eq,
+                Box::new(col("NULL")),
+            )))
+        );
         // Non-partition column returns None so caller conservatively falls back.
         assert!(parse_simple_sql_expr("id = 1", &parts, &schema).is_none());
         assert!(parse_simple_sql_expr("p = 1 OR id = 2", &parts, &schema).is_none());
