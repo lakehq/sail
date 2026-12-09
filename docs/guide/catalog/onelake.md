@@ -17,7 +17,7 @@ You can configure a OneLake catalog using the following options.
 - `api` (optional): The OneLake catalog API. Use `delta` for the Unity Catalog endpoint or `iceberg` for the Iceberg REST catalog endpoint. The default is `iceberg`.
 - `bearer_token` (optional): The bearer token for authentication.
 
-See [Common Options](./index.md#common-options) for caching and other common options.
+See [Common Options](./index.md#common-options) for caching configuration.
 
 The `url` should be in the format <code><SyntaxText raw="<workspace>'/'<item-name>'.'<item-type>" /></code>.
 
