@@ -148,5 +148,6 @@ def test_column_mapping_overwrite_preserves_custom_metadata(spark, tmp_path: Pat
     assert id_meta_new.get("delta.columnMapping.physicalName") == phys_before
     if id_before is not None:
         assert id_meta_new.get("delta.columnMapping.id") == id_before
-    user_comment = id_meta_new.get("SPARK::metadata::json").get("user.comment")
+    assert "SPARK::metadata::json" not in id_meta_new
+    user_comment = id_meta_new.get("user.comment")
     assert user_comment == "keep-me"

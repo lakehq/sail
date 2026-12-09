@@ -73,6 +73,8 @@ impl TryFrom<&StructField> for ArrowField {
 
 fn is_delta_internal_field_metadata_key(key: &str) -> bool {
     key == SPARK_METADATA_JSON_KEY
+        || key == SAIL_SPARK_UDT_METADATA_KEY
+        || key == SAIL_SPARK_INTERVAL_METADATA_KEY
         || key == ColumnMetadataKey::ColumnMappingId.as_ref()
         || key == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref()
         || key == ColumnMetadataKey::GenerationExpression.as_ref()
@@ -241,8 +243,6 @@ impl TryFrom<&ArrowField> for StructField {
         }
         for (k, v) in arrow_field.metadata() {
             if k == SPARK_METADATA_JSON_KEY
-                || k == SAIL_SPARK_UDT_METADATA_KEY
-                || k == SAIL_SPARK_INTERVAL_METADATA_KEY
                 || (is_variant
                     && (k == EXTENSION_TYPE_NAME_KEY || k == EXTENSION_TYPE_METADATA_KEY))
             {
@@ -623,15 +623,13 @@ mod tests {
             ]));
         let delta_field = StructField::try_from(&rich_meta_field)?;
         assert!(!delta_field.metadata().contains_key(SPARK_METADATA_JSON_KEY));
-        assert!(
-            !delta_field
-                .metadata()
-                .contains_key(SAIL_SPARK_UDT_METADATA_KEY)
+        assert_eq!(
+            delta_field.metadata().get(SAIL_SPARK_UDT_METADATA_KEY),
+            Some(&MetadataValue::String("udt".to_string()))
         );
-        assert!(
-            !delta_field
-                .metadata()
-                .contains_key(SAIL_SPARK_INTERVAL_METADATA_KEY)
+        assert_eq!(
+            delta_field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY),
+            Some(&MetadataValue::String("interval".to_string()))
         );
         assert_eq!(
             delta_field.metadata().get("comment"),
