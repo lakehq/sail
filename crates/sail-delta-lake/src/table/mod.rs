@@ -1344,20 +1344,59 @@ pub(crate) async fn load_delta_read_state(
 }
 
 fn refresh_catalog_delta_schema(catalog_schema: Schema, snapshot_schema: &Schema) -> Schema {
-    let mut fields = catalog_schema.fields().iter().cloned().collect::<Vec<_>>();
+    use sail_common::utils::string::spark_case_insensitive_name_key;
+
+    let mut exact_catalog: HashMap<&str, Vec<usize>> =
+        HashMap::with_capacity(catalog_schema.fields().len());
+    let mut ci_catalog: HashMap<String, Vec<usize>> =
+        HashMap::with_capacity(catalog_schema.fields().len());
+    for (idx, field) in catalog_schema.fields().iter().enumerate() {
+        exact_catalog
+            .entry(field.name().as_str())
+            .or_default()
+            .push(idx);
+        ci_catalog
+            .entry(spark_case_insensitive_name_key(field.name()))
+            .or_default()
+            .push(idx);
+    }
+
+    let mut matched_catalog = vec![false; catalog_schema.fields().len()];
+    let mut refreshed_by_catalog: Vec<Option<Arc<Field>>> =
+        vec![None; catalog_schema.fields().len()];
+    let mut snapshot_order_fields = Vec::with_capacity(snapshot_schema.fields().len());
+    let mut added = false;
+
     for snapshot_field in snapshot_schema.fields() {
-        if let Some(index) = fields
-            .iter()
-            .position(|field| field.name().eq_ignore_ascii_case(snapshot_field.name()))
-        {
-            fields[index] = Arc::new(refresh_catalog_delta_field(
-                fields[index].as_ref(),
+        let matched_index = exact_catalog
+            .get(snapshot_field.name().as_str())
+            .and_then(|indices| indices.iter().copied().find(|&idx| !matched_catalog[idx]))
+            .or_else(|| {
+                ci_catalog
+                    .get(&spark_case_insensitive_name_key(snapshot_field.name()))
+                    .and_then(|indices| indices.iter().copied().find(|&idx| !matched_catalog[idx]))
+            });
+        let field = if let Some(idx) = matched_index {
+            matched_catalog[idx] = true;
+            let refreshed = Arc::new(refresh_catalog_delta_field(
+                catalog_schema.field(idx),
                 snapshot_field.as_ref(),
             ));
+            refreshed_by_catalog[idx] = Some(refreshed.clone());
+            refreshed
         } else {
-            fields.push(snapshot_field.clone());
-        }
+            added = true;
+            snapshot_field.clone()
+        };
+        snapshot_order_fields.push(field);
     }
+
+    let pruned = matched_catalog.iter().any(|&matched| !matched);
+    let fields = if pruned || added {
+        snapshot_order_fields
+    } else {
+        refreshed_by_catalog.into_iter().flatten().collect()
+    };
     Schema::new_with_metadata(fields, catalog_schema.metadata().clone())
 }
 
@@ -1810,6 +1849,38 @@ mod tests {
             refreshed.field(0).data_type(),
             &map_type("key_value", "key", "value", catalog_timestamp)
         );
+    }
+
+    #[test]
+    fn catalog_schema_refresh_matches_snapshot_order_on_column_insert_or_rename() {
+        let catalog_schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let inserted_first = Schema::new(vec![
+            Field::new("c", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let refreshed = refresh_catalog_delta_schema(catalog_schema.clone(), &inserted_first);
+        let names: Vec<&str> = refreshed
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(names, vec!["c", "a", "b"]);
+
+        let renamed_middle = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b_new", DataType::Int32, true),
+        ]);
+        let refreshed_rename = refresh_catalog_delta_schema(catalog_schema, &renamed_middle);
+        let rename_names: Vec<&str> = refreshed_rename
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(rename_names, vec!["a", "b_new"]);
     }
 
     #[test]
