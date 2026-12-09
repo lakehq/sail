@@ -54,7 +54,7 @@ mod stats;
 pub use config::DeltaSnapshotConfig;
 pub(crate) use config::{
     CatalogManagedCommitFile, CatalogManagedCommitSet, catalog_managed_commit_file_name,
-    catalog_managed_commit_path,
+    catalog_managed_commit_path, catalog_managed_commit_version,
 };
 pub(crate) use metadata_aggregate::{GroupedCountMetadata, GroupedCountMetadataRow};
 
@@ -194,9 +194,7 @@ impl DeltaSnapshot {
                     match latest_replayable_version(log_store).await {
                         Ok(v) => v,
                         Err(crate::spec::DeltaError::MissingVersion) => {
-                            return Err(DeltaTableError::invalid_table_location(
-                                "No commit files found in _delta_log",
-                            ));
+                            return Err(DeltaTableError::MissingDeltaLog);
                         }
                         Err(err) => return Err(err),
                     }
@@ -204,6 +202,8 @@ impl DeltaSnapshot {
             }
         };
 
+        // A hint of a later version does not describe the target version.
+        let replay_hint = replay_hint.filter(|hint| hint.version <= target_version);
         if !config.require_files {
             match load_replayed_table_header(
                 target_version,
@@ -331,7 +331,7 @@ impl DeltaSnapshot {
         })
     }
 
-    fn replay_hint(&self) -> ReplayedTableHeader {
+    pub(crate) fn replay_hint(&self) -> ReplayedTableHeader {
         ReplayedTableHeader {
             version: self.version,
             protocol: self.protocol.clone(),
@@ -479,14 +479,7 @@ impl DeltaSnapshot {
     }
 
     pub fn ensure_data_read_supported(&self) -> DeltaResult<()> {
-        if (self
-            .protocol()
-            .has_reader_feature(&TableFeature::CatalogManaged)
-            || self
-                .protocol()
-                .has_writer_feature(&TableFeature::CatalogManaged))
-            && self.config.catalog_managed_commits.is_none()
-        {
+        if self.protocol().is_catalog_managed() && self.config.catalog_managed_commits.is_none() {
             return Err(DeltaTableError::Unsupported(
                 "Reading catalog-managed Delta tables requires catalog commit replay context"
                     .to_string(),

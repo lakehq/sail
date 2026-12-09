@@ -16,6 +16,23 @@ use crate::openapi::utils::types::{RustType, TypePosition};
 impl<'a> OpenApiGenerator<'a> {
     pub(super) fn schema_definitions(&self) -> BuildResult<Vec<SchemaDefinition>> {
         let reachable = self.reachable_schemas()?;
+        for name in &self.config.open_enums {
+            if !self.openapi.components.schemas.contains_key(name) {
+                return Err(BuildError::InvalidInput(format!(
+                    "unknown open enum schema: {name}"
+                )));
+            }
+            if self.config.excluded_schemas.contains(name) {
+                return Err(BuildError::InvalidInput(format!(
+                    "open enum schema cannot also be excluded: {name}"
+                )));
+            }
+            if !reachable.contains(name) {
+                return Err(BuildError::InvalidInput(format!(
+                    "open enum schema is not reachable from included operations: {name}"
+                )));
+            }
+        }
         self.openapi
             .components
             .schemas
@@ -143,8 +160,14 @@ impl<'a> OpenApiGenerator<'a> {
                     "open enum schema is not a string enum: {name}"
                 )));
             };
+            let unknown_name = type_name("Unknown");
+            if variants.iter().any(|variant| variant.name == unknown_name) {
+                return Err(BuildError::InvalidInput(format!(
+                    "open enum schema already defines an `Unknown` variant: {name}"
+                )));
+            }
             variants.push(EnumVariant {
-                name: type_name("Unknown"),
+                name: unknown_name,
                 rename: None,
                 kind: EnumVariantKind::Unknown,
             });

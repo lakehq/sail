@@ -3,51 +3,99 @@
 use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
+use datafusion::prelude::SessionConfig;
 use datafusion_common::{DataFusionError, Result};
 use moka::future::Cache as FutureCache;
+use moka::sync::Cache as SyncCache;
+use object_store::path::Path;
 use sail_cache::scope::{
     RouteCachePolicy, RouteCacheScope, can_cache_after_policy_check,
     vended_table_cache_scope_with_version,
 };
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use url::Url;
 
 use crate::delta_log::{LogStoreRef, StorageConfig};
-use crate::snapshot::DeltaSnapshotConfig;
-use crate::table::{
-    DeltaSnapshot, DeltaTable, catalog_managed_commit_context, create_logstore_with_object_store,
-    load_catalog_managed_commits_for_snapshot,
-};
+use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig};
+use crate::table::{DeltaSnapshot, DeltaTable, create_logstore_with_object_store};
 
 const DEFAULT_MAX_ENTRIES: u64 = 1024;
+const PUBLISHED_RATIFIED_COMMIT_CAPACITY: u64 = 4096;
 
+/// The key of a table that is loaded at a version. Including the planner-observed Delta table UUID
+/// (`table_id`) prevents serving a stale cached snapshot if a table is dropped and recreated at the
+/// same URL and version (including when old JSON commit files have expired) without issuing a
+/// storage `HEAD` on cache lookups. A version of a catalog-managed table is loaded with catalog
+/// commits, which are identified by their versions and their files. What a catalog tells about the
+/// latest version of the table is not part of the key, since it changes with every commit to the
+/// table while the version stays the same.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct TableCacheKey {
     pub(crate) table_url: String,
+    pub(crate) table_id: String,
     pub(crate) version: i64,
-    pub(crate) lakehouse_table: Option<LakehouseExecutionContext>,
+    pub(crate) catalog_managed_commits: Option<Vec<(i64, String)>>,
     pub(crate) vended_scope: Option<RouteCacheScope>,
 }
 
 impl TableCacheKey {
     fn new(
         table_url: &Url,
+        table_id: &str,
         version: i64,
-        lakehouse_table: Option<&LakehouseExecutionContext>,
+        catalog_managed_commits: Option<&CatalogManagedCommitSet>,
         vended_scope: Option<RouteCacheScope>,
     ) -> Self {
         Self {
             table_url: table_url.to_string(),
+            table_id: table_id.to_string(),
             version,
-            lakehouse_table: lakehouse_table.cloned(),
+            catalog_managed_commits: catalog_managed_commits.map(|commits| {
+                commits
+                    .commits
+                    .iter()
+                    .filter(|commit| commit.version <= version)
+                    .map(|commit| (commit.version, commit.file_name.clone()))
+                    .collect()
+            }),
             vended_scope,
         }
     }
 }
 
-pub(crate) struct CachedTable {
-    pub(crate) snapshot: Arc<DeltaSnapshot>,
-    pub(crate) log_store: crate::delta_log::LogStoreRef,
+pub(crate) struct PublishedRatifiedCommitTarget<'a> {
+    pub(crate) table_id: &'a str,
+    pub(crate) table_url: &'a Url,
+    pub(crate) published_path: &'a Path,
+    pub(crate) ratified_staged_path: &'a Path,
+}
+
+pub(crate) struct PublishedRatifiedCommitGuard {
+    pre_version: u64,
+    pre_policy: RouteCachePolicy,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct PublishedRatifiedCommitKey {
+    pub(crate) vended_scope: Option<RouteCacheScope>,
+    pub(crate) table_id: String,
+    pub(crate) table_url: String,
+    pub(crate) published_path: String,
+    pub(crate) ratified_staged_path: String,
+}
+
+impl PublishedRatifiedCommitKey {
+    fn new(
+        vended_scope: Option<RouteCacheScope>,
+        target: &PublishedRatifiedCommitTarget<'_>,
+    ) -> Self {
+        Self {
+            vended_scope,
+            table_id: target.table_id.to_string(),
+            table_url: target.table_url.to_string(),
+            published_path: target.published_path.to_string(),
+            ratified_staged_path: target.ratified_staged_path.to_string(),
+        }
+    }
 }
 
 enum DeltaCacheInitError {
@@ -56,29 +104,127 @@ enum DeltaCacheInitError {
 }
 
 pub struct DeltaTableCache {
-    cache: FutureCache<TableCacheKey, Arc<CachedTable>>,
+    cache: FutureCache<TableCacheKey, Arc<DeltaSnapshot>>,
+    published_ratified_commits: SyncCache<PublishedRatifiedCommitKey, String>,
 }
 
 impl DeltaTableCache {
     pub fn new(max_entries: u64) -> Self {
         let cache = FutureCache::builder().max_capacity(max_entries).build();
-        Self { cache }
+        let published_ratified_commits = SyncCache::new(PUBLISHED_RATIFIED_COMMIT_CAPACITY);
+        Self {
+            cache,
+            published_ratified_commits,
+        }
     }
 
+    /// Returns whether the published commit at `target.published_path` with `e_tag` has already
+    /// been verified in this session against `target.ratified_staged_path` under the active cache
+    /// policy.
+    pub(crate) fn is_known_published_ratified_commit(
+        &self,
+        config: &SessionConfig,
+        target: &PublishedRatifiedCommitTarget<'_>,
+        e_tag: Option<&str>,
+    ) -> bool {
+        let Some(e_tag) = e_tag else {
+            return false;
+        };
+        let (policy_version, policy) =
+            vended_table_cache_scope_with_version(config, target.table_url);
+        if (policy_version & 1) != 0 {
+            return false;
+        }
+        let vended_scope = match policy {
+            RouteCachePolicy::Ambient => None,
+            RouteCachePolicy::Scoped(scope) => Some(scope),
+            RouteCachePolicy::Bypass => return false,
+        };
+        self.published_ratified_commits
+            .get(&PublishedRatifiedCommitKey::new(vended_scope, target))
+            .is_some_and(|known| known == e_tag)
+    }
+
+    /// Captures `(policy_version, RouteCachePolicy)` before object-store I/O so that
+    /// [`Self::remember_published_ratified_commit`] can enforce the `Route`-only policy guard.
+    pub(crate) fn begin_published_ratified_commit_guard(
+        &self,
+        config: &SessionConfig,
+        table_url: &Url,
+    ) -> PublishedRatifiedCommitGuard {
+        let (pre_version, pre_policy) = vended_table_cache_scope_with_version(config, table_url);
+        PublishedRatifiedCommitGuard {
+            pre_version,
+            pre_policy,
+        }
+    }
+
+    /// Remembers the verified entity tag of a published ratified commit when the vended route
+    /// cache policy remained valid across the verification/publish I/O.
+    pub(crate) fn remember_published_ratified_commit(
+        &self,
+        config: &SessionConfig,
+        guard: &PublishedRatifiedCommitGuard,
+        target: &PublishedRatifiedCommitTarget<'_>,
+        e_tag: Option<String>,
+    ) {
+        let Some(e_tag) = e_tag else {
+            return;
+        };
+        let (post_version, post_policy) =
+            vended_table_cache_scope_with_version(config, target.table_url);
+        if !can_cache_after_policy_check(
+            guard.pre_version,
+            &guard.pre_policy,
+            post_version,
+            &post_policy,
+        ) {
+            return;
+        }
+        let vended_scope = match &guard.pre_policy {
+            RouteCachePolicy::Ambient => None,
+            RouteCachePolicy::Scoped(scope) => Some(scope.clone()),
+            RouteCachePolicy::Bypass => return,
+        };
+        self.published_ratified_commits
+            .insert(PublishedRatifiedCommitKey::new(vended_scope, target), e_tag);
+    }
+
+    /// Returns the snapshot at the version, which is loaded with the catalog commits for a
+    /// catalog-managed table. The catalog is not asked.
     pub(crate) async fn get(
         &self,
         context: &TaskContext,
         table_url: &Url,
+        table_id: &str,
         version: i64,
-        lakehouse_table: Option<&LakehouseExecutionContext>,
-    ) -> Result<Arc<CachedTable>> {
-        let lakehouse_table = catalog_managed_commit_context(lakehouse_table);
+        catalog_managed_commits: Option<&CatalogManagedCommitSet>,
+    ) -> Result<Arc<DeltaSnapshot>> {
+        if table_id.is_empty() {
+            return load_table_uncached(
+                context,
+                table_url,
+                table_id,
+                version,
+                catalog_managed_commits.cloned(),
+            )
+            .await;
+        }
         self.get_with(
             table_url,
+            table_id,
             version,
-            lakehouse_table,
+            catalog_managed_commits,
             || vended_table_cache_scope_with_version(context.session_config(), table_url),
-            || load_table_uncached(context, table_url, version, lakehouse_table),
+            || {
+                load_table_uncached(
+                    context,
+                    table_url,
+                    table_id,
+                    version,
+                    catalog_managed_commits.cloned(),
+                )
+            },
         )
         .await
     }
@@ -86,32 +232,47 @@ impl DeltaTableCache {
     async fn get_with<P, L, Fut>(
         &self,
         table_url: &Url,
+        table_id: &str,
         version: i64,
-        lakehouse_table: Option<&LakehouseExecutionContext>,
+        catalog_managed_commits: Option<&CatalogManagedCommitSet>,
         sample_policy: P,
         load: L,
-    ) -> Result<Arc<CachedTable>>
+    ) -> Result<Arc<DeltaSnapshot>>
     where
         P: Fn() -> (u64, RouteCachePolicy),
         L: Fn() -> Fut,
-        Fut: Future<Output = Result<Arc<CachedTable>>>,
+        Fut: Future<Output = Result<Arc<DeltaSnapshot>>>,
     {
         let (pre_version, pre_policy) = sample_policy();
         let key = match &pre_policy {
             RouteCachePolicy::Ambient => {
-                TableCacheKey::new(table_url, version, lakehouse_table, None)
+                TableCacheKey::new(table_url, table_id, version, catalog_managed_commits, None)
             }
-            RouteCachePolicy::Scoped(scope) => {
-                TableCacheKey::new(table_url, version, lakehouse_table, Some(scope.clone()))
+            RouteCachePolicy::Scoped(scope) => TableCacheKey::new(
+                table_url,
+                table_id,
+                version,
+                catalog_managed_commits,
+                Some(scope.clone()),
+            ),
+            RouteCachePolicy::Bypass => {
+                let snapshot = load().await?;
+                verify_snapshot_table_id(&snapshot, table_url, table_id, version)?;
+                return Ok(snapshot);
             }
-            RouteCachePolicy::Bypass => return load().await,
         };
 
-        let mut leader_result: Option<Result<Arc<CachedTable>>> = None;
+        let mut leader_result: Option<Result<Arc<DeltaSnapshot>>> = None;
         let cache_result = self
             .cache
             .try_get_with(key, async {
-                let loaded = load().await;
+                let loaded = match load().await {
+                    Ok(snapshot) => {
+                        verify_snapshot_table_id(&snapshot, table_url, table_id, version)
+                            .map(|()| snapshot)
+                    }
+                    Err(e) => Err(e),
+                };
                 let (post_version, post_policy) = sample_policy();
                 if can_cache_after_policy_check(
                     pre_version,
@@ -139,7 +300,11 @@ impl DeltaTableCache {
                 drop(err);
                 match leader_result {
                     Some(result) => result,
-                    None => load().await,
+                    None => {
+                        let snapshot = load().await?;
+                        verify_snapshot_table_id(&snapshot, table_url, table_id, version)?;
+                        Ok(snapshot)
+                    }
                 }
             }
         }
@@ -158,72 +323,70 @@ impl sail_common_datafusion::extension::SessionExtension for DeltaTableCache {
     }
 }
 
-pub(crate) async fn load_table_uncached(
-    context: &TaskContext,
+fn verify_snapshot_table_id(
+    snapshot: &DeltaSnapshot,
     table_url: &Url,
+    table_id: &str,
     version: i64,
-    lakehouse_table: Option<&LakehouseExecutionContext>,
-) -> Result<Arc<CachedTable>> {
+) -> Result<()> {
+    if !table_id.is_empty() && snapshot.metadata().id() != table_id {
+        return Err(DataFusionError::Execution(format!(
+            "Delta table at {table_url} version {version} has table id `{}`, \
+             expected planned table id `{table_id}`; the table may have been replaced concurrently",
+            snapshot.metadata().id()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn create_task_log_store(context: &TaskContext, table_url: &Url) -> Result<LogStoreRef> {
     let object_store = context
         .runtime_env()
         .object_store_registry
         .get_store(table_url)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let log_store =
-        create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let mut table_config = DeltaSnapshotConfig {
+    create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)
+        .map_err(DataFusionError::from)
+}
+
+async fn load_table_with_log_store(
+    log_store: LogStoreRef,
+    table_url: &Url,
+    table_id: &str,
+    version: i64,
+    catalog_managed_commits: Option<CatalogManagedCommitSet>,
+) -> Result<Arc<DeltaSnapshot>> {
+    let table_config = DeltaSnapshotConfig {
         require_files: false,
+        catalog_managed_commits,
         ..Default::default()
     };
-    if let Some(lakehouse_table) = catalog_managed_commit_context(lakehouse_table) {
-        table_config.catalog_managed_commits = load_catalog_managed_commits_for_snapshot(
-            context,
-            lakehouse_table,
-            table_url,
-            log_store.clone(),
-            Some(version),
-        )
-        .await?;
-    }
-    load_table_from_log_store(version, log_store, table_config).await
-}
-
-pub(crate) async fn load_table_with_config(
-    context: &TaskContext,
-    table_url: &Url,
-    version: i64,
-    table_config: DeltaSnapshotConfig,
-) -> Result<Arc<CachedTable>> {
-    let object_store = context
-        .runtime_env()
-        .object_store_registry
-        .get_store(table_url)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let log_store =
-        create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    load_table_from_log_store(version, log_store, table_config).await
-}
-
-async fn load_table_from_log_store(
-    version: i64,
-    log_store: LogStoreRef,
-    table_config: DeltaSnapshotConfig,
-) -> Result<Arc<CachedTable>> {
-    let mut table = DeltaTable::new(log_store.clone(), table_config);
+    let mut table = DeltaTable::new(log_store, table_config);
     table
         .load_version(version)
         .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let snapshot_state = table
-        .snapshot()
-        .map_err(|e| DataFusionError::External(Box::new(e)))?
-        .clone();
-    Ok(Arc::new(CachedTable {
-        snapshot: snapshot_state,
-        log_store: table.log_store(),
-    }))
+        .map_err(DataFusionError::from)?;
+    let snapshot = table.snapshot().map_err(DataFusionError::from)?.clone();
+    verify_snapshot_table_id(&snapshot, table_url, table_id, version)?;
+    Ok(snapshot)
+}
+
+pub(crate) async fn load_table_uncached(
+    context: &TaskContext,
+    table_url: &Url,
+    table_id: &str,
+    version: i64,
+    catalog_managed_commits: Option<CatalogManagedCommitSet>,
+) -> Result<Arc<DeltaSnapshot>> {
+    let log_store = create_task_log_store(context, table_url)?;
+    load_table_with_log_store(
+        log_store,
+        table_url,
+        table_id,
+        version,
+        catalog_managed_commits,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -234,11 +397,6 @@ mod tests {
 
     use object_store::ObjectStore;
     use object_store::memory::InMemory;
-    use sail_common_datafusion::catalog::{
-        CapabilityFingerprint, CatalogProviderId, CatalogTableIdentity, CommitAuthority,
-        LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
-        MetadataPointerAuthority, ScanAuthority, TableAccessSessionRef, TableLifecycle,
-    };
     use sail_common_datafusion::error::{
         CommonErrorCause, PythonErrorCause, PythonErrorCauseExtractor,
     };
@@ -256,7 +414,7 @@ mod tests {
         }
     }
 
-    fn test_cached_table(url: &Url, version: i64) -> Arc<CachedTable> {
+    fn test_cached_table(url: &Url, version: i64) -> Arc<DeltaSnapshot> {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let log_store = default_logstore(Arc::clone(&store), store, url, &StorageConfig);
         let metadata = Metadata::try_new(
@@ -267,7 +425,8 @@ mod tests {
             0,
             HashMap::new(),
         )
-        .unwrap();
+        .unwrap()
+        .with_table_id("table-a".to_string());
         let snapshot = DeltaSnapshot::from_metadata_only_parts(
             log_store.as_ref(),
             DeltaSnapshotConfig::default(),
@@ -279,61 +438,7 @@ mod tests {
             BTreeMap::new(),
         )
         .unwrap();
-        Arc::new(CachedTable {
-            snapshot: Arc::new(snapshot),
-            log_store,
-        })
-    }
-
-    fn lakehouse_context(session_fingerprint: &str) -> LakehouseExecutionContext {
-        let mut context = LakehouseExecutionContext::catalog_table_context(
-            CatalogProviderId("unity".to_string()),
-            vec![
-                "unity".to_string(),
-                "schema".to_string(),
-                "table".to_string(),
-            ],
-            CatalogTableIdentity {
-                table_id: Some("table-id".to_string()),
-                table_uri: Some("file:///tmp/table".to_string()),
-            },
-            LakehouseOperation::Read,
-            LakehouseFormat::Delta,
-            LakehouseAuthority::CatalogAuthoritative {
-                lifecycle: TableLifecycle::Managed,
-                pointer: MetadataPointerAuthority::DeltaRatifiedCommits,
-                commit: CommitAuthority::DeltaRatifiedCommit,
-            },
-            ScanAuthority::ClientLakeSource,
-        );
-        context.access_session = Some(TableAccessSessionRef {
-            fingerprint: session_fingerprint.to_string(),
-        });
-        context.capability_fingerprint =
-            CapabilityFingerprint(format!("unity:schema.table:{session_fingerprint}"));
-        context
-    }
-
-    #[test]
-    fn table_cache_key_is_stable_without_lakehouse_context() {
-        let url = Url::parse("file:///tmp/table").unwrap();
-
-        assert_eq!(
-            TableCacheKey::new(&url, 7, None, None),
-            TableCacheKey::new(&url, 7, None, None)
-        );
-    }
-
-    #[test]
-    fn table_cache_key_separates_access_sessions() {
-        let url = Url::parse("file:///tmp/table").unwrap();
-        let session_a = lakehouse_context("session-a");
-        let session_b = lakehouse_context("session-b");
-
-        assert_ne!(
-            TableCacheKey::new(&url, 7, Some(&session_a), None),
-            TableCacheKey::new(&url, 7, Some(&session_b), None)
-        );
+        Arc::new(snapshot)
     }
 
     #[tokio::test]
@@ -351,6 +456,7 @@ mod tests {
 
         let leader = cache.get_with(
             &url,
+            "table-a",
             1,
             None,
             || (0, RouteCachePolicy::Ambient),
@@ -366,6 +472,7 @@ mod tests {
 
         let waiter = cache.get_with(
             &url,
+            "table-a",
             1,
             None,
             || (0, RouteCachePolicy::Ambient),
@@ -389,6 +496,7 @@ mod tests {
         let cached = cache
             .get_with(
                 &url,
+                "table-a",
                 1,
                 None,
                 || (0, RouteCachePolicy::Ambient),
@@ -405,6 +513,7 @@ mod tests {
         let bypassed = cache
             .get_with(
                 &url,
+                "table-a",
                 1,
                 None,
                 || (0, RouteCachePolicy::Bypass),
@@ -440,7 +549,7 @@ mod tests {
         let release = Notify::new();
         let release_ref = &release;
 
-        let leader = cache.get_with(&url, 1, None, sample, || async move {
+        let leader = cache.get_with(&url, "table-a", 1, None, sample, || async move {
             loads_ref.fetch_add(1, Ordering::SeqCst);
             release_ref.notified().await;
             Ok(Arc::clone(leader_table_ref))
@@ -449,7 +558,7 @@ mod tests {
         assert!(futures::poll!(&mut leader).is_pending());
         assert_eq!(loads.load(Ordering::SeqCst), 1);
 
-        let waiter = cache.get_with(&url, 1, None, sample, || async move {
+        let waiter = cache.get_with(&url, "table-a", 1, None, sample, || async move {
             loads_ref.fetch_add(1, Ordering::SeqCst);
             Ok(Arc::clone(waiter_table_ref))
         });
@@ -469,7 +578,7 @@ mod tests {
 
         policy_version.store(0, Ordering::SeqCst);
         let reloaded = cache
-            .get_with(&url, 1, None, sample, || async move {
+            .get_with(&url, "table-a", 1, None, sample, || async move {
                 loads_ref.fetch_add(1, Ordering::SeqCst);
                 Ok(Arc::clone(waiter_table_ref))
             })
@@ -489,6 +598,7 @@ mod tests {
         let single_err = cache
             .get_with(
                 &url,
+                "table-a",
                 1,
                 None,
                 || (0, RouteCachePolicy::Ambient),
@@ -515,6 +625,7 @@ mod tests {
         let release_ref = &release;
         let leader = cache.get_with(
             &url,
+            "table-a",
             1,
             None,
             || (0, RouteCachePolicy::Ambient),
@@ -530,6 +641,7 @@ mod tests {
 
         let waiter = cache.get_with(
             &url,
+            "table-a",
             1,
             None,
             || (0, RouteCachePolicy::Ambient),
@@ -578,6 +690,7 @@ mod tests {
 
         let mut leader = Box::pin(cache.get_with(
             &url,
+            "table-a",
             2,
             None,
             || (0, RouteCachePolicy::Ambient),
@@ -592,6 +705,7 @@ mod tests {
 
         let waiter = cache.get_with(
             &url,
+            "table-a",
             2,
             None,
             || (0, RouteCachePolicy::Ambient),

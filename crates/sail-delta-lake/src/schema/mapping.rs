@@ -3,12 +3,24 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use datafusion::arrow::error::ArrowError;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
+use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
     ArrayType, ColumnMappingMode, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField,
     StructType,
 };
+
+const COLUMN_MAPPING_METADATA_PREFIX: &str = "delta.columnMapping.";
+const PARQUET_FIELD_NESTED_IDS_METADATA_KEY: &str = "parquet.field.nested.ids";
+
+pub(crate) fn is_column_mapping_metadata_key(key: &str) -> bool {
+    key.starts_with(COLUMN_MAPPING_METADATA_PREFIX)
+        || key == PARQUET_FIELD_ID_META_KEY
+        || key == ColumnMetadataKey::ParquetFieldId.as_ref()
+        || key == PARQUET_FIELD_NESTED_IDS_METADATA_KEY
+}
 
 fn has_column_mapping_annotations(contains_key: impl Fn(&str) -> bool) -> bool {
     contains_key(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
@@ -55,7 +67,7 @@ pub(crate) fn effective_column_mapping_mode_arrow(
 }
 
 /// Annotate a logical kernel schema with column mapping metadata (id + physicalName)
-/// using a sequential id assignment. Intended only for new table creation (name mode).
+/// using a sequential id assignment. Intended for new table creation (name or id mode).
 pub fn annotate_schema_for_column_mapping(schema: &StructType) -> StructType {
     annotate_schema(schema, new_physical_name)
 }
@@ -78,6 +90,52 @@ fn annotate_schema(schema: &StructType, physical_name: fn(&StructField) -> Strin
     StructType::try_new(annotated_fields).unwrap_or_else(|_| empty_struct_type())
 }
 
+/// Returns the schema retaining only field-level column mapping metadata (`id` and
+/// `physicalName`), used by `create_metadata_matches` when comparing catalog-managed
+/// schemas while ignoring non-column-mapping field metadata.
+pub fn column_mapping_metadata_only(schema: &StructType) -> StructType {
+    retain_field_metadata(schema, &|key| {
+        key == ColumnMetadataKey::ColumnMappingId.as_ref()
+            || key == ColumnMetadataKey::ColumnMappingPhysicalName.as_ref()
+    })
+}
+
+fn retain_field_metadata(schema: &StructType, keep: &dyn Fn(&str) -> bool) -> StructType {
+    fn map_field(field: &StructField, keep: &dyn Fn(&str) -> bool) -> StructField {
+        StructField {
+            name: field.name().clone(),
+            data_type: map_type(field.data_type(), keep),
+            nullable: field.is_nullable(),
+            metadata: field
+                .metadata()
+                .iter()
+                .filter(|(key, _)| keep(key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        }
+    }
+    fn map_type(data_type: &DataType, keep: &dyn Fn(&str) -> bool) -> DataType {
+        match data_type {
+            DataType::Struct(st) => DataType::Struct(Box::new(
+                StructType::try_new(st.fields().map(|field| map_field(field, keep)))
+                    .unwrap_or_else(|_| empty_struct_type()),
+            )),
+            DataType::Array(at) => DataType::Array(Box::new(ArrayType::new(
+                map_type(at.element_type(), keep),
+                at.contains_null(),
+            ))),
+            DataType::Map(mt) => DataType::Map(Box::new(MapType::new(
+                map_type(mt.key_type(), keep),
+                map_type(mt.value_type(), keep),
+                mt.value_contains_null(),
+            ))),
+            other => other.clone(),
+        }
+    }
+    StructType::try_new(schema.fields().map(|field| map_field(field, keep)))
+        .unwrap_or_else(|_| empty_struct_type())
+}
+
 /// Annotate only new fields (compared to `existing`) within `candidate` with
 /// column mapping metadata, starting from `start_id` (inclusive).
 /// Returns the updated schema and the last used id.
@@ -90,11 +148,112 @@ pub fn annotate_new_fields_for_column_mapping(
     let merged = merge_struct(existing, candidate, &counter);
     let last = counter.load(Ordering::Relaxed);
     let last_used = if last > start_id {
-        last - 1
+        last.saturating_sub(1)
     } else {
-        start_id - 1
+        start_id.saturating_sub(1)
     };
     (merged, last_used)
+}
+
+/// Where the column mapping of a table definition starts from.
+pub enum ColumnMappingBase {
+    /// Every column gets a new physical name, and an ID after this one. A new table
+    /// starts after zero.
+    After(i64),
+}
+
+impl ColumnMappingBase {
+    /// Returns the base for a table that replaces the table of the snapshot, which is
+    /// after the column IDs that the table has used, or `None` if the table has no
+    /// column mapping.
+    pub fn replacing(snapshot: &DeltaSnapshot) -> Result<Option<Self>, ArrowError> {
+        if snapshot.effective_column_mapping_mode() == ColumnMappingMode::None {
+            return Ok(None);
+        }
+        let current = StructType::try_from(snapshot.schema())?;
+        let used = snapshot
+            .metadata()
+            .configuration()
+            .get(MAX_COLUMN_ID_KEY)
+            .and_then(|id| id.parse::<i64>().ok())
+            .unwrap_or_default()
+            .max(compute_max_column_id(&current));
+        Ok(Some(Self::After(used)))
+    }
+}
+
+const COLUMN_MAPPING_MODE_KEY: &str = "delta.columnMapping.mode";
+const MAX_COLUMN_ID_KEY: &str = "delta.columnMapping.maxColumnId";
+
+/// Returns the column mapping mode of a table configuration, which is no column mapping
+/// if the configuration has no valid mode.
+pub fn column_mapping_mode(configuration: &HashMap<String, String>) -> ColumnMappingMode {
+    configuration
+        .get(COLUMN_MAPPING_MODE_KEY)
+        .and_then(|mode| ColumnMappingMode::try_from(mode.as_str()).ok())
+        .unwrap_or_default()
+}
+
+/// Resolves logical partition column names to physical names under `mode`.
+pub(crate) fn resolve_physical_partition_columns(
+    schema: &StructType,
+    partition_columns: &[String],
+    mode: ColumnMappingMode,
+) -> datafusion_common::Result<Vec<String>> {
+    partition_columns
+        .iter()
+        .map(|logical_name| {
+            let field = schema.field(logical_name).ok_or_else(|| {
+                datafusion_common::DataFusionError::Plan(format!(
+                    "Partition column '{logical_name}' not found in logical schema"
+                ))
+            })?;
+            Ok(field.physical_name(mode).to_string())
+        })
+        .collect()
+}
+
+/// Assigns the column mapping of a table definition: annotates the schema from the base,
+/// and sets the mode and the maximum column ID in the configuration.
+pub fn assign_column_mapping(
+    schema: &StructType,
+    mode: ColumnMappingMode,
+    base: ColumnMappingBase,
+    configuration: &mut HashMap<String, String>,
+) -> crate::spec::DeltaResult<StructType> {
+    if matches!(mode, ColumnMappingMode::None) {
+        return Err(crate::spec::DeltaError::generic(
+            "Column mapping mode must be 'name' or 'id' to assign column mapping",
+        ));
+    }
+    let ColumnMappingBase::After(used) = base;
+    if used < 0 {
+        return Err(crate::spec::DeltaError::generic(format!(
+            "Column mapping base ID must be non-negative, got {used}"
+        )));
+    }
+    let start_id = used
+        .checked_add(1)
+        .ok_or_else(|| crate::spec::DeltaError::generic("Column mapping ID overflow"))?;
+    let mut field_count: usize = 0;
+    visit_fields(schema, &mut |_| {
+        field_count = field_count.saturating_add(1);
+    });
+    let field_count_i64 = i64::try_from(field_count)
+        .map_err(|_| crate::spec::DeltaError::generic("Column mapping ID overflow"))?;
+    if start_id.checked_add(field_count_i64).is_none() {
+        return Err(crate::spec::DeltaError::generic(
+            "Column mapping ID overflow",
+        ));
+    }
+    let (annotated, max_column_id) =
+        annotate_new_fields_for_column_mapping(&empty_struct_type(), schema, start_id);
+    configuration.insert(
+        COLUMN_MAPPING_MODE_KEY.to_string(),
+        mode.as_ref().to_string(),
+    );
+    configuration.insert(MAX_COLUMN_ID_KEY.to_string(), max_column_id.to_string());
+    Ok(annotated)
 }
 
 fn visit_fields(schema: &StructType, visit: &mut impl FnMut(&StructField)) {
@@ -328,8 +487,7 @@ fn merge_struct(existing: &StructType, candidate: &StructType, counter: &AtomicI
 }
 
 fn empty_struct_type() -> StructType {
-    StructType::try_new(Vec::<StructField>::new())
-        .unwrap_or_else(|_| unreachable!("empty struct type is always valid"))
+    StructType::new_unchecked(Vec::<StructField>::new())
 }
 
 #[cfg(test)]

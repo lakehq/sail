@@ -7997,6 +7997,7 @@ mod tests {
         let create_plan = sail_catalog::lakehouse::LakehouseCreatePlan {
             table: resolved.clone(),
             materialization: sail_catalog::lakehouse::LakehouseCreateMaterialization::None,
+            staged: None,
         };
 
         let mut reload_request = table_read_access_request();

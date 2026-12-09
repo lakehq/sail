@@ -54,6 +54,9 @@ use crate::spec::{
 mod action_fields;
 mod legacy_int96;
 
+pub(crate) use action_fields::coalesce_stats_json_from_stats_parsed;
+pub(crate) use legacy_int96::{legacy_int96_stats_paths, null_legacy_int96_stats_array};
+
 #[derive(Debug, Clone, Copy)]
 struct CheckpointRetentionTimestamps {
     deleted_file_retention_timestamp: i64,

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use sail_common::runtime::HandleExt;
+use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 use tokio::runtime::Handle;
 
@@ -15,11 +16,13 @@ use super::{
 };
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
-    BeginTableAccessRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
+    BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
+    DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, StagedTableReplacement,
-    TableAccessSession, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
+    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
+    TableStorageCredentialsUpdate,
 };
 
 pub struct RuntimeAwareCatalogProvider<P: CatalogProvider> {
@@ -211,6 +214,38 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
+    async fn register_staged_delta_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: RegisterStagedDeltaTableRequest,
+    ) -> CatalogResult<TableStatus> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_commit(move |inner| async move {
+            inner
+                .register_staged_delta_table(&database, &table, request)
+                .await
+        })
+        .await
+    }
+
+    async fn prepare_delta_in_place_replace(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: DeltaInPlaceReplaceRequest,
+    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_write("prepare_delta_in_place_replace", move |inner| async move {
+            inner
+                .prepare_delta_in_place_replace(&database, &table, request)
+                .await
+        })
+        .await
+    }
+
     async fn stage_table_replacement(
         &self,
         database: &Namespace,
@@ -261,6 +296,24 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let table = table.to_string();
         self.run_read("get_lakehouse_table", move |inner| async move {
             inner.get_lakehouse_table(&database, &table, request).await
+        })
+        .await
+    }
+
+    async fn resolve_lakehouse_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        status: &TableStatus,
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<LakehouseResolvedTable> {
+        let database = database.clone();
+        let table = table.to_string();
+        let status = status.clone();
+        self.run_read("resolve_lakehouse_table", move |inner| async move {
+            inner
+                .resolve_lakehouse_table(&database, &table, &status, request)
+                .await
         })
         .await
     }
@@ -339,6 +392,28 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
                 .await
         })
         .await
+    }
+
+    async fn commit_delta_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        commit: DeltaCatalogCommit,
+    ) -> CatalogResult<DeltaCommitOutcome> {
+        let inner = self.inner.clone();
+        let database = database.clone();
+        let table = table.to_string();
+        // The catalog may have ratified the commit of a task that did not finish.
+        self.handle
+            .spawn_detached(
+                async move { inner.commit_delta_table(&database, &table, commit).await },
+            )
+            .await
+            .unwrap_or_else(|e| {
+                Ok(DeltaCommitOutcome::Unknown(format!(
+                    "Failed to execute commit_delta_table: {e}"
+                )))
+            })
     }
 
     async fn get_delta_ratified_commits(

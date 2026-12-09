@@ -88,6 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".sail.plan.ExtendedPhysicalPlanNode.NodeKind.delta_writer",
             ".sail.plan.ExtendedPhysicalPlanNode.NodeKind.file_write_commit",
             ".sail.plan.ExtendedPhysicalPlanNode.NodeKind.staged_file_write_commit",
+            ".sail.plan.DeltaCommitExecNode.staged_create",
         ])
         .build()?;
     ProtoBuilder::new("stream", &["common.proto"]).build()?;

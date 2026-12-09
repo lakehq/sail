@@ -5,8 +5,12 @@
 // SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
+use chrono::DateTime;
+use object_store::ObjectMeta;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
+
+use crate::spec::parse_commit_version;
 
 /// Configuration options for loading Delta table snapshots.
 ///
@@ -15,6 +19,39 @@ use serde::{Deserialize, Serialize};
 pub struct CatalogManagedCommitFile {
     pub version: i64,
     pub file_name: String,
+    /// The size of the file in bytes that the catalog returns, or zero when it is not known.
+    #[serde(default)]
+    pub file_size: i64,
+    /// The modification time of the file in milliseconds since the epoch that the catalog
+    /// returns.
+    #[serde(default)]
+    pub file_modification_timestamp: i64,
+    /// The in-commit timestamp in milliseconds since the epoch that the catalog returns, when
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_commit_timestamp: Option<i64>,
+}
+
+impl CatalogManagedCommitFile {
+    /// Returns the metadata of the file from what the catalog returns, so that the file is not
+    /// looked up in the object store. Returns `None` when the catalog does not return a valid
+    /// size and modification timestamp.
+    pub(crate) fn object_meta(&self) -> Option<ObjectMeta> {
+        let size = u64::try_from(self.file_size)
+            .ok()
+            .filter(|size| *size > 0)?;
+        if self.file_modification_timestamp <= 0 {
+            return None;
+        }
+        let last_modified = DateTime::from_timestamp_millis(self.file_modification_timestamp)?;
+        Some(ObjectMeta {
+            location: catalog_managed_commit_path(&self.file_name),
+            last_modified,
+            size,
+            e_tag: None,
+            version: None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,21 +64,73 @@ impl CatalogManagedCommitSet {
     pub fn latest_replay_version(&self) -> Option<i64> {
         (self.latest_table_version >= 0).then_some(self.latest_table_version)
     }
+
+    /// Returns the catalog-ratified commit metadata for `version` when listed in this commit set.
+    pub(crate) fn commit_file(&self, version: i64) -> Option<&CatalogManagedCommitFile> {
+        self.commits.iter().rev().find(|commit| {
+            commit.version == version
+                && catalog_managed_commit_version(&commit.file_name) == Some(version)
+        })
+    }
+
+    /// Returns the catalog-ratified commit path for `version` when listed in this commit set.
+    pub(crate) fn commit_path(&self, version: i64) -> Option<Path> {
+        self.commit_file(version)
+            .map(|commit| catalog_managed_commit_path(&commit.file_name))
+    }
 }
 
+/// Returns the path of a commit file returned by the catalog. The catalog may return a commit
+/// after it is published, so a published file name (`<version>.json`) is a file of the Delta
+/// log directory, and any other file name is a staged commit.
 pub(crate) fn catalog_managed_commit_path(file_name: &str) -> Path {
     let file_name = file_name.trim_start_matches('/');
-    if let Some(index) = file_name.find("_delta_log/") {
-        Path::from(&file_name[index..])
-    } else if let Some(index) = file_name.find("_staged_commits/") {
-        Path::from(format!("_delta_log/{}", &file_name[index..]))
-    } else if file_name.starts_with("_delta_log/") {
-        Path::from(file_name)
-    } else if file_name.starts_with("_staged_commits/") {
+    if parse_commit_version(file_name).is_some() {
         Path::from(format!("_delta_log/{file_name}"))
+    } else if let Some(tail) = file_name
+        .find("_delta_log/")
+        .and_then(|index| file_name.get(index..))
+    {
+        Path::from(tail)
+    } else if let Some(tail) = file_name
+        .find("_staged_commits/")
+        .and_then(|index| file_name.get(index..))
+    {
+        Path::from(format!("_delta_log/{tail}"))
     } else {
         Path::from(format!("_delta_log/_staged_commits/{file_name}"))
     }
+}
+
+/// Returns the version encoded by a valid catalog-managed commit path:
+/// either a published commit `_delta_log/<20-digit version>.json` or a staged commit
+/// `_delta_log/_staged_commits/<20-digit version>.<token>.json`.
+pub(crate) fn catalog_managed_commit_version(file_name: &str) -> Option<i64> {
+    let path = catalog_managed_commit_path(file_name);
+    let path_str = path.as_ref();
+    if let Some(name) = path_str.strip_prefix("_delta_log/_staged_commits/") {
+        if name.contains('/') {
+            return None;
+        }
+        let stem = name.strip_suffix(".json")?;
+        let (version, token) = stem.split_once('.')?;
+        if version.len() != 20
+            || !version.bytes().all(|b| b.is_ascii_digit())
+            || token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        return version.parse().ok();
+    }
+    if let Some(name) = path_str.strip_prefix("_delta_log/")
+        && !name.contains('/')
+    {
+        return parse_commit_version(name);
+    }
+    None
 }
 
 pub(crate) fn catalog_managed_commit_file_name(file_name: &str) -> String {

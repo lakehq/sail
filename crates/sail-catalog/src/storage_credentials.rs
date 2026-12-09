@@ -18,8 +18,9 @@ use url::Url;
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
-    BeginTableAccessRequest, LakehouseCapability, LakehouseResolvedTable, StagedTableReplacement,
-    TableAccessPurpose, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+    BeginTableAccessRequest, LakehouseCapability, LakehouseCreateMaterialization,
+    LakehouseCreatePlan, LakehouseResolvedTable, StagedTableReplacement, TableAccessPurpose,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
 use crate::provider::{CatalogProvider, Namespace};
@@ -158,6 +159,43 @@ fn classify_credential_fetch(
     }
 }
 
+/// Installs storage credentials planned by [`CatalogManager::plan_lakehouse_create`],
+/// consuming any initial credentials returned on `create_plan.table.initial_credentials`
+/// to avoid an extra catalog round-trip.
+pub async fn install_create_plan_storage_credentials<C: SessionExtensionAccessor + ?Sized>(
+    ctx: &C,
+    table: &[String],
+    create_plan: &mut LakehouseCreatePlan,
+) -> CatalogResult<Option<TableAccessCleanup>> {
+    if matches!(
+        create_plan.materialization,
+        LakehouseCreateMaterialization::None
+    ) && create_plan.staged.is_none()
+    {
+        return Ok(None);
+    }
+    let staging_table_id = create_plan
+        .staged
+        .as_ref()
+        .and_then(|staged| staged.staging_table_id.clone());
+    let update = create_plan.table.initial_credentials.take();
+    let installed = install_execution_storage_credentials_inner(
+        ctx,
+        table,
+        create_plan.table.status.location.as_deref(),
+        &create_plan.table.execution,
+        None,
+        staging_table_id,
+        update,
+    )
+    .await?;
+    Ok(create_plan
+        .staged
+        .is_some()
+        .then(|| installed.map(InstalledTableRoutes::into_cleanup))
+        .flatten())
+}
+
 enum CredentialSource {
     Manager {
         manager: Arc<CatalogManager>,
@@ -234,6 +272,7 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
         location,
         execution,
         session_catalog,
+        None,
         update,
     )
     .await?;
@@ -246,6 +285,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
     location: Option<&str>,
     execution: &LakehouseExecutionContext,
     session_catalog: Option<&Arc<dyn CatalogProvider>>,
+    staging_table_id: Option<String>,
     update: TableStorageCredentialsUpdate,
 ) -> CatalogResult<Option<InstalledTableRoutes>> {
     enum InstallAction {
@@ -309,29 +349,31 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
         return Ok(None);
     };
     let source = Arc::new(source);
-    let make_fetch = |entry_location: String| -> StorageCredentialFetch {
-        let source = Arc::clone(&source);
-        let name = name.clone();
-        Arc::new(move |access: StorageAccess| {
+    let make_fetch =
+        |entry_location: String, entry_staging_id: Option<String>| -> StorageCredentialFetch {
             let source = Arc::clone(&source);
             let name = name.clone();
-            let request = TableStorageCredentialsRequest {
-                location: entry_location.clone(),
-                access,
-            };
-            Box::pin(async move {
-                match source.get_table_storage_credentials(request).await {
-                    Ok(Some(credentials)) => Ok::<TableStorageCredentials, String>(credentials),
-                    Ok(None) => Err(format!(
-                        "the catalog does not issue storage credentials for table {name}"
-                    )),
-                    Err(e) => Err(format!(
-                        "failed to get storage credentials for table {name}: {e}"
-                    )),
-                }
+            Arc::new(move |access: StorageAccess| {
+                let source = Arc::clone(&source);
+                let name = name.clone();
+                let request = TableStorageCredentialsRequest {
+                    location: entry_location.clone(),
+                    access,
+                    staging_table_id: entry_staging_id.clone(),
+                };
+                Box::pin(async move {
+                    match source.get_table_storage_credentials(request).await {
+                        Ok(Some(credentials)) => Ok::<TableStorageCredentials, String>(credentials),
+                        Ok(None) => Err(format!(
+                            "the catalog does not issue storage credentials for table {name}"
+                        )),
+                        Err(e) => Err(format!(
+                            "failed to get storage credentials for table {name}: {e}"
+                        )),
+                    }
+                })
             })
-        })
-    };
+        };
 
     match action {
         InstallAction::Provided(entries) => {
@@ -341,7 +383,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                     let target = storage_route_target(&entry.location, &execution.format)?;
                     match entry.credentials {
                         ScopedStorageCredentials::Vended(credentials) => {
-                            let fetch = make_fetch(entry.location);
+                            let fetch = make_fetch(entry.location, staging_table_id.clone());
                             Some(ScopedRouteInstall::new(target, credentials, fetch))
                         }
                         ScopedStorageCredentials::DefaultStore => {
@@ -385,6 +427,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             let request = TableStorageCredentialsRequest {
                 location: location.to_string(),
                 access: requested_access,
+                staging_table_id: staging_table_id.clone(),
             };
             let initial_result = source.get_table_storage_credentials(request).await;
             match initial_result {
@@ -401,12 +444,13 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                     let read_request = TableStorageCredentialsRequest {
                         location: location.to_string(),
                         access: StorageAccess::Read,
+                        staging_table_id: staging_table_id.clone(),
                     };
                     match classify_credential_fetch(
                         source.get_table_storage_credentials(read_request).await,
                     )? {
                         FetchOutcome::Credentials(read_initial) => {
-                            let fetch = make_fetch(location.to_string());
+                            let fetch = make_fetch(location.to_string(), staging_table_id);
                             let write_reason =
                                 format_not_issued_reason(&name, Some(&write_message));
                             stores.report_refused(&owner, &name, &write_message);
@@ -456,7 +500,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                 }
                 other => match classify_credential_fetch(other)? {
                     FetchOutcome::Credentials(initial) => {
-                        let fetch = make_fetch(location.to_string());
+                        let fetch = make_fetch(location.to_string(), staging_table_id);
                         let generation = stores
                             .install_all(
                                 &owner,
@@ -569,6 +613,7 @@ pub async fn install_replacement_storage_credentials<C: SessionExtensionAccessor
         table,
         Some(&staged.replacement.location),
         execution,
+        None,
         None,
         update,
     )
@@ -981,6 +1026,7 @@ mod tests {
                     TableStorageCredentialsRequest {
                         location: LOCATION.to_string(),
                         access: StorageAccess::Read,
+                        staging_table_id: None,
                     },
                 )
                 .await

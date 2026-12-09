@@ -39,7 +39,6 @@ use object_store::ObjectStoreExt;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::array::record_batch::cast_array_recursively;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::datasource::{
     MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode, RowLevelOperationType,
 };
@@ -305,7 +304,6 @@ pub struct DeltaWriterExec {
     table_exists: bool,
     sink_schema: SchemaRef,
     write_context: DeltaWriteContext,
-    lakehouse_table: Option<LakehouseExecutionContext>,
     metrics: ExecutionPlanMetricsSet,
     cache: Arc<PlanProperties>,
 }
@@ -333,7 +331,6 @@ impl DeltaWriterExec {
         table_exists: bool,
         sink_schema: SchemaRef,
         write_context: DeltaWriteContext,
-        lakehouse_table: Option<LakehouseExecutionContext>,
     ) -> Result<Self> {
         let schema = delta_action_schema()?;
         let output_partitions = input.output_partitioning().partition_count().max(1);
@@ -350,7 +347,6 @@ impl DeltaWriterExec {
             table_exists,
             sink_schema,
             write_context,
-            lakehouse_table,
             metrics: ExecutionPlanMetricsSet::new(),
             cache,
         })
@@ -399,16 +395,6 @@ impl DeltaWriterExec {
 
     pub fn write_context(&self) -> &DeltaWriteContext {
         &self.write_context
-    }
-
-    pub fn catalog_table(&self) -> Option<&[String]> {
-        self.lakehouse_table
-            .as_ref()
-            .map(LakehouseExecutionContext::catalog_table)
-    }
-
-    pub fn lakehouse_table(&self) -> Option<&LakehouseExecutionContext> {
-        self.lakehouse_table.as_ref()
     }
 
     fn protocol_supports_variant_shredding(protocol: &Protocol) -> bool {
@@ -559,12 +545,12 @@ impl ExecutionPlan for DeltaWriterExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if children.len() != 1 {
+        let [child] = children.as_slice() else {
             return internal_err!("DeltaWriterExec requires exactly one child");
-        }
+        };
 
         let mut writer = Self::new(
-            Arc::clone(&children[0]),
+            Arc::clone(child),
             self.table_url.clone(),
             self.options.clone(),
             self.metadata_configuration.clone(),
@@ -573,7 +559,6 @@ impl ExecutionPlan for DeltaWriterExec {
             self.table_exists,
             self.sink_schema.clone(),
             self.write_context.clone(),
-            self.lakehouse_table.clone(),
         )?;
         writer.input_ordering = self.input_ordering.clone();
         Ok(Arc::new(writer))

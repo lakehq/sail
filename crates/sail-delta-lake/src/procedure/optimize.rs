@@ -183,6 +183,7 @@ pub(crate) async fn plan(
         &PhysicalSinkMode::Append,
         true,
         &schema,
+        None,
         Some(operation.clone()),
         None,
     )?;
@@ -237,6 +238,7 @@ pub(crate) async fn plan(
         DeltaScanByAddsExec::new(
             files,
             snapshot.table_url().clone(),
+            snapshot.metadata().id().to_string(),
             snapshot.version(),
             schema.clone(),
             schema.clone(),
@@ -244,8 +246,7 @@ pub(crate) async fn plan(
             None,
             None,
             None,
-            node.lakehouse_table.clone(),
-            None,
+            snapshot.load_config().catalog_managed_commits.clone(),
         )
         .preserve_file_groups(),
     );
@@ -259,7 +260,6 @@ pub(crate) async fn plan(
         true,
         schema,
         write_context,
-        node.lakehouse_table.clone(),
     )?);
     let input = Arc::new(DeltaOptimizeRewriteExec::try_new(writer, assignments)?);
     DeltaMaintenanceExec::try_new(node.call.clone(), node.options.clone(), filter)?

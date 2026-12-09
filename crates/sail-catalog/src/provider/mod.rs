@@ -10,16 +10,19 @@ use datafusion::arrow::datatypes::SchemaRef;
 pub use namespace::*;
 pub use options::*;
 pub use runtime::*;
+use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
-    BeginTableAccessRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
+    BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
+    DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, StagedTableReplacement,
-    TableAccessSession, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
-    plan_lakehouse_create_from_requirement, resolve_lakehouse_table_status,
+    LakehouseScanPlanningResponse, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
+    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
+    TableStorageCredentialsUpdate, plan_lakehouse_create_from_requirement,
+    resolve_lakehouse_table_status,
 };
 
 /// Storage publication performed only after the catalog has reserved and prevalidated the
@@ -140,6 +143,35 @@ pub trait CatalogProvider: Send + Sync {
         ))
     }
 
+    /// Registers a catalog-staged Delta table after version 0 has been committed at its
+    /// staging location.
+    async fn register_staged_delta_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: RegisterStagedDeltaTableRequest,
+    ) -> CatalogResult<TableStatus> {
+        let _ = (database, table, request);
+        Err(CatalogError::NotSupported(
+            "staged Delta table registration".to_string(),
+        ))
+    }
+
+    /// Validates and prepares an in-place Delta table replacement that keeps the existing
+    /// catalog entry and storage location.
+    ///
+    /// Returns `Ok(None)` when this catalog does not support in-place Delta replacement
+    /// or when the target table does not yet exist for `CREATE OR REPLACE`.
+    async fn prepare_delta_in_place_replace(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: DeltaInPlaceReplaceRequest,
+    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
+        let _ = (database, table, request);
+        Ok(None)
+    }
+
     /// Stage a table replacement without changing visible catalog or storage state.
     ///
     /// Returns `Ok(None)` when this catalog does not support staged replacement.
@@ -193,14 +225,29 @@ pub trait CatalogProvider: Send + Sync {
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
         let status = self.get_table(database, table).await?;
-        let resolved = resolve_lakehouse_table_status(
+        let resolved = self
+            .resolve_lakehouse_table(database, table, &status, request)
+            .await?;
+        Ok((status, resolved))
+    }
+
+    /// Returns the lakehouse resolution of a table whose status the catalog returned.
+    /// A provider asks the catalog here for what the table status does not tell.
+    async fn resolve_lakehouse_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        status: &TableStatus,
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<LakehouseResolvedTable> {
+        let _ = (database, table);
+        Ok(resolve_lakehouse_table_status(
             self.get_name(),
             request.catalog_table,
-            &status,
+            status,
             request.operation,
             &self.lakehouse_capabilities(),
-        );
-        Ok((status, resolved))
+        ))
     }
 
     async fn plan_lakehouse_create(
@@ -266,6 +313,19 @@ pub trait CatalogProvider: Send + Sync {
         let _ = (database, table, request);
         Err(CatalogError::UnsupportedCapability(
             "lakehouse table commits".to_string(),
+        ))
+    }
+
+    /// Commits a staged commit of a catalog-managed Delta table to the catalog.
+    async fn commit_delta_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        commit: DeltaCatalogCommit,
+    ) -> CatalogResult<DeltaCommitOutcome> {
+        let _ = (database, table, commit);
+        Err(CatalogError::UnsupportedCapability(
+            "Delta table commits".to_string(),
         ))
     }
 

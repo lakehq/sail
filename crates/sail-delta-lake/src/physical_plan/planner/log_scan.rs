@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::catalog::Session;
+use datafusion::common::parquet_config::DFTimeUnit;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::config::TableParquetOptions;
 use datafusion::datasource::file_format::ensure_unique_field_names;
@@ -27,13 +28,17 @@ use datafusion_common::extensions::Extensions;
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use parquet::file::metadata::PageIndexPolicy;
+use parquet::schema::types::Type as ParquetType;
 use sail_cache::scope::{ScopedParquetFileReaderFactory, fetch_scoped_parquet_metadata};
 use sail_common_datafusion::scan::with_parquet_options;
 use sail_common_datafusion::schema::{clear_metadata, mark_partially_present_fields_nullable};
 
 use super::context::PlannerContext;
+use crate::checkpoint::legacy_int96_stats_paths;
 use crate::datasource::create_object_store_url;
 use crate::physical_plan::COL_LOG_VERSION;
+use crate::spec::fields::{FIELD_NAME_PATH, FIELD_NAME_STATS, FIELD_NAME_STATS_PARSED};
 use crate::spec::{
     CheckpointActionRow, delta_log_file_path, is_json_checkpoint_filename, parse_version_prefix,
 };
@@ -116,6 +121,9 @@ pub struct LogScanOptions {
     pub projection: Option<Vec<String>>,
     /// Optional pushdown predicate for checkpoint parquet scans.
     pub parquet_predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// Whether the caller needs stats JSON and therefore may require `add.stats_parsed` fallback
+    /// inspection on Parquet checkpoint and sidecar footers.
+    pub inspect_stats_parsed: bool,
 }
 
 fn parse_log_version_prefix(filename: &str) -> Option<u64> {
@@ -154,6 +162,9 @@ async fn head_many(
         .await
 }
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/metadata.rs#L450-L509
 fn promote_rle_to_dictionary_schema(metadata: &ParquetMetaData, schema: Schema) -> Schema {
     let schema_descr = metadata.file_metadata().schema_descr();
     let dict_cols: HashSet<String> = metadata
@@ -207,25 +218,33 @@ fn promote_rle_to_dictionary_schema(metadata: &ParquetMetaData, schema: Schema) 
         .collect();
     Schema::new_with_metadata(promoted, schema.metadata().clone())
 }
+// SPDX-SnippetEnd
 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/bdd86f1da39949d09e915ca46c95f32a253689db/datafusion/datasource-parquet/src/file_format.rs#L451-L549
-/// Infers the merged schema of Parquet checkpoint files, reading the footers through the given
-/// file metadata cache scoped to `object_store_url` and `state`.
+// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-parquet/src/metadata.rs#L435-L448
+/// Infers the merged schema of Parquet checkpoint files and optionally inspects `add.stats_parsed`
+/// fallback requirements in a single footer pass through the file metadata cache scoped to
+/// `object_store_url` and `state`.
 ///
 /// This mirrors `ParquetFormat::infer_schema()` at the DataFusion commit credited above, with the
-/// default format options except the session's metadata size hint. It reads the footers through
-/// [`fetch_scoped_parquet_metadata`] instead of the runtime's unscoped file metadata cache.
+/// default format options except the session's metadata size hint and coercing INT96 timestamps to
+/// microseconds (matching `checkpoint/mod.rs` so far-dated Spark stats do not overflow nanoseconds).
+/// It reads each footer once through [`fetch_scoped_parquet_metadata`] instead of the runtime's
+/// unscoped file metadata cache, skipping page indexes when no Parquet pushdown predicate is set.
 async fn infer_parquet_checkpoint_schema(
     state: &dyn Session,
     store: &Arc<dyn ObjectStore>,
     object_store_url: &ObjectStoreUrl,
     file_metadata_cache: &Arc<FileMetadataCache>,
     objects: &[ObjectMeta],
-) -> Result<SchemaRef> {
+    inspect_stats_parsed: bool,
+    page_index_policy: Option<PageIndexPolicy>,
+) -> Result<(SchemaRef, ParquetCheckpointStatsInfo)> {
     let format = ParquetFormat::default()
-        .with_metadata_size_hint(state.config_options().execution.parquet.metadata_size_hint);
+        .with_metadata_size_hint(state.config_options().execution.parquet.metadata_size_hint)
+        .with_coerce_int96(Some(DFTimeUnit::Microsecond));
     let coerce_int96 = format.coerce_int96().map(Into::into);
     let coerce_int96_tz = format
         .options()
@@ -236,7 +255,7 @@ async fn infer_parquet_checkpoint_schema(
     let metadata_size_hint = format.metadata_size_hint();
     let enable_rle_to_dictionary = format.options().global.enable_rle_to_dictionary;
 
-    let mut schemas: Vec<_> = futures::stream::iter(objects)
+    let per_file: Vec<_> = futures::stream::iter(objects)
         .map(|object| {
             let coerce_int96_tz = coerce_int96_tz.clone();
             async move {
@@ -247,7 +266,7 @@ async fn infer_parquet_checkpoint_schema(
                     file_metadata_cache.as_ref(),
                     object,
                     metadata_size_hint,
-                    None,
+                    page_index_policy,
                     None,
                 )
                 .await?;
@@ -269,7 +288,24 @@ async fn infer_parquet_checkpoint_schema(
                 } else {
                     schema
                 };
-                Ok::<_, DataFusionError>((object.location.clone(), schema))
+                let (needs_fallback, legacy_paths) = if inspect_stats_parsed {
+                    let needs_fallback =
+                        parquet_file_needs_stats_parsed_fallback(metadata.as_ref());
+                    let legacy_paths = if needs_fallback {
+                        legacy_int96_stats_paths(metadata.as_ref())
+                    } else {
+                        Vec::new()
+                    };
+                    (needs_fallback, legacy_paths)
+                } else {
+                    (false, Vec::new())
+                };
+                Ok::<_, DataFusionError>((
+                    object.location.clone(),
+                    schema,
+                    needs_fallback,
+                    legacy_paths,
+                ))
             }
         })
         .boxed() // Workaround https://github.com/rust-lang/rust/issues/64552
@@ -283,6 +319,15 @@ async fn infer_parquet_checkpoint_schema(
         )
         .try_collect()
         .await?;
+
+    let mut needs_stats_parsed_fallback = false;
+    let mut legacy_paths = BTreeSet::new();
+    let mut schemas = Vec::with_capacity(per_file.len());
+    for (location, schema, file_needs_fallback, file_legacy_paths) in per_file {
+        needs_stats_parsed_fallback |= file_needs_fallback;
+        legacy_paths.extend(file_legacy_paths);
+        schemas.push((location, schema));
+    }
 
     // Schema inference adds fields based the order they are seen
     // which depends on the order the files are processed. For some
@@ -330,9 +375,88 @@ async fn infer_parquet_checkpoint_schema(
         schema
     };
 
-    Ok(Arc::new(schema))
+    Ok((
+        Arc::new(schema),
+        ParquetCheckpointStatsInfo {
+            needs_stats_parsed_fallback,
+            legacy_int96_stats_paths: legacy_paths.into_iter().collect(),
+        },
+    ))
 }
 // SPDX-SnippetEnd
+
+#[derive(Default)]
+struct ParquetCheckpointStatsInfo {
+    needs_stats_parsed_fallback: bool,
+    legacy_int96_stats_paths: Vec<Vec<String>>,
+}
+
+fn schema_has_add_stats_parsed(metadata: &ParquetMetaData) -> bool {
+    let ParquetType::GroupType { fields, .. } =
+        metadata.file_metadata().schema_descr().root_schema()
+    else {
+        return false;
+    };
+    fields.iter().any(|field| {
+        field.name() == "add"
+            && matches!(
+                field.as_ref(),
+                ParquetType::GroupType { fields, .. }
+                    if fields
+                        .iter()
+                        .any(|child| child.name() == FIELD_NAME_STATS_PARSED)
+            )
+    })
+}
+
+/// Returns `true` if a Parquet checkpoint or sidecar file may contain an `add` row whose
+/// `add.stats` JSON string is null while `add.stats_parsed` is present.
+///
+/// Conservatively returns `true` whenever `add.stats_parsed` is present in the file schema and
+/// Parquet row-group null-count statistics cannot prove every `add` row has non-null `add.stats`.
+fn parquet_file_needs_stats_parsed_fallback(metadata: &ParquetMetaData) -> bool {
+    if !schema_has_add_stats_parsed(metadata) {
+        return false;
+    }
+    let columns = metadata.file_metadata().schema_descr().columns();
+    let path_idx = columns
+        .iter()
+        .position(|column| column.path().parts() == ["add", FIELD_NAME_PATH]);
+    let stats_idx = columns
+        .iter()
+        .position(|column| column.path().parts() == ["add", FIELD_NAME_STATS]);
+    let (Some(path_idx), Some(stats_idx)) = (path_idx, stats_idx) else {
+        return true;
+    };
+    for row_group in metadata.row_groups() {
+        if row_group.num_rows() <= 0 {
+            continue;
+        }
+        let Some(stats_nulls) = row_group
+            .columns()
+            .get(stats_idx)
+            .and_then(|column| column.statistics())
+            .and_then(|stats| stats.null_count_opt())
+        else {
+            return true;
+        };
+        if stats_nulls == 0 {
+            continue;
+        }
+        let Some(path_nulls) = row_group
+            .columns()
+            .get(path_idx)
+            .and_then(|column| column.statistics())
+            .and_then(|stats| stats.null_count_opt())
+        else {
+            return true;
+        };
+        if stats_nulls != path_nulls {
+            return true;
+        }
+    }
+    false
+}
 
 fn to_partitioned_files(metas: Vec<ObjectMeta>) -> Result<Vec<PartitionedFile>> {
     metas
@@ -447,18 +571,22 @@ fn build_json_log_scan(
     Ok(Some(DataSourceExec::from_data_source(config)))
 }
 
-pub async fn build_delta_log_datasource_scans_with_options(
+pub(super) struct DeltaLogDatasourceScans {
+    pub checkpoint_scan: Option<Arc<dyn ExecutionPlan>>,
+    pub commit_scan: Option<Arc<dyn ExecutionPlan>>,
+    pub checkpoint_files: Vec<String>,
+    pub commit_files: Vec<String>,
+    pub needs_stats_parsed_fallback: bool,
+    pub legacy_int96_stats_paths: Vec<Vec<String>>,
+}
+
+pub(super) async fn build_delta_log_datasource_scans_with_options(
     ctx: &PlannerContext<'_>,
     checkpoint_files: Vec<String>,
     commit_files: Vec<String>,
     sidecar_files: Vec<String>,
     options: LogScanOptions,
-) -> Result<(
-    Option<Arc<dyn ExecutionPlan>>,
-    Option<Arc<dyn ExecutionPlan>>,
-    Vec<String>,
-    Vec<String>,
-)> {
+) -> Result<DeltaLogDatasourceScans> {
     let store = ctx.object_store()?;
     let log_store = ctx.log_store()?;
     let object_store_url = create_object_store_url(&log_store.config().location).map_err(|e| {
@@ -507,19 +635,36 @@ pub async fn build_delta_log_datasource_scans_with_options(
         .chain(sidecar_metas.iter())
         .cloned()
         .collect();
-    let parquet_schema = if all_parquet_metas.is_empty() {
-        None
+    let metadata_size_hint = ctx
+        .session()
+        .config_options()
+        .execution
+        .parquet
+        .metadata_size_hint;
+    let page_index_policy = options
+        .parquet_predicate
+        .is_none()
+        .then_some(PageIndexPolicy::Skip);
+    let (
+        parquet_schema,
+        ParquetCheckpointStatsInfo {
+            needs_stats_parsed_fallback,
+            legacy_int96_stats_paths,
+        },
+    ) = if all_parquet_metas.is_empty() {
+        (None, ParquetCheckpointStatsInfo::default())
     } else {
-        Some(
-            infer_parquet_checkpoint_schema(
-                ctx.session(),
-                &store,
-                &object_store_url,
-                &metadata_cache,
-                &all_parquet_metas,
-            )
-            .await?,
+        let (schema, stats_info) = infer_parquet_checkpoint_schema(
+            ctx.session(),
+            &store,
+            &object_store_url,
+            &metadata_cache,
+            &all_parquet_metas,
+            options.inspect_stats_parsed,
+            page_index_policy,
         )
+        .await?;
+        (Some(schema), stats_info)
     };
     let has_json_files = !json_checkpoint_metas.is_empty() || !commit_metas.is_empty();
 
@@ -576,14 +721,12 @@ pub async fn build_delta_log_datasource_scans_with_options(
         .build();
 
     let parquet_checkpoint_scan: Option<Arc<dyn ExecutionPlan>> = {
-        // Keep the hint in the options so that it survives encoding for workers.
+        // Keep the hint and INT96 coercion in the options so that they survive encoding for
+        // workers. Spark writes checkpoint stats timestamps as INT96 by default; reading them as
+        // microseconds (matching `checkpoint/mod.rs`) avoids nanosecond overflow outside ~1677-2262.
         let mut parquet_options = TableParquetOptions::default();
-        parquet_options.global.metadata_size_hint = ctx
-            .session()
-            .config_options()
-            .execution
-            .parquet
-            .metadata_size_hint;
+        parquet_options.global.metadata_size_hint = metadata_size_hint;
+        parquet_options.global.coerce_int96 = Some(DFTimeUnit::Microsecond);
         let mut source =
             with_parquet_options(ParquetSource::new(table_schema.clone()), parquet_options)
                 .with_parquet_file_reader_factory(Arc::new(ScopedParquetFileReaderFactory::new(
@@ -637,7 +780,14 @@ pub async fn build_delta_log_datasource_scans_with_options(
         projection_indices,
     )?;
 
-    Ok((checkpoint_scan, commit_scan, checkpoint_files, commit_files))
+    Ok(DeltaLogDatasourceScans {
+        checkpoint_scan,
+        commit_scan,
+        checkpoint_files,
+        commit_files,
+        needs_stats_parsed_fallback,
+        legacy_int96_stats_paths,
+    })
 }
 
 #[expect(dead_code)]
@@ -647,15 +797,20 @@ pub async fn build_delta_log_datasource_union_with_options(
     commit_files: Vec<String>,
     options: LogScanOptions,
 ) -> Result<(Arc<dyn ExecutionPlan>, Vec<String>, Vec<String>)> {
-    let (checkpoint_scan, commit_scan, checkpoint_files, commit_files) =
-        build_delta_log_datasource_scans_with_options(
-            ctx,
-            checkpoint_files,
-            commit_files,
-            vec![],
-            options,
-        )
-        .await?;
+    let DeltaLogDatasourceScans {
+        checkpoint_scan,
+        commit_scan,
+        checkpoint_files,
+        commit_files,
+        ..
+    } = build_delta_log_datasource_scans_with_options(
+        ctx,
+        checkpoint_files,
+        commit_files,
+        vec![],
+        options,
+    )
+    .await?;
 
     let mut inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
     if let Some(cp) = checkpoint_scan {
@@ -734,7 +889,7 @@ mod tests {
 
         let ctx = SessionContext::new();
         let state = ctx.state();
-        // DataFusion 55.2 gives the same schema here as the DataFusion commit credited above, since
+        // DataFusion 56.0 gives the same schema here as the DataFusion commit credited above, since
         // the files have no extension type metadata and every field is nullable.
         let expected = ParquetFormat::default()
             .infer_schema(&state, &store, &objects)
@@ -743,8 +898,16 @@ mod tests {
         let shared =
             CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
         let url = ObjectStoreUrl::parse("memory://")?;
-        let actual =
-            infer_parquet_checkpoint_schema(&state, &store, &url, &shared, &objects).await?;
+        let (actual, _) = infer_parquet_checkpoint_schema(
+            &state,
+            &store,
+            &url,
+            &shared,
+            &objects,
+            false,
+            Some(PageIndexPolicy::Skip),
+        )
+        .await?;
 
         assert_eq!(actual, expected);
         for object in &objects {

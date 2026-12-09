@@ -517,4 +517,102 @@ components:
         );
         assert!(generated.contains("pub plan_tasks:"), "{generated}");
     }
+
+    #[test]
+    fn open_enums_validation_rejects_unknown_excluded_unreachable_and_unknown_collision() {
+        let yaml = r#"
+openapi: 3.0.0
+info:
+  title: Test
+  version: "1.0"
+paths:
+  /v1/status:
+    get:
+      operationId: getStatus
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Status'
+  /v1/colliding:
+    get:
+      operationId: getColliding
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollidingStatus'
+components:
+  schemas:
+    Status:
+      type: string
+      enum:
+        - ACTIVE
+        - INACTIVE
+    CollidingStatus:
+      type: string
+      enum:
+        - ACTIVE
+        - UNKNOWN
+    OrphanEnum:
+      type: string
+      enum:
+        - FOO
+"#;
+        let openapi: OpenApi = serde_yaml::from_str(yaml).unwrap();
+
+        let ok = generate(
+            yaml,
+            OpenApiConfig {
+                open_enums: ["Status".to_owned()].into_iter().collect(),
+                ..test_config()
+            },
+        );
+        assert!(ok.contains("#[serde(untagged)]"), "{ok}");
+        assert!(ok.contains("Unknown(String)"), "{ok}");
+
+        let assert_invalid = |config: OpenApiConfig, expected: &str| {
+            let err = OpenApiGenerator::new(&openapi, config)
+                .generate_client()
+                .unwrap_err();
+            assert!(
+                matches!(err, BuildError::InvalidInput(ref msg) if msg.contains(expected)),
+                "expected InvalidInput containing `{expected}`, got {err:?}"
+            );
+        };
+
+        assert_invalid(
+            OpenApiConfig {
+                open_enums: ["DoesNotExist".to_owned()].into_iter().collect(),
+                ..test_config()
+            },
+            "unknown open enum schema",
+        );
+        assert_invalid(
+            OpenApiConfig {
+                excluded_schemas: ["Status".to_owned()].into_iter().collect(),
+                open_enums: ["Status".to_owned()].into_iter().collect(),
+                ..test_config()
+            },
+            "cannot also be excluded",
+        );
+        assert_invalid(
+            OpenApiConfig {
+                open_enums: ["OrphanEnum".to_owned()].into_iter().collect(),
+                ..test_config()
+            },
+            "not reachable",
+        );
+        assert_invalid(
+            OpenApiConfig {
+                open_enums: ["CollidingStatus".to_owned()].into_iter().collect(),
+                ..test_config()
+            },
+            "already defines an `Unknown` variant",
+        );
+    }
 }

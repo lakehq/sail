@@ -25,20 +25,24 @@ use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use url::Url;
 
 use super::context::PlannerContext;
-use super::log_scan::{LogScanOptions, build_delta_log_datasource_scans_with_options};
+use super::log_scan::{
+    DeltaLogDatasourceScans, LogScanOptions, build_delta_log_datasource_scans_with_options,
+};
 use super::log_segment::{LogSegmentFiles, LogSegmentResolveOptions, resolve_log_segment_files};
 use crate::datasource::{
     COMMIT_TIMESTAMP_COLUMN, COMMIT_VERSION_COLUMN, PATH_COLUMN, simplify_expr,
 };
 use crate::options::DeltaLogReplayStrategy;
 use crate::physical_plan::{
-    COL_LOG_IS_REMOVE, COL_LOG_VERSION, COL_REPLAY_PATH, DeltaCommitExec, DeltaLogReplayExec,
-    DeltaPathKey, DeltaWriterExec, DeltaWriterExecOptions, create_projection, create_sort,
+    COL_LOG_IS_REMOVE, COL_LOG_STATS_PARSED, COL_LOG_VERSION, COL_REPLAY_PATH, DeltaCommitExec,
+    DeltaLogReplayExec, DeltaPathKey, DeltaWriterExec, DeltaWriterExecOptions, create_projection,
+    create_sort,
 };
 use crate::schema::PhysicalPartitionColumn;
 use crate::spec::fields::{
     DV_FIELD_OFFSET, DV_FIELD_PATH_OR_INLINE_DV, DV_FIELD_STORAGE_TYPE, FIELD_NAME_DELETION_VECTOR,
     FIELD_NAME_MODIFICATION_TIME, FIELD_NAME_PATH, FIELD_NAME_SIZE, FIELD_NAME_STATS,
+    FIELD_NAME_STATS_PARSED,
 };
 use crate::table::DeltaSnapshot;
 
@@ -326,7 +330,6 @@ pub fn build_standard_write_layers(
         ctx.table_exists(),
         writer_schema,
         write_context.clone(),
-        ctx.lakehouse_table().cloned(),
     )?);
 
     // DeltaCommitExec is single-partition; gather writer partitions first.
@@ -344,7 +347,8 @@ pub fn build_standard_write_layers(
             write_context.commit_context.clone(),
             ctx.lakehouse_table().cloned(),
         )
-        .with_output(ctx.config().output),
+        .with_output(ctx.config().output)
+        .with_staged_create(ctx.config().staged_create.clone()),
     ))
 }
 
@@ -453,16 +457,23 @@ async fn build_log_replay_pipeline_with_files(
     let log_scan_options = LogScanOptions {
         projection: Some(vec!["add".to_string(), "remove".to_string()]),
         parquet_predicate: options.parquet_predicate,
+        inspect_stats_parsed: options.include_stats_json,
     };
-    let (checkpoint_scan_opt, commit_scan_opt, checkpoint_files, commit_files) =
-        build_delta_log_datasource_scans_with_options(
-            ctx,
-            log_segment_files.checkpoint_files,
-            log_segment_files.commit_files,
-            log_segment_files.sidecar_files,
-            log_scan_options,
-        )
-        .await?;
+    let DeltaLogDatasourceScans {
+        checkpoint_scan: checkpoint_scan_opt,
+        commit_scan: commit_scan_opt,
+        checkpoint_files,
+        commit_files,
+        needs_stats_parsed_fallback,
+        legacy_int96_stats_paths,
+    } = build_delta_log_datasource_scans_with_options(
+        ctx,
+        log_segment_files.checkpoint_files,
+        log_segment_files.commit_files,
+        log_segment_files.sidecar_files,
+        log_scan_options,
+    )
+    .await?;
 
     // Projection#1: build a compact log scan schema for streaming replay.
     //
@@ -602,9 +613,11 @@ async fn build_log_replay_pipeline_with_files(
         "partition_values"
     };
     let stats_field = if has_add_field(FIELD_NAME_STATS) {
-        FIELD_NAME_STATS
+        Some(FIELD_NAME_STATS)
+    } else if has_add_field("stats_json") {
+        Some("stats_json")
     } else {
-        "stats_json"
+        None
     };
     let add_field_name = |names: &[&'static str]| -> Option<&'static str> {
         names.iter().copied().find(|name| has_add_field(name))
@@ -637,12 +650,38 @@ async fn build_log_replay_pipeline_with_files(
     )))?;
 
     let stats_expr = if options.include_stats_json {
+        let raw_stats = match stats_field {
+            Some(field) => guard_add(get_add_field(field)),
+            None => lit_utf8_null(),
+        };
         Some(simplify(Expr::Cast(Cast::new(
-            Box::new(guard_add(get_add_field(stats_field))),
+            Box::new(raw_stats),
             DataType::Utf8,
         )))?)
     } else {
         None
+    };
+    let (stats_parsed_expr, relative_legacy_int96_paths) = if options.include_stats_json
+        && needs_stats_parsed_fallback
+        && has_add_field(FIELD_NAME_STATS_PARSED)
+    {
+        let relative_paths: Vec<Vec<String>> = legacy_int96_stats_paths
+            .into_iter()
+            .filter_map(|path| match path.as_slice() {
+                [add, stats, rest @ ..]
+                    if add == "add" && stats == FIELD_NAME_STATS_PARSED && !rest.is_empty() =>
+                {
+                    Some(rest.to_vec())
+                }
+                _ => None,
+            })
+            .collect();
+        (
+            Some(simplify(guard_add(get_add_field(FIELD_NAME_STATS_PARSED)))?),
+            relative_paths,
+        )
+    } else {
+        (None, Vec::new())
     };
 
     let part_values = guard_add(get_add_field(part_values_field));
@@ -741,7 +780,10 @@ async fn build_log_replay_pipeline_with_files(
         final_proj.push((dv_expr, "deletionVector".to_string()));
     }
 
-    // Replay key columns (consumed by replay; stripped from replay output schema).
+    // Replay key and internal columns (consumed by replay; stripped from replay output schema).
+    if let Some(stats_parsed_expr) = stats_parsed_expr {
+        final_proj.push((stats_parsed_expr, COL_LOG_STATS_PARSED.to_string()));
+    }
     final_proj.push((Arc::clone(&replay_path), COL_REPLAY_PATH.to_string()));
     final_proj.push((is_remove, COL_LOG_IS_REMOVE.to_string()));
     final_proj.push((
@@ -787,13 +829,10 @@ async fn build_log_replay_pipeline_with_files(
                 _ => UnionExec::try_new(scans)?,
             };
             let input = build_branch(scan)?;
-            Arc::new(DeltaLogReplayExec::new(
-                input,
-                table_url,
-                version,
-                checkpoint_files,
-                commit_files,
-            ))
+            Arc::new(
+                DeltaLogReplayExec::new(input, table_url, version, checkpoint_files, commit_files)
+                    .with_legacy_int96_stats_paths(relative_legacy_int96_paths),
+            )
         }
         ReplayPipelineMode::Hash => {
             let checkpoint_scan =
@@ -802,26 +841,32 @@ async fn build_log_replay_pipeline_with_files(
                 commit_scan_opt.unwrap_or_else(|| empty_scan(Arc::clone(&input_schema)));
             let checkpoint = build_branch(checkpoint_scan)?;
             let commits = build_branch(commit_scan)?;
-            Arc::new(DeltaLogReplayExec::try_new_hash(
-                checkpoint,
-                commits,
-                table_url,
-                version,
-                checkpoint_files,
-                commit_files,
-            )?)
+            Arc::new(
+                DeltaLogReplayExec::try_new_hash(
+                    checkpoint,
+                    commits,
+                    table_url,
+                    version,
+                    checkpoint_files,
+                    commit_files,
+                )?
+                .with_legacy_int96_stats_paths(relative_legacy_int96_paths),
+            )
         }
         ReplayPipelineMode::HashCommits => {
             let commit_scan =
                 commit_scan_opt.unwrap_or_else(|| empty_scan(Arc::clone(&input_schema)));
             let commits = build_branch(commit_scan)?;
-            Arc::new(DeltaLogReplayExec::new_hash_commits(
-                commits,
-                table_url,
-                version,
-                checkpoint_files,
-                commit_files,
-            ))
+            Arc::new(
+                DeltaLogReplayExec::new_hash_commits(
+                    commits,
+                    table_url,
+                    version,
+                    checkpoint_files,
+                    commit_files,
+                )
+                .with_legacy_int96_stats_paths(relative_legacy_int96_paths),
+            )
         }
     };
 

@@ -149,25 +149,25 @@ impl WinningCommitSummary {
 
         let commit_log_bytes = log_store.read_commit_entry(winning_commit_version).await?;
         match commit_log_bytes {
-            Some(bytes) => {
-                let actions = get_actions(winning_commit_version, &bytes)?
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                let commit_info = actions
-                    .iter()
-                    .find(|action| matches!(action, Action::CommitInfo(_)))
-                    .map(|action| match action {
-                        Action::CommitInfo(info) => info.clone(),
-                        _ => unreachable!(),
-                    });
-
-                Ok(Self {
-                    actions,
-                    commit_info,
-                })
-            }
+            Some(bytes) => Self::try_from_bytes(winning_commit_version, &bytes),
             None => Err(DeltaError::MissingVersion),
         }
+    }
+
+    /// Creates the summary from the content of the commit file of the winning commit.
+    pub fn try_from_bytes(winning_commit_version: i64, bytes: &bytes::Bytes) -> DeltaResult<Self> {
+        let actions = get_actions(winning_commit_version, bytes)?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let commit_info = actions.iter().find_map(|action| match action {
+            Action::CommitInfo(info) => Some(info.clone()),
+            _ => None,
+        });
+
+        Ok(Self {
+            actions,
+            commit_info,
+        })
     }
 
     pub fn metadata_updates(&self) -> Vec<Metadata> {
@@ -260,9 +260,9 @@ impl WinningCommitSummary {
 }
 
 /// Checks if a failed commit may be committed after a conflicting winning commit
-pub(crate) struct ConflictChecker<'a> {
+pub(crate) struct ConflictChecker<'a, 'b> {
     /// transaction information for current transaction at start of check
-    txn_info: TransactionInfo<'a>,
+    txn_info: &'b TransactionInfo<'a>,
     /// Summary of the transaction, that has been committed ahead of the current transaction
     winning_commit_summary: WinningCommitSummary,
     /// Isolation level for the current transaction
@@ -271,12 +271,12 @@ pub(crate) struct ConflictChecker<'a> {
     operation: Option<&'a DeltaOperation>,
 }
 
-impl<'a> ConflictChecker<'a> {
+impl<'a, 'b> ConflictChecker<'a, 'b> {
     pub fn new(
-        transaction_info: TransactionInfo<'a>,
+        transaction_info: &'b TransactionInfo<'a>,
         winning_commit_summary: WinningCommitSummary,
         operation: Option<&'a DeltaOperation>,
-    ) -> ConflictChecker<'a> {
+    ) -> ConflictChecker<'a, 'b> {
         let isolation_level = operation
             .and_then(|op| {
                 if can_downgrade_to_snapshot_isolation(
