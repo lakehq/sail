@@ -161,7 +161,17 @@ message ExtendedPhysicalExprNode {
     IcebergPartitionTransformExprNode iceberg_partition_transform = 5;
     SchemaEvolutionDefaultExprNode schema_evolution_default = 6;
     Float16LiteralExprNode float16_literal = 7;
+    HilbertKeyExprNode hilbert_key = 8;
   }
+}
+
+message HilbertKeyExprNode {
+  repeated HilbertColumnPath column_paths = 1;
+}
+
+message HilbertColumnPath {
+  repeated string segments = 1;
+  repeated string string_boundaries = 2;
 }
 
 message Float16LiteralExprNode {
@@ -973,6 +983,7 @@ message DeltaCommitContext {
   optional uint64 identity_writer_partitions = 3;
   optional string transaction_json = 4;
   bool reads_target_table = 5;
+  optional string domain_metadata_actions_json = 6;
 }
 
 message DeltaWriteContext {
@@ -1454,6 +1465,8 @@ message IcebergDeleteApplyExecNode {
   string table_url = 5;
   string iceberg_schema_json = 6;
   repeated PhysicalProjectionExpr input_file_projection = 7;
+  string include_positional_deletes_json = 8;
+  string include_equality_deletes_json = 9;
 }
 
 message IcebergRowLineage {

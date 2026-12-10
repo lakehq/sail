@@ -696,18 +696,38 @@ impl DeltaWriterExec {
             let schema_updated = schema_actions
                 .iter()
                 .any(|action| matches!(action, Action::Metadata(_)));
-            let required_stats_columns = match (effective_protocol, operation.as_ref()) {
-                (Some(protocol), Some(op)) => effective_clustering_columns_for_write(
-                    existing_clustering.as_ref(),
-                    protocol,
-                    logical_stats_schema,
-                    kernel_mode,
-                    op,
-                    schema_updated,
-                )
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .into_columns(),
-                _ => Vec::new(),
+            let explicit_clustering_columns = write_context
+                .commit_context
+                .domain_metadata_actions
+                .iter()
+                .rev()
+                .find(|dm| dm.domain == crate::clustering::CLUSTERING_DOMAIN_NAME)
+                .map(|dm| {
+                    crate::clustering::ClusteringMetadata::from_domain_metadata(dm)
+                        .map(|meta| {
+                            meta.clustering_columns
+                                .into_iter()
+                                .map(crate::spec::ColumnName::new)
+                                .collect::<Vec<_>>()
+                        })
+                        .map_err(|e| DataFusionError::External(Box::new(e)))
+                })
+                .transpose()?;
+            let required_stats_columns = match explicit_clustering_columns {
+                Some(cols) => cols,
+                None => match (effective_protocol, operation.as_ref()) {
+                    (Some(protocol), Some(op)) => effective_clustering_columns_for_write(
+                        existing_clustering.as_ref(),
+                        protocol,
+                        logical_stats_schema,
+                        kernel_mode,
+                        op,
+                        schema_updated,
+                    )
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                    .into_columns(),
+                    _ => Vec::new(),
+                },
             };
             let non_partition_fields = logical_stats_schema
                 .fields()
@@ -1070,7 +1090,7 @@ impl DeltaWriterExec {
             if partition == 0 {
                 for ia in &initial_actions {
                     match ia {
-                        Action::Protocol(_) | Action::Metadata(_) => {
+                        Action::Protocol(_) | Action::Metadata(_) | Action::DomainMetadata(_) => {
                             output_actions.push(ia.clone())
                         }
                         _ => {}
@@ -1079,7 +1099,7 @@ impl DeltaWriterExec {
 
                 for sa in &actions {
                     match sa {
-                        Action::Metadata(_) | Action::Protocol(_) => {
+                        Action::Metadata(_) | Action::Protocol(_) | Action::DomainMetadata(_) => {
                             output_actions.push(sa.clone())
                         }
                         _ => {}
@@ -1087,7 +1107,29 @@ impl DeltaWriterExec {
                 }
             }
 
-            for action in actions {
+            let zcube_id = options
+                .clustering_provider
+                .as_ref()
+                .map(|_| uuid::Uuid::new_v4().to_string());
+            for mut action in actions {
+                if let Action::Add(ref mut add) = action
+                    && let Some(provider) = &options.clustering_provider
+                {
+                    add.clustering_provider = Some(provider.clone());
+                    let tags = add.tags.get_or_insert_with(Default::default);
+                    if let Some(id) = &zcube_id {
+                        tags.insert(
+                            crate::clustering::ZCUBE_ID_TAG.to_string(),
+                            Some(id.clone()),
+                        );
+                    }
+                    if let Some(zorder_by) = &options.clustering_zorder_by {
+                        tags.insert(
+                            crate::clustering::ZCUBE_ZORDER_BY_TAG.to_string(),
+                            Some(zorder_by.clone()),
+                        );
+                    }
+                }
                 if matches!(action, Action::Add(_) | Action::Cdc(_)) {
                     output_actions.push(action);
                 }

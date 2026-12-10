@@ -5,7 +5,9 @@ mod catalog_managed;
 mod change_data_feed;
 mod checkpoint;
 mod clone;
+pub mod clustering;
 pub mod conversion;
+mod convert;
 pub mod datasource;
 mod ddl;
 pub mod deletion_vector;
@@ -35,4 +37,5 @@ pub use crate::delta_log::{
     CommitOrBytes, LogStore, LogStoreConfig, LogStoreRef, ObjectStoreRef, StorageConfig,
 };
 pub use crate::snapshot::DeltaSnapshotConfig;
+pub use crate::snapshot::cache::DeltaSnapshotCache;
 pub use crate::spec::{DeltaError, DeltaError as DeltaTableError, DeltaResult};

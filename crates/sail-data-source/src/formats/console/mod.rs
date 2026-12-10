@@ -47,6 +47,7 @@ impl DataSource for ConsoleDataSource {
             partition_by,
             bucket_by,
             sort_order,
+            cluster_by: _,
             options,
             lakehouse_table: _,
             sql_insert: _,

@@ -34,6 +34,12 @@ impl MemoryCatalogProvider {
                 }
                 (definition, true, Some(backup))
             }
+            StageTableOptions::DeltaConvert { definition, source } => {
+                if !existing.is_some_and(|table| table.kind == *source) {
+                    return Err(CatalogError::Conflict("conversion source changed".into()));
+                }
+                (definition, true, None)
+            }
             options => (options.resolve(existing)?, false, None),
         };
         validate_create_table_options(&options.format, &options.partition_by)?;
@@ -340,6 +346,7 @@ mod tests {
             partition_by: vec![],
             sort_by: vec![],
             bucket_by: None,
+            cluster_by: None,
             mode: CreateTableMode::CreateOrReplace,
             properties: vec![("owner".into(), "new".into())],
             is_external: true,

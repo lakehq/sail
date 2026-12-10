@@ -692,3 +692,164 @@ def test_v2_to_v3_upgrade_merges_unselected_trailing_legacy_deletes(spark, tmp_p
         assert [r.id for r in spark.table(name).orderBy("id").collect()] == [4, 5, 6]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_partial_progress_commits_batches_respects_max_commits_and_order(spark, tmp_path):
+    name = "pos_del_partial_progress"
+    path = tmp_path / name
+    spark.sql(f"""
+        CREATE TABLE {name} (id BIGINT, p INT, v STRING) USING iceberg
+        PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(path))}'
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.delete.mode' = 'merge-on-read',
+            'write.delete.granularity' = 'partition'
+        )
+    """)
+    try:
+        for p in (1, 2, 3):
+            values = ", ".join(f"({p * 10 + i}, {p}, 'v{i}')" for i in range(1, 6))
+            spark.sql(f"INSERT INTO {name} SELECT /*+ COALESCE(1) */ * FROM VALUES {values}")
+        # Create 3 partitions with distinct delete file counts: p=1 has 2, p=2 has 3, p=3 has 4 (9 total).
+        for p, count in ((1, 2), (2, 3), (3, 4)):
+            for i in range(1, count + 1):
+                spark.sql(f"DELETE FROM {name} WHERE p = {p} AND id = {p * 10 + i}")
+        assert len(_live_pos_delete_entries(path)) == 9
+
+        with pytest.raises(Exception, match=r"partial-progress\.max-commits"):
+            _call_rewrite_pos_deletes(
+                spark,
+                name,
+                "options => map('rewrite-all', 'true', 'partial-progress.enabled', 'true', 'partial-progress.max-commits', '0')",
+            )
+
+        # With 3 partition groups and max-commits=2: groups_per_commit = ceil(3/2) = 2 -> 2 commits!
+        # With rewrite-job-order=files-desc: commit 1 rewrites p=3 (4 files) + p=2 (3 files) = 7 -> 2;
+        # commit 2 rewrites p=1 (2 files) = 2 -> 1.
+        before_snaps = len(_find_latest_metadata(path)["snapshots"])
+        rewritten_cnt, added_cnt, rewritten_bytes, added_bytes = _call_rewrite_pos_deletes(
+            spark,
+            name,
+            "options => map('rewrite-all', 'true', 'partial-progress.enabled', 'true', 'partial-progress.max-commits', '2', 'rewrite-job-order', 'files-desc')",
+        )
+        assert (rewritten_cnt, added_cnt) == (9, 3)
+        assert rewritten_bytes > 0
+        assert added_bytes > 0
+
+        after_snaps = _find_latest_metadata(path)["snapshots"]
+        new_snaps = after_snaps[before_snaps:]
+        assert len(new_snaps) == 2
+        assert new_snaps[0]["summary"]["operation"] == "replace"
+        assert new_snaps[0]["summary"]["removed-delete-files"] == "7"
+        assert new_snaps[0]["summary"]["added-delete-files"] == "2"
+        assert new_snaps[1]["summary"]["operation"] == "replace"
+        assert new_snaps[1]["summary"]["removed-delete-files"] == "2"
+        assert new_snaps[1]["summary"]["added-delete-files"] == "1"
+        assert sum(int(s["summary"]["removed-files-size"]) for s in new_snaps) == rewritten_bytes
+        assert sum(int(s["summary"]["added-files-size"]) for s in new_snaps) == added_bytes
+        assert len(_live_pos_delete_entries(path)) == 3
+        assert [(r.id, r.p) for r in spark.table(name).orderBy("id").collect()] == [
+            (13, 1),
+            (14, 1),
+            (15, 1),
+            (24, 2),
+            (25, 2),
+            (35, 3),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_partial_progress_v3_upgrade_skips_already_merged_groups(spark, tmp_path):
+    name = "pos_del_partial_v3"
+    path = tmp_path / name
+    spark.sql(f"""
+        CREATE TABLE {name} (id BIGINT, p INT, v STRING) USING iceberg
+        PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(path))}'
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.delete.mode' = 'merge-on-read',
+            'write.delete.granularity' = 'partition'
+        )
+    """)
+    try:
+        for p in (1, 2):
+            values = ", ".join(f"({p * 10 + i}, {p}, 'v{i}')" for i in range(1, 6))
+            spark.sql(f"INSERT INTO {name} SELECT /*+ COALESCE(1) */ * FROM VALUES {values}")
+        # p=1 gets 3 legacy delete files; p=2 gets 2 legacy delete files.
+        for i in (1, 2, 3):
+            spark.sql(f"DELETE FROM {name} WHERE p = 1 AND id = {10 + i}")
+        for i in (1, 2):
+            spark.sql(f"DELETE FROM {name} WHERE p = 2 AND id = {20 + i}")
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('format-version' = '3')")
+
+        # max-file-group-input-files=2 splits p=1 into 2 groups ([2 files], [1 file]) and p=2 into 1 group ([2 files]).
+        # With partial-progress.enabled=true and max-commits=10, batch 1 for p=1 merges the trailing 3rd legacy file
+        # into a single DV, so the second p=1 batch becomes a no-op (only 2 snapshots created: 1 for p=1, 1 for p=2!).
+        before_snaps = len(_find_latest_metadata(path)["snapshots"])
+        rewritten_cnt, added_cnt, _, _ = _call_rewrite_pos_deletes(
+            spark,
+            name,
+            "options => map('rewrite-all', 'true', 'max-file-group-input-files', '2', 'partial-progress.enabled', 'true', 'partial-progress.max-commits', '10')",
+        )
+        assert (rewritten_cnt, added_cnt) == (5, 2)
+        new_snaps = _find_latest_metadata(path)["snapshots"][before_snaps:]
+        assert len(new_snaps) == 2
+        assert len(_current_deletion_vectors(path)) == 2
+        assert [(r.id, r.p) for r in spark.table(name).orderBy("id").collect()] == [
+            (14, 1),
+            (15, 1),
+            (23, 2),
+            (24, 2),
+            (25, 2),
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_partial_progress_continues_after_recoverable_batch_failure(spark, tmp_path):
+    name = "pos_del_partial_recoverable_fail"
+    path = tmp_path / name
+    spark.sql(f"""
+        CREATE TABLE {name} (id BIGINT, p INT, v STRING) USING iceberg
+        PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(path))}'
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.delete.mode' = 'merge-on-read',
+            'write.delete.granularity' = 'partition'
+        )
+    """)
+    try:
+        for p in (1, 2):
+            values = ", ".join(f"({p * 10 + i}, {p}, 'v{i}')" for i in range(1, 6))
+            spark.sql(f"INSERT INTO {name} SELECT /*+ COALESCE(1) */ * FROM VALUES {values}")
+        # p=1 has 3 delete files, p=2 has 2 delete files. With files-desc and max-commits=2,
+        # batch 1 is p=1 (3 files) and batch 2 is p=2 (2 files).
+        for i in (1, 2, 3):
+            spark.sql(f"DELETE FROM {name} WHERE p = 1 AND id = {10 + i}")
+        for i in (1, 2):
+            spark.sql(f"DELETE FROM {name} WHERE p = 2 AND id = {20 + i}")
+
+        # Corrupt one delete file in p=1 so batch 1 fails with a recoverable read error.
+        p1_deletes = [e for e in _live_pos_delete_entries(path) if e.data_file.partition[0] == 1]
+        assert len(p1_deletes) == 3
+        _local_file_path(p1_deletes[0].data_file.file_path).write_bytes(b"not a parquet file")
+
+        before_snaps = len(_find_latest_metadata(path)["snapshots"])
+        rewritten_cnt, added_cnt, rewritten_bytes, added_bytes = _call_rewrite_pos_deletes(
+            spark,
+            name,
+            "options => map('rewrite-all', 'true', 'partial-progress.enabled', 'true', 'partial-progress.max-commits', '2', 'rewrite-job-order', 'files-desc')",
+        )
+        # Batch 1 (p=1) failed and was skipped; batch 2 (p=2) still committed (2 -> 1)!
+        assert (rewritten_cnt, added_cnt) == (2, 1)
+        assert rewritten_bytes > 0
+        assert added_bytes > 0
+        new_snaps = _find_latest_metadata(path)["snapshots"][before_snaps:]
+        assert len(new_snaps) == 1
+        assert [r.id for r in spark.table(name).filter("p = 2").orderBy("id").collect()] == [23, 24, 25]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")

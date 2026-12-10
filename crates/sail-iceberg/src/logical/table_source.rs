@@ -7,6 +7,7 @@ use datafusion::common::Result;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableSource};
 use sail_common_datafusion::datasource::MergeCapableSource;
 
+use crate::datasource::changelog::IcebergChangelogScan;
 use crate::datasource::scan::{IcebergScan, IcebergScanPlan};
 
 #[derive(Clone)]
@@ -111,5 +112,51 @@ impl TableSource for IcebergTableSource {
         filter: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         self.scan.supports_filters_pushdown(filter)
+    }
+}
+
+#[derive(Clone)]
+pub struct IcebergChangelogTableSource {
+    scan: Arc<IcebergChangelogScan>,
+}
+
+impl std::fmt::Debug for IcebergChangelogTableSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IcebergChangelogTableSource")
+            .field("table_uri", &self.scan.table_uri())
+            .field(
+                "schema_fields",
+                &self
+                    .scan
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone())
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl IcebergChangelogTableSource {
+    pub fn new(scan: Arc<IcebergChangelogScan>) -> Self {
+        Self { scan }
+    }
+
+    pub fn scan(&self) -> &Arc<IcebergChangelogScan> {
+        &self.scan
+    }
+}
+
+impl TableSource for IcebergChangelogTableSource {
+    fn schema(&self) -> SchemaRef {
+        self.scan.schema()
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filter: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        Ok(vec![TableProviderFilterPushDown::Unsupported; filter.len()])
     }
 }

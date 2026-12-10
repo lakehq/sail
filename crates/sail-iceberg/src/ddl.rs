@@ -200,6 +200,9 @@ fn catalog_alter_options(
         | LakeSourceAlterTableOperation::DropCheckConstraint { .. } => {
             return not_impl_err!("CHECK constraints for Iceberg tables");
         }
+        LakeSourceAlterTableOperation::ClusterBy { .. } => {
+            return not_impl_err!("CLUSTER BY for Iceberg tables");
+        }
     })
 }
 
@@ -343,6 +346,9 @@ pub(crate) fn apply_operation(
         LakeSourceAlterTableOperation::AddCheckConstraint { .. }
         | LakeSourceAlterTableOperation::DropCheckConstraint { .. } => {
             not_impl_err!("CHECK constraints for Iceberg tables")
+        }
+        LakeSourceAlterTableOperation::ClusterBy { .. } => {
+            not_impl_err!("CLUSTER BY for Iceberg tables")
         }
     }
 }

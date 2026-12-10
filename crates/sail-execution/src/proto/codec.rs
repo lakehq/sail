@@ -235,6 +235,7 @@ use sail_function::scalar::hash::murmur3_hash::Murmur3Hash;
 use sail_function::scalar::json::{
     FromJson, JsonAsText, JsonLength, JsonObjectKeys, SchemaOfJson, ToJson,
 };
+use sail_function::scalar::map::canonicalize_map::CanonicalizeMap;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from;
 use sail_function::scalar::map::str_to_map::StrToMap;
@@ -389,8 +390,8 @@ use crate::plan::r#gen::extended_stream_udf::StreamUdfKind;
 use crate::plan::r#gen::extended_window_udf::UdwfKind;
 use crate::plan::r#gen::{
     CastColumnExprNode, ExtendedAggregateUdf, ExtendedPhysicalExprNode, ExtendedPhysicalPlanNode,
-    ExtendedScalarUdf, ExtendedStreamUdf, ExtendedWindowUdf, IcebergPartitionTransformExprNode,
-    LambdaExprNode, LambdaVariableExprNode,
+    ExtendedScalarUdf, ExtendedStreamUdf, ExtendedWindowUdf, HilbertColumnPath, HilbertKeyExprNode,
+    IcebergPartitionTransformExprNode, LambdaExprNode, LambdaVariableExprNode,
 };
 use crate::plan::{StageInputExec, r#gen};
 use crate::proto::converter::MAX_EMPTY_GROUPING_SETS;
@@ -2494,6 +2495,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 table_url,
                 iceberg_schema_json,
                 input_file_projection,
+                include_positional_deletes_json,
+                include_equality_deletes_json,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -2505,6 +2508,28 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     serde_json::from_str(&equality_deletes_json).map_err(|e| {
                         plan_datafusion_err!("failed to decode equality delete descriptors: {e}")
                     })?;
+                let include_positional_deletes: Vec<
+                    sail_iceberg::spec::delete_index::PositionDeleteFile,
+                > = if include_positional_deletes_json.is_empty() {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&include_positional_deletes_json).map_err(|e| {
+                        plan_datafusion_err!(
+                            "failed to decode include positional delete descriptors: {e}"
+                        )
+                    })?
+                };
+                let include_equality_deletes: Vec<
+                    sail_iceberg::spec::delete_index::EqualityDeleteFile,
+                > = if include_equality_deletes_json.is_empty() {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&include_equality_deletes_json).map_err(|e| {
+                        plan_datafusion_err!(
+                            "failed to decode include equality delete descriptors: {e}"
+                        )
+                    })?
+                };
                 let iceberg_schema: sail_iceberg::spec::Schema =
                     serde_json::from_str(&iceberg_schema_json).map_err(|e| {
                         plan_datafusion_err!("failed to decode Iceberg schema: {e}")
@@ -2524,6 +2549,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         table_url,
                         iceberg_schema,
                     )
+                    .with_include_deletes(include_positional_deletes, include_equality_deletes)
                     .with_input_file_projection(input_file_projection)?,
                 ))
             }
@@ -4134,6 +4160,28 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 delete_apply.input_file_projection(),
                 proto_converter,
             )?;
+            let include_positional_deletes_json = if delete_apply
+                .include_positional_deletes()
+                .is_empty()
+            {
+                String::new()
+            } else {
+                serde_json::to_string(delete_apply.include_positional_deletes()).map_err(|e| {
+                    plan_datafusion_err!(
+                        "failed to encode include positional delete descriptors: {e}"
+                    )
+                })?
+            };
+            let include_equality_deletes_json =
+                if delete_apply.include_equality_deletes().is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(delete_apply.include_equality_deletes()).map_err(|e| {
+                        plan_datafusion_err!(
+                            "failed to encode include equality delete descriptors: {e}"
+                        )
+                    })?
+                };
             NodeKind::IcebergDeleteApply(r#gen::IcebergDeleteApplyExecNode {
                 input,
                 data_file_path: delete_apply.data_file_path().to_string(),
@@ -4142,6 +4190,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 table_url: delete_apply.table_url().to_string(),
                 iceberg_schema_json,
                 input_file_projection,
+                include_positional_deletes_json,
+                include_equality_deletes_json,
             })
         } else if node.is::<UnsupportedIcebergRowScanExec>() {
             NodeKind::UnsupportedIcebergRowScanSchema(try_encode_schema(node.schema().as_ref())?)
@@ -4858,6 +4908,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             ))),
             "spark_bit_length" => Ok(Arc::new(ScalarUDF::from(BitLength::new()))),
             "spark_octet_length" => Ok(Arc::new(ScalarUDF::from(OctetLength::new()))),
+            "canonicalize_map" => Ok(Arc::new(ScalarUDF::from(CanonicalizeMap::new()))),
             "map_entries" => Ok(Arc::new(ScalarUDF::from(MapEntries::new()))),
             "map_from_arrays" => Ok(Arc::new(ScalarUDF::from(MapFromArrays::new()))),
             "map_from_entries" => Ok(Arc::new(ScalarUDF::from(MapFromEntries::new()))),
@@ -5109,6 +5160,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<SparkLengthFunc>()
             || node_inner.is::<BitLength>()
             || node_inner.is::<OctetLength>()
+            || node_inner.is::<CanonicalizeMap>()
             || node_inner.is::<MapEntries>()
             || node_inner.is::<MapFromArrays>()
             || node_inner.is::<MapFromEntries>()
@@ -5961,6 +6013,23 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     transform,
                 )))
             }
+            ExprKind::HilbertKey(node) => {
+                if !inputs.is_empty() {
+                    return plan_err!("HilbertKeyExpr has no inputs, got {}", inputs.len());
+                }
+                let mut column_paths = Vec::with_capacity(node.column_paths.len());
+                let mut string_boundaries = Vec::with_capacity(node.column_paths.len());
+                for p in node.column_paths {
+                    column_paths.push(p.segments);
+                    string_boundaries.push(p.string_boundaries);
+                }
+                Ok(Arc::new(
+                    sail_delta_lake::clustering::hilbert::HilbertKeyExpr::try_new_with_boundaries(
+                        column_paths,
+                        string_boundaries,
+                    )?,
+                ))
+            }
             other => plan_err!("Unsupported physical expr node: {other:?}"),
         }
     }
@@ -6000,6 +6069,20 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             }
             ExprKind::IcebergPartitionTransform(IcebergPartitionTransformExprNode {
                 transform: transform.transform().to_string(),
+            })
+        } else if let Some(hilbert) =
+            node.downcast_ref::<sail_delta_lake::clustering::hilbert::HilbertKeyExpr>()
+        {
+            ExprKind::HilbertKey(HilbertKeyExprNode {
+                column_paths: hilbert
+                    .column_paths()
+                    .iter()
+                    .zip(hilbert.string_boundaries().iter())
+                    .map(|(segments, string_boundaries)| HilbertColumnPath {
+                        segments: segments.clone(),
+                        string_boundaries: string_boundaries.clone(),
+                    })
+                    .collect(),
             })
         } else {
             return plan_err!("unsupported physical expr extension: {node}");
@@ -6371,6 +6454,12 @@ impl RemoteExecutionCodec {
                 .map_err(|_| {
                     plan_datafusion_err!("identity writer partition count is too large")
                 })?,
+            domain_metadata_actions: context
+                .domain_metadata_actions_json
+                .as_deref()
+                .map(|s| self.try_decode_json(s, "Delta domain metadata actions"))
+                .transpose()?
+                .unwrap_or_default(),
             reads_target_table: context.reads_target_table,
         })
     }
@@ -6395,6 +6484,14 @@ impl RemoteExecutionCodec {
             identity_writer_partitions: context
                 .identity_writer_partitions
                 .map(|count| count as u64),
+            domain_metadata_actions_json: (!context.domain_metadata_actions.is_empty())
+                .then(|| {
+                    self.try_encode_json(
+                        &context.domain_metadata_actions,
+                        "Delta domain metadata actions",
+                    )
+                })
+                .transpose()?,
             reads_target_table: context.reads_target_table,
         })
     }
@@ -8267,6 +8364,7 @@ mod tests {
             optimized_partitions: 0,
             num_bins: 4,
             parallelism: 2,
+            clustering_columns: vec!["id".to_string()],
         };
         let maintenance = DeltaMaintenanceExec::try_new(call.clone(), Default::default(), None)?
             .with_optimize(rewrite, plan)?;
@@ -9771,6 +9869,40 @@ mod tests {
             RemoteExecutionCodec
                 .try_encode_expr(&unknown, &mut Vec::new(), &encode_context)
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_hilbert_key_expr() -> Result<()> {
+        let column_paths = vec![
+            vec!["id".to_string()],
+            vec!["nested".to_string(), "x".to_string()],
+        ];
+        let string_boundaries = vec![
+            vec!["customer0001".to_string(), "customer9999".to_string()],
+            vec![],
+        ];
+        let expression = Arc::new(
+            sail_delta_lake::clustering::hilbert::HilbertKeyExpr::try_new_with_boundaries(
+                column_paths.clone(),
+                string_boundaries.clone(),
+            )?,
+        ) as Arc<dyn PhysicalExpr>;
+        let context = UnusedPhysicalExprCodecContext;
+        let encode_context = PhysicalExprEncodeCtx::new(&context);
+        let mut buf = Vec::new();
+        RemoteExecutionCodec.try_encode_expr(&expression, &mut buf, &encode_context)?;
+        let schema = Schema::empty();
+        let decode_context = PhysicalExprDecodeCtx::new(&schema, &context);
+        let decoded = RemoteExecutionCodec.try_decode_expr(&buf, &[], &decode_context)?;
+        let decoded_hilbert = decoded
+            .downcast_ref::<sail_delta_lake::clustering::hilbert::HilbertKeyExpr>()
+            .ok_or_else(|| plan_datafusion_err!("expected HilbertKeyExpr after decode"))?;
+        assert_eq!(decoded_hilbert.column_paths(), column_paths.as_slice());
+        assert_eq!(
+            decoded_hilbert.string_boundaries(),
+            string_boundaries.as_slice()
         );
         Ok(())
     }

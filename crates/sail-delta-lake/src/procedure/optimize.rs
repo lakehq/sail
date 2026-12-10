@@ -5,13 +5,20 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use datafusion::arrow::array::{Array, RecordBatch};
+use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::catalog::Session;
 use datafusion::common::{Result, not_impl_err, plan_err};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion_physical_expr::LexOrdering;
+use datafusion_physical_expr::expressions::PhysicalSortExpr;
 use datafusion_physical_expr::utils::reassign_expr_columns;
+use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
 use sail_data_source::options::ResolveOptions;
 use serde::{Deserialize, Serialize};
@@ -24,6 +31,7 @@ use super::maintenance::{
 use super::rewrite_exec::DeltaOptimizeRewriteExec;
 use super::{optional_bool, optional_string};
 use crate::DeltaLakeSource;
+use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
 use crate::delta_log::LogStoreRef;
 use crate::options::r#gen::DeltaWriteOptions;
 use crate::physical_plan::{
@@ -34,7 +42,10 @@ use crate::snapshot::DeltaSnapshot;
 use crate::spec::{
     Action, Add, CommitAction, DeltaError, DeltaOperation, RemoveOptions, TableFeature,
 };
-use crate::table::{DeltaPinAccess, load_delta_read_state};
+use crate::table::{
+    DeltaPinAccess, is_catalog_managed_commit, load_delta_read_state,
+    resolved_delta_catalog_context,
+};
 use crate::transaction::{CommitBuilder, CommitProperties};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +58,8 @@ pub struct DeltaOptimizePlan {
     pub optimized_partitions: usize,
     pub num_bins: usize,
     pub parallelism: usize,
+    #[serde(default)]
+    pub clustering_columns: Vec<String>,
 }
 
 pub(crate) async fn plan(
@@ -64,22 +77,26 @@ pub(crate) async fn plan(
         None,
         read_options,
         false,
+        false,
         node.lakehouse_table.clone(),
         DeltaPinAccess::None,
     )
     .await?;
-    super::maintenance::validate_snapshot(&snapshot, invocation)?;
-    if optional_bool(invocation, "full")?.unwrap_or(false)
-        || optional_string(invocation, "zorder")?.is_some()
-    {
-        return not_impl_err!("OPTIMIZE FULL and ZORDER are not implemented");
+    super::maintenance::validate_snapshot(&snapshot, invocation, node.lakehouse_table.as_ref())?;
+    let is_full = optional_bool(invocation, "full")?.unwrap_or(false);
+    let has_zorder = optional_string(invocation, "zorder")?.is_some();
+    let is_clustered = crate::clustering::is_liquid_clustered(&snapshot);
+    if has_zorder {
+        if is_clustered {
+            return plan_err!("ZORDER BY is not supported on liquid-clustered tables");
+        }
+        return not_impl_err!("OPTIMIZE ZORDER is not implemented");
     }
-    if snapshot
-        .protocol()
-        .supports_writer_feature(&TableFeature::Clustering)
-    {
-        // TODO: Implement liquid-clustering rewrites and maintain their domain metadata.
-        return not_impl_err!("OPTIMIZE liquid-clustered tables is not implemented");
+    if is_full && !is_clustered {
+        return plan_err!("OPTIMIZE FULL is not supported on non-liquid-clustered tables");
+    }
+    if is_clustered && filter.is_some() {
+        return plan_err!("OPTIMIZE WHERE is not supported on liquid-clustered tables");
     }
     if snapshot
         .protocol()
@@ -88,6 +105,20 @@ pub(crate) async fn plan(
         // TODO: Preserve row IDs and row commit versions across OPTIMIZE rewrites.
         return not_impl_err!("OPTIMIZE row-tracking preservation is not implemented");
     }
+    let physical_clustering_cols = if is_clustered {
+        crate::clustering::extract_physical_clustering_columns(&snapshot)?
+    } else {
+        vec![]
+    };
+    let logical_clustering_cols = if is_clustered {
+        crate::clustering::extract_logical_clustering_columns(&snapshot)?
+    } else {
+        vec![]
+    };
+    let clustering_column_names = logical_clustering_cols
+        .iter()
+        .map(|p| crate::clustering::format_logical_column_path(p))
+        .collect::<Vec<_>>();
     let min_size = positive_size(
         options,
         "spark.databricks.delta.optimize.minFileSize",
@@ -109,51 +140,101 @@ pub(crate) async fn plan(
     }
     let candidates = select_files(&snapshot, filter.as_ref())?;
     let considered = candidates.len();
-    let partition_columns = snapshot.physical_partition_columns();
-    let mut partitions: BTreeMap<BTreeMap<String, Option<String>>, Vec<Add>> = BTreeMap::new();
-    for add in candidates {
-        let dv_rewrite = add.deletion_vector.as_ref().is_some_and(|dv| {
-            let records = add.num_records().ok().flatten();
-            records.is_none_or(|records| {
-                records <= 0 || dv.cardinality as f64 / records as f64 > ratio
-            })
-        });
-        if add.size < min_size || dv_rewrite {
-            let mut key = add
-                .partition_values
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<BTreeMap<_, _>>();
-            // Normalize null encodings without changing nonempty partition spellings or Add actions.
-            for column in &partition_columns {
-                let Some(value) = key.get_mut(&column.physical_name) else {
-                    continue;
-                };
-                if value.as_deref() == Some("") {
-                    let field = snapshot.schema().field_with_name(&column.logical_name)?;
-                    if crate::conversion::parse_optional_partition_value(
-                        value.as_deref(),
-                        field.data_type(),
-                    )?
-                    .is_null()
-                    {
-                        *value = None;
-                    }
-                }
-            }
-            partitions.entry(key).or_default().push(add);
-        }
-    }
     let mut bins = vec![];
     let mut optimized_partitions = 0;
-    for mut files in partitions.into_values() {
-        files.sort_by(|a, b| a.size.cmp(&b.size).then(a.path.cmp(&b.path)));
-        let before = bins.len();
+    if is_clustered && !logical_clustering_cols.is_empty() {
+        let current_zorder_by = serde_json::to_string(&clustering_column_names)
+            .map_err(|e| DeltaError::generic(e.to_string()))?;
+        let mut eligible = Vec::new();
+        if is_full {
+            eligible = candidates;
+        } else {
+            let mut zcube_groups: BTreeMap<String, Vec<(Add, bool)>> = BTreeMap::new();
+            let mut untagged_clustered = Vec::new();
+            let mut unclustered = Vec::new();
+            for add in candidates {
+                let is_foreign_provider =
+                    add.clustering_provider.as_deref().is_some_and(|provider| {
+                        provider != crate::clustering::LIQUID_CLUSTERING_PROVIDER
+                    });
+                if is_foreign_provider {
+                    continue;
+                }
+                let dv_rewrite = add.deletion_vector.as_ref().is_some_and(|dv| {
+                    let records = add
+                        .get_stats()
+                        .ok()
+                        .flatten()
+                        .map(|stats| stats.num_records);
+                    records.is_none_or(|records| {
+                        records <= 0 || dv.cardinality as f64 / records as f64 > ratio
+                    })
+                });
+                if add.clustering_provider.is_none() {
+                    unclustered.push(add);
+                    continue;
+                }
+                let tag_zorder_by = add
+                    .tags
+                    .as_ref()
+                    .and_then(|tags| tags.get(crate::clustering::ZCUBE_ZORDER_BY_TAG))
+                    .and_then(|v| v.as_deref());
+                // Skip files clustered with a different set of clustering columns during
+                // incremental OPTIMIZE (OPTIMIZE FULL reclusters them).
+                if let Some(zorder_by) = tag_zorder_by
+                    && zorder_by != current_zorder_by
+                {
+                    continue;
+                }
+                if let Some(zcube_id) = add
+                    .tags
+                    .as_ref()
+                    .and_then(|tags| tags.get(crate::clustering::ZCUBE_ID_TAG))
+                    .and_then(|v| v.as_deref())
+                {
+                    zcube_groups
+                        .entry(zcube_id.to_string())
+                        .or_default()
+                        .push((add, dv_rewrite));
+                } else if add.size < min_size || dv_rewrite {
+                    untagged_clustered.push(add);
+                }
+            }
+            let mut partial_zcubes: Vec<Vec<(Add, bool)>> = Vec::new();
+            for group in zcube_groups.into_values() {
+                let group_size = group
+                    .iter()
+                    .fold(0_i64, |acc, (f, _)| acc.saturating_add(f.size));
+                let has_dv = group.iter().any(|(_, dv)| *dv);
+                if group_size < min_size || has_dv {
+                    partial_zcubes.push(group);
+                }
+            }
+            // Skip an isolated completed ZCube below `min_size` when there are no unclustered
+            // files, no other partial cubes, and no deletion vectors to purge.
+            let isolated_completed_cube = unclustered.is_empty()
+                && untagged_clustered.is_empty()
+                && partial_zcubes.len() == 1
+                && partial_zcubes[0].iter().all(|(_, dv)| !*dv);
+            if !isolated_completed_cube {
+                eligible.extend(unclustered);
+                eligible.extend(untagged_clustered);
+                for group in partial_zcubes {
+                    eligible.extend(group.into_iter().map(|(f, _)| f));
+                }
+            }
+        }
+        eligible.sort_by(|a, b| a.size.cmp(&b.size).then(a.path.cmp(&b.path)));
+        // Group multiple target-sized files into each clustering bin (ZCube) so overlapping
+        // files are globally Hilbert-sorted together before splitting output at `max_size`,
+        // while keeping bins bounded so large tables can run in parallel across workers.
+        const CLUSTERING_BIN_MULTIPLIER: i64 = 4;
+        let clustering_bin_size = max_size.saturating_mul(CLUSTERING_BIN_MULTIPLIER);
         let mut bin = vec![];
         let mut size = 0_i64;
-        for file in files {
-            if size.saturating_add(file.size) > max_size && !bin.is_empty() {
-                retain_bin(&mut bins, std::mem::take(&mut bin));
+        for file in eligible {
+            if size.saturating_add(file.size) > clustering_bin_size && !bin.is_empty() {
+                retain_clustered_bin(&mut bins, std::mem::take(&mut bin), is_full);
                 size = 0;
             }
             size = size
@@ -161,18 +242,87 @@ pub(crate) async fn plan(
                 .ok_or_else(|| DeltaError::generic("OPTIMIZE bin size overflow"))?;
             bin.push(file);
         }
-        retain_bin(&mut bins, bin);
-        if bins.len() > before {
-            optimized_partitions += 1;
+        retain_clustered_bin(&mut bins, bin, is_full);
+        if !bins.is_empty() {
+            optimized_partitions = 1;
+        }
+    } else {
+        let partition_columns = snapshot.physical_partition_columns();
+        let mut partitions: BTreeMap<BTreeMap<String, Option<String>>, Vec<Add>> = BTreeMap::new();
+        for add in candidates {
+            let dv_rewrite = add.deletion_vector.as_ref().is_some_and(|dv| {
+                let records = add
+                    .get_stats()
+                    .ok()
+                    .flatten()
+                    .map(|stats| stats.num_records);
+                records.is_none_or(|records| {
+                    records <= 0 || dv.cardinality as f64 / records as f64 > ratio
+                })
+            });
+            if is_full || add.size < min_size || dv_rewrite {
+                let mut key = add
+                    .partition_values
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<BTreeMap<_, _>>();
+                // Normalize null encodings without changing nonempty partition spellings or Add actions.
+                for column in &partition_columns {
+                    let Some(value) = key.get_mut(&column.physical_name) else {
+                        continue;
+                    };
+                    if value.as_deref() == Some("") {
+                        let field = snapshot.schema().field_with_name(&column.logical_name)?;
+                        if crate::conversion::parse_optional_partition_value(
+                            value.as_deref(),
+                            field.data_type(),
+                        )?
+                        .is_null()
+                        {
+                            *value = None;
+                        }
+                    }
+                }
+                partitions.entry(key).or_default().push(add);
+            }
+        }
+        for mut files in partitions.into_values() {
+            files.sort_by(|a, b| a.size.cmp(&b.size).then(a.path.cmp(&b.path)));
+            let before = bins.len();
+            let mut bin = vec![];
+            let mut size = 0_i64;
+            for file in files {
+                if size.saturating_add(file.size) > max_size && !bin.is_empty() {
+                    retain_bin(&mut bins, std::mem::take(&mut bin));
+                    size = 0;
+                }
+                size = size
+                    .checked_add(file.size)
+                    .ok_or_else(|| DeltaError::generic("OPTIMIZE bin size overflow"))?;
+                bin.push(file);
+            }
+            retain_bin(&mut bins, bin);
+            if bins.len() > before {
+                optimized_partitions += 1;
+            }
         }
     }
     let removed = bins.iter().flatten().cloned().collect::<Vec<_>>();
     let mut writer_options =
         DeltaWriterExecOptions::from(DeltaWriteOptions::resolve(session, vec![])?);
     writer_options.target_file_size = max_size as u64;
+    if is_clustered && !logical_clustering_cols.is_empty() {
+        writer_options.clustering_provider =
+            Some(crate::clustering::LIQUID_CLUSTERING_PROVIDER.to_string());
+        writer_options.clustering_zorder_by = Some(
+            serde_json::to_string(&clustering_column_names)
+                .map_err(|e| DeltaError::generic(e.to_string()))?,
+        );
+    }
     let schema = snapshot.input_schema()?;
     let operation = DeltaOperation::Optimize {
         predicate: optional_string(invocation, "predicate")?.map(str::to_string),
+        cluster_by: clustering_column_names.clone(),
     };
     let write_context = prepare_delta_write_context(
         snapshot.table_url(),
@@ -193,6 +343,8 @@ pub(crate) async fn plan(
         .target_partitions()
         .max(1)
         .min(num_bins.max(1));
+    let clustering_string_boundaries =
+        extract_clustering_string_boundaries(&removed, &physical_clustering_cols);
     let rewrite_plan = DeltaOptimizePlan {
         table_url: snapshot.table_url().to_string(),
         table_id: snapshot.metadata().id().to_string(),
@@ -202,6 +354,7 @@ pub(crate) async fn plan(
         optimized_partitions,
         num_bins,
         parallelism,
+        clustering_columns: clustering_column_names,
     };
     let mut assignments = vec![Vec::new(); parallelism];
     let mut assigned_bytes = vec![0_i64; parallelism];
@@ -234,7 +387,7 @@ pub(crate) async fn plan(
         delta_action_schema()?,
         None,
     )?);
-    let scan = Arc::new(
+    let scan: Arc<dyn ExecutionPlan> = Arc::new(
         DeltaScanByAddsExec::new(
             files,
             snapshot.table_url().clone(),
@@ -250,8 +403,40 @@ pub(crate) async fn plan(
         )
         .preserve_file_groups(),
     );
+    let writer_input: Arc<dyn ExecutionPlan> = if !logical_clustering_cols.is_empty() {
+        let hilbert_expr = Arc::new(
+            crate::clustering::hilbert::HilbertKeyExpr::try_new_with_boundaries(
+                logical_clustering_cols.clone(),
+                clustering_string_boundaries,
+            )?,
+        );
+        let mut sort_exprs = vec![PhysicalSortExpr::new(hilbert_expr, SortOptions::default())];
+        // Append full-value clustering column expressions (both top-level and nested struct
+        // paths) as tie-breakers so identical Hilbert keys remain fully ordered.
+        let df_schema = datafusion_common::DFSchema::try_from(schema.clone())?;
+        for path in &logical_clustering_cols {
+            if let Some((first, rest)) = path.split_first() {
+                let mut logical_expr = datafusion::logical_expr::Expr::Column(
+                    datafusion_common::Column::from_name(first),
+                );
+                for segment in rest {
+                    logical_expr = datafusion::functions::core::get_field().call(vec![
+                        logical_expr,
+                        datafusion::logical_expr::lit(segment.clone()),
+                    ]);
+                }
+                let tie_breaker = session.create_physical_expr(logical_expr, &df_schema)?;
+                sort_exprs.push(PhysicalSortExpr::new(tie_breaker, SortOptions::default()));
+            }
+        }
+        let ordering = LexOrdering::new(sort_exprs)
+            .ok_or_else(|| DeltaError::generic("OPTIMIZE clustering requires a sort expression"))?;
+        Arc::new(SortExec::new(ordering, scan).with_preserve_partitioning(true))
+    } else {
+        scan
+    };
     let writer = Arc::new(DeltaWriterExec::new(
-        scan,
+        writer_input,
         snapshot.table_url().clone(),
         writer_options,
         snapshot.metadata().configuration().clone(),
@@ -266,25 +451,32 @@ pub(crate) async fn plan(
         .with_optimize(input, rewrite_plan)
 }
 
-pub(super) async fn finish(
+pub(super) async fn finish<C>(
+    ctx: &C,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
     snapshot: Arc<DeltaSnapshot>,
     log_store: LogStoreRef,
     invocation: &LakeProcedureInvocation,
     plan: &DeltaOptimizePlan,
     added: Vec<Add>,
     started: i64,
-) -> Result<RecordBatch> {
+) -> Result<RecordBatch>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
     let DeltaOptimizePlan {
         removed,
         considered,
         optimized_partitions,
         num_bins,
         parallelism,
+        clustering_columns,
         ..
     } = plan;
     let schema = snapshot.input_schema()?;
     let operation = DeltaOperation::Optimize {
         predicate: optional_string(invocation, "predicate")?.map(str::to_string),
+        cluster_by: clustering_columns.clone(),
     };
     let finished = Utc::now().timestamp_millis();
     if !removed.is_empty() {
@@ -340,10 +532,35 @@ pub(super) async fn finish(
         ] {
             metrics.insert(key.to_string(), json!(value));
         }
-        CommitBuilder::from(CommitProperties::default().with_operation_metrics(metrics))
-            .with_actions(actions)
-            .build(Some(snapshot.clone()), log_store, operation)
-            .await?;
+        let commit_properties = CommitProperties::from_session_config(&ctx.session_config())?
+            .with_operation_metrics(metrics);
+        if is_catalog_managed_commit(Some(snapshot.as_ref()), &actions) {
+            let Some(lakehouse) = resolved_delta_catalog_context(lakehouse_table) else {
+                return plan_err!(
+                    "catalog-managed Delta writes require a managed catalog table reference"
+                );
+            };
+            let Some(table) = DeltaCatalogManagedTable::from_context(lakehouse) else {
+                return plan_err!(
+                    "Missing catalog table identity for catalog-managed Delta commit"
+                );
+            };
+            DeltaCatalogCommitCoordinator::new(ctx, lakehouse)
+                .commit_actions(
+                    &table,
+                    &log_store,
+                    Some(snapshot.clone()),
+                    &actions,
+                    &operation,
+                    commit_properties,
+                )
+                .await?;
+        } else {
+            CommitBuilder::from(commit_properties)
+                .with_actions(actions)
+                .build(Some(snapshot.clone()), log_store, operation)
+                .await?;
+        }
     }
     let dvs = removed
         .iter()
@@ -357,10 +574,50 @@ pub(super) async fn finish(
         Some(crate::spec::DataSkippingNumIndexedCols::AllColumns) => -1,
         None => schema.fields().len().min(32) as i64,
     };
+    let clustering_stats = if !clustering_columns.is_empty() {
+        let mut zcube_files = 0_i64;
+        let mut zcube_size = 0_i64;
+        let mut other_files = 0_i64;
+        let mut other_size = 0_i64;
+        let mut distinct_zcube_ids = std::collections::HashSet::new();
+        let mut has_untagged_zcube = false;
+        for file in removed {
+            if file.clustering_provider.as_deref()
+                == Some(crate::clustering::LIQUID_CLUSTERING_PROVIDER)
+            {
+                zcube_files += 1;
+                zcube_size = zcube_size.saturating_add(file.size);
+                if let Some(id) = file
+                    .tags
+                    .as_ref()
+                    .and_then(|tags| tags.get(crate::clustering::ZCUBE_ID_TAG))
+                    .and_then(|v| v.as_deref())
+                {
+                    distinct_zcube_ids.insert(id);
+                } else {
+                    has_untagged_zcube = true;
+                }
+            } else {
+                other_files += 1;
+                other_size = other_size.saturating_add(file.size);
+            }
+        }
+        let input_num_zcubes = distinct_zcube_ids.len() as i64 + i64::from(has_untagged_zcube);
+        let removed_size = total_size(removed)?;
+        json!({
+            "inputZCubeFiles": {"numFiles": zcube_files, "size": zcube_size},
+            "inputOtherFiles": {"numFiles": other_files, "size": other_size},
+            "inputNumZCubes": input_num_zcubes,
+            "mergedFiles": {"numFiles": removed.len() as i64, "size": removed_size},
+            "numOutputZCubes": if !added.is_empty() { *num_bins as i64 } else { 0 }
+        })
+    } else {
+        Value::Null
+    };
     let row = json!({"path": snapshot.table_url().as_str().trim_end_matches('/'), "metrics": {
         "numFilesAdded": added.len(), "numFilesRemoved": removed.len(),
         "filesAdded": sizes(&added)?, "filesRemoved": sizes(removed)?, "partitionsOptimized": optimized_partitions,
-        "zOrderStats": null, "clusteringStats": null, "numBins": num_bins, "numBatches": 1,
+        "zOrderStats": null, "clusteringStats": clustering_stats, "numBins": num_bins, "numBatches": 1,
         "totalConsideredFiles": considered, "totalFilesSkipped": considered - removed.len(),
         "preserveInsertionOrder": false, "numFilesSkippedToReduceWriteAmplification": 0,
         "numBytesSkippedToReduceWriteAmplification": 0, "startTimeMs": started, "endTimeMs": finished,
@@ -372,12 +629,72 @@ pub(super) async fn finish(
         .map_err(|e| DeltaError::generic_err(e).into())
 }
 
+fn extract_clustering_string_boundaries(
+    files: &[Add],
+    physical_clustering_cols: &[Vec<String>],
+) -> Vec<Vec<String>> {
+    const MAX_BOUNDARIES: usize = 1024;
+    if physical_clustering_cols.is_empty() {
+        return vec![];
+    }
+    let mut per_col: Vec<Vec<String>> = vec![Vec::new(); physical_clustering_cols.len()];
+    for file in files {
+        let Ok(Some(stats)) = file.get_stats() else {
+            continue;
+        };
+        for (col_idx, physical_path) in physical_clustering_cols.iter().enumerate() {
+            let Some((first, rest)) = physical_path.split_first() else {
+                continue;
+            };
+            let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+            for values in [&stats.min_values, &stats.max_values] {
+                if let Some(crate::spec::StatValue::String(s)) = values
+                    .get(first)
+                    .and_then(|v| v.get_path(&rest_refs))
+                    .and_then(|v| v.as_value())
+                {
+                    per_col[col_idx].push(s.clone());
+                }
+            }
+        }
+    }
+    for boundaries in &mut per_col {
+        boundaries.sort();
+        boundaries.dedup();
+        if boundaries.len() > MAX_BOUNDARIES {
+            let len = boundaries.len();
+            let mut sampled = Vec::with_capacity(MAX_BOUNDARIES);
+            for i in 0..MAX_BOUNDARIES {
+                let idx = i * (len - 1) / (MAX_BOUNDARIES - 1);
+                sampled.push(boundaries[idx].clone());
+            }
+            sampled.dedup();
+            *boundaries = sampled;
+        }
+    }
+    per_col
+}
+
 fn retain_bin(bins: &mut Vec<Vec<Add>>, bin: Vec<Add>) {
     if bin.len() > 1
         || bin
             .first()
             .is_some_and(|file| file.deletion_vector.is_some())
     {
+        bins.push(bin);
+    }
+}
+
+fn retain_clustered_bin(bins: &mut Vec<Vec<Add>>, bin: Vec<Add>, is_full: bool) {
+    let should_retain = if is_full {
+        !bin.is_empty()
+    } else {
+        bin.len() > 1
+            || bin.first().is_some_and(|file| {
+                file.deletion_vector.is_some() || file.clustering_provider.is_none()
+            })
+    };
+    if should_retain {
         bins.push(bin);
     }
 }
@@ -734,6 +1051,7 @@ mod tests {
                 optimized_partitions: 1,
                 num_bins: 1,
                 parallelism: 1,
+                clustering_columns: vec![],
             };
             let concurrent_action = match concurrent_change {
                 "append" => CommitAction::Add(file("appended.parquet")),
@@ -765,7 +1083,10 @@ mod tests {
                 ],
                 procedure,
             };
+            let session = datafusion::prelude::SessionContext::new();
             let result = finish(
+                &session,
+                None,
                 snapshot,
                 log_store.clone(),
                 &invocation,

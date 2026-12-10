@@ -66,7 +66,7 @@ use crate::spec::{
     NullOrder, PartitionSpec, Schema, Snapshot, SortDirection, SortOrder, TableMetadata, Transform,
 };
 use crate::table::metadata_loader::{
-    load_metadata_file_bytes, metadata_file_version_from_path,
+    is_missing_table_metadata, load_metadata_file_bytes, metadata_file_version_from_path,
     metadata_location_to_object_path_string, table_metadata_location,
 };
 use crate::table::{Table, find_latest_metadata_file};
@@ -150,12 +150,16 @@ impl DataSource for IcebergLakeSource {
             partition_by,
             bucket_by,
             sort_order,
+            cluster_by,
             options,
             lakehouse_table,
             snapshot_pins: _,
             overwrite_static_partition: _,
             catalog_commit: _,
         } = info;
+        if cluster_by.is_some() {
+            return not_impl_err!("CLUSTER BY for Iceberg format");
+        }
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Iceberg format");
         }
@@ -385,12 +389,7 @@ impl LakeSource for IcebergLakeSource {
             metadata_location_from_options(&info.options),
             catalog_managed_iceberg_from_options(&info.options),
         )?;
-        let table = Table::load_with_metadata_location(
-            ctx.runtime_env().as_ref(),
-            table_url,
-            metadata_location,
-        )
-        .await?;
+        let table = Table::load_with_session(ctx, table_url, metadata_location).await?;
         let metadata = table.metadata();
         let mut properties = metadata.properties.clone();
         let file_format = properties
@@ -505,11 +504,15 @@ impl LakeSource for IcebergLakeSource {
             columns,
             comment: _,
             partition_by,
+            cluster_by,
             properties,
             replace,
             lakehouse_table,
             delta_create: _,
         } = info;
+        if cluster_by.is_some() {
+            return not_impl_err!("CLUSTER BY for Iceberg format");
+        }
         let catalog_table = lakehouse_table
             .as_ref()
             .map(|context| context.catalog_table().to_vec());
@@ -551,14 +554,10 @@ impl LakeSource for IcebergLakeSource {
                 }
                 Some((metadata_file, metadata))
             }
-            Err(err)
-                if err.to_string().contains("No metadata files found")
-                    && columns.is_empty()
-                    && !replace =>
-            {
+            Err(err) if is_missing_table_metadata(&err) && columns.is_empty() && !replace => {
                 return plan_err!("Iceberg CREATE TABLE requires at least one column");
             }
-            Err(err) if err.to_string().contains("No metadata files found") => None,
+            Err(err) if is_missing_table_metadata(&err) => None,
             Err(err) => return Err(err),
         };
 
@@ -1096,7 +1095,7 @@ pub(crate) async fn plan_iceberg_write(
         };
         match resolved {
             Ok(path) => Some(path),
-            Err(error) if error.to_string().contains("No metadata files found") => None,
+            Err(error) if is_missing_table_metadata(&error) => None,
             Err(error) => return plan_err!("cannot resolve Iceberg table metadata: {error}"),
         }
     };
@@ -1119,8 +1118,8 @@ pub(crate) async fn plan_iceberg_write(
 
     let table = if let Some(metadata_path) = &metadata_path {
         Some(
-            Table::load_with_metadata_location(
-                ctx.runtime_env().as_ref(),
+            Table::load_with_session(
+                ctx,
                 table_url.clone(),
                 Some(
                     replacement_cas_metadata_location
@@ -1553,6 +1552,7 @@ pub(crate) async fn load_iceberg_read_table(
     // so they neither hijack plain reads nor miss newly created tags/snapshots. A read with an
     // explicit metadata location pins by the exact store origin and object path that
     // `Table::load_with_metadata_location` reads.
+    let path_read = info.lakehouse_table.is_none();
     let pins = info.snapshot_pins.take();
     let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
     let pins = pins.filter(|_| !iceberg_options_select_table_version(&read.options));
@@ -1588,14 +1588,16 @@ pub(crate) async fn load_iceberg_read_table(
     {
         return Ok((table, read.options));
     }
-    let table = Arc::new(
-        Table::load_with_metadata_location(
-            ctx.runtime_env().as_ref(),
-            read.table_url,
-            read.metadata_location,
-        )
-        .await?,
-    );
+    let table = Table::load_with_session(ctx, read.table_url.clone(), read.metadata_location).await;
+    let table = match table {
+        Err(error) if path_read && is_missing_table_metadata(&error) => {
+            let url =
+                datafusion::datasource::listing::ListingTableUrl::try_new(read.table_url, None)?;
+            sail_data_source::ensure_read_path_exists(ctx, &url).await?;
+            return Err(error);
+        }
+        result => Arc::new(result?),
+    };
     if let (Some(pins), Some(pin_key)) = (&pins, pin_key) {
         pins.insert(pin_key, Arc::clone(&table))?;
     }
@@ -1650,7 +1652,7 @@ async fn resolve_iceberg_read(
     })
 }
 
-fn validate_iceberg_read_lakehouse_context(
+pub(crate) fn validate_iceberg_read_lakehouse_context(
     lakehouse_table: Option<&LakehouseExecutionContext>,
 ) -> Result<()> {
     let Some(context) = lakehouse_table else {

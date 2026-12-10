@@ -23,7 +23,7 @@ use sail_catalog::provider::{
     PartitionTransform,
 };
 use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
-use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common::utils::string::{spark_case_insensitive_name_eq, spark_case_insensitive_name_key};
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableSort, LakehouseExecutionContext, LakehouseOperation,
     TableAccessCleanupGuard, TableColumnStatus, TableKind, TableStatus,
@@ -201,6 +201,10 @@ impl WriteMode {
 
 pub(super) enum WriteTarget {
     DataSource,
+    DeltaPath {
+        path: String,
+        overwrite_predicate: Option<Expr>,
+    },
     Table {
         table: spec::ObjectName,
         column_match: WriteColumnMatch,
@@ -224,7 +228,7 @@ pub(super) struct WritePlanBuilder {
     insert_partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
     bucket_by: Option<spec::SaveBucketBy>,
     sort_by: Vec<spec::SortOrder>,
-    cluster_by: Vec<spec::ObjectName>,
+    cluster_by: Option<Vec<spec::ObjectName>>,
     options: Vec<Vec<(String, String)>>,
     table_properties: Vec<(String, String)>,
     use_table_property_location: bool,
@@ -245,7 +249,7 @@ impl WritePlanBuilder {
             insert_partition: vec![],
             bucket_by: None,
             sort_by: vec![],
-            cluster_by: vec![],
+            cluster_by: None,
             options: vec![],
             table_properties: vec![],
             use_table_property_location: false,
@@ -309,7 +313,7 @@ impl WritePlanBuilder {
         self
     }
 
-    pub fn with_cluster_by(mut self, cluster_by: Vec<spec::ObjectName>) -> Self {
+    pub fn with_cluster_by(mut self, cluster_by: Option<Vec<spec::ObjectName>>) -> Self {
         self.cluster_by = cluster_by;
         self
     }
@@ -393,8 +397,22 @@ impl PlanResolver<'_> {
         let Some(target) = target else {
             return Err(PlanError::internal("target is required for write builder"));
         };
-        if !cluster_by.is_empty() {
-            return Err(PlanError::todo("CLUSTER BY for write"));
+        let cluster_by = cluster_by.map(|cols| {
+            cols.into_iter()
+                .map(Vec::<String>::from)
+                .collect::<Vec<_>>()
+        });
+        if cluster_by.is_some() {
+            if !partition_by.is_empty() {
+                return Err(PlanError::invalid(
+                    "Cannot specify both PARTITIONED BY and CLUSTER BY",
+                ));
+            }
+            if bucket_by.is_some() {
+                return Err(PlanError::invalid(
+                    "Cannot specify both CLUSTERED BY and CLUSTER BY",
+                ));
+            }
         }
         let input_schema = input.schema().inner().clone();
         let is_data_source_target = matches!(target, WriteTarget::DataSource);
@@ -417,6 +435,7 @@ impl PlanResolver<'_> {
                 .resolve_sort_orders(sort_by.clone(), true, input.schema(), state)
                 .await?,
             bucket_by: self.resolve_write_bucket_by(bucket_by.clone())?,
+            cluster_by: cluster_by.clone(),
             options: options
                 .into_iter()
                 .map(|items| OptionLayer::OptionList { items })
@@ -474,6 +493,87 @@ impl PlanResolver<'_> {
                 sink_info.mode = self
                     .resolve_write_mode(mode, schema_for_cond, state)
                     .await?;
+            }
+            WriteTarget::DeltaPath {
+                path,
+                overwrite_predicate,
+            } => {
+                write_format = "delta".to_string();
+                sink_info.options.push(OptionLayer::OptionList {
+                    items: vec![("path".to_string(), path.clone())],
+                });
+                let mut effective_properties = table_properties.clone();
+                if let Some(comment) = &table_comment
+                    && !effective_properties
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("comment"))
+                {
+                    effective_properties.push(("comment".to_string(), comment.clone()));
+                }
+                if !effective_properties.is_empty() {
+                    sink_info.options.push(OptionLayer::TablePropertyList {
+                        items: effective_properties,
+                    });
+                }
+                sink_info.partition_by = Self::resolve_partition_columns_against_schema(
+                    sink_info.partition_by,
+                    input_schema.as_ref(),
+                    self.config.case_sensitive,
+                )?;
+                sink_info.mode = match mode {
+                    WriteMode::Replace { error_if_absent } => {
+                        if error_if_absent {
+                            let registry = self.ctx.extension::<DataSourceRegistry>()?;
+                            let lake_source = registry.get_lake_source("delta")?;
+                            lake_source
+                                .infer_metadata(
+                                    &self.ctx.state(),
+                                    SourceInfo {
+                                        paths: vec![path.clone()],
+                                        lakehouse_table: None,
+                                        schema: None,
+                                        constraints: Default::default(),
+                                        partition_by: vec![],
+                                        bucket_by: None,
+                                        sort_order: vec![],
+                                        options: vec![],
+                                        read_case_sensitive: self.config.case_sensitive,
+                                        snapshot_pins: state.existing_lake_snapshot_pins(),
+                                    },
+                                )
+                                .await
+                                .map_err(|_| {
+                                    PlanError::analysis(format!(
+                                        "[TABLE_OR_VIEW_NOT_FOUND] The table delta.`{path}` cannot be found"
+                                    ))
+                                })?;
+                        }
+                        let columns = Self::table_columns_from_format_schema(input_schema.as_ref())
+                            .iter()
+                            .map(LakeSourceCreateTableColumn::from)
+                            .collect();
+                        SinkMode::ReplaceTableDefinition(Box::new(TableDefinitionReplace {
+                            columns,
+                            comment: table_comment,
+                            properties: table_properties,
+                            partition_by: sink_info.partition_by.clone(),
+                            replace_metadata: true,
+                            existing_catalog_schema: None,
+                        }))
+                    }
+                    _ if overwrite_predicate.is_some() => SinkMode::OverwriteIf {
+                        condition: Box::new(ExprWithSource::new(
+                            overwrite_predicate.unwrap_or_else(|| lit(true)),
+                            None,
+                        )),
+                    },
+                    other => {
+                        let schema_for_cond = matches!(other, WriteMode::TruncateIf { .. })
+                            .then_some(input_schema.as_ref());
+                        self.resolve_write_mode(other, schema_for_cond, state)
+                            .await?
+                    }
+                };
             }
             WriteTarget::Table {
                 table,
@@ -831,6 +931,7 @@ impl PlanResolver<'_> {
                         partition_by,
                         sort_by,
                         bucket_by,
+                        cluster_by: cluster_by.clone(),
                         mode: create_mode,
                         properties,
                         is_external: table_is_external || write_options_had_location,
@@ -1308,6 +1409,11 @@ impl PlanResolver<'_> {
                 );
             }
         }
+        if sink_info.cluster_by.is_some() && !write_format.eq_ignore_ascii_case("delta") {
+            return Err(PlanError::unsupported(
+                "CLUSTER BY is only supported for Delta Lake tables",
+            ));
+        }
         sink_info.input = input;
         sink_info.snapshot_pins = state.existing_lake_snapshot_pins();
         if let Some(catalog_table) = target_catalog_table
@@ -1539,8 +1645,20 @@ impl PlanResolver<'_> {
     pub(super) fn resolve_write_cluster_by_columns(
         &self,
         cluster_by: Vec<spec::Identifier>,
-    ) -> PlanResult<Vec<spec::ObjectName>> {
-        Ok(cluster_by.into_iter().map(spec::ObjectName::bare).collect())
+    ) -> PlanResult<Option<Vec<spec::ObjectName>>> {
+        if cluster_by.is_empty() {
+            Ok(None)
+        } else {
+            let names = cluster_by
+                .into_iter()
+                .map(|ident| {
+                    let raw: String = ident.into();
+                    let ast = sail_sql_analyzer::parser::parse_object_name(&raw)?;
+                    Ok(sail_sql_analyzer::expression::from_ast_object_name(ast)?)
+                })
+                .collect::<PlanResult<Vec<_>>>()?;
+            Ok(Some(names))
+        }
     }
 
     pub(super) async fn resolve_write_input(
@@ -1746,7 +1864,7 @@ impl PlanResolver<'_> {
                             columns.retain(|column| {
                                 metadata.schema.field_with_name(&column.name).is_ok()
                             });
-                            Self::merge_format_columns(&mut columns, metadata.schema.as_ref());
+                            self.merge_format_columns(&mut columns, metadata.schema.as_ref());
                         }
                         if format.eq_ignore_ascii_case("delta")
                             && let Some(fields) = metadata.partition_by
@@ -1803,7 +1921,94 @@ impl PlanResolver<'_> {
                     };
                     match lake_source.infer_metadata(&self.ctx.state(), info).await {
                         Ok(metadata) => {
-                            Self::merge_format_columns(&mut columns, metadata.schema.as_ref());
+                            let schema = metadata.schema.as_ref();
+                            let mut exact_fields: HashSet<&str> =
+                                HashSet::with_capacity(schema.fields().len());
+                            let mut ci_fields: HashSet<String> = if self.config.case_sensitive {
+                                HashSet::new()
+                            } else {
+                                HashSet::with_capacity(schema.fields().len())
+                            };
+                            for field in schema.fields() {
+                                exact_fields.insert(field.name().as_str());
+                                if !self.config.case_sensitive {
+                                    ci_fields.insert(spark_case_insensitive_name_key(field.name()));
+                                }
+                            }
+                            let original_len = columns.len();
+                            columns.retain(|column| {
+                                exact_fields.contains(column.name.as_str())
+                                    || (!self.config.case_sensitive
+                                        && ci_fields.contains(&spark_case_insensitive_name_key(
+                                            &column.name,
+                                        )))
+                            });
+                            let pruned = columns.len() != original_len;
+                            let retained_len = columns.len();
+                            self.merge_format_columns(&mut columns, schema);
+                            let added = columns.len() != retained_len;
+                            if pruned || added {
+                                let mut remaining: Vec<Option<TableColumnStatus>> =
+                                    columns.drain(..).map(Some).collect();
+                                let mut exact_cols: HashMap<String, Vec<usize>> =
+                                    HashMap::with_capacity(remaining.len());
+                                let mut ci_cols: HashMap<String, Vec<usize>> =
+                                    if self.config.case_sensitive {
+                                        HashMap::new()
+                                    } else {
+                                        HashMap::with_capacity(remaining.len())
+                                    };
+                                for (idx, col) in remaining.iter().enumerate() {
+                                    if let Some(col) = col {
+                                        exact_cols.entry(col.name.clone()).or_default().push(idx);
+                                        if !self.config.case_sensitive {
+                                            ci_cols
+                                                .entry(spark_case_insensitive_name_key(&col.name))
+                                                .or_default()
+                                                .push(idx);
+                                        }
+                                    }
+                                }
+                                for field in schema.fields() {
+                                    let pos = exact_cols
+                                        .get(field.name().as_str())
+                                        .and_then(|indices| {
+                                            indices
+                                                .iter()
+                                                .copied()
+                                                .find(|&i| remaining[i].is_some())
+                                        })
+                                        .or_else(|| {
+                                            if self.config.case_sensitive {
+                                                None
+                                            } else {
+                                                ci_cols
+                                                    .get(&spark_case_insensitive_name_key(
+                                                        field.name(),
+                                                    ))
+                                                    .and_then(|indices| {
+                                                        indices
+                                                            .iter()
+                                                            .copied()
+                                                            .find(|&i| remaining[i].is_some())
+                                                    })
+                                            }
+                                        });
+                                    if let Some(pos) = pos
+                                        && let Some(col) = remaining[pos].take()
+                                    {
+                                        columns.push(col);
+                                    }
+                                }
+                                columns.extend(remaining.into_iter().flatten());
+                            }
+                            for field in metadata.schema.fields() {
+                                if let Some(value) =
+                                    ColumnFeatures::from_field(field).current_default_value()?
+                                {
+                                    default_values.insert(field.name().clone(), value);
+                                }
+                            }
                             if let Some(fields) = metadata.partition_by {
                                 partition_by = fields;
                             }
@@ -1842,7 +2047,7 @@ impl PlanResolver<'_> {
         }
     }
 
-    fn table_columns_from_format_schema(schema: &Schema) -> Vec<TableColumnStatus> {
+    pub(super) fn table_columns_from_format_schema(schema: &Schema) -> Vec<TableColumnStatus> {
         schema
             .fields()
             .iter()
@@ -1874,21 +2079,48 @@ impl PlanResolver<'_> {
         }
     }
 
-    fn merge_format_columns(columns: &mut Vec<TableColumnStatus>, schema: &Schema) {
-        let fields_by_name = schema
-            .fields()
-            .iter()
-            .map(|field| (field.name().to_lowercase(), field.as_ref()))
-            .collect::<HashMap<_, _>>();
-        let existing_names = columns
-            .iter()
-            .map(|column| column.name.to_lowercase())
-            .collect::<HashSet<_>>();
+    fn merge_format_columns(&self, columns: &mut Vec<TableColumnStatus>, schema: &Schema) {
+        let mut exact_index: HashMap<&str, Vec<usize>> =
+            HashMap::with_capacity(schema.fields().len());
+        let mut ci_index: HashMap<String, Vec<usize>> = if self.config.case_sensitive {
+            HashMap::new()
+        } else {
+            HashMap::with_capacity(schema.fields().len())
+        };
+        for (idx, field) in schema.fields().iter().enumerate() {
+            exact_index
+                .entry(field.name().as_str())
+                .or_default()
+                .push(idx);
+            if !self.config.case_sensitive {
+                ci_index
+                    .entry(spark_case_insensitive_name_key(field.name()))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        let mut matched_fields = vec![false; schema.fields().len()];
 
         for column in columns.iter_mut() {
-            let Some(field) = fields_by_name.get(&column.name.to_lowercase()) else {
+            let matched_index = exact_index
+                .get(column.name.as_str())
+                .and_then(|indices| indices.iter().copied().find(|&idx| !matched_fields[idx]))
+                .or_else(|| {
+                    if self.config.case_sensitive {
+                        None
+                    } else {
+                        ci_index
+                            .get(&spark_case_insensitive_name_key(&column.name))
+                            .and_then(|indices| {
+                                indices.iter().copied().find(|&idx| !matched_fields[idx])
+                            })
+                    }
+                });
+            let Some(idx) = matched_index else {
                 continue;
             };
+            matched_fields[idx] = true;
+            let field = schema.field(idx);
             let features = ColumnFeatures::from_field(field);
             column.metadata = field
                 .metadata()
@@ -1906,8 +2138,9 @@ impl PlanResolver<'_> {
             schema
                 .fields()
                 .iter()
-                .filter(|field| !existing_names.contains(&field.name().to_lowercase()))
-                .map(|field| Self::table_column_from_format_field(field.as_ref())),
+                .enumerate()
+                .filter(|&(idx, _)| !matched_fields[idx])
+                .map(|(_, field)| Self::table_column_from_format_field(field.as_ref())),
         );
     }
 

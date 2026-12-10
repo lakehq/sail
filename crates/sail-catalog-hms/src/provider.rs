@@ -262,6 +262,7 @@ pub(crate) fn apply_alter_table_options(
                 "CHECK constraints are handled by lake sources".to_string(),
             ));
         }
+        AlterTableOptions::ClusterBy { .. } => {}
     }
     Ok(())
 }
@@ -2045,6 +2046,7 @@ mod tests {
             partition_by: vec![],
             sort_by: vec![],
             bucket_by: None,
+            cluster_by: None,
             mode: super::CreateTableMode::CreateOrReplace,
             properties: vec![],
             is_external: true,

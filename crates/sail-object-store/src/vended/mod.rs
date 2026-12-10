@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod azure_sas;
 mod builders;
 mod credentials;
 mod routing;

@@ -396,6 +396,11 @@ pub enum CommandNode {
         #[serde(flatten)]
         definition: TableDefinition,
     },
+    ConvertToDelta {
+        table: ObjectName,
+        collect_stats: bool,
+        partition_by: Vec<TableColumnDefinition>,
+    },
     CreateTableAsSelect {
         table: ObjectName,
         #[serde(flatten)]
@@ -951,7 +956,7 @@ pub struct TableDefinition {
     pub partition_by: Vec<PartitionColumn>,
     pub sort_by: Vec<SortOrder>,
     pub bucket_by: Option<SaveBucketBy>,
-    pub cluster_by: Vec<ObjectName>,
+    pub cluster_by: Option<Vec<ObjectName>>,
     pub mode: CreateTableMode,
     pub options: Vec<(String, String)>,
     pub properties: Vec<(String, String)>,
@@ -1463,6 +1468,9 @@ pub enum AlterTableOperation {
     AddCheckConstraint {
         name: Identifier,
         expression: ExprWithSource,
+    },
+    ClusterBy {
+        columns: Vec<ObjectName>,
     },
     // TODO: add all the alter table operations
 }

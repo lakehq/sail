@@ -154,3 +154,189 @@ async fn test_register_staged_delta_table_fails_closed_without_valid_staging_con
     );
     assert!(received_targets(&server).await.is_empty());
 }
+
+#[tokio::test]
+async fn test_get_lakehouse_table_parallel_v1_overlap_and_fallback_cases() {
+    use std::time::Instant;
+
+    use sail_catalog::lakehouse::ResolveLakehouseTableRequest;
+    use sail_common_datafusion::catalog::LakehouseOperation;
+    use serde_json::json;
+    use wiremock::matchers::{path, path_regex};
+
+    let server = MockServer::start().await;
+
+    // 1. Latch V1 via `/delta/v1/config` on first lookup.
+    mount_delta_config_ok(&server).await;
+
+    let legacy_table_path = |name: &str| {
+        path_regex(format!(
+            r"^/tables/main(?:\.|%2[Ee])default(?:\.|%2[Ee]){name}$"
+        ))
+    };
+    let managed_delta_table_json = |name: &str| {
+        json!({
+            "name": name,
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": format!("s3://bucket/{name}"),
+            "table_id": format!("tid-{name}"),
+            "columns": [
+                {"name": "id", "type_name": "LONG", "type_text": "bigint", "type_json": "{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}", "position": 0, "nullable": true}
+            ],
+            "properties": {
+                "delta.feature.catalogManaged": "supported"
+            }
+        })
+    };
+    let delta_load_response_json = |name: &str| {
+        json!({
+            "metadata": {
+                "table-uuid": format!("tid-{name}"),
+                "location": format!("s3://bucket/{name}"),
+                "table-type": "MANAGED",
+                "properties": {
+                    "delta.feature.catalogManaged": "supported"
+                }
+            },
+            "commits": [],
+            "latest-table-version": 0
+        })
+    };
+
+    // Warmup call to latch V1 for catalog "main".
+    Mock::given(method("GET"))
+        .and(legacy_table_path("warmup"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(managed_delta_table_json("warmup")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/delta/v1/catalogs/main/schemas/default/tables/warmup",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(delta_load_response_json("warmup")))
+        .mount(&server)
+        .await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let req = |name: &str| ResolveLakehouseTableRequest {
+        catalog_table: vec!["main".to_string(), "default".to_string(), name.to_string()],
+        operation: LakehouseOperation::Read,
+        requested_format: None,
+        options: vec![],
+    };
+
+    provider
+        .get_lakehouse_table(&database, "warmup", req("warmup"))
+        .await
+        .unwrap();
+    assert!(provider.is_delta_v1_latched("main"));
+
+    // Case 1: Managed Delta table overlaps `get_table` (150ms) and `load_table` (150ms),
+    // and only calls `load_table` once.
+    Mock::given(method("GET"))
+        .and(legacy_table_path("manageddelta"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(150))
+                .set_body_json(managed_delta_table_json("manageddelta")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/delta/v1/catalogs/main/schemas/default/tables/manageddelta",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(150))
+                .set_body_json(delta_load_response_json("manageddelta")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let t0 = Instant::now();
+    let (_status, resolved) = provider
+        .get_lakehouse_table(&database, "manageddelta", req("manageddelta"))
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(280),
+        "expected overlapped requests (<280ms), got {elapsed:?}"
+    );
+    assert_eq!(
+        resolved.execution.delta.as_ref().map(|d| d.catalog_managed),
+        Some(DeltaCatalogManaged::Yes)
+    );
+
+    // Case 2: Failed `get_table` returns promptly without waiting for a slow `load_table`.
+    Mock::given(method("GET"))
+        .and(legacy_table_path("missing"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error_code": "TABLE_DOES_NOT_EXIST",
+            "message": "table not found"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/delta/v1/catalogs/main/schemas/default/tables/missing",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+        .mount(&server)
+        .await;
+
+    let t0 = Instant::now();
+    let err = provider
+        .get_lakehouse_table(&database, "missing", req("missing"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CatalogError::NotFound(_, _)), "{err:?}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "failed get_table waited for slow load_table: {:?}",
+        t0.elapsed()
+    );
+
+    // Case 3: Non-Delta table returns promptly without waiting for a slow `load_table`.
+    Mock::given(method("GET"))
+        .and(legacy_table_path("parquettbl"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "parquettbl",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_type": "EXTERNAL",
+            "data_source_format": "PARQUET",
+            "storage_location": "s3://bucket/parquettbl",
+            "columns": [
+                {"name": "id", "type_name": "LONG", "type_text": "bigint", "type_json": "{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}", "position": 0, "nullable": true}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/delta/v1/catalogs/main/schemas/default/tables/parquettbl",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+        .mount(&server)
+        .await;
+
+    let t0 = Instant::now();
+    let (_status, resolved) = provider
+        .get_lakehouse_table(&database, "parquettbl", req("parquettbl"))
+        .await
+        .unwrap();
+    assert!(resolved.execution.delta.is_none());
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "non-Delta table waited for slow load_table: {:?}",
+        t0.elapsed()
+    );
+}

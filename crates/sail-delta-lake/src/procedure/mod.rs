@@ -67,12 +67,6 @@ impl LakeProcedureProvider for DeltaLakeSource {
             else {
                 return plan_err!("Delta maintenance requires a table");
             };
-            if optional_bool(&call.invocation, "full")?.unwrap_or(false)
-                || optional_string(&call.invocation, "zorder")?.is_some()
-            {
-                // TODO: Plan OPTIMIZE FULL and ZORDER rewrites before accepting these options.
-                return not_impl_err!("OPTIMIZE FULL and ZORDER are not implemented");
-            }
             if optional_string(&call.invocation, "mode")?
                 .is_some_and(|mode| !mode.eq_ignore_ascii_case("FULL"))
             {

@@ -16,24 +16,33 @@ use datafusion_common::Result;
 use log::debug;
 use sail_cache::file_listing_cache::MokaFileListingCache;
 use sail_cache::file_metadata_cache::MokaFileMetadataCache;
+use sail_cache::file_range_cache::MokaFileRangeCache;
 use sail_cache::file_statistics_cache::MokaFileStatisticsCache;
 use sail_common::config::{
     AppConfig, CacheType, FairMemoryPoolConfig, GreedyMemoryPoolConfig, MemoryPoolConfig,
 };
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
+use sail_delta_lake::DeltaSnapshotCache;
+use sail_iceberg::IcebergMetadataCache;
 use sail_object_store::{DynamicObjectStoreRegistry, VendedRegistryTarget};
 
 pub struct SessionRuntime {
     pub runtime_env: Arc<RuntimeEnv>,
     pub multipart: Arc<MultipartStoreProvider>,
     pub file_listing_cache: Option<Arc<MokaFileListingCache>>,
+    pub file_range_cache: Option<Arc<MokaFileRangeCache>>,
+    pub delta_snapshot_cache: Option<Arc<DeltaSnapshotCache>>,
+    pub iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
 }
 
 pub(crate) struct RegisteredSessionRuntime {
     pub runtime_env: Arc<RuntimeEnv>,
     pub multipart: Option<Arc<MultipartStoreProvider>>,
     pub file_listing_cache: Option<Arc<MokaFileListingCache>>,
+    pub file_range_cache: Option<Arc<MokaFileRangeCache>>,
+    pub delta_snapshot_cache: Option<Arc<DeltaSnapshotCache>>,
+    pub iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
     pub registry_target: VendedRegistryTarget,
 }
 
@@ -43,6 +52,9 @@ pub struct RuntimeEnvFactory {
     global_file_listing_cache: Option<Arc<MokaFileListingCache>>,
     global_file_statistics_cache: Option<Arc<MokaFileStatisticsCache>>,
     global_file_metadata_cache: Option<Arc<MokaFileMetadataCache>>,
+    global_file_range_cache: Option<Arc<MokaFileRangeCache>>,
+    global_delta_snapshot_cache: Option<Arc<DeltaSnapshotCache>>,
+    global_iceberg_metadata_cache: Option<Arc<IcebergMetadataCache>>,
 }
 
 impl RuntimeEnvFactory {
@@ -53,6 +65,9 @@ impl RuntimeEnvFactory {
             global_file_listing_cache: None,
             global_file_statistics_cache: None,
             global_file_metadata_cache: None,
+            global_file_range_cache: None,
+            global_delta_snapshot_cache: None,
+            global_iceberg_metadata_cache: None,
         }
     }
 
@@ -73,6 +88,9 @@ impl RuntimeEnvFactory {
             runtime_env,
             multipart,
             file_listing_cache,
+            file_range_cache,
+            delta_snapshot_cache,
+            iceberg_metadata_cache,
             registry_target: _,
         } = self.create_with_registry(mutator)?;
         let multipart =
@@ -81,6 +99,9 @@ impl RuntimeEnvFactory {
             runtime_env,
             multipart,
             file_listing_cache,
+            file_range_cache,
+            delta_snapshot_cache,
+            iceberg_metadata_cache,
         })
     }
 
@@ -99,6 +120,9 @@ impl RuntimeEnvFactory {
         let dynamic_registry: Arc<dyn ObjectStoreRegistry> =
             Arc::clone(&registry) as Arc<dyn ObjectStoreRegistry>;
         let file_listing_cache = self.create_file_listing_cache();
+        let file_range_cache = self.create_file_range_cache();
+        let delta_snapshot_cache = self.create_delta_snapshot_cache();
+        let iceberg_metadata_cache = self.create_iceberg_metadata_cache();
         let cache_config = CacheManagerConfig::default()
             .with_file_statistics_cache(self.create_file_statistics_cache())
             .with_list_files_cache(
@@ -143,6 +167,9 @@ impl RuntimeEnvFactory {
             runtime_env,
             multipart,
             file_listing_cache,
+            file_range_cache,
+            delta_snapshot_cache,
+            iceberg_metadata_cache,
             registry_target,
         })
     }
@@ -243,6 +270,84 @@ impl RuntimeEnvFactory {
             CacheType::Session => {
                 debug!("Using session file metadata cache");
                 Arc::new(MokaFileMetadataCache::new(ttl, size_limit))
+            }
+        }
+    }
+
+    fn create_file_range_cache(&mut self) -> Option<Arc<MokaFileRangeCache>> {
+        let ttl = self.config.parquet.file_range_cache.ttl;
+        let size_limit = self.config.parquet.file_range_cache.size_limit;
+        let max_entry_size = self.config.parquet.file_range_cache.max_entry_size;
+        match &self.config.parquet.file_range_cache.r#type {
+            CacheType::None => {
+                debug!("Not using file range cache");
+                None
+            }
+            CacheType::Global => {
+                debug!("Using global file range cache");
+                Some(
+                    self.global_file_range_cache
+                        .get_or_insert_with(|| {
+                            Arc::new(MokaFileRangeCache::new(ttl, size_limit, max_entry_size))
+                        })
+                        .clone(),
+                )
+            }
+            CacheType::Session => {
+                debug!("Using session file range cache");
+                Some(Arc::new(MokaFileRangeCache::new(
+                    ttl,
+                    size_limit,
+                    max_entry_size,
+                )))
+            }
+        }
+    }
+
+    fn create_delta_snapshot_cache(&mut self) -> Option<Arc<DeltaSnapshotCache>> {
+        let ttl = self.config.execution.delta_snapshot_cache.ttl;
+        let max_entries = self.config.execution.delta_snapshot_cache.max_entries;
+        match &self.config.execution.delta_snapshot_cache.r#type {
+            CacheType::None => {
+                debug!("Not using Delta snapshot cache");
+                None
+            }
+            CacheType::Global => {
+                debug!("Using global Delta snapshot cache");
+                Some(
+                    self.global_delta_snapshot_cache
+                        .get_or_insert_with(|| Arc::new(DeltaSnapshotCache::new(ttl, max_entries)))
+                        .clone(),
+                )
+            }
+            CacheType::Session => {
+                debug!("Using session Delta snapshot cache");
+                Some(Arc::new(DeltaSnapshotCache::new(ttl, max_entries)))
+            }
+        }
+    }
+
+    fn create_iceberg_metadata_cache(&mut self) -> Option<Arc<IcebergMetadataCache>> {
+        let ttl = self.config.execution.iceberg_metadata_cache.ttl;
+        let max_entries = self.config.execution.iceberg_metadata_cache.max_entries;
+        match &self.config.execution.iceberg_metadata_cache.r#type {
+            CacheType::None => {
+                debug!("Not using Iceberg metadata cache");
+                None
+            }
+            CacheType::Global => {
+                debug!("Using global Iceberg metadata cache");
+                Some(
+                    self.global_iceberg_metadata_cache
+                        .get_or_insert_with(|| {
+                            Arc::new(IcebergMetadataCache::new(ttl, max_entries))
+                        })
+                        .clone(),
+                )
+            }
+            CacheType::Session => {
+                debug!("Using session Iceberg metadata cache");
+                Some(Arc::new(IcebergMetadataCache::new(ttl, max_entries)))
             }
         }
     }

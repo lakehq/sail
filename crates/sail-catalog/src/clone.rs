@@ -82,6 +82,11 @@ impl StageTableOptions {
                     "Iceberg migration staging".into(),
                 ));
             }
+            Self::DeltaConvert { .. } => {
+                return Err(CatalogError::NotSupported(
+                    "Delta conversion staging".into(),
+                ));
+            }
             Self::ShallowClone {
                 default_location,
                 location,
@@ -110,6 +115,7 @@ impl StageTableOptions {
             partition_by: vec![],
             sort_by: vec![],
             bucket_by: None,
+            cluster_by: None,
             mode,
             properties: vec![],
             is_external: external,

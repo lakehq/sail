@@ -550,6 +550,67 @@
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
 
+- key: execution.delta_snapshot_cache.type
+  type: string
+  default: "global"
+  description: |
+    The type of cache for Delta Lake table snapshots across queries.
+    Cached snapshots are validated against the latest catalog-ratified commits or
+    Delta log entries before reuse so stale table states are never served.
+    Valid values are `none`, `global` (for a global cache), and `session` (for a per-session cache).
+  experimental: true
+
+- key: execution.delta_snapshot_cache.ttl
+  type: number
+  default: "1800"
+  description: |
+    The time-to-live (TTL) in seconds for cached Delta Lake snapshots.
+    This setting is only effective when the cache is enabled.
+    Setting the value to `0` disables the TTL.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.delta_snapshot_cache.max_entries
+  type: number
+  default: "256"
+  description: |
+    Maximum number of Delta Lake table snapshots to cache.
+    This setting is only effective when the cache is enabled.
+    When the limit is reached, least recently used entries are evicted.
+    Setting the value to `0` disables the limit.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.iceberg_metadata_cache.type
+  type: string
+  default: "global"
+  description: |
+    The type of cache for immutable Iceberg table metadata JSON, manifest list Avro,
+    and manifest Avro files read from remote object storage.
+    Valid values are `none`, `global` (for a global cache), and `session` (for a per-session cache).
+  experimental: true
+
+- key: execution.iceberg_metadata_cache.ttl
+  type: number
+  default: "1800"
+  description: |
+    The time-to-live (TTL) in seconds for cached Iceberg metadata entries.
+    This setting is only effective when the cache is enabled.
+    Setting the value to `0` disables the TTL.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: execution.iceberg_metadata_cache.max_entries
+  type: number
+  default: "1024"
+  description: |
+    Maximum number of Iceberg metadata entries (table metadata, manifest lists, and manifests) to cache.
+    This setting is only effective when the cache is enabled.
+    When the limit is reached, least recently used entries are evicted.
+    Setting the value to `0` disables the limit.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
 - key: execution.checkpoint.path
   type: string
   default: ""
@@ -945,6 +1006,48 @@
   description: |
     (Reading) Maximum size in bytes for the Parquet metadata cache.
     Setting the value to `0` disables the limit.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: parquet.file_range_cache.type
+  type: string
+  default: "global"
+  description: |
+    (Reading) The type of cache for Parquet byte ranges read from object storage.
+    This setting avoids repeatedly fetching identical Parquet column byte ranges
+    across queries or repeated scans within the same query.
+    Cached entries are keyed by object metadata and automatically invalidated
+    when the underlying file is modified.
+    Valid values are `none`, `global` (for a global cache), and `session` (for a per-session cache).
+  experimental: true
+
+- key: parquet.file_range_cache.ttl
+  type: number
+  default: "1800"
+  description: |
+    (Reading) The time-to-live (TTL) in seconds for cached Parquet byte ranges.
+    This setting is only effective when the cache is enabled.
+    Setting the value to `0` disables the TTL.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: parquet.file_range_cache.size_limit
+  type: number
+  default: "268435456"
+  description: |
+    (Reading) Maximum total size in bytes for the Parquet byte-range cache.
+    When the limit is reached, least recently used entries are evicted.
+    Setting the value to `0` disables the limit.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: parquet.file_range_cache.max_entry_size
+  type: number
+  default: "16777216"
+  description: |
+    (Reading) Maximum size in bytes of a single Parquet byte range eligible for caching.
+    Ranges larger than this limit bypass the cache to avoid evicting smaller hot entries.
+    Setting the value to `0` disables the per-entry size limit.
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
 

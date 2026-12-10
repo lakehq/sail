@@ -186,6 +186,7 @@ pub async fn install_create_plan_storage_credentials<C: SessionExtensionAccessor
         &create_plan.table.execution,
         None,
         staging_table_id,
+        None,
         update,
     )
     .await?;
@@ -273,6 +274,7 @@ pub async fn install_execution_storage_credentials<C: SessionExtensionAccessor +
         execution,
         session_catalog,
         None,
+        None,
         update,
     )
     .await?;
@@ -286,6 +288,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
     execution: &LakehouseExecutionContext,
     session_catalog: Option<&Arc<dyn CatalogProvider>>,
     staging_table_id: Option<String>,
+    purpose: Option<TableAccessPurpose>,
     update: TableStorageCredentialsUpdate,
 ) -> CatalogResult<Option<InstalledTableRoutes>> {
     enum InstallAction {
@@ -411,13 +414,22 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             let Some(target) = storage_route_target(location, &execution.format) else {
                 return Ok(None);
             };
-            let requested_access = match execution.operation {
-                LakehouseOperation::Write
-                | LakehouseOperation::WritePrecondition
-                | LakehouseOperation::Create
-                | LakehouseOperation::Register
-                | LakehouseOperation::Alter => StorageAccess::ReadWrite,
-                LakehouseOperation::Read | LakehouseOperation::Maintenance => StorageAccess::Read,
+            let requested_access = match (execution.operation, purpose) {
+                (
+                    LakehouseOperation::Write
+                    | LakehouseOperation::WritePrecondition
+                    | LakehouseOperation::Create
+                    | LakehouseOperation::Register
+                    | LakehouseOperation::Alter,
+                    _,
+                )
+                | (
+                    LakehouseOperation::Maintenance,
+                    Some(TableAccessPurpose::DataWrite | TableAccessPurpose::Commit),
+                ) => StorageAccess::ReadWrite,
+                (LakehouseOperation::Read | LakehouseOperation::Maintenance, _) => {
+                    StorageAccess::Read
+                }
             };
             if stores.contains_access(&owner, &target, requested_access)
                 || stores.is_not_issued(&owner, &target, requested_access)
@@ -583,8 +595,17 @@ pub async fn begin_table_access_and_install_credentials<C: SessionExtensionAcces
         Err(error) => return Err(error),
     };
     let update = initial_credentials.overlay(session_credentials);
-    install_execution_storage_credentials(ctx, table, None, &context, session_catalog, update)
-        .await?;
+    let _ = install_execution_storage_credentials_inner(
+        ctx,
+        table,
+        None,
+        &context,
+        session_catalog,
+        None,
+        Some(purpose),
+        update,
+    )
+    .await?;
     Ok(context)
 }
 
@@ -613,6 +634,7 @@ pub async fn install_replacement_storage_credentials<C: SessionExtensionAccessor
         table,
         Some(&staged.replacement.location),
         execution,
+        None,
         None,
         None,
         update,
@@ -1035,5 +1057,102 @@ mod tests {
         );
         assert!(provider.requests.lock().unwrap().is_empty());
         assert_eq!(vended.routes_version(), 0);
+    }
+
+    #[tokio::test]
+    async fn maintenance_access_purpose_controls_requested_credentials() {
+        let mut resolved = test_resolved_table();
+        resolved.execution.operation = LakehouseOperation::Maintenance;
+        let reference = vec!["default".to_string(), "items".to_string()];
+
+        let provider = Arc::new(TtlCatalog {
+            response: || {
+                Ok(Some(TableStorageCredentials {
+                    credential: StorageCredential::GcsOauth {
+                        token: "vended-token".to_string(),
+                    },
+                    expires_at_ms: None,
+                    access: StorageAccess::Read,
+                }))
+            },
+            requests: Mutex::new(Vec::new()),
+            vended_credentials: true,
+        });
+        let (ctx, manager, vended) = test_session(Arc::clone(&provider));
+        let (_, owner, _) = table_owner(&manager, &reference).unwrap();
+        let target = storage_route_target(LOCATION, &LakehouseFormat::Delta).unwrap();
+
+        // MetadataRead installs a Read route only.
+        begin_table_access_and_install_credentials(
+            &ctx,
+            &reference,
+            None,
+            resolved.execution.clone(),
+            TableAccessPurpose::MetadataRead,
+            TableStorageCredentialsUpdate::FetchOnDemand,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *provider.requests.lock().unwrap(),
+            vec![StorageAccess::Read]
+        );
+        assert!(vended.contains_access(&owner, &target, StorageAccess::Read));
+        assert!(!vended.contains_access(&owner, &target, StorageAccess::ReadWrite));
+
+        // Commit on a session that already has a Read-only route upgrades it to ReadWrite.
+        let upgrade_provider = Arc::new(TtlCatalog {
+            response: || {
+                Ok(Some(TableStorageCredentials {
+                    credential: StorageCredential::GcsOauth {
+                        token: "vended-rw-token".to_string(),
+                    },
+                    expires_at_ms: None,
+                    access: StorageAccess::ReadWrite,
+                }))
+            },
+            requests: Mutex::new(Vec::new()),
+            vended_credentials: true,
+        });
+        let (ctx_upgrade, _, vended_upgrade) = test_session(Arc::clone(&upgrade_provider));
+        // Seed a Read-only route directly via MetadataRead using a Read-only credential first.
+        let read_only = ScopedTableStorageCredentials::vended(
+            LOCATION,
+            TableStorageCredentials {
+                credential: StorageCredential::GcsOauth {
+                    token: "vended-read-token".to_string(),
+                },
+                expires_at_ms: None,
+                access: StorageAccess::Read,
+            },
+        );
+        begin_table_access_and_install_credentials(
+            &ctx_upgrade,
+            &reference,
+            None,
+            resolved.execution.clone(),
+            TableAccessPurpose::MetadataRead,
+            TableStorageCredentialsUpdate::Provided(vec![read_only]),
+        )
+        .await
+        .unwrap();
+        assert!(vended_upgrade.contains_access(&owner, &target, StorageAccess::Read));
+        assert!(!vended_upgrade.contains_access(&owner, &target, StorageAccess::ReadWrite));
+
+        begin_table_access_and_install_credentials(
+            &ctx_upgrade,
+            &reference,
+            None,
+            resolved.execution,
+            TableAccessPurpose::Commit,
+            TableStorageCredentialsUpdate::FetchOnDemand,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *upgrade_provider.requests.lock().unwrap(),
+            vec![StorageAccess::ReadWrite]
+        );
+        assert!(vended_upgrade.contains_access(&owner, &target, StorageAccess::ReadWrite));
     }
 }

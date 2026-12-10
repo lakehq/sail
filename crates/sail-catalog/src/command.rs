@@ -61,6 +61,12 @@ pub enum CloneTarget {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum ConvertTarget {
+    Path(String),
+    Table(Vec<String>),
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum CatalogCommand {
     CurrentCatalog,
     SetCurrentCatalog {
@@ -104,6 +110,11 @@ pub enum CatalogCommand {
         location: Option<String>,
         mode: sail_common::spec::CreateTableMode,
         is_external: bool,
+    },
+    ConvertToDelta {
+        target: ConvertTarget,
+        collect_stats: bool,
+        partition_by: Vec<CreateTableColumnOptions>,
     },
     TableExists {
         table: Vec<String>,
@@ -236,6 +247,7 @@ impl CatalogCommand {
             CatalogCommand::DropDatabase { .. } => "DropDatabase",
             CatalogCommand::CreateTable { .. } => "CreateTable",
             CatalogCommand::CloneTable { .. } => "CloneTable",
+            CatalogCommand::ConvertToDelta { .. } => "ConvertToDelta",
             CatalogCommand::TableExists { .. } => "TableExists",
             CatalogCommand::GetTable { .. } => "GetTable",
             CatalogCommand::ShowTables { .. } => "ShowTables",
@@ -295,7 +307,8 @@ impl CatalogCommand {
             | CatalogCommand::SetCurrentDatabase { .. }
             | CatalogCommand::SetCurrentNamespace { .. }
             | CatalogCommand::RegisterFunction { .. }
-            | CatalogCommand::RegisterTableFunction { .. } => display.empty().schema()?,
+            | CatalogCommand::RegisterTableFunction { .. }
+            | CatalogCommand::ConvertToDelta { .. } => display.empty().schema()?,
             CatalogCommand::CurrentCatalog | CatalogCommand::CurrentDatabase => {
                 display.strings().schema()?
             }
@@ -484,6 +497,7 @@ impl CatalogCommand {
                             .collect(),
                         comment: options.comment,
                         partition_by: options.partition_by,
+                        cluster_by: options.cluster_by,
                         properties: options.properties,
                         replace: true,
                         lakehouse_table: Some(plan.execution),
@@ -592,6 +606,7 @@ impl CatalogCommand {
                 };
                 let is_write_precondition = options.is_write_precondition;
                 let original_columns = options.columns.clone();
+                let original_cluster_by = options.cluster_by.clone();
                 let (status, initial_credentials) = if let Some(create_commit) = created_metadata {
                     let staging_table_id = create_plan
                         .staged
@@ -660,6 +675,7 @@ impl CatalogCommand {
                         &status,
                         &create_plan,
                         &original_columns,
+                        original_cluster_by,
                     )
                     .await?;
                 }
@@ -686,6 +702,15 @@ impl CatalogCommand {
                     metrics.as_slice(),
                     clone_result_schema()?,
                 )?
+            }
+            CatalogCommand::ConvertToDelta {
+                target,
+                collect_stats,
+                partition_by,
+            } => {
+                super::convert::convert_to_delta(ctx, manager, target, collect_stats, partition_by)
+                    .await?;
+                display.empty().to_record_batch(vec![])?
             }
             CatalogCommand::TableExists { table } => {
                 let value = match manager.get_table_or_view(&table).await {
@@ -1076,6 +1101,13 @@ impl CatalogCommand {
                     {
                         return Err(CatalogError::NotSupported(
                             "Identifier, partition and write order evolution require an Iceberg table".into(),
+                        ));
+                    }
+                    if matches!(options, AlterTableOptions::ClusterBy { .. })
+                        && !format.eq_ignore_ascii_case("delta")
+                    {
+                        return Err(CatalogError::NotSupported(
+                            "ALTER TABLE CLUSTER BY requires a Delta table".into(),
                         ));
                     }
                     if !is_lakehouse_format(&format) {
@@ -1667,6 +1699,7 @@ async fn prepare_created_table_storage_metadata(
     status: &sail_common_datafusion::catalog::TableStatus,
     create_plan: &LakehouseCreatePlan,
     original_columns: &[CreateTableColumnOptions],
+    original_cluster_by: Option<Vec<Vec<String>>>,
 ) -> CatalogResult<()> {
     let LakehouseCreateMaterialization::AfterCatalogLakeSource { mode, .. } =
         &create_plan.materialization
@@ -1734,6 +1767,7 @@ async fn prepare_created_table_storage_metadata(
             columns,
             comment: comment.clone(),
             partition_by: partition_by.clone(),
+            cluster_by: original_cluster_by,
             properties: properties.clone(),
             replace: false,
             lakehouse_table,
@@ -1893,6 +1927,7 @@ fn lake_source_create_table_info(
             .collect(),
         comment: options.comment.clone(),
         partition_by: options.partition_by.clone(),
+        cluster_by: options.cluster_by.clone(),
         properties: options.properties.clone(),
         replace,
         lakehouse_table,

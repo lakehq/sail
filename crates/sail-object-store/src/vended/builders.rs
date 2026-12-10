@@ -6,7 +6,7 @@ use std::sync::Arc;
 use datafusion_common::Result as DataFusionResult;
 use object_store::aws::{AwsCredential, AwsCredentialProvider};
 use object_store::azure::{
-    AzureConfigKey, AzureCredential, AzureCredentialProvider, MicrosoftAzure, MicrosoftAzureBuilder,
+    AzureConfigKey, AzureCredential, AzureCredentialProvider, MicrosoftAzureBuilder,
 };
 use object_store::gcp::{
     GcpCredential, GcpCredentialProvider, GoogleCloudStorage, GoogleCloudStorageBuilder,
@@ -22,6 +22,7 @@ use tokio::runtime::Handle;
 use url::Url;
 
 use super::VendedObjectStores;
+use super::azure_sas::VendedAzureSasStore;
 use super::credentials::{SessionCredentials, VendedCredentialAdapter, VendedCredentialProvider};
 use super::routing::PrefixRoutingObjectStore;
 use super::state::{StoreKey, StoreMap};
@@ -178,9 +179,11 @@ pub(super) fn target_store_location(target: &StorageRouteTarget) -> Url {
 fn build_vended_azure_store(
     location: &Url,
     provider: AzureCredentialProvider,
-) -> Result<MicrosoftAzure> {
-    let mut builder = MicrosoftAzureBuilder::new()
-        .with_client_options(apply_env_client_options(ClientOptions::new(), "AZURE_"));
+) -> Result<VendedAzureSasStore> {
+    let client_options = apply_env_client_options(ClientOptions::new(), "AZURE_");
+    let mut builder = MicrosoftAzureBuilder::new().with_client_options(client_options.clone());
+    let mut endpoint = None;
+    let mut account_override = None;
     for (key, value) in std::env::vars_os() {
         if let (Ok(key), Ok(value)) = (key.into_string(), value.into_string())
             && key.starts_with("AZURE_")
@@ -192,14 +195,27 @@ fn build_vended_azure_store(
                     | AzureConfigKey::AccountName
             )
         {
+            if config_key == AzureConfigKey::Endpoint {
+                endpoint = Some(value.clone());
+            } else if config_key == AzureConfigKey::AccountName {
+                account_override = Some(value.clone());
+            }
             builder = builder.with_config(config_key, value);
         }
     }
-    builder
+    let inner = builder
         .with_url(canonical_url_string(location))
-        .with_credentials(provider)
+        .with_credentials(Arc::clone(&provider))
         .with_skip_signature(false)
-        .build()
+        .build()?;
+    VendedAzureSasStore::try_new(
+        inner,
+        location,
+        endpoint.as_deref(),
+        account_override.as_deref(),
+        provider,
+        &client_options,
+    )
 }
 
 /// Builds a vended Google Cloud Storage object store isolated from ambient service-account

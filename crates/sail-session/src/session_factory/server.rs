@@ -179,6 +179,9 @@ impl ServerSessionFactory {
             runtime_env,
             multipart,
             file_listing_cache,
+            file_range_cache,
+            delta_snapshot_cache,
+            iceberg_metadata_cache,
             registry_target,
         } = self
             .runtime_env
@@ -187,6 +190,15 @@ impl ServerSessionFactory {
             config.set_extension(multipart);
         }
         if let Some(cache) = file_listing_cache {
+            config.set_extension(cache);
+        }
+        if let Some(cache) = file_range_cache {
+            config.set_extension(cache);
+        }
+        if let Some(cache) = delta_snapshot_cache {
+            config.set_extension(cache);
+        }
+        if let Some(cache) = iceberg_metadata_cache {
             config.set_extension(cache);
         }
         // The storage credentials issued by catalogs stay in the session.

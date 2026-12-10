@@ -48,6 +48,31 @@ pub struct LakeSourceClone {
     pub post_commit: futures::future::BoxFuture<'static, ()>,
 }
 
+/// Information needed by a lake source to convert an existing Parquet table
+/// directory in-place into a lakehouse table (e.g. `CONVERT TO DELTA`).
+#[derive(Debug, Clone)]
+pub struct LakeSourceConvertToDeltaInfo {
+    pub path: String,
+    pub collect_stats: bool,
+    /// Declared partition columns (for path-based conversion with `PARTITIONED BY`,
+    /// or inherited from catalog metadata for catalog table conversion).
+    pub partition_columns: Vec<LakeSourceCreateTableColumn>,
+    /// Authoritative table columns when converting a catalog table.
+    pub table_columns: Option<Vec<LakeSourceCreateTableColumn>>,
+    pub comment: Option<String>,
+    pub properties: Vec<(String, String)>,
+}
+
+/// Prepared in-place Parquet-to-Delta conversion and its deferred storage publication.
+pub struct LakeSourceConvertToDelta {
+    /// True if the target directory was already a valid Delta table (no-op).
+    pub already_delta: bool,
+    pub metadata: LakeSourceMetadata,
+    pub publish: futures::future::BoxFuture<'static, Result<()>>,
+    /// Best-effort storage maintenance to run after successful publication.
+    pub post_commit: futures::future::BoxFuture<'static, ()>,
+}
+
 /// A column definition used when catalog DDL asks a lake source to create
 /// storage metadata before registering the catalog object.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, serde::Serialize, serde::Deserialize)]
@@ -111,6 +136,7 @@ pub struct LakeSourceCreateTableInfo {
     pub columns: Vec<LakeSourceCreateTableColumn>,
     pub comment: Option<String>,
     pub partition_by: Vec<CatalogPartitionField>,
+    pub cluster_by: Option<Vec<Vec<String>>>,
     pub properties: Vec<(String, String)>,
     pub replace: bool,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
@@ -226,6 +252,11 @@ pub enum LakeSourceAlterTableOperation {
         name: String,
         if_exists: bool,
     },
+    /// Sets or clears Liquid Clustering columns (`ALTER TABLE ... CLUSTER BY (...)` / `NONE`).
+    ClusterBy {
+        columns: Vec<Vec<String>>,
+        case_sensitive: bool,
+    },
 }
 
 /// A lakehouse data source with table metadata, DML, and DDL semantics.
@@ -311,6 +342,16 @@ pub trait LakeSource: DataSource {
     ) -> Result<LakeSourceClone> {
         let _ = (ctx, source, destination, mode);
         not_impl_err!("SHALLOW CLONE is not supported for '{}'", self.name())
+    }
+
+    /// Prepares an in-place conversion of Parquet files into a lakehouse table.
+    async fn prepare_convert_to_delta(
+        &self,
+        ctx: &TaskContext,
+        info: LakeSourceConvertToDeltaInfo,
+    ) -> Result<LakeSourceConvertToDelta> {
+        let _ = (ctx, info);
+        not_impl_err!("CONVERT TO DELTA is not supported for '{}'", self.name())
     }
 
     /// Atomically creates or replaces an empty lakehouse table from a staged catalog replacement.
@@ -399,6 +440,12 @@ pub trait LakeSource: DataSource {
             | LakeSourceAlterTableOperation::DropCheckConstraint { .. } => {
                 not_impl_err!(
                     "CHECK constraint alteration not supported for lake source '{}'",
+                    self.name()
+                )
+            }
+            LakeSourceAlterTableOperation::ClusterBy { .. } => {
+                not_impl_err!(
+                    "CLUSTER BY alteration not supported for lake source '{}'",
                     self.name()
                 )
             }

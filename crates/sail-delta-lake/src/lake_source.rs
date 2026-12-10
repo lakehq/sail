@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::Session;
 use datafusion::common::{DFSchema, DataFusionError, Result, not_impl_err, plan_err};
 use datafusion::logical_expr::{LogicalPlan, TableSource};
@@ -15,6 +15,8 @@ use datafusion_expr::expr::Sort;
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
+use sail_common::geoarrow::extension::GeoArrowWkbType;
+use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaMetadataInfo, DeltaProtocolInfo, is_delta_coordinated_property,
@@ -43,7 +45,10 @@ use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
+use sail_common_datafusion::variant::{
+    EXTENSION_TYPE_METADATA_KEY, is_marked_variant_storage_type, is_variant_storage_field,
+    with_variant_extension_if_marked_storage,
+};
 use sail_data_source::options::ResolveOptions;
 use sail_data_source::resolve_table_url;
 use sail_logical_plan::check_constraints::apply_delta_check_constraint_filter;
@@ -118,7 +123,7 @@ impl DataSource for DeltaLakeSource {
             bucket_by: _,
             sort_order: _,
             options,
-            read_case_sensitive: _,
+            read_case_sensitive,
             snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
@@ -128,6 +133,7 @@ impl DataSource for DeltaLakeSource {
             table_url,
             schema,
             options,
+            read_case_sensitive,
             lakehouse_table,
             snapshot_pins.as_deref(),
         )
@@ -144,7 +150,7 @@ impl DataSource for DeltaLakeSource {
             bucket_by: _,
             sort_order: _,
             options,
-            read_case_sensitive: _,
+            read_case_sensitive,
             snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
@@ -154,6 +160,7 @@ impl DataSource for DeltaLakeSource {
             table_url,
             schema,
             options,
+            read_case_sensitive,
             lakehouse_table,
             snapshot_pins.as_deref(),
         )
@@ -176,6 +183,7 @@ impl DataSource for DeltaLakeSource {
             partition_by,
             bucket_by,
             sort_order,
+            cluster_by,
             options,
             lakehouse_table,
             snapshot_pins,
@@ -263,6 +271,7 @@ impl DataSource for DeltaLakeSource {
                     partition_by,
                     bucket_by,
                     sort_order,
+                    cluster_by,
                     options,
                     lakehouse_table,
                     snapshot_pins,
@@ -325,6 +334,14 @@ impl LakeSource for DeltaLakeSource {
         crate::clone::prepare(ctx, source, destination, mode).await
     }
 
+    async fn prepare_convert_to_delta(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+        info: sail_common_datafusion::lakesource::LakeSourceConvertToDeltaInfo,
+    ) -> Result<sail_common_datafusion::lakesource::LakeSourceConvertToDelta> {
+        crate::convert::prepare(ctx, info).await
+    }
+
     fn procedure_provider(
         self: Arc<Self>,
     ) -> Option<Arc<dyn sail_common_datafusion::lakeprocedure::LakeProcedureProvider>> {
@@ -373,7 +390,7 @@ impl LakeSource for DeltaLakeSource {
             bucket_by: _,
             sort_order: _,
             options,
-            read_case_sensitive: _,
+            read_case_sensitive,
             snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
@@ -383,6 +400,7 @@ impl LakeSource for DeltaLakeSource {
             table_url,
             schema,
             options,
+            read_case_sensitive,
             lakehouse_table,
             snapshot_pins.as_deref(),
         )
@@ -579,6 +597,19 @@ impl LakeSource for DeltaLakeSource {
                 .await
                 .map(|()| false)
             }
+            LakeSourceAlterTableOperation::ClusterBy {
+                columns,
+                case_sensitive,
+            } => {
+                crate::ddl::alter_clustering(
+                    ctx,
+                    path,
+                    lakehouse_table.as_ref(),
+                    columns,
+                    case_sensitive,
+                )
+                .await
+            }
         }?;
         Ok(
             sail_common_datafusion::lakesource::LakeSourceAlterTableResult {
@@ -626,6 +657,7 @@ pub struct DeltaWriteNodeOptions {
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
     pub sort_order: Vec<Sort>,
+    pub cluster_by: Option<Vec<Vec<String>>>,
     #[educe(PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
     pub options: Vec<OptionLayer>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
@@ -701,6 +733,7 @@ pub(crate) async fn plan_delta_write(
         partition_by,
         bucket_by: _,
         sort_order,
+        cluster_by,
         options,
         mut lakehouse_table,
         snapshot_pins,
@@ -1263,6 +1296,7 @@ pub(crate) async fn plan_delta_write(
         table_exists,
     )
     .with_output(output)
+    .with_cluster_by(cluster_by)
     .with_generation_expressions(extract_generation_expressions(Some(logical_schema)))
     .with_default_expressions(extract_default_expressions(Some(logical_schema)))
     .with_target_nullability(target_nullability)
@@ -1477,6 +1511,7 @@ impl DeltaLakeSource {
             columns,
             comment,
             partition_by,
+            cluster_by,
             properties,
             replace,
             lakehouse_table,
@@ -1607,6 +1642,14 @@ impl DeltaLakeSource {
                 let snapshot = table
                     .snapshot()
                     .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                if let Some(requested_cluster_by) = &cluster_by {
+                    crate::clustering::validate_existing_table_clustering(
+                        snapshot,
+                        requested_cluster_by,
+                        false,
+                    )
+                    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+                }
                 return Ok(LakeSourceCreateTableResult {
                     schema: Some(
                         snapshot
@@ -1698,6 +1741,7 @@ impl DeltaLakeSource {
             columns: &columns,
             comment,
             partition_by: &partition_by,
+            cluster_by: cluster_by.as_deref(),
             properties,
             mode,
         })?;
@@ -1731,6 +1775,9 @@ impl DeltaLakeSource {
             actions.push(CommitAction::Protocol(built.protocol));
         }
         actions.push(CommitAction::Metadata(built.metadata));
+        if let Some(dm) = built.clustering_domain_metadata {
+            actions.push(CommitAction::DomainMetadata(dm));
+        }
         if let Some(snapshot) = replace_snapshot.as_ref() {
             actions.extend(
                 adds_to_remove_actions(snapshot.adds().to_vec())
@@ -2355,6 +2402,18 @@ fn synthetic_operation_field(
     }
 }
 
+/// Merge an existing protocol with a desired one. The result preserves every feature and
+/// version already present on the table, and adds anything additionally required by
+/// `desired`. Returns `(merged, upgraded)` where `upgraded` indicates whether the merged
+/// protocol differs from `existing` and therefore needs to be written as a new action.
+pub(crate) fn merge_protocol_for_upgrade(
+    existing: &crate::spec::Protocol,
+    desired: &crate::spec::Protocol,
+) -> (crate::spec::Protocol, bool) {
+    let merged = existing.merge_upgrade_requirements(desired);
+    let upgraded = merged != *existing;
+    (merged, upgraded)
+}
 /// Parse a location string into a [`Url`]. Accepts both fully-qualified URLs and
 /// local absolute file system paths.
 pub(crate) fn parse_location_to_url(path: &str) -> Result<Url> {
@@ -2549,6 +2608,7 @@ fn validate_replace_overwrite_schema_properties(properties: &[(String, String)])
 pub(crate) struct DeltaTableDefinitionInput<'a> {
     pub kernel_schema: StructType,
     pub partition_columns: Vec<String>,
+    pub cluster_by: Option<&'a [Vec<String>]>,
     pub configuration: HashMap<String, String>,
     pub comment: Option<String>,
     pub existing_snapshot: Option<&'a DeltaSnapshot>,
@@ -2562,6 +2622,7 @@ pub(crate) struct BuiltDeltaTableDefinition {
     pub metadata: crate::spec::Metadata,
     pub effective_column_mapping_mode: ColumnMappingMode,
     pub annotated_schema: Option<StructType>,
+    pub clustering_domain_metadata: Option<crate::spec::DomainMetadata>,
 }
 
 /// Shared Delta table definition / replacement metadata & protocol builder used by both
@@ -2616,6 +2677,24 @@ fn build_delta_table_definition_with_protocol(
         (input.kernel_schema, None)
     };
 
+    let clustering_domain_metadata = if let Some(requested_cluster_by) = input.cluster_by {
+        let physical_cols = crate::clustering::resolve_and_validate_clustering_columns(
+            &metadata_schema,
+            effective_mode,
+            &input.partition_columns,
+            requested_cluster_by,
+            false,
+        )
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+        Some(
+            crate::clustering::ClusteringMetadata::new(physical_cols)
+                .to_domain_metadata()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        )
+    } else {
+        None
+    };
+
     let mut metadata = metadata_for_create_with_struct_type(
         metadata_schema,
         input.partition_columns,
@@ -2633,8 +2712,15 @@ fn build_delta_table_definition_with_protocol(
     }
 
     let (protocol, emit_protocol) = if let Some(snapshot) = input.existing_snapshot {
-        let (protocol, emit_protocol) = protocol_for_existing_table(snapshot.protocol(), &metadata)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let (mut protocol, mut emit_protocol) =
+            protocol_for_existing_table(snapshot.protocol(), &metadata)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if clustering_domain_metadata.is_some() {
+            let desired = crate::clustering::protocol_with_clustering(&protocol);
+            let (merged, upgraded) = merge_protocol_for_upgrade(snapshot.protocol(), &desired);
+            protocol = merged;
+            emit_protocol = emit_protocol || upgraded;
+        }
         if protocol.is_catalog_managed() && !snapshot.protocol().is_catalog_managed() {
             return not_impl_err!(
                 "Upgrading an existing Delta table to catalogManaged is not supported"
@@ -2648,6 +2734,9 @@ fn build_delta_table_definition_with_protocol(
         // Protocol versions and table features are creation directives that belong to the
         // protocol action, not `metaData.configuration`.
         metadata = strip_protocol_properties(metadata);
+        if clustering_domain_metadata.is_some() {
+            protocol = crate::clustering::protocol_with_clustering(&protocol);
+        }
         if let Some(table_id) = input.catalog_managed_table_id {
             protocol = protocol_with_catalog_managed(&protocol);
             metadata = metadata_with_catalog_managed(metadata, table_id);
@@ -2675,6 +2764,7 @@ fn build_delta_table_definition_with_protocol(
         metadata,
         effective_column_mapping_mode: effective_mode,
         annotated_schema,
+        clustering_domain_metadata,
     })
 }
 
@@ -2835,6 +2925,7 @@ fn staged_table_protocol_and_metadata(
         columns: &table.columns,
         comment: table.comment.clone(),
         partition_by: &table.partition_by,
+        cluster_by: table.cluster_by.as_deref(),
         properties: table.properties.clone(),
         mode: CreateTableMetadataMode::Create {
             catalog_managed_table_id: Some(table_id),
@@ -2862,6 +2953,7 @@ struct CreateTableMetadataSpec<'a> {
     columns: &'a [LakeSourceCreateTableColumn],
     comment: Option<String>,
     partition_by: &'a [CatalogPartitionField],
+    cluster_by: Option<&'a [Vec<String>]>,
     properties: Vec<(String, String)>,
     mode: CreateTableMetadataMode<'a>,
 }
@@ -2877,6 +2969,7 @@ fn create_table_protocol_and_metadata(
         columns,
         comment,
         partition_by,
+        cluster_by,
         properties,
         mode,
     } = spec;
@@ -2933,6 +3026,7 @@ fn create_table_protocol_and_metadata(
         DeltaTableDefinitionInput {
             kernel_schema,
             partition_columns,
+            cluster_by,
             configuration: metadata_configuration,
             comment,
             existing_snapshot,
@@ -2991,12 +3085,14 @@ const REPLACE_QOL_PROPERTIES: [&str; 3] = [
     "delta.enableRowTracking",
 ];
 
-/// Checkpoint stats table properties conditionally retained across catalog-managed `REPLACE`
-/// when present on the existing table and not explicitly overridden. Unity Catalog `v0.7.0`
-/// requires these properties on managed Delta tables whenever a commit updates the protocol.
-const CATALOG_MANAGED_REPLACE_CHECKPOINT_STATS_PROPERTIES: [&str; 2] = [
+/// Catalog-managed table properties conditionally retained across `REPLACE` when present on the
+/// existing table and not explicitly overridden.
+const CATALOG_MANAGED_REPLACE_RETAINED_PROPERTIES: [&str; 5] = [
     "delta.checkpoint.writeStatsAsStruct",
     "delta.checkpoint.writeStatsAsJson",
+    "delta.parquet.compression.codec",
+    "delta.parquet.format.version",
+    "clusterByAuto",
 ];
 
 fn is_catalog_managed_feature_property(key: &str) -> bool {
@@ -3099,11 +3195,12 @@ fn delta_replace_configuration(
 
     // Conditionally retain QoL properties (`enableDeletionVectors`, `checkpointPolicy`,
     // `enableRowTracking`) on all REPLACE statements (`OptimisticTransaction.scala:1007-1037`),
-    // plus checkpoint stats properties (`writeStatsAsStruct`, `writeStatsAsJson`) on
-    // catalog-managed REPLACE when present and not explicitly overridden.
+    // plus catalog-managed reserved properties (`writeStatsAsStruct`, `writeStatsAsJson`,
+    // `delta.parquet.compression.codec`, `delta.parquet.format.version`) when present and not
+    // explicitly overridden.
     let conditional_retained_keys = REPLACE_QOL_PROPERTIES.iter().chain(
         if is_catalog_managed {
-            CATALOG_MANAGED_REPLACE_CHECKPOINT_STATS_PROPERTIES.as_slice()
+            CATALOG_MANAGED_REPLACE_RETAINED_PROPERTIES.as_slice()
         } else {
             &[]
         }
@@ -3147,6 +3244,120 @@ fn required_property_value_matches(value: &str, required: &str) -> bool {
             && value.eq_ignore_ascii_case(required))
 }
 
+fn delta_create_table_field_logical_type_metadata_match(
+    existing: &Field,
+    declared: &Field,
+) -> bool {
+    let existing_meta = existing.metadata();
+    let declared_meta = declared.metadata();
+    let extension_matches = match (
+        existing.extension_type_name(),
+        declared.extension_type_name(),
+    ) {
+        (Some(GeoArrowWkbType::NAME), Some(GeoArrowWkbType::NAME)) => {
+            match (
+                existing.try_extension_type::<GeoArrowWkbType>(),
+                declared.try_extension_type::<GeoArrowWkbType>(),
+            ) {
+                (Ok(existing_geo), Ok(declared_geo)) => existing_geo == declared_geo,
+                _ => {
+                    existing_meta
+                        .get(EXTENSION_TYPE_METADATA_KEY)
+                        .filter(|v| !v.is_empty())
+                        == declared_meta
+                            .get(EXTENSION_TYPE_METADATA_KEY)
+                            .filter(|v| !v.is_empty())
+                }
+            }
+        }
+        (existing_name, declared_name) => {
+            existing_name == declared_name
+                && existing_meta
+                    .get(EXTENSION_TYPE_METADATA_KEY)
+                    .filter(|v| !v.is_empty())
+                    == declared_meta
+                        .get(EXTENSION_TYPE_METADATA_KEY)
+                        .filter(|v| !v.is_empty())
+        }
+    };
+    extension_matches
+        && existing_meta.get(SAIL_SPARK_UDT_METADATA_KEY)
+            == declared_meta.get(SAIL_SPARK_UDT_METADATA_KEY)
+        && existing_meta.get(SAIL_SPARK_INTERVAL_METADATA_KEY)
+            == declared_meta.get(SAIL_SPARK_INTERVAL_METADATA_KEY)
+}
+
+fn delta_create_table_fields_match(existing: &Field, declared: &Field, check_name: bool) -> bool {
+    if (check_name && existing.name() != declared.name())
+        || existing.is_nullable() != declared.is_nullable()
+    {
+        return false;
+    }
+    let existing_is_variant = is_variant_storage_field(existing);
+    let declared_is_variant = is_variant_storage_field(declared);
+    if existing_is_variant || declared_is_variant {
+        return existing_is_variant && declared_is_variant;
+    }
+    delta_create_table_field_logical_type_metadata_match(existing, declared)
+        && delta_create_table_data_types_match(existing.data_type(), declared.data_type())
+}
+
+fn delta_create_table_data_types_match(existing: &ArrowDataType, declared: &ArrowDataType) -> bool {
+    match (existing, declared) {
+        (ArrowDataType::Struct(existing_fields), ArrowDataType::Struct(declared_fields)) => {
+            is_marked_variant_storage_type(existing) == is_marked_variant_storage_type(declared)
+                && existing_fields.len() == declared_fields.len()
+                && existing_fields.iter().zip(declared_fields.iter()).all(
+                    |(existing_field, declared_field)| {
+                        delta_create_table_fields_match(existing_field, declared_field, true)
+                    },
+                )
+        }
+        (ArrowDataType::List(existing_item), ArrowDataType::List(declared_item))
+        | (ArrowDataType::LargeList(existing_item), ArrowDataType::LargeList(declared_item))
+        | (ArrowDataType::ListView(existing_item), ArrowDataType::ListView(declared_item))
+        | (
+            ArrowDataType::LargeListView(existing_item),
+            ArrowDataType::LargeListView(declared_item),
+        ) => delta_create_table_fields_match(existing_item, declared_item, false),
+        (
+            ArrowDataType::FixedSizeList(existing_item, existing_size),
+            ArrowDataType::FixedSizeList(declared_item, declared_size),
+        ) => {
+            existing_size == declared_size
+                && delta_create_table_fields_match(existing_item, declared_item, false)
+        }
+        (
+            ArrowDataType::Map(existing_entries, existing_sorted),
+            ArrowDataType::Map(declared_entries, declared_sorted),
+        ) => {
+            existing_sorted == declared_sorted
+                && existing_entries.is_nullable() == declared_entries.is_nullable()
+                && match (existing_entries.data_type(), declared_entries.data_type()) {
+                    (ArrowDataType::Struct(existing_kv), ArrowDataType::Struct(declared_kv))
+                        if existing_kv.len() == 2 && declared_kv.len() == 2 =>
+                    {
+                        delta_create_table_fields_match(&existing_kv[0], &declared_kv[0], false)
+                            && delta_create_table_fields_match(
+                                &existing_kv[1],
+                                &declared_kv[1],
+                                false,
+                            )
+                    }
+                    _ => delta_create_table_data_types_match(
+                        existing_entries.data_type(),
+                        declared_entries.data_type(),
+                    ),
+                }
+        }
+        (
+            ArrowDataType::Timestamp(TimeUnit::Microsecond, Some(_)),
+            ArrowDataType::Timestamp(TimeUnit::Microsecond, Some(_)),
+        ) => true,
+        _ => existing == declared,
+    }
+}
+
 fn validate_existing_delta_create_table_schema(
     existing: &Schema,
     declared: &Schema,
@@ -3163,10 +3374,7 @@ fn validate_existing_delta_create_table_schema(
         );
     }
     for (existing_field, declared_field) in existing_fields.iter().zip(declared_fields.iter()) {
-        if existing_field.name() != declared_field.name()
-            || existing_field.data_type() != declared_field.data_type()
-            || existing_field.is_nullable() != declared_field.is_nullable()
-        {
+        if !delta_create_table_fields_match(existing_field, declared_field, true) {
             return plan_err!(
                 "Delta table already exists at {path} with a different schema for field '{}': \
                  existing {:?} nullable={}, declared {:?} nullable={}",
@@ -3945,5 +4153,372 @@ mod tests {
             !source.pins_snapshot(&opts(&[("readChangeFeed", "1"), ("startingVersion", "0"),]))
         );
         assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "not-an-int")])));
+    }
+
+    fn make_map_type(
+        entries_name: &str,
+        key_type: ArrowDataType,
+        value_type: ArrowDataType,
+        value_nullable: bool,
+    ) -> ArrowDataType {
+        ArrowDataType::Map(
+            Arc::new(Field::new(
+                entries_name,
+                ArrowDataType::Struct(
+                    vec![
+                        Field::new("key", key_type, false),
+                        Field::new("value", value_type, value_nullable),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        )
+    }
+
+    #[test]
+    fn validate_existing_delta_create_table_schema_ignores_map_and_list_internal_names() {
+        let existing = Schema::new(vec![
+            Field::new(
+                "m",
+                make_map_type("key_value", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+                true,
+            ),
+            Field::new(
+                "nested_m",
+                make_map_type(
+                    "key_value",
+                    ArrowDataType::Utf8,
+                    make_map_type("key_value", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+                    true,
+                ),
+                true,
+            ),
+            Field::new(
+                "arr_m",
+                ArrowDataType::List(Arc::new(Field::new(
+                    "element",
+                    make_map_type("key_value", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+                    true,
+                ))),
+                true,
+            ),
+            Field::new(
+                "s",
+                ArrowDataType::Struct(
+                    vec![Field::new(
+                        "inner",
+                        make_map_type("key_value", ArrowDataType::Utf8, ArrowDataType::Int32, true),
+                        true,
+                    )]
+                    .into(),
+                ),
+                true,
+            ),
+        ]);
+        let declared = Schema::new(vec![
+            Field::new(
+                "m",
+                make_map_type("entries", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+                true,
+            ),
+            Field::new(
+                "nested_m",
+                make_map_type(
+                    "entries",
+                    ArrowDataType::Utf8,
+                    make_map_type("entries", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+                    true,
+                ),
+                true,
+            ),
+            Field::new(
+                "arr_m",
+                ArrowDataType::List(Arc::new(Field::new(
+                    "item",
+                    make_map_type("entries", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+                    true,
+                ))),
+                true,
+            ),
+            Field::new(
+                "s",
+                ArrowDataType::Struct(
+                    vec![Field::new(
+                        "inner",
+                        make_map_type("entries", ArrowDataType::Utf8, ArrowDataType::Int32, true),
+                        true,
+                    )]
+                    .into(),
+                ),
+                true,
+            ),
+        ]);
+
+        assert!(
+            validate_existing_delta_create_table_schema(&existing, &declared, "/tmp/t").is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_existing_delta_create_table_schema_rejects_real_mismatches() {
+        let existing_map = Schema::new(vec![Field::new(
+            "m",
+            make_map_type("key_value", ArrowDataType::Utf8, ArrowDataType::Utf8, true),
+            true,
+        )]);
+        let mismatched_value_type = Schema::new(vec![Field::new(
+            "m",
+            make_map_type("entries", ArrowDataType::Utf8, ArrowDataType::Int32, true),
+            true,
+        )]);
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_map,
+                &mismatched_value_type,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+
+        let mismatched_value_nullability = Schema::new(vec![Field::new(
+            "m",
+            make_map_type("entries", ArrowDataType::Utf8, ArrowDataType::Utf8, false),
+            true,
+        )]);
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_map,
+                &mismatched_value_nullability,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+
+        let existing_struct = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![Field::new("a", ArrowDataType::Utf8, true)].into()),
+            true,
+        )]);
+        let renamed_struct_field = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![Field::new("b", ArrowDataType::Utf8, true)].into()),
+            true,
+        )]);
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_struct,
+                &renamed_struct_field,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_existing_delta_create_table_schema_distinguishes_variant_from_struct() {
+        let variant_type = ArrowDataType::Struct(
+            vec![
+                sail_common_datafusion::variant::variant_metadata_field(
+                    ArrowDataType::Binary,
+                    false,
+                ),
+                Field::new("value", ArrowDataType::Binary, false),
+            ]
+            .into(),
+        );
+        let plain_struct_type = ArrowDataType::Struct(
+            vec![
+                Field::new("metadata", ArrowDataType::Binary, false),
+                Field::new("value", ArrowDataType::Binary, false),
+            ]
+            .into(),
+        );
+
+        let existing_variant = Schema::new(vec![with_variant_extension_if_marked_storage(
+            Field::new("v", variant_type.clone(), true),
+        )]);
+        let declared_variant = Schema::new(vec![with_variant_extension_if_marked_storage(
+            Field::new("v", variant_type.clone(), true),
+        )]);
+        let declared_plain_struct =
+            Schema::new(vec![Field::new("v", plain_struct_type.clone(), true)]);
+
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_variant,
+                &declared_variant,
+                "/tmp/t"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_variant,
+                &declared_plain_struct,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+
+        // Nested VARIANT inside a MAP must also not match a plain struct with the same fields.
+        let existing_map_variant = Schema::new(vec![Field::new(
+            "m",
+            make_map_type("key_value", ArrowDataType::Utf8, variant_type.clone(), true),
+            true,
+        )]);
+        let declared_map_variant = Schema::new(vec![Field::new(
+            "m",
+            make_map_type("entries", ArrowDataType::Utf8, variant_type, true),
+            true,
+        )]);
+        let declared_map_struct = Schema::new(vec![Field::new(
+            "m",
+            make_map_type("entries", ArrowDataType::Utf8, plain_struct_type, true),
+            true,
+        )]);
+
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_map_variant,
+                &declared_map_variant,
+                "/tmp/t"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_map_variant,
+                &declared_map_struct,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_existing_delta_create_table_schema_checks_nested_logical_type_metadata() {
+        let geometry_field =
+            Field::new("g", ArrowDataType::Binary, true).with_metadata(HashMap::from([
+                (
+                    "ARROW:extension:name".to_string(),
+                    "geoarrow.wkb".to_string(),
+                ),
+                ("ARROW:extension:metadata".to_string(), "{}".to_string()),
+            ]));
+        let geography_field =
+            Field::new("g", ArrowDataType::Binary, true).with_metadata(HashMap::from([
+                (
+                    "ARROW:extension:name".to_string(),
+                    "geoarrow.wkb".to_string(),
+                ),
+                (
+                    "ARROW:extension:metadata".to_string(),
+                    r#"{"edges":"spherical"}"#.to_string(),
+                ),
+            ]));
+        let binary_field = Field::new("g", ArrowDataType::Binary, true);
+
+        let existing_struct_geom = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![geometry_field.clone()].into()),
+            true,
+        )]);
+        let declared_struct_geom_with_comment = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(
+                vec![geometry_field.clone().with_metadata(HashMap::from([
+                    (
+                        "ARROW:extension:name".to_string(),
+                        "geoarrow.wkb".to_string(),
+                    ),
+                    ("ARROW:extension:metadata".to_string(), "{}".to_string()),
+                    ("comment".to_string(), "non-type metadata".to_string()),
+                ]))]
+                .into(),
+            ),
+            true,
+        )]);
+        let declared_struct_binary = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![binary_field].into()),
+            true,
+        )]);
+        let declared_struct_geog = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![geography_field].into()),
+            true,
+        )]);
+
+        // Top-level geoarrow.wkb with absent metadata matches declared GEOMETRY(ANY) with "{}".
+        let existing_top_level_geom_no_meta = Schema::new(vec![
+            Field::new("g", ArrowDataType::Binary, true).with_metadata(HashMap::from([(
+                "ARROW:extension:name".to_string(),
+                GeoArrowWkbType::NAME.to_string(),
+            )])),
+        ]);
+        let declared_top_level_geom_empty_json = Schema::new(vec![geometry_field.clone()]);
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_top_level_geom_no_meta,
+                &declared_top_level_geom_empty_json,
+                "/tmp/t"
+            )
+            .is_ok()
+        );
+
+        // Matching extension metadata succeeds even when non-type metadata differs.
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_struct_geom,
+                &declared_struct_geom_with_comment,
+                "/tmp/t"
+            )
+            .is_ok()
+        );
+        // Existing STRUCT<g: GEOMETRY> must reject declared STRUCT<g: BINARY>.
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_struct_geom,
+                &declared_struct_binary,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+        // Existing STRUCT<g: GEOMETRY> must reject declared STRUCT<g: GEOGRAPHY>.
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_struct_geom,
+                &declared_struct_geog,
+                "/tmp/t"
+            )
+            .is_err()
+        );
+
+        // UDT identity metadata must also match on nested struct fields.
+        let udt_field =
+            Field::new("u", ArrowDataType::Binary, true).with_metadata(HashMap::from([(
+                SAIL_SPARK_UDT_METADATA_KEY.to_string(),
+                r#"{"jvmClass":"org.example.MyUdt"}"#.to_string(),
+            )]));
+        let existing_struct_udt = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![udt_field].into()),
+            true,
+        )]);
+        let declared_struct_plain = Schema::new(vec![Field::new(
+            "s",
+            ArrowDataType::Struct(vec![Field::new("u", ArrowDataType::Binary, true)].into()),
+            true,
+        )]);
+        assert!(
+            validate_existing_delta_create_table_schema(
+                &existing_struct_udt,
+                &declared_struct_plain,
+                "/tmp/t"
+            )
+            .is_err()
+        );
     }
 }
